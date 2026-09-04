@@ -26,23 +26,26 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		return err
 	}
 	nativePath := filepath.Join(runtime.Work, "last-message")
+	args := []string{
+		"exec",
+		"--sandbox", "read-only",
+		"--ignore-user-config",
+		"--ephemeral",
+		"--json",
+		"--output-last-message", nativePath,
+	}
+	args = append(args, addDirArgs(req.ContextPath)...)
+	args = append(args,
+		"-c", "developer_instructions="+tomlQuoted(reviewInstruction(req)),
+		"-c", "model_reasoning_effort="+tomlQuoted(req.Reasoning),
+		"--model", req.Model,
+		"review",
+		"--base", req.BaseCommit,
+	)
 	spec := ProcessSpec{
 		Path: binary,
-		Args: []string{
-			"exec",
-			"--sandbox", "read-only",
-			"--ignore-user-config",
-			"--ephemeral",
-			"--json",
-			"--output-last-message", nativePath,
-			"--add-dir", filepath.Dir(req.ContextPath),
-			"-c", "developer_instructions=" + tomlQuoted(reviewInstruction(req)),
-			"-c", "model_reasoning_effort=" + tomlQuoted(req.Reasoning),
-			"--model", req.Model,
-			"review",
-			"--base", req.BaseCommit,
-		},
-		Dir: req.CheckoutPath,
+		Args: args,
+		Dir:  req.CheckoutPath,
 		ExtraEnv: append([]EnvAssignment{
 			{Name: "HOME", Value: runtime.Home},
 			{Name: "CODEX_HOME", Value: runtime.Auth},

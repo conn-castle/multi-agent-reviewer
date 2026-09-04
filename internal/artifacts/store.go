@@ -1,0 +1,66 @@
+package artifacts
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	bucketMin = 3
+	bucketMax = 63
+)
+
+var bucketPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])$`)
+
+// Store is the immutable byte/file artifact boundary.
+type Store interface {
+	HeadBucket(ctx context.Context, bucket string) error
+	PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error
+	GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error
+}
+
+// ValidBucket reports whether name is a usable S3 bucket identifier.
+func ValidBucket(name string) bool {
+	n := len(name)
+	if n < bucketMin || n > bucketMax || !bucketPattern.MatchString(name) || strings.Contains(name, "..") {
+		return false
+	}
+	return net.ParseIP(name) == nil
+}
+
+func validObjectKey(key string) error {
+	if key == "" || len(key) > maxKeyLength || key[0] == '/' || !utf8.ValidString(key) {
+		return fmt.Errorf("object key is invalid")
+	}
+	for _, r := range key {
+		if unicode.Is(unicode.Cc, r) {
+			return fmt.Errorf("object key is invalid")
+		}
+	}
+	for _, segment := range strings.Split(key, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return fmt.Errorf("object key is invalid")
+		}
+	}
+	return nil
+}
+
+func validSHA256Hex(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
+}

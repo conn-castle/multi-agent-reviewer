@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -75,7 +75,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	printer := &statePrinter{}
 	printer.Line("run directory: " + runDir)
 
-	if err := buildImages(ctx, opts.RepoRoot, providers); err != nil {
+	if err := containerrun.BuildImages(ctx, opts.RepoRoot, providers); err != nil {
 		if ctx.Err() != nil {
 			return Result{RunDir: runDir}, ctx.Err()
 		}
@@ -140,20 +140,23 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		class := reviewer.Classify(results[i].Err)
 		isShortProof := opts.ShortTimeoutProvider == results[i].Provider
 		if isShortProof {
-			proofCtx, cancelProof := context.WithTimeout(context.Background(), dockerCleanupTimeout)
-			absent := containerAbsent(proofCtx, results[i].Container)
+			proofCtx, cancelProof := context.WithTimeout(context.Background(), containerrun.CleanupTimeout)
+			absent, absentErr := containerrun.ContainerAbsent(proofCtx, results[i].Container)
 			cancelProof()
 			agg.ShortProof = &StopProof{
 				Provider:          results[i].Provider,
 				Container:         results[i].Container,
-				ContainerAbsent:   absent,
-				HostProcessesGone: hostProcessesGone(results[i].HostPIDs),
+				ContainerAbsent:   absent && absentErr == nil,
+				HostProcessesGone: containerrun.HostProcessesGone(results[i].HostPIDs),
 				HostPIDCount:      len(results[i].HostPIDs),
 			}
-			if !agg.ShortProof.ContainerAbsent || !agg.ShortProof.HostProcessesGone {
+			if absentErr != nil || !agg.ShortProof.ContainerAbsent || !agg.ShortProof.HostProcessesGone {
 				agg.Failed = true
 				proofErr := fmt.Errorf("cancellation proof failed: container_absent=%t host_processes_gone=%t captured_pids=%d",
 					agg.ShortProof.ContainerAbsent, agg.ShortProof.HostProcessesGone, agg.ShortProof.HostPIDCount)
+				if absentErr != nil {
+					proofErr = fmt.Errorf("cancellation proof failed: %w", absentErr)
+				}
 				if firstErr == nil {
 					firstErr = proofErr
 				}
@@ -191,42 +194,22 @@ func selectedProviders(requested []string, shortTimeoutProvider string) ([]strin
 		if len(requested) != 0 {
 			return nil, errors.New("provider selection cannot be combined with a short-timeout provider")
 		}
-		if Defaults[shortTimeoutProvider] == (DefaultSelection{}) {
+		if containerrun.Defaults[shortTimeoutProvider] == (containerrun.Selection{}) {
 			return nil, fmt.Errorf("unknown provider %q", shortTimeoutProvider)
 		}
 		return []string{shortTimeoutProvider}, nil
 	}
-	if len(requested) == 0 {
-		return append([]string(nil), reviewer.IDs...), nil
-	}
-
-	providers := make([]string, 0, len(requested))
-	seen := make(map[string]struct{}, len(requested))
-	for _, raw := range requested {
-		provider := strings.TrimSpace(raw)
-		if provider == "" {
-			return nil, errors.New("provider selection contains an empty value")
-		}
-		if Defaults[provider] == (DefaultSelection{}) {
-			return nil, fmt.Errorf("unknown provider %q", provider)
-		}
-		if _, duplicate := seen[provider]; duplicate {
-			return nil, fmt.Errorf("provider %q was selected more than once", provider)
-		}
-		seen[provider] = struct{}{}
-		providers = append(providers, provider)
-	}
-	return providers, nil
+	return reviewer.SelectIDs(requested)
 }
 
 func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fixture, provider string, printer *statePrinter) providerResult {
 	started := timeNow()
-	selection := Defaults[provider]
+	selection := containerrun.Defaults[provider]
 	base := filepath.Join(runDir, "providers", provider)
 	checkout := filepath.Join(base, "checkout")
 	outputDir := filepath.Join(base, "output")
-	auth := filepath.Join(repoRoot, hostAuthDir(provider))
-	name := containerName(runID, provider)
+	auth := filepath.Join(repoRoot, containerrun.AuthDir(provider))
+	name := containerrun.ContainerName("native", runID, provider)
 	result := providerResult{
 		Provider:  provider,
 		Container: name,
@@ -256,10 +239,10 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 		return result
 	}
 
-	job := dockerJob{
+	job := containerrun.Job{
 		Provider:   provider,
 		Name:       name,
-		Image:      imageName(provider),
+		Image:      containerrun.ImageName(provider),
 		Auth:       auth,
 		Checkout:   checkout,
 		ContextDir: filepath.Dir(fixture.ContextPath),
@@ -272,10 +255,10 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 		Reasoning:  selection.Reasoning,
 	}
 	if provider == reviewer.Antigravity {
-		secretFile, cleanup, secretErr := projectAntigravitySecret(ctx, repoRoot)
+		secretFile, cleanup, secretErr := containerrun.ProjectAntigravitySecret(ctx, repoRoot)
 		if secretErr != nil {
 			if ctx.Err() != nil {
-				result.Err = classifyWait(provider, ctx.Err())
+				result.Err = containerrun.ClassifyWait(provider, ctx.Err())
 			} else {
 				result.Err = reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "subscription secret could not be projected")
 			}
@@ -287,18 +270,18 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 		}
 		job.SecretFile = secretFile
 	}
-	pids, runErr := runDockerJob(ctx, job)
+	pids, runErr := containerrun.Run(ctx, job)
 	result.HostPIDs = pids
 	if runErr != nil {
 		if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) {
 			// The orchestrator owns the deadline. A container may handle Docker's
 			// termination signal and write "cancelled", but that must not hide the
 			// host-side timeout which caused the termination.
-			result.Err = classifyWait(provider, runErr)
+			result.Err = containerrun.ClassifyWait(provider, runErr)
 		} else if statusErr := readStatusError(outputDir, provider); statusErr != nil {
 			result.Err = statusErr
 		} else {
-			result.Err = classifyWait(provider, runErr)
+			result.Err = containerrun.ClassifyWait(provider, runErr)
 		}
 	} else if statusErr := readStatusError(outputDir, provider); statusErr != nil {
 		result.Err = statusErr
@@ -381,3 +364,9 @@ func readStatusError(outputDir, provider string) error {
 		Signal:         status.Signal,
 	}
 }
+
+func reviewerClass(class reviewer.Classification, provider, phase, message string) error {
+	return &reviewer.Error{Provider: provider, Classification: class, Phase: phase, Message: message}
+}
+
+func timeNow() time.Time { return time.Now().UTC() }

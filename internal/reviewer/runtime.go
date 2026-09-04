@@ -161,6 +161,7 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 		"authentication required",
 		"not logged in",
 		"not authenticated",
+		"not signed in",
 		"login required",
 		"sign in",
 		"sign-in",
@@ -172,6 +173,9 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 		if strings.Contains(text, marker) {
 			return AuthenticationRequired, "subscription authentication is required", true
 		}
+	}
+	if strings.Contains(text, "sandbox could not enforce") || strings.Contains(text, "bwrap exec failed") {
+		return LaunchFailed, "native sandbox could not start", true
 	}
 	if provider == Claude && (strings.Contains(text, "you've hit your session limit") || strings.Contains(text, "hit your session limit")) {
 		return NativeFailed, "subscription usage limit was reached", true

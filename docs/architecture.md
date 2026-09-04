@@ -778,12 +778,14 @@ not a source of truth for this repository.
 
 ## First Implementation Milestone
 
-The repository currently delivers the local native-review demo: four isolated
-provider adapters, fixture materialization, and Docker-backed concurrent runs
-that retain exact native output. Normalization, GitHub publication, PostgreSQL
-persistence, S3 artifact retention, Docker Compose, and the thin local driver
-are not implemented in this increment; they remain part of the milestone
-target below.
+The repository currently delivers trusted GitHub pull-request preparation, S3
+artifact handoff, and the four isolated provider adapters. `review-pr` prepares
+one exact credential-free snapshot, stores it immutably in a development S3
+bucket, and runs selected provider containers against independently verified
+copies of that input. The fixture-based `demo-native` command remains as a
+cheap local diagnostic. Normalization, GitHub publication, PostgreSQL
+persistence, Docker Compose, and AWS infrastructure definition are not
+implemented in this increment; they remain part of the milestone target below.
 
 The first milestone proves the entire local product loop with all four
 providers: a CLI-triggered real GitHub pull request is prepared once, reviewed

@@ -1,8 +1,9 @@
-package demo
+package containerrun
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,7 +18,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-type dockerJob struct {
+// Job is one provider container invocation.
+type Job struct {
 	Provider   string
 	Name       string
 	Image      string
@@ -26,6 +28,7 @@ type dockerJob struct {
 	Checkout   string
 	ContextDir string
 	ContextRel string
+	InputDir   string
 	OutputDir  string
 	OutputFile string
 	Base       string
@@ -36,8 +39,21 @@ type dockerJob struct {
 
 const (
 	providerImagePlatform = "linux/amd64"
-	dockerCleanupTimeout  = 5 * time.Second
+	// CleanupTimeout bounds Docker stop/remove after a provider job ends.
+	CleanupTimeout = 5 * time.Second
 )
+
+// ExitError is a secret-safe nonzero container exit observed by Docker.
+type ExitError struct {
+	Code int
+}
+
+func (e *ExitError) Error() string {
+	if e == nil {
+		return "provider container exited nonzero"
+	}
+	return fmt.Sprintf("provider container exited with code %d", e.Code)
+}
 
 func dockerCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "docker", args...)
@@ -46,15 +62,16 @@ func dockerCommand(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 func cleanupContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), dockerCleanupTimeout)
+	return context.WithTimeout(context.Background(), CleanupTimeout)
 }
 
-func buildImages(ctx context.Context, repoRoot string, providers []string) error {
+// BuildImages builds the selected provider images.
+func BuildImages(ctx context.Context, repoRoot string, providers []string) error {
 	for _, provider := range providers {
 		cmd := dockerCommand(ctx, "build",
 			"--platform", providerImagePlatform,
 			"--target", provider,
-			"-t", imageName(provider),
+			"-t", ImageName(provider),
 			"-f", filepath.Join(repoRoot, "docker", "Dockerfile"),
 			repoRoot,
 		)
@@ -70,16 +87,17 @@ func buildImages(ctx context.Context, repoRoot string, providers []string) error
 	return nil
 }
 
-func runDockerJob(ctx context.Context, job dockerJob) ([]int, error) {
+// Run starts and waits for one provider container.
+func Run(ctx context.Context, job Job) ([]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	args := dockerRunArgs(job)
+	args := RunArgs(job)
 	start := dockerCommand(ctx, args...)
 	out, err := start.CombinedOutput()
 	if err != nil {
 		cleanupCtx, cancelCleanup := cleanupContext()
-		stopAndRemove(cleanupCtx, job.Name)
+		StopAndRemove(cleanupCtx, job.Name)
 		cancelCleanup()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -102,7 +120,7 @@ func runDockerJob(ctx context.Context, job dockerJob) ([]int, error) {
 			return
 		}
 		if code != 0 {
-			waitDone <- fmt.Errorf("container exit %d", code)
+			waitDone <- &ExitError{Code: code}
 			return
 		}
 		waitDone <- nil
@@ -113,17 +131,17 @@ func runDockerJob(ctx context.Context, job dockerJob) ([]int, error) {
 		cleanupCtx, cancelCleanup := cleanupContext()
 		defer cancelCleanup()
 		if ctx.Err() != nil {
-			pids := containerHostPIDs(cleanupCtx, job.Name)
-			stopAndRemove(cleanupCtx, job.Name)
+			pids := ContainerHostPIDs(cleanupCtx, job.Name)
+			StopAndRemove(cleanupCtx, job.Name)
 			return pids, ctx.Err()
 		}
-		stopAndRemove(cleanupCtx, job.Name)
+		StopAndRemove(cleanupCtx, job.Name)
 		return nil, err
 	case <-ctx.Done():
 		cleanupCtx, cancelCleanup := cleanupContext()
 		defer cancelCleanup()
-		pids := containerHostPIDs(cleanupCtx, job.Name)
-		stopAndRemove(cleanupCtx, job.Name)
+		pids := ContainerHostPIDs(cleanupCtx, job.Name)
+		StopAndRemove(cleanupCtx, job.Name)
 		select {
 		case <-waitDone:
 		case <-cleanupCtx.Done():
@@ -132,13 +150,15 @@ func runDockerJob(ctx context.Context, job dockerJob) ([]int, error) {
 	}
 }
 
-func stopAndRemove(ctx context.Context, name string) {
+// StopAndRemove force-stops a named container.
+func StopAndRemove(ctx context.Context, name string) {
 	_ = dockerCommand(ctx, "stop", "-t", "2", name).Run()
 	_ = dockerCommand(ctx, "kill", name).Run()
 	_ = dockerCommand(ctx, "rm", "-f", name).Run()
 }
 
-func containerHostPIDs(ctx context.Context, name string) []int {
+// ContainerHostPIDs lists host PIDs observed in a named container.
+func ContainerHostPIDs(ctx context.Context, name string) []int {
 	seen := map[int]struct{}{}
 	if pid := containerPID(ctx, name); pid > 1 {
 		for _, child := range processSubtree(pid) {
@@ -200,7 +220,8 @@ func processSubtree(root int) []int {
 	return pids
 }
 
-func hostProcessesGone(pids []int) bool {
+// HostProcessesGone reports whether every captured host PID has exited.
+func HostProcessesGone(pids []int) bool {
 	if len(pids) == 0 {
 		return false
 	}
@@ -212,8 +233,35 @@ func hostProcessesGone(pids []int) bool {
 	return true
 }
 
-func containerAbsent(ctx context.Context, name string) bool {
-	return dockerCommand(ctx, "inspect", name).Run() != nil
+// ContainerAbsent reports whether a named container is confirmed gone by Docker.
+// It returns (true, nil) only when Docker explicitly confirms the container does not exist.
+// If the container exists, it returns (false, nil).
+// If Docker inspect fails due to daemon, transport, context, or unrecognized errors,
+// it returns (false, err).
+func ContainerAbsent(ctx context.Context, name string) (bool, error) {
+	if strings.TrimSpace(name) == "" {
+		return false, errors.New("container name is empty")
+	}
+	cmd := dockerCommand(ctx, "inspect", name)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		msg := strings.ToLower(string(out))
+		if strings.Contains(msg, "no such object") || strings.Contains(msg, "no such container") {
+			return true, nil
+		}
+	}
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed != "" {
+		return false, fmt.Errorf("docker inspect %s: %w: %s", name, err, trimmed)
+	}
+	return false, fmt.Errorf("docker inspect %s: %w", name, err)
 }
 
 func containerPID(ctx context.Context, name string) int {
@@ -242,7 +290,8 @@ func hostUser() (int, int) {
 	return uid, gid
 }
 
-func dockerRunArgs(job dockerJob) []string {
+// RunArgs is the docker run argument list for one job.
+func RunArgs(job Job) []string {
 	uid, gid := hostUser()
 	runtimeTmpfs := fmt.Sprintf("/runtime:rw,exec,nosuid,nodev,size=1073741824,uid=%d,gid=%d,mode=0770", uid, gid)
 	args := []string{
@@ -258,9 +307,15 @@ func dockerRunArgs(job dockerJob) []string {
 		"--network", "bridge",
 		"-v", job.Auth + ":/auth:ro",
 		"-v", job.Checkout + ":/checkout",
-		"-v", job.ContextDir + ":/context:ro",
-		"-v", job.OutputDir + ":/output",
 	}
+	contextPath := "/context/" + job.ContextRel
+	if job.InputDir != "" {
+		args = append(args, "-v", job.InputDir+":/input:ro")
+		contextPath = "/input/context/README.md"
+	} else {
+		args = append(args, "-v", job.ContextDir+":/context:ro")
+	}
+	args = append(args, "-v", job.OutputDir+":/output")
 	if job.SecretFile != "" {
 		args = append(args, "-v", job.SecretFile+":/antigravity-secret:ro")
 	}
@@ -278,7 +333,7 @@ func dockerRunArgs(job dockerJob) []string {
 		"review",
 		"--provider", job.Provider,
 		"--checkout", "/checkout",
-		"--context", "/context/"+job.ContextRel,
+		"--context", contextPath,
 		"--base", job.Base,
 		"--head", job.Head,
 		"--output", "/output/"+job.OutputFile,
@@ -313,7 +368,8 @@ func reviewerClass(class reviewer.Classification, provider, phase, message strin
 	return &reviewer.Error{Provider: provider, Classification: class, Phase: phase, Message: message}
 }
 
-func classifyWait(provider string, err error) error {
+// ClassifyWait maps container wait cancellation onto a secret-safe error.
+func ClassifyWait(provider string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -322,5 +378,3 @@ func classifyWait(provider string, err error) error {
 	}
 	return err
 }
-
-func timeNow() time.Time { return time.Now().UTC() }

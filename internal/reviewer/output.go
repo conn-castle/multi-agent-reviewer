@@ -25,23 +25,90 @@ type OutputMeta struct {
 	SHA256 string
 }
 
-func writeAcceptedOutput(provider, path string, body []byte) (OutputMeta, error) {
+// InspectedOutput is the trusted-host revalidation of one native body.
+type InspectedOutput struct {
+	Classification     Classification
+	Message            string
+	Meta               OutputMeta
+	Body               []byte
+	CredentialDetected bool
+}
+
+func inspectBytes(provider string, body []byte) InspectedOutput {
 	if len(bytesTrimSpace(body)) == 0 {
-		return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output is empty")
+		return InspectedOutput{Classification: InvalidOutput, Message: "native output is empty"}
 	}
 	if !utf8.Valid(body) {
-		return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output is not valid UTF-8")
+		return InspectedOutput{Classification: InvalidOutput, Message: "native output is not valid UTF-8"}
 	}
 	if len(body) > OutputLimitBytes {
-		return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output exceeds the size limit")
+		return InspectedOutput{Classification: InvalidOutput, Message: "native output exceeds the size limit"}
 	}
 	if class, message, terminal := classifyProviderBody(provider, body); terminal {
-		zero(body)
-		return OutputMeta{}, classified(provider, "output", class, message)
+		return InspectedOutput{Classification: class, Message: message}
 	}
+	digest := OutputMeta{Size: int64(len(body)), SHA256: sha256Hex(body)}
 	if containsCredential(body) {
+		return InspectedOutput{
+			Classification:     CredentialDetected,
+			Message:            "native output contained a credential and was discarded",
+			Meta:               OutputMeta{SHA256: digest.SHA256},
+			CredentialDetected: true,
+		}
+	}
+	return InspectedOutput{Classification: Success, Meta: digest, Body: body}
+}
+
+func sha256Hex(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// InspectNativeFile opens path without following links and validates one
+// bounded regular file. Callers must zero Body after use.
+func InspectNativeFile(provider, path string) (InspectedOutput, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return InspectedOutput{Classification: InvalidOutput, Message: "native output is missing"}, classified(provider, "output", InvalidOutput, "native output is missing")
+		}
+		return InspectedOutput{Classification: InvalidOutput, Message: "native output could not be read"}, classified(provider, "output", InvalidOutput, "native output could not be read")
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = file.Close()
+		return InspectedOutput{Classification: InvalidOutput, Message: "native output is not a regular file"}, classified(provider, "output", InvalidOutput, "native output is not a regular file")
+	}
+	if info.Size() > OutputLimitBytes {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return InspectedOutput{Classification: InvalidOutput, Message: "native output exceeds the size limit"}, classified(provider, "output", InvalidOutput, "native output exceeds the size limit")
+	}
+	body := make([]byte, info.Size())
+	n, err := io.ReadFull(file, body)
+	_ = file.Close()
+	if err != nil || int64(n) != info.Size() {
 		zero(body)
-		return OutputMeta{}, classified(provider, "output", CredentialDetected, "native output contained a credential and was discarded")
+		_ = os.Remove(path)
+		return InspectedOutput{Classification: InvalidOutput, Message: "native output could not be read"}, classified(provider, "output", InvalidOutput, "native output could not be read")
+	}
+	inspected := inspectBytes(provider, body)
+	if inspected.Classification != Success {
+		zero(body)
+		inspected.Body = nil
+		_ = os.Remove(path)
+		return inspected, classified(provider, "output", inspected.Classification, inspected.Message)
+	}
+	return inspected, nil
+}
+
+func writeAcceptedOutput(provider, path string, body []byte) (OutputMeta, error) {
+	inspected := inspectBytes(provider, body)
+	if inspected.Classification != Success {
+		if inspected.CredentialDetected {
+			zero(body)
+		}
+		return OutputMeta{}, classified(provider, "output", inspected.Classification, inspected.Message)
 	}
 
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -65,8 +132,7 @@ func writeAcceptedOutput(provider, path string, body []byte) (OutputMeta, error)
 		return OutputMeta{}, classified(provider, "output", LaunchFailed, "native output could not be closed")
 	}
 	success = true
-	sum := sha256.Sum256(body)
-	return OutputMeta{Size: int64(len(body)), SHA256: hex.EncodeToString(sum[:])}, nil
+	return inspected.Meta, nil
 }
 
 func classifyProviderBody(provider string, body []byte) (Classification, string, bool) {

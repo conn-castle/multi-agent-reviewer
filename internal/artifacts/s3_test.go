@@ -1,0 +1,224 @@
+package artifacts
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+)
+
+func TestValidBucketAndPaths(t *testing.T) {
+	if !ValidBucket("mar-dev-artifacts") || ValidBucket("AB") || ValidBucket("192.168.1.1") {
+		t.Fatal("bucket validation")
+	}
+	if err := ValidRelativePath("context/README.md"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"/abs", "a/../b", "../x", "a//b", "a/./b", "", "run-manifest.json/../x"} {
+		if err := ValidRelativePath(bad); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	if !ValidID("abcdefghijklmnop") || ValidID("short") || ValidID("ABCDEFGHIJKLMNOP") {
+		t.Fatal("id validation")
+	}
+}
+
+func TestPutImmutableRequestContract(t *testing.T) {
+	body := []byte("prepared input")
+	sum := sha256.Sum256(body)
+	hexSum := hex.EncodeToString(sum[:])
+	fake := &memoryS3{t: t, objects: map[string][]byte{}}
+	store := &S3{Client: fake}
+	if err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain; charset=utf-8"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.puts) != 1 {
+		t.Fatalf("puts=%d", len(fake.puts))
+	}
+	in := fake.puts[0]
+	if aws.ToString(in.IfNoneMatch) != "*" {
+		t.Fatalf("IfNoneMatch=%q", aws.ToString(in.IfNoneMatch))
+	}
+	if in.ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		t.Fatalf("sse=%q", in.ServerSideEncryption)
+	}
+	if aws.ToString(in.ChecksumSHA256) != base64.StdEncoding.EncodeToString(sum[:]) {
+		t.Fatalf("checksum=%q", aws.ToString(in.ChecksumSHA256))
+	}
+	if aws.ToString(in.ContentType) != "text/plain; charset=utf-8" {
+		t.Fatalf("content-type=%q", aws.ToString(in.ContentType))
+	}
+	if aws.ToInt64(in.ContentLength) != int64(len(body)) {
+		t.Fatalf("length=%d", aws.ToInt64(in.ContentLength))
+	}
+	if !fake.usedNopRetryer {
+		t.Fatal("PutObject was allowed to retry")
+	}
+}
+
+func TestPutImmutableCollisionIsExplicit(t *testing.T) {
+	body := []byte("one")
+	_, hexSum := HashBytes(body)
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": body}}
+	store := &S3{Client: fake}
+	err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain")
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("err=%v", err)
+	}
+	if strings.Contains(err.Error(), "PreconditionFailed") || strings.Contains(err.Error(), "AKIA") {
+		t.Fatalf("leaked AWS detail: %v", err)
+	}
+}
+
+func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
+	body := []byte("snapshot")
+	_, hexSum := HashBytes(body)
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": []byte("corrupted")}}
+	store := &S3{Client: fake}
+	var buf bytes.Buffer
+	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", &buf, int64(len(body)), hexSum)
+	if err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("corrupt err=%v", err)
+	}
+	err = store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/missing.patch", &buf, 1, hexSum)
+	if err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("missing err=%v", err)
+	}
+}
+
+func TestGetVerifiedAcceptsExactObject(t *testing.T) {
+	body := []byte("snapshot")
+	size, hexSum := HashBytes(body)
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": body}}
+	store := &S3{Client: fake}
+	var buf bytes.Buffer
+	if err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", &buf, size, hexSum); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), body) {
+		t.Fatalf("got %q", buf.Bytes())
+	}
+}
+
+func TestHeadBucketHidesAWSDetails(t *testing.T) {
+	store := &S3{Client: &memoryS3{t: t, headErr: errors.New("AccessDenied: AKIAIOSFODNN7EXAMPLE")}}
+	err := store.HeadBucket(context.Background(), "mar-dev-bucket")
+	if err == nil || !strings.Contains(err.Error(), `S3 bucket "mar-dev-bucket" is not accessible`) {
+		t.Fatalf("err=%v", err)
+	}
+	if strings.Contains(err.Error(), "AKIA") || strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("leaked AWS detail: %v", err)
+	}
+}
+
+func TestHashRegularFileStreamsAndRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/blob"
+	body := []byte("prepared checkout bytes")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	size, sum, err := HashRegularFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSize, wantSum := HashBytes(body)
+	if size != wantSize || sum != wantSum {
+		t.Fatalf("size=%d sum=%s", size, sum)
+	}
+	link := dir + "/link"
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := HashRegularFile(link); err == nil {
+		t.Fatal("symlink was hashed")
+	}
+}
+
+func TestGetVerifiedStopsAfterExpectedSize(t *testing.T) {
+	huge := bytes.Repeat([]byte("x"), 1<<20)
+	_, hexSum := HashBytes([]byte("want"))
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": huge}}
+	store := &S3{Client: fake}
+	var buf bytes.Buffer
+	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", &buf, 4, hexSum)
+	if err == nil {
+		t.Fatal("oversize object was accepted")
+	}
+	if buf.Len() > 5 {
+		t.Fatalf("wrote %d unbounded bytes", buf.Len())
+	}
+}
+
+func TestNewIDHasFixedAlphabetAndLength(t *testing.T) {
+	seen := map[string]struct{}{}
+	for i := 0; i < 8; i++ {
+		id, err := NewID()
+		if err != nil || !ValidID(id) {
+			t.Fatalf("id=%q err=%v", id, err)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) < 2 {
+		t.Fatal("ids were not random")
+	}
+}
+
+type memoryS3 struct {
+	t              *testing.T
+	objects        map[string][]byte
+	puts           []*s3.PutObjectInput
+	usedNopRetryer bool
+	headErr        error
+}
+
+func (m *memoryS3) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+	if m.headErr != nil {
+		return nil, m.headErr
+	}
+	return &s3.HeadBucketOutput{}, nil
+}
+
+func (m *memoryS3) PutObject(_ context.Context, in *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	opts := s3.Options{}
+	for _, fn := range optFns {
+		fn(&opts)
+	}
+	if _, ok := opts.Retryer.(aws.NopRetryer); ok {
+		m.usedNopRetryer = true
+	}
+	m.puts = append(m.puts, in)
+	key := aws.ToString(in.Key)
+	if _, exists := m.objects[key]; exists && aws.ToString(in.IfNoneMatch) == "*" {
+		return nil, &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "conflict"}
+	}
+	body, err := io.ReadAll(in.Body)
+	if err != nil {
+		return nil, err
+	}
+	if m.objects == nil {
+		m.objects = map[string][]byte{}
+	}
+	m.objects[key] = body
+	return &s3.PutObjectOutput{}, nil
+}
+
+func (m *memoryS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	body, ok := m.objects[aws.ToString(in.Key)]
+	if !ok {
+		return nil, &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body))}, nil
+}

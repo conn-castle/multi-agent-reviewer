@@ -48,20 +48,23 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	}
 	// --mode plan has no effect while slash-command expansion is disabled.
 	// Disposable containers plus mutation detection cover residual writes.
+	args := []string{
+		"--print", reviewInstruction(req),
+		"--output-format", "stream-json",
+		"--disable-slash-commands",
+		"--sandbox",
+		"--dangerously-skip-permissions",
+	}
+	args = append(args, addDirArgs(req.ContextPath)...)
+	args = append(args,
+		"--model", req.Model,
+		"--effort", req.Reasoning,
+		"--print-timeout", formatPrintTimeout(printTimeoutFor(ctx)),
+	)
 	spec := ProcessSpec{
 		Path: binary,
-		Args: []string{
-			"--print", reviewInstruction(req),
-			"--output-format", "stream-json",
-			"--disable-slash-commands",
-			"--sandbox",
-			"--dangerously-skip-permissions",
-			"--add-dir", filepath.Dir(req.ContextPath),
-			"--model", req.Model,
-			"--effort", req.Reasoning,
-			"--print-timeout", formatPrintTimeout(printTimeoutFor(ctx)),
-		},
-		Dir: req.CheckoutPath,
+		Args: args,
+		Dir:  req.CheckoutPath,
 		ExtraEnv: append([]EnvAssignment{
 			{Name: "HOME", Value: runtime.Home},
 			{Name: "JETSKI_APP_DATA_DIR", Value: appData},

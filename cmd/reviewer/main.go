@@ -14,6 +14,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 )
 
 func main() {
@@ -24,6 +25,8 @@ func main() {
 	switch os.Args[1] {
 	case "demo-native":
 		os.Exit(runDemo(os.Args[2:]))
+	case "review-pr":
+		os.Exit(runReviewPR(os.Args[2:]))
 	case "review":
 		os.Exit(runReview(os.Args[2:]))
 	case "-h", "--help", "help":
@@ -39,6 +42,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
   reviewer demo-native [--providers <provider,...>]
   reviewer demo-native --short-timeout-provider <provider> --timeout <duration>
+  reviewer review-pr --repo <owner/name> --pr <number> --bucket <bucket> [--providers <provider,...>]
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
 `)
 }
@@ -102,6 +106,69 @@ func parseDemoOptions(args []string) (demo.Options, error) {
 		Providers:            selected,
 		ShortTimeoutProvider: *shortProvider,
 		Timeout:              *timeout,
+	}, nil
+}
+
+func runReviewPR(args []string) int {
+	opts, err := parseReviewPROptions(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	root, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	opts.RepoRoot = root
+	result, err := reviewpr.Run(ctx, opts, reviewpr.Env{})
+	if result.RunDir != "" && err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "run directory:", result.RunDir)
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return result.ExitCode()
+}
+
+func parseReviewPROptions(args []string) (reviewpr.Options, error) {
+	fs := flag.NewFlagSet("review-pr", flag.ContinueOnError)
+	repo := fs.String("repo", "", "GitHub repository as owner/name")
+	pr := fs.Int("pr", 0, "pull request number")
+	bucket := fs.String("bucket", "", "pre-provisioned development S3 bucket")
+	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
+	if err := fs.Parse(args); err != nil {
+		return reviewpr.Options{}, err
+	}
+	providersSet := false
+	fs.Visit(func(item *flag.Flag) {
+		if item.Name == "providers" {
+			providersSet = true
+		}
+	})
+	var selected []string
+	if providersSet {
+		selected = strings.Split(*providers, ",")
+	}
+	if strings.TrimSpace(*repo) == "" {
+		return reviewpr.Options{}, errors.New("--repo is required")
+	}
+	if *pr < 1 {
+		return reviewpr.Options{}, errors.New("--pr is required")
+	}
+	if strings.TrimSpace(*bucket) == "" {
+		return reviewpr.Options{}, errors.New("--bucket is required")
+	}
+	return reviewpr.Options{
+		Repository: *repo,
+		PullNumber: *pr,
+		Bucket:     *bucket,
+		Providers:  selected,
 	}, nil
 }
 

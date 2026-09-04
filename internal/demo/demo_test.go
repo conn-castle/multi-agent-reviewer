@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -223,83 +224,6 @@ func TestReadStatusErrorRejectsMalformedFile(t *testing.T) {
 	}
 }
 
-func TestProjectAntigravitySecretSkipsWhenScriptMissing(t *testing.T) {
-	path, cleanup, err := projectAntigravitySecret(context.Background(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if path != "" || cleanup != nil {
-		t.Fatal("missing projector script must not create a secret file")
-	}
-}
-
-func TestDockerRunArgsMountsAntigravitySecretOnlyWhenPresent(t *testing.T) {
-	base := dockerJob{
-		Provider:   reviewer.Codex,
-		Name:       "mar-native-test-codex",
-		Image:      imageName(reviewer.Codex),
-		Auth:       "/tmp/auth",
-		Checkout:   "/tmp/checkout",
-		ContextDir: "/tmp/context",
-		ContextRel: "pr.md",
-		OutputDir:  "/tmp/output",
-		OutputFile: "native-output",
-		Base:       "aaa",
-		Head:       "bbb",
-		Model:      "gpt-5.6-luna",
-		Reasoning:  "high",
-	}
-	codexArgs := strings.Join(dockerRunArgs(base), "\n")
-	if strings.Contains(codexArgs, "/antigravity-secret") {
-		t.Fatal("codex received an antigravity secret mount")
-	}
-
-	base.Provider = reviewer.Antigravity
-	base.Name = "mar-native-test-antigravity"
-	base.Image = imageName(reviewer.Antigravity)
-	base.Model = "gemini-3.8-flash-low"
-	without := strings.Join(dockerRunArgs(base), "\n")
-	if strings.Contains(without, "/antigravity-secret") {
-		t.Fatal("antigravity mounted a secret path when none was projected")
-	}
-	base.SecretFile = "/tmp/mar-agy-secret-test/secret"
-	with := strings.Join(dockerRunArgs(base), "\n")
-	if !strings.Contains(with, "/tmp/mar-agy-secret-test/secret:/antigravity-secret:ro") {
-		t.Fatalf("missing secret mount: %s", with)
-	}
-	if !strings.Contains(with, "ANTIGRAVITY_SECRET_FILE=/antigravity-secret") {
-		t.Fatal("missing projected secret path environment")
-	}
-	if strings.Contains(with, "/run/user/") || strings.Contains(with, "DBUS_SESSION_BUS_ADDRESS") {
-		t.Fatal("host session bus was exposed to the container")
-	}
-}
-
-func TestStopAndRemoveNamedContainer(t *testing.T) {
-	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker not available")
-	}
-	name := "mar-native-test-" + newRunID(time.Now())
-	cmd := exec.Command("docker", "run", "-d", "--init", "--name", name, "--read-only",
-		"debian:trixie-slim", "sh", "-c", `trap "" TERM; sleep 60`)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Skipf("could not start test container: %s", out)
-	}
-	t.Cleanup(func() { stopAndRemove(context.Background(), name) })
-	pids := containerHostPIDs(context.Background(), name)
-	if len(pids) == 0 {
-		t.Fatal("container host PIDs were not captured")
-	}
-	stopAndRemove(context.Background(), name)
-	if !containerAbsent(context.Background(), name) {
-		t.Fatal("container still present after stop/remove")
-	}
-	if !hostProcessesGone(pids) {
-		t.Fatalf("captured host PIDs still running: %v", pids)
-	}
-}
-
 func TestFinalizeProviderFailsOnMutatedCheckout(t *testing.T) {
 	root := repoRoot(t)
 	runDir := t.TempDir()
@@ -399,23 +323,6 @@ func TestRunReturnsWhenDockerBlocks(t *testing.T) {
 	}
 }
 
-func TestRunDockerJobReturnsWhenDockerBlocks(t *testing.T) {
-	t.Setenv("PATH", blockingDockerDir(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	_, err := runDockerJob(ctx, dockerJob{
-		Provider: reviewer.Codex,
-		Name:     "mar-native-test-block",
-	})
-	if elapsed := time.Since(started); elapsed > 8*time.Second {
-		t.Fatalf("runDockerJob blocked for %s", elapsed)
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err=%v", err)
-	}
-}
-
 func TestRunProviderClassifiesCancelledSecretProjection(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
@@ -428,7 +335,7 @@ func TestRunProviderClassifiesCancelledSecretProjection(t *testing.T) {
 	if err := os.WriteFile(script, []byte("import time\ntime.sleep(60)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, hostAuthDir(reviewer.Antigravity)), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, containerrun.AuthDir(reviewer.Antigravity)), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	runDir := t.TempDir()
@@ -463,6 +370,149 @@ func TestWriteManifestErrorFailsAttempt(t *testing.T) {
 	err := writeManifest(path, Manifest{Provider: reviewer.Codex, Outcome: "success"})
 	if err == nil {
 		t.Fatal("writeManifest must fail when the path is a directory")
+	}
+}
+
+func TestCancellationProofFailsOnInspectError(t *testing.T) {
+	mockDockerScript := `#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+  build)
+    exit 0
+    ;;
+  run)
+    echo "cancellation-test-container"
+    exit 0
+    ;;
+  wait)
+    exec sleep 60
+    ;;
+  inspect)
+    for arg in "$@"; do
+      if [ "$arg" = "{{.State.Pid}}" ]; then
+        echo "999999"
+        exit 0
+      fi
+    done
+    echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2
+    exit 1
+    ;;
+  top)
+    echo "PID"
+    echo "999999"
+    exit 0
+    ;;
+  stop|kill|rm)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker")
+	if err := os.WriteFile(path, []byte(mockDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	result, err := Run(ctx, Options{
+		RepoRoot:             repoRoot(t),
+		ShortTimeoutProvider: reviewer.Codex,
+		Timeout:              100 * time.Millisecond,
+	})
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if !result.Failed {
+		t.Fatal("expected cancellation proof to fail on Docker inspect error")
+	}
+	if result.ShortProof == nil {
+		t.Fatal("expected ShortProof to be populated")
+	}
+	if result.ShortProof.ContainerAbsent {
+		t.Fatal("expected ContainerAbsent to be false on inspect error")
+	}
+	if err == nil || !strings.Contains(err.Error(), "cancellation proof failed") {
+		t.Fatalf("expected cancellation proof failure error, got: %v", err)
+	}
+}
+
+func TestCancellationProofSucceedsOnExplicitAbsent(t *testing.T) {
+	mockDockerScript := `#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+  build)
+    exit 0
+    ;;
+  run)
+    echo "cancellation-test-container"
+    exit 0
+    ;;
+  wait)
+    exec sleep 60
+    ;;
+  inspect)
+    for arg in "$@"; do
+      if [ "$arg" = "{{.State.Pid}}" ]; then
+        echo "999999"
+        exit 0
+      fi
+    done
+    echo "Error: No such container: cancellation-test-container" >&2
+    exit 1
+    ;;
+  top)
+    echo "PID"
+    echo "999999"
+    exit 0
+    ;;
+  stop|kill|rm)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker")
+	if err := os.WriteFile(path, []byte(mockDockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	result, err := Run(ctx, Options{
+		RepoRoot:             repoRoot(t),
+		ShortTimeoutProvider: reviewer.Codex,
+		Timeout:              100 * time.Millisecond,
+	})
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if result.Failed {
+		t.Fatalf("expected cancellation proof to succeed, got failed with err: %v", err)
+	}
+	if result.ShortProof == nil {
+		t.Fatal("expected ShortProof to be populated")
+	}
+	if !result.ShortProof.ContainerAbsent {
+		t.Fatal("expected ContainerAbsent to be true when container is absent")
+	}
+	if !result.ShortProof.HostProcessesGone {
+		t.Fatal("expected HostProcessesGone to be true")
+	}
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

@@ -97,3 +97,26 @@ func reviewInstruction(req ReviewRequest) string {
 		" in this repository. Read the pull-request context at " + req.ContextPath +
 		". Use the repository and that context only. Make no file changes and do not publish a review. Return concrete review findings."
 }
+
+func extraReadDirs(contextPath string) []string {
+	dir := filepath.Clean(filepath.Dir(contextPath))
+	var dirs []string
+	if filepath.Base(contextPath) == "README.md" && filepath.Base(dir) == "context" {
+		root := filepath.Clean(filepath.Dir(dir))
+		if root != "" && root != "." && root != string(os.PathSeparator) && root != dir {
+			dirs = append(dirs, root)
+		}
+	}
+	if dir != "" && dir != "." && dir != string(os.PathSeparator) {
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
+func addDirArgs(contextPath string) []string {
+	var args []string
+	for _, dir := range extraReadDirs(contextPath) {
+		args = append(args, "--add-dir", dir)
+	}
+	return args
+}

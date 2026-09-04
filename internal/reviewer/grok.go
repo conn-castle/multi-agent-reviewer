@@ -23,6 +23,10 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err != nil {
 		return err
 	}
+	// Grok's internal Linux sandbox requires namespace privileges intentionally
+	// absent from the provider container. The hardened container is the sandbox:
+	// it has a read-only root, dropped capabilities, explicit mounts, and a
+	// trusted-host checkout-integrity check after the process exits.
 	spec := ProcessSpec{
 		Path: binary,
 		Args: []string{
@@ -30,7 +34,6 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			"--output-format", "json",
 			"--model", req.Model,
 			"--reasoning-effort", req.Reasoning,
-			"--sandbox", "read-only",
 		},
 		Dir: req.CheckoutPath,
 		ExtraEnv: append([]EnvAssignment{

@@ -2,7 +2,6 @@ package reviewer
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 )
 
@@ -24,22 +23,23 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err != nil {
 		return err
 	}
+	args := []string{
+		"--print", "/review\n\n" + reviewInstruction(req),
+		"--output-format", "json",
+		"--permission-mode", "plan",
+		"--permission-prompts", "none",
+		"--no-session-persistence",
+		"--model", req.Model,
+		"--effort", req.Reasoning,
+		"--safe-mode",
+		"--mcp-config", `{"mcpServers":{}}`,
+		"--strict-mcp-config",
+	}
+	args = append(args, addDirArgs(req.ContextPath)...)
 	spec := ProcessSpec{
 		Path: binary,
-		Args: []string{
-			"--print", "/review\n\n" + reviewInstruction(req),
-			"--output-format", "json",
-			"--permission-mode", "plan",
-			"--permission-prompts", "none",
-			"--no-session-persistence",
-			"--model", req.Model,
-			"--effort", req.Reasoning,
-			"--safe-mode",
-			"--mcp-config", `{"mcpServers":{}}`,
-			"--strict-mcp-config",
-			"--add-dir", filepath.Dir(req.ContextPath),
-		},
-		Dir: req.CheckoutPath,
+		Args: args,
+		Dir:  req.CheckoutPath,
 		ExtraEnv: append([]EnvAssignment{
 			{Name: "HOME", Value: runtime.Home},
 			{Name: "CLAUDE_CONFIG_DIR", Value: runtime.Auth},

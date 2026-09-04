@@ -1,0 +1,279 @@
+package prepare
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	gitlinkMode           = "160000"
+	lfsPointerObjectLimit = 1024
+	configReadLimit       = 1 << 16
+)
+
+func materializeCheckout(ctx context.Context, deps Deps, hub githubCLI, req Request, resolved *resolvedPR, dest string) error {
+	if _, err := deps.git(ctx, dest, "init", "--quiet", "--initial-branch=main"); err != nil {
+		return fmt.Errorf("git checkout could not be initialized")
+	}
+	url := deps.RemoteURL(req.Owner, req.Name)
+	refspecs := []string{
+		fmt.Sprintf("+refs/pull/%d/head:refs/mar/head", req.PullNumber),
+		"+" + resolved.BaseCommit + ":refs/mar/base",
+	}
+	if err := deps.gitFetch(ctx, dest, url, refspecs); err != nil {
+		return err
+	}
+	headType, err := deps.git(ctx, dest, "cat-file", "-t", "--end-of-options", resolved.HeadCommit)
+	if err != nil || headType != "commit" {
+		return fmt.Errorf("reviewed head commit is not present in the checkout")
+	}
+	baseType, err := deps.git(ctx, dest, "cat-file", "-t", "--end-of-options", resolved.BaseCommit)
+	if err != nil || baseType != "commit" {
+		return fmt.Errorf("reviewed base commit is not present in the checkout")
+	}
+	headAtRef, err := deps.git(ctx, dest, "rev-parse", "--verify", "--end-of-options", "refs/mar/head^{commit}")
+	if err != nil || lowerHex(headAtRef) != resolved.HeadCommit {
+		return fmt.Errorf("pull ref does not match the reviewed head commit")
+	}
+	mergeBase, err := deps.git(ctx, dest, "merge-base", "--end-of-options", resolved.BaseCommit, resolved.HeadCommit)
+	if err != nil || !validCommit(lowerHex(mergeBase)) {
+		return fmt.Errorf("exact local merge-base could not be verified")
+	}
+	resolved.MergeBase = lowerHex(mergeBase)
+	if _, err := deps.git(ctx, dest, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", "--detach", "--no-recurse-submodules", "--end-of-options", resolved.HeadCommit); err != nil {
+		return fmt.Errorf("reviewed head could not be checked out")
+	}
+	if err := rejectUnsupportedFeatures(ctx, deps, dest, resolved.HeadCommit, resolved.BaseCommit); err != nil {
+		return err
+	}
+	if err := sanitizeGitDir(dest); err != nil {
+		return err
+	}
+	if err := verifyPinnedClean(ctx, deps, dest, resolved.HeadCommit); err != nil {
+		return err
+	}
+	_ = hub
+	return nil
+}
+
+func rejectUnsupportedFeatures(ctx context.Context, deps Deps, dir, head, base string) error {
+	for _, rev := range []string{head, base} {
+		if err := rejectGitlinks(ctx, deps, dir, rev); err != nil {
+			return err
+		}
+		if err := rejectLFSPointers(ctx, deps, dir, rev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rejectGitlinks(ctx context.Context, deps Deps, dir, rev string) error {
+	out, err := deps.git(ctx, dir, "ls-tree", "-r", "--full-tree", "--end-of-options", rev)
+	if err != nil {
+		return fmt.Errorf("checkout tree could not be listed")
+	}
+	scanner := bufio.NewScanner(strings.NewReader(out))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, gitlinkMode+" ") {
+			return fmt.Errorf("git submodules are not supported")
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("checkout tree could not be listed")
+	}
+	return nil
+}
+
+func rejectLFSPointers(ctx context.Context, deps Deps, dir, rev string) error {
+	out, err := deps.Run(ctx, "git", []string{"grep", "-z", "--name-only", "-I", "-e", `^version https://git-lfs\.github\.com/spec/v1$`, rev, "--"}, RunOpts{Dir: dir, Env: gitEnv()})
+	if err != nil {
+		var ce *CommandError
+		if errors.As(err, &ce) && ce.ExitCode == 1 {
+			return nil
+		}
+		return fmt.Errorf("git LFS pointers could not be inspected")
+	}
+	paths := bytes.Split(bytes.TrimRight(out, "\x00"), []byte{0})
+	for _, raw := range paths {
+		path := string(raw)
+		if path == "" {
+			continue
+		}
+		blob, err := deps.git(ctx, dir, "cat-file", "blob", "--end-of-options", rev+":"+path)
+		if err != nil {
+			return fmt.Errorf("git LFS pointers could not be inspected")
+		}
+		if isLFSPointer([]byte(blob)) {
+			return fmt.Errorf("unresolved Git LFS pointers are not supported")
+		}
+	}
+	return nil
+}
+
+func isLFSPointer(blob []byte) bool {
+	if len(blob) > lfsPointerObjectLimit {
+		return false
+	}
+	lines := bytes.Split(blob, []byte{'\n'})
+	if len(lines) != 4 ||
+		!bytes.Equal(lines[0], []byte("version https://git-lfs.github.com/spec/v1")) ||
+		!bytes.HasPrefix(lines[1], []byte("oid sha256:")) || len(lines[1]) != len("oid sha256:")+64 ||
+		!bytes.HasPrefix(lines[2], []byte("size ")) || len(lines[2]) == len("size ") || len(lines[3]) != 0 {
+		return false
+	}
+	for _, hex := range lines[1][len("oid sha256:"):] {
+		if !(hex >= '0' && hex <= '9' || hex >= 'a' && hex <= 'f') {
+			return false
+		}
+	}
+	for _, digit := range lines[2][len("size "):] {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseInt(string(lines[2][len("size "):]), 10, 64)
+	return err == nil
+}
+
+func verifyPinnedClean(ctx context.Context, deps Deps, dir, head string) error {
+	got, err := deps.git(ctx, dir, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil || lowerHex(got) != head {
+		return fmt.Errorf("checkout HEAD is not pinned to the reviewed head commit")
+	}
+	status, err := deps.git(ctx, dir, "status", "--porcelain", "--untracked-files=all", "--ignored")
+	if err != nil || strings.TrimSpace(status) != "" {
+		return fmt.Errorf("checkout is not clean")
+	}
+	if err := scanGitControl(dir); err != nil {
+		return err
+	}
+	return nil
+}
+
+func sanitizeGitDir(dir string) error {
+	gitDir := filepath.Join(dir, ".git")
+	for _, name := range []string{"FETCH_HEAD", "ORIG_HEAD", "config"} {
+		_ = os.Remove(filepath.Join(gitDir, name))
+	}
+	_ = os.RemoveAll(filepath.Join(gitDir, "logs"))
+	_ = os.RemoveAll(filepath.Join(gitDir, "hooks"))
+	_ = os.RemoveAll(filepath.Join(gitDir, "refs", "remotes"))
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"), 0o644); err != nil {
+		return fmt.Errorf("Git configuration could not be rewritten")
+	}
+	if _, err := os.Lstat(filepath.Join(gitDir, "objects", "info", "alternates")); err == nil {
+		return fmt.Errorf("checkout contains Git object alternates")
+	}
+	return nil
+}
+
+func scanGitControl(dir string) error {
+	gitDir := filepath.Join(dir, ".git")
+	return filepath.Walk(gitDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return fmt.Errorf("Git control data could not be inspected")
+		}
+		rel, relErr := filepath.Rel(gitDir, path)
+		if relErr != nil {
+			return fmt.Errorf("Git control data could not be inspected")
+		}
+		rel = filepath.ToSlash(rel)
+		if info.IsDir() {
+			if rel == "objects" {
+				return nil
+			}
+			if strings.HasPrefix(rel, "objects/") && rel != "objects/info" && !strings.HasPrefix(rel, "objects/info/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// The binary index contains tracked path names, hashes, and stat data,
+		// not Git configuration or authentication material. Scanning it as text
+		// creates false positives when legitimate paths independently contain
+		// words such as "credential" and "helper".
+		if rel == "index" {
+			return nil
+		}
+		if strings.HasPrefix(rel, "objects/") && !strings.HasPrefix(rel, "objects/info/") {
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return fmt.Errorf("Git control data could not be inspected")
+			}
+			if looksLikeCredential(target) {
+				return fmt.Errorf("checkout Git control data contains credentials")
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		raw, err := readBoundedFile(path, configReadLimit)
+		if err != nil {
+			return fmt.Errorf("Git control data could not be inspected")
+		}
+		if looksLikeCredential(string(raw)) {
+			return fmt.Errorf("checkout Git control data contains credentials")
+		}
+		return nil
+	})
+}
+
+func looksLikeCredential(text string) bool {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "credential") && strings.Contains(lower, "helper") {
+		return true
+	}
+	if strings.Contains(lower, "extraheader") || strings.Contains(lower, "extra header") {
+		return true
+	}
+	if strings.Contains(lower, "insteadof") {
+		return true
+	}
+	if strings.Contains(lower, "x-access-token") || strings.Contains(lower, "x-oauth-basic") {
+		return true
+	}
+	if strings.Contains(text, "ghp_") || strings.Contains(text, "gho_") || strings.Contains(text, "github_pat_") {
+		return true
+	}
+	if strings.Contains(text, "AKIA") || strings.Contains(lower, "aws_secret_access_key") {
+		return true
+	}
+	if strings.Contains(text, "://") && strings.Contains(text, "@") && (strings.Contains(lower, "github") || strings.Contains(lower, "http")) {
+		// token-bearing URL: scheme://user:pass@host
+		if at := strings.Index(text, "://"); at >= 0 {
+			rest := text[at+3:]
+			if colon := strings.Index(rest, ":"); colon >= 0 {
+				if at2 := strings.Index(rest, "@"); at2 > colon {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func readBoundedFile(path string, limit int64) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(raw)) > limit {
+		return nil, fmt.Errorf("bounded read failed")
+	}
+	return raw, nil
+}

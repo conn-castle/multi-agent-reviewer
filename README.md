@@ -7,10 +7,11 @@ and xAI agents using the user's existing agent subscriptions. It brings those
 reviews into one workflow so developers get multiple perspectives without
 paying for a separate subscription to another review service.
 
-The first implementation increment is available locally: four native reviewers
-run concurrently against a purpose-built fixture repository and retain their
-exact native output. Normalization, S3, PostgreSQL, GitHub publication, and AWS
-infrastructure are not implemented yet.
+The current local increment prepares one real GitHub pull request into an
+immutable, checksummed S3 snapshot and runs the four native reviewers against
+identical verified copies of that input. Normalization, PostgreSQL, GitHub
+publication, and AWS infrastructure definition are not implemented yet. The
+fixture-based `demo-native` command remains available as a cheap diagnostic.
 
 ## Product Principles
 
@@ -34,7 +35,7 @@ The current `Reviewer` interface fits four subscription-backed adapters:
 - Grok (xAI)
 
 Each adapter writes that provider's exact native review body. Reviewers receive
-the same fixture checkout and PR context; they do not receive GitHub, AWS,
+the same exact checkout and PR context; they do not receive GitHub, AWS,
 database, sibling, or metered API-key credentials.
 
 ### Local development models
@@ -53,7 +54,27 @@ stages. The initial local normalizer will therefore use Codex with
 `gpt-5.6-luna` and `low` reasoning. Targeted compatibility or quality tests may
 override a selection explicitly; production model policy is a separate concern.
 
-## Demo
+## Review a GitHub pull request
+
+From the repository root, with Docker, `gh` authentication, an AWS Region, and
+a pre-provisioned development S3 bucket:
+
+```bash
+go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-bucket
+```
+
+The command validates GitHub authentication, the AWS Region, and bucket access
+before creating a run. It then prepares one credential-free snapshot, uploads
+it immutably to `runs/{run_id}/...` (writing `run-manifest.json` last), and
+gives every selected provider its own verified S3 download of that same input.
+Use `--providers codex,grok` to run a subset. Do not use a pull request in this
+repository as the example; choose an external test PR.
+
+The command prints the run ID, S3 prefix, local run directory, and every
+provider outcome. It returns nonzero when preparation, S3 handoff, or the
+selected-provider aggregate fails.
+
+## Native fixture demo
 
 From the repository root, with Docker available and gitignored workspace auth
 state in `.codex`, `.claude-config`, `.agy`, and `.grok-config`:
@@ -79,9 +100,9 @@ To run only currently available providers during development:
 go run ./cmd/reviewer demo-native --providers codex,antigravity,grok
 ```
 
-The live demo uses subscription authentication only. It never passes metered
-provider API keys, GitHub tokens, AWS credentials, or database credentials into
-a reviewer process.
+`review-pr` and `demo-native` use subscription authentication only. They never
+pass metered provider API keys, GitHub tokens, AWS credentials, or database
+credentials into a reviewer process.
 
 Antigravity's host login stores its subscription token in the Linux Secret
 Service (service `gemini`, username `antigravity`). The demo projects that

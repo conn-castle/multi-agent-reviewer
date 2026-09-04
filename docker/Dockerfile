@@ -4,7 +4,7 @@
 
 FROM --platform=linux/amd64 golang:1.26-bookworm AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /out/reviewer ./cmd/reviewer
@@ -14,7 +14,7 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
- && install -d -m 0755 /opt/providers /runtime /checkout /context /output \
+ && install -d -m 0755 /opt/providers /runtime /checkout /context /input /output \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 WORKDIR /checkout

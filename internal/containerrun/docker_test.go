@@ -1,0 +1,235 @@
+package containerrun
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+func TestProjectAntigravitySecretSkipsWhenScriptMissing(t *testing.T) {
+	path, cleanup, err := ProjectAntigravitySecret(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "" || cleanup != nil {
+		t.Fatal("missing projector script must not create a secret file")
+	}
+}
+
+func TestRunArgsMountsAntigravitySecretOnlyWhenPresent(t *testing.T) {
+	base := Job{
+		Provider:   reviewer.Codex,
+		Name:       "mar-native-test-codex",
+		Image:      ImageName(reviewer.Codex),
+		Auth:       "/tmp/auth",
+		Checkout:   "/tmp/checkout",
+		ContextDir: "/tmp/context",
+		ContextRel: "pr.md",
+		OutputDir:  "/tmp/output",
+		OutputFile: "native-output",
+		Base:       "aaa",
+		Head:       "bbb",
+		Model:      "gpt-5.6-luna",
+		Reasoning:  "high",
+	}
+	codexArgs := strings.Join(RunArgs(base), "\n")
+	if strings.Contains(codexArgs, "/antigravity-secret") {
+		t.Fatal("codex received an antigravity secret mount")
+	}
+
+	base.Provider = reviewer.Antigravity
+	base.Name = "mar-native-test-antigravity"
+	base.Image = ImageName(reviewer.Antigravity)
+	base.Model = "gemini-3.8-flash-low"
+	without := strings.Join(RunArgs(base), "\n")
+	if strings.Contains(without, "/antigravity-secret") {
+		t.Fatal("antigravity mounted a secret path when none was projected")
+	}
+	base.SecretFile = "/tmp/mar-agy-secret-test/secret"
+	with := strings.Join(RunArgs(base), "\n")
+	if !strings.Contains(with, "/tmp/mar-agy-secret-test/secret:/antigravity-secret:ro") {
+		t.Fatalf("missing secret mount: %s", with)
+	}
+	if !strings.Contains(with, "ANTIGRAVITY_SECRET_FILE=/antigravity-secret") {
+		t.Fatal("missing projected secret path environment")
+	}
+	if strings.Contains(with, "/run/user/") || strings.Contains(with, "DBUS_SESSION_BUS_ADDRESS") {
+		t.Fatal("host session bus was exposed to the container")
+	}
+}
+
+func TestStopAndRemoveNamedContainer(t *testing.T) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not available")
+	}
+	name := "mar-native-test-" + time.Now().UTC().Format("150405") + "xx"
+	startCtx, cancelStart := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelStart()
+	cmd := exec.CommandContext(startCtx, "docker", "run", "-d", "--init", "--name", name, "--read-only",
+		"debian:trixie-slim", "sh", "-c", `trap "" TERM; sleep 60`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Skipf("could not start test container: %s", out)
+	}
+	t.Cleanup(func() { StopAndRemove(context.Background(), name) })
+	pids := ContainerHostPIDs(context.Background(), name)
+	if len(pids) == 0 {
+		t.Fatal("container host PIDs were not captured")
+	}
+	absentBefore, err := ContainerAbsent(context.Background(), name)
+	if err != nil {
+		t.Fatalf("ContainerAbsent before stop error: %v", err)
+	}
+	if absentBefore {
+		t.Fatal("running container was reported absent")
+	}
+	StopAndRemove(context.Background(), name)
+	absentAfter, err := ContainerAbsent(context.Background(), name)
+	if err != nil {
+		t.Fatalf("ContainerAbsent after stop error: %v", err)
+	}
+	if !absentAfter {
+		t.Fatal("container still present after stop/remove")
+	}
+	if !HostProcessesGone(pids) {
+		t.Fatalf("captured host PIDs still running: %v", pids)
+	}
+}
+
+func TestContainerAbsentDistinguishesExplicitNotFound(t *testing.T) {
+	tests := []struct {
+		name       string
+		script     string
+		container  string
+		timeout    time.Duration
+		wantAbsent bool
+		wantErrSub string
+		wantCtxErr error
+	}{
+		{
+			name:       "container present",
+			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo '[{\"Id\":\"test\"}]'\n  exit 0\nfi\nexit 1\n",
+			container:  "running-container",
+			wantAbsent: false,
+		},
+		{
+			name:       "explicit no such container",
+			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"Error: No such container: $2\" >&2\n  exit 1\nfi\nexit 1\n",
+			container:  "absent-container",
+			wantAbsent: true,
+		},
+		{
+			name:       "explicit no such object",
+			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"[]\"\n  echo \"error: no such object: $2\" >&2\n  exit 1\nfi\nexit 1\n",
+			container:  "absent-object",
+			wantAbsent: true,
+		},
+		{
+			name:       "daemon connection error",
+			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\" >&2\n  exit 1\nfi\nexit 1\n",
+			container:  "any-container",
+			wantAbsent: false,
+			wantErrSub: "Cannot connect to the Docker daemon",
+		},
+		{
+			name:       "transport connection error",
+			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"error during connect: Get http://docker:2375: dial tcp: connection refused\" >&2\n  exit 1\nfi\nexit 1\n",
+			container:  "any-container",
+			wantAbsent: false,
+			wantErrSub: "connection refused",
+		},
+		{
+			name:       "unrecognized exit error",
+			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"generic failure\" >&2\n  exit 1\nfi\nexit 1\n",
+			container:  "any-container",
+			wantAbsent: false,
+			wantErrSub: "generic failure",
+		},
+		{
+			name:       "proof context timeout",
+			script:     "#!/bin/sh\nexec sleep 60\n",
+			container:  "any-container",
+			timeout:    50 * time.Millisecond,
+			wantAbsent: false,
+			wantCtxErr: context.DeadlineExceeded,
+		},
+		{
+			name:       "empty container name",
+			container:  "",
+			wantAbsent: false,
+			wantErrSub: "container name is empty",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.script != "" {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "docker")
+				if err := os.WriteFile(path, []byte(tt.script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
+			ctx := context.Background()
+			if tt.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tt.timeout)
+				defer cancel()
+			}
+			absent, err := ContainerAbsent(ctx, tt.container)
+			if tt.wantAbsent != absent {
+				t.Fatalf("ContainerAbsent=%t, want %t (err=%v)", absent, tt.wantAbsent, err)
+			}
+			if tt.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErrSub) {
+					t.Fatalf("expected error containing %q, got %v", tt.wantErrSub, err)
+				}
+			} else if tt.wantCtxErr != nil {
+				if !errors.Is(err, tt.wantCtxErr) {
+					t.Fatalf("expected ctx error %v, got %v", tt.wantCtxErr, err)
+				}
+			} else if tt.wantAbsent {
+				if err != nil {
+					t.Fatalf("expected nil error on absent container, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("expected nil error on present container, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRunReturnsWhenDockerBlocks(t *testing.T) {
+	t.Setenv("PATH", blockingDockerDir(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := Run(ctx, Job{
+		Provider: reviewer.Codex,
+		Name:     "mar-native-test-block",
+	})
+	if elapsed := time.Since(started); elapsed > 8*time.Second {
+		t.Fatalf("Run blocked for %s", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func blockingDockerDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := dir + "/docker"
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}

@@ -1,4 +1,4 @@
-package demo
+package containerrun
 
 import (
 	"context"
@@ -9,11 +9,11 @@ import (
 	"time"
 )
 
-// projectAntigravitySecret copies the already-authorized Linux Secret Service
+// ProjectAntigravitySecret copies the already-authorized Linux Secret Service
 // item (service=gemini, username=antigravity) into a temporary file. The file
-// is never placed under a retained demo run directory. Returns an empty path
-// when the item cannot be projected.
-func projectAntigravitySecret(ctx context.Context, repoRoot string) (string, func(), error) {
+// is never placed under a retained run directory. Returns an empty path when
+// the item cannot be projected.
+func ProjectAntigravitySecret(ctx context.Context, repoRoot string) (string, func(), error) {
 	script := filepath.Join(repoRoot, "docker", "antigravity-project-secret.py")
 	if _, err := os.Stat(script); err != nil {
 		return "", nil, nil

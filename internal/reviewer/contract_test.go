@@ -283,9 +283,11 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 				if got := argValue(runner.spec.Args, "--permission-mode"); got != "" {
 					t.Fatalf("grok permission-mode=%q", got)
 				}
-				if got := argValue(runner.spec.Args, "--sandbox"); got != "read-only" {
-					t.Fatalf("grok sandbox=%q", got)
+				if got := argValue(runner.spec.Args, "--sandbox"); got != "" {
+					t.Fatalf("grok nested sandbox=%q", got)
 				}
+			} else if !containsArg(runner.spec.Args, "--add-dir") {
+				t.Fatalf("%s missing --add-dir in %v", test.provider, runner.spec.Args)
 			}
 		})
 	}
@@ -554,6 +556,25 @@ func TestMissingAuthSourceIsAuthenticationRequired(t *testing.T) {
 	err := adapter.Review(context.Background(), req)
 	if Classify(err) != AuthenticationRequired {
 		t.Fatalf("class=%s err=%v", Classify(err), err)
+	}
+}
+
+func TestClassifyProcessFailureMakesAuthAndSandboxFailuresActionable(t *testing.T) {
+	tests := []struct {
+		name   string
+		stderr string
+		want   Classification
+	}{
+		{name: "signed out", stderr: "Error: Not signed in.", want: AuthenticationRequired},
+		{name: "sandbox unavailable", stderr: "this sandbox could not enforce its deny list: bwrap exec failed", want: LaunchFailed},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, _, terminal := classifyProcessFailure(Grok, ProcessResult{ExitCode: 1, Stderr: []byte(test.stderr)})
+			if !terminal || got != test.want {
+				t.Fatalf("class=%s terminal=%v, want %s/true", got, terminal, test.want)
+			}
+		})
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -35,6 +36,25 @@ func TestParseDemoOptionsRejectsConflictingModes(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("explicit provider selection was combined with short-timeout mode")
+	}
+}
+
+func TestParseReviewPROptionsRequiresRepoPRBucket(t *testing.T) {
+	if _, err := parseReviewPROptions(nil); err == nil {
+		t.Fatal("missing flags were accepted")
+	}
+	if _, err := parseReviewPROptions([]string{"--repo", "acme/widget", "--pr", "1"}); err == nil {
+		t.Fatal("missing bucket was accepted")
+	}
+	got, err := parseReviewPROptions([]string{"--repo", "acme/widget", "--pr", "12", "--bucket", "mar-dev", "--providers", "codex,grok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Repository != "acme/widget" || got.PullNumber != 12 || got.Bucket != "mar-dev" {
+		t.Fatalf("%+v", got)
+	}
+	if strings.Join(got.Providers, ",") != "codex,grok" {
+		t.Fatalf("providers=%v", got.Providers)
 	}
 }
 

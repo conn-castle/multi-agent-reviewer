@@ -1,23 +1,23 @@
-package demo
+package containerrun
 
 import "github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 
-// DefaultSelection is one confirmed native model/reasoning pair.
-type DefaultSelection struct {
+// Selection is one confirmed native model/reasoning pair.
+type Selection struct {
 	Model     string
 	Reasoning string
 }
 
-// Defaults are the four confirmed demo selections. They are recorded in every
-// run manifest.
-var Defaults = map[string]DefaultSelection{
+// Defaults are the four confirmed local selections.
+var Defaults = map[string]Selection{
 	reviewer.Codex:       {Model: "gpt-5.6-luna", Reasoning: "low"},
 	reviewer.Claude:      {Model: "sonnet", Reasoning: "low"},
 	reviewer.Antigravity: {Model: "gemini-3.8-flash-low", Reasoning: "low"},
 	reviewer.Grok:        {Model: "grok-4.6", Reasoning: "low"},
 }
 
-func hostAuthDir(provider string) string {
+// AuthDir is the gitignored host auth directory for a provider.
+func AuthDir(provider string) string {
 	switch provider {
 	case reviewer.Codex:
 		return ".codex"
@@ -32,10 +32,12 @@ func hostAuthDir(provider string) string {
 	}
 }
 
-func imageName(provider string) string {
+// ImageName is the local image tag for a provider.
+func ImageName(provider string) string {
 	return "multi-agent-reviewer-" + provider + ":pr1"
 }
 
-func containerName(runID, provider string) string {
-	return "mar-native-" + runID + "-" + provider
+// ContainerName is the Docker name for one provider job.
+func ContainerName(kind, runID, provider string) string {
+	return "mar-" + kind + "-" + runID + "-" + provider
 }
