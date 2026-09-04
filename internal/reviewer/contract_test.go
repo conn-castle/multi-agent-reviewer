@@ -1,0 +1,590 @@
+package reviewer
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func buildFakeCLI(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "fakecli")
+	cmd := exec.Command("go", "build", "-o", bin, "./testdata/fakecli")
+	cmd.Dir = packageDir(t)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build fakecli: %v\n%s", err, out)
+	}
+	return bin
+}
+
+func packageDir(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wd
+}
+
+func testRequest(t *testing.T) (ReviewRequest, string) {
+	t.Helper()
+	root := t.TempDir()
+	checkout := filepath.Join(root, "checkout")
+	head := initGitCheckout(t, checkout)
+	contextPath := filepath.Join(root, "context.md")
+	if err := os.WriteFile(contextPath, []byte("review this change"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(root, "native-output")
+	return ReviewRequest{
+		CheckoutPath: checkout,
+		ContextPath:  contextPath,
+		BaseCommit:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		HeadCommit:   head,
+		OutputPath:   output,
+		Model:        "test-model",
+		Reasoning:    "high",
+	}, root
+}
+
+func initGitCheckout(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README"), []byte("checkout\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.test",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.test",
+			"GIT_AUTHOR_DATE=2026-01-15T12:00:00Z",
+			"GIT_COMMITTER_DATE=2026-01-15T12:00:00Z",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-b", "main")
+	run("add", "-A")
+	run("commit", "--no-gpg-sign", "-m", "test")
+	return run("rev-parse", "HEAD")
+}
+
+func testAdapter(t *testing.T, provider string, cfg Config) Reviewer {
+	t.Helper()
+	reviewer, err := Lookup(provider, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reviewer
+}
+
+func TestMapWiresFourProviders(t *testing.T) {
+	t.Parallel()
+	got := Map(Config{})
+	for _, id := range IDs {
+		if _, ok := got[id]; !ok {
+			t.Fatalf("missing provider %s", id)
+		}
+	}
+	if len(got) != 4 {
+		t.Fatalf("len=%d", len(got))
+	}
+}
+
+func TestCodexPromotesLastMessageFromRuntime(t *testing.T) {
+	req, root := testRequest(t)
+	runtime := filepath.Join(root, "runtime")
+	auth := filepath.Join(root, "auth")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingRunner{body: []byte("codex native review from runtime")}
+	adapter := testAdapter(t, Codex, Config{
+		Binary:     "/bin/true",
+		AuthSource: auth,
+		Runtime:    runtime,
+		Runner:     runner,
+	})
+	if err := adapter.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(runner.spec.Args, " "), filepath.Join(runtime, "work", "last-message")) {
+		t.Fatalf("last-message path = %v", runner.spec.Args)
+	}
+	if strings.Contains(strings.Join(runner.spec.Args, " "), req.OutputPath) {
+		t.Fatal("codex wrote last-message onto the retained output path")
+	}
+	instruction := "developer_instructions=" + tomlQuoted(reviewInstruction(req))
+	if !containsArg(runner.spec.Args, instruction) {
+		t.Fatalf("codex review instruction missing from %v", runner.spec.Args)
+	}
+	reviewAt := argIndex(runner.spec.Args, "review")
+	if reviewAt < 0 || len(runner.spec.Args) != reviewAt+3 || runner.spec.Args[reviewAt+1] != "--base" || runner.spec.Args[reviewAt+2] != req.BaseCommit {
+		t.Fatalf("codex native review arguments = %v", runner.spec.Args[reviewAt:])
+	}
+	body, err := os.ReadFile(req.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "codex native review from runtime" {
+		t.Fatalf("body=%q", body)
+	}
+	if _, err := os.Stat(filepath.Join(runtime, "work", "last-message")); !os.IsNotExist(err) {
+		t.Fatal("ephemeral last-message was not removed after promotion")
+	}
+}
+
+func containsArg(args []string, expected string) bool {
+	for _, arg := range args {
+		if arg == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func argIndex(args []string, expected string) int {
+	for i, arg := range args {
+		if arg == expected {
+			return i
+		}
+	}
+	return -1
+}
+
+func argValue(args []string, name string) string {
+	for i, arg := range args {
+		if arg == name && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+type recordingRunner struct {
+	spec ProcessSpec
+	body []byte
+}
+
+func (r *recordingRunner) Run(_ context.Context, spec ProcessSpec) (ProcessResult, error) {
+	r.spec = spec
+	path := ""
+	for i, arg := range spec.Args {
+		if arg == "--output-last-message" && i+1 < len(spec.Args) {
+			path = spec.Args[i+1]
+		}
+	}
+	if path == "" {
+		return ProcessResult{}, classified(Codex, "test", LaunchFailed, "missing last-message path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return ProcessResult{}, err
+	}
+	if err := os.WriteFile(path, r.body, 0o600); err != nil {
+		return ProcessResult{}, err
+	}
+	return ProcessResult{}, nil
+}
+
+func TestAdaptersExtractNativeBodies(t *testing.T) {
+	bin := buildFakeCLI(t)
+	for _, provider := range IDs {
+		provider := provider
+		t.Run(provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, provider, Config{
+				Binary:     bin,
+				AuthSource: filepath.Join(root, "auth"),
+				Runtime:    filepath.Join(root, "runtime"),
+				Runner:     injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "success"}}},
+			})
+			if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := adapter.Review(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			body, err := os.ReadFile(req.OutputPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(body), "native review") {
+				t.Fatalf("body=%q", body)
+			}
+		})
+	}
+}
+
+func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
+	tests := []struct {
+		provider      string
+		stdout        string
+		promptFlag    string
+		reasoningFlag string
+	}{
+		{Claude, `{"type":"result","subtype":"success","is_error":false,"result":"native review"}`, "--print", "--effort"},
+		{Antigravity, `{"event":"result","result":{"status":"SUCCESS","response":"native review"}}`, "--print", "--effort"},
+		{Grok, `{"stopReason":"end_turn","text":"native review"}`, "--single", "--reasoning-effort"},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			req.Model = "provider-model"
+			req.Reasoning = "low"
+			auth := filepath.Join(root, "auth")
+			if err := os.Mkdir(auth, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			runner := &captureRunner{stdout: []byte(test.stdout)}
+			adapter := testAdapter(t, test.provider, Config{
+				Binary:     "/bin/true",
+				AuthSource: auth,
+				Runtime:    filepath.Join(root, "runtime"),
+				Runner:     runner,
+			})
+			if err := adapter.Review(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			prompt := argValue(runner.spec.Args, test.promptFlag)
+			if !strings.Contains(prompt, req.ContextPath) || !strings.Contains(prompt, req.BaseCommit+"..."+req.HeadCommit) {
+				t.Fatalf("%s review prompt=%q", test.provider, prompt)
+			}
+			if got := argValue(runner.spec.Args, "--model"); got != req.Model {
+				t.Fatalf("%s model=%q", test.provider, got)
+			}
+			if got := argValue(runner.spec.Args, test.reasoningFlag); got != req.Reasoning {
+				t.Fatalf("%s reasoning=%q", test.provider, got)
+			}
+			if runner.spec.Dir != req.CheckoutPath {
+				t.Fatalf("%s working directory=%q", test.provider, runner.spec.Dir)
+			}
+			if test.provider == Grok {
+				if got := argValue(runner.spec.Args, "--permission-mode"); got != "" {
+					t.Fatalf("grok permission-mode=%q", got)
+				}
+				if got := argValue(runner.spec.Args, "--sandbox"); got != "read-only" {
+					t.Fatalf("grok sandbox=%q", got)
+				}
+			}
+		})
+	}
+}
+
+func TestAdaptersRejectInvalidAndCredentialOutput(t *testing.T) {
+	bin := buildFakeCLI(t)
+	for _, provider := range IDs {
+		provider := provider
+		t.Run(provider+"/invalid", func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, provider, Config{
+				Binary:     bin,
+				AuthSource: filepath.Join(root, "auth"),
+				Runtime:    filepath.Join(root, "runtime"),
+				Runner:     injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "invalid"}}},
+			})
+			_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+			err := adapter.Review(context.Background(), req)
+			if Classify(err) != InvalidOutput {
+				t.Fatalf("invalid envelope class=%s err=%v", Classify(err), err)
+			}
+		})
+		t.Run(provider+"/credential", func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, provider, Config{
+				Binary:     bin,
+				AuthSource: filepath.Join(root, "auth"),
+				Runtime:    filepath.Join(root, "runtime"),
+				Runner:     injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "credential"}}},
+			})
+			_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+			err := adapter.Review(context.Background(), req)
+			if Classify(err) != CredentialDetected {
+				t.Fatalf("class=%s err=%v", Classify(err), err)
+			}
+			if strings.Contains(err.Error(), "sk-ant-") {
+				t.Fatalf("leaked credential: %v", err)
+			}
+			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+				t.Fatal("credential-bearing output remained")
+			}
+		})
+	}
+}
+
+func TestAdaptersRejectAuthenticationBodyInsideSuccessEnvelope(t *testing.T) {
+	bin := buildFakeCLI(t)
+	for _, provider := range IDs {
+		provider := provider
+		t.Run(provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, provider, Config{
+				Binary:     bin,
+				AuthSource: filepath.Join(root, "auth"),
+				Runtime:    filepath.Join(root, "runtime"),
+				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
+					{Name: "REVIEW_FAKE_BEHAVIOR", Value: "auth-success"},
+				}},
+			})
+			if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			err := adapter.Review(context.Background(), req)
+			if Classify(err) != AuthenticationRequired {
+				t.Fatalf("class=%s err=%v", Classify(err), err)
+			}
+			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+				t.Fatal("authentication message was retained as native output")
+			}
+		})
+	}
+}
+
+func TestClaudeRejectsSessionLimitBodyInsideSuccessEnvelope(t *testing.T) {
+	bin := buildFakeCLI(t)
+	req, root := testRequest(t)
+	adapter := testAdapter(t, Claude, Config{
+		Binary:     bin,
+		AuthSource: filepath.Join(root, "auth"),
+		Runtime:    filepath.Join(root, "runtime"),
+		Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
+			{Name: "REVIEW_FAKE_BEHAVIOR", Value: "limit-success"},
+		}},
+	})
+	if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := adapter.Review(context.Background(), req)
+	if Classify(err) != InvalidOutput {
+		t.Fatalf("class=%s err=%v", Classify(err), err)
+	}
+	if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+		t.Fatal("provider limit message was retained as native output")
+	}
+}
+
+func TestAdaptersRecordNativeExitCodeWithoutReturningNativeText(t *testing.T) {
+	bin := buildFakeCLI(t)
+	for _, provider := range IDs {
+		provider := provider
+		t.Run(provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, provider, Config{
+				Binary:     bin,
+				AuthSource: filepath.Join(root, "auth"),
+				Runtime:    filepath.Join(root, "runtime"),
+				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
+					{Name: "REVIEW_FAKE_BEHAVIOR", Value: "rejected-arguments"},
+				}},
+			})
+			if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			err := adapter.Review(context.Background(), req)
+			if Classify(err) != NativeFailed {
+				t.Fatalf("class=%s err=%v", Classify(err), err)
+			}
+			var nativeErr *Error
+			if !errors.As(err, &nativeErr) || nativeErr.ExitCode == nil || *nativeErr.ExitCode != 2 {
+				t.Fatalf("native process metadata=%+v", nativeErr)
+			}
+			if strings.Contains(err.Error(), "--broken") || strings.Contains(err.Error(), "Usage:") {
+				t.Fatalf("native text leaked through safe error: %v", err)
+			}
+		})
+	}
+}
+
+func TestFailClosedWithoutSubscriptionDoesNotUseAPIKey(t *testing.T) {
+	bin := buildFakeCLI(t)
+	t.Setenv("OPENAI_API_KEY", "sk-metered-openai-forbidden")
+	t.Setenv("CODEX_API_KEY", "sk-metered-codex-forbidden")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-metered-forbidden")
+	t.Setenv("GOOGLE_API_KEY", "AIza-metered-forbidden")
+	t.Setenv("GEMINI_API_KEY", "gemini-metered-forbidden")
+	t.Setenv("XAI_API_KEY", "xai-metered-forbidden")
+	t.Setenv("GROK_CODE_XAI_API_KEY", "xai-grok-metered-forbidden")
+	for _, provider := range IDs {
+		provider := provider
+		t.Run(provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			dump := filepath.Join(root, "env.txt")
+			adapter := testAdapter(t, provider, Config{
+				Binary:     bin,
+				AuthSource: filepath.Join(root, "auth"),
+				Runtime:    filepath.Join(root, "runtime"),
+				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
+					{Name: "REVIEW_FAKE_BEHAVIOR", Value: "auth"},
+					{Name: "REVIEW_FAKE_ENVDUMP", Value: dump},
+				}},
+			})
+			_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+			err := adapter.Review(context.Background(), req)
+			if Classify(err) != AuthenticationRequired {
+				t.Fatalf("class=%s err=%v", Classify(err), err)
+			}
+			var nativeErr *Error
+			if !errors.As(err, &nativeErr) || nativeErr.ExitCode == nil || *nativeErr.ExitCode != 1 {
+				t.Fatalf("authentication process metadata=%+v", nativeErr)
+			}
+			names, readErr := os.ReadFile(dump)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			env := string(names)
+			for _, leaked := range []string{
+				"OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY",
+				"GOOGLE_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
+			} {
+				if strings.Contains(env, leaked) {
+					t.Fatalf("child env contained %s", leaked)
+				}
+			}
+		})
+	}
+}
+
+func TestLongNativeAuthenticationDiagnosticIsClassifiedAndKeepsExitCode(t *testing.T) {
+	bin := buildFakeCLI(t)
+	req, root := testRequest(t)
+	auth := filepath.Join(root, "auth")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adapter := testAdapter(t, Codex, Config{
+		Binary:     bin,
+		AuthSource: auth,
+		Runtime:    filepath.Join(root, "runtime"),
+		Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
+			{Name: "REVIEW_FAKE_BEHAVIOR", Value: "auth-long"},
+		}},
+	})
+	err := adapter.Review(context.Background(), req)
+	var nativeErr *Error
+	if Classify(err) != AuthenticationRequired || !errors.As(err, &nativeErr) || nativeErr.ExitCode == nil || *nativeErr.ExitCode != 1 {
+		t.Fatalf("class=%s metadata=%+v err=%v", Classify(err), nativeErr, err)
+	}
+}
+
+func TestAntigravityInstallsOAuthTokenFile(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "AIza-metered-forbidden")
+	t.Setenv("GEMINI_API_KEY", "gemini-metered-forbidden")
+	req, root := testRequest(t)
+	auth := filepath.Join(root, "auth")
+	if err := os.MkdirAll(filepath.Join(auth, "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(root, "projected-secret")
+	if err := os.WriteFile(secret, []byte(`{"auth_method":"consumer","token":{"access_token":"x","token_type":"Bearer"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTIGRAVITY_SECRET_FILE", secret)
+	runner := &captureRunner{stdout: []byte(`{"event":"result","result":{"status":"SUCCESS","response":"antigravity native review"}}`)}
+	adapter := testAdapter(t, Antigravity, Config{
+		Binary:     "/bin/true",
+		AuthSource: auth,
+		Runtime:    filepath.Join(root, "runtime"),
+		Runner:     runner,
+	})
+	if err := adapter.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	installed := filepath.Join(root, "runtime", "auth", "antigravity-cli", antigravityOAuthTokenName)
+	info, err := os.Stat(installed)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("projected token missing: %v", err)
+	}
+	for _, item := range runner.spec.ExtraEnv {
+		switch item.Name {
+		case "GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTIGRAVITY_SECRET_FILE":
+			t.Fatalf("secret-bearing name assigned: %s", item.Name)
+		}
+	}
+	if !strings.HasSuffix(envValue(runner.spec, "JETSKI_APP_DATA_DIR"), filepath.Join("runtime", "auth", "antigravity-cli")) {
+		t.Fatalf("JETSKI_APP_DATA_DIR=%q", envValue(runner.spec, "JETSKI_APP_DATA_DIR"))
+	}
+}
+
+func envValue(spec ProcessSpec, name string) string {
+	for _, item := range spec.ExtraEnv {
+		if item.Name == name {
+			return item.Value
+		}
+	}
+	return ""
+}
+
+type captureRunner struct {
+	spec   ProcessSpec
+	stdout []byte
+}
+
+func (r *captureRunner) Run(_ context.Context, spec ProcessSpec) (ProcessResult, error) {
+	r.spec = spec
+	return ProcessResult{Stdout: r.stdout}, nil
+}
+
+func TestMissingAuthSourceIsAuthenticationRequired(t *testing.T) {
+	req, root := testRequest(t)
+	adapter := testAdapter(t, Codex, Config{
+		Binary:     buildFakeCLI(t),
+		AuthSource: filepath.Join(root, "missing-auth"),
+		Runtime:    filepath.Join(root, "runtime"),
+	})
+	err := adapter.Review(context.Background(), req)
+	if Classify(err) != AuthenticationRequired {
+		t.Fatalf("class=%s err=%v", Classify(err), err)
+	}
+}
+
+func TestReviewRespectsCancellation(t *testing.T) {
+	bin := buildFakeCLI(t)
+	req, root := testRequest(t)
+	adapter := testAdapter(t, Grok, Config{
+		Binary:     bin,
+		AuthSource: filepath.Join(root, "auth"),
+		Runtime:    filepath.Join(root, "runtime"),
+		Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
+			{Name: "REVIEW_FAKE_BEHAVIOR", Value: "hang-descendant"},
+			{Name: "REVIEW_FAKE_READY", Value: filepath.Join(root, "ready")},
+		}},
+	})
+	_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	err := adapter.Review(ctx, req)
+	class := Classify(err)
+	if class != TimedOut && class != Cancelled {
+		t.Fatalf("class=%s err=%v", class, err)
+	}
+}
+
+type injectingRunner struct {
+	inner Runner
+	extra []EnvAssignment
+}
+
+func (r injectingRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+	spec.ExtraEnv = append(append([]EnvAssignment{}, spec.ExtraEnv...), r.extra...)
+	return r.inner.Run(ctx, spec)
+}

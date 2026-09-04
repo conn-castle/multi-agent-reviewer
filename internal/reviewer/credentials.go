@@ -1,0 +1,37 @@
+package reviewer
+
+import (
+	"regexp"
+)
+
+// High-confidence credential forms. Matches are never included in errors or
+// manifests; a detection discards the body.
+var credentialPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----`),
+	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+	regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b`),
+	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
+	regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{20,}\b`),
+	regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9]{20,}\b`),
+	regexp.MustCompile(`\bxai-[A-Za-z0-9]{20,}\b`),
+	regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
+	regexp.MustCompile(`\bya29\.[0-9A-Za-z_-]{20,}`),
+	regexp.MustCompile(`\b1//[0-9A-Za-z_-]{20,}`),
+	regexp.MustCompile(`(?i)\b(?:postgres|mysql|mongodb|redis)://[^\s:]+:[^\s@]+@`),
+	regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?access[_-]?key\s*[=:]\s*\S+`),
+}
+
+func containsCredential(body []byte) bool {
+	for _, pattern := range credentialPatterns {
+		if pattern.Find(body) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func zero(buf []byte) {
+	for i := range buf {
+		buf[i] = 0
+	}
+}

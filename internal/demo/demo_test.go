@@ -1,0 +1,476 @@
+package demo
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+func TestFixtureIdentityAndIsolation(t *testing.T) {
+	root := repoRoot(t)
+	runDir := t.TempDir()
+	first, err := materializeFixture(runDir, filepath.Join(root, "fixtures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.BaseCommit == first.HeadCommit || first.BaseTree == first.HeadTree {
+		t.Fatal("base and head must differ")
+	}
+	repeatDir := t.TempDir()
+	second, err := materializeFixture(repeatDir, filepath.Join(root, "fixtures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.BaseCommit != second.BaseCommit || first.HeadCommit != second.HeadCommit || first.HeadTree != second.HeadTree {
+		t.Fatal("fixture commits are not reproducible")
+	}
+
+	a := filepath.Join(runDir, "a")
+	b := filepath.Join(runDir, "b")
+	if err := cloneCheckout(first.RepoDir, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := cloneCheckout(first.RepoDir, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a, "mutated.txt"), []byte("sidecar write"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statusA, err := checkoutIntegrity(a, first.HeadCommit, first.HeadTree)
+	if err != nil || statusA != "mutated" {
+		t.Fatalf("mutated checkout integrity=%s err=%v", statusA, err)
+	}
+	statusB, err := checkoutIntegrity(b, first.HeadCommit, first.HeadTree)
+	if err != nil || statusB != "clean" {
+		t.Fatalf("sibling integrity=%s err=%v", statusB, err)
+	}
+	statusOrigin, err := checkoutIntegrity(first.RepoDir, first.HeadCommit, first.HeadTree)
+	if err != nil || statusOrigin != "clean" {
+		t.Fatalf("origin integrity=%s err=%v", statusOrigin, err)
+	}
+	blob, err := gitOutput(a, "rev-parse", "HEAD:README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originObject := filepath.Join(first.RepoDir, ".git", "objects", blob[:2], blob[2:])
+	cloneObject := filepath.Join(a, ".git", "objects", blob[:2], blob[2:])
+	wantObject, err := os.ReadFile(originObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cloneObject); err != nil {
+		t.Fatalf("clone loose object is absent, isolation is untested: %v", err)
+	}
+	if err := os.WriteFile(cloneObject, []byte("corrupt clone object"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotObject, err := os.ReadFile(originObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotObject) != string(wantObject) {
+		t.Fatal("provider checkout shares mutable git objects with the fixture source")
+	}
+
+	exclude := filepath.Join(b, ".git", "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(exclude), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exclude, []byte("ignored-artifact\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b, "ignored-artifact"), []byte("native write"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statusIgnored, err := checkoutIntegrity(b, first.HeadCommit, first.HeadTree)
+	if err != nil || statusIgnored != "mutated" {
+		t.Fatalf("ignored artifact integrity=%s err=%v", statusIgnored, err)
+	}
+}
+
+func TestSelectedProviders(t *testing.T) {
+	all, err := selectedProviders(nil, "")
+	if err != nil || strings.Join(all, ",") != strings.Join(reviewer.IDs, ",") {
+		t.Fatalf("default providers=%v err=%v", all, err)
+	}
+	selected, err := selectedProviders([]string{"codex", " antigravity ", "grok"}, "")
+	if err != nil || strings.Join(selected, ",") != "codex,antigravity,grok" {
+		t.Fatalf("selected providers=%v err=%v", selected, err)
+	}
+	for name, requested := range map[string][]string{
+		"empty":     {"codex", ""},
+		"unknown":   {"codex", "other"},
+		"duplicate": {"codex", "codex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := selectedProviders(requested, ""); err == nil {
+				t.Fatalf("selection %v was accepted", requested)
+			}
+		})
+	}
+	if _, err := selectedProviders([]string{"codex"}, "grok"); err == nil {
+		t.Fatal("ordinary and short-timeout selections were combined")
+	}
+}
+
+func TestExpectedFindingsAreNotInReviewerContext(t *testing.T) {
+	root := repoRoot(t)
+	runDir := t.TempDir()
+	fixture, err := materializeFixture(runDir, filepath.Join(root, "fixtures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contextBody, err := os.ReadFile(fixture.ContextPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(contextBody), "Operator-only") || strings.Contains(string(contextBody), "path traversal") {
+		t.Fatal("expected findings leaked into reviewer context")
+	}
+	if _, err := os.Stat(filepath.Join(fixture.RepoDir, "expected-findings.md")); !os.IsNotExist(err) {
+		t.Fatal("expected findings were copied into the fixture repository")
+	}
+}
+
+func TestManifestOmitsStreamsAndRecordsSafeFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manifest.json")
+	manifest := Manifest{
+		Provider:          reviewer.Codex,
+		Outcome:           "failed",
+		BaseCommit:        "aaa",
+		HeadCommit:        "bbb",
+		CheckoutDigest:    "tree",
+		ContextDigest:     "ctx",
+		Model:             "gpt-5.6-luna",
+		Reasoning:         "high",
+		StartedAt:         time.Now().UTC().Format(time.RFC3339),
+		CompletedAt:       time.Now().UTC().Format(time.RFC3339),
+		Elapsed:           "1s",
+		Termination:       string(reviewer.NativeFailed),
+		CheckoutIntegrity: "clean",
+	}
+	exitCode := 2
+	manifest.NativeExitCode = &exitCode
+	if err := writeManifest(path, manifest); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "stdout") || strings.Contains(string(raw), "stderr") || strings.Contains(string(raw), "sk-") {
+		t.Fatalf("unsafe manifest: %s", raw)
+	}
+	var got Manifest
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Termination != string(reviewer.NativeFailed) || got.Outcome != "failed" {
+		t.Fatalf("%+v", got)
+	}
+	if got.NativeExitCode == nil || *got.NativeExitCode != 2 {
+		t.Fatalf("native exit code=%v", got.NativeExitCode)
+	}
+}
+
+func TestReadStatusErrorKeepsSafeNativeProcessMetadata(t *testing.T) {
+	dir := t.TempDir()
+	exitCode := 1
+	status := struct {
+		Classification reviewer.Classification `json:"classification"`
+		Phase          string                  `json:"phase"`
+		Message        string                  `json:"message"`
+		ExitCode       *int                    `json:"exit_code"`
+		Signal         string                  `json:"signal"`
+	}{
+		Classification: reviewer.AuthenticationRequired,
+		Phase:          "process",
+		Message:        "subscription authentication is required",
+		ExitCode:       &exitCode,
+		Signal:         "terminated",
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := readStatusError(dir, reviewer.Codex)
+	var nativeErr *reviewer.Error
+	if !errors.As(got, &nativeErr) || nativeErr.ExitCode == nil || *nativeErr.ExitCode != 1 || nativeErr.Signal != "terminated" {
+		t.Fatalf("status error=%+v", nativeErr)
+	}
+}
+
+func TestReadStatusErrorRejectsMalformedFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := readStatusError(dir, reviewer.Codex)
+	if reviewer.Classify(got) != reviewer.InvalidOutput {
+		t.Fatalf("malformed status class=%s err=%v", reviewer.Classify(got), got)
+	}
+}
+
+func TestProjectAntigravitySecretSkipsWhenScriptMissing(t *testing.T) {
+	path, cleanup, err := projectAntigravitySecret(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "" || cleanup != nil {
+		t.Fatal("missing projector script must not create a secret file")
+	}
+}
+
+func TestDockerRunArgsMountsAntigravitySecretOnlyWhenPresent(t *testing.T) {
+	base := dockerJob{
+		Provider:   reviewer.Codex,
+		Name:       "mar-native-test-codex",
+		Image:      imageName(reviewer.Codex),
+		Auth:       "/tmp/auth",
+		Checkout:   "/tmp/checkout",
+		ContextDir: "/tmp/context",
+		ContextRel: "pr.md",
+		OutputDir:  "/tmp/output",
+		OutputFile: "native-output",
+		Base:       "aaa",
+		Head:       "bbb",
+		Model:      "gpt-5.6-luna",
+		Reasoning:  "high",
+	}
+	codexArgs := strings.Join(dockerRunArgs(base), "\n")
+	if strings.Contains(codexArgs, "/antigravity-secret") {
+		t.Fatal("codex received an antigravity secret mount")
+	}
+
+	base.Provider = reviewer.Antigravity
+	base.Name = "mar-native-test-antigravity"
+	base.Image = imageName(reviewer.Antigravity)
+	base.Model = "gemini-3.8-flash-low"
+	without := strings.Join(dockerRunArgs(base), "\n")
+	if strings.Contains(without, "/antigravity-secret") {
+		t.Fatal("antigravity mounted a secret path when none was projected")
+	}
+	base.SecretFile = "/tmp/mar-agy-secret-test/secret"
+	with := strings.Join(dockerRunArgs(base), "\n")
+	if !strings.Contains(with, "/tmp/mar-agy-secret-test/secret:/antigravity-secret:ro") {
+		t.Fatalf("missing secret mount: %s", with)
+	}
+	if !strings.Contains(with, "ANTIGRAVITY_SECRET_FILE=/antigravity-secret") {
+		t.Fatal("missing projected secret path environment")
+	}
+	if strings.Contains(with, "/run/user/") || strings.Contains(with, "DBUS_SESSION_BUS_ADDRESS") {
+		t.Fatal("host session bus was exposed to the container")
+	}
+}
+
+func TestStopAndRemoveNamedContainer(t *testing.T) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not available")
+	}
+	name := "mar-native-test-" + newRunID(time.Now())
+	cmd := exec.Command("docker", "run", "-d", "--init", "--name", name, "--read-only",
+		"debian:trixie-slim", "sh", "-c", `trap "" TERM; sleep 60`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Skipf("could not start test container: %s", out)
+	}
+	t.Cleanup(func() { stopAndRemove(context.Background(), name) })
+	pids := containerHostPIDs(context.Background(), name)
+	if len(pids) == 0 {
+		t.Fatal("container host PIDs were not captured")
+	}
+	stopAndRemove(context.Background(), name)
+	if !containerAbsent(context.Background(), name) {
+		t.Fatal("container still present after stop/remove")
+	}
+	if !hostProcessesGone(pids) {
+		t.Fatalf("captured host PIDs still running: %v", pids)
+	}
+}
+
+func TestFinalizeProviderFailsOnMutatedCheckout(t *testing.T) {
+	root := repoRoot(t)
+	runDir := t.TempDir()
+	fixture, err := materializeFixture(runDir, filepath.Join(root, "fixtures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(runDir, "providers", reviewer.Codex, "checkout")
+	if err := cloneCheckout(fixture.RepoDir, checkout); err != nil {
+		t.Fatal(err)
+	}
+	outputDir := filepath.Join(runDir, "providers", reviewer.Codex, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(outputDir, "native-output")
+	if err := os.WriteFile(output, []byte("useful native review\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "mutated.txt"), []byte("write"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result := providerResult{
+		Provider: reviewer.Codex,
+		Output:   output,
+		Manifest: Manifest{Provider: reviewer.Codex},
+	}
+	printer := &statePrinter{}
+	finalizeProvider(runDir, checkout, fixture, timeNow(), &result, printer)
+	if reviewer.Classify(result.Err) == reviewer.Success || result.Manifest.Outcome == "success" {
+		t.Fatalf("mutated checkout was labelled success: %+v err=%v", result.Manifest, result.Err)
+	}
+	if result.Manifest.CheckoutIntegrity != "mutated" {
+		t.Fatalf("integrity=%s", result.Manifest.CheckoutIntegrity)
+	}
+	if result.Manifest.ArtifactRelativePath == "" {
+		t.Fatal("accepted native output was not preserved")
+	}
+	if err := writeComparison(runDir, []providerResult{result}); err != nil {
+		t.Fatal(err)
+	}
+	comparison, err := os.ReadFile(filepath.Join(runDir, "comparison.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(comparison), "useful native review") {
+		t.Fatal("failed provider body was included in comparison")
+	}
+	info, err := os.Stat(filepath.Join(runDir, "comparison.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("comparison mode=%o", info.Mode().Perm())
+	}
+}
+
+func TestRunProviderReportsOutputDirectoryFailure(t *testing.T) {
+	root := repoRoot(t)
+	runDir := t.TempDir()
+	fixture, err := materializeFixture(runDir, filepath.Join(root, "fixtures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := reviewer.Codex
+	base := filepath.Join(runDir, "providers", provider)
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "output"), []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result := runProvider(context.Background(), root, runDir, "test-run", fixture, provider, &statePrinter{})
+	if reviewer.Classify(result.Err) != reviewer.LaunchFailed {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(result.Err), result.Err)
+	}
+}
+
+func TestRunReturnsWhenDockerBlocks(t *testing.T) {
+	t.Setenv("PATH", blockingDockerDir(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	started := time.Now()
+	result, err := Run(ctx, Options{
+		RepoRoot:  repoRoot(t),
+		Providers: []string{reviewer.Codex},
+		Timeout:   time.Second,
+	})
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("Run blocked for %s", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestRunDockerJobReturnsWhenDockerBlocks(t *testing.T) {
+	t.Setenv("PATH", blockingDockerDir(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := runDockerJob(ctx, dockerJob{
+		Provider: reviewer.Codex,
+		Name:     "mar-native-test-block",
+	})
+	if elapsed := time.Since(started); elapsed > 8*time.Second {
+		t.Fatalf("runDockerJob blocked for %s", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestRunProviderClassifiesCancelledSecretProjection(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "docker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(root, "docker", "antigravity-project-secret.py")
+	if err := os.WriteFile(script, []byte("import time\ntime.sleep(60)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, hostAuthDir(reviewer.Antigravity)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runDir := t.TempDir()
+	fixture, err := materializeFixture(runDir, filepath.Join(repoRoot(t), "fixtures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	result := runProvider(ctx, root, runDir, "secret-cancel", fixture, reviewer.Antigravity, &statePrinter{})
+	if reviewer.Classify(result.Err) != reviewer.TimedOut {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(result.Err), result.Err)
+	}
+}
+
+func blockingDockerDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestWriteManifestErrorFailsAttempt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manifest.json")
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := writeManifest(path, Manifest{Provider: reviewer.Codex, Outcome: "success"})
+	if err == nil {
+		t.Fatal("writeManifest must fail when the path is a directory")
+	}
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Clean(filepath.Join(wd, "../.."))
+}

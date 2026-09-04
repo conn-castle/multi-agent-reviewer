@@ -1,0 +1,10 @@
+.git
+.agent-layer
+.codex
+.claude-config
+.agy
+.grok-config
+.grok
+.claude
+**/*_test.go
+**/testdata

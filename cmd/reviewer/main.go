@@ -1,0 +1,192 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "demo-native":
+		os.Exit(runDemo(os.Args[2:]))
+	case "review":
+		os.Exit(runReview(os.Args[2:]))
+	case "-h", "--help", "help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `Usage:
+  reviewer demo-native [--providers <provider,...>]
+  reviewer demo-native --short-timeout-provider <provider> --timeout <duration>
+  reviewer review --provider --checkout --context --base --head --output --model --reasoning
+`)
+}
+
+func runDemo(args []string) int {
+	opts, err := parseDemoOptions(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	root, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	opts.RepoRoot = root
+	result, err := demo.Run(ctx, opts)
+	if result.RunDir != "" && err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "run directory:", result.RunDir)
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return result.ExitCode()
+}
+
+func parseDemoOptions(args []string) (demo.Options, error) {
+	fs := flag.NewFlagSet("demo-native", flag.ContinueOnError)
+	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
+	shortProvider := fs.String("short-timeout-provider", "", "run only this provider with a short timeout")
+	timeout := fs.Duration("timeout", 0, "timeout used with --short-timeout-provider")
+	if err := fs.Parse(args); err != nil {
+		return demo.Options{}, err
+	}
+	providersSet := false
+	fs.Visit(func(item *flag.Flag) {
+		if item.Name == "providers" {
+			providersSet = true
+		}
+	})
+	if *shortProvider == "" && *timeout != 0 {
+		return demo.Options{}, errors.New("--timeout requires --short-timeout-provider")
+	}
+	if *shortProvider != "" && providersSet {
+		return demo.Options{}, errors.New("--providers cannot be combined with --short-timeout-provider")
+	}
+	var selected []string
+	if providersSet {
+		selected = strings.Split(*providers, ",")
+	}
+	if *shortProvider != "" && *timeout <= 0 {
+		return demo.Options{}, errors.New("--short-timeout-provider requires --timeout")
+	}
+	return demo.Options{
+		Providers:            selected,
+		ShortTimeoutProvider: *shortProvider,
+		Timeout:              *timeout,
+	}, nil
+}
+
+func runReview(args []string) int {
+	fs := flag.NewFlagSet("review", flag.ContinueOnError)
+	provider := fs.String("provider", "", "canonical provider id")
+	checkout := fs.String("checkout", "", "absolute checkout path")
+	contextPath := fs.String("context", "", "absolute context path")
+	base := fs.String("base", "", "base commit")
+	head := fs.String("head", "", "head commit")
+	output := fs.String("output", "", "exclusive native output path")
+	model := fs.String("model", "", "native model")
+	reasoning := fs.String("reasoning", "", "native reasoning")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, reviewer.DefaultTimeout)
+		defer cancel()
+	}
+
+	req := reviewer.ReviewRequest{
+		CheckoutPath: *checkout,
+		ContextPath:  *contextPath,
+		BaseCommit:   *base,
+		HeadCommit:   *head,
+		OutputPath:   *output,
+		Model:        *model,
+		Reasoning:    *reasoning,
+	}
+	adapter, err := reviewer.Lookup(*provider, reviewer.Config{})
+	statusPath := statusPathFor(*output)
+	if err != nil {
+		writeStatus(statusPath, err)
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	err = adapter.Review(ctx, req)
+	writeStatus(statusPath, err)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func statusPathFor(output string) string {
+	if output == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(output), "status.json")
+}
+
+func writeStatus(path string, err error) {
+	if path == "" {
+		return
+	}
+	status := reviewStatus{Classification: reviewer.Classify(err)}
+	if err != nil {
+		var classified *reviewer.Error
+		if errors.As(err, &classified) {
+			status.Phase = classified.Phase
+			status.Message = classified.Message
+			status.ExitCode = classified.ExitCode
+			status.Signal = classified.Signal
+		} else {
+			status.Phase = "review"
+			status.Message = "review failed"
+		}
+	}
+	data, marshalErr := json.MarshalIndent(status, "", "  ")
+	if marshalErr != nil {
+		return
+	}
+	_ = os.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+type reviewStatus struct {
+	Classification reviewer.Classification `json:"classification"`
+	Phase          string                  `json:"phase,omitempty"`
+	Message        string                  `json:"message,omitempty"`
+	ExitCode       *int                    `json:"exit_code,omitempty"`
+	Signal         string                  `json:"signal,omitempty"`
+}

@@ -1,0 +1,43 @@
+# >>> agent-layer
+# Template hash: 53381c1986eec68fc337f0a7b8a7cf6095c8ca50265bdddf2d627415803da034
+# Managed by Agent Layer. To customize, edit .agent-layer/gitignore.block
+# and re-run `al sync` to apply changes.
+
+# Optional: keep uncommented to ignore .agent-layer/ config.
+# /.agent-layer/
+# Optional: uncomment to ignore docs/agent-layer/ project memory.
+# Edit .agent-layer/gitignore.block (not .gitignore) to change this entry.
+# /docs/agent-layer/
+
+# Agent Layer-generated instruction shims
+/AGENTS.md
+/CLAUDE.md
+/.github/copilot-instructions.md
+
+# Agent Layer-generated client configs + artifacts
+# These may contain resolved secrets from .agent-layer/.env — keep gitignored.
+/.agent-layer/.env
+/.agent/
+/.agents/
+/.mcp.json
+/.codex/
+/.copilot/
+/.gemini/
+/.grok/
+/.grok-config/
+
+# Antigravity workspace marker (auto-created by agy; symlinks store per-user paths)
+/.antigravitycli/
+
+# Antigravity repo-local data dir (al sync regenerates managed files)
+/.agy/
+/.claude/
+/.claude-config/
+/.vscode/mcp.json
+
+# Python helper caches are never source artifacts.
+__pycache__/
+*.pyc
+# Optional: keep uncommented to ignore VS Code settings.
+/.vscode/settings.json
+# <<< agent-layer

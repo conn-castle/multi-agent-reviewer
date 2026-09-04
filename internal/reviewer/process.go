@@ -1,0 +1,317 @@
+package reviewer
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	terminateGrace = 2 * time.Second
+	waitHangDelay  = 4 * time.Second
+)
+
+// Runner executes one native CLI process.
+type Runner interface {
+	Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error)
+}
+
+// ProcessSpec is the native process boundary. Child environments start empty
+// plus a short common/provider allowlist and explicit assignments.
+type ProcessSpec struct {
+	Path       string
+	Args       []string
+	Dir        string
+	ExtraEnv   []EnvAssignment
+	ExtraAllow []string
+	Limit      int
+	Stdin      []byte
+}
+
+// EnvAssignment is an explicit child environment value. Values are never logged.
+type EnvAssignment struct {
+	Name  string
+	Value string
+}
+
+// ProcessResult is transport-only. Callers must not embed Stdout/Stderr in
+// errors, logs, or manifests.
+type ProcessResult struct {
+	ExitCode int
+	Signal   string
+	Stdout   []byte
+	Stderr   []byte
+}
+
+func (r ProcessResult) zero() {
+	zero(r.Stdout)
+	zero(r.Stderr)
+}
+
+// NativeRunner starts a Linux process group and kills the whole group on
+// cancellation or deadline.
+type NativeRunner struct{}
+
+var commonAllow = []string{
+	"PATH",
+	"USER",
+	"LOGNAME",
+	"LANG",
+	"LANGUAGE",
+	"LC_ALL",
+	"LC_COLLATE",
+	"LC_CTYPE",
+	"LC_MESSAGES",
+	"LC_MONETARY",
+	"LC_NUMERIC",
+	"LC_TIME",
+	"CURL_CA_BUNDLE",
+	"SSL_CERT_DIR",
+	"SSL_CERT_FILE",
+	"TMPDIR",
+	"TZ",
+}
+
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+	if ctx == nil {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "nil context")
+	}
+	if spec.Path == "" || !filepath.IsAbs(spec.Path) {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "command path must be absolute")
+	}
+	limit := spec.Limit
+	if limit <= 0 {
+		limit = TransportLimitBytes
+	}
+	env, err := childEnv(spec)
+	if err != nil {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "process environment is invalid")
+	}
+
+	stdin, err := stdinReader(spec.Stdin)
+	if err != nil {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "stdin could not be opened")
+	}
+	defer stdin.Close()
+
+	stdout := &cappedWriter{limit: limit}
+	stderr := &cappedWriter{limit: limit}
+	cmd := exec.CommandContext(ctx, spec.Path, spec.Args...)
+	cmd.Dir = spec.Dir
+	cmd.Env = env
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = waitHangDelay
+	attachProcessGroupCancel(cmd)
+
+	if err := cmd.Start(); err != nil {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
+	}
+	waitErr := cmd.Wait()
+	result := ProcessResult{Stdout: stdout.bytes(), Stderr: stderr.bytes()}
+	if cmd.ProcessState != nil {
+		result.ExitCode, result.Signal = processOutcome(cmd.ProcessState)
+	}
+	if ctx.Err() != nil {
+		result.zero()
+		return ProcessResult{}, ctx.Err()
+	}
+	if stdout.overflow || stderr.overflow {
+		result.zero()
+		return ProcessResult{}, classified("", "process", InvalidOutput, "native transport output exceeded the capture limit")
+	}
+	if waitErr == nil {
+		return result, nil
+	}
+	if errors.Is(waitErr, exec.ErrWaitDelay) && result.ExitCode == 0 && result.Signal == "" {
+		return result, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		return result, classified("", "process", NativeFailed, "native process exited nonzero")
+	}
+	result.zero()
+	return ProcessResult{}, classified("", "process", NativeFailed, "native process wait failed")
+}
+
+func attachProcessGroupCancel(cmd *exec.Cmd) {
+	var once sync.Once
+	var cancelErr error
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		pid := cmd.Process.Pid
+		once.Do(func() {
+			cancelErr = syscall.Kill(-pid, syscall.SIGTERM)
+			if errors.Is(cancelErr, syscall.ESRCH) {
+				cancelErr = nil
+				return
+			}
+			deadline := time.NewTimer(terminateGrace)
+			defer deadline.Stop()
+			poll := time.NewTicker(25 * time.Millisecond)
+			defer poll.Stop()
+			for {
+				select {
+				case <-poll.C:
+					if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+						return
+					}
+				case <-deadline.C:
+					if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
+						cancelErr = err
+					}
+					return
+				}
+			}
+		})
+		return cancelErr
+	}
+}
+
+func childEnv(spec ProcessSpec) ([]string, error) {
+	allow := map[string]struct{}{}
+	for _, name := range commonAllow {
+		if err := validateEnvName(name); err != nil {
+			return nil, err
+		}
+		allow[name] = struct{}{}
+	}
+	for _, name := range spec.ExtraAllow {
+		if err := validateEnvName(name); err != nil {
+			return nil, err
+		}
+		allow[name] = struct{}{}
+	}
+
+	env := map[string]string{}
+	for _, item := range os.Environ() {
+		key, value, _ := strings.Cut(item, "=")
+		if _, ok := allow[key]; ok {
+			env[key] = value
+		}
+	}
+	assigned := map[string]struct{}{}
+	for _, item := range spec.ExtraEnv {
+		if err := validateEnvName(item.Name); err != nil {
+			return nil, err
+		}
+		if _, dup := assigned[item.Name]; dup {
+			return nil, errors.New("duplicate environment assignment")
+		}
+		assigned[item.Name] = struct{}{}
+		env[item.Name] = item.Value
+	}
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		out = append(out, name+"="+env[name])
+	}
+	return out, nil
+}
+
+func validateEnvName(name string) error {
+	if !envNamePattern.MatchString(name) {
+		return errors.New("environment variable name is invalid")
+	}
+	return nil
+}
+
+func processOutcome(state *os.ProcessState) (int, string) {
+	if state == nil {
+		return 0, ""
+	}
+	exitCode := state.ExitCode()
+	status, ok := state.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() {
+		return exitCode, ""
+	}
+	return exitCode, status.Signal().String()
+}
+
+func stdinReader(data []byte) (*os.File, error) {
+	if len(data) == 0 {
+		return os.Open(os.DevNull)
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		defer writer.Close()
+		_, _ = writer.Write(data)
+	}()
+	return reader, nil
+}
+
+func absoluteCommand(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			return "", errors.New("command is not an executable file")
+		}
+		return path, nil
+	}
+	resolved, err := exec.LookPath(path)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(resolved) {
+		resolved, err = filepath.Abs(resolved)
+		if err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
+}
+
+type cappedWriter struct {
+	buf      []byte
+	limit    int
+	overflow bool
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.overflow || len(w.buf) >= w.limit {
+		w.overflow = true
+		return len(p), nil
+	}
+	remaining := w.limit - len(w.buf)
+	if len(p) > remaining {
+		w.buf = append(w.buf, p[:remaining]...)
+		w.overflow = true
+		return len(p), nil
+	}
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+func (w *cappedWriter) bytes() []byte {
+	if len(w.buf) == 0 {
+		return nil
+	}
+	return append([]byte(nil), w.buf...)
+}
+
+var _ io.Writer = (*cappedWriter)(nil)

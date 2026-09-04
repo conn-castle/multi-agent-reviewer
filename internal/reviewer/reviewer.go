@@ -1,0 +1,166 @@
+package reviewer
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// Canonical provider identifiers used in manifests, paths, and the adapter map.
+const (
+	Codex       = "codex"
+	Claude      = "claude"
+	Antigravity = "antigravity"
+	Grok        = "grok"
+)
+
+// DefaultTimeout is the product hard limit for one native review.
+const DefaultTimeout = 30 * time.Minute
+
+// IDs is the stable provider set for Pull Request 1.
+var IDs = []string{Codex, Claude, Antigravity, Grok}
+
+// Reviewer is the product review boundary. A successful call writes the exact
+// native review body to ReviewRequest.OutputPath.
+type Reviewer interface {
+	Review(context.Context, ReviewRequest) error
+}
+
+// ReviewRequest is the exact product request contract.
+type ReviewRequest struct {
+	CheckoutPath string
+	ContextPath  string
+	BaseCommit   string
+	HeadCommit   string
+	OutputPath   string
+	Model        string
+	Reasoning    string
+}
+
+// Config is per-invocation adapter configuration. Empty fields use container
+// conventions and process environment.
+type Config struct {
+	Binary     string
+	AuthSource string
+	Runtime    string
+	Runner     Runner
+}
+
+func (c Config) runner() Runner {
+	if c.Runner != nil {
+		return c.Runner
+	}
+	return NativeRunner{}
+}
+
+// Map returns the explicit provider-to-reviewer map. The interface has no
+// identity method; callers select an adapter by canonical provider ID.
+func Map(cfg Config) map[string]Reviewer {
+	return map[string]Reviewer{
+		Codex:       CodexReviewer{Config: cfg},
+		Claude:      ClaudeReviewer{Config: cfg},
+		Antigravity: AntigravityReviewer{Config: cfg},
+		Grok:        GrokReviewer{Config: cfg},
+	}
+}
+
+// Lookup returns the adapter for a canonical provider ID.
+func Lookup(provider string, cfg Config) (Reviewer, error) {
+	reviewer, ok := Map(cfg)[provider]
+	if !ok {
+		return nil, &Error{
+			Provider:       provider,
+			Classification: InvalidRequest,
+			Phase:          "select",
+			Message:        fmt.Sprintf("unknown provider %q", provider),
+		}
+	}
+	return reviewer, nil
+}
+
+func (c Config) resolvedBinary(provider, defaultName, containerPath string) (string, error) {
+	candidates := []string{c.Binary, os.Getenv("REVIEWER_BINARY"), containerPath, defaultName}
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		path, err := absoluteCommand(candidate)
+		if err != nil {
+			continue
+		}
+		return path, nil
+	}
+	return "", &Error{
+		Provider:       provider,
+		Classification: LaunchFailed,
+		Phase:          "resolve-binary",
+		Message:        "native CLI is not available",
+	}
+}
+
+func (c Config) resolvedAuth(provider string) (string, error) {
+	src := c.AuthSource
+	if src == "" {
+		src = os.Getenv("REVIEWER_AUTH_SOURCE")
+	}
+	if src == "" {
+		return "", &Error{
+			Provider:       provider,
+			Classification: AuthenticationRequired,
+			Phase:          "auth-source",
+			Message:        "subscription auth source is absent",
+		}
+	}
+	if !filepath.IsAbs(src) {
+		return "", &Error{
+			Provider:       provider,
+			Classification: InvalidRequest,
+			Phase:          "auth-source",
+			Message:        "auth source must be an absolute path",
+		}
+	}
+	info, err := os.Lstat(src)
+	if err != nil || !info.IsDir() {
+		return "", &Error{
+			Provider:       provider,
+			Classification: AuthenticationRequired,
+			Phase:          "auth-source",
+			Message:        "subscription auth source is absent",
+		}
+	}
+	return src, nil
+}
+
+func (c Config) resolvedRuntime(provider string) (string, error) {
+	root := c.Runtime
+	if root == "" {
+		root = os.Getenv("REVIEWER_RUNTIME")
+	}
+	if root == "" {
+		return "", &Error{
+			Provider:       provider,
+			Classification: LaunchFailed,
+			Phase:          "runtime",
+			Message:        "private runtime directory is required",
+		}
+	}
+	if !filepath.IsAbs(root) {
+		return "", &Error{
+			Provider:       provider,
+			Classification: InvalidRequest,
+			Phase:          "runtime",
+			Message:        "runtime directory must be an absolute path",
+		}
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", &Error{
+			Provider:       provider,
+			Classification: LaunchFailed,
+			Phase:          "runtime",
+			Message:        "private runtime directory could not be created",
+		}
+	}
+	return root, nil
+}

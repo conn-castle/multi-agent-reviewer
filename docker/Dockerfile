@@ -1,0 +1,72 @@
+# syntax=docker/dockerfile:1.7
+# Provider-specific native review images. Final targets: codex, claude,
+# antigravity, grok. Images run as the invoking host UID/GID.
+
+FROM --platform=linux/amd64 golang:1.26-bookworm AS build
+WORKDIR /src
+COPY go.mod ./
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /out/reviewer ./cmd/reviewer
+
+FROM --platform=linux/amd64 debian:trixie-slim AS runtime-base
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/* \
+ && install -d -m 0755 /opt/providers /runtime /checkout /context /output \
+ && install -d -m 1777 /tmp
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
+WORKDIR /checkout
+ENTRYPOINT ["/usr/local/bin/reviewer"]
+
+FROM runtime-base AS codex
+ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CODEX_DISABLE_AUTO_UPDATE=1
+ADD --checksum=sha256:856f408ea61b44a381b7d6fb7c82365dfcef649ae2a340fc01282cf63c30cd8a \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.153.0-linux-x64.tgz \
+    /tmp/codex.tgz
+RUN set -eux; \
+    mkdir -p /tmp/codex; \
+    tar -xzf /tmp/codex.tgz -C /tmp/codex; \
+    vendor="$(find /tmp/codex -type d -name x86_64-unknown-linux-musl | head -n 1)"; \
+    test -n "$vendor"; \
+    install -d -m 0755 /opt/providers/codex/vendor; \
+    cp -a "$vendor"/. /opt/providers/codex/vendor/; \
+    ln -s vendor/bin/codex /opt/providers/codex/codex; \
+    test -x /opt/providers/codex/vendor/bin/codex; \
+    rm -rf /tmp/codex /tmp/codex.tgz; \
+    chmod -R a-w /opt/providers/codex
+
+FROM runtime-base AS claude
+ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    DISABLE_AUTOUPDATER=1
+ADD --checksum=sha256:f7dd62ae415378018cd21dd950eb3bac174ab085830304d3b8b098146bfd47b6 \
+    --chmod=0555 \
+    https://downloads.claude.ai/claude-code-releases/2.1.259/linux-x64/claude \
+    /opt/providers/claude/claude
+RUN chmod -R a-w /opt/providers/claude
+
+FROM runtime-base AS antigravity
+ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true
+ADD --checksum=sha256:45ab4a99884de17af76565a4ff8d9762d6e960067bd008fde9b050ec8fc9e421 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.1.25-6680093607723008/linux-x64/cli_linux_x64.tar.gz \
+    /tmp/agy.tgz
+RUN set -eux; \
+    mkdir -p /tmp/agy; \
+    tar -xzf /tmp/agy.tgz -C /tmp/agy; \
+    install -d -m 0755 /opt/providers/antigravity; \
+    install -m 0555 /tmp/agy/antigravity /opt/providers/antigravity/agy; \
+    rm -rf /tmp/agy /tmp/agy.tgz; \
+    chmod -R a-w /opt/providers/antigravity
+
+FROM runtime-base AS grok
+ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    GROK_DISABLE_AUTOUPDATER=true \
+    GROK_DISABLE_API_KEY_AUTH=true
+ADD --checksum=sha256:9ba87444e1819e8f6104adbbf4676a870c204380aa5c3e1c38a926c4ea677238 \
+    --chmod=0555 \
+    https://x.ai/cli/grok-1.0.5-linux-x86_64 \
+    /opt/providers/grok/grok
+RUN chmod -R a-w /opt/providers/grok
