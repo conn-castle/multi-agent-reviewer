@@ -55,6 +55,16 @@ func (c Config) runner() Runner {
 	return NativeRunner{}
 }
 
+// ProcessRunner returns the configured process runner, defaulting to NativeRunner.
+func (c Config) ProcessRunner() Runner {
+	return c.runner()
+}
+
+// ResolveBinary resolves the native CLI path using adapter, environment, and container conventions.
+func (c Config) ResolveBinary(provider, defaultName, containerPath string) (string, error) {
+	return c.resolvedBinary(provider, defaultName, containerPath)
+}
+
 // Map returns the explicit provider-to-reviewer map. The interface has no
 // identity method; callers select an adapter by canonical provider ID.
 func Map(cfg Config) map[string]Reviewer {

@@ -57,6 +57,12 @@ func (r ProcessResult) zero() {
 	zero(r.Stderr)
 }
 
+// Zero clears captured native streams. Callers must not embed those streams
+// in errors, logs, or manifests.
+func (r ProcessResult) Zero() {
+	r.zero()
+}
+
 // NativeRunner starts a Linux process group and kills the whole group on
 // cancellation or deadline.
 type NativeRunner struct{}

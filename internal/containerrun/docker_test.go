@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,42 @@ func TestProjectAntigravitySecretSkipsWhenScriptMissing(t *testing.T) {
 	}
 	if path != "" || cleanup != nil {
 		t.Fatal("missing projector script must not create a secret file")
+	}
+}
+
+func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
+	rawArgs := NormalizeArgs(NormalizeJob{
+		Provider:   reviewer.Grok,
+		Name:       "mar-norm-abcdefghijklmnop-grok",
+		Image:      ImageName(reviewer.Codex),
+		Auth:       "/tmp/codex-auth",
+		InputDir:   "/tmp/norm-input",
+		SchemaDir:  "/tmp/norm-schema",
+		OutputDir:  "/tmp/norm-output",
+		OutputFile: "normalized-output",
+		Model:      "gpt-5.6-luna",
+		Reasoning:  "low",
+	})
+	args := strings.Join(rawArgs, "\n")
+	if !strings.Contains(args, "/tmp/norm-input:/input:ro") {
+		t.Fatalf("missing input mount: %s", args)
+	}
+	if !strings.Contains(args, "/tmp/norm-schema:/schema:ro") {
+		t.Fatalf("missing schema mount: %s", args)
+	}
+	if !strings.Contains(args, "/tmp/codex-auth:/auth:ro") {
+		t.Fatalf("missing auth mount: %s", args)
+	}
+	if !slices.Contains(rawArgs, "normalize") {
+		t.Fatal("missing normalize command")
+	}
+	if strings.Contains(args, "/checkout") {
+		t.Fatal("normalizer received a checkout mount")
+	}
+	for _, leaked := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GITHUB_TOKEN", "/.aws", "ANTIGRAVITY_SECRET_FILE"} {
+		if strings.Contains(args, leaked) {
+			t.Fatalf("leaked %s", leaked)
+		}
 	}
 }
 

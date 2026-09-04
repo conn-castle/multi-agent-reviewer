@@ -14,6 +14,16 @@ type projectedRuntime struct {
 	Work string
 }
 
+// ProjectRuntime copies subscription auth into a private runtime tree and
+// returns the home, auth, and work directories.
+func (c Config) ProjectRuntime(provider string) (home, auth, work string, err error) {
+	runtime, err := projectRuntime(provider, c)
+	if err != nil {
+		return "", "", "", err
+	}
+	return runtime.Home, runtime.Auth, runtime.Work, nil
+}
+
 func projectRuntime(provider string, cfg Config) (projectedRuntime, error) {
 	authSrc, err := cfg.resolvedAuth(provider)
 	if err != nil {
@@ -123,6 +133,11 @@ func gitSafeEnv(checkout string) []EnvAssignment {
 		{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
 		{Name: "GIT_CONFIG_VALUE_0", Value: checkout},
 	}
+}
+
+// ClassifyNativeFailure maps a native process result onto a secret-safe error.
+func ClassifyNativeFailure(provider, phase string, result ProcessResult, runErr error) error {
+	return classifyNativeFailure(provider, phase, result, runErr)
 }
 
 func classifyNativeFailure(provider, phase string, result ProcessResult, runErr error) error {

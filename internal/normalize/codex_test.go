@@ -1,0 +1,162 @@
+package normalize
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
+	root := t.TempDir()
+	native := filepath.Join(root, "native-output")
+	diff := filepath.Join(root, "diff.patch")
+	schema := filepath.Join(root, "schema.json")
+	output := filepath.Join(root, "normalized-output")
+	auth := filepath.Join(root, "auth")
+	runtime := filepath.Join(root, "runtime")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(native, []byte("native review body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(diff, []byte(sampleDiff), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(schema, []byte(`{"type":"object"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingNormalizeRunner{body: []byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}`)}
+	adapter := NewCodex(reviewer.Config{
+		Binary:     "/bin/true",
+		AuthSource: auth,
+		Runtime:    runtime,
+		Runner:     runner,
+	})
+	err := adapter.Normalize(context.Background(), Request{
+		NativePath: native,
+		DiffPath:   diff,
+		SchemaPath: schema,
+		OutputPath: output,
+		Model:      "gpt-5.6-luna",
+		Reasoning:  "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(runner.spec.Args, "\n")
+	if !strings.Contains(args, "--skip-git-repo-check") {
+		t.Fatalf("missing no-repository mode: %s", args)
+	}
+	if !strings.Contains(args, "--output-schema\n"+schema) {
+		t.Fatalf("missing output schema: %s", args)
+	}
+	if !strings.Contains(args, "LEFT") && !strings.Contains(string(runner.spec.Stdin), "LEFT") {
+		t.Fatal("missing LEFT/RIGHT guidance")
+	}
+	if !bytes.HasPrefix(runner.spec.Stdin, []byte(Instruction)) {
+		t.Fatal("Codex prompt did not use the retained instruction bytes")
+	}
+	if !strings.Contains(string(runner.spec.Stdin), "native review body") {
+		t.Fatal("native review was not provided on stdin")
+	}
+	if !strings.Contains(string(runner.spec.Stdin), "diff --git") {
+		t.Fatal("reviewed diff was not provided on stdin")
+	}
+	if runner.spec.Dir == "" || strings.Contains(runner.spec.Dir, "checkout") {
+		t.Fatalf("workdir=%q", runner.spec.Dir)
+	}
+	if got := envValue(runner.spec.ExtraEnv, "CODEX_HOME"); got == auth || got == "" {
+		t.Fatalf("CODEX_HOME should be projected, got %q", got)
+	}
+	body, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "APPROVE") {
+		t.Fatalf("body=%s", body)
+	}
+}
+
+func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
+	root := t.TempDir()
+	req := Request{
+		NativePath: writeFile(t, root, "native-output", "review\n"),
+		DiffPath:   writeFile(t, root, "diff.patch", sampleDiff),
+		SchemaPath: writeFile(t, root, "schema.json", `{"type":"object"}`),
+		OutputPath: filepath.Join(root, "out.json"),
+		Model:      "gpt-5.6-luna",
+		Reasoning:  "low",
+	}
+	auth := filepath.Join(root, "auth")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := failingRunner{stderr: []byte("authentication required")}
+	adapter := NewCodex(reviewer.Config{
+		Binary:     "/bin/true",
+		AuthSource: auth,
+		Runtime:    filepath.Join(root, "runtime"),
+		Runner:     runner,
+	})
+	err := adapter.Normalize(context.Background(), req)
+	if reviewer.Classify(err) != reviewer.AuthenticationRequired {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+	}
+}
+
+func writeFile(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func envValue(env []reviewer.EnvAssignment, name string) string {
+	for _, item := range env {
+		if item.Name == name {
+			return item.Value
+		}
+	}
+	return ""
+}
+
+type recordingNormalizeRunner struct {
+	spec reviewer.ProcessSpec
+	body []byte
+}
+
+func (r *recordingNormalizeRunner) Run(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+	r.spec = spec
+	path := ""
+	for i, arg := range spec.Args {
+		if arg == "--output-last-message" && i+1 < len(spec.Args) {
+			path = spec.Args[i+1]
+		}
+	}
+	if path == "" {
+		return reviewer.ProcessResult{}, &reviewer.Error{Classification: reviewer.LaunchFailed, Message: "missing last-message path"}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return reviewer.ProcessResult{}, err
+	}
+	if err := os.WriteFile(path, r.body, 0o600); err != nil {
+		return reviewer.ProcessResult{}, err
+	}
+	return reviewer.ProcessResult{}, nil
+}
+
+type failingRunner struct {
+	stderr []byte
+}
+
+func (r failingRunner) Run(context.Context, reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+	return reviewer.ProcessResult{ExitCode: 1, Stderr: r.stderr}, &reviewer.Error{Classification: reviewer.NativeFailed, Message: "native process exited nonzero"}
+}

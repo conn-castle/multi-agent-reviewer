@@ -12,6 +12,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -26,6 +27,7 @@ type Env struct {
 	GitHubAuth    func(context.Context) error
 	BuildImages   func(context.Context, string, []string) error
 	RunContainer  func(context.Context, containerrun.Job) ([]int, error)
+	RunNormalize  func(context.Context, containerrun.NormalizeJob) ([]int, error)
 	ProjectSecret func(context.Context, string) (string, func(), error)
 	Printer       func(string)
 }
@@ -44,10 +46,14 @@ type Result struct {
 
 // ProviderAttempt is one selected provider's terminal result.
 type ProviderAttempt struct {
-	Provider  string
-	AttemptID string
-	Manifest  AttemptManifest
-	Err       error
+	Provider       string
+	AttemptID      string
+	Manifest       AttemptManifest
+	ManifestSHA256 string
+	ManifestSize   int64
+	Err            error
+	Normalization  *NormalizationAttempt
+	Preview        string
 }
 
 func (r Result) ExitCode() int {
@@ -75,6 +81,9 @@ func (e Env) defaults() Env {
 	}
 	if e.RunContainer == nil {
 		e.RunContainer = containerrun.Run
+	}
+	if e.RunNormalize == nil {
+		e.RunNormalize = containerrun.RunNormalize
 	}
 	if e.ProjectSecret == nil {
 		e.ProjectSecret = containerrun.ProjectAntigravitySecret
@@ -121,6 +130,13 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if err := env.Store.HeadBucket(ctx, opts.Bucket); err != nil {
 		return Result{}, err
 	}
+	if err := requireCodexAuth(opts.RepoRoot); err != nil {
+		return Result{}, err
+	}
+	schemaBytes, err := loadNormalizeSchema(opts.RepoRoot)
+	if err != nil {
+		return Result{}, err
+	}
 
 	runID, err := env.NewID()
 	if err != nil || !artifacts.ValidID(runID) {
@@ -153,7 +169,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		return agg, err
 	}
 
-	if err := env.BuildImages(ctx, opts.RepoRoot, opts.Providers); err != nil {
+	if err := env.BuildImages(ctx, opts.RepoRoot, withNormalizerImage(opts.Providers)); err != nil {
 		agg.Failed = true
 		if ctx.Err() != nil {
 			return agg, ctx.Err()
@@ -161,15 +177,25 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		return agg, err
 	}
 
-	reviewCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-	defer cancel()
 	attempts := make([]ProviderAttempt, len(opts.Providers))
 	var wg sync.WaitGroup
 	for i, provider := range opts.Providers {
 		wg.Add(1)
 		go func(i int, provider string) {
 			defer wg.Done()
-			attempts[i] = runProvider(reviewCtx, opts, env, agg, prepared, provider)
+			reviewCtx, cancelReview := context.WithTimeout(ctx, opts.Timeout)
+			attempt := runProvider(reviewCtx, opts, env, agg, prepared, provider)
+			cancelReview()
+			if reviewer.Classify(attempt.Err) == reviewer.Success && attempt.Manifest.NativeOutput != nil {
+				normCtx, cancelNorm := context.WithTimeout(ctx, normalize.DefaultTimeout)
+				norm := startNormalization(normCtx, opts, env, agg, prepared, attempt, schemaBytes)
+				cancelNorm()
+				attempt.Normalization = &norm
+				if norm.Review != nil {
+					attempt.Preview = renderPreview(attempt.Provider, *norm.Review)
+				}
+			}
+			attempts[i] = attempt
 		}(i, provider)
 	}
 	wg.Wait()
@@ -183,7 +209,14 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 				firstErr = attempt.Err
 			}
 		}
+		if attempt.Normalization != nil && reviewer.Classify(attempt.Normalization.Err) != reviewer.Success {
+			agg.Failed = true
+			if firstErr == nil {
+				firstErr = attempt.Normalization.Err
+			}
+		}
 	}
+	printPreviews(env.Printer, agg)
 	printSummary(env.Printer, agg)
 	if agg.Failed {
 		return agg, firstErr
@@ -378,6 +411,8 @@ func finishAttempt(ctx context.Context, env Env, opts Options, agg Result, attem
 		return attempt
 	}
 	attempt.Manifest = manifest
+	attempt.ManifestSHA256 = sum
+	attempt.ManifestSize = size
 	attempt.Err = runErr
 	return attempt
 }

@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 )
@@ -29,6 +30,8 @@ func main() {
 		os.Exit(runReviewPR(os.Args[2:]))
 	case "review":
 		os.Exit(runReview(os.Args[2:]))
+	case "normalize":
+		os.Exit(runNormalize(os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -44,6 +47,7 @@ func usage() {
   reviewer demo-native --short-timeout-provider <provider> --timeout <duration>
   reviewer review-pr --repo <owner/name> --pr <number> --bucket <bucket> [--providers <provider,...>]
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
+  reviewer normalize --native --diff --schema --output --model --reasoning
 `)
 }
 
@@ -206,12 +210,50 @@ func runReview(args []string) int {
 	adapter, err := reviewer.Lookup(*provider, reviewer.Config{})
 	statusPath := statusPathFor(*output)
 	if err != nil {
-		writeStatus(statusPath, err)
+		writeStatus(statusPath, "review", err)
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	err = adapter.Review(ctx, req)
-	writeStatus(statusPath, err)
+	writeStatus(statusPath, "review", err)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func runNormalize(args []string) int {
+	fs := flag.NewFlagSet("normalize", flag.ContinueOnError)
+	nativePath := fs.String("native", "", "absolute native review path")
+	diffPath := fs.String("diff", "", "absolute reviewed diff path")
+	schemaPath := fs.String("schema", "", "absolute output schema path")
+	output := fs.String("output", "", "exclusive normalized output path")
+	model := fs.String("model", "", "normalizer model")
+	reasoning := fs.String("reasoning", "", "normalizer reasoning")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, normalize.DefaultTimeout)
+		defer cancel()
+	}
+
+	req := normalize.Request{
+		NativePath: *nativePath,
+		DiffPath:   *diffPath,
+		SchemaPath: *schemaPath,
+		OutputPath: *output,
+		Model:      *model,
+		Reasoning:  *reasoning,
+	}
+	statusPath := statusPathFor(*output)
+	err := normalize.NewCodex(reviewer.Config{}).Normalize(ctx, req)
+	writeStatus(statusPath, "normalize", err)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -226,7 +268,7 @@ func statusPathFor(output string) string {
 	return filepath.Join(filepath.Dir(output), "status.json")
 }
 
-func writeStatus(path string, err error) {
+func writeStatus(path, phase string, err error) {
 	if path == "" {
 		return
 	}
@@ -239,8 +281,8 @@ func writeStatus(path string, err error) {
 			status.ExitCode = classified.ExitCode
 			status.Signal = classified.Signal
 		} else {
-			status.Phase = "review"
-			status.Message = "review failed"
+			status.Phase = phase
+			status.Message = phase + " failed"
 		}
 	}
 	data, marshalErr := json.MarshalIndent(status, "", "  ")

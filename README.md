@@ -8,10 +8,13 @@ reviews into one workflow so developers get multiple perspectives without
 paying for a separate subscription to another review service.
 
 The current local increment prepares one real GitHub pull request into an
-immutable, checksummed S3 snapshot and runs the four native reviewers against
-identical verified copies of that input. Normalization, PostgreSQL, GitHub
-publication, and AWS infrastructure definition are not implemented yet. The
-fixture-based `demo-native` command remains available as a cheap diagnostic.
+immutable, checksummed S3 snapshot, runs the four native reviewers against
+identical verified copies of that input, and independently normalizes each
+successful native result with subscription-authenticated Codex. It prints a
+readable preview of the review a later increment would publish. PostgreSQL,
+GitHub publication, and AWS infrastructure definition are not implemented yet.
+The fixture-based `demo-native` command remains available as a cheap native-only
+diagnostic.
 
 ## Product Principles
 
@@ -50,9 +53,9 @@ Local development uses the lowest-cost requested native selections by default:
 | Antigravity | `gemini-3.8-flash-low` | `low` |
 
 These defaults apply to local reviews and other model-assisted development
-stages. The initial local normalizer will therefore use Codex with
-`gpt-5.6-luna` and `low` reasoning. Targeted compatibility or quality tests may
-override a selection explicitly; production model policy is a separate concern.
+stages. The local normalizer uses Codex with `gpt-5.6-luna` and `low` reasoning.
+Targeted compatibility or quality tests may override a selection explicitly;
+production model policy is a separate concern.
 
 ## Review a GitHub pull request
 
@@ -63,16 +66,23 @@ a pre-provisioned development S3 bucket:
 go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-bucket
 ```
 
-The command validates GitHub authentication, the AWS Region, and bucket access
-before creating a run. It then prepares one credential-free snapshot, uploads
-it immutably to `runs/{run_id}/...` (writing `run-manifest.json` last), and
-gives every selected provider its own verified S3 download of that same input.
-Use `--providers codex,grok` to run a subset. Do not use a pull request in this
-repository as the example; choose an external test PR.
+The command validates GitHub authentication, the AWS Region, bucket access, and
+Codex subscription auth (required for normalization even when Codex is not a
+selected reviewer) before creating a run. It then prepares one credential-free
+snapshot, uploads it immutably to `runs/{run_id}/...` (writing
+`run-manifest.json` last), and gives every selected provider its own verified
+S3 download of that same input. Each successful native review is independently
+normalized by Codex against the exact reviewed diff; invalid inline locations
+are moved into the overall body. Use `--providers codex,grok` to run a subset.
+Do not use a pull request in this repository as the example; choose an external
+test PR.
 
-The command prints the run ID, S3 prefix, local run directory, and every
-provider outcome. It returns nonzero when preparation, S3 handoff, or the
-selected-provider aggregate fails.
+The command prints the run ID, S3 prefix, local run directory, a publication
+preview for each successful normalization (event, overall Markdown, and valid
+inline comments), and every provider-review and normalization outcome. It
+returns nonzero when preparation, S3 handoff, a provider review, or a
+normalization attempt fails. Sibling branches still finish, and successful
+previews and artifacts remain available.
 
 ## Native fixture demo
 

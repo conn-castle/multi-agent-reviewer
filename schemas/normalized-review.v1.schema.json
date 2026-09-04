@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/normalized-review.v1.schema.json",
+  "title": "Normalized review v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["overall_markdown", "event", "inline_comments"],
+  "properties": {
+    "overall_markdown": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 65536
+    },
+    "event": {
+      "type": "string",
+      "enum": ["APPROVE", "REQUEST_CHANGES", "COMMENT"]
+    },
+    "inline_comments": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["body", "path", "line", "side"],
+        "properties": {
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000000
+          },
+          "side": {
+            "type": "string",
+            "enum": ["LEFT", "RIGHT"]
+          }
+        }
+      }
+    }
+  }
+}

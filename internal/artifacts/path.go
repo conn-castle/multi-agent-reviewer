@@ -47,18 +47,10 @@ func RunKey(runID, relative string) (string, error) {
 	if !ValidID(runID) {
 		return "", fmt.Errorf("run id is invalid")
 	}
-	if err := ValidRelativePath(relative); err != nil {
-		return "", err
-	}
-	key := RunPrefix(runID) + "/" + relative
-	if len(key) > maxKeyLength {
-		return "", fmt.Errorf("artifact path is invalid")
-	}
-	return key, nil
+	return joinArtifactKey(RunPrefix(runID), relative)
 }
 
-// AttemptPrefix is the S3 key prefix for one provider attempt.
-func AttemptPrefix(runID, provider, attemptID string) (string, error) {
+func attemptSectionPrefix(runID, provider, attemptID, section string) (string, error) {
 	if !ValidID(runID) || !ValidID(attemptID) {
 		return "", fmt.Errorf("attempt identity is invalid")
 	}
@@ -67,15 +59,10 @@ func AttemptPrefix(runID, provider, attemptID string) (string, error) {
 	default:
 		return "", fmt.Errorf("provider is invalid")
 	}
-	return RunPrefix(runID) + "/providers/" + provider + "/review/" + attemptID, nil
+	return RunPrefix(runID) + "/providers/" + provider + "/" + section + "/" + attemptID, nil
 }
 
-// AttemptKey joins an attempt prefix with a validated relative path.
-func AttemptKey(runID, provider, attemptID, relative string) (string, error) {
-	prefix, err := AttemptPrefix(runID, provider, attemptID)
-	if err != nil {
-		return "", err
-	}
+func joinArtifactKey(prefix, relative string) (string, error) {
 	if err := ValidRelativePath(relative); err != nil {
 		return "", err
 	}
@@ -84,6 +71,34 @@ func AttemptKey(runID, provider, attemptID, relative string) (string, error) {
 		return "", fmt.Errorf("artifact path is invalid")
 	}
 	return key, nil
+}
+
+// AttemptPrefix is the S3 key prefix for one provider attempt.
+func AttemptPrefix(runID, provider, attemptID string) (string, error) {
+	return attemptSectionPrefix(runID, provider, attemptID, "review")
+}
+
+// AttemptKey joins an attempt prefix with a validated relative path.
+func AttemptKey(runID, provider, attemptID, relative string) (string, error) {
+	prefix, err := AttemptPrefix(runID, provider, attemptID)
+	if err != nil {
+		return "", err
+	}
+	return joinArtifactKey(prefix, relative)
+}
+
+// NormalizationPrefix is the S3 key prefix for one normalization attempt.
+func NormalizationPrefix(runID, provider, attemptID string) (string, error) {
+	return attemptSectionPrefix(runID, provider, attemptID, "normalization")
+}
+
+// NormalizationKey joins a normalization-attempt prefix with a validated relative path.
+func NormalizationKey(runID, provider, attemptID, relative string) (string, error) {
+	prefix, err := NormalizationPrefix(runID, provider, attemptID)
+	if err != nil {
+		return "", err
+	}
+	return joinArtifactKey(prefix, relative)
 }
 
 // ManifestKey is the run completion marker.

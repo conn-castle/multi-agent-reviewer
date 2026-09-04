@@ -21,6 +21,12 @@ var credentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?access[_-]?key\s*[=:]\s*\S+`),
 }
 
+// ContainsCredential reports whether body matches a high-confidence credential
+// form. Matches are never included in errors or manifests.
+func ContainsCredential(body []byte) bool {
+	return containsCredential(body)
+}
+
 func containsCredential(body []byte) bool {
 	for _, pattern := range credentialPatterns {
 		if pattern.Find(body) != nil {

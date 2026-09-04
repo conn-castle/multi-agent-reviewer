@@ -14,21 +14,24 @@ prescribing architecture or future structure.
 ## Implemented application
 
 - [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr` and `demo-native`
-  host commands and the in-container `review` subcommand
+  host commands and the in-container `review` and `normalize` subcommands
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
+- [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
+  adapter, JSON contract validation, and diff location checks
 - [`internal/prepare/`](internal/prepare/) — trusted GitHub PR snapshot
   preparation, checkout sanitization, and archive packing
 - [`internal/artifacts/`](internal/artifacts/) — immutable S3 upload and
   verified download
-- [`internal/reviewpr/`](internal/reviewpr/) — `review-pr` orchestration and
-  provider-attempt manifests
-- [`internal/containerrun/`](internal/containerrun/) — local provider container
-  execution, auth projection, image names, and model selections
+- [`internal/reviewpr/`](internal/reviewpr/) — `review-pr` orchestration,
+  provider-attempt and normalization-attempt manifests, and review preview
+- [`internal/containerrun/`](internal/containerrun/) — local provider and
+  normalizer container execution, auth projection, image names, and model
+  selections
 - [`internal/demo/`](internal/demo/) — fixture materialization, demo
   orchestration, manifests, and presentation
-- [`schemas/`](schemas/) — language-neutral run and provider-attempt manifest
-  contracts
+- [`schemas/`](schemas/) — language-neutral run, provider-attempt, normalized
+  review, and normalization-attempt manifest contracts
 - [`docker/Dockerfile`](docker/Dockerfile) — provider-specific native CLI images
 - [`docker/antigravity-project-secret.py`](docker/antigravity-project-secret.py)
   — host-side projection of the existing Antigravity Secret Service item

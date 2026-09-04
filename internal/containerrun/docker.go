@@ -37,6 +37,23 @@ type Job struct {
 	Reasoning  string
 }
 
+// NormalizeJob is one isolated normalizer container invocation.
+type NormalizeJob struct {
+	Provider   string
+	Name       string
+	Image      string
+	Auth       string
+	InputDir   string
+	SchemaDir  string
+	OutputDir  string
+	OutputFile string
+	NativeFile string
+	DiffFile   string
+	SchemaFile string
+	Model      string
+	Reasoning  string
+}
+
 const (
 	providerImagePlatform = "linux/amd64"
 	// CleanupTimeout bounds Docker stop/remove after a provider job ends.
@@ -89,26 +106,34 @@ func BuildImages(ctx context.Context, repoRoot string, providers []string) error
 
 // Run starts and waits for one provider container.
 func Run(ctx context.Context, job Job) ([]int, error) {
+	return runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
+}
+
+// RunNormalize starts and waits for one normalizer container.
+func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
+	return runNamedContainer(ctx, job.Name, job.Provider, "normalizer container could not start", NormalizeArgs(job))
+}
+
+func runNamedContainer(ctx context.Context, name, provider, launchMessage string, args []string) ([]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	args := RunArgs(job)
 	start := dockerCommand(ctx, args...)
 	out, err := start.CombinedOutput()
 	if err != nil {
 		cleanupCtx, cancelCleanup := cleanupContext()
-		StopAndRemove(cleanupCtx, job.Name)
+		StopAndRemove(cleanupCtx, name)
 		cancelCleanup()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, reviewerClass(reviewer.LaunchFailed, job.Provider, "docker-run", "provider container could not start")
+		return nil, reviewerClass(reviewer.LaunchFailed, provider, "docker-run", launchMessage)
 	}
 	_ = bytes.TrimSpace(out)
 
 	waitDone := make(chan error, 1)
 	go func() {
-		cmd := dockerCommand(ctx, "wait", job.Name)
+		cmd := dockerCommand(ctx, "wait", name)
 		waitOut, waitErr := cmd.CombinedOutput()
 		if waitErr != nil {
 			waitDone <- waitErr
@@ -131,17 +156,17 @@ func Run(ctx context.Context, job Job) ([]int, error) {
 		cleanupCtx, cancelCleanup := cleanupContext()
 		defer cancelCleanup()
 		if ctx.Err() != nil {
-			pids := ContainerHostPIDs(cleanupCtx, job.Name)
-			StopAndRemove(cleanupCtx, job.Name)
+			pids := ContainerHostPIDs(cleanupCtx, name)
+			StopAndRemove(cleanupCtx, name)
 			return pids, ctx.Err()
 		}
-		StopAndRemove(cleanupCtx, job.Name)
+		StopAndRemove(cleanupCtx, name)
 		return nil, err
 	case <-ctx.Done():
 		cleanupCtx, cancelCleanup := cleanupContext()
 		defer cancelCleanup()
-		pids := ContainerHostPIDs(cleanupCtx, job.Name)
-		StopAndRemove(cleanupCtx, job.Name)
+		pids := ContainerHostPIDs(cleanupCtx, name)
+		StopAndRemove(cleanupCtx, name)
 		select {
 		case <-waitDone:
 		case <-cleanupCtx.Done():
@@ -290,14 +315,13 @@ func hostUser() (int, int) {
 	return uid, gid
 }
 
-// RunArgs is the docker run argument list for one job.
-func RunArgs(job Job) []string {
+func hardenedRunPrefix(name string) []string {
 	uid, gid := hostUser()
 	runtimeTmpfs := fmt.Sprintf("/runtime:rw,exec,nosuid,nodev,size=1073741824,uid=%d,gid=%d,mode=0770", uid, gid)
-	args := []string{
+	return []string{
 		"run", "-d",
 		"--init",
-		"--name", job.Name,
+		"--name", name,
 		"--user", fmt.Sprintf("%d:%d", uid, gid),
 		"--read-only",
 		"--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=1073741824",
@@ -305,9 +329,15 @@ func RunArgs(job Job) []string {
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
 		"--network", "bridge",
-		"-v", job.Auth + ":/auth:ro",
-		"-v", job.Checkout + ":/checkout",
 	}
+}
+
+// RunArgs is the docker run argument list for one job.
+func RunArgs(job Job) []string {
+	args := append(hardenedRunPrefix(job.Name),
+		"-v", job.Auth+":/auth:ro",
+		"-v", job.Checkout+":/checkout",
+	)
 	contextPath := "/context/" + job.ContextRel
 	if job.InputDir != "" {
 		args = append(args, "-v", job.InputDir+":/input:ro")
@@ -337,6 +367,45 @@ func RunArgs(job Job) []string {
 		"--base", job.Base,
 		"--head", job.Head,
 		"--output", "/output/"+job.OutputFile,
+		"--model", job.Model,
+		"--reasoning", job.Reasoning,
+	)
+	return args
+}
+
+// NormalizeArgs is the docker run argument list for one normalizer job.
+func NormalizeArgs(job NormalizeJob) []string {
+	nativeFile := job.NativeFile
+	if nativeFile == "" {
+		nativeFile = "native-output"
+	}
+	diffFile := job.DiffFile
+	if diffFile == "" {
+		diffFile = "diff.patch"
+	}
+	schemaFile := job.SchemaFile
+	if schemaFile == "" {
+		schemaFile = "normalized-review.v1.schema.json"
+	}
+	outputFile := job.OutputFile
+	if outputFile == "" {
+		outputFile = "normalized-output"
+	}
+	args := append(hardenedRunPrefix(job.Name),
+		"-v", job.Auth+":/auth:ro",
+		"-v", job.InputDir+":/input:ro",
+		"-v", job.SchemaDir+":/schema:ro",
+		"-v", job.OutputDir+":/output",
+		"-e", "REVIEWER_AUTH_SOURCE=/auth",
+		"-e", "REVIEWER_RUNTIME=/runtime",
+		"-e", "HOME=/runtime/home",
+		"--workdir", "/tmp",
+		job.Image,
+		"normalize",
+		"--native", "/input/"+nativeFile,
+		"--diff", "/input/"+diffFile,
+		"--schema", "/schema/"+schemaFile,
+		"--output", "/output/"+outputFile,
 		"--model", job.Model,
 		"--reasoning", job.Reasoning,
 	)

@@ -55,8 +55,10 @@ func TestDockerRunArgsMountsInputWithoutCloudCredentials(t *testing.T) {
 }
 
 func TestRunRejectsInvalidInjectedID(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root)
 	result, err := Run(context.Background(), Options{
-		RepoRoot:   t.TempDir(),
+		RepoRoot:   root,
 		Repository: "acme/widget",
 		PullNumber: 3,
 		Bucket:     "mar-dev-bucket",
@@ -75,9 +77,9 @@ func TestRunRejectsInvalidInjectedID(t *testing.T) {
 
 func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	root := t.TempDir()
-	makeAuth(t, root, reviewer.Codex, reviewer.Claude)
+	setupRepo(t, root, reviewer.Codex, reviewer.Claude)
 	store := newMemoryStore()
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "claudeattempt000"}
+	ids := []string{"abcdefghijklmnop", "codexattempt0001", "claudeattempt000", "codexnormal00001"}
 	var idMu sync.Mutex
 	env := Env{
 		Store:  store,
@@ -107,7 +109,8 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 			}
 			return nil, nil
 		},
-		Printer: func(string) {},
+		RunNormalize: writeApprovedNormalized,
+		Printer:      func(string) {},
 	}
 	result, err := Run(context.Background(), Options{
 		RepoRoot:   root,
@@ -137,6 +140,12 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if reviewer.Classify(codex.Err) != reviewer.Success || codex.Manifest.NativeOutput == nil {
 		t.Fatalf("codex=%+v err=%v", codex.Manifest, codex.Err)
 	}
+	if codex.Normalization == nil || reviewer.Classify(codex.Normalization.Err) != reviewer.Success {
+		t.Fatalf("codex normalization=%+v", codex.Normalization)
+	}
+	if claude.Normalization != nil {
+		t.Fatal("failed provider was normalized")
+	}
 	if reviewer.Classify(claude.Err) != reviewer.NativeFailed {
 		t.Fatalf("claude class=%s err=%v", reviewer.Classify(claude.Err), claude.Err)
 	}
@@ -162,7 +171,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 
 func TestContainerFailureCannotBecomeSuccessFromOutputFile(t *testing.T) {
 	root := t.TempDir()
-	makeAuth(t, root, reviewer.Codex)
+	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
 	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
 	env := Env{
@@ -210,7 +219,7 @@ func TestContainerFailureCannotBecomeSuccessFromOutputFile(t *testing.T) {
 
 func TestMutatedCheckoutCannotBecomeSuccessfulAttempt(t *testing.T) {
 	root := t.TempDir()
-	makeAuth(t, root, reviewer.Codex)
+	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
 	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
 	env := Env{
@@ -255,7 +264,7 @@ func TestMutatedCheckoutCannotBecomeSuccessfulAttempt(t *testing.T) {
 
 func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 	root := t.TempDir()
-	makeAuth(t, root, reviewer.Codex)
+	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
 	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
 	env := Env{
@@ -300,7 +309,7 @@ func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 
 func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 	root := t.TempDir()
-	makeAuth(t, root, reviewer.Codex)
+	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
 	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
 	secret := "token sk-ant-api03-" + strings.Repeat("A", 24)
@@ -351,7 +360,7 @@ func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 
 func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 	root := t.TempDir()
-	makeAuth(t, root, reviewer.Codex)
+	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
 	store.failKey = "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
 	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
@@ -397,6 +406,13 @@ func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 	}
 }
 
+func setupRepo(t *testing.T, root string, providers ...string) {
+	t.Helper()
+	makeAuth(t, root, reviewer.Codex)
+	makeAuth(t, root, providers...)
+	writeNormalizeSchema(t, root)
+}
+
 func makeAuth(t *testing.T, root string, providers ...string) {
 	t.Helper()
 	for _, provider := range providers {
@@ -406,12 +422,41 @@ func makeAuth(t *testing.T, root string, providers ...string) {
 	}
 }
 
+func writeNormalizeSchema(t *testing.T, root string) {
+	t.Helper()
+	src := filepath.Join(repoRoot(t), "schemas", "normalized-review.v1.schema.json")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destDir := filepath.Join(root, "schemas")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "normalized-review.v1.schema.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
+	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`)
+	return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
+}
+
+const testDiff = `diff --git a/README b/README
+--- a/README
++++ b/README
+@@ -1 +1 @@
+-repo
++widget
+`
+
 func writePrepared(t *testing.T, req prepare.Request) (prepare.Result, error) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(req.WorkDir, "context"), 0o755); err != nil {
 		return prepare.Result{}, err
 	}
-	if err := os.WriteFile(filepath.Join(req.WorkDir, "diff.patch"), []byte("diff\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(req.WorkDir, "diff.patch"), []byte(testDiff), 0o600); err != nil {
 		return prepare.Result{}, err
 	}
 	if err := os.WriteFile(filepath.Join(req.WorkDir, "context", "README.md"), []byte("readme\n"), 0o600); err != nil {

@@ -4,8 +4,9 @@ Status: Milestone 1 architecture agreed. The logical structure,
 review context, artifact strategy, terminal state, local runtime, database,
 normalization, GitHub publication, infrastructure definition, and likely AWS
 compute target are selected. Deferred product behavior remains to be designed
-when scheduled. The first implementation milestone is a complete local GitHub
-review by all four providers.
+when scheduled. Local implementation currently covers trusted preparation, S3
+handoff, the four native reviewers, Codex normalization, and a publication
+preview. GitHub publication, PostgreSQL, Compose, and CDK remain unimplemented.
 
 ## Goals
 
@@ -213,12 +214,16 @@ feedback.
 
 The normalizer host applies the same credential-detection rule as the provider
 host. A detected credential makes the normalization attempt terminally failed;
-the output body is never persisted or published. The finalizer scans the
-deterministically rendered GitHub payload again and refuses publication if a
-credential is detected. Milestone 1 discards rejected bodies instead of
-redacting or quarantining them: credential disclosure should be exceptional,
-and fail-closed discard keeps the safety boundary deterministic. Recorded
-failure rates can justify a more complex recovery path later.
+the output body is never persisted, previewed, or published. Trusted code also
+validates the JSON contract and every inline location against the exact
+reviewed diff. Invalid locations are moved into the overall Markdown with their
+original path, line, side, and body; they are not dropped and do not fail the
+attempt. The finalizer revalidates the stored canonical result before
+publication and refuses to publish a result that no longer matches the reviewed
+diff. Milestone 1 discards rejected bodies instead of redacting or quarantining
+them: credential disclosure should be exceptional, and fail-closed discard
+keeps the safety boundary deterministic. Recorded failure rates can justify a
+more complex recovery path later.
 
 Normalization runs outside the provider runners. A normalizer needs only one
 raw result, mechanical diff metadata, and the output schema. It does not need
@@ -250,19 +255,22 @@ for each provider branch. In AWS it runs as a short-lived Fargate task after
 normalization, or from a branch's terminal failure path. It:
 
 - records the branch's stage outcomes and artifact metadata in PostgreSQL;
-- validates the normalized schema and supported locations;
+- revalidates the stored canonical schema, inline locations, and credential
+  scan before any GitHub write;
 - creates one GitHub review against the exact reviewed head commit containing
   the overall body, valid inline comments, and normalized review event with
   sequential retry deduplication, even if the pull request has since advanced;
   and
 - records returned GitHub identities and publication outcomes.
 
-An inline comment whose location cannot be validated against the reviewed diff
-is moved into the overall review body instead of being dropped or failing the
-whole review. The publisher submits the normalized `APPROVE`,
-`REQUEST_CHANGES`, or `COMMENT` event. GitHub repository permissions, rulesets,
-and branch protection determine its effect on mergeability; this product does
-not calculate mergeability or combine provider verdicts into repository policy.
+Location validation and relocation of unplaceable inline comments happen in the
+normalizer host. The finalizer does not reinterpret the model output; it
+rechecks the stored canonical result and refuses publication if that result is
+no longer valid for the reviewed diff. The publisher submits the normalized
+`APPROVE`, `REQUEST_CHANGES`, or `COMMENT` event. GitHub repository
+permissions, rulesets, and branch protection determine its effect on
+mergeability; this product does not calculate mergeability or combine provider
+verdicts into repository policy.
 
 Native provider posting is not part of the provider runner contract. GitHub
 write authority belongs to the product's publication path so publication can be
@@ -373,9 +381,16 @@ runs/{run_id}/
       native-output
       manifest.json
     normalization/{normalizer_attempt_id}/
+      instruction
+      output-schema
       normalized-output
       manifest.json
 ```
+
+Each normalization attempt retains the exact versioned static instruction and
+output-schema bytes it used. Together with the manifest's immutable native
+output and diff identities, these artifacts reconstruct the complete model
+input without duplicating the native review or diff in the attempt prefix.
 
 The run manifest binds repository identity, pull request, exact base and head
 commits, selected providers, versioned configuration, and the size and SHA-256
@@ -501,12 +516,14 @@ finalization fails.
 The driver owns local process orchestration and the mechanical S3 transfer
 around provider and normalizer containers. It downloads verified immutable
 inputs into provider-private directories and uploads the completed local
-artifacts those credential-free containers produce. It must not interpret model
-output, reproduce Step Functions execution history, persist a second workflow
-state model, introduce a queue or always-running coordinator, or grow into a
-general workflow engine. Containers use the same versioned request, artifact,
-and exit contracts in both environments. The local driver and Step Functions
-are thin environment-specific translations of that one application workflow.
+artifacts those credential-free containers produce. Trusted host code validates
+normalized JSON, relocates invalid inline locations, and scans for credentials;
+it does not interpret native review prose, reproduce Step Functions execution
+history, persist a second workflow state model, introduce a queue or
+always-running coordinator, or grow into a general workflow engine. Containers
+use the same versioned request, artifact, and exit contracts in both
+environments. The local driver and Step Functions are thin environment-specific
+translations of that one application workflow.
 
 Artifact storage is the deliberate non-local dependency: development uses real
 Amazon S3 rather than a filesystem adapter or third-party S3 emulator. This
@@ -741,9 +758,9 @@ The selected structure is:
 
 - provider runner container: native review only;
 - isolated normalizer execution: model-assisted conversion to the common
-  schema; and
+  schema, with trusted host validation and relocation of invalid locations; and
 - trusted finalizer/publisher task: deterministic database ingestion,
-  validation, and GitHub publication.
+  revalidation, and GitHub publication.
 
 Each completed native review is retained before normalization begins. A
 normalization failure can therefore be retried without repeating the provider
@@ -779,19 +796,21 @@ not a source of truth for this repository.
 ## First Implementation Milestone
 
 The repository currently delivers trusted GitHub pull-request preparation, S3
-artifact handoff, and the four isolated provider adapters. `review-pr` prepares
-one exact credential-free snapshot, stores it immutably in a development S3
-bucket, and runs selected provider containers against independently verified
-copies of that input. The fixture-based `demo-native` command remains as a
-cheap local diagnostic. Normalization, GitHub publication, PostgreSQL
-persistence, Docker Compose, and AWS infrastructure definition are not
-implemented in this increment; they remain part of the milestone target below.
+artifact handoff, the four isolated provider adapters, Codex normalization, and
+a local publication preview. `review-pr` prepares one exact credential-free
+snapshot, stores it immutably in a development S3 bucket, runs selected
+provider containers against independently verified copies of that input, and
+normalizes each successful native result independently. The fixture-based
+`demo-native` command remains as a cheap native-only diagnostic. GitHub
+publication, PostgreSQL persistence, Docker Compose, and AWS infrastructure
+definition are not implemented in this increment; they remain part of the
+milestone target below.
 
-The first milestone proves the entire local product loop with all four
-providers: a CLI-triggered real GitHub pull request is prepared once, reviewed
-independently by every provider through the shared review boundary, normalized,
-validated, published once per successful provider to GitHub, and recorded in
-local PostgreSQL while all complete artifacts remain in the development S3
-bucket. It runs through Docker Compose and the thin local driver. Detailed
-delivery plans and completion checklists are kept as ephemeral working
-artifacts under `.agent-layer/tmp/`, not as repository documentation.
+When complete, the first milestone targets the entire local product loop with
+all four providers: a CLI-triggered real GitHub pull request is prepared once,
+reviewed independently by every provider through the shared review boundary,
+normalized, validated, published once per successful provider to GitHub, and
+recorded in local PostgreSQL while all complete artifacts remain in the
+development S3 bucket, running through Docker Compose and the thin local
+driver. Detailed delivery plans and completion checklists are kept as ephemeral
+working artifacts under `.agent-layer/tmp/`, not as repository documentation.

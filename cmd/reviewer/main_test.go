@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +62,7 @@ func TestParseReviewPROptionsRequiresRepoPRBucket(t *testing.T) {
 func TestWriteStatusKeepsSafeNativeProcessMetadata(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "status.json")
 	exitCode := 2
-	writeStatus(path, &reviewer.Error{
+	writeStatus(path, "review", &reviewer.Error{
 		Provider:       reviewer.Codex,
 		Classification: reviewer.NativeFailed,
 		Phase:          "exec-review",
@@ -79,5 +80,21 @@ func TestWriteStatusKeepsSafeNativeProcessMetadata(t *testing.T) {
 	}
 	if status.ExitCode == nil || *status.ExitCode != 2 || status.Signal != "killed" {
 		t.Fatalf("status metadata=%+v", status)
+	}
+}
+
+func TestWriteStatusUsesSuppliedPhaseForUnclassifiedErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.json")
+	writeStatus(path, "normalize", errors.New("unclassified failure"))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status reviewStatus
+	if err := json.Unmarshal(raw, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Phase != "normalize" || status.Message != "normalize failed" {
+		t.Fatalf("unexpected status=%+v", status)
 	}
 }

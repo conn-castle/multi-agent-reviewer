@@ -61,6 +61,11 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	return err
 }
 
+// QuoteTOML returns a double-quoted TOML string.
+func QuoteTOML(value string) string {
+	return tomlQuoted(value)
+}
+
 func tomlQuoted(value string) string {
 	var b strings.Builder
 	b.Grow(len(value) + 2)
