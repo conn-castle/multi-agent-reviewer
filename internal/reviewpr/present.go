@@ -6,6 +6,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 )
 
@@ -19,19 +20,23 @@ func printPreviews(print func(string), agg Result) {
 	}
 }
 
-func renderPreview(provider string, review normalize.Review) string {
+func renderPreview(runID, provider, head string, review normalize.Review) string {
+	rendered, err := finalize.Render(runID, provider, head, review)
+	if err != nil {
+		return ""
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s review preview\n", provider)
-	fmt.Fprintf(&b, "event: %s\n", review.Event)
+	fmt.Fprintf(&b, "event: %s\n", rendered.Event)
 	b.WriteString("overall:\n")
-	b.WriteString(strings.TrimRight(review.OverallMarkdown, "\n"))
+	b.WriteString(strings.TrimRight(rendered.Body, "\n"))
 	b.WriteByte('\n')
-	if len(review.InlineComments) == 0 {
+	if len(rendered.Comments) == 0 {
 		b.WriteString("inline comments: none")
 		return b.String()
 	}
 	b.WriteString("inline comments:\n")
-	for i, comment := range review.InlineComments {
+	for i, comment := range rendered.Comments {
 		fmt.Fprintf(&b, "%d. %s %s:%d\n", i+1, strconv.Quote(comment.Path), comment.Side, comment.Line)
 		b.WriteString(strings.TrimRight(comment.Body, "\n"))
 		b.WriteByte('\n')
@@ -47,7 +52,7 @@ func printSummary(print func(string), agg Result) {
 	print("local run directory: " + agg.RunDir)
 	var b strings.Builder
 	w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "provider\treview\treview-class\treview-attempt\tnormalize\tnormalize-class\tnormalize-attempt\tartifact")
+	_, _ = fmt.Fprintln(w, "provider\treview\treview-class\treview-attempt\tnormalize\tnormalize-class\tnormalize-attempt\tartifact\tgithub")
 	for _, attempt := range agg.Attempts {
 		normOutcome := "skipped"
 		normClass := ""
@@ -58,7 +63,8 @@ func printSummary(print func(string), agg Result) {
 			normAttempt = attempt.Normalization.AttemptID
 		}
 		artifact := reviewArtifact(attempt)
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		github := publicationSummary(attempt)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			attempt.Provider,
 			attempt.Manifest.Outcome,
 			attempt.Manifest.Classification,
@@ -67,12 +73,30 @@ func printSummary(print func(string), agg Result) {
 			normClass,
 			normAttempt,
 			artifact,
+			github,
 		)
 	}
 	_ = w.Flush()
 	for _, line := range strings.Split(strings.TrimRight(b.String(), "\n"), "\n") {
 		print(line)
 	}
+}
+
+func publicationSummary(attempt ProviderAttempt) string {
+	if attempt.FinalizerErr != nil {
+		return "finalizer-failed"
+	}
+	if attempt.Finalization == nil {
+		return ""
+	}
+	if attempt.Finalization.Publication != nil {
+		status := "published"
+		if attempt.Finalization.Reused {
+			status = "reused"
+		}
+		return fmt.Sprintf("%s:%d", status, attempt.Finalization.Publication.ReviewID)
+	}
+	return "recorded"
 }
 
 func reviewArtifact(attempt ProviderAttempt) string {

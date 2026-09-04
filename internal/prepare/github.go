@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 )
 
 type githubCLI struct {
@@ -28,51 +30,19 @@ type resolvedPR struct {
 }
 
 func ghEnv() []string {
-	return withEnv(allowEnv(
-		"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE",
-		"CURL_CA_BUNDLE", "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR",
-		"GH_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "GH_ENTERPRISE_TOKEN",
-		"XDG_CONFIG_HOME", "XDG_STATE_HOME", "GH_ENTERPRISE_HOST",
-	), "GH_PROMPT_DISABLED=1", "GH_PAGER=cat")
+	return githubcli.Env()
+}
+
+func (h githubCLI) client() githubcli.Client {
+	return githubcli.Client{Run: h.run}
 }
 
 func (h githubCLI) get(ctx context.Context, path string) (int, []byte, error) {
-	out, err := h.run(ctx, "gh", []string{
-		"api",
-		"-H", "Accept: application/vnd.github+json",
-		"-H", "X-GitHub-Api-Version: 2022-11-28",
-		path,
-	}, RunOpts{Env: ghEnv()})
-	if err != nil {
-		status := statusFromError(err, out)
-		if status == 0 {
-			status = 1
-		}
-		return status, out, fmt.Errorf("GitHub request for %s failed", safeAPIPath(path))
-	}
-	return 200, out, nil
+	return h.client().Get(ctx, path)
 }
 
 func (h githubCLI) slurp(ctx context.Context, path string) (int, []byte, error) {
-	out, err := h.run(ctx, "gh", []string{
-		"api",
-		"--paginate",
-		"--slurp",
-		"-H", "Accept: application/vnd.github+json",
-		"-H", "X-GitHub-Api-Version: 2022-11-28",
-		path,
-	}, RunOpts{Env: ghEnv()})
-	if err != nil {
-		status := statusFromError(err, out)
-		if status == 0 {
-			status = 1
-		}
-		return status, out, fmt.Errorf("GitHub collection for %s failed", safeAPIPath(path))
-	}
-	if bytes.Contains(bytes.TrimSpace(out), []byte("][")) {
-		return 200, nil, fmt.Errorf("GitHub collection for %s was not a complete JSON document", safeAPIPath(path))
-	}
-	return 200, out, nil
+	return h.client().Slurp(ctx, path)
 }
 
 func (h githubCLI) graphql(ctx context.Context, query string, vars map[string]any) ([]byte, error) {
@@ -295,34 +265,7 @@ func asInt64(v any) (int64, bool) {
 }
 
 func flattenSlurp(body []byte) ([]json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return nil, fmt.Errorf("GitHub collection was not a complete JSON document")
-	}
-	if bytes.Contains(trimmed, []byte("][")) {
-		return nil, fmt.Errorf("GitHub collection was not a complete JSON document")
-	}
-	var pages []json.RawMessage
-	if err := json.Unmarshal(trimmed, &pages); err != nil {
-		return nil, fmt.Errorf("GitHub collection was not a complete JSON document")
-	}
-	var items []json.RawMessage
-	for _, page := range pages {
-		page = bytes.TrimSpace(page)
-		if len(page) == 0 {
-			continue
-		}
-		if page[0] == '[' {
-			var inner []json.RawMessage
-			if err := json.Unmarshal(page, &inner); err != nil {
-				return nil, fmt.Errorf("GitHub collection was not a complete JSON document")
-			}
-			items = append(items, inner...)
-			continue
-		}
-		items = append(items, page)
-	}
-	return items, nil
+	return githubcli.FlattenSlurp(body)
 }
 
 func collectionItems(body []byte) ([]json.RawMessage, error) {

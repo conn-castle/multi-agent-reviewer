@@ -280,8 +280,13 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 				t.Fatalf("%s working directory=%q", test.provider, runner.spec.Dir)
 			}
 			if test.provider == Grok {
-				if got := argValue(runner.spec.Args, "--permission-mode"); got != "" {
+				if got := argValue(runner.spec.Args, "--permission-mode"); got != "dontAsk" {
 					t.Fatalf("grok permission-mode=%q", got)
+				}
+				for _, rule := range []string{"Read", "Grep", "Bash(git )"} {
+					if !containsAdjacentArgs(runner.spec.Args, "--allow", rule) {
+						t.Fatalf("grok missing allow rule %q in %v", rule, runner.spec.Args)
+					}
 				}
 				if got := argValue(runner.spec.Args, "--sandbox"); got != "" {
 					t.Fatalf("grok nested sandbox=%q", got)
@@ -291,6 +296,15 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 			}
 		})
 	}
+}
+
+func containsAdjacentArgs(args []string, first, second string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == first && args[i+1] == second {
+			return true
+		}
+	}
+	return false
 }
 
 func TestAdaptersRejectInvalidAndCredentialOutput(t *testing.T) {

@@ -53,7 +53,7 @@ func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
 	if strings.Contains(args, "/checkout") {
 		t.Fatal("normalizer received a checkout mount")
 	}
-	for _, leaked := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GITHUB_TOKEN", "/.aws", "ANTIGRAVITY_SECRET_FILE"} {
+	for _, leaked := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GITHUB_TOKEN", "/.aws", "ANTIGRAVITY_SECRET_FILE", "MAR_DATABASE_URL", "DATABASE_URL", "PGPASSWORD"} {
 		if strings.Contains(args, leaked) {
 			t.Fatalf("leaked %s", leaked)
 		}

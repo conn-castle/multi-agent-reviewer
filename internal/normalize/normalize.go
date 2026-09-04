@@ -51,12 +51,26 @@ Use only the native review and reviewed diff provided below. Do not read other f
 	OutputLimitBytes = reviewer.OutputLimitBytes
 	// DiffLimitBytes is the maximum accepted unified diff.
 	DiffLimitBytes = 8 << 20
+	// GitHubReviewBodyLimit is a conservative UTF-8 byte bound for a pull
+	// request review body. The official create-review OpenAPI schema does not
+	// declare maxLength; GitHub's published OpenAPI uses 65535 for other
+	// Markdown comment bodies (gist comments and check-run summaries).
+	GitHubReviewBodyLimit = 65535
+	// PublicationReserveBytes reserves space for the provider heading,
+	// separators, and hidden publication marker.
+	PublicationReserveBytes = 128
+	// MarkerSentinel is forbidden in normalized content.
+	MarkerSentinel = "<!-- mar-review"
 	// MaxOverallMarkdownBytes bounds the model-produced overall body.
-	MaxOverallMarkdownBytes = 65536
-	// MaxCanonicalOverallBytes bounds the overall body after relocation.
-	MaxCanonicalOverallBytes = OutputLimitBytes + 128<<10
+	MaxOverallMarkdownBytes = GitHubReviewBodyLimit - PublicationReserveBytes
+	// MaxCanonicalOverallBytes bounds the overall body after relocation so the
+	// rendered GitHub review remains within GitHubReviewBodyLimit.
+	MaxCanonicalOverallBytes = GitHubReviewBodyLimit - PublicationReserveBytes
+	// GitHubInlineCommentBodyLimit is the independent conservative byte bound
+	// for one pull-request review comment.
+	GitHubInlineCommentBodyLimit = 65535
 	// MaxInlineBodyBytes bounds one inline comment body.
-	MaxInlineBodyBytes = 65536
+	MaxInlineBodyBytes = GitHubInlineCommentBodyLimit
 	// MaxInlineComments bounds the inline comment list.
 	MaxInlineComments = 100
 	// MaxPathBytes bounds a repository-relative inline path.

@@ -12,7 +12,11 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -30,6 +34,9 @@ type Env struct {
 	RunNormalize  func(context.Context, containerrun.NormalizeJob) ([]int, error)
 	ProjectSecret func(context.Context, string) (string, func(), error)
 	Printer       func(string)
+	Database      finalize.Database
+	Publisher     finalize.Publisher
+	AfterGitHub   func() error
 }
 
 // Result is the aggregate review-pr outcome.
@@ -54,6 +61,8 @@ type ProviderAttempt struct {
 	Err            error
 	Normalization  *NormalizationAttempt
 	Preview        string
+	Finalization   *finalize.Result
+	FinalizerErr   error
 }
 
 func (r Result) ExitCode() int {
@@ -137,6 +146,27 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	var closeDB func()
+	if env.Database == nil {
+		db, err := postgres.Open(ctx, postgres.URLFromEnv())
+		if err != nil {
+			return Result{}, err
+		}
+		env.Database = db
+		closeDB = db.Close
+	}
+	if closeDB != nil {
+		defer closeDB()
+	}
+	if env.Publisher == nil {
+		pub := finalize.NewGitHubPublisher(githubcli.Run)
+		if _, err := pub.Identity(ctx); err != nil {
+			return Result{}, err
+		}
+		env.Publisher = pub
+	} else if _, err := env.Publisher.Identity(ctx); err != nil {
+		return Result{}, err
+	}
 
 	runID, err := env.NewID()
 	if err != nil || !artifacts.ValidID(runID) {
@@ -192,9 +222,10 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 				cancelNorm()
 				attempt.Normalization = &norm
 				if norm.Review != nil {
-					attempt.Preview = renderPreview(attempt.Provider, *norm.Review)
+					attempt.Preview = renderPreview(agg.RunID, attempt.Provider, prepared.HeadCommit, *norm.Review)
 				}
 			}
+			finalizeAttempt(ctx, opts, env, agg, &attempt)
 			attempts[i] = attempt
 		}(i, provider)
 	}
@@ -202,16 +233,22 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	agg.Attempts = attempts
 	var firstErr error
 	for _, attempt := range attempts {
-		class := reviewer.Classify(attempt.Err)
-		if class != reviewer.Success {
+		if attempt.FinalizerErr != nil {
+			agg.Failed = true
+			if firstErr == nil {
+				firstErr = finalizerCause(attempt)
+			}
+			continue
+		}
+		if isInfrastructureClassification(attempt.Manifest.Classification) {
 			agg.Failed = true
 			if firstErr == nil {
 				firstErr = attempt.Err
 			}
 		}
-		if attempt.Normalization != nil && reviewer.Classify(attempt.Normalization.Err) != reviewer.Success {
+		if attempt.Normalization != nil && isInfrastructureClassification(attempt.Normalization.Manifest.Classification) {
 			agg.Failed = true
-			if firstErr == nil {
+			if firstErr == nil && attempt.Normalization.Err != nil {
 				firstErr = attempt.Normalization.Err
 			}
 		}
@@ -451,4 +488,90 @@ func zero(buf []byte) {
 	for i := range buf {
 		buf[i] = 0
 	}
+}
+
+func isInfrastructureClassification(class string) bool {
+	return class == string(ClassificationArtifactTransfer)
+}
+
+func finalizerCause(attempt ProviderAttempt) error {
+	if attempt.Err != nil && isInfrastructureClassification(attempt.Manifest.Classification) {
+		return attempt.Err
+	}
+	return attempt.FinalizerErr
+}
+
+func finalizeAttempt(ctx context.Context, opts Options, env Env, agg Result, attempt *ProviderAttempt) {
+	req, err := requestFromAttempt(opts.Bucket, agg.RunID, *attempt)
+	if err != nil {
+		attempt.FinalizerErr = err
+		return
+	}
+	if err := writeFinalizeRequest(agg.RunDir, req); err != nil {
+		attempt.FinalizerErr = err
+		return
+	}
+	finalizeCtx, cancelFinalize := context.WithTimeout(ctx, finalize.DefaultTimeout)
+	defer cancelFinalize()
+	result, err := finalize.Run(finalizeCtx, req, finalize.Deps{
+		Store:       env.Store,
+		DB:          env.Database,
+		Publisher:   env.Publisher,
+		Now:         env.Now,
+		AfterGitHub: env.AfterGitHub,
+	})
+	if err != nil {
+		attempt.FinalizerErr = err
+		return
+	}
+	attempt.Finalization = &result
+}
+
+func requestFromAttempt(bucket, runID string, attempt ProviderAttempt) (finalize.Request, error) {
+	if attempt.ManifestSHA256 == "" || attempt.ManifestSize < 1 || !artifacts.ValidID(attempt.AttemptID) {
+		return finalize.Request{}, fail("manifest", "completion manifest was not committed")
+	}
+	req := finalize.Request{
+		Bucket:      bucket,
+		RunID:       runID,
+		Provider:    attempt.Provider,
+		RunManifest: objectID(attempt.Manifest.Input.RunManifestPath, attempt.Manifest.Input.RunManifestSizeBytes, attempt.Manifest.Input.RunManifestSHA256),
+		ProviderAttempt: objectID(
+			"providers/"+attempt.Provider+"/review/"+attempt.AttemptID+"/manifest.json",
+			attempt.ManifestSize,
+			attempt.ManifestSHA256,
+		),
+	}
+	if attempt.Manifest.Outcome == "success" {
+		if attempt.Normalization == nil || attempt.Normalization.ManifestSHA256 == "" || attempt.Normalization.ManifestSize < 1 || !artifacts.ValidID(attempt.Normalization.AttemptID) {
+			return finalize.Request{}, fail("manifest", "normalization completion manifest was not committed")
+		}
+		id := objectID(
+			"providers/"+attempt.Provider+"/normalization/"+attempt.Normalization.AttemptID+"/manifest.json",
+			attempt.Normalization.ManifestSize,
+			attempt.Normalization.ManifestSHA256,
+		)
+		req.NormalizationAttempt = &id
+	}
+	return req, nil
+}
+
+func writeFinalizeRequest(runDir string, req finalize.Request) error {
+	raw, err := finalize.EncodeRequest(req)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(runDir, "finalize-"+req.Provider+".json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return fail("manifest", "finalization request could not be written")
+	}
+	return nil
+}
+
+func objectID(path string, size int64, sha string) manifests.ObjectIdentity {
+	return manifests.ObjectIdentity{Path: path, SizeBytes: size, SHA256: sha}
+}
+
+func fail(phase, message string) error {
+	return &finalize.Error{Phase: phase, Message: message}
 }

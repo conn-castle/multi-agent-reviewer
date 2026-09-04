@@ -5,8 +5,8 @@ review context, artifact strategy, terminal state, local runtime, database,
 normalization, GitHub publication, infrastructure definition, and likely AWS
 compute target are selected. Deferred product behavior remains to be designed
 when scheduled. Local implementation currently covers trusted preparation, S3
-handoff, the four native reviewers, Codex normalization, and a publication
-preview. GitHub publication, PostgreSQL, Compose, and CDK remain unimplemented.
+handoff, the four native reviewers, Codex normalization, trusted finalization,
+local Compose PostgreSQL, and GitHub publication. CDK remains unimplemented.
 
 ## Goals
 
@@ -562,10 +562,18 @@ driver transfers immutable inputs and completed outputs for provider and
 normalizer containers; those containers receive no AWS identity. A native model
 process never receives the trusted host's GitHub credential.
 
-Trusted preparation and publication initially use a developer-supplied,
-fine-grained GitHub token with only the repository permissions required by
-those stages. This is a local development credential, not the hosted product's
-eventual installation or authentication design.
+Grok runs headlessly with xAI's `dontAsk` permission mode and explicit rules
+for repository reads, searches, and `git` commands. Unlisted tools are denied
+instead of prompting, and general always-approve mode is not enabled. Its
+container remains the outer filesystem and process sandbox.
+
+Trusted preparation and publication initially use a developer-supplied GitHub
+credential with only the repository permissions required by those stages. It
+may be a fine-grained user token or a short-lived GitHub App installation token;
+the trusted boundary resolves the authenticated actor through GraphQL before it
+creates a run. An installation token is preferred when a realistic demo may
+approve a pull request authored by the developer. This local credential input
+does not replace the hosted product's eventual installation-token minting.
 
 ## Implementation Languages
 
@@ -777,7 +785,6 @@ and simpler provider runners.
 
 The following choices are not part of the current architecture agreement:
 
-- exact relational DDL;
 - archive size limits and initial submodule and Git LFS behavior;
 - webhook ingestion and debounce behavior;
 - provider authentication user experience;
@@ -796,15 +803,15 @@ not a source of truth for this repository.
 ## First Implementation Milestone
 
 The repository currently delivers trusted GitHub pull-request preparation, S3
-artifact handoff, the four isolated provider adapters, Codex normalization, and
-a local publication preview. `review-pr` prepares one exact credential-free
-snapshot, stores it immutably in a development S3 bucket, runs selected
-provider containers against independently verified copies of that input, and
-normalizes each successful native result independently. The fixture-based
-`demo-native` command remains as a cheap native-only diagnostic. GitHub
-publication, PostgreSQL persistence, Docker Compose, and AWS infrastructure
-definition are not implemented in this increment; they remain part of the
-milestone target below.
+artifact handoff, the four isolated provider adapters, Codex normalization,
+trusted finalization, local Compose PostgreSQL, and GitHub publication.
+`review-pr` prepares one exact credential-free snapshot, stores it immutably in
+a development S3 bucket, runs selected provider containers against independently
+verified copies of that input, independently normalizes each successful native
+result, records the branch in PostgreSQL, and publishes each successful
+normalized review to GitHub. The fixture-based `demo-native` command remains as
+a cheap native-only diagnostic. AWS infrastructure definition is not
+implemented in this increment; it remains part of the milestone target below.
 
 When complete, the first milestone targets the entire local product loop with
 all four providers: a CLI-triggered real GitHub pull request is prepared once,

@@ -1,0 +1,305 @@
+package manifests
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+const maxManifestBytes = 1 << 20
+
+var canonicalProviders = map[string]struct{}{
+	reviewer.Codex:       {},
+	reviewer.Claude:      {},
+	reviewer.Antigravity: {},
+	reviewer.Grok:        {},
+}
+
+var classifications = map[string]struct{}{
+	string(reviewer.Success):                {},
+	string(reviewer.InvalidRequest):         {},
+	string(reviewer.AuthenticationRequired): {},
+	string(reviewer.LaunchFailed):           {},
+	string(reviewer.NativeFailed):           {},
+	string(reviewer.InvalidOutput):          {},
+	string(reviewer.CredentialDetected):     {},
+	string(reviewer.TimedOut):               {},
+	string(reviewer.Cancelled):              {},
+	ClassificationArtifactTransfer:          {},
+}
+
+// DecodeJSON decodes exactly one JSON document and rejects unknown fields.
+func DecodeJSON(data []byte, dest any) error {
+	if int64(len(data)) > maxManifestBytes {
+		return fmt.Errorf("manifest exceeds size limit")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dest); err != nil {
+		return fmt.Errorf("manifest is not JSON")
+	}
+	var extra json.RawMessage
+	err := decoder.Decode(&extra)
+	switch {
+	case errors.Is(err, io.EOF):
+		return nil
+	case err == nil:
+		return fmt.Errorf("manifest is not exactly one JSON document")
+	default:
+		return fmt.Errorf("manifest is not exactly one JSON document")
+	}
+}
+
+// DecodeProviderAttempt strictly decodes and validates a provider attempt manifest.
+func DecodeProviderAttempt(data []byte) (ProviderAttempt, error) {
+	var manifest ProviderAttempt
+	if err := DecodeJSON(data, &manifest); err != nil {
+		return ProviderAttempt{}, err
+	}
+	if err := validateProviderAttempt(manifest); err != nil {
+		return ProviderAttempt{}, err
+	}
+	return manifest, nil
+}
+
+// DecodeNormalizationAttempt strictly decodes and validates a normalization attempt manifest.
+func DecodeNormalizationAttempt(data []byte) (NormalizationAttempt, error) {
+	var manifest NormalizationAttempt
+	if err := DecodeJSON(data, &manifest); err != nil {
+		return NormalizationAttempt{}, err
+	}
+	if err := validateNormalizationAttempt(manifest); err != nil {
+		return NormalizationAttempt{}, err
+	}
+	return manifest, nil
+}
+
+func validateProviderAttempt(m ProviderAttempt) error {
+	if m.SchemaVersion != ProviderAttemptSchema {
+		return fmt.Errorf("provider attempt schema is invalid")
+	}
+	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) {
+		return fmt.Errorf("provider attempt identity is invalid")
+	}
+	if !validProvider(m.Provider) {
+		return fmt.Errorf("provider is invalid")
+	}
+	if m.Input.RunManifestPath != "run-manifest.json" ||
+		!artifacts.ValidSHA256(m.Input.RunManifestSHA256) ||
+		m.Input.RunManifestSizeBytes < 1 {
+		return fmt.Errorf("provider attempt input identity is invalid")
+	}
+	if strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" {
+		return fmt.Errorf("provider attempt model is invalid")
+	}
+	if err := validateOutcome(m.Outcome, m.Classification); err != nil {
+		return err
+	}
+	if err := validateTimes(m.StartedAt, m.CompletedAt, m.ElapsedMS); err != nil {
+		return err
+	}
+	if m.CheckoutIntegrity != "" && m.CheckoutIntegrity != "clean" && m.CheckoutIntegrity != "mutated" && m.CheckoutIntegrity != "unknown" {
+		return fmt.Errorf("checkout integrity is invalid")
+	}
+	switch m.Outcome {
+	case "success":
+		if m.NativeOutput == nil || m.DiscardedNativeOutput != nil {
+			return fmt.Errorf("successful provider attempt is missing native output")
+		}
+		if m.NativeOutput.Path != "native-output" || m.NativeOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NativeOutput.SHA256) {
+			return fmt.Errorf("provider native output identity is invalid")
+		}
+	case "failed":
+		if m.NativeOutput != nil {
+			return fmt.Errorf("failed provider attempt retained native output")
+		}
+		if m.Classification == string(reviewer.CredentialDetected) {
+			if m.DiscardedNativeOutput == nil || !artifacts.ValidSHA256(m.DiscardedNativeOutput.SHA256) || m.DiscardedNativeOutput.Reason != string(reviewer.CredentialDetected) {
+				return fmt.Errorf("credential-rejected provider attempt is missing discarded output identity")
+			}
+		} else if m.DiscardedNativeOutput != nil {
+			return fmt.Errorf("provider attempt discarded output identity is invalid")
+		}
+	}
+	return nil
+}
+
+func validateNormalizationAttempt(m NormalizationAttempt) error {
+	if m.SchemaVersion != NormalizationAttemptSchema {
+		return fmt.Errorf("normalization attempt schema is invalid")
+	}
+	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) || !artifacts.ValidID(m.NormalizationAttemptID) {
+		return fmt.Errorf("normalization attempt identity is invalid")
+	}
+	if !validProvider(m.Provider) {
+		return fmt.Errorf("provider is invalid")
+	}
+	if strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" {
+		return fmt.Errorf("normalization attempt model is invalid")
+	}
+	if err := validateOutcome(m.Outcome, m.Classification); err != nil {
+		return err
+	}
+	if err := validateTimes(m.StartedAt, m.CompletedAt, m.ElapsedMS); err != nil {
+		return err
+	}
+	if m.Outcome == "success" {
+		if m.Input == nil || m.NormalizedOutput == nil || m.DiscardedNormalizedOutput != nil {
+			return fmt.Errorf("successful normalization attempt is missing output")
+		}
+		if m.RawModelOutputSHA256 == "" {
+			return fmt.Errorf("normalization raw output digest is invalid")
+		}
+		if m.AcceptedInlineCount == nil || m.RelocatedInlineCount == nil {
+			return fmt.Errorf("normalization inline counts are invalid")
+		}
+		if m.NormalizedOutput.Path != "normalized-output" || m.NormalizedOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NormalizedOutput.SHA256) {
+			return fmt.Errorf("normalized output identity is invalid")
+		}
+		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v1"); err != nil {
+			return err
+		}
+		if err := validateVersioned(m.OutputSchema, "output-schema", "normalized-review.v1"); err != nil {
+			return err
+		}
+	} else {
+		if m.NormalizedOutput != nil {
+			return fmt.Errorf("failed normalization attempt retained output")
+		}
+		if m.Classification == string(reviewer.CredentialDetected) {
+			if m.DiscardedNormalizedOutput == nil || !artifacts.ValidSHA256(m.DiscardedNormalizedOutput.SHA256) || m.DiscardedNormalizedOutput.Reason != string(reviewer.CredentialDetected) {
+				return fmt.Errorf("credential-rejected normalization attempt is missing discarded output identity")
+			}
+		} else if m.DiscardedNormalizedOutput != nil {
+			return fmt.Errorf("normalization discarded output identity is invalid")
+		}
+	}
+	if err := validateOptionalNormalizationMetadata(m); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateOptionalNormalizationMetadata(m NormalizationAttempt) error {
+	if m.Input != nil {
+		if err := validateLinked(m.Input.RunManifest); err != nil {
+			return fmt.Errorf("normalization run manifest identity is invalid")
+		}
+		if err := validateLinked(m.Input.ProviderAttempt); err != nil {
+			return fmt.Errorf("normalization provider attempt identity is invalid")
+		}
+		if err := validateLinked(m.Input.NativeOutput); err != nil {
+			return fmt.Errorf("normalization native output identity is invalid")
+		}
+		if err := validateLinked(m.Input.Diff); err != nil {
+			return fmt.Errorf("normalization diff identity is invalid")
+		}
+	}
+	if m.Instruction != nil {
+		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v1"); err != nil {
+			return err
+		}
+	}
+	if m.OutputSchema != nil {
+		if err := validateVersioned(m.OutputSchema, "output-schema", "normalized-review.v1"); err != nil {
+			return err
+		}
+	}
+	if m.RawModelOutputSHA256 != "" && !artifacts.ValidSHA256(m.RawModelOutputSHA256) {
+		return fmt.Errorf("normalization raw output digest is invalid")
+	}
+	if m.AcceptedInlineCount != nil && *m.AcceptedInlineCount < 0 {
+		return fmt.Errorf("normalization inline counts are invalid")
+	}
+	if m.RelocatedInlineCount != nil && *m.RelocatedInlineCount < 0 {
+		return fmt.Errorf("normalization inline counts are invalid")
+	}
+	return nil
+}
+
+func validateVersioned(obj *VersionedObject, path, version string) error {
+	if obj == nil || obj.Path != path || obj.Version != version || obj.SizeBytes < 1 || !artifacts.ValidSHA256(obj.SHA256) {
+		return fmt.Errorf("normalization %s identity is invalid", path)
+	}
+	return nil
+}
+
+func validateLinked(obj LinkedObject) error {
+	if artifacts.ValidRelativePath(obj.Path) != nil || obj.SizeBytes < 0 || !artifacts.ValidSHA256(obj.SHA256) {
+		return fmt.Errorf("linked object identity is invalid")
+	}
+	return nil
+}
+
+func validateOutcome(outcome, classification string) error {
+	if outcome != "success" && outcome != "failed" {
+		return fmt.Errorf("attempt outcome is invalid")
+	}
+	if _, ok := classifications[classification]; !ok {
+		return fmt.Errorf("attempt classification is invalid")
+	}
+	if outcome == "success" && classification != string(reviewer.Success) {
+		return fmt.Errorf("attempt outcome is inconsistent")
+	}
+	if outcome == "failed" && classification == string(reviewer.Success) {
+		return fmt.Errorf("attempt outcome is inconsistent")
+	}
+	return nil
+}
+
+func validateTimes(started, completed string, elapsed int64) error {
+	startTime, err := time.Parse(time.RFC3339, started)
+	if err != nil {
+		return fmt.Errorf("attempt timestamps are invalid")
+	}
+	endTime, err := time.Parse(time.RFC3339, completed)
+	if err != nil {
+		return fmt.Errorf("attempt timestamps are invalid")
+	}
+	if endTime.Before(startTime) || elapsed < 0 {
+		return fmt.Errorf("attempt timestamps are invalid")
+	}
+	return nil
+}
+
+func validProvider(provider string) bool {
+	_, ok := canonicalProviders[provider]
+	return ok
+}
+
+// ProviderAttemptPath is the run-relative path for a provider attempt manifest.
+func ProviderAttemptPath(provider, attemptID string) string {
+	return "providers/" + provider + "/review/" + attemptID + "/manifest.json"
+}
+
+// NormalizationAttemptPath is the run-relative path for a normalization attempt manifest.
+func NormalizationAttemptPath(provider, attemptID string) string {
+	return "providers/" + provider + "/normalization/" + attemptID + "/manifest.json"
+}
+
+// ProviderOutputPath is the run-relative path for retained native output.
+func ProviderOutputPath(provider, attemptID string) string {
+	return "providers/" + provider + "/review/" + attemptID + "/native-output"
+}
+
+// NormalizationOutputPath is the run-relative path for retained normalized output.
+func NormalizationOutputPath(provider, attemptID string) string {
+	return "providers/" + provider + "/normalization/" + attemptID + "/normalized-output"
+}
+
+// NormalizationInstructionPath is the run-relative instruction artifact path.
+func NormalizationInstructionPath(provider, attemptID string) string {
+	return "providers/" + provider + "/normalization/" + attemptID + "/instruction"
+}
+
+// NormalizationSchemaPath is the run-relative output-schema artifact path.
+func NormalizationSchemaPath(provider, attemptID string) string {
+	return "providers/" + provider + "/normalization/" + attemptID + "/output-schema"
+}

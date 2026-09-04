@@ -59,6 +59,12 @@ func TestParseReviewPROptionsRequiresRepoPRBucket(t *testing.T) {
 	}
 }
 
+func TestParseFinalizeRequiresInput(t *testing.T) {
+	if code := runFinalize(nil); code != 2 {
+		t.Fatalf("missing input exit=%d", code)
+	}
+}
+
 func TestWriteStatusKeepsSafeNativeProcessMetadata(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "status.json")
 	exitCode := 2

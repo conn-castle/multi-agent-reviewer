@@ -27,6 +27,11 @@ func OpenRegular(path string) (*os.File, os.FileInfo, error) {
 	return file, info, nil
 }
 
+// ValidSHA256 reports whether value is a lowercase SHA-256 hex digest.
+func ValidSHA256(value string) bool {
+	return validSHA256Hex(value)
+}
+
 // HashRegularFile streams SHA-256 from one opened regular file. The copied
 // size must match the size observed at open.
 func HashRegularFile(path string) (int64, string, error) {

@@ -1,0 +1,264 @@
+package finalize
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+)
+
+const (
+	maxReviewListBytes = 8 << 20
+	maxReviewPages     = 20
+	reviewPageSize     = 100
+	pendingState       = "PENDING"
+)
+
+// Publisher looks up or creates one GitHub pull request review.
+type Publisher interface {
+	Identity(context.Context) (string, error)
+	FindMarker(ctx context.Context, owner, repo string, pull int, marker string) (*postgres.Publication, error)
+	Create(ctx context.Context, owner, repo string, pull int, review ReviewRequest) (*postgres.Publication, error)
+}
+
+// GitHubPublisher publishes through the extracted gh api boundary.
+type GitHubPublisher struct {
+	Client githubcli.Client
+
+	mu    sync.Mutex
+	login string
+}
+
+// NewGitHubPublisher returns a publisher that uses gh without extracting a token.
+func NewGitHubPublisher(run githubcli.Runner) *GitHubPublisher {
+	return &GitHubPublisher{Client: githubcli.Client{Run: run}}
+}
+
+// Identity returns the authenticated publisher login and retains it in memory.
+func (p *GitHubPublisher) Identity(ctx context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.login != "" {
+		return p.login, nil
+	}
+	login, err := p.Client.ViewerLogin(ctx)
+	if err != nil {
+		return "", fail("github", "GitHub publisher identity could not be verified")
+	}
+	p.login = login
+	return login, nil
+}
+
+func (p *GitHubPublisher) reviewsPath(owner, repo string, pull int) (string, error) {
+	if owner == "" || repo == "" || pull < 1 || strings.Contains(owner, "/") || strings.Contains(repo, "/") {
+		return "", fail("github", "GitHub review path is invalid")
+	}
+	return fmt.Sprintf("repos/%s/%s/pulls/%d/reviews", owner, repo, pull), nil
+}
+
+// FindMarker paginates reviews and accepts only an exact marker from this publisher.
+func (p *GitHubPublisher) FindMarker(ctx context.Context, owner, repo string, pull int, marker string) (*postgres.Publication, error) {
+	login, err := p.Identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	path, err := p.reviewsPath(owner, repo, pull)
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := p.Client.SlurpPages(ctx, path)
+	if err != nil {
+		if status == 401 || status == 403 {
+			return nil, fail("github", "GitHub authentication is required")
+		}
+		return nil, fail("github", "GitHub review listing failed")
+	}
+	if len(body) > maxReviewListBytes {
+		return nil, fail("github", "GitHub review listing exceeded the capture limit")
+	}
+	if _, err := reviewPages(body); err != nil {
+		return nil, err
+	}
+	items, err := githubcli.FlattenSlurp(body)
+	if err != nil {
+		return nil, fail("github", "GitHub review listing was not a complete JSON document")
+	}
+	var found *postgres.Publication
+	for _, item := range items {
+		review, ok, err := parseListedReview(item)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if review.UserLogin != login {
+			continue
+		}
+		if strings.EqualFold(review.State, pendingState) || review.SubmittedAt == "" {
+			continue
+		}
+		if !HasExactMarker(review.Body, marker) {
+			continue
+		}
+		if found != nil {
+			return nil, fail("github", "GitHub review marker matched more than one review")
+		}
+		found = &postgres.Publication{
+			ReviewID: review.ID,
+			URL:      review.HTMLURL,
+			Commit:   review.CommitID,
+			Login:    review.UserLogin,
+		}
+	}
+	return found, nil
+}
+
+type listedReview struct {
+	ID          int64
+	Body        string
+	State       string
+	HTMLURL     string
+	CommitID    string
+	SubmittedAt string
+	UserLogin   string
+}
+
+func parseListedReview(raw json.RawMessage) (listedReview, bool, error) {
+	var parsed struct {
+		ID          json.Number `json:"id"`
+		Body        string      `json:"body"`
+		State       string      `json:"state"`
+		HTMLURL     string      `json:"html_url"`
+		CommitID    *string     `json:"commit_id"`
+		SubmittedAt string      `json:"submitted_at"`
+		User        *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return listedReview{}, false, fail("github", "GitHub review listing was not valid JSON")
+	}
+	id, err := parsed.ID.Int64()
+	if err != nil || id < 1 {
+		return listedReview{}, false, fail("github", "GitHub review identity is invalid")
+	}
+	login := ""
+	if parsed.User != nil {
+		login = parsed.User.Login
+	}
+	commit := ""
+	if parsed.CommitID != nil {
+		commit = *parsed.CommitID
+	}
+	return listedReview{
+		ID:          id,
+		Body:        parsed.Body,
+		State:       parsed.State,
+		HTMLURL:     parsed.HTMLURL,
+		CommitID:    commit,
+		SubmittedAt: parsed.SubmittedAt,
+		UserLogin:   login,
+	}, true, nil
+}
+
+func reviewPages(body []byte) (int, error) {
+	var pages []json.RawMessage
+	if err := json.Unmarshal(body, &pages); err != nil {
+		return 0, fail("github", "GitHub review listing was not a complete JSON document")
+	}
+	if len(pages) > maxReviewPages {
+		return 0, fail("github", "GitHub review listing exceeded the page bound")
+	}
+	if len(pages) == maxReviewPages {
+		last := pages[len(pages)-1]
+		var inner []json.RawMessage
+		if json.Unmarshal(last, &inner) == nil && len(inner) >= reviewPageSize {
+			return 0, fail("github", "GitHub review listing exceeded the page bound")
+		}
+	}
+	return len(pages), nil
+}
+
+// Create posts one review and requires a positive returned identity.
+func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull int, review ReviewRequest) (*postgres.Publication, error) {
+	login, err := p.Identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	path, err := p.reviewsPath(owner, repo, pull)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(review)
+	if err != nil {
+		return nil, fail("github", "GitHub review request could not be encoded")
+	}
+	status, body, err := p.Client.Post(ctx, path, payload)
+	if err != nil {
+		diag := githubcli.ParseDiagnostic(status, body)
+		if status == 401 {
+			return nil, fail("github", "GitHub authentication is required")
+		}
+		if status == 403 || status == 422 {
+			return nil, fail("github", diag.Error())
+		}
+		return nil, fail("github", "GitHub review creation failed")
+	}
+	created, err := parseCreatedReview(body)
+	if err != nil {
+		return nil, err
+	}
+	if created.Login != "" && created.Login != login {
+		return nil, fail("github", "GitHub review was not created by the configured publisher")
+	}
+	if created.Login == "" {
+		created.Login = login
+	}
+	if created.Commit != review.CommitID {
+		return nil, fail("github", "GitHub review commit does not match the reviewed head")
+	}
+	return created, nil
+}
+
+func parseCreatedReview(body []byte) (*postgres.Publication, error) {
+	var parsed struct {
+		ID       json.Number `json:"id"`
+		HTMLURL  string      `json:"html_url"`
+		CommitID *string     `json:"commit_id"`
+		User     *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fail("github", "GitHub review response was not valid JSON")
+	}
+	id, err := parsed.ID.Int64()
+	if err != nil || id < 1 {
+		return nil, fail("github", "GitHub review identity is invalid")
+	}
+	if !validPublicationURL(parsed.HTMLURL) {
+		return nil, fail("github", "GitHub review URL is missing")
+	}
+	commit := ""
+	if parsed.CommitID != nil {
+		commit = strings.TrimSpace(*parsed.CommitID)
+	}
+	if !validCommit(commit) {
+		return nil, fail("github", "GitHub review commit is missing")
+	}
+	login := ""
+	if parsed.User != nil {
+		login = parsed.User.Login
+	}
+	return &postgres.Publication{
+		ReviewID: id,
+		URL:      parsed.HTMLURL,
+		Commit:   commit,
+		Login:    login,
+	}, nil
+}

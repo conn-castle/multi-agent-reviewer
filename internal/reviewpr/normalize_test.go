@@ -14,6 +14,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -88,8 +89,8 @@ func TestSiblingNormalizationFailureDoesNotBlockSuccess(t *testing.T) {
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
-	if err == nil || !result.Failed {
-		t.Fatal("normalization sibling failure must fail the aggregate")
+	if err != nil || result.Failed {
+		t.Fatalf("recorded normalization sibling failure failed the aggregate: err=%v failed=%v", err, result.Failed)
 	}
 	var codex, grok ProviderAttempt
 	for _, attempt := range result.Attempts {
@@ -176,8 +177,11 @@ func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if got := renderPreview(reviewer.Codex, stored); got != result.Attempts[0].Preview {
+	if got := renderPreview(result.RunID, reviewer.Codex, result.Prepared.HeadCommit, stored); got != result.Attempts[0].Preview {
 		t.Fatalf("preview diverged from stored canonical result\nwant: %s\ngot: %s", got, result.Attempts[0].Preview)
+	}
+	if !strings.Contains(result.Attempts[0].Preview, finalize.MarkerLine(result.RunID, reviewer.Codex)) {
+		t.Fatalf("preview missing publication marker: %s", result.Attempts[0].Preview)
 	}
 }
 
@@ -198,8 +202,8 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
-	if err == nil {
-		t.Fatal("credential normalized output was accepted")
+	if err != nil {
+		t.Fatalf("recorded credential rejection failed the aggregate: %v", err)
 	}
 	norm := result.Attempts[0].Normalization
 	if norm == nil || norm.Manifest.NormalizedOutput != nil || norm.Manifest.DiscardedNormalizedOutput == nil {
@@ -351,7 +355,9 @@ func TestIndependentReviewAndNormalizeDeadlines(t *testing.T) {
 }
 
 func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
-	got := renderPreview(reviewer.Codex, normalize.Review{
+	runID := "abcdefghijklmnop"
+	head := strings.Repeat("b", 40)
+	got := renderPreview(runID, reviewer.Codex, head, normalize.Review{
 		Event:           normalize.EventRequestChanges,
 		OverallMarkdown: "Please fix the widget.",
 		InlineComments: []normalize.InlineComment{{
@@ -361,7 +367,7 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 			Side: normalize.SideRight,
 		}},
 	})
-	for _, want := range []string{"codex review preview", "event: REQUEST_CHANGES", "Please fix the widget.", `"README" RIGHT:1`, "Rename this."} {
+	for _, want := range []string{"codex review preview", "event: REQUEST_CHANGES", "Please fix the widget.", `"README" RIGHT:1`, "Rename this.", "# Codex review", finalize.MarkerLine(runID, reviewer.Codex)} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %s", want, got)
 		}
@@ -369,7 +375,7 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 }
 
 func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
-	got := renderPreview(reviewer.Codex, normalize.Review{
+	got := renderPreview("abcdefghijklmnop", reviewer.Codex, strings.Repeat("b", 40), normalize.Review{
 		Event:           normalize.EventApprove,
 		OverallMarkdown: "Looks good.",
 		InlineComments: []normalize.InlineComment{{
@@ -445,6 +451,8 @@ func successEnv(t *testing.T, root string, ids []string, run func(context.Contex
 		RunContainer: run,
 		RunNormalize: normalizeFn,
 		Printer:      func(string) {},
+		Database:     &testDatabase{},
+		Publisher:    testPublisher{},
 	}
 }
 

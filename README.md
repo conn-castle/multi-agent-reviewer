@@ -9,12 +9,11 @@ paying for a separate subscription to another review service.
 
 The current local increment prepares one real GitHub pull request into an
 immutable, checksummed S3 snapshot, runs the four native reviewers against
-identical verified copies of that input, and independently normalizes each
-successful native result with subscription-authenticated Codex. It prints a
-readable preview of the review a later increment would publish. PostgreSQL,
-GitHub publication, and AWS infrastructure definition are not implemented yet.
-The fixture-based `demo-native` command remains available as a cheap native-only
-diagnostic.
+identical verified copies of that input, independently normalizes each
+successful native result with subscription-authenticated Codex, records the
+run in local PostgreSQL, and publishes each successful normalized review to
+GitHub. AWS infrastructure definition is not implemented yet. The fixture-based
+`demo-native` command remains available as a cheap native-only diagnostic.
 
 ## Product Principles
 
@@ -39,7 +38,8 @@ The current `Reviewer` interface fits four subscription-backed adapters:
 
 Each adapter writes that provider's exact native review body. Reviewers receive
 the same exact checkout and PR context; they do not receive GitHub, AWS,
-database, sibling, or metered API-key credentials.
+database, sibling, or metered API-key credentials. GitHub publication and
+PostgreSQL access stay in trusted host code.
 
 ### Local development models
 
@@ -59,30 +59,45 @@ production model policy is a separate concern.
 
 ## Review a GitHub pull request
 
-From the repository root, with Docker, `gh` authentication, an AWS Region, and
-a pre-provisioned development S3 bucket:
+From the repository root, with Docker Compose PostgreSQL, `gh` authentication,
+an AWS Region, and a pre-provisioned development S3 bucket:
 
 ```bash
+docker compose up -d --wait
+export MAR_DATABASE_URL='postgres://mar:mar@127.0.0.1:5433/mar?sslmode=disable'
 go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-bucket
 ```
 
-The command validates GitHub authentication, the AWS Region, bucket access, and
-Codex subscription auth (required for normalization even when Codex is not a
-selected reviewer) before creating a run. It then prepares one credential-free
-snapshot, uploads it immutably to `runs/{run_id}/...` (writing
-`run-manifest.json` last), and gives every selected provider its own verified
-S3 download of that same input. Each successful native review is independently
-normalized by Codex against the exact reviewed diff; invalid inline locations
-are moved into the overall body. Use `--providers codex,grok` to run a subset.
-Do not use a pull request in this repository as the example; choose an external
-test PR.
+`MAR_DATABASE_URL` is the only local database credential input. The command
+validates GitHub authentication and the publisher actor, the AWS Region, bucket
+access, database connectivity, and Codex subscription auth (required for
+normalization even when Codex is not a selected reviewer) before creating a
+run. It then prepares one credential-free snapshot, uploads it immutably to
+`runs/{run_id}/...` (writing `run-manifest.json` last), and gives every
+selected provider its own verified S3 download of that same input. Each
+successful native review is independently normalized by Codex against the exact
+reviewed diff; invalid inline locations are moved into the overall body. Each
+terminal branch is then finalized: S3 evidence is revalidated, the run is
+recorded in PostgreSQL, and a successful normalized review is published to
+GitHub as one provider-labelled review against the reviewed head. Use
+`--providers codex,grok` to run a subset. Do not use a pull request in this
+repository as the example; choose an external test PR authored by a different
+identity than the configured publisher if the normalized event is `APPROVE`.
+Both user credentials and short-lived GitHub App installation tokens are
+supported.
 
 The command prints the run ID, S3 prefix, local run directory, a publication
-preview for each successful normalization (event, overall Markdown, and valid
-inline comments), and every provider-review and normalization outcome. It
-returns nonzero when preparation, S3 handoff, a provider review, or a
-normalization attempt fails. Sibling branches still finish, and successful
-previews and artifacts remain available.
+preview whose body is the GitHub review body including the hidden marker, and
+every provider-review, normalization, and publication outcome. Provider and
+normalizer failures are recorded product outcomes when finalization succeeds
+and do not fail sibling branches. The command returns nonzero when
+preparation, S3 handoff, finalization, database, or GitHub publication fails,
+or when a completion manifest cannot be committed. Retry a single branch
+without rerunning a model:
+
+```bash
+go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/finalize-<provider>.json
+```
 
 ## Native fixture demo
 
@@ -112,7 +127,7 @@ go run ./cmd/reviewer demo-native --providers codex,antigravity,grok
 
 `review-pr` and `demo-native` use subscription authentication only. They never
 pass metered provider API keys, GitHub tokens, AWS credentials, or database
-credentials into a reviewer process.
+credentials into a reviewer or normalizer process.
 
 Antigravity's host login stores its subscription token in the Linux Secret
 Service (service `gemini`, username `antigravity`). The demo projects that

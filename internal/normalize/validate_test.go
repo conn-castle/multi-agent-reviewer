@@ -19,6 +19,56 @@ const sampleDiff = `diff --git a/file.go b/file.go
  context
 `
 
+func TestRevalidateRequiresCanonicalBytesAndValidLocations(t *testing.T) {
+	raw := []byte(`{
+  "overall_markdown": "Needs a small fix.",
+  "event": "REQUEST_CHANGES",
+  "inline_comments": [
+    {"body": "Valid addition note.", "path": "file.go", "line": 2, "side": "RIGHT"}
+  ]
+}`)
+	canonical, err := Canonicalize(raw, []byte(sampleDiff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Revalidate(canonical.Canonical, []byte(sampleDiff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Event != EventRequestChanges || len(got.InlineComments) != 1 {
+		t.Fatalf("%+v", got)
+	}
+	relocated, err := Canonicalize([]byte(`{"overall_markdown":"Needs a small fix.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Valid addition note.","path":"file.go","line":2,"side":"RIGHT"},{"body":"bad","path":"file.go","line":99,"side":"RIGHT"}]}`), []byte(sampleDiff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Revalidate(canonical.Canonical, []byte("not a diff")); err == nil {
+		t.Fatal("invalid diff was accepted")
+	}
+	otherDiff := []byte(`diff --git a/other.go b/other.go
+--- a/other.go
++++ b/other.go
+@@ -1 +1 @@
+-old
++new
+`)
+	if _, err := Revalidate(relocated.Canonical, otherDiff); err == nil || !strings.Contains(err.Error(), "not on the reviewed diff") {
+		t.Fatalf("off-diff canonical location err=%v", err)
+	}
+	tweaked := append([]byte{}, canonical.Canonical...)
+	tweaked[len(tweaked)-2] = ' '
+	if _, err := Revalidate(tweaked, []byte(sampleDiff)); reviewer.Classify(err) != reviewer.InvalidOutput {
+		t.Fatalf("non-canonical bytes class=%s err=%v", reviewer.Classify(err), err)
+	}
+}
+
+func TestCanonicalizeRejectsMarkerSentinel(t *testing.T) {
+	raw := []byte(`{"overall_markdown":"Looks good. ` + MarkerSentinel + `","event":"APPROVE","inline_comments":[]}`)
+	if _, err := Canonicalize(raw, []byte(sampleDiff)); reviewer.Classify(err) != reviewer.InvalidOutput {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+	}
+}
+
 func TestCanonicalizeRelocatesInvalidLocations(t *testing.T) {
 	raw := []byte(`{
   "overall_markdown": "Needs a small fix.",

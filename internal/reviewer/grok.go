@@ -34,6 +34,10 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			"--output-format", "json",
 			"--model", req.Model,
 			"--reasoning-effort", req.Reasoning,
+			"--permission-mode", "dontAsk",
+			"--allow", "Read",
+			"--allow", "Grep",
+			"--allow", "Bash(git )",
 		},
 		Dir: req.CheckoutPath,
 		ExtraEnv: append([]EnvAssignment{
@@ -72,8 +76,16 @@ func extractGrokResult(stdout []byte) ([]byte, error) {
 	case "end_turn":
 	case "":
 		return nil, classified(Grok, "extract", InvalidOutput, "review envelope is missing stopReason")
+	case "max_tokens":
+		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at max_tokens")
+	case "max_turn_requests":
+		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at max_turn_requests")
+	case "refusal":
+		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at refusal")
+	case "cancelled":
+		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at cancelled")
 	default:
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopReason is not end_turn")
+		return nil, classified(Grok, "extract", InvalidOutput, "review envelope has an unrecognized incomplete stopReason")
 	}
 	text := jsonString(payload["text"])
 	if strings.TrimSpace(text) == "" {

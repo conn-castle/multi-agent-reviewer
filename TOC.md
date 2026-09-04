@@ -13,8 +13,9 @@ prescribing architecture or future structure.
 
 ## Implemented application
 
-- [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr` and `demo-native`
-  host commands and the in-container `review` and `normalize` subcommands
+- [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`, and
+  `demo-native` host commands and the in-container `review` and `normalize`
+  subcommands
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
 - [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
@@ -24,7 +25,17 @@ prescribing architecture or future structure.
 - [`internal/artifacts/`](internal/artifacts/) — immutable S3 upload and
   verified download
 - [`internal/reviewpr/`](internal/reviewpr/) — `review-pr` orchestration,
-  provider-attempt and normalization-attempt manifests, and review preview
+  provider-attempt and normalization-attempt manifests, review preview, and
+  per-branch finalization
+- [`internal/finalize/`](internal/finalize/) — trusted S3 revalidation,
+  PostgreSQL recording, and GitHub publication
+- [`internal/postgres/`](internal/postgres/) — embedded SQL schema, pool, and
+  transactional history writes
+- [`internal/githubcli/`](internal/githubcli/) — credential-safe `gh api`
+  runner used by preparation and publication
+- [`internal/manifests/`](internal/manifests/) — shared attempt-manifest types
+  and strict decode/validation
+- [`compose.yaml`](compose.yaml) — local PostgreSQL service
 - [`internal/containerrun/`](internal/containerrun/) — local provider and
   normalizer container execution, auth projection, image names, and model
   selections

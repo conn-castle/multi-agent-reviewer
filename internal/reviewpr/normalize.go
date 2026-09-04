@@ -312,6 +312,8 @@ func finishNormalization(env Env, work NormalizationWork, attempt NormalizationA
 		return attempt
 	}
 	attempt.Manifest = manifest
+	attempt.ManifestSHA256 = sum
+	attempt.ManifestSize = size
 	attempt.Err = runErr
 	return attempt
 }

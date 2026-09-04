@@ -18,6 +18,8 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -47,11 +49,75 @@ func TestDockerRunArgsMountsInputWithoutCloudCredentials(t *testing.T) {
 	if !strings.Contains(args, "--context\n/input/context/README.md") && !strings.Contains(args, "/input/context/README.md") {
 		t.Fatalf("context path=%s", args)
 	}
-	for _, leaked := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "/.aws"} {
+	for _, leaked := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "/.aws", "MAR_DATABASE_URL", "DATABASE_URL", "PGPASSWORD"} {
 		if strings.Contains(args, leaked) {
 			t.Fatalf("leaked %s", leaked)
 		}
 	}
+	norm := strings.Join(containerrun.NormalizeArgs(containerrun.NormalizeJob{
+		Provider:   reviewer.Grok,
+		Name:       "mar-norm-abcdefghijklmnop-grok",
+		Image:      containerrun.ImageName(reviewer.Codex),
+		Auth:       "/tmp/auth",
+		InputDir:   "/tmp/input",
+		SchemaDir:  "/tmp/schema",
+		OutputDir:  "/tmp/output",
+		OutputFile: "normalized-output",
+		Model:      "gpt-5.6-luna",
+		Reasoning:  "low",
+	}), "\n")
+	for _, leaked := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GITHUB_TOKEN", "MAR_DATABASE_URL", "DATABASE_URL", "PGPASSWORD"} {
+		if strings.Contains(norm, leaked) {
+			t.Fatalf("normalizer leaked %s", leaked)
+		}
+	}
+}
+
+func withHistory(env Env) Env {
+	if env.Database == nil {
+		env.Database = &testDatabase{}
+	}
+	if env.Publisher == nil {
+		env.Publisher = testPublisher{}
+	}
+	return env
+}
+
+type testDatabase struct {
+	mu          sync.Mutex
+	records     []postgres.Record
+	sawDeadline bool
+}
+
+func (*testDatabase) ExistingPublication(context.Context, string, string) (*postgres.Publication, error) {
+	return nil, nil
+}
+
+func (db *testDatabase) Record(ctx context.Context, rec postgres.Record) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if _, ok := ctx.Deadline(); ok {
+		db.sawDeadline = true
+	}
+	db.records = append(db.records, rec)
+	return nil
+}
+
+type testPublisher struct{}
+
+func (testPublisher) Identity(context.Context) (string, error) { return "publisher", nil }
+
+func (testPublisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
+	return nil, nil
+}
+
+func (testPublisher) Create(_ context.Context, _, _ string, _ int, review finalize.ReviewRequest) (*postgres.Publication, error) {
+	return &postgres.Publication{
+		ReviewID: 1,
+		URL:      "https://github.com/acme/widget/pull/3#pullrequestreview-1",
+		Commit:   review.CommitID,
+		Login:    "publisher",
+	}, nil
 }
 
 func TestRunRejectsInvalidInjectedID(t *testing.T) {
@@ -63,13 +129,13 @@ func TestRunRejectsInvalidInjectedID(t *testing.T) {
 		PullNumber: 3,
 		Bucket:     "mar-dev-bucket",
 		Providers:  []string{reviewer.Codex},
-	}, Env{
+	}, withHistory(Env{
 		Store:      newMemoryStore(),
 		Region:     "us-east-1",
 		GitHubAuth: func(context.Context) error { return nil },
 		NewID:      func() (string, error) { return "not-a-valid-id", nil },
 		Printer:    func(string) {},
-	})
+	}))
 	if err == nil || result.RunDir != "" {
 		t.Fatalf("invalid id created a run dir err=%v dir=%q", err, result.RunDir)
 	}
@@ -112,6 +178,9 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 		RunNormalize: writeApprovedNormalized,
 		Printer:      func(string) {},
 	}
+	db := &testDatabase{}
+	env.Database = db
+	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
 		RepoRoot:   root,
 		Repository: "acme/widget",
@@ -122,8 +191,8 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
-	if err == nil || !result.Failed {
-		t.Fatal("sibling failure must fail the aggregate")
+	if err != nil || result.Failed {
+		t.Fatalf("recorded sibling failure failed the aggregate: err=%v failed=%v", err, result.Failed)
 	}
 	if len(result.Attempts) != 2 {
 		t.Fatalf("attempts=%d", len(result.Attempts))
@@ -149,6 +218,12 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if reviewer.Classify(claude.Err) != reviewer.NativeFailed {
 		t.Fatalf("claude class=%s err=%v", reviewer.Classify(claude.Err), claude.Err)
 	}
+	if claude.FinalizerErr != nil || claude.Finalization == nil {
+		t.Fatalf("failed sibling was not recorded: %+v err=%v", claude.Finalization, claude.FinalizerErr)
+	}
+	if codex.Finalization == nil || codex.Finalization.Publication == nil {
+		t.Fatalf("successful sibling was not published: %+v", codex.Finalization)
+	}
 	foundManifest := false
 	foundBody := false
 	store.mu.Lock()
@@ -166,6 +241,33 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	}
 	if foundBody {
 		t.Fatal("failed provider uploaded a native body")
+	}
+	if !db.sawDeadline {
+		t.Fatal("finalization context had no deadline")
+	}
+	if len(db.records) != 2 {
+		t.Fatalf("records=%d", len(db.records))
+	}
+	var sawFailed, sawPublished bool
+	for _, rec := range db.records {
+		switch rec.Provider.Provider {
+		case reviewer.Claude:
+			if rec.Provider.ProviderOutcome != "failed" || rec.Provider.GitHubReviewID != nil {
+				t.Fatalf("failed record=%+v", rec.Provider)
+			}
+			sawFailed = true
+		case reviewer.Codex:
+			if rec.Provider.ProviderOutcome != "success" || rec.Provider.GitHubReviewID == nil || *rec.Provider.GitHubReviewID != 1 {
+				t.Fatalf("successful record=%+v", rec.Provider)
+			}
+			if rec.Provider.PublisherLogin != "publisher" {
+				t.Fatalf("publication login=%q", rec.Provider.PublisherLogin)
+			}
+			sawPublished = true
+		}
+	}
+	if !sawFailed || !sawPublished {
+		t.Fatalf("missing provider records failed=%v published=%v", sawFailed, sawPublished)
 	}
 }
 
@@ -196,11 +298,12 @@ func TestContainerFailureCannotBecomeSuccessFromOutputFile(t *testing.T) {
 		},
 		Printer: func(string) {},
 	}
+	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
 		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
 		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
 	}, env)
-	if err == nil || reviewer.Classify(result.Attempts[0].Err) != reviewer.NativeFailed {
+	if err != nil || reviewer.Classify(result.Attempts[0].Err) != reviewer.NativeFailed {
 		t.Fatalf("container failure became success: result=%+v err=%v", result.Attempts[0], err)
 	}
 	if result.Attempts[0].Manifest.NativeOutput != nil {
@@ -244,11 +347,12 @@ func TestMutatedCheckoutCannotBecomeSuccessfulAttempt(t *testing.T) {
 		},
 		Printer: func(string) {},
 	}
+	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
 		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
 		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
 	}, env)
-	if err == nil || reviewer.Classify(result.Attempts[0].Err) != reviewer.InvalidOutput {
+	if err != nil || reviewer.Classify(result.Attempts[0].Err) != reviewer.InvalidOutput {
 		t.Fatalf("mutated checkout became success: result=%+v err=%v", result.Attempts[0], err)
 	}
 	if result.Attempts[0].Manifest.CheckoutIntegrity != "mutated" || result.Attempts[0].Manifest.NativeOutput != nil {
@@ -289,6 +393,7 @@ func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 	}
 	corrupt := &corruptAfterUpload{inner: store, key: "runs/abcdefghijklmnop/diff.patch"}
 	env.Store = corrupt
+	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
 		RepoRoot:   root,
 		Repository: "acme/widget",
@@ -332,6 +437,7 @@ func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 		},
 		Printer: func(string) {},
 	}
+	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
 		RepoRoot:   root,
 		Repository: "acme/widget",
@@ -342,8 +448,8 @@ func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
-	if err == nil {
-		t.Fatal("credential output was accepted")
+	if err != nil {
+		t.Fatalf("recorded credential rejection failed the aggregate: %v", err)
 	}
 	attempt := result.Attempts[0]
 	if attempt.Manifest.NativeOutput != nil || attempt.Manifest.DiscardedNativeOutput == nil {
@@ -384,6 +490,7 @@ func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 		},
 		Printer: func(line string) { printed = append(printed, line) },
 	}
+	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
 		RepoRoot:   root,
 		Repository: "acme/widget",
@@ -396,6 +503,12 @@ func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 	}
 	if err == nil || reviewer.Classify(result.Attempts[0].Err) != ClassificationArtifactTransfer {
 		t.Fatalf("missing manifest class=%s err=%v", reviewer.Classify(result.Attempts[0].Err), err)
+	}
+	if !strings.Contains(err.Error(), "attempt manifest could not be uploaded") {
+		t.Fatalf("aggregate err=%v", err)
+	}
+	if strings.Contains(err.Error(), "completion manifest was not committed") {
+		t.Fatalf("masked root cause: %v", err)
 	}
 	if result.Attempts[0].Manifest.Outcome != "failed" || result.Attempts[0].Manifest.Classification != string(ClassificationArtifactTransfer) || result.Attempts[0].Manifest.NativeOutput != nil {
 		t.Fatalf("uncommitted attempt was presented as complete: %+v", result.Attempts[0].Manifest)

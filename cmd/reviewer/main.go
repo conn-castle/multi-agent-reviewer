@@ -12,8 +12,12 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 )
@@ -32,6 +36,8 @@ func main() {
 		os.Exit(runReview(os.Args[2:]))
 	case "normalize":
 		os.Exit(runNormalize(os.Args[2:]))
+	case "finalize":
+		os.Exit(runFinalize(os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -46,6 +52,7 @@ func usage() {
   reviewer demo-native [--providers <provider,...>]
   reviewer demo-native --short-timeout-provider <provider> --timeout <duration>
   reviewer review-pr --repo <owner/name> --pr <number> --bucket <bucket> [--providers <provider,...>]
+  reviewer finalize --input <request.json>
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
   reviewer normalize --native --diff --schema --output --model --reasoning
 `)
@@ -174,6 +181,58 @@ func parseReviewPROptions(args []string) (reviewpr.Options, error) {
 		Bucket:     *bucket,
 		Providers:  selected,
 	}, nil
+}
+
+func runFinalize(args []string) int {
+	fs := flag.NewFlagSet("finalize", flag.ContinueOnError)
+	input := fs.String("input", "", "path to a finalize-<provider>.json request")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*input) == "" {
+		fmt.Fprintln(os.Stderr, "--input is required")
+		return 2
+	}
+	raw, err := os.ReadFile(*input)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "finalization request could not be read")
+		return 1
+	}
+	req, err := finalize.DecodeRequest(raw)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	store, _, err := artifacts.LoadDefault(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	db, err := postgres.Open(ctx, postgres.URLFromEnv())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer db.Close()
+	pub := finalize.NewGitHubPublisher(githubcli.Run)
+	result, err := finalize.Run(ctx, req, finalize.Deps{Store: store, DB: db, Publisher: pub})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("provider: %s\n", result.Provider)
+	fmt.Printf("outcome: %s\n", result.Outcome)
+	fmt.Printf("classification: %s\n", result.Classification)
+	if result.Publication != nil {
+		status := "published"
+		if result.Reused {
+			status = "reused"
+		}
+		fmt.Printf("github: %s %d %s\n", status, result.Publication.ReviewID, result.Publication.URL)
+	}
+	return 0
 }
 
 func runReview(args []string) int {

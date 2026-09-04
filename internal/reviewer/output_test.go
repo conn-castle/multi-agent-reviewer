@@ -170,6 +170,18 @@ func TestExtractRequiresExactlyOneJSONDocument(t *testing.T) {
 	if Classify(errorExtract(extractGrokResult(grokTwo))) != InvalidOutput {
 		t.Fatal("grok second JSON document must be rejected")
 	}
+	for reason, want := range map[string]string{
+		"max_tokens":        "max_tokens",
+		"max_turn_requests": "max_turn_requests",
+		"refusal":           "refusal",
+		"cancelled":         "cancelled",
+		"future_reason":     "unrecognized incomplete",
+	} {
+		_, err := extractGrokResult([]byte(`{"stopReason":"` + reason + `","text":"partial"}`))
+		if Classify(err) != InvalidOutput || !strings.Contains(err.Error(), want) {
+			t.Fatalf("stopReason %q err=%v", reason, err)
+		}
+	}
 }
 
 func errorExtract(body []byte, err error) error { return err }
