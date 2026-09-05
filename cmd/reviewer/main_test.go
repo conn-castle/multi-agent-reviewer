@@ -77,8 +77,11 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	if code := runCloudStage([]string{"auth"}); code != 2 {
 		t.Fatalf("deferred auth command exit=%d", code)
 	}
-	if code := runCloudStage([]string{"fixture-prepare"}); code != 2 {
-		t.Fatalf("deferred fixture command exit=%d", code)
+	if code := runCloudStage([]string{"fixture-prepare"}); code != 1 {
+		t.Fatalf("invalid fixture request exit=%d", code)
+	}
+	if code := runCloudStage([]string{"unknown-stage"}); code != 2 {
+		t.Fatalf("unknown command exit=%d", code)
 	}
 }
 

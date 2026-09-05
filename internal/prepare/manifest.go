@@ -17,7 +17,8 @@ var requiredInputObjects = []string{
 	"context/README.md",
 }
 
-const runManifestSchema = "run-manifest.v1"
+// RunManifestSchema is the current run-manifest schema version.
+const RunManifestSchema = "run-manifest.v1"
 
 // Artifact is one immutable prepared object.
 type Artifact struct {
@@ -68,7 +69,7 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	}
 	sort.Slice(artifactsList, func(i, j int) bool { return artifactsList[i].Path < artifactsList[j].Path })
 	manifest := Manifest{
-		SchemaVersion:     runManifestSchema,
+		SchemaVersion:     RunManifestSchema,
 		RunID:             req.RunID,
 		Repository:        RepositoryIdentity{Owner: resolved.Owner, Name: resolved.Name, ID: resolved.RepositoryID},
 		PullRequest:       req.PullNumber,
@@ -119,7 +120,7 @@ func listInputFiles(workDir string) ([]string, error) {
 
 // ValidateStandaloneManifest checks schema, identity, required objects, and unique paths.
 func ValidateStandaloneManifest(got Manifest) error {
-	if got.SchemaVersion != runManifestSchema {
+	if got.SchemaVersion != RunManifestSchema {
 		return fmt.Errorf("run manifest schema is invalid")
 	}
 	if !artifacts.ValidID(got.RunID) {

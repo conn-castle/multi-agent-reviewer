@@ -25,6 +25,10 @@ WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]
 
 FROM runtime-base AS trusted
+ADD --checksum=sha256:e5bb2084ccf45087bda1c9bffdea0eb15ee67f0b91646106e466714f9de3c7e3 \
+    --chmod=0444 \
+    https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+    /etc/ssl/certs/rds-ca-bundle.pem
 ADD --checksum=sha256:afada88676dfccea384e6cc28ae990b3e31bbc55f9d75c4697f902c757fa462b \
     https://github.com/cli/cli/releases/download/v2.82.1/gh_2.82.1_linux_amd64.tar.gz \
     /tmp/gh.tgz

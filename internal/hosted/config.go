@@ -1,0 +1,64 @@
+package hosted
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+)
+
+const OutputsParameter = "/multi-agent-reviewer/hosted/outputs"
+
+// Outputs reads only the fields needed by the fixture starter. The stack also
+// publishes live/auth configuration, which this command does not consume.
+type Outputs struct {
+	StateMachineArn        string `json:"stateMachineArn"`
+	FixtureStateMachineArn string `json:"fixtureStateMachineArn"`
+	Bucket                 string `json:"bucket"`
+}
+
+type Clients struct {
+	SSM SSMAPI
+	SFN SFNAPI
+}
+
+type SSMAPI interface {
+	GetParameter(ctx context.Context, params *ssm.GetParameterInput, optFns ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
+}
+
+type SFNAPI interface {
+	ListExecutions(ctx context.Context, params *sfn.ListExecutionsInput, optFns ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error)
+	StartExecution(ctx context.Context, params *sfn.StartExecutionInput, optFns ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
+	DescribeExecution(ctx context.Context, params *sfn.DescribeExecutionInput, optFns ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
+}
+
+func LoadClients(ctx context.Context) (Clients, error) {
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return Clients{}, fmt.Errorf("AWS configuration could not be loaded: %w", err)
+	}
+	if strings.TrimSpace(cfg.Region) == "" {
+		return Clients{}, fmt.Errorf("AWS region is not configured")
+	}
+	return Clients{
+		SSM: ssm.NewFromConfig(cfg),
+		SFN: sfn.NewFromConfig(cfg),
+	}, nil
+}
+
+func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
+	out, err := api.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(OutputsParameter)})
+	if err != nil || out.Parameter == nil || out.Parameter.Value == nil {
+		return Outputs{}, fmt.Errorf("hosted operational configuration could not be read")
+	}
+	var outputs Outputs
+	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &outputs) != nil || outputs.StateMachineArn == "" || outputs.FixtureStateMachineArn == "" || outputs.Bucket == "" {
+		return Outputs{}, fmt.Errorf("hosted operational configuration is invalid")
+	}
+	return outputs, nil
+}

@@ -1,0 +1,744 @@
+import * as cdk from "aws-cdk-lib";
+import { Match, Template } from "aws-cdk-lib/assertions";
+import {
+  DROPPED_CAPABILITIES,
+  KEPT_CAPABILITIES,
+  ReviewerStack,
+} from "../lib/stack";
+
+function synth(): Template {
+  process.env.MAR_CDK_SKIP_IMAGE_BUILD = "1";
+  const app = new cdk.App();
+  const stack = new ReviewerStack(app, "Test", {
+    env: { account: "333344445555", region: "us-east-1" },
+    githubAppId: 4697897,
+    githubInstallationId: 156094796,
+    githubPrivateKeyParameterName:
+      "/multi-agent-reviewer/github-app/conn-castle/private-key",
+    artifactBucketName: "mar-v3-development-artifacts-333344445555",
+  });
+  return Template.fromStack(stack);
+}
+
+test("placeholder images cannot be synthesized outside tests", () => {
+  const worker = process.env.JEST_WORKER_ID;
+  delete process.env.JEST_WORKER_ID;
+  try {
+    expect(() => synth()).toThrow("only supported in Jest tests");
+  } finally {
+    process.env.JEST_WORKER_ID = worker;
+  }
+});
+
+function flatten(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(flatten).join("");
+  }
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(obj["Fn::Join"])) {
+      const parts = obj["Fn::Join"] as [string, unknown[]];
+      return (parts[1] ?? []).map(flatten).join(parts[0] ?? "");
+    }
+    if (obj.Ref || obj["Fn::GetAtt"] || obj["Fn::Sub"]) {
+      return "TOKEN";
+    }
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
+function machineDefinitions(template: Template): string[] {
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
+  return Object.values(machines).map((resource) =>
+    flatten(
+      (
+        resource.Properties as {
+          DefinitionString?: unknown;
+          Definition?: unknown;
+        }
+      ).DefinitionString ?? resource.Properties.Definition,
+    ),
+  );
+}
+
+function parseDefinition(text: string): Record<string, unknown> {
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
+function walkStates(
+  root: Record<string, unknown>,
+  visit: (name: string, state: Record<string, unknown>) => void,
+): void {
+  const states = root.States as
+    | Record<string, Record<string, unknown>>
+    | undefined;
+  if (!states) {
+    return;
+  }
+  for (const [name, state] of Object.entries(states)) {
+    visit(name, state);
+    if (state.ItemProcessor && typeof state.ItemProcessor === "object") {
+      walkStates(state.ItemProcessor as Record<string, unknown>, visit);
+    }
+    if (state.Iterator && typeof state.Iterator === "object") {
+      walkStates(state.Iterator as Record<string, unknown>, visit);
+    }
+  }
+}
+
+function actionsOf(statement: Record<string, unknown>): string[] {
+  const action = statement.Action;
+  return (Array.isArray(action) ? action : [action]).map(String);
+}
+
+function resourcesOf(statement: Record<string, unknown>): string[] {
+  const resource = statement.Resource;
+  if (resource === undefined) {
+    return [];
+  }
+  return (Array.isArray(resource) ? resource : [resource]).map((item) =>
+    JSON.stringify(item),
+  );
+}
+
+function taskRoleId(resource: Record<string, unknown>): string {
+  const arn = (resource.Properties as { TaskRoleArn: Record<string, string[]> })
+    .TaskRoleArn;
+  return arn["Fn::GetAtt"][0];
+}
+
+function statementsForRole(
+  template: Template,
+  roleId: string,
+): Array<Record<string, unknown>> {
+  const policies = template.findResources("AWS::IAM::Policy");
+  const statements: Array<Record<string, unknown>> = [];
+  for (const resource of Object.values(policies)) {
+    const properties = resource.Properties as {
+      Roles?: unknown[];
+      PolicyDocument: { Statement: Array<Record<string, unknown>> };
+    };
+    if (JSON.stringify(properties.Roles ?? []).includes(`"Ref":"${roleId}"`)) {
+      statements.push(...properties.PolicyDocument.Statement);
+    }
+  }
+  return statements;
+}
+
+test("synthesizes without NAT, ECS service, or load balancer", () => {
+  const template = synth();
+  template.resourceCountIs("AWS::EC2::NatGateway", 0);
+  template.resourceCountIs("AWS::ECS::Service", 0);
+  template.resourceCountIs("AWS::ElasticLoadBalancingV2::LoadBalancer", 0);
+  template.resourceCountIs("AWS::ElasticLoadBalancing::LoadBalancer", 0);
+});
+
+test("history, database credentials, and provider auth survive stack removal or replacement", () => {
+  const template = synth();
+  for (const type of [
+    "AWS::RDS::DBCluster",
+    "AWS::SecretsManager::Secret",
+    "AWS::EFS::FileSystem",
+  ]) {
+    const resources = Object.values(template.findResources(type));
+    expect(resources).toHaveLength(1);
+    for (const resource of resources) {
+      expect(resource.DeletionPolicy).toBe("Retain");
+      expect(resource.UpdateReplacePolicy).toBe("Retain");
+    }
+  }
+  template.hasResourceProperties("AWS::RDS::DBCluster", {
+    DeletionProtection: true,
+  });
+});
+
+test("Aurora is one private serverless v2 writer with min 0 and five-minute pause", () => {
+  const template = synth();
+  template.hasResourceProperties("AWS::RDS::DBCluster", {
+    Engine: "aurora-postgresql",
+    EngineVersion: "16.13",
+    BackupRetentionPeriod: 7,
+    ServerlessV2ScalingConfiguration: {
+      MinCapacity: 0,
+      MaxCapacity: 1,
+      SecondsUntilAutoPause: 300,
+    },
+  });
+  template.hasResourceProperties("AWS::RDS::DBInstance", {
+    PubliclyAccessible: false,
+  });
+  template.resourceCountIs("AWS::RDS::DBInstance", 1);
+});
+
+test("task definitions use documented CPU, memory, disk, and architecture", () => {
+  const template = synth();
+  template.hasResourceProperties("AWS::ECS::TaskDefinition", {
+    Cpu: "1024",
+    Memory: "2048",
+    RuntimePlatform: {
+      CpuArchitecture: "X86_64",
+      OperatingSystemFamily: "LINUX",
+    },
+  });
+  template.hasResourceProperties("AWS::ECS::TaskDefinition", {
+    Cpu: "1024",
+    Memory: "4096",
+  });
+  template.hasResourceProperties("AWS::ECS::TaskDefinition", {
+    Cpu: "512",
+    Memory: "2048",
+  });
+  template.hasResourceProperties("AWS::ECS::TaskDefinition", {
+    Cpu: "256",
+    Memory: "512",
+  });
+});
+
+test("task security groups have no inbound access", () => {
+  const template = synth();
+  const groups = template.findResources("AWS::EC2::SecurityGroup");
+  const taskGroupIds: string[] = [];
+  for (const [id, resource] of Object.entries(groups)) {
+    const ingress = (resource.Properties as { SecurityGroupIngress?: unknown })
+      .SecurityGroupIngress;
+    const desc = String(
+      (resource.Properties as { GroupDescription?: string }).GroupDescription ??
+        "",
+    );
+    if (desc.includes("EFS") || desc.includes("Aurora")) {
+      continue;
+    }
+    taskGroupIds.push(id);
+    if (Array.isArray(ingress) && ingress.length > 0) {
+      throw new Error(`${id} has inbound rules`);
+    }
+  }
+  const standalone = template.findResources("AWS::EC2::SecurityGroupIngress");
+  for (const [id, resource] of Object.entries(standalone)) {
+    const group = JSON.stringify(resource.Properties?.GroupId ?? "");
+    for (const taskGroup of taskGroupIds) {
+      if (group.includes(taskGroup)) {
+        throw new Error(`${id} targets task security group ${taskGroup}`);
+      }
+    }
+  }
+});
+
+test("every task role is denied artifact deletion", () => {
+  const template = synth();
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  for (const [id, resource] of Object.entries(tasks)) {
+    const statements = statementsForRole(template, taskRoleId(resource));
+    const denied = statements.some(
+      (statement) =>
+        statement.Effect === "Deny" &&
+        actionsOf(statement).includes("s3:DeleteObject") &&
+        actionsOf(statement).includes("s3:DeleteObjectVersion"),
+    );
+    if (!denied) {
+      throw new Error(`${id} can delete artifacts`);
+    }
+  }
+});
+
+test("provider, normalizer, and trusted task authority stays separated", () => {
+  const template = synth();
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  for (const [id, resource] of Object.entries(tasks)) {
+    const container = (
+      resource.Properties as {
+        ContainerDefinitions: Array<{
+          Secrets?: Array<{ Name: string }>;
+        }>;
+      }
+    ).ContainerDefinitions[0];
+    const secretNames = (container.Secrets ?? []).map((secret) => secret.Name);
+    const isPrepare = id.startsWith("PrepareTask");
+    const isFinalize = id.startsWith("FinalizeTask");
+    const isFixtureFinalize = id.startsWith("FixtureFinalizeTask");
+    const isClaude = id.startsWith("ClaudeReviewTask");
+    expect(secretNames.includes("MAR_GITHUB_APP_PRIVATE_KEY")).toBe(
+      isPrepare || isFinalize,
+    );
+    expect(secretNames.includes("MAR_DATABASE_SECRET")).toBe(
+      isFinalize || isFixtureFinalize,
+    );
+    expect(secretNames.includes("CLAUDE_CODE_OAUTH_TOKEN")).toBe(isClaude);
+
+    const statements = statementsForRole(template, taskRoleId(resource));
+    const puts = statements
+      .filter((statement) => actionsOf(statement).includes("s3:PutObject"))
+      .flatMap(resourcesOf)
+      .join(" ");
+    const reads = statements
+      .filter((statement) =>
+        actionsOf(statement).some((action) =>
+          action.startsWith("s3:GetObject"),
+        ),
+      )
+      .flatMap(resourcesOf)
+      .join(" ");
+    const bucketLevelActions = statements
+      .flatMap(actionsOf)
+      .filter(
+        (action) =>
+          action.startsWith("s3:GetBucket") || action.startsWith("s3:List"),
+      );
+    expect(bucketLevelActions).toEqual([]);
+    for (const provider of ["codex", "claude", "antigravity", "grok"]) {
+      if (
+        id.startsWith(
+          `${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`,
+        )
+      ) {
+        expect(puts).toContain(`providers/${provider}/review/`);
+        expect(puts).not.toContain("normalization/");
+        expect(reads).toContain("run-manifest.json");
+        expect(reads).toContain("checkout.tar.gz");
+        expect(reads).toContain("diff.patch");
+        expect(reads).toContain("context/");
+        expect(reads).not.toContain("providers/");
+        expect(reads).not.toContain("normalization/");
+      }
+    }
+    if (id.startsWith("NormalizeTask")) {
+      expect(puts).toContain("normalization/");
+      expect(puts).not.toContain("providers/");
+      expect(reads).toContain("run-manifest.json");
+      expect(reads).toContain("diff.patch");
+      expect(reads).toContain("providers/");
+      expect(reads).not.toContain("checkout.tar.gz");
+      expect(reads).not.toContain("context/");
+    }
+    if (id.startsWith("FixtureReviewTask")) {
+      expect(puts).toContain("providers/*/review/");
+      expect(reads).toContain("checkout.tar.gz");
+      expect(reads).not.toContain("providers/");
+      expect(secretNames).toEqual([]);
+    }
+    if (id.startsWith("FixtureNormalizeTask")) {
+      expect(puts).toContain("normalization/");
+      expect(reads).toContain("providers/");
+      expect(reads).not.toContain("checkout.tar.gz");
+      expect(secretNames).toEqual([]);
+    }
+    if (isFixtureFinalize) {
+      expect(puts).toBe("");
+      expect(reads).toContain("runs/");
+      expect(secretNames).toEqual(["MAR_DATABASE_SECRET"]);
+    }
+    if (id.startsWith("PrepareTask") || id.startsWith("FixturePrepareTask")) {
+      expect(reads).toBe("");
+    }
+  }
+});
+
+test("rejects non-positive GitHub identifiers", () => {
+  process.env.MAR_CDK_SKIP_IMAGE_BUILD = "1";
+  const props = {
+    env: { account: "333344445555", region: "us-east-1" },
+    githubPrivateKeyParameterName:
+      "/multi-agent-reviewer/github-app/conn-castle/private-key",
+    artifactBucketName: "mar-v3-development-artifacts-333344445555",
+  };
+  expect(
+    () =>
+      new ReviewerStack(new cdk.App(), "BadAppId", {
+        ...props,
+        githubAppId: Number("not-a-number"),
+        githubInstallationId: 156094796,
+      }),
+  ).toThrow(/githubAppId must be a positive integer/);
+  expect(
+    () =>
+      new ReviewerStack(new cdk.App(), "BadInstallation", {
+        ...props,
+        githubAppId: 4697897,
+        githubInstallationId: 0,
+      }),
+  ).toThrow(/githubInstallationId must be a positive integer/);
+});
+
+test("artifact bucket policy denies object deletion", () => {
+  const template = synth();
+  template.hasResourceProperties("AWS::S3::BucketPolicy", {
+    PolicyDocument: {
+      Statement: Match.arrayWith([
+        Match.objectLike({
+          Effect: "Deny",
+          Principal: "*",
+          Action: Match.arrayWith([
+            "s3:DeleteObject",
+            "s3:DeleteObjectVersion",
+          ]),
+        }),
+      ]),
+    },
+  });
+});
+
+test("EFS has isolated provider access points", () => {
+  const template = synth();
+  template.resourceCountIs("AWS::EFS::AccessPoint", 3);
+  template.hasResourceProperties("AWS::EFS::FileSystem", { Encrypted: true });
+});
+
+test("Step Functions Standard Map has concurrency 4 and no copied provider branches", () => {
+  const template = synth();
+  template.resourceCountIs("AWS::StepFunctions::StateMachine", 2);
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
+  for (const resource of Object.values(machines)) {
+    expect(resource.Properties.StateMachineType).toBe("STANDARD");
+  }
+  for (const def of machineDefinitions(template)) {
+    const parsed = parseDefinition(def);
+    let maps = 0;
+    walkStates(parsed, (_name, state) => {
+      if (state.Type === "Map") {
+        maps += 1;
+        expect(state.MaxConcurrency).toBe(4);
+      }
+    });
+    expect(maps).toBe(1);
+  }
+});
+
+test("HostedOutputs JSON keys match the starter contract", () => {
+  const template = synth();
+  const params = template.findResources("AWS::SSM::Parameter");
+  const hosted = Object.values(params).find((resource) => {
+    const name = (resource.Properties as { Name?: string }).Name;
+    return name === "/multi-agent-reviewer/hosted/outputs";
+  });
+  if (!hosted) {
+    throw new Error("missing HostedOutputs parameter");
+  }
+  const parsed = JSON.parse(
+    flatten((hosted.Properties as { Value?: unknown }).Value),
+  ) as Record<string, unknown>;
+  expect(Object.keys(parsed).sort()).toEqual([
+    "auth",
+    "authHandoffPrefix",
+    "bucket",
+    "claudeSetupTokenParameter",
+    "clusterName",
+    "fixtureStateMachineArn",
+    "stateMachineArn",
+  ]);
+  expect(parsed.authHandoffPrefix).toBe("/multi-agent-reviewer/auth-handoff");
+  expect(parsed.claudeSetupTokenParameter).toBe(
+    "/multi-agent-reviewer/claude/setup-token",
+  );
+  const auth = parsed.auth as Record<string, Record<string, unknown>>;
+  expect(Object.keys(auth).sort()).toEqual(["antigravity", "codex", "grok"]);
+  for (const task of Object.values(auth)) {
+    expect(Object.keys(task).sort()).toEqual([
+      "securityGroups",
+      "subnets",
+      "taskDefinition",
+    ]);
+  }
+});
+
+test("credential-free fixture machine uses only fixture stage tasks", () => {
+  const template = synth();
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  const taskId = (prefix: string): string => {
+    const found = Object.keys(tasks).find((id) => id.startsWith(prefix));
+    if (!found) throw new Error(`missing ${prefix}`);
+    return found;
+  };
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
+  const fixture = Object.entries(machines).find(([id]) =>
+    id.startsWith("FixtureMachine"),
+  )?.[1];
+  if (!fixture) throw new Error("missing fixture machine");
+  const definition = JSON.stringify(fixture.Properties.DefinitionString);
+  for (const prefix of [
+    "FixturePrepareTask",
+    "FixtureReviewTask",
+    "FixtureNormalizeTask",
+    "FixtureFinalizeTask",
+  ]) {
+    expect(definition).toContain(taskId(prefix));
+  }
+  for (const prefix of [
+    "PrepareTask",
+    "CodexReviewTask",
+    "ClaudeReviewTask",
+    "AntigravityReviewTask",
+    "GrokReviewTask",
+    "NormalizeTask",
+    "FinalizeTask",
+  ]) {
+    expect(definition).not.toContain(taskId(prefix));
+  }
+});
+
+test("dropped capabilities match DROPPED_CAPABILITIES and never add SYS_PTRACE", () => {
+  expect(DROPPED_CAPABILITIES).not.toContain("SYS_PTRACE");
+  expect(KEPT_CAPABILITIES).not.toContain("SYS_PTRACE");
+  const template = synth();
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  expect(Object.keys(tasks).length).toBeGreaterThan(0);
+  for (const [id, resource] of Object.entries(tasks)) {
+    const defs = (
+      resource.Properties as {
+        ContainerDefinitions: Array<{
+          LinuxParameters?: {
+            Capabilities?: { Drop?: string[]; Add?: string[] };
+          };
+        }>;
+      }
+    ).ContainerDefinitions;
+    for (const container of defs) {
+      const drop = [
+        ...(container.LinuxParameters?.Capabilities?.Drop ?? []),
+      ].sort();
+      const add = container.LinuxParameters?.Capabilities?.Add ?? [];
+      expect(drop).toEqual([...DROPPED_CAPABILITIES].sort());
+      expect(add).not.toContain("SYS_PTRACE");
+      for (const kept of KEPT_CAPABILITIES) {
+        expect(drop).not.toContain(kept);
+      }
+      if (drop.length === 0) {
+        throw new Error(`${id} dropped no capabilities`);
+      }
+    }
+  }
+});
+
+test("Map item selector and ECS tasks preserve branch input with exact JSONata", () => {
+  const template = synth();
+  for (const def of machineDefinitions(template)) {
+    expect(def).toContain("$states.context.Map.Item.Value");
+    expect(def).not.toContain("$states.context.Value");
+    const parsed = parseDefinition(def);
+    let ecsTasks = 0;
+    let mapSelectors = 0;
+    walkStates(parsed, (name, state) => {
+      if (state.Type === "Map") {
+        mapSelectors += 1;
+        const selector = JSON.stringify(
+          state.ItemSelector ?? state.Parameters ?? "",
+        );
+        expect(selector).toContain("$states.context.Map.Item.Value.provider");
+        expect(selector).toContain(
+          "$states.context.Map.Item.Value.provider_attempt_id",
+        );
+        expect(selector).not.toContain("normalization_attempt_id");
+        expect(selector).not.toContain("$states.context.Value.provider");
+        expect(state.Output).toBe("{% $states.input %}");
+        if (selector.includes('\\"product_outcome\\": \\"\\"')) {
+          expect(selector).not.toContain(
+            "$states.context.Map.Item.Value.product_outcome",
+          );
+          expect(selector).toContain('\\"fixture\\": false');
+        } else {
+          expect(selector).toContain(
+            "$states.context.Map.Item.Value.product_outcome",
+          );
+          expect(selector).toContain(': \\"success\\"');
+          expect(selector).toContain('\\"fixture\\": true');
+        }
+      }
+      if (
+        state.Type === "Task" &&
+        String(state.Resource).includes("ecs:runTask.sync")
+      ) {
+        ecsTasks += 1;
+        expect(state.Output).toBe("{% $states.input %}");
+        const network =
+          ((
+            (state.Arguments as Record<string, unknown>)
+              ?.NetworkConfiguration as Record<string, unknown>
+          )?.AwsvpcConfiguration as Record<string, unknown>) ?? {};
+        expect(network.AssignPublicIp).toBe("ENABLED");
+        const retries =
+          (state.Retry as Array<{ ErrorEquals?: string[] }>) ?? [];
+        const errors = retries.flatMap((item) => item.ErrorEquals ?? []);
+        expect(errors).toContain("ECS.AmazonECSException");
+        expect(errors).toContain("ECS.ServerException");
+        expect(errors).toContain("AmazonECS.Unknown");
+        const isFinalizer = name.includes("Finalize");
+        if (isFinalizer) {
+          expect(errors).toContain("States.TaskFailed");
+        } else {
+          expect(errors).not.toContain("States.TaskFailed");
+        }
+        const catches = (state.Catch as Array<{ Output?: string }>) ?? [];
+        for (const caught of catches) {
+          expect(caught.Output).toBe("{% $states.input %}");
+        }
+      }
+    });
+    expect(mapSelectors).toBe(1);
+    expect(ecsTasks).toBe(7);
+  }
+});
+
+test("workflow controls fixture mode and leaves deadline headroom", () => {
+  const template = synth();
+  for (const def of machineDefinitions(template)) {
+    const parsed = parseDefinition(def);
+    expect(parsed.TimeoutSeconds).toBe(3 * 60 * 60);
+    const fixtureMachine = def.includes("FixtureMachinePrepare");
+    walkStates(parsed, (name, state) => {
+      if (
+        state.Type !== "Task" ||
+        !String(state.Resource).includes("ecs:runTask.sync")
+      ) {
+        return;
+      }
+      const overrides = (state.Arguments as Record<string, unknown>)
+        .Overrides as {
+        ContainerOverrides: Array<{
+          Environment: Array<{ Name: string; Value: string }>;
+        }>;
+      };
+      const request = overrides.ContainerOverrides[0].Environment.find(
+        (item) => item.Name === "MAR_CLOUD_REQUEST",
+      )?.Value;
+      expect(request).toBeDefined();
+      if (name.includes("Prepare")) {
+        expect(request).toContain('"run_id": $states.input.run_id');
+        expect(request).toContain('"providers": $states.input.providers');
+        expect(request).not.toBe("{% $string($states.input) %}");
+        expect(request).not.toContain("fixture");
+        expect(request).not.toContain("skip_github");
+        expect(state.TimeoutSeconds).toBe(15 * 60);
+      } else if (name.includes("Normalize") || name.includes("Finalize")) {
+        expect(request).toContain(`"fixture": ${fixtureMachine}`);
+        expect(request).toContain(`"skip_github": ${fixtureMachine}`);
+        expect(request).not.toContain("$states.input.fixture");
+        expect(request).not.toContain("$states.input.skip_github");
+        expect(state.TimeoutSeconds).toBe(
+          name.includes("Finalize") ? 5 * 60 : 45 * 60,
+        );
+      } else {
+        expect(state.TimeoutSeconds).toBe(45 * 60);
+      }
+    });
+  }
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  for (const resource of Object.values(tasks)) {
+    const containers = (
+      resource.Properties as {
+        ContainerDefinitions: Array<{ StopTimeout?: number }>;
+      }
+    ).ContainerDefinitions;
+    for (const container of containers) {
+      expect(container.StopTimeout).toBe(120);
+    }
+  }
+});
+
+test("RunTask is scoped to task definitions and EventBridge to the managed ECS sync rule", () => {
+  const template = synth();
+  const policies = template.findResources("AWS::IAM::Policy");
+  let sawManagedRule = false;
+  let sawClusterCondition = false;
+  for (const resource of Object.values(policies)) {
+    const statements = (
+      resource.Properties as {
+        PolicyDocument: { Statement: Array<Record<string, unknown>> };
+      }
+    ).PolicyDocument.Statement;
+    for (const statement of statements) {
+      const actions = actionsOf(statement);
+      const resources = resourcesOf(statement);
+      if (actions.includes("ecs:RunTask")) {
+        for (const resourceJson of resources) {
+          expect(resourceJson).not.toBe('"*"');
+        }
+      }
+      if (
+        actions.includes("events:PutRule") ||
+        actions.includes("events:PutTargets")
+      ) {
+        expect(resources.join(" ")).toContain(
+          "StepFunctionsGetEventsForECSTaskRule",
+        );
+        sawManagedRule = true;
+      }
+      if (
+        actions.includes("ecs:DescribeTasks") ||
+        actions.includes("ecs:StopTask")
+      ) {
+        const condition = JSON.stringify(statement.Condition ?? {});
+        expect(condition).toContain("ecs:cluster");
+        sawClusterCondition = true;
+      }
+    }
+  }
+  expect(sawManagedRule).toBe(true);
+  expect(sawClusterCondition).toBe(true);
+});
+
+test("Aurora and EFS use isolated subnets and tasks assign a public IP", () => {
+  const template = synth();
+  const subnets = template.findResources("AWS::EC2::Subnet");
+  const isolated: string[] = [];
+  const pub: string[] = [];
+  for (const [id, resource] of Object.entries(subnets)) {
+    const tags =
+      (resource.Properties as { Tags?: Array<{ Key: string; Value: string }> })
+        .Tags ?? [];
+    const subnetType = tags.find(
+      (tag) => tag.Key === "aws-cdk:subnet-type",
+    )?.Value;
+    if (subnetType === "Isolated") {
+      isolated.push(id);
+      expect(
+        (resource.Properties as { MapPublicIpOnLaunch?: boolean })
+          .MapPublicIpOnLaunch,
+      ).toBeFalsy();
+    }
+    if (subnetType === "Public") {
+      pub.push(id);
+      expect(
+        (resource.Properties as { MapPublicIpOnLaunch?: boolean })
+          .MapPublicIpOnLaunch,
+      ).toBe(true);
+    }
+  }
+  expect(isolated.length).toBeGreaterThan(0);
+  expect(pub.length).toBeGreaterThan(0);
+
+  const dbGroups = template.findResources("AWS::RDS::DBSubnetGroup");
+  for (const resource of Object.values(dbGroups)) {
+    const ids = (
+      (resource.Properties as { SubnetIds: unknown[] }).SubnetIds ?? []
+    ).map((item) => JSON.stringify(item));
+    expect(ids.join(" ")).toContain("Isolated");
+    expect(ids.join(" ")).not.toContain("Public");
+  }
+  const mounts = template.findResources("AWS::EFS::MountTarget");
+  expect(Object.keys(mounts).length).toBeGreaterThan(0);
+  for (const resource of Object.values(mounts)) {
+    expect(JSON.stringify(resource.Properties.SubnetId)).toContain("Isolated");
+  }
+  for (const def of machineDefinitions(template)) {
+    expect(def).toContain('"AssignPublicIp":"ENABLED"');
+  }
+});
+
+test("each task definition has a distinct task role", () => {
+  const template = synth();
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  const roles = new Set<string>();
+  for (const [id, resource] of Object.entries(tasks)) {
+    const role = JSON.stringify(
+      (resource.Properties as { TaskRoleArn: unknown }).TaskRoleArn,
+    );
+    if (roles.has(role)) {
+      throw new Error(`${id} reuses a task role`);
+    }
+    roles.add(role);
+  }
+  expect(roles.size).toBe(Object.keys(tasks).length);
+});

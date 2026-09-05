@@ -31,6 +31,23 @@ func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
 	}
 }
 
+func TestDockerignoreExcludesInfrastructureBuildAssets(t *testing.T) {
+	data, err := os.ReadFile(dockerignorePath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	for _, line := range []string{
+		"infrastructure/node_modules",
+		"infrastructure/cdk.out",
+		"infrastructure/dist",
+	} {
+		if !strings.Contains(text, line) {
+			t.Fatalf("missing %s", line)
+		}
+	}
+}
+
 func dockerfilePath(t *testing.T) string {
 	t.Helper()
 	wd, err := os.Getwd()
@@ -51,4 +68,9 @@ func dockerfilePath(t *testing.T) string {
 	}
 	t.Fatal("docker/Dockerfile not found")
 	return ""
+}
+
+func dockerignorePath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(filepath.Dir(dockerfilePath(t)), "..", ".dockerignore")
 }

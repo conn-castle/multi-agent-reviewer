@@ -1,0 +1,108 @@
+package hosted
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+)
+
+type fakeSSM struct {
+	val *string
+	err error
+}
+
+func (f *fakeSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.val == nil {
+		return &ssm.GetParameterOutput{}, nil
+	}
+	return &ssm.GetParameterOutput{
+		Parameter: &ssmtypes.Parameter{Value: f.val},
+	}, nil
+}
+
+func TestLoadOutputsValid(t *testing.T) {
+	jsonVal := `{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket"}`
+	api := &fakeSSM{val: aws.String(jsonVal)}
+	outputs, err := LoadOutputs(context.Background(), api)
+	if err != nil {
+		t.Fatalf("LoadOutputs err=%v", err)
+	}
+	if outputs.StateMachineArn != "arn:sm" || outputs.FixtureStateMachineArn != "arn:fix" || outputs.Bucket != "test-bucket" {
+		t.Fatalf("unexpected outputs: %+v", outputs)
+	}
+}
+
+func TestLoadOutputsMissingParameterOrError(t *testing.T) {
+	api := &fakeSSM{err: errors.New("parameter not found")}
+	_, err := LoadOutputs(context.Background(), api)
+	if err == nil || !strings.Contains(err.Error(), "could not be read") {
+		t.Fatalf("unexpected err=%v", err)
+	}
+
+	nilValApi := &fakeSSM{val: nil}
+	_, err = LoadOutputs(context.Background(), nilValApi)
+	if err == nil || !strings.Contains(err.Error(), "could not be read") {
+		t.Fatalf("unexpected err=%v", err)
+	}
+}
+
+func TestLoadOutputsInvalidJSONOrMissingFields(t *testing.T) {
+	badJSON := &fakeSSM{val: aws.String(`not json`)}
+	_, err := LoadOutputs(context.Background(), badJSON)
+	if err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("unexpected err=%v", err)
+	}
+
+	missingField := &fakeSSM{val: aws.String(`{"state_machine_arn":"arn:sm","bucket":"b"}`)}
+	_, err = LoadOutputs(context.Background(), missingField)
+	if err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("unexpected err=%v", err)
+	}
+}
+
+func TestLoadClientsWrapsConfigurationError(t *testing.T) {
+	t.Setenv("AWS_PROFILE", "nonexistent-profile-12345")
+	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+	_, err := LoadClients(context.Background())
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "AWS configuration could not be loaded") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestLoadClientsValidatesRegion(t *testing.T) {
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+	_, err := LoadClients(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "AWS region is not configured") {
+		t.Fatalf("expected 'AWS region is not configured', got %v", err)
+	}
+}
+
+func TestLoadClientsSucceedsWithConfiguredRegion(t *testing.T) {
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+	t.Setenv("AWS_REGION", "us-east-1")
+	clients, err := LoadClients(context.Background())
+	if err != nil {
+		t.Fatalf("expected success with region, got %v", err)
+	}
+	if clients.SSM == nil || clients.SFN == nil {
+		t.Fatal("expected non-nil SSM and SFN clients")
+	}
+}

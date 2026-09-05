@@ -1,0 +1,215 @@
+package hosted
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+type StartOptions struct {
+	Repository             string
+	PullNumber             int
+	Providers              []string
+	Bucket                 string
+	ExpectFinalizerFailure bool
+	Stdout                 io.Writer
+}
+
+type ExecutionInput struct {
+	RunID                  string                    `json:"run_id"`
+	Repository             string                    `json:"repository"`
+	PullNumber             int                       `json:"pull_number"`
+	Bucket                 string                    `json:"bucket"`
+	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
+	Providers              []cloudstage.ProviderWork `json:"providers"`
+}
+
+func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (string, error) {
+	if opts.Bucket == "" {
+		opts.Bucket = outputs.Bucket
+	}
+	if opts.PullNumber < 1 {
+		opts.PullNumber = 1
+	}
+	if strings.TrimSpace(opts.Repository) == "" {
+		opts.Repository = "acme/widget"
+	}
+	if err := validateStart(opts, outputs); err != nil {
+		return "", err
+	}
+	if err := rejectActive(ctx, clients.SFN, outputs.StateMachineArn); err != nil {
+		return "", err
+	}
+	if outputs.FixtureStateMachineArn != "" && outputs.FixtureStateMachineArn != outputs.StateMachineArn {
+		if err := rejectActive(ctx, clients.SFN, outputs.FixtureStateMachineArn); err != nil {
+			return "", err
+		}
+	}
+	input, err := NewExecutionInput(opts)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return "", fmt.Errorf("execution input could not be encoded")
+	}
+	if opts.Stdout != nil {
+		fmt.Fprintln(opts.Stdout, "fixture execution input:")
+		fmt.Fprintln(opts.Stdout, string(raw))
+	}
+	out, err := clients.SFN.StartExecution(ctx, &sfn.StartExecutionInput{
+		StateMachineArn: aws.String(outputs.FixtureStateMachineArn),
+		Name:            aws.String(input.RunID),
+		Input:           aws.String(string(raw)),
+	})
+	if err != nil {
+		return "", fmt.Errorf("hosted review execution could not be started")
+	}
+	arn := aws.ToString(out.ExecutionArn)
+	if opts.Stdout != nil {
+		fmt.Fprintln(opts.Stdout, "execution:", arn)
+		fmt.Fprintln(opts.Stdout, "run id:", input.RunID)
+	}
+	return arn, nil
+}
+
+func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
+	providers, err := reviewer.SelectIDs(opts.Providers)
+	if err != nil {
+		return ExecutionInput{}, err
+	}
+	if opts.ExpectFinalizerFailure && !slices.Contains(providers, reviewer.Grok) {
+		return ExecutionInput{}, fmt.Errorf("finalizer-failure fixture requires grok in the selected providers")
+	}
+	runID, err := artifacts.NewID()
+	if err != nil {
+		return ExecutionInput{}, err
+	}
+	normAttempt, err := artifacts.NewID()
+	if err != nil {
+		return ExecutionInput{}, err
+	}
+	work := make([]cloudstage.ProviderWork, 0, len(providers))
+	for _, provider := range providers {
+		providerAttempt, err := artifacts.NewID()
+		if err != nil {
+			return ExecutionInput{}, err
+		}
+		item := cloudstage.ProviderWork{
+			Provider:          provider,
+			ProviderAttemptID: providerAttempt,
+			ProductOutcome:    fixtureOutcome(provider, opts.ExpectFinalizerFailure),
+		}
+		work = append(work, item)
+	}
+	return ExecutionInput{
+		RunID:                  runID,
+		Repository:             opts.Repository,
+		PullNumber:             opts.PullNumber,
+		Bucket:                 opts.Bucket,
+		NormalizationAttemptID: normAttempt,
+		Providers:              work,
+	}, nil
+}
+
+func fixtureOutcome(provider string, expectFinalizerFailure bool) string {
+	if expectFinalizerFailure && provider == reviewer.Grok {
+		return "uncommitted"
+	}
+	if provider == reviewer.Claude {
+		return "native_failed"
+	}
+	return "success"
+}
+
+type WaitResult struct {
+	Status string
+	Error  string
+	Cause  string
+	Output string
+}
+
+func (r WaitResult) Failed() bool {
+	return r.Status == string(types.ExecutionStatusFailed) || r.Status == string(types.ExecutionStatusTimedOut) || r.Status == string(types.ExecutionStatusAborted)
+}
+
+func (r WaitResult) ProvedFinalizerFailure() bool {
+	return r.Failed() && r.Error == "finalizer_failed"
+}
+
+func validateStart(opts StartOptions, outputs Outputs) error {
+	if _, _, err := prepare.ParseRepository(opts.Repository); err != nil {
+		return err
+	}
+	if opts.PullNumber < 1 {
+		return fmt.Errorf("pull request number is required")
+	}
+	bucket := opts.Bucket
+	if bucket == "" {
+		bucket = outputs.Bucket
+	}
+	if !artifacts.ValidBucket(bucket) {
+		return fmt.Errorf("S3 bucket name is invalid")
+	}
+	if outputs.FixtureStateMachineArn == "" {
+		return fmt.Errorf("fixture state machine is not configured")
+	}
+	return nil
+}
+
+func rejectActive(ctx context.Context, api SFNAPI, machine string) error {
+	out, err := api.ListExecutions(ctx, &sfn.ListExecutionsInput{
+		StateMachineArn: aws.String(machine),
+		StatusFilter:    types.ExecutionStatusRunning,
+		MaxResults:      1,
+	})
+	if err != nil {
+		return fmt.Errorf("hosted executions could not be listed")
+	}
+	if len(out.Executions) > 0 {
+		return fmt.Errorf("a hosted review execution is already running")
+	}
+	return nil
+}
+
+func Wait(ctx context.Context, api SFNAPI, arn string) (WaitResult, error) {
+	for {
+		out, err := api.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
+		if err != nil {
+			if ctx.Err() != nil {
+				return WaitResult{}, ctx.Err()
+			}
+			return WaitResult{}, fmt.Errorf("hosted execution could not be described: %w", err)
+		}
+		result := WaitResult{
+			Status: string(out.Status),
+			Error:  aws.ToString(out.Error),
+			Cause:  aws.ToString(out.Cause),
+			Output: aws.ToString(out.Output),
+		}
+		switch out.Status {
+		case types.ExecutionStatusSucceeded:
+			return result, nil
+		case types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
+			return result, fmt.Errorf("hosted execution %s", strings.ToLower(string(out.Status)))
+		}
+		select {
+		case <-ctx.Done():
+			return result, ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
