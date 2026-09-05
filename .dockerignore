@@ -8,6 +8,3 @@
 .claude
 **/*_test.go
 **/testdata
-infrastructure/node_modules
-infrastructure/cdk.out
-infrastructure/dist
