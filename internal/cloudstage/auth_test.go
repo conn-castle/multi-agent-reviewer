@@ -62,6 +62,16 @@ func TestAntigravityAuthUsesInteractivePTYCommand(t *testing.T) {
 	}
 }
 
+func TestAuthExtractionUsesPackageRegexes(t *testing.T) {
+	plain := stripANSI([]byte("\x1b[31menter this code: ABCD-EFGH\nhttps://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH\x1b[0m"))
+	if got := firstDeviceCode(plain); got != "ABCD-EFGH" {
+		t.Fatalf("device code=%q", got)
+	}
+	if got := firstProviderURL(reviewer.Grok, plain); got != "https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH" {
+		t.Fatalf("url=%q", got)
+	}
+}
+
 func TestAuthURLsAreProviderBound(t *testing.T) {
 	cases := []struct {
 		provider string

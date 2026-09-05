@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -24,6 +25,8 @@ type fakeECS struct {
 	status   string
 	exitCode *int32
 	taskArns []string
+	stopped  []string
+	stopErr  error
 }
 
 func (f *fakeECS) RunTask(context.Context, *ecs.RunTaskInput, ...func(*ecs.Options)) (*ecs.RunTaskOutput, error) {
@@ -31,6 +34,15 @@ func (f *fakeECS) RunTask(context.Context, *ecs.RunTaskInput, ...func(*ecs.Optio
 		return nil, f.runErr
 	}
 	return f.run, nil
+}
+
+func (f *fakeECS) StopTask(_ context.Context, in *ecs.StopTaskInput, _ ...func(*ecs.Options)) (*ecs.StopTaskOutput, error) {
+	if f.stopErr != nil {
+		return nil, f.stopErr
+	}
+	f.stopped = append(f.stopped, aws.ToString(in.Task))
+	f.status = "STOPPED"
+	return &ecs.StopTaskOutput{}, nil
 }
 
 func (f *fakeECS) ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
@@ -176,6 +188,47 @@ func TestAuthenticateDoesNotIgnoreCleanupFailure(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "ABCD") {
 		t.Fatalf("leaked handoff: %v", err)
+	}
+}
+
+func TestObserveAuthHonorsCallerContext(t *testing.T) {
+	ssm := &hostedSSM{values: map[string]string{}}
+	handoff, err := authhandoff.New(ssm, authhandoff.Binding{
+		Provider:            "codex",
+		AttemptID:           "codexattempt0001",
+		HandoffID:           "0123456789abcdef0123456789abcdef",
+		CheckpointParameter: "/p/checkpoint",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err = observeAuth(ctx, handoff, AuthOptions{Stdout: io.Discard}, "arn:task", Clients{ECS: &fakeECS{status: "RUNNING"}}, "cluster")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestAuthenticateStopsTaskWhenObservationFails(t *testing.T) {
+	ecsAPI := &fakeECS{
+		run:    &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}},
+		status: "RUNNING",
+	}
+	ssm := &hostedSSM{
+		values: map[string]string{"/p/response": "leftover"},
+		getAll: `{"kind":"checkpoint","provider":"other","attempt_id":"codexattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint":{"type":"device_code","url":"https://example.test","code":"ABCD","response_shape":"browser-device-approval"}}`,
+	}
+	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{
+		SFN: &fakeSFN{},
+		ECS: ecsAPI,
+		SSM: ssm,
+	}, testAuthOutputs())
+	if err == nil {
+		t.Fatal("observation failure was ignored")
+	}
+	if len(ecsAPI.stopped) != 1 || ecsAPI.stopped[0] != "arn:task" {
+		t.Fatalf("task was not stopped: %#v", ecsAPI.stopped)
 	}
 }
 

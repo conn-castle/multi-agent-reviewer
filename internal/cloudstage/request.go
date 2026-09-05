@@ -41,6 +41,7 @@ type ReviewRequest struct {
 	Provider          string `json:"provider"`
 	ProviderAttemptID string `json:"provider_attempt_id"`
 	ProductOutcome    string `json:"product_outcome,omitempty"`
+	Fixture           bool   `json:"fixture,omitempty"`
 }
 
 type NormalizeRequest struct {
@@ -207,7 +208,10 @@ func validateReview(req ReviewRequest) error {
 	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
 		return err
 	}
-	return validProductOutcome(req.ProductOutcome)
+	if err := validProductOutcome(req.ProductOutcome); err != nil {
+		return err
+	}
+	return requireFixtureMode(req.Fixture, false, req.ProductOutcome)
 }
 
 func validateNormalize(req NormalizeRequest) error {
@@ -217,7 +221,10 @@ func validateNormalize(req NormalizeRequest) error {
 	if !artifacts.ValidBucket(req.Bucket) {
 		return fmt.Errorf("S3 bucket name is invalid")
 	}
-	return validateProviderWork(req.Providers)
+	if err := validateProviderWork(req.Providers); err != nil {
+		return err
+	}
+	return requireFixtureMode(req.Fixture, req.SkipGitHub, "")
 }
 
 func validateFinalize(req FinalizeRequest) error {
@@ -227,7 +234,10 @@ func validateFinalize(req FinalizeRequest) error {
 	if !artifacts.ValidBucket(req.Bucket) {
 		return fmt.Errorf("S3 bucket name is invalid")
 	}
-	return validateProviderWork(req.Providers)
+	if err := validateProviderWork(req.Providers); err != nil {
+		return err
+	}
+	return requireFixtureMode(req.Fixture, req.SkipGitHub, "")
 }
 
 func validateAuth(req AuthRequest) error {
@@ -276,6 +286,16 @@ func validProductOutcome(value string) error {
 	default:
 		return fmt.Errorf("product outcome is invalid")
 	}
+}
+
+func requireFixtureMode(fixture, skipGitHub bool, productOutcome string) error {
+	if skipGitHub && !fixture {
+		return fmt.Errorf("GitHub publication skip requires fixture mode")
+	}
+	if productOutcome != "" && !fixture {
+		return fmt.Errorf("product outcome requires fixture mode")
+	}
+	return nil
 }
 
 func validHandoffID(value string) bool {

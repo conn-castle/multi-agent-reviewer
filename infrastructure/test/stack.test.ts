@@ -437,11 +437,13 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
           expect(selector).not.toContain(
             "$states.context.Map.Item.Value.product_outcome",
           );
+          expect(selector).toContain('\\"fixture\\": false');
         } else {
           expect(selector).toContain(
             "$states.context.Map.Item.Value.product_outcome",
           );
           expect(selector).toContain(': \\"success\\"');
+          expect(selector).toContain('\\"fixture\\": true');
         }
       }
       if (

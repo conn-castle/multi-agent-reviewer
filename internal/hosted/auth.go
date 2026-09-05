@@ -119,29 +119,62 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 		ResponseParameter:   req.ResponseParameter,
 	})
 	if err != nil {
-		return err
+		return abortAuthTask(nil, clients.ECS, outputs.ClusterName, taskARN, err)
 	}
 	observeErr := observeAuth(ctx, handoff, opts, taskARN, clients, outputs.ClusterName)
 	if observeErr != nil {
-		if cleanErr := cleanupHandoff(handoff); cleanErr != nil {
-			return fmt.Errorf("%v; cleanup also failed: %w", observeErr, cleanErr)
-		}
-		return observeErr
+		return abortAuthTask(handoff, clients.ECS, outputs.ClusterName, taskARN, observeErr)
 	}
 	waitErr := waitTaskStop(ctx, clients.ECS, outputs.ClusterName, taskARN)
-	if cleanErr := cleanupHandoff(handoff); cleanErr != nil {
-		if waitErr != nil {
-			return fmt.Errorf("%v; cleanup also failed: %w", waitErr, cleanErr)
-		}
-		return cleanErr
+	if waitErr != nil {
+		return abortAuthTask(handoff, clients.ECS, outputs.ClusterName, taskARN, waitErr)
 	}
-	return waitErr
+	return cleanupHandoff(handoff)
 }
 
 func cleanupHandoff(handoff *authhandoff.Handoff) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	return handoff.Cleanup(ctx)
+}
+
+func abortAuthTask(handoff *authhandoff.Handoff, api ECSAPI, cluster, arn string, cause error) error {
+	stopErr := stopAuthTask(api, cluster, arn)
+	var cleanErr error
+	if handoff != nil {
+		cleanErr = cleanupHandoff(handoff)
+	}
+	switch {
+	case stopErr != nil && cleanErr != nil:
+		return fmt.Errorf("%v; stop also failed: %v; cleanup also failed: %w", cause, stopErr, cleanErr)
+	case stopErr != nil:
+		return fmt.Errorf("%v; stop also failed: %w", cause, stopErr)
+	case cleanErr != nil:
+		return fmt.Errorf("%v; cleanup also failed: %w", cause, cleanErr)
+	default:
+		return cause
+	}
+}
+
+func stopAuthTask(api ECSAPI, cluster, arn string) error {
+	if api == nil || arn == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	stopped, _, err := inspectAuthTask(ctx, api, cluster, arn)
+	if err == nil && stopped {
+		return nil
+	}
+	_, stopErr := api.StopTask(ctx, &ecs.StopTaskInput{
+		Cluster: aws.String(cluster),
+		Task:    aws.String(arn),
+		Reason:  aws.String("hosted authentication aborted"),
+	})
+	if stopErr != nil {
+		return fmt.Errorf("hosted auth task could not be stopped")
+	}
+	return nil
 }
 
 func taskARNFromRun(run *ecs.RunTaskOutput) (string, error) {
@@ -178,8 +211,7 @@ func writeClaudeToken(ctx context.Context, api SSMAPI, name, token string) error
 }
 
 func observeAuth(ctx context.Context, handoff *authhandoff.Handoff, opts AuthOptions, taskARN string, clients Clients, cluster string) error {
-	deadline := time.Now().Add(10 * time.Minute)
-	for time.Now().Before(deadline) {
+	for {
 		stopped, failed, err := inspectAuthTask(ctx, clients.ECS, cluster, taskARN)
 		if err != nil {
 			return err
@@ -222,7 +254,6 @@ func observeAuth(ctx context.Context, handoff *authhandoff.Handoff, opts AuthOpt
 		case <-time.After(2 * time.Second):
 		}
 	}
-	return fmt.Errorf("authentication checkpoint was not published")
 }
 
 func readResponseLine(r io.Reader, max int) (string, error) {

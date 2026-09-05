@@ -17,10 +17,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-const (
-	codexDeviceURL = "https://auth.openai.com/codex/device"
-	deviceCodeRE   = `(?i)(?:one-time code(?:\s+is)?|enter this code|device code)[:\s]*([A-Z0-9]{4,16}(?:-[A-Z0-9]{2,12}){0,5})`
-	httpsURLRE     = `https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`
+const codexDeviceURL = "https://auth.openai.com/codex/device"
+
+var (
+	ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+	httpsURLPattern   = regexp.MustCompile(`https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+	deviceCodePattern = regexp.MustCompile(`(?i)(?:one-time code(?:\s+is)?|enter this code|device code)[:\s]*([A-Z0-9]{4,16}(?:-[A-Z0-9]{2,12}){0,5})`)
 )
 
 func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
@@ -164,13 +166,11 @@ func (o *authObserver) Write(p []byte) (int, error) {
 }
 
 func stripANSI(raw []byte) string {
-	re := regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
-	return string(re.ReplaceAll(raw, nil))
+	return string(ansiEscapePattern.ReplaceAll(raw, nil))
 }
 
 func firstProviderURL(provider, plain string) string {
-	re := regexp.MustCompile(httpsURLRE)
-	for _, match := range re.FindAllString(plain, -1) {
+	for _, match := range httpsURLPattern.FindAllString(plain, -1) {
 		candidate := strings.TrimRight(match, ".,)")
 		if validProviderURL(provider, candidate) {
 			return candidate
@@ -180,8 +180,7 @@ func firstProviderURL(provider, plain string) string {
 }
 
 func firstDeviceCode(plain string) string {
-	re := regexp.MustCompile(deviceCodeRE)
-	m := re.FindStringSubmatch(plain)
+	m := deviceCodePattern.FindStringSubmatch(plain)
 	if len(m) < 2 {
 		return ""
 	}

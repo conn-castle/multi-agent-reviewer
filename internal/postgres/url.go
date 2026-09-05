@@ -3,9 +3,11 @@ package postgres
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -34,16 +36,9 @@ func URLFromSecret(raw string) (string, error) {
 	if secret.Username == "" || secret.Password == "" || secret.Host == "" || secret.DBName == "" {
 		return "", fmt.Errorf("database secret is invalid")
 	}
-	port := "5432"
-	switch v := secret.Port.(type) {
-	case string:
-		if strings.TrimSpace(v) != "" {
-			port = strings.TrimSpace(v)
-		}
-	case float64:
-		if v > 0 {
-			port = fmt.Sprintf("%.0f", v)
-		}
+	port, err := secretPort(secret.Port)
+	if err != nil {
+		return "", err
 	}
 	u := &url.URL{
 		Scheme: "postgres",
@@ -55,6 +50,30 @@ func URLFromSecret(raw string) (string, error) {
 	q.Set("sslmode", "require")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+func secretPort(value any) (string, error) {
+	switch v := value.(type) {
+	case nil:
+		return "5432", nil
+	case string:
+		port := strings.TrimSpace(v)
+		if port == "" {
+			return "5432", nil
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("database secret is invalid")
+		}
+		return strconv.Itoa(n), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v > 65535 {
+			return "", fmt.Errorf("database secret is invalid")
+		}
+		return strconv.Itoa(int(v)), nil
+	default:
+		return "", fmt.Errorf("database secret is invalid")
+	}
 }
 
 // URLFromSecretEnv reads MAR_DATABASE_SECRET without logging it.

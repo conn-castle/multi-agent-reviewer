@@ -823,7 +823,8 @@ function itemSelector(fixture: boolean): string {
     "pull_number": $states.input.pull_number,
     "provider": $states.context.Map.Item.Value.provider,
     "provider_attempt_id": $states.context.Map.Item.Value.provider_attempt_id,
-    "product_outcome": ${productOutcome}
+    "product_outcome": ${productOutcome},
+    "fixture": ${fixture}
   } %}`;
 }
 
