@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -86,7 +87,7 @@ func TestFindMarkerIgnoresOtherAuthorsAndPendingDrafts(t *testing.T) {
 }
 
 func TestCreatePostsExactRenderedPayload(t *testing.T) {
-	review := normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove}
+	review := normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove, InlineComments: []normalize.InlineComment{{Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: normalize.SideRight, Body: "Check navigation."}}}
 	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
 	if err != nil {
 		t.Fatal(err)
@@ -192,12 +193,6 @@ func TestFinalizeOmitsClassificationWhenAllProvidersFailed(t *testing.T) {
 
 func TestGetBytesRejectsOversizedIdentitiesBeforeDownload(t *testing.T) {
 	store := &countingStore{memStore: memStore{objects: map[string][]byte{}}}
-	diffIdent := manifests.ObjectIdentity{Path: "diff.patch", SizeBytes: normalize.DiffLimitBytes + 1, SHA256: strings.Repeat("a", 64)}
-	if _, err := getBytes(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", diffIdent, normalize.DiffLimitBytes); err == nil {
-		t.Fatal("oversized diff identity was accepted")
-	} else if !strings.Contains(err.Error(), "exceeds the size limit") {
-		t.Fatalf("err=%v", err)
-	}
 	outIdent := manifests.ObjectIdentity{Path: "normalized-output", SizeBytes: normalize.OutputLimitBytes + 1, SHA256: strings.Repeat("b", 64)}
 	if _, err := getBytes(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", outIdent, normalize.OutputLimitBytes); err == nil {
 		t.Fatal("oversized normalized output identity was accepted")
@@ -378,8 +373,6 @@ func TestVerifyRejectsFailedNormalizationWithMismatchedOptionalInput(t *testing.
 	fx.norm.Outcome = "failed"
 	fx.norm.Classification = string(reviewer.InvalidOutput)
 	fx.norm.NormalizedOutput = nil
-	fx.norm.AcceptedInlineCount = nil
-	fx.norm.RelocatedInlineCount = nil
 	fx.norm.Input.Providers[0].NativeOutput.SHA256 = strings.Repeat("e", 64)
 	fx.putJSON(manifests.NormalizationAttemptPath(fx.normID), fx.norm)
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
@@ -399,7 +392,7 @@ func TestVerifyRejectsCanonicalByteMismatch(t *testing.T) {
 	}
 }
 
-func TestVerifyRejectsInvalidInlineLocation(t *testing.T) {
+func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
 	fx := newFixture(t)
 	invalid, err := json.MarshalIndent(normalize.Review{
 		OverallMarkdown: "Looks good.",
@@ -410,8 +403,37 @@ func TestVerifyRejectsInvalidInlineLocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.replaceNormalized(append(invalid, '\n'))
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("invalid inline location was accepted")
+	pub := &FakePublisher{Login: "publisher"}
+	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
+		t.Fatal(err)
+	}
+	if pub.Creates != 1 || len(pub.LastCreate.Comments) != 1 {
+		t.Fatalf("missing published comment: %+v", pub.LastCreate)
+	}
+	got := pub.LastCreate.Comments[0]
+	if got.Path != "README" || got.Line != 99 || got.Side != "RIGHT" || got.Body != "bad" {
+		t.Fatalf("location changed: %+v", got)
+	}
+
+}
+
+func TestFinalizeReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
+	fx := newFixture(t)
+	raw := []byte(`{"overall_markdown":"Check navigation.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}]}`)
+	canonical, err := normalize.Canonicalize(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.replaceNormalized(canonical.Canonical)
+	rejected := errors.New("GitHub rejected the review location")
+	pub := &FakePublisher{Login: "publisher", CreateErr: rejected}
+	db := NewMemoryDB()
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub})
+	if !errors.Is(err, rejected) {
+		t.Fatalf("rejection hidden: %v", err)
+	}
+	if result.Publication != nil || len(pub.Reviews) != 0 || len(db.Runs) != 0 {
+		t.Fatalf("failure recorded as success: %+v", result)
 	}
 }
 
@@ -462,7 +484,7 @@ func newFixture(t *testing.T) *fixture {
 `),
 	}
 	native := []byte("useful review")
-	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`), fx.diff)
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,8 +545,6 @@ func newFixture(t *testing.T) *fixture {
 		CompletedAt:            "2026-09-04T04:02:00Z",
 		ElapsedMS:              1000,
 		RawModelOutputSHA256:   sumOf(fx.canonical),
-		AcceptedInlineCount:    intPtr(0),
-		RelocatedInlineCount:   intPtr(0),
 		NormalizedOutput:       &manifests.RetainedObject{Path: "normalized-output", SizeBytes: int64(len(fx.canonical)), SHA256: sumOf(fx.canonical)},
 		ModelInput:             &manifests.RetainedObject{Path: "model-input", SizeBytes: int64(len(fx.modelInput)), SHA256: sumOf(fx.modelInput)},
 		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: int64(len(normalize.Instruction)), SHA256: sumOf([]byte(normalize.Instruction)), Version: normalize.InstructionVersion},
@@ -693,8 +713,6 @@ func sumOf(body []byte) string {
 func hashArt(path string, body []byte) prepare.Artifact {
 	return prepare.Artifact{Path: path, SizeBytes: int64(len(body)), SHA256: sumOf(body)}
 }
-
-func intPtr(v int) *int { return &v }
 
 func contains(args []string, want string) bool {
 	for _, arg := range args {

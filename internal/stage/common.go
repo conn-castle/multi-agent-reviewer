@@ -1,5 +1,5 @@
 // Package stage holds the shared provider and aggregate normalization attempt
-// contracts used by the local review-pr driver.
+// contracts used by both the local review-pr driver and container stage hosts.
 package stage
 
 import (

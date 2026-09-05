@@ -1,0 +1,197 @@
+package cloudstage
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+)
+
+func Finalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
+	host = host.defaults()
+	req, err := DecodeFinalize(raw)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}, err
+	}
+	var cancel context.CancelFunc
+	ctx, cancel = withStageTimeout(ctx, finalize.DefaultTimeout)
+	defer cancel()
+	store, err := host.loadStore(ctx)
+	if err != nil {
+		return finalizerFailed(req, host, err)
+	}
+	finalReq, err := RequestFromExactKeys(ctx, store, req)
+	if err != nil {
+		return finalizerFailed(req, host, err)
+	}
+	dbURL := postgres.URLFromEnv()
+	db, err := postgres.Open(ctx, dbURL)
+	if err != nil {
+		return finalizerFailed(req, host, err)
+	}
+	defer db.Close()
+	runRaw, getErr := getObject(ctx, store, req.Bucket, req.RunID, finalReq.RunManifest)
+	if getErr != nil {
+		return finalizerFailed(req, host, getErr)
+	}
+	var run prepare.Manifest
+	if jsonErr := jsonUnmarshal(runRaw, &run); jsonErr != nil {
+		return finalizerFailed(req, host, jsonErr)
+	}
+	publisher, mintErr := publicationPublisher(ctx, host, store, req.Bucket, run, finalReq)
+	if mintErr != nil {
+		return finalizerFailed(req, host, mintErr)
+	}
+	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now})
+	if err != nil {
+		return finalizerFailed(req, host, err)
+	}
+	out := Outcome{Status: StatusRecorded, Classification: result.Classification}
+	return out, nil
+}
+
+func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req FinalizeRequest) (finalize.Request, error) {
+	runID := req.RunID
+	runKey, err := artifacts.ManifestKey(runID)
+	if err != nil {
+		return finalize.Request{}, err
+	}
+	runRaw, runSize, runSHA, err := getExactBytes(ctx, store, req.Bucket, runKey)
+	if err != nil {
+		return finalize.Request{}, err
+	}
+	var run prepare.Manifest
+	if err := jsonUnmarshal(runRaw, &run); err != nil {
+		return finalize.Request{}, err
+	}
+	if err := prepare.ValidateStandaloneManifest(run); err != nil {
+		return finalize.Request{}, err
+	}
+	if len(req.Providers) < 1 {
+		return finalize.Request{}, fmt.Errorf("provider completion manifest is missing")
+	}
+	out := finalize.Request{
+		Bucket: req.Bucket,
+		RunID:  runID,
+		RunManifest: manifests.ObjectIdentity{
+			Path:      "run-manifest.json",
+			SizeBytes: runSize,
+			SHA256:    runSHA,
+		},
+	}
+	anySuccess := false
+	for _, item := range req.Providers {
+		providerPath := manifests.ProviderAttemptPath(item.Provider, item.ProviderAttemptID)
+		providerKey, err := artifacts.RunKey(runID, providerPath)
+		if err != nil {
+			return finalize.Request{}, err
+		}
+		providerRaw, providerSize, providerSHA, err := getExactBytes(ctx, store, req.Bucket, providerKey)
+		if err != nil {
+			return finalize.Request{}, fmt.Errorf("provider completion manifest is missing")
+		}
+		provider, err := manifests.DecodeProviderAttempt(providerRaw)
+		if err != nil {
+			return finalize.Request{}, err
+		}
+		if provider.Outcome == "success" {
+			anySuccess = true
+		}
+		out.ProviderAttempts = append(out.ProviderAttempts, finalize.ProviderAttemptRef{
+			Provider: item.Provider,
+			Attempt: manifests.ObjectIdentity{
+				Path:      providerPath,
+				SizeBytes: providerSize,
+				SHA256:    providerSHA,
+			},
+		})
+	}
+	if anySuccess {
+		if !artifacts.ValidID(req.NormalizationAttemptID) {
+			return finalize.Request{}, fmt.Errorf("normalization completion manifest was not committed")
+		}
+		normPath := manifests.NormalizationAttemptPath(req.NormalizationAttemptID)
+		normKey, err := artifacts.RunKey(runID, normPath)
+		if err != nil {
+			return finalize.Request{}, err
+		}
+		_, normSize, normSHA, err := getExactBytes(ctx, store, req.Bucket, normKey)
+		if err != nil {
+			return finalize.Request{}, fmt.Errorf("normalization completion manifest was not committed")
+		}
+		id := manifests.ObjectIdentity{Path: normPath, SizeBytes: normSize, SHA256: normSHA}
+		out.NormalizationAttempt = &id
+	}
+	if err := finalize.ValidateRequest(out); err != nil {
+		return finalize.Request{}, err
+	}
+	return out, nil
+}
+
+func publicationPublisher(ctx context.Context, host Host, store artifacts.Store, bucket string, run prepare.Manifest, req finalize.Request) (finalize.Publisher, error) {
+	if req.NormalizationAttempt == nil {
+		return nil, nil
+	}
+	normRaw, err := getObject(ctx, store, bucket, req.RunID, *req.NormalizationAttempt)
+	if err != nil {
+		return nil, err
+	}
+	norm, err := manifests.DecodeNormalizationAttempt(normRaw)
+	if err != nil {
+		return nil, err
+	}
+	if norm.Outcome != "success" {
+		return nil, nil
+	}
+	token, err := host.mintToken(ctx, run.Repository.Owner, run.Repository.Name, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeGHToken(token); err != nil {
+		return nil, err
+	}
+	return finalize.NewGitHubPublisher(githubcli.Run), nil
+}
+
+func getExactBytes(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, int64, string, error) {
+	var buf bytes.Buffer
+	size, sum, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	return buf.Bytes(), size, sum, nil
+}
+
+func getObject(ctx context.Context, store artifacts.Store, bucket, runID string, id manifests.ObjectIdentity) ([]byte, error) {
+	key, err := artifacts.RunKey(runID, id.Path)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := store.GetVerified(ctx, bucket, key, &buf, id.SizeBytes, id.SHA256); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func jsonUnmarshal(raw []byte, dest any) error {
+	if err := json.Unmarshal(raw, dest); err != nil {
+		return fmt.Errorf("run manifest was not valid JSON")
+	}
+	return nil
+}
+
+func finalizerFailed(req FinalizeRequest, host Host, err error) (Outcome, error) {
+	out := Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}
+	if err == nil {
+		err = fmt.Errorf("finalizer failed")
+	}
+	return out, err
+}

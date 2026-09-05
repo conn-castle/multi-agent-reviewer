@@ -77,6 +77,9 @@ func TestRunArgsMountsAntigravitySecretOnlyWhenPresent(t *testing.T) {
 		Reasoning:  "high",
 	}
 	codexArgs := strings.Join(RunArgs(base), "\n")
+	if !slices.Contains(RunArgs(base), base.Checkout+":/checkout:ro") {
+		t.Fatal("review checkout must be mounted read-only")
+	}
 	if strings.Contains(codexArgs, "/antigravity-secret") {
 		t.Fatal("codex received an antigravity secret mount")
 	}

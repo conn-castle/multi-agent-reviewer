@@ -162,14 +162,14 @@ func TestNormalizationFailureIsRecordedWithoutPublication(t *testing.T) {
 	}
 }
 
-func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
+func TestOffDiffInlineLocationIsPreservedAndPreviewed(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-		body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"Unplaceable nit.","path":"README","line":99,"side":"RIGHT"}]}`)
+		body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"Specific finding.","path":"README","line":99,"side":"RIGHT"}]}`)
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
 	})
 	result, err := Run(context.Background(), Options{
@@ -186,16 +186,13 @@ func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
 	if norm == nil || norm.Review == nil {
 		t.Fatal("missing canonical review")
 	}
-	if len(norm.Review.InlineComments) != 0 {
-		t.Fatalf("invalid location remained inline: %#v", norm.Review.InlineComments)
+	if len(norm.Review.InlineComments) != 1 || norm.Review.InlineComments[0].Line != 99 || norm.Review.InlineComments[0].Path != "README" {
+		t.Fatalf("requested location changed: %#v", norm.Review.InlineComments)
 	}
-	if !strings.Contains(norm.Review.OverallMarkdown, "README") || !strings.Contains(norm.Review.OverallMarkdown, "Unplaceable nit.") {
-		t.Fatalf("relocated body missing: %s", norm.Review.OverallMarkdown)
+	if norm.Review.OverallMarkdown != "Looks good." {
+		t.Fatalf("overall body changed: %s", norm.Review.OverallMarkdown)
 	}
-	if norm.Manifest.RelocatedInlineCount == nil || *norm.Manifest.RelocatedInlineCount != 1 {
-		t.Fatalf("relocated count=%v", norm.Manifest.RelocatedInlineCount)
-	}
-	if !strings.Contains(result.Preview, "Unplaceable nit.") {
+	if !strings.Contains(result.Preview, "Specific finding.") {
 		t.Fatalf("preview=%s", result.Preview)
 	}
 	store, ok := env.Store.(*memoryStore)
@@ -203,8 +200,8 @@ func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
 		t.Fatal("store")
 	}
 	raw := store.objects["runs/abcdefghijklmnop/normalization/aggregatenorm000/normalized-output"]
-	if bytes.Contains(raw, []byte(`"line": 99`)) {
-		t.Fatalf("canonical artifact kept invalid inline: %s", raw)
+	if !bytes.Contains(raw, []byte(`"line": 99`)) {
+		t.Fatalf("canonical artifact lost requested inline: %s", raw)
 	}
 	var stored normalize.Review
 	if err := json.Unmarshal(raw, &stored); err != nil {
@@ -341,7 +338,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 func validateStoredNormalizationManifest(t *testing.T, raw []byte) {
 	t.Helper()
 	compiler := jsonschema.NewCompiler()
-	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v2.schema.json"))
+	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v3.schema.json"))
 	if err := validateJSON(schema, raw); err != nil {
 		t.Fatalf("stored normalization manifest: %v\n%s", err, raw)
 	}
@@ -422,7 +419,7 @@ func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
 	}
 }
 
-func TestNormalizationDoesNotRereadVerifiedDiff(t *testing.T) {
+func TestPublicationDoesNotFetchDiffAfterNormalization(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
@@ -449,7 +446,7 @@ func TestNormalizationDoesNotRereadVerifiedDiff(t *testing.T) {
 		t.Fatalf("expected published finalization: %+v", result.Finalization)
 	}
 	after := counted.diffGets()
-	if after-getsAtNormalize != 1 {
+	if after != getsAtNormalize {
 		t.Fatalf("orchestrator reread verified diff: at-normalize=%d after=%d keys=%v", getsAtNormalize, after, counted.keys)
 	}
 }

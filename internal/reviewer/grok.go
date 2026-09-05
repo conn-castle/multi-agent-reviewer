@@ -19,7 +19,7 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := projectRuntime(provider, r.Config)
+	runtime, err := resolveInvocationRuntime(provider, r.Config)
 	if err != nil {
 		return err
 	}
@@ -34,10 +34,8 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			"--output-format", "json",
 			"--model", req.Model,
 			"--reasoning-effort", req.Reasoning,
-			"--permission-mode", "dontAsk",
-			"--allow", "Read",
-			"--allow", "Grep",
-			"--allow", "Bash(git )",
+			"--permission-mode", "bypassPermissions",
+			"--always-approve",
 		},
 		Dir: req.CheckoutPath,
 		ExtraEnv: append([]EnvAssignment{
@@ -47,6 +45,7 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			{Name: "GROK_DISABLE_AUTOUPDATER", Value: "true"},
 			{Name: "GROK_MEMORY", Value: "0"},
 		}, gitSafeEnv(req.CheckoutPath)...),
+		Credential: r.Credential,
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "single", result, runErr); err != nil {

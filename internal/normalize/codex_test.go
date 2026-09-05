@@ -11,6 +11,16 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
+const sampleDiff = `diff --git a/file.go b/file.go
+--- a/file.go
++++ b/file.go
+@@ -1,3 +1,3 @@
+ context
+-deleted
++added
+ context
+`
+
 func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	root := t.TempDir()
 	input := filepath.Join(root, "model-input")
@@ -51,6 +61,14 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := strings.Join(runner.spec.Args, "\n")
+	for _, config := range []string{"approval_policy=never", "sandbox_mode=danger-full-access"} {
+		if !strings.Contains(args, "-c\n"+config) {
+			t.Fatalf("normalizer missing unattended execution config %s", config)
+		}
+	}
+	if strings.Contains(args, "--sandbox\nread-only") {
+		t.Fatal("normalizer overrides YOLO permissions")
+	}
 	if !strings.Contains(args, "--skip-git-repo-check") {
 		t.Fatalf("missing no-repository mode: %s", args)
 	}

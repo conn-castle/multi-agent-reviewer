@@ -58,14 +58,6 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 		{"invalid raw digest", func(m *NormalizationAttempt) {
 			m.RawModelOutputSHA256 = "not-a-digest"
 		}},
-		{"negative accepted count", func(m *NormalizationAttempt) {
-			n := -1
-			m.AcceptedInlineCount = &n
-		}},
-		{"negative relocated count", func(m *NormalizationAttempt) {
-			n := -1
-			m.RelocatedInlineCount = &n
-		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,7 +76,6 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 
 func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testing.T) {
 	validSHA := strings.Repeat("b", 64)
-	zero := 0
 	manifest := NormalizationAttempt{
 		SchemaVersion:          NormalizationAttemptSchema,
 		RunID:                  "abcdefghijklmnop",
@@ -97,9 +88,7 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 		CompletedAt:            "2026-09-04T04:01:00Z",
 		ElapsedMS:              1000,
 		RawModelOutputSHA256:   validSHA,
-		AcceptedInlineCount:    &zero,
-		RelocatedInlineCount:   &zero,
-		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v2"},
+		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v3"},
 		OutputSchema:           &VersionedObject{Path: "output-schema", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v1"},
 		ModelInput:             &RetainedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
 		Input: &NormalizationInput{

@@ -139,6 +139,14 @@ func TestCodexPromotesLastMessageFromRuntime(t *testing.T) {
 		t.Fatalf("codex review instruction missing from %v", runner.spec.Args)
 	}
 	reviewAt := argIndex(runner.spec.Args, "review")
+	for _, config := range []string{"approval_policy=never", "sandbox_mode=danger-full-access"} {
+		if !containsAdjacentArgs(runner.spec.Args, "-c", config) {
+			t.Fatalf("Codex missing YOLO config %s", config)
+		}
+	}
+	if containsArg(runner.spec.Args, "--sandbox") {
+		t.Fatal("Codex overrides YOLO sandbox configuration")
+	}
 	if reviewAt < 0 || len(runner.spec.Args) != reviewAt+3 || runner.spec.Args[reviewAt+1] != "--base" || runner.spec.Args[reviewAt+2] != req.BaseCommit {
 		t.Fatalf("codex native review arguments = %v", runner.spec.Args[reviewAt:])
 	}
@@ -280,19 +288,26 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 				t.Fatalf("%s working directory=%q", test.provider, runner.spec.Dir)
 			}
 			if test.provider == Grok {
-				if got := argValue(runner.spec.Args, "--permission-mode"); got != "dontAsk" {
+				if got := argValue(runner.spec.Args, "--permission-mode"); got != "bypassPermissions" {
 					t.Fatalf("grok permission-mode=%q", got)
 				}
-				for _, rule := range []string{"Read", "Grep", "Bash(git )"} {
-					if !containsAdjacentArgs(runner.spec.Args, "--allow", rule) {
-						t.Fatalf("grok missing allow rule %q in %v", rule, runner.spec.Args)
-					}
+				if !containsArg(runner.spec.Args, "--always-approve") || containsArg(runner.spec.Args, "--allow") {
+					t.Fatalf("grok must run without a command approval allowlist: %v", runner.spec.Args)
 				}
 				if got := argValue(runner.spec.Args, "--sandbox"); got != "" {
 					t.Fatalf("grok nested sandbox=%q", got)
 				}
 			} else if !containsArg(runner.spec.Args, "--add-dir") {
 				t.Fatalf("%s missing --add-dir in %v", test.provider, runner.spec.Args)
+			}
+			if test.provider != Grok && !containsArg(runner.spec.Args, "--dangerously-skip-permissions") {
+				t.Fatalf("%s must bypass unattended permission prompts", test.provider)
+			}
+			if test.provider == Claude && containsArg(runner.spec.Args, "--permission-mode") {
+				t.Fatal("Claude must not override YOLO with a restrictive permission mode")
+			}
+			if test.provider == Antigravity && containsArg(runner.spec.Args, "--sandbox") {
+				t.Fatal("Antigravity must use the outer container sandbox")
 			}
 		})
 	}

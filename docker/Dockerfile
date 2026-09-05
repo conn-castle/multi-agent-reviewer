@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
-# Provider-specific native review images. Final targets: codex, claude,
-# antigravity, grok. Images run as the invoking host UID/GID.
+# Provider-specific native review images and a trusted stage image.
+# Final targets: trusted, codex, claude, antigravity, grok.
+# The trusted parent runs as root so it can hand off work to uid 65532.
 
 FROM --platform=linux/amd64 golang:1.26-bookworm AS build
 WORKDIR /src
@@ -14,11 +15,23 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
- && install -d -m 0755 /opt/providers /runtime /checkout /context /input /output \
+ && groupadd --gid 65532 review \
+ && useradd --uid 65532 --gid 65532 --home-dir /runtime/home --shell /usr/sbin/nologin review \
+ && install -d -m 0755 /opt/providers /runtime /checkout /context /input /output /work /opt/mar \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
+COPY schemas /opt/mar/schemas
 WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]
+
+FROM runtime-base AS trusted
+ADD --checksum=sha256:afada88676dfccea384e6cc28ae990b3e31bbc55f9d75c4697f902c757fa462b \
+    https://github.com/cli/cli/releases/download/v2.82.1/gh_2.82.1_linux_amd64.tar.gz \
+    /tmp/gh.tgz
+RUN set -eux; \
+    tar -xzf /tmp/gh.tgz -C /tmp; \
+    install -m 0555 /tmp/gh_2.82.1_linux_amd64/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tgz /tmp/gh_2.82.1_linux_amd64
 
 FROM runtime-base AS codex
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

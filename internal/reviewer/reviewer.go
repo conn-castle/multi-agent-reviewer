@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -46,6 +47,13 @@ type Config struct {
 	AuthSource string
 	Runtime    string
 	Runner     Runner
+	// DurableAuth uses AuthSource directly as the native auth home instead of
+	// copy-and-discard projection so a consumed runtime copy can be reused.
+	DurableAuth bool
+	// ClaudeOAuthToken is passed only to the Claude native child. It is never logged.
+	ClaudeOAuthToken string
+	// Credential, when set, is the unprivileged identity for the native child.
+	Credential *syscall.Credential
 }
 
 func (c Config) runner() Runner {

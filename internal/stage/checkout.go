@@ -5,6 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 func GitRevParse(ctx context.Context, dir string) (string, error) {
@@ -41,4 +44,18 @@ func CheckoutIntegrity(ctx context.Context, dir, wantHead string) string {
 		return "mutated"
 	}
 	return "clean"
+}
+
+func ExtractAndVerifyCheckout(ctx context.Context, provider, archive, dest, wantHead string) error {
+	if err := prepare.ExtractCheckout(archive, dest); err != nil {
+		return Classified(provider, reviewer.InvalidRequest, "extract", err.Error())
+	}
+	head, err := GitRevParse(ctx, dest)
+	if err != nil || head != wantHead {
+		return Classified(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not the reviewed head")
+	}
+	if CheckoutIntegrity(ctx, dest, wantHead) != "clean" {
+		return Classified(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not clean")
+	}
+	return nil
 }

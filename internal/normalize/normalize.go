@@ -17,7 +17,7 @@ const (
 	// InstructionFileName is the attempt-relative S3 name for the static instruction.
 	InstructionFileName = "instruction"
 	// InstructionVersion identifies the static instruction bytes.
-	InstructionVersion = "normalization-instruction.v2"
+	InstructionVersion = "normalization-instruction.v3"
 	// OutputFileName is the canonical normalized artifact name.
 	OutputFileName = "normalized-output"
 	// ModelInputFileName is the composed labeled normalizer input.
@@ -36,13 +36,9 @@ Inline comments:
 - path is a repository-relative file path.
 - side LEFT is a line in the merge-base (old/a) file.
 - side RIGHT is a line in the reviewed head (new/b) file.
-- Context lines in a hunk are valid only on RIGHT.
-- Additions are valid only on RIGHT.
-- Deletions are valid only on LEFT.
-- Use the head (b/) path for added, modified, and renamed files.
-- Use the old (a/) path for deleted files.
-- Do not comment on binary files or pure renames with no hunks.
-- Do not invent paths, lines, or sides that are not in the reviewed diff.
+- Preserve the file, line, and side supported by the provider's finding, including lines outside diff hunks.
+- Do not move a line-specific finding into the overall review because its location is outside the diff.
+- Do not invent or retarget locations.
 
 Use only the labeled provider reviews and reviewed diff provided below. Preserve source labels in the input. Do not invent an additional findings schema. Do not read other files. Make no file changes and do not publish a review. Do not include credentials.`
 
@@ -69,9 +65,6 @@ Use only the labeled provider reviews and reviewed diff provided below. Preserve
 	MarkerSentinel = "<!-- mar-review"
 	// MaxOverallMarkdownBytes bounds the model-produced overall body.
 	MaxOverallMarkdownBytes = GitHubReviewBodyLimit - PublicationReserveBytes
-	// MaxCanonicalOverallBytes bounds the overall body after relocation so the
-	// rendered GitHub review remains within GitHubReviewBodyLimit.
-	MaxCanonicalOverallBytes = GitHubReviewBodyLimit - PublicationReserveBytes
 	// GitHubInlineCommentBodyLimit is the independent conservative byte bound
 	// for one pull-request review comment.
 	GitHubInlineCommentBodyLimit = 65535
@@ -83,8 +76,6 @@ Use only the labeled provider reviews and reviewed diff provided below. Preserve
 	MaxPathBytes = 512
 	// MaxLine is the maximum accepted inline line number.
 	MaxLine = 10_000_000
-	// MaxDiffLocations bounds parsed commentable locations.
-	MaxDiffLocations = 200_000
 )
 
 // Event is the normalized GitHub review event.
@@ -114,13 +105,6 @@ type InlineComment struct {
 	Path string `json:"path"`
 	Line int    `json:"line"`
 	Side Side   `json:"side"`
-}
-
-// Location is one commentable (path, side, line) tuple.
-type Location struct {
-	Path string
-	Side Side
-	Line int
 }
 
 // Request is the provider-neutral aggregate normalizer operation contract.

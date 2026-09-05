@@ -154,16 +154,13 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		if m.RawModelOutputSHA256 == "" {
 			return fmt.Errorf("normalization raw output digest is invalid")
 		}
-		if m.AcceptedInlineCount == nil || m.RelocatedInlineCount == nil {
-			return fmt.Errorf("normalization inline counts are invalid")
-		}
 		if m.NormalizedOutput.Path != "normalized-output" || m.NormalizedOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NormalizedOutput.SHA256) {
 			return fmt.Errorf("normalized output identity is invalid")
 		}
 		if err := validateRetained(m.ModelInput, "model-input"); err != nil {
 			return err
 		}
-		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v2"); err != nil {
+		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v3"); err != nil {
 			return err
 		}
 		if err := validateVersioned(m.OutputSchema, "output-schema", "normalized-review.v1"); err != nil {
@@ -194,7 +191,7 @@ func validateOptionalNormalizationMetadata(m NormalizationAttempt) error {
 		}
 	}
 	if m.Instruction != nil {
-		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v2"); err != nil {
+		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v3"); err != nil {
 			return err
 		}
 	}
@@ -210,12 +207,6 @@ func validateOptionalNormalizationMetadata(m NormalizationAttempt) error {
 	}
 	if m.RawModelOutputSHA256 != "" && !artifacts.ValidSHA256(m.RawModelOutputSHA256) {
 		return fmt.Errorf("normalization raw output digest is invalid")
-	}
-	if m.AcceptedInlineCount != nil && *m.AcceptedInlineCount < 0 {
-		return fmt.Errorf("normalization inline counts are invalid")
-	}
-	if m.RelocatedInlineCount != nil && *m.RelocatedInlineCount < 0 {
-		return fmt.Errorf("normalization inline counts are invalid")
 	}
 	return nil
 }

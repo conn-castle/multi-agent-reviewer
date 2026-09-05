@@ -9,18 +9,19 @@ prescribing architecture or future structure.
 - [`NORTH_STAR.md`](NORTH_STAR.md) — Product purpose and decision compass
 - [`docs/architecture.md`](docs/architecture.md) — Logical system structure,
   boundaries, and deferred decisions
+- [`docs/container-stages.md`](docs/container-stages.md) — Container invocation,
+  credentials, permissions, and stage handoffs
 - [`TOC.md`](TOC.md) — This repository map
 
 ## Implemented application
 
-- [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`, and
-  `demo-native` host commands and the in-container `review` and `normalize`
+- [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`,
+  `demo-native`, `cloud-stage`, and the in-container `review` and `normalize`
   subcommands
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
 - [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
-  adapter, aggregate composition, JSON contract validation, and diff location
-  checks
+  adapter, aggregate composition, and JSON contract validation
 - [`internal/prepare/`](internal/prepare/) — trusted GitHub PR snapshot
   preparation, checkout sanitization, and archive packing
 - [`internal/artifacts/`](internal/artifacts/) — immutable S3 upload and
@@ -29,6 +30,10 @@ prescribing architecture or future structure.
   review preview, and run-scoped finalization
 - [`internal/stage/`](internal/stage/) — shared immutable S3 consume/commit
   logic for provider and aggregate normalization attempts
+- [`internal/cloudstage/`](internal/cloudstage/) — production prepare, review,
+  normalize, and finalize container entrypoints
+- [`internal/githubapp/`](internal/githubapp/) — GitHub App JWT and
+  installation-token minting used by prepare and finalize
 - [`internal/finalize/`](internal/finalize/) — trusted S3 revalidation,
   PostgreSQL recording, and GitHub publication
 - [`internal/postgres/`](internal/postgres/) — embedded SQL schema, pool, and
@@ -45,7 +50,8 @@ prescribing architecture or future structure.
   orchestration, manifests, and presentation
 - [`schemas/`](schemas/) — language-neutral run, provider-attempt, normalized
   review, and aggregate normalization-attempt manifest contracts
-- [`docker/Dockerfile`](docker/Dockerfile) — provider-specific native CLI images
+- [`docker/Dockerfile`](docker/Dockerfile) — trusted stage image and
+  provider-specific native CLI images
 - [`docker/antigravity-project-secret.py`](docker/antigravity-project-secret.py)
   — host-side projection of the existing Antigravity Secret Service item
 - [`fixtures/`](fixtures/) — checked-in base/head trees and reviewer-visible PR

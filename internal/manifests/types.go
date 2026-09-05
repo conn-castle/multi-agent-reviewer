@@ -2,7 +2,7 @@ package manifests
 
 const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v1"
-	NormalizationAttemptSchema     = "normalization-attempt-manifest.v2"
+	NormalizationAttemptSchema     = "normalization-attempt-manifest.v3"
 	RunManifestSchema              = "run-manifest.v1"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
@@ -67,8 +67,6 @@ type NormalizationAttempt struct {
 	NativeSignal              string              `json:"native_signal,omitempty"`
 	ContainerExitCode         *int                `json:"container_exit_code,omitempty"`
 	RawModelOutputSHA256      string              `json:"raw_model_output_sha256,omitempty"`
-	AcceptedInlineCount       *int                `json:"accepted_inline_count,omitempty"`
-	RelocatedInlineCount      *int                `json:"relocated_inline_count,omitempty"`
 	Instruction               *VersionedObject    `json:"instruction,omitempty"`
 	OutputSchema              *VersionedObject    `json:"output_schema,omitempty"`
 	ModelInput                *RetainedObject     `json:"model_input,omitempty"`

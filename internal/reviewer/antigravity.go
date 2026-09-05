@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -27,7 +28,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	if err != nil {
 		return err
 	}
-	runtime, err := projectRuntime(provider, r.Config)
+	runtime, err := resolveInvocationRuntime(provider, r.Config)
 	if err != nil {
 		return err
 	}
@@ -39,7 +40,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
 		return classified(provider, "runtime", LaunchFailed, "could not project Antigravity home state")
 	}
-	if err := installAntigravitySecret(runtime.Auth); err != nil {
+	if err := installAntigravitySecret(runtime.Auth, r.Credential); err != nil {
 		return classified(provider, "runtime", LaunchFailed, "could not project Antigravity subscription state")
 	}
 	appData := runtime.Auth
@@ -52,7 +53,6 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 		"--print", reviewInstruction(req),
 		"--output-format", "stream-json",
 		"--disable-slash-commands",
-		"--sandbox",
 		"--dangerously-skip-permissions",
 	}
 	args = append(args, addDirArgs(req.ContextPath)...)
@@ -72,6 +72,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 			{Name: "NO_COLOR", Value: "1"},
 			{Name: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
 		}, gitSafeEnv(req.CheckoutPath)...),
+		Credential: r.Credential,
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "print", result, runErr); err != nil {
@@ -160,7 +161,7 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 
 const antigravityOAuthTokenName = "antigravity-oauth-token"
 
-func installAntigravitySecret(authDest string) error {
+func installAntigravitySecret(authDest string, credential *syscall.Credential) error {
 	src := os.Getenv("ANTIGRAVITY_SECRET_FILE")
 	if src == "" {
 		src = "/antigravity-secret"
@@ -176,6 +177,11 @@ func installAntigravitySecret(authDest string) error {
 	for _, dest := range dests {
 		if err := copyFile(src, dest, 0o600); err != nil {
 			return err
+		}
+		if credential != nil {
+			if err := os.Chown(dest, int(credential.Uid), int(credential.Gid)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

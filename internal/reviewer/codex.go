@@ -21,14 +21,15 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := projectRuntime(provider, r.Config)
+	runtime, err := resolveInvocationRuntime(provider, r.Config)
 	if err != nil {
 		return err
 	}
 	nativePath := filepath.Join(runtime.Work, "last-message")
 	args := []string{
 		"exec",
-		"--sandbox", "read-only",
+		"-c", "approval_policy=never",
+		"-c", "sandbox_mode=danger-full-access",
 		"--ignore-user-config",
 		"--ephemeral",
 		"--json",
@@ -51,6 +52,7 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			{Name: "CODEX_HOME", Value: runtime.Auth},
 			{Name: "CODEX_DISABLE_AUTO_UPDATE", Value: "1"},
 		}, gitSafeEnv(req.CheckoutPath)...),
+		Credential: r.Credential,
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "exec-review", result, runErr); err != nil {

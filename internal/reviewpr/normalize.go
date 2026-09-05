@@ -181,7 +181,7 @@ func executeNormalization(ctx context.Context, env Env, repoRoot, runDir string,
 	if inspectErr != nil {
 		return finishLocalNormalization(env, work, manifest, started, &inspected, nil, inspectErr)
 	}
-	canonical, canonErr := normalize.Canonicalize(inspected.Body, diff)
+	canonical, canonErr := normalize.Canonicalize(inspected.Body)
 	zero(inspected.Body)
 	inspected.Body = nil
 	if canonErr != nil {

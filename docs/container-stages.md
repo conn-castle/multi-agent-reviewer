@@ -1,0 +1,89 @@
+# Container stages
+
+The `cloud-stage` command runs one stage, then exits. It does not schedule the
+next stage. Run preparation once, reviews concurrently, normalization after all
+review containers finish, and finalization last. Stage artifacts are immutable
+S3 objects; containers need no shared checkout or output volume.
+
+## Runtime requirements
+
+Build `trusted` for preparation/publication and the corresponding provider
+target for reviews; normalization currently uses the `codex` target. All targets
+come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
+
+The stage parent runs as root. Review/normalization children run as UID/GID
+65532 with a restricted environment. These entrypoints cannot use the local
+`review-pr` driver's unprivileged-parent launch flags unchanged. They need
+CHOWN, DAC_OVERRIDE, FOWNER, SETUID, and SETGID capabilities to read mounted
+credentials, prepare permissions, and drop the child's identity. Keep the
+root filesystem read-only with private writable `/work` and `/tmp`. Do not
+mount Docker sockets or AWS credential files into native containers.
+
+Each container needs AWS S3 access and a region. Supply credentials through
+environment variables, never literal command arguments. Only prepare/finalize
+receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
+`MAR_GITHUB_APP_PRIVATE_KEY`. Only finalize receives `MAR_DATABASE_URL`.
+The parent does not pass these credentials to the native child.
+
+All reviewers and the Codex normalizer use native YOLO permissions, with no
+interactive approval or command-specific allowlist. The outer container, not
+the agent's approval UI, enforces isolation. Provider auth remains accessible
+to its own native child; trusted orchestration credentials do not. This does
+not require an Agent Layer installation in the images. Do not run the native
+`review`/`normalize` entrypoints directly on an unsandboxed development host.
+
+For Codex/Grok, mount the existing login directory read-only at `/auth`.
+Antigravity also uses `/auth` and may require the host's already-authorized
+Secret Service token projected as a read-only `/antigravity-secret` file, as in
+the local native demo. Claude uses a subscription setup token supplied through
+`CLAUDE_CODE_OAUTH_TOKEN`. No login/bootstrap command is included here.
+Auth is copied into task-owned storage; original files are never chowned or
+chmodded. Token refreshes in these disposable copies are not persisted back to
+the host. Persistent hosted auth is a later increment.
+
+## Requests and results
+
+Supply one JSON request through `MAR_CLOUD_REQUEST`. IDs are 16 lowercase
+letters/digits, generated once per run/attempt. Unknown fields are rejected.
+Repository identity for downstream work comes from the verified run manifest.
+
+| Stage | Required request fields |
+| --- | --- |
+| `prepare` | `run_id`, `repository` (`owner/name`), `pull_number`, `bucket`, `normalization_attempt_id`, `providers` |
+| `review` | `run_id`, `bucket`, `provider`, `provider_attempt_id` |
+| `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers` |
+
+`providers` is an array of objects with `provider` and `provider_attempt_id`.
+Use the same run ID, bucket, and selected attempts across stages. Downstream
+requests may carry `repository` and `pull_number`, but these do not override
+verified S3 identity. Native models and reasoning use the documented low-cost
+local development defaults.
+
+Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review
+request and AWS credentials already in the shell environment:
+
+```bash
+docker run --rm --read-only --security-opt no-new-privileges \
+  --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+  --cap-add SETUID --cap-add SETGID \
+  --tmpfs /work:rw,exec,mode=755 --tmpfs /tmp:rw,exec,mode=1777 \
+  --mount "type=bind,src=$PWD/.codex,dst=/auth,readonly" \
+  --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY --env AWS_SESSION_TOKEN \
+  --env AWS_REGION --env MAR_CLOUD_REQUEST \
+  multi-agent-reviewer-codex:pr2 cloud-stage review
+```
+
+Once a valid stage command starts, stdout contains one JSON outcome. `recorded`
+means the stage committed its result, not necessarily that the model succeeded;
+check `classification`. `noop` means all selected reviews failed, so there is
+nothing to normalize. Infrastructure/uncommitted-handoff failures exit nonzero.
+Invalid CLI usage also exits nonzero. Errors are written to stderr without
+native output or credentials. Preparation and native work have a 30-minute
+deadline; finalization uses its existing shorter deadline.
+
+Finalization verifies S3 evidence, records PostgreSQL history, and publishes at
+most one GitHub review. Retry it with the same request to reuse the publication.
+Missing completion manifests are errors, not successful empty reviews.
+
+These Docker stages do not demonstrate Fargate scheduling, EFS authentication,
+Aurora resume, or scale-to-zero infrastructure.

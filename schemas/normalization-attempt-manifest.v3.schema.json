@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/normalization-attempt-manifest.v2.schema.json",
-  "title": "Normalization attempt manifest v2",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/normalization-attempt-manifest.v3.schema.json",
+  "title": "Normalization attempt manifest v3",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,7 +18,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "normalization-attempt-manifest.v2"
+      "const": "normalization-attempt-manifest.v3"
     },
     "run_id": {
       "type": "string",
@@ -103,14 +103,6 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
-    "accepted_inline_count": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "relocated_inline_count": {
-      "type": "integer",
-      "minimum": 0
-    },
     "instruction": {
       "$ref": "#/$defs/instructionObject"
     },
@@ -152,8 +144,6 @@
           "model_input",
           "normalized_output",
           "raw_model_output_sha256",
-          "accepted_inline_count",
-          "relocated_inline_count",
           "instruction",
           "output_schema"
         ],
@@ -261,7 +251,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "const": "normalization-instruction.v2"
+          "const": "normalization-instruction.v3"
         }
       }
     },

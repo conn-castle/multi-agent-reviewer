@@ -24,7 +24,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	if err != nil {
 		return err
 	}
-	home, auth, work, err := n.ProjectRuntime(provider)
+	home, auth, work, err := n.InvocationRuntime(provider)
 	if err != nil {
 		return err
 	}
@@ -35,7 +35,8 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	lastMessage := filepath.Join(work, "last-message")
 	args := []string{
 		"exec",
-		"--sandbox", "read-only",
+		"-c", "approval_policy=never",
+		"-c", "sandbox_mode=danger-full-access",
 		"--ignore-user-config",
 		"--ephemeral",
 		"--json",
@@ -56,6 +57,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 			{Name: "CODEX_HOME", Value: auth},
 			{Name: "CODEX_DISABLE_AUTO_UPDATE", Value: "1"},
 		},
+		Credential: n.Credential,
 	}
 	result, runErr := n.runner().Run(ctx, spec)
 	if err := reviewer.ClassifyNativeFailure(provider, "exec-normalize", result, runErr); err != nil {

@@ -1,0 +1,239 @@
+package cloudstage
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+const (
+	RequestEnv      = "MAR_CLOUD_REQUEST"
+	maxRequestBytes = 32 << 10
+)
+
+type ProviderWork struct {
+	Provider          string `json:"provider"`
+	ProviderAttemptID string `json:"provider_attempt_id"`
+}
+
+type PrepareRequest struct {
+	RunID                  string         `json:"run_id"`
+	Repository             string         `json:"repository"`
+	PullNumber             int            `json:"pull_number"`
+	Bucket                 string         `json:"bucket"`
+	NormalizationAttemptID string         `json:"normalization_attempt_id"`
+	Providers              []ProviderWork `json:"providers"`
+}
+
+type ReviewRequest struct {
+	RunID             string `json:"run_id"`
+	Repository        string `json:"repository,omitempty"`
+	PullNumber        int    `json:"pull_number,omitempty"`
+	Bucket            string `json:"bucket"`
+	Provider          string `json:"provider"`
+	ProviderAttemptID string `json:"provider_attempt_id"`
+}
+
+type NormalizeRequest struct {
+	RunID                  string         `json:"run_id"`
+	Repository             string         `json:"repository,omitempty"`
+	PullNumber             int            `json:"pull_number,omitempty"`
+	Bucket                 string         `json:"bucket"`
+	NormalizationAttemptID string         `json:"normalization_attempt_id"`
+	Providers              []ProviderWork `json:"providers"`
+}
+
+type FinalizeRequest struct {
+	RunID                  string         `json:"run_id"`
+	Repository             string         `json:"repository,omitempty"`
+	PullNumber             int            `json:"pull_number,omitempty"`
+	Bucket                 string         `json:"bucket"`
+	NormalizationAttemptID string         `json:"normalization_attempt_id"`
+	Providers              []ProviderWork `json:"providers"`
+}
+
+type Outcome struct {
+	Status         string `json:"status"`
+	Classification string `json:"classification,omitempty"`
+	Provider       string `json:"provider,omitempty"`
+	Phase          string `json:"phase,omitempty"`
+	Message        string `json:"message,omitempty"`
+	ExitCode       *int   `json:"exit_code,omitempty"`
+	Signal         string `json:"signal,omitempty"`
+}
+
+// withFailureDetail retains only the adapter's secret-safe diagnosis, never
+// native streams or arbitrary underlying error strings.
+func withFailureDetail(out Outcome, err error) Outcome {
+	if err == nil {
+		return out
+	}
+	var classified *reviewer.Error
+	if errors.As(err, &classified) {
+		out.Phase, out.Message = classified.Phase, classified.Message
+		out.ExitCode, out.Signal = classified.ExitCode, classified.Signal
+	} else {
+		out.Message = "stage failed"
+	}
+	return out
+}
+
+const (
+	StatusRecorded        = "recorded"
+	StatusFinalizerFailed = "finalizer_failed"
+	StatusNoop            = "noop"
+)
+
+func LoadRequest(raw []byte, dest any) error {
+	if int64(len(raw)) > maxRequestBytes {
+		return fmt.Errorf("cloud request exceeds size limit")
+	}
+	if err := manifests.DecodeJSON(raw, dest); err != nil {
+		return fmt.Errorf("cloud request is invalid")
+	}
+	return nil
+}
+
+func RequestFromEnv() ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv(RequestEnv))
+	if raw == "" {
+		return nil, fmt.Errorf("cloud request is missing")
+	}
+	return []byte(raw), nil
+}
+
+func DecodePrepare(raw []byte) (PrepareRequest, error) {
+	var req PrepareRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return PrepareRequest{}, err
+	}
+	if err := validatePrepare(req); err != nil {
+		return PrepareRequest{}, err
+	}
+	return req, nil
+}
+
+func DecodeReview(raw []byte) (ReviewRequest, error) {
+	var req ReviewRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return ReviewRequest{}, err
+	}
+	if err := validateReview(req); err != nil {
+		return ReviewRequest{}, err
+	}
+	return req, nil
+}
+
+func DecodeNormalize(raw []byte) (NormalizeRequest, error) {
+	var req NormalizeRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return NormalizeRequest{}, err
+	}
+	if err := validateNormalize(req); err != nil {
+		return NormalizeRequest{}, err
+	}
+	return req, nil
+}
+
+func DecodeFinalize(raw []byte) (FinalizeRequest, error) {
+	var req FinalizeRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return FinalizeRequest{}, err
+	}
+	if err := validateFinalize(req); err != nil {
+		return FinalizeRequest{}, err
+	}
+	return req, nil
+}
+
+func validatePrepare(req PrepareRequest) error {
+	if !artifacts.ValidID(req.RunID) {
+		return fmt.Errorf("run id is invalid")
+	}
+	if !artifacts.ValidID(req.NormalizationAttemptID) {
+		return fmt.Errorf("attempt identity is invalid")
+	}
+	if _, _, err := prepare.ParseRepository(req.Repository); err != nil {
+		return err
+	}
+	if req.PullNumber < 1 {
+		return fmt.Errorf("pull request number is invalid")
+	}
+	if !artifacts.ValidBucket(req.Bucket) {
+		return fmt.Errorf("S3 bucket name is invalid")
+	}
+	return validateProviderWork(req.Providers)
+}
+
+func validateReview(req ReviewRequest) error {
+	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.ProviderAttemptID) {
+		return fmt.Errorf("attempt identity is invalid")
+	}
+	if !artifacts.ValidBucket(req.Bucket) {
+		return fmt.Errorf("S3 bucket name is invalid")
+	}
+	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateNormalize(req NormalizeRequest) error {
+	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
+		return fmt.Errorf("attempt identity is invalid")
+	}
+	if !artifacts.ValidBucket(req.Bucket) {
+		return fmt.Errorf("S3 bucket name is invalid")
+	}
+	return validateProviderWork(req.Providers)
+}
+
+func validateFinalize(req FinalizeRequest) error {
+	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
+		return fmt.Errorf("attempt identity is invalid")
+	}
+	if !artifacts.ValidBucket(req.Bucket) {
+		return fmt.Errorf("S3 bucket name is invalid")
+	}
+	return validateProviderWork(req.Providers)
+}
+
+func validateProviderWork(providers []ProviderWork) error {
+	if len(providers) == 0 {
+		return fmt.Errorf("provider selection is required")
+	}
+	ids := make([]string, 0, len(providers))
+	for _, item := range providers {
+		ids = append(ids, item.Provider)
+		if !artifacts.ValidID(item.ProviderAttemptID) {
+			return fmt.Errorf("attempt identity is invalid")
+		}
+	}
+	if _, err := reviewer.SelectIDs(ids); err != nil {
+		return err
+	}
+	return nil
+}
+
+func SelectedProviders(work []ProviderWork) []string {
+	out := make([]string, len(work))
+	for i, item := range work {
+		out[i] = item.Provider
+	}
+	return out
+}
+
+func EncodeOutcome(out Outcome) []byte {
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return []byte(`{"status":"finalizer_failed"}`)
+	}
+	return append(raw, '\n')
+}

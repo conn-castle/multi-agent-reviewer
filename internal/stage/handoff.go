@@ -98,6 +98,18 @@ func ConsumePrepared(ctx context.Context, store artifacts.Store, bucket, dest st
 	return loaded.Manifest, loaded.Raw, nil
 }
 
+// ConsumeRun downloads and verifies run input using only the immutable manifest.
+func ConsumeRun(ctx context.Context, store artifacts.Store, bucket, dest, runID string) (LoadedRun, error) {
+	loaded, err := LoadRunManifest(ctx, store, bucket, runID)
+	if err != nil {
+		return LoadedRun{}, err
+	}
+	if err := materializeRun(ctx, store, bucket, dest, loaded); err != nil {
+		return LoadedRun{}, err
+	}
+	return loaded, nil
+}
+
 func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest string, loaded LoadedRun) error {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return fmt.Errorf("provider input directory could not be created")

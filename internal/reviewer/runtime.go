@@ -14,14 +14,43 @@ type projectedRuntime struct {
 	Work string
 }
 
-// ProjectRuntime copies subscription auth into a private runtime tree and
-// returns the home, auth, and work directories.
-func (c Config) ProjectRuntime(provider string) (home, auth, work string, err error) {
-	runtime, err := projectRuntime(provider, c)
+func (c Config) InvocationRuntime(provider string) (home, auth, work string, err error) {
+	runtime, err := resolveInvocationRuntime(provider, c)
 	if err != nil {
 		return "", "", "", err
 	}
 	return runtime.Home, runtime.Auth, runtime.Work, nil
+}
+
+func resolveInvocationRuntime(provider string, cfg Config) (projectedRuntime, error) {
+	if cfg.DurableAuth {
+		return durableRuntime(provider, cfg)
+	}
+	return projectRuntime(provider, cfg)
+}
+
+func durableRuntime(provider string, cfg Config) (projectedRuntime, error) {
+	authSrc, err := cfg.resolvedAuth(provider)
+	if err != nil {
+		return projectedRuntime{}, err
+	}
+	root, err := cfg.resolvedRuntime(provider)
+	if err != nil {
+		return projectedRuntime{}, err
+	}
+	home := filepath.Join(root, "home")
+	work := filepath.Join(root, "work")
+	for _, dir := range []string{home, work} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return projectedRuntime{}, classified(provider, "runtime", LaunchFailed, "private runtime directory could not be created")
+		}
+	}
+	return projectedRuntime{Root: root, Home: home, Auth: authSrc, Work: work}, nil
+}
+
+// CopyAuthDir copies subscription auth from src into dst without modifying src.
+func CopyAuthDir(src, dst string) error {
+	return copyDir(src, dst)
 }
 
 func projectRuntime(provider string, cfg Config) (projectedRuntime, error) {

@@ -204,7 +204,7 @@ func validRepoSegment(value string) error {
 	}
 	for i, r := range value {
 		ok := r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.'
-		if !ok || (i == 0 && (r == '.' || r == '-')) {
+		if !ok || (i == 0 && r == '-') || (i == 0 && r == '.' && value != ".github") {
 			return fmt.Errorf("invalid")
 		}
 	}

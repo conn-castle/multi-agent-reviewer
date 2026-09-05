@@ -140,7 +140,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 
 	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalized-review.v1.schema.json"))
-	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v2.schema.json"))
+	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v3.schema.json"))
 	reviewRaw, err := json.Marshal(normalize.Review{
 		OverallMarkdown: "Looks good.",
 		Event:           normalize.EventApprove,
@@ -180,7 +180,6 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		}
 	}
 
-	accepted, relocated := 1, 0
 	native := LinkedObject{Path: "providers/codex/review/codexattempt0001/native-output", SizeBytes: 12, SHA256: strings.Repeat("c", 64)}
 	normSuccess, err := stage.EncodeNormalization(NormalizationManifest{
 		SchemaVersion:          normalizationManifestSchema,
@@ -205,9 +204,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		CompletedAt:          "2026-09-04T03:01:00Z",
 		ElapsedMS:            1000,
 		RawModelOutputSHA256: strings.Repeat("e", 64),
-		AcceptedInlineCount:  &accepted,
-		RelocatedInlineCount: &relocated,
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v2"},
+		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v3"},
 		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: "normalized-review.v1"},
 		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 		NormalizedOutput:     &RetainedObject{Path: "normalized-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
@@ -266,7 +263,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		CompletedAt:          "2026-09-04T03:01:00Z",
 		ElapsedMS:            1000,
 		RawModelOutputSHA256: strings.Repeat("e", 64),
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v2"},
+		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v3"},
 		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: "normalized-review.v1"},
 		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 	})

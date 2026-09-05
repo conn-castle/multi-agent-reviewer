@@ -76,3 +76,49 @@ func TestCopyDirKeepsEntriesWhenSourceParentsAreSymlinks(t *testing.T) {
 		t.Fatalf("internal symlink dropped through aliased source: body=%q err=%v", linked, err)
 	}
 }
+
+func TestDurableAuthUsesAuthSourceDirectly(t *testing.T) {
+	root := t.TempDir()
+	auth := filepath.Join(root, "consumed-auth")
+	runtime := filepath.Join(root, "runtime")
+	if err := os.MkdirAll(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(auth, "auth.json")
+	if err := os.WriteFile(marker, []byte("durable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{AuthSource: auth, Runtime: runtime, DurableAuth: true}
+	home, authHome, work, err := cfg.InvocationRuntime(Codex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authHome != auth {
+		t.Fatalf("durable auth home=%s want=%s", authHome, auth)
+	}
+	if _, err := os.Stat(filepath.Join(runtime, "auth")); !os.IsNotExist(err) {
+		t.Fatal("durable auth copied into an ephemeral runtime tree")
+	}
+	if err := os.WriteFile(filepath.Join(authHome, "refreshed"), []byte("token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(auth, "refreshed"))
+	if err != nil || string(body) != "token" {
+		t.Fatalf("refresh did not persist: %q %v", body, err)
+	}
+	if home == "" || work == "" {
+		t.Fatal("task-local home/work were not created")
+	}
+}
+
+func TestDurableAuthDoesNotFallBackToProjection(t *testing.T) {
+	root := t.TempDir()
+	cfg := Config{Runtime: filepath.Join(root, "runtime"), DurableAuth: true}
+	_, _, _, err := cfg.InvocationRuntime(Codex)
+	if Classify(err) != AuthenticationRequired {
+		t.Fatalf("missing durable auth source class=%s err=%v", Classify(err), err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(root, "runtime")); len(entries) != 0 {
+		t.Fatalf("ephemeral projection was created: %v", entries)
+	}
+}

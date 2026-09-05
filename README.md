@@ -11,9 +11,11 @@ The current local increment prepares one real GitHub pull request into an
 immutable, checksummed S3 snapshot, runs the four native reviewers against
 identical verified copies of that input, then synthesizes one Codex
 normalization over every committed provider outcome and publishes at most one
-GitHub review. That loop runs locally through `review-pr`. AWS infrastructure
-definition is not implemented yet. The fixture-based `demo-native` command
-remains available as a cheap native-only diagnostic.
+GitHub review. That loop still runs locally through `review-pr`. The same
+prepare, review, normalize, and finalize work can also be invoked as explicit
+Docker stages through `reviewer cloud-stage`. AWS infrastructure, Fargate, and
+EFS authentication are not implemented yet. The fixture-based `demo-native`
+command remains available as a cheap native-only diagnostic.
 
 ## Product Principles
 
@@ -79,8 +81,9 @@ run. It then prepares one credential-free snapshot, uploads it immutably to
 `runs/{run_id}/...` (writing `run-manifest.json` last), and gives every
 selected provider its own verified S3 download of that same input. After every
 provider finishes, one Codex normalization synthesizes a single review from
-the available native results against the exact reviewed diff; invalid inline
-locations are moved into the overall body. One trusted finalizer then
+the available native results against the exact reviewed diff. Requested
+inline locations are preserved; unsupported locations fail publication
+explicitly. One trusted finalizer then
 revalidates S3 evidence, records the run and every attempt in PostgreSQL, and
 publishes at most one GitHub review against the reviewed head. Use
 `--providers codex,grok` to run a subset. Do not use a pull request in this
@@ -105,6 +108,36 @@ go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/final
 Rebuild provider images from this tree before the live demo. The normalizer
 CLI now takes `--input` for the composed model input; images built against
 `--native`/`--diff` will fail.
+
+## Container stage runtime
+
+`reviewer cloud-stage prepare|review|normalize|finalize` is the production
+container entrypoint. Each invocation reads one JSON document from
+`MAR_CLOUD_REQUEST`, talks to real S3 as the trusted parent, and writes a
+one-line JSON outcome. Prepare and finalize mint a tightly scoped GitHub App
+installation token. Review and normalize copy mounted subscription auth into a
+task-owned directory and start native children as uid `65532`; original host
+credential files are not chmod'd or chown'd. Native children do not receive
+AWS, GitHub, or database credentials.
+
+Reviewers and the normalizer use native YOLO permissions inside their
+containers. Container isolation and validation remain enforced; there is no
+Agent Layer runtime dependency or per-command approval allowlist.
+
+Build the trusted image plus the provider images you will run:
+
+```bash
+docker build --target trusted -t multi-agent-reviewer-trusted:pr2 -f docker/Dockerfile .
+docker build --target codex -t multi-agent-reviewer-codex:pr2 -f docker/Dockerfile .
+docker build --target grok -t multi-agent-reviewer-grok:pr2 -f docker/Dockerfile .
+```
+
+Pass AWS credentials only to the trusted parent. Mount existing `.codex` or
+`.grok-config` directories read-only at `/auth`. Finalize also needs
+`MAR_DATABASE_URL` pointing at a fresh local database; do not delete the
+existing PostgreSQL volume. Explicit Docker stage commands are not evidence of
+Fargate or EFS authentication. See [container stages](docs/container-stages.md)
+for request fields, credentials, required container privileges, and invocation.
 
 ## Native fixture demo
 

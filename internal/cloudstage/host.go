@@ -1,0 +1,114 @@
+package cloudstage
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+type Host struct {
+	Store   artifacts.Store
+	Now     func() time.Time
+	Prepare func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
+	Lookup  func(string) (string, bool)
+	Mint    func(ctx context.Context, owner, repo string, publication bool) (string, error)
+}
+
+func (h Host) defaults() Host {
+	if h.Now == nil {
+		h.Now = func() time.Time { return time.Now().UTC() }
+	}
+	if h.Prepare == nil {
+		h.Prepare = prepare.Prepare
+	}
+	if h.Lookup == nil {
+		h.Lookup = os.LookupEnv
+	}
+	return h
+}
+
+func (h Host) loadStore(ctx context.Context) (artifacts.Store, error) {
+	if h.Store != nil {
+		return h.Store, nil
+	}
+	store, _, err := artifacts.LoadDefault(ctx)
+	return store, err
+}
+
+func (h Host) githubClient() (githubapp.Client, string, error) {
+	appID, err := parseIntEnv(h.Lookup, "MAR_GITHUB_APP_ID")
+	if err != nil {
+		return githubapp.Client{}, "", err
+	}
+	installationID, err := parseIntEnv(h.Lookup, "MAR_GITHUB_INSTALLATION_ID")
+	if err != nil {
+		return githubapp.Client{}, "", err
+	}
+	key, ok := h.Lookup("MAR_GITHUB_APP_PRIVATE_KEY")
+	if !ok || strings.TrimSpace(key) == "" {
+		return githubapp.Client{}, "", fmt.Errorf("GitHub App private key is not configured")
+	}
+	return githubapp.Client{Config: githubapp.Config{AppID: appID, InstallationID: installationID}}, key, nil
+}
+
+func (h Host) mintToken(ctx context.Context, owner, repo string, publication bool) (string, error) {
+	if h.Mint != nil {
+		return h.Mint(ctx, owner, repo, publication)
+	}
+	client, key, err := h.githubClient()
+	if err != nil {
+		return "", err
+	}
+	client.Config.Owner = owner
+	if publication {
+		return client.MintPublication(ctx, repo, key)
+	}
+	return client.Mint(ctx, repo, key)
+}
+
+func parseIntEnv(lookup func(string) (string, bool), name string) (int64, error) {
+	value, ok := lookup(name)
+	if !ok || strings.TrimSpace(value) == "" {
+		return 0, fmt.Errorf("%s is not configured", name)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s is not configured", name)
+	}
+	return n, nil
+}
+
+func selectionFor(provider string) containerrun.Selection {
+	if sel, ok := containerrun.Defaults[provider]; ok {
+		return sel
+	}
+	return containerrun.Defaults[reviewer.Codex]
+}
+
+func writeGHToken(token string) error {
+	return os.Setenv("GH_TOKEN", token)
+}
+
+func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, limit)
+}
+
+func loadNormalizationSchema() ([]byte, error) {
+	body, err := os.ReadFile(filepath.Join("/opt/mar/schemas", normalize.SchemaFileName))
+	if err != nil || len(bytes.TrimSpace(body)) == 0 {
+		return nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "normalized review schema is missing")
+	}
+	return body, nil
+}

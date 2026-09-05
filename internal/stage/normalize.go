@@ -309,25 +309,17 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 		manifest.DiscardedNormalizedOutput = &DiscardedObject{SHA256: req.Inspected.SHA256, Reason: string(class)}
 	case req.Canonical != nil && runErr == nil:
 		size, sum := artifacts.HashBytes(req.Canonical.Canonical)
-		accepted := req.Canonical.AcceptedInlineCount
-		relocated := req.Canonical.RelocatedInlineCount
-		manifest.AcceptedInlineCount = &accepted
-		manifest.RelocatedInlineCount = &relocated
 		manifest.NormalizedOutput = &RetainedObject{Path: normalize.OutputFileName, SizeBytes: size, SHA256: sum}
 		key, err := artifacts.NormalizationKey(work.RunID, attempt.AttemptID, normalize.OutputFileName)
 		if err != nil {
 			class = ClassificationArtifactTransfer
 			runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "normalized output could not be uploaded")
 			manifest.NormalizedOutput = nil
-			manifest.AcceptedInlineCount = nil
-			manifest.RelocatedInlineCount = nil
 			req.Canonical = nil
 		} else if err := req.Store.PutImmutable(uploadCtx, work.Bucket, key, bytes.NewReader(req.Canonical.Canonical), size, sum, "application/json"); err != nil {
 			class = ClassificationArtifactTransfer
 			runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "normalized output could not be uploaded")
 			manifest.NormalizedOutput = nil
-			manifest.AcceptedInlineCount = nil
-			manifest.RelocatedInlineCount = nil
 			req.Canonical = nil
 		} else {
 			reviewCopy := req.Canonical.Review
@@ -390,8 +382,6 @@ func markNormalizationUncommitted(manifest NormalizationManifest) NormalizationM
 	manifest.Classification = string(ClassificationArtifactTransfer)
 	manifest.NormalizedOutput = nil
 	manifest.DiscardedNormalizedOutput = nil
-	manifest.AcceptedInlineCount = nil
-	manifest.RelocatedInlineCount = nil
 	return manifest
 }
 

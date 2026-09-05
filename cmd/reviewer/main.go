@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
@@ -38,6 +39,8 @@ func main() {
 		os.Exit(runNormalize(os.Args[2:]))
 	case "finalize":
 		os.Exit(runFinalize(os.Args[2:]))
+	case "cloud-stage":
+		os.Exit(runCloudStage(os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -55,6 +58,7 @@ func usage() {
   reviewer finalize --input <request.json>
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
   reviewer normalize --input --schema --output --model --reasoning
+  reviewer cloud-stage prepare|review|normalize|finalize
 `)
 }
 
@@ -357,4 +361,41 @@ type reviewStatus struct {
 	Message        string                  `json:"message,omitempty"`
 	ExitCode       *int                    `json:"exit_code,omitempty"`
 	Signal         string                  `json:"signal,omitempty"`
+}
+
+func runCloudStage(args []string) int {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "cloud-stage command is required")
+		return 2
+	}
+	raw, err := cloudstage.RequestFromEnv()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var out cloudstage.Outcome
+	switch args[0] {
+	case "prepare":
+		out, err = cloudstage.Prepare(ctx, raw, cloudstage.Host{})
+	case "review":
+		out, err = cloudstage.Review(ctx, raw, cloudstage.Host{})
+	case "normalize":
+		out, err = cloudstage.Normalize(ctx, raw, cloudstage.Host{})
+	case "finalize":
+		out, err = cloudstage.Finalize(ctx, raw, cloudstage.Host{})
+	default:
+		fmt.Fprintf(os.Stderr, "unknown cloud-stage command %q\n", args[0])
+		return 2
+	}
+	if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
+		fmt.Fprintln(os.Stderr, "stage outcome could not be written")
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }

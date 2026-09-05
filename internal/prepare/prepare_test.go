@@ -26,6 +26,10 @@ func TestParseRepository(t *testing.T) {
 	if _, _, err := ParseRepository("../etc/passwd"); err == nil {
 		t.Fatal("traversal repository was accepted")
 	}
+	owner, name, err = ParseRepository("acme/.github")
+	if err != nil || owner != "acme" || name != ".github" {
+		t.Fatalf(".github parse %s/%s err=%v", owner, name, err)
+	}
 }
 
 func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {

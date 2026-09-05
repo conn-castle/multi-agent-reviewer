@@ -6,8 +6,10 @@ normalization, GitHub publication, infrastructure definition, and likely AWS
 compute target are selected. Deferred product behavior remains to be designed
 when scheduled. Local implementation currently covers trusted preparation, S3
 handoff, the four native reviewers, one run-scoped Codex normalization, one
-trusted finalization, local Compose PostgreSQL, and one GitHub review. CDK
-remains unimplemented.
+trusted finalization, local Compose PostgreSQL, one GitHub review, and
+explicit Docker stage entrypoints for prepare, review, normalize, and
+finalize. CDK, Fargate, EFS authentication, and hosted starter/fixture paths
+remain unimplemented.
 
 ## Goals
 
@@ -217,15 +219,24 @@ that cannot support a responsible decision.
 The normalizer host applies the same credential-detection rule as the provider
 host. A detected credential makes the normalization attempt terminally failed;
 the output body is never persisted, previewed, or published. Trusted code also
-validates the JSON contract and every inline location against the exact
-reviewed diff. Invalid locations are moved into the overall Markdown with their
-original path, line, side, and body; they are not dropped and do not fail the
-attempt. The finalizer revalidates the stored canonical result before
-publication and refuses to publish a result that no longer matches the reviewed
-diff. Milestone 1 discards rejected bodies instead of redacting or quarantining
-them: credential disclosure should be exceptional, and fail-closed discard
+validates the JSON contract without checking whether comment locations appear
+in diff hunks. File, line, side, and body are passed unchanged to GitHub; comments
+are never moved into the overall review or retargeted. GitHub rejection is an
+explicit publication failure, not a rewritten review. The finalizer verifies
+artifact integrity and the stored JSON contract before publication. Milestone 1
+discards credential-rejected bodies instead of redacting or quarantining them:
+credential disclosure should be exceptional, and fail-closed discard
 keeps the safety boundary deterministic. Recorded failure rates can justify a
 more complex recovery path later.
+
+Current limitation: the REST publisher can reject line-specific findings outside
+the PR diff (observed HTTP 422: `Line could not be resolved`). Such rejection
+fails publication explicitly; it does not move or drop the finding. The next
+publication increment will support explicit file-level threads with exact-commit
+line permalinks alongside supported inline comments, within one review. This
+requires draft-review assembly and retry-safe submission; it is separate from
+the container-stage runtime increment. The removed diff-location parser and
+automatic relocation are not part of that planned design.
 
 Normalization runs outside the provider runners. A normalizer needs the labeled
 composed model input, mechanical diff metadata, and the output schema. It does
@@ -264,10 +275,10 @@ It:
 
 - records the run, every provider attempt, and the optional normalization
   attempt in one PostgreSQL transaction;
-- revalidates the stored canonical schema, inline locations, and credential
-  scan before any GitHub write;
+- revalidates the stored canonical schema and scans for credentials before any
+  GitHub write;
 - creates at most one GitHub review against the exact reviewed head commit
-  containing the overall body, valid inline comments, and normalized review
+  containing the overall body, specified inline comments, and normalized review
   event with sequential retry deduplication, even if the pull request has
   since advanced; and
 - records returned GitHub identities and publication outcomes.
@@ -278,12 +289,10 @@ provider failed. A committed normalization failure is a recorded run outcome
 with no GitHub publication. Finalizer failure is the only workflow-level
 failure after the provider Map.
 
-Location validation and relocation of unplaceable inline comments happen in the
-normalizer host. The finalizer does not reinterpret the model output; it
-rechecks the stored canonical result and refuses publication if that result is
-no longer valid for the reviewed diff. The publisher submits the normalized
-`APPROVE`, `REQUEST_CHANGES`, or `COMMENT` event. GitHub repository
-permissions, rulesets, and branch protection determine its effect on
+The normalizer host validates the JSON contract. The finalizer verifies the
+stored result without interpreting or changing comment locations. The publisher
+submits the normalized `APPROVE`, `REQUEST_CHANGES`, or `COMMENT` event. GitHub
+repository permissions, rulesets, and branch protection determine its effect on
 mergeability; this product does not calculate mergeability or combine provider
 verdicts into repository policy.
 
@@ -462,8 +471,7 @@ publication identity.
 
 On every publishable invocation, the finalizer:
 
-1. validates the immutable S3 manifests, objects, sizes, checksums, schema, and
-   review locations;
+1. validates the immutable S3 manifests, objects, sizes, checksums, and schema;
 2. returns successfully without a GitHub write when PostgreSQL already records a
    GitHub review ID for the run;
 3. paginates GitHub's raw review bodies, restricted to the configured publisher
@@ -528,7 +536,7 @@ The driver owns local process orchestration and the mechanical S3 transfer
 around provider and normalizer containers. It downloads verified immutable
 inputs into provider-private directories and uploads the completed local
 artifacts those credential-free containers produce. Trusted host code validates
-normalized JSON, relocates invalid inline locations, and scans for credentials;
+normalized JSON and scans for credentials;
 it does not interpret native review prose, reproduce Step Functions execution
 history, persist a second workflow state model, introduce a queue or
 always-running coordinator, or grow into a general workflow engine. Containers
@@ -573,10 +581,23 @@ driver transfers immutable inputs and completed outputs for provider and
 normalizer containers; those containers receive no AWS identity. A native model
 process never receives the trusted host's GitHub credential.
 
-Grok runs headlessly with xAI's `dontAsk` permission mode and explicit rules
-for repository reads, searches, and `git` commands. Unlisted tools are denied
-instead of prompting, and general always-approve mode is not enabled. Its
-container remains the outer filesystem and process sandbox.
+Review agents and the Codex normalizer run with native YOLO permissions:
+Codex uses `approval_policy=never` and `sandbox_mode=danger-full-access`;
+Claude and Antigravity use `--dangerously-skip-permissions`; Grok uses
+`--permission-mode bypassPermissions --always-approve`. No command-specific
+approval allowlist or nested native sandbox is imposed. Agent Layer's launch
+code is a reference for these flags, not a runtime dependency.
+
+The container remains the enforced security boundary: no Docker socket or host
+workspace mount, restricted credentials, an unprivileged native child and
+read-only task inputs for stage execution. The local driver mounts the disposable
+checkout read-only and retains checkout mutation checks. Run the local driver
+as a non-root user: its containers inherit the invoking UID, and Claude refuses
+YOLO execution as root. Container stages explicitly drop native children to
+UID 65532. YOLO removes interactive tool approvals;
+it does not grant host access or remove checkout-integrity/output validation.
+Provider authentication is necessarily visible to that provider's child and
+must not be confused with the separate trusted AWS/GitHub/database credentials.
 
 Trusted preparation and publication initially use a developer-supplied GitHub
 credential with only the repository permissions required by those stages. It
@@ -769,7 +790,7 @@ provided by output scanning.
 Keeping GitHub write credentials outside model-influenced execution does prevent
 prompt injection from directly turning those credentials into arbitrary GitHub
 API access. The publisher further constrains writes to the configured repository
-and pull request, reviewed head, supported output types and locations, and
+and pull request, reviewed head, supported output types, and
 bounded content.
 
 ## Selected Normalization Boundary
@@ -778,7 +799,7 @@ The selected structure is:
 
 - provider runner container: native review only;
 - isolated normalizer execution: model-assisted conversion to the common
-  schema, with trusted host validation and relocation of invalid locations; and
+  schema, with trusted host validation that preserves comment locations; and
 - trusted finalizer/publisher task: deterministic database ingestion,
   revalidation, and GitHub publication.
 
@@ -822,9 +843,13 @@ GitHub review. `review-pr` prepares one exact credential-free snapshot, stores
 it immutably in a development S3 bucket, runs selected provider containers
 against independently verified copies of that input, waits for every provider,
 synthesizes one review, records the run in PostgreSQL, and publishes at most
-one GitHub review. The fixture-based `demo-native` command remains as a cheap
-native-only diagnostic. AWS infrastructure definition is not implemented in
-this increment; it remains part of the milestone target below.
+one GitHub review. `reviewer cloud-stage` exposes the same prepare, review,
+normalize, and finalize contracts as explicit Docker entrypoints with GitHub
+App token minting and unprivileged native children. Docker stage evidence does
+not prove Fargate or EFS authentication. The fixture-based `demo-native`
+command remains as a cheap native-only diagnostic. AWS infrastructure
+definition is not implemented in this increment; it remains part of the
+milestone target below.
 
 When complete, the first milestone targets the entire local product loop with
 all four providers: a CLI-triggered real GitHub pull request is prepared once,

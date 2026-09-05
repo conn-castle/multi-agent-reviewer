@@ -335,7 +335,7 @@ func hardenedRunPrefix(name string) []string {
 func RunArgs(job Job) []string {
 	args := append(hardenedRunPrefix(job.Name),
 		"-v", job.Auth+":/auth:ro",
-		"-v", job.Checkout+":/checkout",
+		"-v", job.Checkout+":/checkout:ro",
 	)
 	contextPath := "/context/" + job.ContextRel
 	if job.InputDir != "" {

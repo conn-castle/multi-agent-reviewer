@@ -101,14 +101,6 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if norm.NormalizedOutput == nil {
 		return verified{}, fail("verify", "successful normalization attempt is missing output")
 	}
-	diffIdent, err := runArtifact(run, "diff.patch")
-	if err != nil {
-		return verified{}, err
-	}
-	diff, err := getBytes(ctx, store, req.Bucket, req.RunID, diffIdent, normalize.DiffLimitBytes)
-	if err != nil {
-		return verified{}, s3OrVerify(err, "reviewed diff could not be verified")
-	}
 	normalized, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
 		Path:      manifests.NormalizationOutputPath(norm.NormalizationAttemptID),
 		SizeBytes: norm.NormalizedOutput.SizeBytes,
@@ -120,7 +112,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if reviewer.ContainsCredential(normalized) {
 		return verified{}, fail("verify", "normalized output contained a credential and was discarded")
 	}
-	review, err := normalize.Revalidate(normalized, diff)
+	review, err := normalize.Revalidate(normalized)
 	if err != nil {
 		return verified{}, fail("verify", "normalized output failed canonical revalidation")
 	}

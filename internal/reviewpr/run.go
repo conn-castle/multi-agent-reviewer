@@ -312,16 +312,8 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"))
 	}
 
-	if err := prepare.ExtractCheckout(filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir); err != nil {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.InvalidRequest, "extract", err.Error()))
-	}
-	head, err := stage.GitRevParse(ctx, checkoutDir)
-	if err != nil || head != prepared.HeadCommit {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not the reviewed head"))
-	}
-	integrity := stage.CheckoutIntegrity(ctx, checkoutDir, prepared.HeadCommit)
-	if integrity != "clean" {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not clean"))
+	if err := stage.ExtractAndVerifyCheckout(ctx, provider, filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir, prepared.HeadCommit); err != nil {
+		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, err)
 	}
 
 	auth := filepath.Join(opts.RepoRoot, containerrun.AuthDir(provider))

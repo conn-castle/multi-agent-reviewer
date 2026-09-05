@@ -6,29 +6,21 @@ import (
 	"errors"
 	"io"
 	"path"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-const relocatedHeading = "## Comments that could not be placed on the diff"
-
-const relocatedIntro = "These inline comments used locations that are not part of the reviewed diff. They are included here instead of being dropped."
-
-// CanonicalResult is the trusted, location-validated normalized review.
+// CanonicalResult is the trusted, validated normalized review.
 type CanonicalResult struct {
-	Review               Review
-	Canonical            []byte
-	AcceptedInlineCount  int
-	RelocatedInlineCount int
+	Review    Review
+	Canonical []byte
 }
 
-// Canonicalize decodes raw model JSON, validates the contract, relocates
-// comments whose locations are not in the reviewed diff, and reserializes the
-// trusted result. diff must already have been size-bounded by the caller.
-func Canonicalize(raw, diff []byte) (CanonicalResult, error) {
+// Canonicalize decodes model JSON, validates the contract, and reserializes it
+// without changing comment locations or moving comments into the overall body.
+func Canonicalize(raw []byte) (CanonicalResult, error) {
 	var decoded Review
 	if err := decodeExactlyOneJSON(raw, &decoded); err != nil {
 		return CanonicalResult{}, err
@@ -36,25 +28,9 @@ func Canonicalize(raw, diff []byte) (CanonicalResult, error) {
 	if err := validateReview(decoded); err != nil {
 		return CanonicalResult{}, err
 	}
-	locations, err := ParseDiffLocations(diff)
-	if err != nil {
-		return CanonicalResult{}, err
-	}
-	valid, invalid := partitionInline(decoded.InlineComments, locations)
-	overall := decoded.OverallMarkdown
-	if len(invalid) > 0 {
-		overall = appendRelocated(overall, invalid)
-		if len(overall) > MaxCanonicalOverallBytes {
-			return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "normalized output exceeds the size limit")
-		}
-	}
-	if valid == nil {
-		valid = []InlineComment{}
-	}
-	result := Review{
-		OverallMarkdown: overall,
-		Event:           decoded.Event,
-		InlineComments:  valid,
+	result := decoded
+	if result.InlineComments == nil {
+		result.InlineComments = []InlineComment{}
 	}
 	if ContainsMarkerSentinel(result) {
 		return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
@@ -68,10 +44,8 @@ func Canonicalize(raw, diff []byte) (CanonicalResult, error) {
 		return CanonicalResult{}, classified(reviewer.CredentialDetected, "output", "normalized output contained a credential and was discarded")
 	}
 	return CanonicalResult{
-		Review:               result,
-		Canonical:            canonical,
-		AcceptedInlineCount:  len(valid),
-		RelocatedInlineCount: len(invalid),
+		Review:    result,
+		Canonical: canonical,
 	}, nil
 }
 
@@ -165,42 +139,6 @@ func validateMarkdown(value, field string) error {
 	return nil
 }
 
-func partitionInline(comments []InlineComment, locations map[Location]struct{}) (valid, invalid []InlineComment) {
-	for _, comment := range comments {
-		loc := Location{Path: comment.Path, Side: comment.Side, Line: comment.Line}
-		if _, ok := locations[loc]; ok {
-			valid = append(valid, comment)
-			continue
-		}
-		invalid = append(invalid, comment)
-	}
-	return valid, invalid
-}
-
-func appendRelocated(overall string, invalid []InlineComment) string {
-	var b strings.Builder
-	b.WriteString(strings.TrimRight(overall, "\n"))
-	if b.Len() > 0 {
-		b.WriteString("\n\n")
-	}
-	b.WriteString(relocatedHeading)
-	b.WriteByte('\n')
-	b.WriteString(relocatedIntro)
-	b.WriteByte('\n')
-	for _, comment := range invalid {
-		b.WriteString("\n### ")
-		b.WriteString(strconv.Quote(comment.Path))
-		b.WriteString(" line ")
-		b.WriteString(strconv.Itoa(comment.Line))
-		b.WriteString(" (")
-		b.WriteString(string(comment.Side))
-		b.WriteString(")\n\n")
-		b.WriteString(comment.Body)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
 // ContainsMarkerSentinel reports whether review text includes the fixed marker prefix.
 func ContainsMarkerSentinel(review Review) bool {
 	if strings.Contains(review.OverallMarkdown, MarkerSentinel) {
@@ -214,10 +152,9 @@ func ContainsMarkerSentinel(review Review) bool {
 	return false
 }
 
-// Revalidate strictly decodes a stored canonical review, requires every inline
-// location to remain valid without relocation, re-encodes, and requires
-// byte-for-byte equality with the stored artifact.
-func Revalidate(canonical, diff []byte) (Review, error) {
+// Revalidate validates a stored review and requires canonical bytes without
+// changing the requested comment locations.
+func Revalidate(canonical []byte) (Review, error) {
 	if reviewer.ContainsCredential(canonical) {
 		return Review{}, classified(reviewer.CredentialDetected, "output", "normalized output contained a credential and was discarded")
 	}
@@ -225,21 +162,11 @@ func Revalidate(canonical, diff []byte) (Review, error) {
 	if err := decodeExactlyOneJSON(canonical, &decoded); err != nil {
 		return Review{}, err
 	}
-	if err := validateCanonicalReview(decoded); err != nil {
+	if err := validateReview(decoded); err != nil {
 		return Review{}, err
 	}
 	if ContainsMarkerSentinel(decoded) {
 		return Review{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
-	}
-	locations, err := ParseDiffLocations(diff)
-	if err != nil {
-		return Review{}, err
-	}
-	for _, comment := range decoded.InlineComments {
-		loc := Location{Path: comment.Path, Side: comment.Side, Line: comment.Line}
-		if _, ok := locations[loc]; !ok {
-			return Review{}, classified(reviewer.InvalidOutput, "output", "normalized inline location is not on the reviewed diff")
-		}
 	}
 	encoded, err := encodeReview(decoded)
 	if err != nil {
@@ -251,32 +178,6 @@ func Revalidate(canonical, diff []byte) (Review, error) {
 	return decoded, nil
 }
 
-func validateCanonicalReview(review Review) error {
-	if strings.TrimSpace(review.OverallMarkdown) == "" {
-		return classified(reviewer.InvalidOutput, "output", "overall markdown is required")
-	}
-	if err := validateMarkdown(review.OverallMarkdown, "overall markdown"); err != nil {
-		return err
-	}
-	if len(review.OverallMarkdown) > MaxCanonicalOverallBytes {
-		return classified(reviewer.InvalidOutput, "output", "overall markdown exceeds the size limit")
-	}
-	switch review.Event {
-	case EventApprove, EventRequestChanges, EventComment:
-	default:
-		return classified(reviewer.InvalidOutput, "output", "review event is invalid")
-	}
-	if len(review.InlineComments) > MaxInlineComments {
-		return classified(reviewer.InvalidOutput, "output", "inline comment count exceeds the limit")
-	}
-	for _, comment := range review.InlineComments {
-		if err := validateInline(comment); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func encodeReview(review Review) ([]byte, error) {
 	if review.InlineComments == nil {
 		review.InlineComments = []InlineComment{}
@@ -286,4 +187,8 @@ func encodeReview(review Review) ([]byte, error) {
 		return nil, classified(reviewer.InvalidOutput, "output", "normalized output could not be encoded")
 	}
 	return append(raw, '\n'), nil
+}
+
+func classified(class reviewer.Classification, phase, message string) error {
+	return &reviewer.Error{Provider: "normalizer", Classification: class, Phase: phase, Message: message}
 }

@@ -35,6 +35,7 @@ type ProcessSpec struct {
 	ExtraAllow []string
 	Limit      int
 	Stdin      []byte
+	Credential *syscall.Credential
 }
 
 // EnvAssignment is an explicit child environment value. Values are never logged.
@@ -120,6 +121,10 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, e
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if spec.Credential != nil {
+		cred := *spec.Credential
+		cmd.SysProcAttr.Credential = &cred
+	}
 	cmd.WaitDelay = waitHangDelay
 	attachProcessGroupCancel(cmd)
 

@@ -65,6 +65,23 @@ func TestParseFinalizeRequiresInput(t *testing.T) {
 	}
 }
 
+func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
+	if code := runCloudStage(nil); code != 2 {
+		t.Fatalf("missing command exit=%d", code)
+	}
+	t.Setenv("MAR_CLOUD_REQUEST", "")
+	if code := runCloudStage([]string{"prepare"}); code != 2 {
+		t.Fatalf("missing request exit=%d", code)
+	}
+	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop"}`)
+	if code := runCloudStage([]string{"auth"}); code != 2 {
+		t.Fatalf("deferred auth command exit=%d", code)
+	}
+	if code := runCloudStage([]string{"fixture-prepare"}); code != 2 {
+		t.Fatalf("deferred fixture command exit=%d", code)
+	}
+}
+
 func TestWriteStatusKeepsSafeNativeProcessMetadata(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "status.json")
 	exitCode := 2
