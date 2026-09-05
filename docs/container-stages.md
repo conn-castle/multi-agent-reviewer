@@ -60,8 +60,9 @@ Repository identity for downstream work comes from the verified run manifest.
 `providers` is an array of objects with `provider` and `provider_attempt_id`.
 Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
 `native_failed`, or `uncommitted`. `product_outcome` is rejected unless
-`fixture` is true. Fixture normalize/finalize set `fixture`; `skip_github` is
-rejected unless `fixture` is also true.
+`fixture` is true. Fixture normalize/finalize requests must set `fixture`.
+`skip_github` is allowed only on those fixture normalize and finalize
+requests, not on fixture review or `fixture-prepare`.
 Use the same run ID, bucket, and selected attempts across stages. Downstream
 requests may carry `repository` and `pull_number`, but these do not override
 verified S3 identity. Native models and reasoning use the documented low-cost

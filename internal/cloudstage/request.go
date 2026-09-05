@@ -225,7 +225,7 @@ func validateNormalize(req NormalizeRequest) error {
 	if err := validateProviderWork(req.Providers); err != nil {
 		return err
 	}
-	return requireFixtureMode(req.Fixture, req.SkipGitHub, "")
+	return requireFixtureMode(req.Fixture, req.SkipGitHub, providerProductOutcome(req.Providers))
 }
 
 func validateFinalize(req FinalizeRequest) error {
@@ -238,7 +238,7 @@ func validateFinalize(req FinalizeRequest) error {
 	if err := validateProviderWork(req.Providers); err != nil {
 		return err
 	}
-	return requireFixtureMode(req.Fixture, req.SkipGitHub, "")
+	return requireFixtureMode(req.Fixture, req.SkipGitHub, providerProductOutcome(req.Providers))
 }
 
 func validateAuth(req AuthRequest) error {
@@ -287,6 +287,15 @@ func validProductOutcome(value string) error {
 	default:
 		return fmt.Errorf("product outcome is invalid")
 	}
+}
+
+func providerProductOutcome(providers []ProviderWork) string {
+	for _, item := range providers {
+		if item.ProductOutcome != "" {
+			return item.ProductOutcome
+		}
+	}
+	return ""
 }
 
 func requireFixtureMode(fixture, skipGitHub bool, productOutcome string) error {
