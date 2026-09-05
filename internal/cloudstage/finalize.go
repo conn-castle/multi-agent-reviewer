@@ -211,6 +211,8 @@ func finalizerFailed(req FinalizeRequest, host Host, err error) (Outcome, error)
 	return out, err
 }
 
+const fixtureReviewIDBase int64 = 1 << 62
+
 type skipPublisher struct {
 	runID string
 }
@@ -222,15 +224,24 @@ func (skipPublisher) FindMarker(context.Context, string, string, int, string) (*
 }
 
 func (p skipPublisher) Create(_ context.Context, _, _ string, _ int, review finalize.ReviewRequest) (*postgres.Publication, error) {
-	digest := sha256.Sum256([]byte(p.runID))
-	id := int64(binary.BigEndian.Uint64(digest[:8]) & uint64(^uint64(0)>>1))
-	if id == 0 {
-		id = 1
-	}
+	return p.publication(review.CommitID), nil
+}
+
+func (p skipPublisher) publication(commit string) *postgres.Publication {
 	return &postgres.Publication{
-		ReviewID: id,
+		ReviewID: fixtureReviewID(p.runID),
 		URL:      "https://example.invalid/reviews/" + p.runID,
-		Commit:   review.CommitID,
+		Commit:   commit,
 		Login:    "fixture",
-	}, nil
+	}
+}
+
+func fixtureReviewID(runID string) int64 {
+	digest := sha256.Sum256([]byte(runID))
+	n := binary.BigEndian.Uint64(digest[:8]) & ((1 << 61) - 1)
+	id := fixtureReviewIDBase + int64(n)
+	if id <= fixtureReviewIDBase {
+		return fixtureReviewIDBase + 1
+	}
+	return id
 }

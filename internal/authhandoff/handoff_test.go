@@ -92,6 +92,17 @@ func TestWaitResponseFailsWhenDeleteFails(t *testing.T) {
 	}
 }
 
+func TestPutResponseRejectsOversizedEnvelope(t *testing.T) {
+	client := &fakeSSM{values: map[string]string{}}
+	h := testHandoff(t, client)
+	if err := h.PutResponse(context.Background(), strings.Repeat("x", maxValueBytes)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("err=%v", err)
+	}
+	if len(client.values) != 0 {
+		t.Fatalf("stored oversized envelope: %#v", client.values)
+	}
+}
+
 func TestCleanupRemovesAttemptParameters(t *testing.T) {
 	ssm := &fakeSSM{values: map[string]string{
 		"/multi-agent-reviewer/auth-handoff/x/checkpoint": "{}",

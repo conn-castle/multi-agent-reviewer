@@ -109,6 +109,14 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	}
 }
 
+func TestInitFixtureRepoHonorsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := initFixtureRepo(ctx, t.TempDir()); err == nil {
+		t.Fatal("canceled context started git")
+	}
+}
+
 func TestHandoffFailureIsLaunchFailure(t *testing.T) {
 	err := HandOffReadableTree(t.TempDir() + "/missing")
 	if reviewer.Classify(err) != reviewer.LaunchFailed {

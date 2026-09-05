@@ -114,8 +114,10 @@ npx cdk deploy
 
 The retained artifact bucket is intentionally external to the disposable
 application stack. It must have versioning, S3-managed encryption, and all
-Block Public Access settings enabled. CDK installs the bucket policy that
-denies object and version deletion.
+Block Public Access settings enabled. This stack is the sole CloudFormation
+owner of that bucket policy and replaces the complete document on deploy, so
+any extra statements must live in the stack resource. The deny uses
+`Principal: "*"`, which also prevents IAM administrators from deleting objects.
 
 Use AWS SSO device authorization, not a localhost callback. After deploy, seed
 or refresh hosted subscription state (Claude setup token on stdin; Codex,

@@ -300,6 +300,32 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   }
 });
 
+test("rejects non-positive GitHub identifiers", () => {
+  process.env.MAR_CDK_SKIP_IMAGE_BUILD = "1";
+  const props = {
+    env: { account: "333344445555", region: "us-east-1" },
+    githubPrivateKeyParameterName:
+      "/multi-agent-reviewer/github-app/conn-castle/private-key",
+    artifactBucketName: "mar-v3-development-artifacts-333344445555",
+  };
+  expect(
+    () =>
+      new ReviewerStack(new cdk.App(), "BadAppId", {
+        ...props,
+        githubAppId: Number("not-a-number"),
+        githubInstallationId: 156094796,
+      }),
+  ).toThrow(/githubAppId must be a positive integer/);
+  expect(
+    () =>
+      new ReviewerStack(new cdk.App(), "BadInstallation", {
+        ...props,
+        githubAppId: 4697897,
+        githubInstallationId: 0,
+      }),
+  ).toThrow(/githubInstallationId must be a positive integer/);
+});
+
 test("artifact bucket policy denies object deletion", () => {
   const template = synth();
   template.hasResourceProperties("AWS::S3::BucketPolicy", {
@@ -463,6 +489,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
         const errors = retries.flatMap((item) => item.ErrorEquals ?? []);
         expect(errors).toContain("ECS.AmazonECSException");
         expect(errors).toContain("ECS.ServerException");
+        expect(errors).toContain("AmazonECS.Unknown");
         const isFinalizer = name.includes("Finalize");
         if (isFinalizer) {
           expect(errors).toContain("States.TaskFailed");

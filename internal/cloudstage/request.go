@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	RequestEnv      = "MAR_CLOUD_REQUEST"
-	maxRequestBytes = 32 << 10
+	RequestEnv        = "MAR_CLOUD_REQUEST"
+	maxRequestBytes   = 32 << 10
+	AuthHandoffPrefix = "/multi-agent-reviewer/auth-handoff"
 )
 
 type ProviderWork struct {
@@ -250,10 +251,10 @@ func validateAuth(req AuthRequest) error {
 	if !validHandoffID(req.HandoffID) {
 		return fmt.Errorf("handoff id is invalid")
 	}
-	if !validParameterName(req.CheckpointParameter) {
+	if !validHandoffParameter(req.CheckpointParameter) {
 		return fmt.Errorf("checkpoint parameter is invalid")
 	}
-	if req.ResponseParameter != "" && !validParameterName(req.ResponseParameter) {
+	if req.ResponseParameter != "" && !validHandoffParameter(req.ResponseParameter) {
 		return fmt.Errorf("response parameter is invalid")
 	}
 	return nil
@@ -323,6 +324,14 @@ func validParameterName(name string) bool {
 		return false
 	}
 	return true
+}
+
+func validHandoffParameter(name string) bool {
+	if !validParameterName(name) {
+		return false
+	}
+	prefix := AuthHandoffPrefix + "/"
+	return strings.HasPrefix(name, prefix) && len(name) > len(prefix)
 }
 
 func SelectedProviders(work []ProviderWork) []string {

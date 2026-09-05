@@ -578,10 +578,10 @@ driver transfers immutable inputs and completed outputs for provider and
 normalizer containers; those containers receive no AWS identity. A native model
 process never receives the trusted host's GitHub credential.
 
-Grok runs headlessly with xAI's `dontAsk` permission mode and explicit rules
-for repository reads, searches, and `git` commands. Unlisted tools are denied
-instead of prompting, and general always-approve mode is not enabled. Its
-container remains the outer filesystem and process sandbox.
+Grok runs headlessly with `--permission-mode bypassPermissions` and
+`--always-approve`, matching the other reviewers' native YOLO policy. The
+container remains the outer filesystem and process sandbox; Grok is not a
+`dontAsk` allowlist exception.
 
 Trusted preparation and publication initially use a developer-supplied GitHub
 credential with only the repository permissions required by those stages. It
@@ -729,14 +729,12 @@ only. `infrastructure/go.mod` is a nested module so `go test ./...` from the
 repository root does not compile AWS CDK Go samples under
 `infrastructure/node_modules`.
 
-Hosted Codex, Antigravity, and Grok review/normalization mount their EFS
-access points directly as native auth homes so token refreshes persist.
-Claude receives only `CLAUDE_CODE_OAUTH_TOKEN` from execution-role secret
-injection. Hosted auth selection cannot fall back to an ephemeral
-copy-and-discard projection. Every process that can refresh a file-backed
-provider credential takes the same provider-local NFSv4 advisory lock. This
-protects manual authentication from a review or aggregate-normalization task
-using the same provider state.
+Hosted authentication tasks mount provider EFS access points directly at
+`/auth` so login writes persist. Review and normalization tasks copy that
+state from `/auth` into task-local `/work/runtime/auth`; token refreshes in
+those disposable copies are not persisted back to EFS. Claude receives only
+`CLAUDE_CODE_OAUTH_TOKEN` from execution-role secret injection. Manual
+authentication takes a provider-local NFSv4 advisory lock on the EFS home.
 The manual auth command refuses to start while a hosted review is running, and
 the review command refuses to start while an auth task is running. The shared
 lock also protects the credential directory if two manual auth commands race;
@@ -780,9 +778,10 @@ context after the application deadline. The later
 graceful-finalization feature will attempt a provider-specific finalization
 request at 25 minutes without changing the hard deadline. AWS task-stop grace
 does not implement either application behavior. Prepare, provider, and
-normalizer ECS tasks retry only pre-start `ECS.AmazonECSException` and
-`ECS.ServerException` failures; they do not retry `States.TaskFailed`. The
-finalizer may retry deterministic task failure. The enclosing Standard workflow
+normalizer ECS tasks retry only pre-start `ECS.AmazonECSException`,
+`ECS.ServerException`, and `AmazonECS.Unknown` failures; they do not retry
+`States.TaskFailed`. The finalizer may retry deterministic task failure. The
+enclosing Standard workflow
 has a three-hour ceiling so its worst-case state and retry budgets remain inside
 the orchestration deadline. The 25-minute request is deferred and must be proven
 against each provider's native session behavior.

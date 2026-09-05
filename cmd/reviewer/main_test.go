@@ -65,6 +65,19 @@ func TestParseFinalizeRequiresInput(t *testing.T) {
 	}
 }
 
+func TestHostedAuthProviderUsesCanonicalID(t *testing.T) {
+	got, err := hostedAuthProvider(" " + reviewer.Claude + " ")
+	if err != nil || got != reviewer.Claude {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	if _, err := hostedAuthProvider(""); err == nil {
+		t.Fatal("empty provider was accepted")
+	}
+	if _, err := hostedAuthProvider("not-a-provider"); err == nil {
+		t.Fatal("unknown provider was accepted")
+	}
+}
+
 func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	if code := runCloudStage(nil); code != 2 {
 		t.Fatalf("missing command exit=%d", code)

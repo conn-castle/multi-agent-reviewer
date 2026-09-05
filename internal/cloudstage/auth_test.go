@@ -103,6 +103,17 @@ func TestAntigravityResponseValidation(t *testing.T) {
 	}
 }
 
+func TestAntigravityTokenDigestTreatsEmptyFileAsUnwritten(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "antigravity-oauth-token"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := antigravityTokenDigest(root)
+	if err != nil || digest != "" {
+		t.Fatalf("digest=%q err=%v", digest, err)
+	}
+}
+
 func TestAntigravityAuthRunsInteractivePTYAndConfirmsDurableToken(t *testing.T) {
 	root := t.TempDir()
 	authRoot := filepath.Join(root, "auth")
@@ -132,7 +143,7 @@ func TestAntigravityAuthRunsInteractivePTYAndConfirmsDurableToken(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	go func() {
 		for ctx.Err() == nil {

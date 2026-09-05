@@ -50,7 +50,12 @@ func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
 	}
 	var last error
 	for {
-		db, err := Open(ctx, databaseURL)
+		if !time.Now().Before(deadline) {
+			break
+		}
+		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
+		db, err := Open(attemptCtx, databaseURL)
+		cancel()
 		if err == nil {
 			return db, nil
 		}

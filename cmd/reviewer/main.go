@@ -466,8 +466,9 @@ func runHostedAuth(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(*provider) == "" {
-		fmt.Fprintln(os.Stderr, "--provider is required")
+	providerID, err := hostedAuthProvider(*provider)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -483,7 +484,7 @@ func runHostedAuth(args []string) int {
 		return 1
 	}
 	token := ""
-	if *provider == reviewer.Claude {
+	if providerID == reviewer.Claude {
 		data, readErr := io.ReadAll(io.LimitReader(os.Stdin, 4097))
 		if readErr != nil || len(data) > 4096 {
 			fmt.Fprintln(os.Stderr, "Claude setup token could not be read")
@@ -492,7 +493,7 @@ func runHostedAuth(args []string) int {
 		token = string(data)
 	}
 	if err := hosted.Authenticate(ctx, hosted.AuthOptions{
-		Provider:       *provider,
+		Provider:       providerID,
 		SetupToken:     token,
 		Stdout:         os.Stdout,
 		ResponseReader: os.Stdin,
@@ -547,7 +548,10 @@ func runHostedFixture(args []string) int {
 	result, err := hosted.Wait(ctx, clients.SFN, arn)
 	if *expectFinalizerFailure {
 		if !result.ProvedFinalizerFailure() {
-			fmt.Fprintln(os.Stderr, err)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+			}
+			fmt.Fprintln(os.Stderr, "finalizer-failure aggregation was not proved")
 			fmt.Fprintln(os.Stderr, "status:", result.Status)
 			return 1
 		}
@@ -562,4 +566,12 @@ func runHostedFixture(args []string) int {
 	}
 	fmt.Println("fixture status:", result.Status)
 	return 0
+}
+
+func hostedAuthProvider(raw string) (string, error) {
+	ids, err := reviewer.SelectIDs([]string{raw})
+	if err != nil {
+		return "", err
+	}
+	return ids[0], nil
 }

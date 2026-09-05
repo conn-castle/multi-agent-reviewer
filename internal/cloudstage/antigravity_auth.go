@@ -199,8 +199,11 @@ func antigravityTokenDigest(authRoot string) (string, error) {
 		if os.IsNotExist(err) {
 			continue
 		}
-		if err != nil || len(body) == 0 {
+		if err != nil {
 			return "", reviewerClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "durable authentication state could not be verified")
+		}
+		if len(body) == 0 {
+			return "", nil
 		}
 		sum := sha256.Sum256(body)
 		for i := range body {

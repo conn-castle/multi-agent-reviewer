@@ -45,9 +45,18 @@ interface StageTask {
   securityGroup: ec2.ISecurityGroup;
 }
 
+function requirePositiveInteger(name: string, value: number): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
 export class ReviewerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ReviewerStackProps) {
     super(scope, id, props);
+    requirePositiveInteger("githubAppId", props.githubAppId);
+    requirePositiveInteger("githubInstallationId", props.githubInstallationId);
 
     const vpc = new ec2.Vpc(this, "Vpc", {
       availabilityZones: [
@@ -89,6 +98,8 @@ export class ReviewerStack extends cdk.Stack {
       "Artifacts",
       props.artifactBucketName,
     );
+    // Sole CloudFormation owner of this bucket policy; PutBucketPolicy replaces
+    // the complete document. Principal "*" also denies IAM administrators.
     new s3.CfnBucketPolicy(this, "ArtifactsPolicy", {
       bucket: props.artifactBucketName,
       policyDocument: {
@@ -914,7 +925,11 @@ function ecsTask(
   // States.TaskFailed; the finalizer may retry deterministic task failure.
   const retries: Array<Record<string, unknown>> = [
     {
-      ErrorEquals: ["ECS.AmazonECSException", "ECS.ServerException"],
+      ErrorEquals: [
+        "ECS.AmazonECSException",
+        "ECS.ServerException",
+        "AmazonECS.Unknown",
+      ],
       IntervalSeconds: 5,
       MaxAttempts: 5,
       BackoffRate: 2.0,

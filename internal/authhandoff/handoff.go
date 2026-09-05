@@ -115,7 +115,7 @@ func (h *Handoff) PutResponse(ctx context.Context, response string) error {
 		HandoffID: h.binding.HandoffID,
 		Response:  response,
 	})
-	if err != nil {
+	if err != nil || len(body) > maxValueBytes {
 		return ErrInvalid
 	}
 	_, err = h.client.PutParameter(ctx, &ssm.PutParameterInput{

@@ -33,7 +33,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (Outcome, error)
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	checkout := filepath.Join(workDir, "git")
-	head, err := initFixtureRepo(checkout)
+	head, err := initFixtureRepo(ctx, checkout)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
@@ -191,7 +191,7 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 	}, nil
 }
 
-func initFixtureRepo(dir string) (string, error) {
+func initFixtureRepo(ctx context.Context, dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -199,7 +199,7 @@ func initFixtureRepo(dir string) (string, error) {
 		return "", err
 	}
 	run := func(args ...string) (string, error) {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"),

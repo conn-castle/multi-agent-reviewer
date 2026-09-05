@@ -66,7 +66,7 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 	}
 	prefix := strings.TrimSuffix(outputs.AuthHandoffPrefix, "/")
 	if prefix == "" {
-		prefix = "/multi-agent-reviewer/auth-handoff"
+		prefix = cloudstage.AuthHandoffPrefix
 	}
 	checkpoint := prefix + "/" + attemptID + "/checkpoint"
 	response := prefix + "/" + attemptID + "/response"
@@ -190,13 +190,13 @@ func taskARNFromRun(run *ecs.RunTaskOutput) (string, error) {
 func writeClaudeToken(ctx context.Context, api SSMAPI, name, token string) error {
 	token = strings.TrimSpace(token)
 	if name == "" {
-		return fmt.Errorf("Claude setup-token parameter is not configured")
+		return fmt.Errorf("the Claude setup-token parameter is not configured")
 	}
 	if token == "" {
-		return fmt.Errorf("Claude setup token is required on stdin")
+		return fmt.Errorf("the Claude setup token is required on stdin")
 	}
 	if len(token) > maxAuthResponseBytes || strings.Contains(token, "\n") {
-		return fmt.Errorf("Claude setup token is invalid")
+		return fmt.Errorf("the Claude setup token is invalid")
 	}
 	_, err := api.PutParameter(ctx, &ssm.PutParameterInput{
 		Name:      aws.String(name),
@@ -205,7 +205,7 @@ func writeClaudeToken(ctx context.Context, api SSMAPI, name, token string) error
 		Overwrite: aws.Bool(true),
 	})
 	if err != nil {
-		return fmt.Errorf("Claude setup token could not be stored")
+		return fmt.Errorf("the Claude setup token could not be stored")
 	}
 	return nil
 }
@@ -287,12 +287,14 @@ func inspectAuthTask(ctx context.Context, api ECSAPI, cluster, arn string) (stop
 	if aws.ToString(task.LastStatus) != "STOPPED" {
 		return false, false, nil
 	}
+	ok := false
 	for _, c := range task.Containers {
-		if c.ExitCode != nil && aws.ToInt32(c.ExitCode) != 0 {
+		if c.ExitCode == nil || aws.ToInt32(c.ExitCode) != 0 {
 			return true, true, nil
 		}
+		ok = true
 	}
-	return true, false, nil
+	return true, !ok, nil
 }
 
 func waitTaskStop(ctx context.Context, api ECSAPI, cluster, arn string) error {

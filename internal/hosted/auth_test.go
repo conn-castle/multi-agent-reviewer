@@ -138,6 +138,18 @@ func TestReadResponseLineRejectsOversizedLine(t *testing.T) {
 	}
 }
 
+func TestInspectAuthTaskTreatsMissingExitCodeAsFailure(t *testing.T) {
+	stopped, failed, err := inspectAuthTask(context.Background(), &fakeECS{status: "STOPPED"}, "cluster", "arn:task")
+	if err != nil || !stopped || !failed {
+		t.Fatalf("stopped=%v failed=%v err=%v", stopped, failed, err)
+	}
+	zero := int32(0)
+	stopped, failed, err = inspectAuthTask(context.Background(), &fakeECS{status: "STOPPED", exitCode: &zero}, "cluster", "arn:task")
+	if err != nil || !stopped || failed {
+		t.Fatalf("zero exit stopped=%v failed=%v err=%v", stopped, failed, err)
+	}
+}
+
 func TestObserveAuthFailsWhenTaskStopsEarly(t *testing.T) {
 	ssm := &hostedSSM{values: map[string]string{}}
 	handoff, err := authhandoff.New(ssm, authhandoff.Binding{

@@ -26,14 +26,13 @@ var (
 )
 
 func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
-	host = host.defaults()
 	req, err := DecodeAuth(raw)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	if req.Provider == reviewer.Claude {
 		if strings.TrimSpace(os.Getenv("CLAUDE_CODE_OAUTH_TOKEN")) == "" {
-			return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, fmt.Errorf("Claude setup token is absent")
+			return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, fmt.Errorf("the Claude setup token is absent")
 		}
 		out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: "success"}
 		return out, nil
