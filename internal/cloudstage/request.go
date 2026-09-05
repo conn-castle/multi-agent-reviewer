@@ -21,6 +21,7 @@ const (
 type ProviderWork struct {
 	Provider          string `json:"provider"`
 	ProviderAttemptID string `json:"provider_attempt_id"`
+	ProductOutcome    string `json:"product_outcome,omitempty"`
 }
 
 type PrepareRequest struct {
@@ -39,6 +40,7 @@ type ReviewRequest struct {
 	Bucket            string `json:"bucket"`
 	Provider          string `json:"provider"`
 	ProviderAttemptID string `json:"provider_attempt_id"`
+	ProductOutcome    string `json:"product_outcome,omitempty"`
 }
 
 type NormalizeRequest struct {
@@ -48,6 +50,8 @@ type NormalizeRequest struct {
 	Bucket                 string         `json:"bucket"`
 	NormalizationAttemptID string         `json:"normalization_attempt_id"`
 	Providers              []ProviderWork `json:"providers"`
+	Fixture                bool           `json:"fixture,omitempty"`
+	SkipGitHub             bool           `json:"skip_github,omitempty"`
 }
 
 type FinalizeRequest struct {
@@ -57,6 +61,16 @@ type FinalizeRequest struct {
 	Bucket                 string         `json:"bucket"`
 	NormalizationAttemptID string         `json:"normalization_attempt_id"`
 	Providers              []ProviderWork `json:"providers"`
+	Fixture                bool           `json:"fixture,omitempty"`
+	SkipGitHub             bool           `json:"skip_github,omitempty"`
+}
+
+type AuthRequest struct {
+	Provider            string `json:"provider"`
+	AttemptID           string `json:"attempt_id"`
+	HandoffID           string `json:"handoff_id"`
+	CheckpointParameter string `json:"checkpoint_parameter"`
+	ResponseParameter   string `json:"response_parameter,omitempty"`
 }
 
 type Outcome struct {
@@ -153,6 +167,17 @@ func DecodeFinalize(raw []byte) (FinalizeRequest, error) {
 	return req, nil
 }
 
+func DecodeAuth(raw []byte) (AuthRequest, error) {
+	var req AuthRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return AuthRequest{}, err
+	}
+	if err := validateAuth(req); err != nil {
+		return AuthRequest{}, err
+	}
+	return req, nil
+}
+
 func validatePrepare(req PrepareRequest) error {
 	if !artifacts.ValidID(req.RunID) {
 		return fmt.Errorf("run id is invalid")
@@ -182,7 +207,7 @@ func validateReview(req ReviewRequest) error {
 	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
 		return err
 	}
-	return nil
+	return validProductOutcome(req.ProductOutcome)
 }
 
 func validateNormalize(req NormalizeRequest) error {
@@ -205,6 +230,25 @@ func validateFinalize(req FinalizeRequest) error {
 	return validateProviderWork(req.Providers)
 }
 
+func validateAuth(req AuthRequest) error {
+	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
+		return err
+	}
+	if !artifacts.ValidID(req.AttemptID) {
+		return fmt.Errorf("attempt identity is invalid")
+	}
+	if !validHandoffID(req.HandoffID) {
+		return fmt.Errorf("handoff id is invalid")
+	}
+	if !validParameterName(req.CheckpointParameter) {
+		return fmt.Errorf("checkpoint parameter is invalid")
+	}
+	if req.ResponseParameter != "" && !validParameterName(req.ResponseParameter) {
+		return fmt.Errorf("response parameter is invalid")
+	}
+	return nil
+}
+
 func validateProviderWork(providers []ProviderWork) error {
 	if len(providers) == 0 {
 		return fmt.Errorf("provider selection is required")
@@ -215,11 +259,50 @@ func validateProviderWork(providers []ProviderWork) error {
 		if !artifacts.ValidID(item.ProviderAttemptID) {
 			return fmt.Errorf("attempt identity is invalid")
 		}
+		if err := validProductOutcome(item.ProductOutcome); err != nil {
+			return err
+		}
 	}
 	if _, err := reviewer.SelectIDs(ids); err != nil {
 		return err
 	}
 	return nil
+}
+
+func validProductOutcome(value string) error {
+	switch value {
+	case "", "success", "native_failed", "uncommitted":
+		return nil
+	default:
+		return fmt.Errorf("product outcome is invalid")
+	}
+}
+
+func validHandoffID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validParameterName(name string) bool {
+	if name == "" || len(name) > 256 || !strings.HasPrefix(name, "/") {
+		return false
+	}
+	for _, r := range name {
+		if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '/' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func SelectedProviders(work []ProviderWork) []string {

@@ -48,15 +48,24 @@ func TestDecodeReviewAndFinalizeValidateAttemptIdentity(t *testing.T) {
 	}
 }
 
-func TestDeferredFixtureAndAuthFieldsAreRejected(t *testing.T) {
-	if _, err := DecodeReview([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}`)); err == nil {
-		t.Fatal("product_outcome was accepted")
+func TestFixtureAndAuthFieldsAreAccepted(t *testing.T) {
+	review, err := DecodeReview([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"success"}`))
+	if err != nil || review.ProductOutcome != "success" {
+		t.Fatalf("product_outcome rejected: %+v %v", review, err)
 	}
-	if _, err := DecodeNormalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"fixture":true}`)); err == nil {
-		t.Fatal("fixture was accepted")
+	norm, err := DecodeNormalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"fixture":true}`))
+	if err != nil || !norm.Fixture {
+		t.Fatalf("fixture rejected: %+v %v", norm, err)
 	}
-	if _, err := DecodeFinalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"skip_github":true}`)); err == nil {
-		t.Fatal("skip_github was accepted")
+	final, err := DecodeFinalize([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"skip_github":true}`))
+	if err != nil || !final.SkipGitHub {
+		t.Fatalf("skip_github rejected: %+v %v", final, err)
+	}
+}
+
+func TestProductOutcomeClosedSet(t *testing.T) {
+	if _, err := DecodeReview([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","product_outcome":"retry"}`)); err == nil {
+		t.Fatal("unknown product outcome was accepted")
 	}
 }
 

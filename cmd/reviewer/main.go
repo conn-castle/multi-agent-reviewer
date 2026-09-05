@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -41,6 +43,12 @@ func main() {
 		os.Exit(runFinalize(os.Args[2:]))
 	case "cloud-stage":
 		os.Exit(runCloudStage(os.Args[2:]))
+	case "hosted-start":
+		os.Exit(runHostedStart(os.Args[2:]))
+	case "hosted-auth":
+		os.Exit(runHostedAuth(os.Args[2:]))
+	case "hosted-fixture":
+		os.Exit(runHostedFixture(os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -58,7 +66,10 @@ func usage() {
   reviewer finalize --input <request.json>
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
   reviewer normalize --input --schema --output --model --reasoning
-  reviewer cloud-stage prepare|review|normalize|finalize
+  reviewer cloud-stage prepare|review|normalize|finalize|auth|fixture-prepare
+  reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>]
+  reviewer hosted-auth --provider <provider>
+  reviewer hosted-fixture [--providers <provider,...>] [--expect-finalizer-failure]
 `)
 }
 
@@ -385,6 +396,10 @@ func runCloudStage(args []string) int {
 		out, err = cloudstage.Normalize(ctx, raw, cloudstage.Host{})
 	case "finalize":
 		out, err = cloudstage.Finalize(ctx, raw, cloudstage.Host{})
+	case "auth":
+		out, err = cloudstage.Authenticate(ctx, raw, cloudstage.Host{})
+	case "fixture-prepare":
+		out, err = cloudstage.FixturePrepare(ctx, raw, cloudstage.Host{})
 	default:
 		fmt.Fprintf(os.Stderr, "unknown cloud-stage command %q\n", args[0])
 		return 2
@@ -397,5 +412,154 @@ func runCloudStage(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	return 0
+}
+
+func runHostedStart(args []string) int {
+	fs := flag.NewFlagSet("hosted-start", flag.ContinueOnError)
+	repo := fs.String("repo", "", "GitHub repository as owner/name")
+	pr := fs.Int("pr", 0, "pull request number")
+	bucket := fs.String("bucket", "", "artifact bucket (defaults to the deployed bucket)")
+	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	providersSet := false
+	fs.Visit(func(item *flag.Flag) {
+		if item.Name == "providers" {
+			providersSet = true
+		}
+	})
+	var selected []string
+	if providersSet {
+		selected = strings.Split(*providers, ",")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	clients, err := hosted.LoadClients(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	_, err = hosted.Start(ctx, hosted.StartOptions{
+		Repository: *repo,
+		PullNumber: *pr,
+		Providers:  selected,
+		Bucket:     *bucket,
+		Stdout:     os.Stdout,
+	}, clients, outputs)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func runHostedAuth(args []string) int {
+	fs := flag.NewFlagSet("hosted-auth", flag.ContinueOnError)
+	provider := fs.String("provider", "", "canonical provider id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*provider) == "" {
+		fmt.Fprintln(os.Stderr, "--provider is required")
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	clients, err := hosted.LoadClients(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	token := ""
+	if *provider == reviewer.Claude {
+		data, readErr := io.ReadAll(io.LimitReader(os.Stdin, 4097))
+		if readErr != nil || len(data) > 4096 {
+			fmt.Fprintln(os.Stderr, "Claude setup token could not be read")
+			return 1
+		}
+		token = string(data)
+	}
+	if err := hosted.Authenticate(ctx, hosted.AuthOptions{
+		Provider:       *provider,
+		SetupToken:     token,
+		Stdout:         os.Stdout,
+		ResponseReader: os.Stdin,
+	}, clients, outputs); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func runHostedFixture(args []string) int {
+	fs := flag.NewFlagSet("hosted-fixture", flag.ContinueOnError)
+	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
+	expectFinalizerFailure := fs.Bool("expect-finalizer-failure", false, "prove finalizer-failure aggregation")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	providersSet := false
+	fs.Visit(func(item *flag.Flag) {
+		if item.Name == "providers" {
+			providersSet = true
+		}
+	})
+	var selected []string
+	if providersSet {
+		selected = strings.Split(*providers, ",")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	clients, err := hosted.LoadClients(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	arn, err := hosted.Start(ctx, hosted.StartOptions{
+		Repository:             "acme/widget",
+		PullNumber:             1,
+		Providers:              selected,
+		Fixture:                true,
+		ExpectFinalizerFailure: *expectFinalizerFailure,
+		Stdout:                 os.Stdout,
+	}, clients, outputs)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	result, err := hosted.Wait(ctx, clients.SFN, arn)
+	if *expectFinalizerFailure {
+		if !result.ProvedFinalizerFailure() {
+			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, "status:", result.Status)
+			return 1
+		}
+		fmt.Println("fixture status:", result.Status)
+		fmt.Println("proved finalizer-failure aggregation")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "status:", result.Status)
+		return 1
+	}
+	fmt.Println("fixture status:", result.Status)
 	return 0
 }

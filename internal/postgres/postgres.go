@@ -37,6 +37,44 @@ type DB struct {
 	pool *pgxpool.Pool
 }
 
+const (
+	resumeRetry  = 5 * time.Second
+	resumeBudget = 2 * time.Minute
+)
+
+// OpenWithResume retries ordinary Aurora resume delays, then opens a pool.
+func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
+	deadline := time.Now().Add(resumeBudget)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var last error
+	for {
+		db, err := Open(ctx, databaseURL)
+		if err == nil {
+			return db, nil
+		}
+		last = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !time.Now().Add(resumeRetry).Before(deadline) {
+			break
+		}
+		timer := time.NewTimer(resumeRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if last == nil {
+		last = fmt.Errorf("database connection failed")
+	}
+	return nil, last
+}
+
 // Open pings the database and applies the idempotent schema.
 func Open(ctx context.Context, databaseURL string) (*DB, error) {
 	if strings.TrimSpace(databaseURL) == "" {

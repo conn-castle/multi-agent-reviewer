@@ -40,6 +40,9 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		out := Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}
 		return out, nil
 	}
+	if req.Fixture {
+		return fixtureNormalize(ctx, req, host, store, loaded, started)
+	}
 	runLoaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, started, nil, nil, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "s3-download", "run manifest could not be verified"))

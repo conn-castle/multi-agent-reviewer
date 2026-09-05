@@ -3,6 +3,8 @@ package cloudstage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 
@@ -32,22 +34,35 @@ func Finalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		return finalizerFailed(req, host, err)
 	}
 	dbURL := postgres.URLFromEnv()
-	db, err := postgres.Open(ctx, dbURL)
+	if dbURL == "" {
+		secretURL, secretErr := postgres.URLFromSecretEnv()
+		if secretErr != nil {
+			return finalizerFailed(req, host, secretErr)
+		}
+		dbURL = secretURL
+	}
+	db, err := postgres.OpenWithResume(ctx, dbURL)
 	if err != nil {
 		return finalizerFailed(req, host, err)
 	}
 	defer db.Close()
-	runRaw, getErr := getObject(ctx, store, req.Bucket, req.RunID, finalReq.RunManifest)
-	if getErr != nil {
-		return finalizerFailed(req, host, getErr)
-	}
-	var run prepare.Manifest
-	if jsonErr := jsonUnmarshal(runRaw, &run); jsonErr != nil {
-		return finalizerFailed(req, host, jsonErr)
-	}
-	publisher, mintErr := publicationPublisher(ctx, host, store, req.Bucket, run, finalReq)
-	if mintErr != nil {
-		return finalizerFailed(req, host, mintErr)
+	var publisher finalize.Publisher
+	if req.SkipGitHub {
+		publisher = skipPublisher{runID: req.RunID}
+	} else {
+		runRaw, getErr := getObject(ctx, store, req.Bucket, req.RunID, finalReq.RunManifest)
+		if getErr != nil {
+			return finalizerFailed(req, host, getErr)
+		}
+		var run prepare.Manifest
+		if jsonErr := jsonUnmarshal(runRaw, &run); jsonErr != nil {
+			return finalizerFailed(req, host, jsonErr)
+		}
+		var mintErr error
+		publisher, mintErr = publicationPublisher(ctx, host, store, req.Bucket, run, finalReq)
+		if mintErr != nil {
+			return finalizerFailed(req, host, mintErr)
+		}
 	}
 	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now})
 	if err != nil {
@@ -194,4 +209,28 @@ func finalizerFailed(req FinalizeRequest, host Host, err error) (Outcome, error)
 		err = fmt.Errorf("finalizer failed")
 	}
 	return out, err
+}
+
+type skipPublisher struct {
+	runID string
+}
+
+func (skipPublisher) Identity(context.Context) (string, error) { return "fixture", nil }
+
+func (skipPublisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
+	return nil, nil
+}
+
+func (p skipPublisher) Create(_ context.Context, _, _ string, _ int, review finalize.ReviewRequest) (*postgres.Publication, error) {
+	digest := sha256.Sum256([]byte(p.runID))
+	id := int64(binary.BigEndian.Uint64(digest[:8]) & uint64(^uint64(0)>>1))
+	if id == 0 {
+		id = 1
+	}
+	return &postgres.Publication{
+		ReviewID: id,
+		URL:      "https://example.invalid/reviews/" + p.runID,
+		Commit:   review.CommitID,
+		Login:    "fixture",
+	}, nil
 }
