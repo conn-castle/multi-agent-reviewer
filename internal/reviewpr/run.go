@@ -1,7 +1,6 @@
 package reviewpr
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,10 +14,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 // Env is the injectable host, S3, and container boundary for review-pr.
@@ -41,14 +40,18 @@ type Env struct {
 
 // Result is the aggregate review-pr outcome.
 type Result struct {
-	RunID    string
-	RunDir   string
-	Bucket   string
-	Prefix   string
-	Region   string
-	Prepared prepare.Result
-	Attempts []ProviderAttempt
-	Failed   bool
+	RunID         string
+	RunDir        string
+	Bucket        string
+	Prefix        string
+	Region        string
+	Prepared      prepare.Result
+	Attempts      []ProviderAttempt
+	Normalization *NormalizationAttempt
+	Preview       string
+	Finalization  *finalize.Result
+	FinalizerErr  error
+	Failed        bool
 }
 
 // ProviderAttempt is one selected provider's terminal result.
@@ -59,10 +62,6 @@ type ProviderAttempt struct {
 	ManifestSHA256 string
 	ManifestSize   int64
 	Err            error
-	Normalization  *NormalizationAttempt
-	Preview        string
-	Finalization   *finalize.Result
-	FinalizerErr   error
 }
 
 func (r Result) ExitCode() int {
@@ -172,6 +171,18 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if err != nil || !artifacts.ValidID(runID) {
 		return Result{}, fmt.Errorf("run id could not be minted")
 	}
+	normAttemptID, err := env.NewID()
+	if err != nil || !artifacts.ValidID(normAttemptID) {
+		return Result{}, fmt.Errorf("normalization attempt id could not be minted")
+	}
+	providerIDs := make([]string, len(opts.Providers))
+	for i := range opts.Providers {
+		id, err := env.NewID()
+		if err != nil || !artifacts.ValidID(id) {
+			return Result{}, fmt.Errorf("attempt id could not be minted")
+		}
+		providerIDs[i] = id
+	}
 	runDir := filepath.Join(opts.RepoRoot, ".agent-layer", "tmp", "review-pr-"+runID)
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		return Result{}, fmt.Errorf("run directory could not be created")
@@ -194,7 +205,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		return agg, err
 	}
 	agg.Prepared = prepared
-	if err := uploadRun(ctx, env.Store, opts.Bucket, prepared, runDir); err != nil {
+	if err := stage.UploadRun(ctx, env.Store, opts.Bucket, prepared, runDir); err != nil {
 		agg.Failed = true
 		return agg, err
 	}
@@ -211,46 +222,50 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	var wg sync.WaitGroup
 	for i, provider := range opts.Providers {
 		wg.Add(1)
-		go func(i int, provider string) {
+		go func(i int, provider, attemptID string) {
 			defer wg.Done()
 			reviewCtx, cancelReview := context.WithTimeout(ctx, opts.Timeout)
-			attempt := runProvider(reviewCtx, opts, env, agg, prepared, provider)
+			attempts[i] = runProvider(reviewCtx, opts, env, agg, prepared, provider, attemptID)
 			cancelReview()
-			if reviewer.Classify(attempt.Err) == reviewer.Success && attempt.Manifest.NativeOutput != nil {
-				normCtx, cancelNorm := context.WithTimeout(ctx, normalize.DefaultTimeout)
-				norm := startNormalization(normCtx, opts, env, agg, prepared, attempt, schemaBytes)
-				cancelNorm()
-				attempt.Normalization = &norm
-				if norm.Review != nil {
-					attempt.Preview = renderPreview(agg.RunID, attempt.Provider, prepared.HeadCommit, *norm.Review)
-				}
-			}
-			finalizeAttempt(ctx, opts, env, agg, &attempt)
-			attempts[i] = attempt
-		}(i, provider)
+		}(i, provider, providerIDs[i])
 	}
 	wg.Wait()
 	agg.Attempts = attempts
+
+	norm := startNormalization(ctx, opts, env, agg, schemaBytes, normAttemptID)
+	if !norm.Skipped {
+		agg.Normalization = &norm
+		if norm.Review != nil {
+			agg.Preview = renderPreview(agg.RunID, prepared.HeadCommit, *norm.Review)
+		}
+	}
+	finalizeRun(ctx, opts, env, &agg)
+
 	var firstErr error
 	for _, attempt := range attempts {
-		if attempt.FinalizerErr != nil {
-			agg.Failed = true
-			if firstErr == nil {
-				firstErr = finalizerCause(attempt)
-			}
-			continue
-		}
-		if isInfrastructureClassification(attempt.Manifest.Classification) {
+		if !stage.ManifestCommitted(stage.ProviderResult{Manifest: attempt.Manifest, ManifestSHA256: attempt.ManifestSHA256, ManifestSize: attempt.ManifestSize}) {
 			agg.Failed = true
 			if firstErr == nil {
 				firstErr = attempt.Err
 			}
 		}
-		if attempt.Normalization != nil && isInfrastructureClassification(attempt.Normalization.Manifest.Classification) {
-			agg.Failed = true
-			if firstErr == nil && attempt.Normalization.Err != nil {
-				firstErr = attempt.Normalization.Err
-			}
+	}
+	if agg.Normalization != nil && !norm.Skipped && !stage.ManifestCommittedNormalization(stage.NormalizationResult{
+		AttemptID:      norm.AttemptID,
+		Manifest:       norm.Manifest,
+		ManifestSHA256: norm.ManifestSHA256,
+		ManifestSize:   norm.ManifestSize,
+		Err:            norm.Err,
+	}) && !allCommittedProvidersFailed(attempts) {
+		agg.Failed = true
+		if firstErr == nil {
+			firstErr = norm.Err
+		}
+	}
+	if agg.FinalizerErr != nil {
+		agg.Failed = true
+		if firstErr == nil {
+			firstErr = agg.FinalizerErr
 		}
 	}
 	printPreviews(env.Printer, agg)
@@ -261,10 +276,24 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	return agg, nil
 }
 
-func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepared prepare.Result, provider string) ProviderAttempt {
+func allCommittedProvidersFailed(attempts []ProviderAttempt) bool {
+	if len(attempts) == 0 {
+		return false
+	}
+	for _, attempt := range attempts {
+		if !stage.ManifestCommitted(stage.ProviderResult{Manifest: attempt.Manifest, ManifestSHA256: attempt.ManifestSHA256, ManifestSize: attempt.ManifestSize}) {
+			return false
+		}
+		if attempt.Manifest.Outcome != "failed" {
+			return false
+		}
+	}
+	return true
+}
+
+func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepared prepare.Result, provider, attemptID string) ProviderAttempt {
 	started := env.Now()
-	attemptID, err := env.NewID()
-	if err != nil || !artifacts.ValidID(attemptID) {
+	if !artifacts.ValidID(attemptID) {
 		return failedAttempt(provider, "", started, env.Now(), reviewer.LaunchFailed, "attempt id could not be minted")
 	}
 	base := filepath.Join(agg.RunDir, "providers", provider)
@@ -273,37 +302,24 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	outputDir := filepath.Join(base, "output")
 	attempt := ProviderAttempt{Provider: provider, AttemptID: attemptID}
 	selection := containerrun.Defaults[provider]
-	manifest := AttemptManifest{
-		SchemaVersion:     attemptManifestSchema,
-		RunID:             agg.RunID,
-		ProviderAttemptID: attemptID,
-		Provider:          provider,
-		Input: InputIdentity{
-			RunManifestPath:      "run-manifest.json",
-			RunManifestSHA256:    prepared.ManifestSHA256,
-			RunManifestSizeBytes: prepared.ManifestSize,
-		},
-		Model:     selection.Model,
-		Reasoning: selection.Reasoning,
-		StartedAt: started.Format(time.RFC3339),
-	}
+	manifest := stage.NewProviderManifest(agg.RunID, provider, attemptID, selection.Model, selection.Reasoning, prepared.ManifestSHA256, prepared.ManifestSize, started)
 
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.LaunchFailed, "output", "output directory could not be created"))
 	}
 
-	if _, _, err := consumeRun(ctx, env.Store, opts.Bucket, inputDir, prepared); err != nil {
+	if _, _, err := stage.ConsumePrepared(ctx, env.Store, opts.Bucket, inputDir, prepared); err != nil {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"))
 	}
 
 	if err := prepare.ExtractCheckout(filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir); err != nil {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.InvalidRequest, "extract", err.Error()))
 	}
-	head, err := gitRevParse(ctx, checkoutDir)
+	head, err := stage.GitRevParse(ctx, checkoutDir)
 	if err != nil || head != prepared.HeadCommit {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not the reviewed head"))
 	}
-	integrity := checkoutIntegrity(ctx, checkoutDir, prepared.HeadCommit)
+	integrity := stage.CheckoutIntegrity(ctx, checkoutDir, prepared.HeadCommit)
 	if integrity != "clean" {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not clean"))
 	}
@@ -373,7 +389,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		checkCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 	}
-	manifest.CheckoutIntegrity = checkoutIntegrity(checkCtx, checkoutDir, prepared.HeadCommit)
+	manifest.CheckoutIntegrity = stage.CheckoutIntegrity(checkCtx, checkoutDir, prepared.HeadCommit)
 	if manifest.CheckoutIntegrity != "clean" {
 		if inspected.Body != nil {
 			zero(inspected.Body)
@@ -386,97 +402,32 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 }
 
 func finishAttempt(ctx context.Context, env Env, opts Options, agg Result, attempt ProviderAttempt, manifest AttemptManifest, started time.Time, inspected *reviewer.InspectedOutput, runErr error) ProviderAttempt {
-	if inspected != nil && inspected.Body != nil {
-		defer zero(inspected.Body)
-	}
-	completed := env.Now()
-	uploadCtx, cancelUpload := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancelUpload()
-	class := reviewer.Classify(runErr)
-	if inspected != nil && inspected.CredentialDetected {
-		class = reviewer.CredentialDetected
-		runErr = reviewerClass(attempt.Provider, class, "output", inspected.Message)
-		manifest.DiscardedNativeOutput = &DiscardedObject{SHA256: inspected.Meta.SHA256, Reason: string(class)}
-	} else if inspected != nil && inspected.Classification == reviewer.Success && inspected.Body != nil && runErr == nil {
-		manifest.NativeOutput = &RetainedObject{Path: "native-output", SizeBytes: inspected.Meta.Size, SHA256: inspected.Meta.SHA256}
-		key, err := artifacts.AttemptKey(agg.RunID, attempt.Provider, attempt.AttemptID, "native-output")
-		if err != nil {
-			class = ClassificationArtifactTransfer
-			runErr = reviewerClass(attempt.Provider, class, "s3-upload", "native output could not be uploaded")
-			manifest.NativeOutput = nil
-		} else if err := env.Store.PutImmutable(uploadCtx, opts.Bucket, key, bytes.NewReader(inspected.Body), inspected.Meta.Size, inspected.Meta.SHA256, "text/plain; charset=utf-8"); err != nil {
-			class = ClassificationArtifactTransfer
-			runErr = reviewerClass(attempt.Provider, class, "s3-upload", "native output could not be uploaded")
-			manifest.NativeOutput = nil
-		}
-	} else if runErr == nil {
-		class = reviewer.InvalidOutput
-		runErr = reviewerClass(attempt.Provider, class, "output", "native output is missing")
-	}
-	_ = ctx
-	var classified *reviewer.Error
-	if errors.As(runErr, &classified) {
-		manifest.NativeExitCode = classified.ExitCode
-		manifest.NativeSignal = classified.Signal
-	}
-	manifest.CompletedAt = completed.Format(time.RFC3339)
-	manifest.ElapsedMS = elapsedMS(started, completed)
-	manifest.Classification = string(class)
-	manifest.Outcome = outcomeOf(class)
-	if manifest.CheckoutIntegrity == "" {
-		manifest.CheckoutIntegrity = "unknown"
-	}
-	raw, err := encodeAttempt(manifest)
-	if err != nil {
-		manifest = markAttemptUncommitted(manifest)
-		attempt.Err = reviewerClass(attempt.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be encoded")
-		attempt.Manifest = manifest
-		return attempt
-	}
-	key, err := artifacts.AttemptKey(agg.RunID, attempt.Provider, attempt.AttemptID, "manifest.json")
-	if err != nil {
-		manifest = markAttemptUncommitted(manifest)
-		attempt.Err = reviewerClass(attempt.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
-		attempt.Manifest = manifest
-		return attempt
-	}
-	size, sum := artifacts.HashBytes(raw)
-	if err := env.Store.PutImmutable(uploadCtx, opts.Bucket, key, bytes.NewReader(raw), size, sum, "application/json"); err != nil {
-		manifest = markAttemptUncommitted(manifest)
-		attempt.Err = reviewerClass(attempt.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
-		attempt.Manifest = manifest
-		return attempt
-	}
-	attempt.Manifest = manifest
-	attempt.ManifestSHA256 = sum
-	attempt.ManifestSize = size
-	attempt.Err = runErr
+	committed := stage.CommitProvider(ctx, stage.ProviderCommit{
+		Store:     env.Store,
+		Now:       env.Now,
+		Bucket:    opts.Bucket,
+		RunID:     agg.RunID,
+		Provider:  attempt.Provider,
+		AttemptID: attempt.AttemptID,
+		Manifest:  manifest,
+		Started:   started,
+		Inspected: inspected,
+		RunErr:    runErr,
+	})
+	attempt.Manifest = committed.Manifest
+	attempt.ManifestSHA256 = committed.ManifestSHA256
+	attempt.ManifestSize = committed.ManifestSize
+	attempt.Err = committed.Err
 	return attempt
 }
 
-func markAttemptUncommitted(manifest AttemptManifest) AttemptManifest {
-	manifest.Outcome = "failed"
-	manifest.Classification = string(ClassificationArtifactTransfer)
-	manifest.NativeOutput = nil
-	manifest.DiscardedNativeOutput = nil
-	return manifest
-}
-
 func failedAttempt(provider, attemptID string, started, completed time.Time, class reviewer.Classification, message string) ProviderAttempt {
+	failed := stage.FailedProvider(provider, attemptID, started, completed, class, message)
 	return ProviderAttempt{
 		Provider:  provider,
 		AttemptID: attemptID,
-		Err:       reviewerClass(provider, class, "launch", message),
-		Manifest: AttemptManifest{
-			SchemaVersion:     attemptManifestSchema,
-			Provider:          provider,
-			ProviderAttemptID: attemptID,
-			Outcome:           "failed",
-			Classification:    string(class),
-			StartedAt:         started.Format(time.RFC3339),
-			CompletedAt:       completed.Format(time.RFC3339),
-			ElapsedMS:         elapsedMS(started, completed),
-		},
+		Err:       failed.Err,
+		Manifest:  failed.Manifest,
 	}
 }
 
@@ -490,25 +441,14 @@ func zero(buf []byte) {
 	}
 }
 
-func isInfrastructureClassification(class string) bool {
-	return class == string(ClassificationArtifactTransfer)
-}
-
-func finalizerCause(attempt ProviderAttempt) error {
-	if attempt.Err != nil && isInfrastructureClassification(attempt.Manifest.Classification) {
-		return attempt.Err
-	}
-	return attempt.FinalizerErr
-}
-
-func finalizeAttempt(ctx context.Context, opts Options, env Env, agg Result, attempt *ProviderAttempt) {
-	req, err := requestFromAttempt(opts.Bucket, agg.RunID, *attempt)
+func finalizeRun(ctx context.Context, opts Options, env Env, agg *Result) {
+	req, err := requestFromRun(opts.Bucket, *agg)
 	if err != nil {
-		attempt.FinalizerErr = err
+		agg.FinalizerErr = err
 		return
 	}
 	if err := writeFinalizeRequest(agg.RunDir, req); err != nil {
-		attempt.FinalizerErr = err
+		agg.FinalizerErr = err
 		return
 	}
 	finalizeCtx, cancelFinalize := context.WithTimeout(ctx, finalize.DefaultTimeout)
@@ -521,35 +461,50 @@ func finalizeAttempt(ctx context.Context, opts Options, env Env, agg Result, att
 		AfterGitHub: env.AfterGitHub,
 	})
 	if err != nil {
-		attempt.FinalizerErr = err
+		agg.FinalizerErr = err
 		return
 	}
-	attempt.Finalization = &result
+	agg.Finalization = &result
 }
 
-func requestFromAttempt(bucket, runID string, attempt ProviderAttempt) (finalize.Request, error) {
-	if attempt.ManifestSHA256 == "" || attempt.ManifestSize < 1 || !artifacts.ValidID(attempt.AttemptID) {
+func requestFromRun(bucket string, agg Result) (finalize.Request, error) {
+	if len(agg.Attempts) < 1 {
 		return finalize.Request{}, fail("manifest", "completion manifest was not committed")
 	}
 	req := finalize.Request{
-		Bucket:      bucket,
-		RunID:       runID,
-		Provider:    attempt.Provider,
-		RunManifest: objectID(attempt.Manifest.Input.RunManifestPath, attempt.Manifest.Input.RunManifestSizeBytes, attempt.Manifest.Input.RunManifestSHA256),
-		ProviderAttempt: objectID(
-			"providers/"+attempt.Provider+"/review/"+attempt.AttemptID+"/manifest.json",
-			attempt.ManifestSize,
-			attempt.ManifestSHA256,
+		Bucket: bucket,
+		RunID:  agg.RunID,
+		RunManifest: objectID(
+			agg.Attempts[0].Manifest.Input.RunManifestPath,
+			agg.Attempts[0].Manifest.Input.RunManifestSizeBytes,
+			agg.Attempts[0].Manifest.Input.RunManifestSHA256,
 		),
 	}
-	if attempt.Manifest.Outcome == "success" {
-		if attempt.Normalization == nil || attempt.Normalization.ManifestSHA256 == "" || attempt.Normalization.ManifestSize < 1 || !artifacts.ValidID(attempt.Normalization.AttemptID) {
+	anySuccess := false
+	for _, attempt := range agg.Attempts {
+		if attempt.ManifestSHA256 == "" || attempt.ManifestSize < 1 || !artifacts.ValidID(attempt.AttemptID) {
+			return finalize.Request{}, fail("manifest", "provider completion manifest is missing")
+		}
+		req.ProviderAttempts = append(req.ProviderAttempts, finalize.ProviderAttemptRef{
+			Provider: attempt.Provider,
+			Attempt: objectID(
+				"providers/"+attempt.Provider+"/review/"+attempt.AttemptID+"/manifest.json",
+				attempt.ManifestSize,
+				attempt.ManifestSHA256,
+			),
+		})
+		if attempt.Manifest.Outcome == "success" {
+			anySuccess = true
+		}
+	}
+	if anySuccess {
+		if agg.Normalization == nil || agg.Normalization.ManifestSHA256 == "" || agg.Normalization.ManifestSize < 1 || !artifacts.ValidID(agg.Normalization.AttemptID) {
 			return finalize.Request{}, fail("manifest", "normalization completion manifest was not committed")
 		}
 		id := objectID(
-			"providers/"+attempt.Provider+"/normalization/"+attempt.Normalization.AttemptID+"/manifest.json",
-			attempt.Normalization.ManifestSize,
-			attempt.Normalization.ManifestSHA256,
+			"normalization/"+agg.Normalization.AttemptID+"/manifest.json",
+			agg.Normalization.ManifestSize,
+			agg.Normalization.ManifestSHA256,
 		)
 		req.NormalizationAttempt = &id
 	}
@@ -561,7 +516,7 @@ func writeFinalizeRequest(runDir string, req finalize.Request) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(runDir, "finalize-"+req.Provider+".json")
+	path := filepath.Join(runDir, "finalize.json")
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		return fail("manifest", "finalization request could not be written")
 	}

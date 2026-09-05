@@ -1,6 +1,7 @@
 package artifacts
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -127,6 +128,45 @@ func (s *S3) GetVerified(ctx context.Context, bucket, key string, dest io.Writer
 		return fmt.Errorf("S3 object %s failed checksum or size verification", key)
 	}
 	return nil
+}
+
+func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	if !ValidBucket(bucket) || validObjectKey(key) != nil || maxBytes < 1 {
+		return 0, "", fmt.Errorf("S3 download of %s failed", key)
+	}
+	if s == nil || s.Client == nil {
+		return 0, "", fmt.Errorf("S3 download of %s failed", key)
+	}
+	out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, "", ctx.Err()
+		}
+		return 0, "", fmt.Errorf("S3 object %s is missing or unreadable", key)
+	}
+	defer func() { _ = out.Body.Close() }()
+	var buf bytes.Buffer
+	written, err := io.Copy(&buf, io.LimitReader(out.Body, maxBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, "", ctx.Err()
+		}
+		return 0, "", fmt.Errorf("S3 download of %s failed", key)
+	}
+	if written > maxBytes {
+		return 0, "", fmt.Errorf("S3 object %s exceeded the download limit", key)
+	}
+	if _, err := dest.Write(buf.Bytes()); err != nil {
+		if ctx.Err() != nil {
+			return 0, "", ctx.Err()
+		}
+		return 0, "", fmt.Errorf("S3 download of %s failed", key)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return written, hex.EncodeToString(sum[:]), nil
 }
 
 func validatePut(bucket, key string, size int64, sha256hex, contentType string) error {

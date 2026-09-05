@@ -54,7 +54,7 @@ func usage() {
   reviewer review-pr --repo <owner/name> --pr <number> --bucket <bucket> [--providers <provider,...>]
   reviewer finalize --input <request.json>
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
-  reviewer normalize --native --diff --schema --output --model --reasoning
+  reviewer normalize --input --schema --output --model --reasoning
 `)
 }
 
@@ -185,7 +185,7 @@ func parseReviewPROptions(args []string) (reviewpr.Options, error) {
 
 func runFinalize(args []string) int {
 	fs := flag.NewFlagSet("finalize", flag.ContinueOnError)
-	input := fs.String("input", "", "path to a finalize-<provider>.json request")
+	input := fs.String("input", "", "path to a finalize.json request")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -222,9 +222,11 @@ func runFinalize(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	fmt.Printf("provider: %s\n", result.Provider)
+	fmt.Printf("run: %s\n", result.RunID)
 	fmt.Printf("outcome: %s\n", result.Outcome)
-	fmt.Printf("classification: %s\n", result.Classification)
+	if result.Classification != "" {
+		fmt.Printf("classification: %s\n", result.Classification)
+	}
 	if result.Publication != nil {
 		status := "published"
 		if result.Reused {
@@ -284,8 +286,7 @@ func runReview(args []string) int {
 
 func runNormalize(args []string) int {
 	fs := flag.NewFlagSet("normalize", flag.ContinueOnError)
-	nativePath := fs.String("native", "", "absolute native review path")
-	diffPath := fs.String("diff", "", "absolute reviewed diff path")
+	inputPath := fs.String("input", "", "absolute composed model-input path")
 	schemaPath := fs.String("schema", "", "absolute output schema path")
 	output := fs.String("output", "", "exclusive normalized output path")
 	model := fs.String("model", "", "normalizer model")
@@ -303,8 +304,7 @@ func runNormalize(args []string) int {
 	}
 
 	req := normalize.Request{
-		NativePath: *nativePath,
-		DiffPath:   *diffPath,
+		InputPath:  *inputPath,
 		SchemaPath: *schemaPath,
 		OutputPath: *output,
 		Model:      *model,

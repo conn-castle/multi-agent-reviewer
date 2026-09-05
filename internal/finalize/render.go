@@ -23,33 +23,17 @@ type ReviewComment struct {
 }
 
 // MarkerLine is the exact final body line used for publication recovery.
-func MarkerLine(runID, provider string) string {
-	return `<!-- mar-review run="` + runID + `" provider="` + provider + `" -->`
-}
-
-// ProviderTitle is the human provider label used at the start of the body.
-func ProviderTitle(provider string) string {
-	switch provider {
-	case "codex":
-		return "Codex"
-	case "claude":
-		return "Claude"
-	case "antigravity":
-		return "Antigravity"
-	case "grok":
-		return "Grok"
-	default:
-		return provider
-	}
+func MarkerLine(runID string) string {
+	return `<!-- mar-review run="` + runID + `" -->`
 }
 
 // Render builds the GitHub review request. Preview must use this same struct.
-func Render(runID, provider, headCommit string, review normalize.Review) (ReviewRequest, error) {
+func Render(runID, headCommit string, review normalize.Review) (ReviewRequest, error) {
 	if normalize.ContainsMarkerSentinel(review) {
 		return ReviewRequest{}, fail("render", "normalized output contains the publication marker sentinel")
 	}
-	marker := MarkerLine(runID, provider)
-	heading := "# " + ProviderTitle(provider) + " review"
+	marker := MarkerLine(runID)
+	heading := "# Multi-agent review"
 	overall := strings.TrimRight(review.OverallMarkdown, "\n")
 	body := heading + "\n\n" + overall + "\n\n" + marker
 	if len(body) > normalize.GitHubReviewBodyLimit {
@@ -87,7 +71,7 @@ func HasExactMarker(body, marker string) bool {
 }
 
 func publicationReserveOK() bool {
-	worstHeading := "# Antigravity review\n\n"
-	worstMarker := MarkerLine("zzzzzzzzzzzzzzzz", "antigravity")
-	return len(worstHeading)+len("\n\n")+len(worstMarker) <= normalize.PublicationReserveBytes
+	heading := "# Multi-agent review\n\n"
+	worstMarker := MarkerLine("zzzzzzzzzzzzzzzz")
+	return len(heading)+len("\n\n")+len(worstMarker) <= normalize.PublicationReserveBytes
 }

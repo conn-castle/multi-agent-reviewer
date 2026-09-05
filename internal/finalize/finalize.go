@@ -16,7 +16,7 @@ const DefaultTimeout = 2 * time.Minute
 
 // Database records immutable run history and GitHub publication identities.
 type Database interface {
-	ExistingPublication(ctx context.Context, runID, provider string) (*postgres.Publication, error)
+	ExistingPublication(ctx context.Context, runID string) (*postgres.Publication, error)
 	Record(ctx context.Context, rec postgres.Record) error
 }
 
@@ -36,10 +36,9 @@ func (d Deps) defaults() Deps {
 	return d
 }
 
-// Result is one successful finalization of a provider branch.
+// Result is one successful finalization of a review run.
 type Result struct {
 	RunID          string
-	Provider       string
 	Outcome        string
 	Classification string
 	Publication    *postgres.Publication
@@ -48,7 +47,7 @@ type Result struct {
 	Rendered       *ReviewRequest
 }
 
-// Run verifies S3 evidence, publishes a successful review, and records history.
+// Run verifies S3 evidence, publishes one review, and records history.
 func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	deps = deps.defaults()
 	if err := ValidateRequest(req); err != nil {
@@ -66,7 +65,6 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	result := Result{
 		RunID:          req.RunID,
-		Provider:       req.Provider,
 		Outcome:        terminalOutcome(verified),
 		Classification: terminalClassification(verified),
 	}
@@ -79,12 +77,12 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		rendered, err := Render(req.RunID, req.Provider, verified.Run.HeadCommit, *verified.Review)
+		rendered, err := Render(req.RunID, verified.Run.HeadCommit, *verified.Review)
 		if err != nil {
 			return Result{}, err
 		}
 		result.Rendered = &rendered
-		existing, err := deps.DB.ExistingPublication(ctx, req.RunID, req.Provider)
+		existing, err := deps.DB.ExistingPublication(ctx, req.RunID)
 		if err != nil {
 			return Result{}, err
 		}
@@ -95,7 +93,7 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 			publication = existing
 			result.Reused = true
 		} else {
-			found, err := deps.Publisher.FindMarker(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, MarkerLine(req.RunID, req.Provider))
+			found, err := deps.Publisher.FindMarker(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, MarkerLine(req.RunID))
 			if err != nil {
 				return Result{}, err
 			}
@@ -138,14 +136,19 @@ func terminalOutcome(v verified) string {
 	if v.Normalization != nil {
 		return v.Normalization.Outcome
 	}
-	return v.Provider.Outcome
+	return "failed"
 }
 
 func terminalClassification(v verified) string {
 	if v.Normalization != nil {
 		return v.Normalization.Classification
 	}
-	return v.Provider.Classification
+	if len(v.Providers) == 1 {
+		return v.Providers[0].Classification
+	}
+	// Mixed all-failed runs skip normalization; outcome is failed, but there is
+	// no closed aggregate classification to report.
+	return ""
 }
 
 func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Time) (postgres.Record, error) {
@@ -168,44 +171,37 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 			RunManifestPath:   req.RunManifest.Path,
 			RunManifestSize:   req.RunManifest.SizeBytes,
 			RunManifestSHA256: req.RunManifest.SHA256,
+			FinalizedAt:       now.UTC(),
 		},
 	}
-	providerAttempt, err := attemptRow(req.RunID, req.Provider, "provider", v.Provider.ProviderAttemptID, v.Provider.Outcome, v.Provider.Classification, v.Provider.Model, v.Provider.Reasoning, v.Provider.StartedAt, v.Provider.CompletedAt, v.Provider.ElapsedMS, req.ProviderAttempt, retainedMeta(v.Provider.NativeOutput), discardedMeta(v.Provider.DiscardedNativeOutput))
-	if err != nil {
-		return postgres.Record{}, err
-	}
-	rec.Attempts = append(rec.Attempts, providerAttempt)
-	provider := postgres.ProviderRow{
-		RunID:                  req.RunID,
-		Provider:               req.Provider,
-		ProviderAttemptID:      v.Provider.ProviderAttemptID,
-		ProviderOutcome:        v.Provider.Outcome,
-		ProviderClassification: v.Provider.Classification,
-		ReviewedCommit:         v.Run.HeadCommit,
-		FinalizedAt:            now.UTC(),
+	for i, provider := range v.Providers {
+		providerAttempt, err := attemptRow(req.RunID, provider.Provider, "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, provider.Model, provider.Reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, req.ProviderAttempts[i].Attempt, retainedMeta(provider.NativeOutput), discardedMeta(provider.DiscardedNativeOutput))
+		if err != nil {
+			return postgres.Record{}, err
+		}
+		rec.Attempts = append(rec.Attempts, providerAttempt)
 	}
 	if v.Normalization != nil {
-		normAttempt, err := attemptRow(req.RunID, req.Provider, "normalization", v.Normalization.NormalizationAttemptID, v.Normalization.Outcome, v.Normalization.Classification, v.Normalization.Model, v.Normalization.Reasoning, v.Normalization.StartedAt, v.Normalization.CompletedAt, v.Normalization.ElapsedMS, *req.NormalizationAttempt, retainedMeta(v.Normalization.NormalizedOutput), discardedMeta(v.Normalization.DiscardedNormalizedOutput))
+		normAttempt, err := attemptRow(req.RunID, manifests.ScopeAggregate, "normalization", v.Normalization.NormalizationAttemptID, v.Normalization.Outcome, v.Normalization.Classification, v.Normalization.Model, v.Normalization.Reasoning, v.Normalization.StartedAt, v.Normalization.CompletedAt, v.Normalization.ElapsedMS, *req.NormalizationAttempt, retainedMeta(v.Normalization.NormalizedOutput), discardedMeta(v.Normalization.DiscardedNormalizedOutput))
 		if err != nil {
 			return postgres.Record{}, err
 		}
 		rec.Attempts = append(rec.Attempts, normAttempt)
-		provider.NormalizationAttemptID = v.Normalization.NormalizationAttemptID
-		provider.NormalizationOutcome = v.Normalization.Outcome
-		provider.NormalizationClassification = v.Normalization.Classification
+		rec.Run.NormalizationAttemptID = v.Normalization.NormalizationAttemptID
+		rec.Run.NormalizationOutcome = v.Normalization.Outcome
+		rec.Run.NormalizationClassification = v.Normalization.Classification
 	}
 	if pub != nil {
 		id := pub.ReviewID
-		provider.GitHubReviewID = &id
-		provider.GitHubReviewURL = pub.URL
-		provider.GitHubReviewCommit = pub.Commit
-		provider.PublisherLogin = pub.Login
+		rec.Run.GitHubReviewID = &id
+		rec.Run.GitHubReviewURL = pub.URL
+		rec.Run.GitHubReviewCommit = pub.Commit
+		rec.Run.PublisherLogin = pub.Login
 	}
-	rec.Provider = provider
 	return rec, nil
 }
 
-func attemptRow(runID, provider, stage, attemptID, outcome, classification, model, reasoning, started, completed string, elapsed int64, ident manifests.ObjectIdentity, retained retained, discarded discarded) (postgres.AttemptRow, error) {
+func attemptRow(runID, scope, stage, attemptID, outcome, classification, model, reasoning, started, completed string, elapsed int64, ident manifests.ObjectIdentity, retained retained, discarded discarded) (postgres.AttemptRow, error) {
 	startTime, err := time.Parse(time.RFC3339, started)
 	if err != nil {
 		return postgres.AttemptRow{}, fail("verify", "attempt timestamps are invalid")
@@ -216,7 +212,7 @@ func attemptRow(runID, provider, stage, attemptID, outcome, classification, mode
 	}
 	return postgres.AttemptRow{
 		RunID:           runID,
-		Provider:        provider,
+		Scope:           scope,
 		Stage:           stage,
 		AttemptID:       attemptID,
 		Outcome:         outcome,

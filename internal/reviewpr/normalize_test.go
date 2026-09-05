@@ -45,7 +45,7 @@ func TestRunBuildsCodexImageForNormalizer(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Grok)
 	var built []string
-	ids := []string{"abcdefghijklmnop", "grokattempt00000", "groknormal000001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "grokattempt00000"}
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, writeApprovedNormalized)
@@ -68,18 +68,63 @@ func TestRunBuildsCodexImageForNormalizer(t *testing.T) {
 	}
 }
 
-func TestSiblingNormalizationFailureDoesNotBlockSuccess(t *testing.T) {
+func TestAllFailedProvidersSkipNormalizationAndStillFinalize(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex, reviewer.Grok)
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "grokattempt00000", "codexnormal00001", "groknormal000001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001", "grokattempt00000"}
+	normalizeCalled := false
+	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+		return nil, &containerrun.ExitError{Code: 1}
+	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		normalizeCalled = true
+		t.Fatal("normalizer ran after every committed provider failed")
+		return nil, nil
+	})
+	result, err := Run(context.Background(), Options{
+		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex, reviewer.Grok},
+	}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err != nil || result.Failed {
+		t.Fatalf("committed provider failures failed the aggregate: err=%v failed=%v", err, result.Failed)
+	}
+	if normalizeCalled {
+		t.Fatal("normalizer ran after every committed provider failed")
+	}
+	if result.Normalization != nil {
+		t.Fatalf("skipped normalization was retained: %+v", result.Normalization)
+	}
+	if result.Preview != "" {
+		t.Fatal("skipped normalization produced a preview")
+	}
+	if result.Finalization == nil || result.Finalization.Publication != nil {
+		t.Fatalf("all-failed run was published: %+v", result.Finalization)
+	}
+	if result.Finalization.Outcome != "failed" || result.Finalization.Classification != "" {
+		t.Fatalf("all-failed classification=%q outcome=%q", result.Finalization.Classification, result.Finalization.Outcome)
+	}
+	store := env.Store.(*memoryStore)
+	for _, key := range []string{
+		"runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json",
+		"runs/abcdefghijklmnop/normalization/aggregatenorm000/model-input",
+	} {
+		if _, ok := store.objects[key]; ok {
+			t.Fatalf("skipped normalization uploaded %s", key)
+		}
+	}
+}
+
+func TestNormalizationFailureIsRecordedWithoutPublication(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex, reviewer.Grok)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001", "grokattempt00000"}
 	var printed []string
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-		if job.Provider == reviewer.Grok {
-			return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), []byte("{"), 0o600)
-		}
-		return writeApprovedNormalized(context.Background(), job)
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), []byte("{"), 0o600)
 	})
 	env.Printer = func(line string) { printed = append(printed, line) }
 	result, err := Run(context.Background(), Options{
@@ -90,41 +135,29 @@ func TestSiblingNormalizationFailureDoesNotBlockSuccess(t *testing.T) {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
 	if err != nil || result.Failed {
-		t.Fatalf("recorded normalization sibling failure failed the aggregate: err=%v failed=%v", err, result.Failed)
+		t.Fatalf("recorded normalization failure failed the aggregate: err=%v failed=%v", err, result.Failed)
 	}
-	var codex, grok ProviderAttempt
-	for _, attempt := range result.Attempts {
-		switch attempt.Provider {
-		case reviewer.Codex:
-			codex = attempt
-		case reviewer.Grok:
-			grok = attempt
-		}
-	}
-	if reviewer.Classify(codex.Err) != reviewer.Success || codex.Normalization == nil || reviewer.Classify(codex.Normalization.Err) != reviewer.Success {
-		t.Fatalf("codex=%+v", codex)
-	}
-	if codex.Preview == "" || !strings.Contains(codex.Preview, "event: APPROVE") {
-		t.Fatalf("successful preview missing: %q", codex.Preview)
-	}
-	if grok.Normalization == nil || reviewer.Classify(grok.Normalization.Err) != reviewer.InvalidOutput {
-		t.Fatalf("grok normalization=%+v", grok.Normalization)
+	if result.Normalization == nil || reviewer.Classify(result.Normalization.Err) != reviewer.InvalidOutput {
+		t.Fatalf("normalization=%+v", result.Normalization)
 	}
 	_, wantRaw := artifacts.HashBytes([]byte("{"))
-	if grok.Normalization.Manifest.RawModelOutputSHA256 != wantRaw {
-		t.Fatalf("invalid JSON dropped raw digest: %s", grok.Normalization.Manifest.RawModelOutputSHA256)
+	if result.Normalization.Manifest.RawModelOutputSHA256 != wantRaw {
+		t.Fatalf("invalid JSON dropped raw digest: %s", result.Normalization.Manifest.RawModelOutputSHA256)
 	}
-	if grok.Preview != "" {
+	if result.Preview != "" {
 		t.Fatal("failed normalization produced a preview")
 	}
-	if grok.Normalization.Manifest.Instruction == nil || grok.Normalization.Manifest.OutputSchema == nil {
+	if result.Normalization.Manifest.Instruction == nil || result.Normalization.Manifest.OutputSchema == nil {
 		t.Fatal("invalid JSON attempt did not retain instruction and schema identities")
 	}
+	if result.Finalization == nil || result.Finalization.Publication != nil {
+		t.Fatalf("failed normalization was published: %+v", result.Finalization)
+	}
 	store := env.Store.(*memoryStore)
-	manifestKey := "runs/abcdefghijklmnop/providers/grok/normalization/" + grok.Normalization.AttemptID + "/manifest.json"
+	manifestKey := "runs/abcdefghijklmnop/normalization/" + result.Normalization.AttemptID + "/manifest.json"
 	validateStoredNormalizationManifest(t, store.objects[manifestKey])
 	summary := strings.Join(printed, "\n")
-	if !strings.Contains(summary, "codex") || !strings.Contains(summary, "normalized-output") {
+	if !strings.Contains(summary, "codex") || !strings.Contains(summary, "native-output") {
 		t.Fatalf("successful artifacts missing from summary:\n%s", summary)
 	}
 }
@@ -132,7 +165,7 @@ func TestSiblingNormalizationFailureDoesNotBlockSuccess(t *testing.T) {
 func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "codexnormal00001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
@@ -149,7 +182,7 @@ func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	norm := result.Attempts[0].Normalization
+	norm := result.Normalization
 	if norm == nil || norm.Review == nil {
 		t.Fatal("missing canonical review")
 	}
@@ -162,14 +195,14 @@ func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
 	if norm.Manifest.RelocatedInlineCount == nil || *norm.Manifest.RelocatedInlineCount != 1 {
 		t.Fatalf("relocated count=%v", norm.Manifest.RelocatedInlineCount)
 	}
-	if !strings.Contains(result.Attempts[0].Preview, "Unplaceable nit.") {
-		t.Fatalf("preview=%s", result.Attempts[0].Preview)
+	if !strings.Contains(result.Preview, "Unplaceable nit.") {
+		t.Fatalf("preview=%s", result.Preview)
 	}
 	store, ok := env.Store.(*memoryStore)
 	if !ok {
 		t.Fatal("store")
 	}
-	raw := store.objects["runs/abcdefghijklmnop/providers/codex/normalization/codexnormal00001/normalized-output"]
+	raw := store.objects["runs/abcdefghijklmnop/normalization/aggregatenorm000/normalized-output"]
 	if bytes.Contains(raw, []byte(`"line": 99`)) {
 		t.Fatalf("canonical artifact kept invalid inline: %s", raw)
 	}
@@ -177,18 +210,18 @@ func TestInvalidInlineLocationIsRelocatedAndPreviewed(t *testing.T) {
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if got := renderPreview(result.RunID, reviewer.Codex, result.Prepared.HeadCommit, stored); got != result.Attempts[0].Preview {
-		t.Fatalf("preview diverged from stored canonical result\nwant: %s\ngot: %s", got, result.Attempts[0].Preview)
+	if got := renderPreview(result.RunID, result.Prepared.HeadCommit, stored); got != result.Preview {
+		t.Fatalf("preview diverged from stored canonical result\nwant: %s\ngot: %s", got, result.Preview)
 	}
-	if !strings.Contains(result.Attempts[0].Preview, finalize.MarkerLine(result.RunID, reviewer.Codex)) {
-		t.Fatalf("preview missing publication marker: %s", result.Attempts[0].Preview)
+	if !strings.Contains(result.Preview, finalize.MarkerLine(result.RunID)) {
+		t.Fatalf("preview missing publication marker: %s", result.Preview)
 	}
 }
 
 func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "codexnormal00001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	secret := `{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[]}`
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
@@ -205,7 +238,7 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recorded credential rejection failed the aggregate: %v", err)
 	}
-	norm := result.Attempts[0].Normalization
+	norm := result.Normalization
 	if norm == nil || norm.Manifest.NormalizedOutput != nil || norm.Manifest.DiscardedNormalizedOutput == nil {
 		t.Fatalf("manifest=%+v", norm)
 	}
@@ -213,7 +246,7 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	if !ok {
 		t.Fatal("store")
 	}
-	prefix := "runs/abcdefghijklmnop/providers/codex/normalization/codexnormal00001/"
+	prefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
 	if _, exists := store.objects[prefix+"normalized-output"]; exists {
 		t.Fatal("rejected normalized body was uploaded")
 	}
@@ -223,10 +256,10 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	if len(store.objects[prefix+"output-schema"]) == 0 {
 		t.Fatal("credential rejection dropped the retained output schema")
 	}
-	if bytes.Contains(store.objects["runs/abcdefghijklmnop/providers/codex/normalization/codexnormal00001/manifest.json"], []byte("sk-ant-")) {
+	if bytes.Contains(store.objects["runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json"], []byte("sk-ant-")) {
 		t.Fatal("manifest leaked a credential")
 	}
-	if result.Attempts[0].Preview != "" {
+	if result.Preview != "" {
 		t.Fatal("rejected content was previewed")
 	}
 }
@@ -234,7 +267,7 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "codexnormal00001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	inner := newMemoryStore()
 	ordered := &orderStore{inner: inner}
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
@@ -261,7 +294,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	joined := strings.Join(ordered.keys, "\n")
 	nativeAt := strings.Index(joined, nativeKey)
 	reviewManifestAt := strings.Index(joined, nativeKey[:len(nativeKey)-len("native-output")]+"manifest.json")
-	normPrefix := "runs/abcdefghijklmnop/providers/codex/normalization/codexnormal00001/"
+	normPrefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
 	instructionKey := normPrefix + "instruction"
 	schemaKey := normPrefix + "output-schema"
 	normOut := normPrefix + "normalized-output"
@@ -270,7 +303,9 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	schemaAt := strings.Index(joined, schemaKey)
 	normOutAt := strings.Index(joined, normOut)
 	normManAt := strings.Index(joined, normMan)
-	if nativeAt < 0 || reviewManifestAt <= nativeAt || instructionAt <= reviewManifestAt || schemaAt <= instructionAt || normOutAt <= schemaAt || normManAt <= normOutAt {
+	modelInputKey := normPrefix + "model-input"
+	modelInputAt := strings.Index(joined, modelInputKey)
+	if nativeAt < 0 || reviewManifestAt <= nativeAt || instructionAt <= reviewManifestAt || schemaAt <= instructionAt || modelInputAt <= schemaAt || normOutAt <= modelInputAt || normManAt <= normOutAt {
 		t.Fatalf("upload order=%v", ordered.keys)
 	}
 	if string(inner.objects[instructionKey]) != normalize.Instruction {
@@ -289,7 +324,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	validateStoredNormalizationManifest(t, inner.objects[normMan])
-	if manifest.Input.NativeOutput.SHA256 == "" || manifest.Input.Diff.Path != "diff.patch" || manifest.Input.ProviderAttempt.Path == "" {
+	if manifest.Input == nil || manifest.Input.Diff.Path != "diff.patch" || len(manifest.Input.Providers) != 1 || manifest.Input.Providers[0].NativeOutput == nil {
 		t.Fatalf("input linkage=%+v", manifest.Input)
 	}
 	if manifest.NormalizedOutput == nil || manifest.RawModelOutputSHA256 == "" {
@@ -306,7 +341,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 func validateStoredNormalizationManifest(t *testing.T, raw []byte) {
 	t.Helper()
 	compiler := jsonschema.NewCompiler()
-	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v1.schema.json"))
+	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v2.schema.json"))
 	if err := validateJSON(schema, raw); err != nil {
 		t.Fatalf("stored normalization manifest: %v\n%s", err, raw)
 	}
@@ -315,7 +350,7 @@ func validateStoredNormalizationManifest(t *testing.T, raw []byte) {
 func TestIndependentReviewAndNormalizeDeadlines(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "codexnormal00001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	var reviewRemain, normRemain time.Duration
 	env := successEnv(t, root, ids, func(ctx context.Context, job containerrun.Job) ([]int, error) {
 		deadline, ok := ctx.Deadline()
@@ -357,7 +392,7 @@ func TestIndependentReviewAndNormalizeDeadlines(t *testing.T) {
 func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 	runID := "abcdefghijklmnop"
 	head := strings.Repeat("b", 40)
-	got := renderPreview(runID, reviewer.Codex, head, normalize.Review{
+	got := renderPreview(runID, head, normalize.Review{
 		Event:           normalize.EventRequestChanges,
 		OverallMarkdown: "Please fix the widget.",
 		InlineComments: []normalize.InlineComment{{
@@ -367,7 +402,7 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 			Side: normalize.SideRight,
 		}},
 	})
-	for _, want := range []string{"codex review preview", "event: REQUEST_CHANGES", "Please fix the widget.", `"README" RIGHT:1`, "Rename this.", "# Codex review", finalize.MarkerLine(runID, reviewer.Codex)} {
+	for _, want := range []string{"multi-agent review preview", "event: REQUEST_CHANGES", "Please fix the widget.", `"README" RIGHT:1`, "Rename this.", "# Multi-agent review", finalize.MarkerLine(runID)} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %s", want, got)
 		}
@@ -375,7 +410,7 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 }
 
 func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
-	got := renderPreview("abcdefghijklmnop", reviewer.Codex, strings.Repeat("b", 40), normalize.Review{
+	got := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{
 		Event:           normalize.EventApprove,
 		OverallMarkdown: "Looks good.",
 		InlineComments: []normalize.InlineComment{{
@@ -387,24 +422,51 @@ func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
 	}
 }
 
+func TestNormalizationDoesNotRereadVerifiedDiff(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+	counted := &countingGetStore{inner: newMemoryStore()}
+	var getsAtNormalize int
+	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		getsAtNormalize = counted.diffGets()
+		return writeApprovedNormalized(ctx, job)
+	})
+	env.Store = counted
+	result, err := Run(context.Background(), Options{
+		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
+	}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Finalization == nil || result.Finalization.Publication == nil {
+		t.Fatalf("expected published finalization: %+v", result.Finalization)
+	}
+	after := counted.diffGets()
+	if after-getsAtNormalize != 1 {
+		t.Fatalf("orchestrator reread verified diff: at-normalize=%d after=%d keys=%v", getsAtNormalize, after, counted.keys)
+	}
+}
+
 func TestNormalizerInputIsMaterializedFromS3NotProviderMemory(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "codexnormal00001"}
-	var sawNative, sawDiff string
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+	var sawInput string
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-		native, err := os.ReadFile(filepath.Join(job.InputDir, "native-output"))
+		input, err := os.ReadFile(filepath.Join(job.InputDir, "model-input"))
 		if err != nil {
 			return nil, err
 		}
-		diff, err := os.ReadFile(filepath.Join(job.InputDir, "diff.patch"))
-		if err != nil {
-			return nil, err
-		}
-		sawNative = string(native)
-		sawDiff = string(diff)
+		sawInput = string(input)
 		if job.InputDir == filepath.Join(filepath.Dir(job.OutputDir), "output") {
 			t.Error("normalizer reused the provider output directory")
 			return nil, nil
@@ -421,11 +483,11 @@ func TestNormalizerInputIsMaterializedFromS3NotProviderMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sawNative != "useful review\n" {
-		t.Fatalf("native=%q", sawNative)
+	if !strings.Contains(sawInput, "useful review") {
+		t.Fatalf("native missing from composed input=%q", sawInput)
 	}
-	if !strings.Contains(sawDiff, "diff --git") {
-		t.Fatalf("diff=%q", sawDiff)
+	if !strings.Contains(sawInput, "diff --git") {
+		t.Fatalf("diff missing from composed input=%q", sawInput)
 	}
 }
 
@@ -475,4 +537,45 @@ func (o *orderStore) PutImmutable(ctx context.Context, bucket, key string, body 
 
 func (o *orderStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error {
 	return o.inner.GetVerified(ctx, bucket, key, dest, size, sha256hex)
+}
+
+func (o *orderStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	return o.inner.GetExact(ctx, bucket, key, dest, maxBytes)
+}
+
+type countingGetStore struct {
+	inner *memoryStore
+	mu    sync.Mutex
+	keys  []string
+}
+
+func (c *countingGetStore) HeadBucket(ctx context.Context, bucket string) error {
+	return c.inner.HeadBucket(ctx, bucket)
+}
+
+func (c *countingGetStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
+	return c.inner.PutImmutable(ctx, bucket, key, body, size, sha256hex, contentType)
+}
+
+func (c *countingGetStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error {
+	c.mu.Lock()
+	c.keys = append(c.keys, key)
+	c.mu.Unlock()
+	return c.inner.GetVerified(ctx, bucket, key, dest, size, sha256hex)
+}
+
+func (c *countingGetStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	return c.inner.GetExact(ctx, bucket, key, dest, maxBytes)
+}
+
+func (c *countingGetStore) diffGets() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, key := range c.keys {
+		if strings.HasSuffix(key, "/diff.patch") {
+			n++
+		}
+	}
+	return n
 }

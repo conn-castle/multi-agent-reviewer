@@ -13,32 +13,26 @@ type MemoryDB struct {
 	mu         sync.Mutex
 	Runs       map[string]postgres.RunRow
 	Attempts   map[string]postgres.AttemptRow
-	Providers  map[string]postgres.ProviderRow
 	FailCommit bool
 }
 
 // NewMemoryDB returns an empty in-memory history store.
 func NewMemoryDB() *MemoryDB {
 	return &MemoryDB{
-		Runs:      map[string]postgres.RunRow{},
-		Attempts:  map[string]postgres.AttemptRow{},
-		Providers: map[string]postgres.ProviderRow{},
+		Runs:     map[string]postgres.RunRow{},
+		Attempts: map[string]postgres.AttemptRow{},
 	}
 }
 
 func attemptKey(row postgres.AttemptRow) string {
-	return row.RunID + "/" + row.Provider + "/" + row.Stage + "/" + row.AttemptID
-}
-
-func providerKey(runID, provider string) string {
-	return runID + "/" + provider
+	return row.RunID + "/" + row.Scope + "/" + row.Stage + "/" + row.AttemptID
 }
 
 // ExistingPublication implements Database.
-func (db *MemoryDB) ExistingPublication(_ context.Context, runID, provider string) (*postgres.Publication, error) {
+func (db *MemoryDB) ExistingPublication(_ context.Context, runID string) (*postgres.Publication, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	row, ok := db.Providers[providerKey(runID, provider)]
+	row, ok := db.Runs[runID]
 	if !ok || row.GitHubReviewID == nil {
 		return nil, nil
 	}
@@ -58,11 +52,19 @@ func (db *MemoryDB) Record(_ context.Context, rec postgres.Record) error {
 		return fmt.Errorf("database transaction could not commit")
 	}
 	if existing, ok := db.Runs[rec.Run.RunID]; ok {
-		if !sameMemoryRun(existing, rec.Run) {
+		if !sameMemoryRunIdentity(existing, rec.Run) {
 			return fmt.Errorf("review run %s already exists with a different identity", rec.Run.RunID)
 		}
-	} else {
-		db.Runs[rec.Run.RunID] = rec.Run
+		if existing.GitHubReviewID != nil {
+			if rec.Run.GitHubReviewID != nil && *rec.Run.GitHubReviewID != *existing.GitHubReviewID {
+				return fmt.Errorf("review run already has a different GitHub identity")
+			}
+			rec.Run.GitHubReviewID = existing.GitHubReviewID
+			rec.Run.GitHubReviewURL = existing.GitHubReviewURL
+			rec.Run.GitHubReviewCommit = existing.GitHubReviewCommit
+			rec.Run.PublisherLogin = existing.PublisherLogin
+			rec.Run.FinalizedAt = existing.FinalizedAt
+		}
 	}
 	for _, attempt := range rec.Attempts {
 		key := attemptKey(attempt)
@@ -74,26 +76,11 @@ func (db *MemoryDB) Record(_ context.Context, rec postgres.Record) error {
 		}
 		db.Attempts[key] = attempt
 	}
-	key := providerKey(rec.Provider.RunID, rec.Provider.Provider)
-	if existing, ok := db.Providers[key]; ok {
-		if existing.ReviewedCommit != rec.Provider.ReviewedCommit {
-			return fmt.Errorf("provider review already exists with a different reviewed commit")
-		}
-		if existing.GitHubReviewID != nil {
-			if rec.Provider.GitHubReviewID != nil && *rec.Provider.GitHubReviewID != *existing.GitHubReviewID {
-				return fmt.Errorf("provider review already has a different GitHub identity")
-			}
-			rec.Provider.GitHubReviewID = existing.GitHubReviewID
-			rec.Provider.GitHubReviewURL = existing.GitHubReviewURL
-			rec.Provider.GitHubReviewCommit = existing.GitHubReviewCommit
-			rec.Provider.PublisherLogin = existing.PublisherLogin
-		}
-	}
-	db.Providers[key] = rec.Provider
+	db.Runs[rec.Run.RunID] = rec.Run
 	return nil
 }
 
-func sameMemoryRun(a, b postgres.RunRow) bool {
+func sameMemoryRunIdentity(a, b postgres.RunRow) bool {
 	if a.RunID != b.RunID || a.RepositoryOwner != b.RepositoryOwner || a.RepositoryName != b.RepositoryName ||
 		a.RepositoryID != b.RepositoryID || a.PullRequest != b.PullRequest || a.BaseCommit != b.BaseCommit ||
 		a.HeadCommit != b.HeadCommit || a.MergeBaseCommit != b.MergeBaseCommit ||

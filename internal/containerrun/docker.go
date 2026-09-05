@@ -47,8 +47,7 @@ type NormalizeJob struct {
 	SchemaDir  string
 	OutputDir  string
 	OutputFile string
-	NativeFile string
-	DiffFile   string
+	InputFile  string
 	SchemaFile string
 	Model      string
 	Reasoning  string
@@ -375,13 +374,9 @@ func RunArgs(job Job) []string {
 
 // NormalizeArgs is the docker run argument list for one normalizer job.
 func NormalizeArgs(job NormalizeJob) []string {
-	nativeFile := job.NativeFile
-	if nativeFile == "" {
-		nativeFile = "native-output"
-	}
-	diffFile := job.DiffFile
-	if diffFile == "" {
-		diffFile = "diff.patch"
+	inputFile := job.InputFile
+	if inputFile == "" {
+		inputFile = "model-input"
 	}
 	schemaFile := job.SchemaFile
 	if schemaFile == "" {
@@ -402,8 +397,7 @@ func NormalizeArgs(job NormalizeJob) []string {
 		"--workdir", "/tmp",
 		job.Image,
 		"normalize",
-		"--native", "/input/"+nativeFile,
-		"--diff", "/input/"+diffFile,
+		"--input", "/input/"+inputFile,
 		"--schema", "/schema/"+schemaFile,
 		"--output", "/output/"+outputFile,
 		"--model", job.Model,

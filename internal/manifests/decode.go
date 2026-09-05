@@ -135,11 +135,8 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 	if m.SchemaVersion != NormalizationAttemptSchema {
 		return fmt.Errorf("normalization attempt schema is invalid")
 	}
-	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) || !artifacts.ValidID(m.NormalizationAttemptID) {
+	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.NormalizationAttemptID) {
 		return fmt.Errorf("normalization attempt identity is invalid")
-	}
-	if !validProvider(m.Provider) {
-		return fmt.Errorf("provider is invalid")
 	}
 	if strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" {
 		return fmt.Errorf("normalization attempt model is invalid")
@@ -151,7 +148,7 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		return err
 	}
 	if m.Outcome == "success" {
-		if m.Input == nil || m.NormalizedOutput == nil || m.DiscardedNormalizedOutput != nil {
+		if m.Input == nil || m.NormalizedOutput == nil || m.ModelInput == nil || m.DiscardedNormalizedOutput != nil {
 			return fmt.Errorf("successful normalization attempt is missing output")
 		}
 		if m.RawModelOutputSHA256 == "" {
@@ -163,7 +160,10 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		if m.NormalizedOutput.Path != "normalized-output" || m.NormalizedOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NormalizedOutput.SHA256) {
 			return fmt.Errorf("normalized output identity is invalid")
 		}
-		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v1"); err != nil {
+		if err := validateRetained(m.ModelInput, "model-input"); err != nil {
+			return err
+		}
+		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v2"); err != nil {
 			return err
 		}
 		if err := validateVersioned(m.OutputSchema, "output-schema", "normalized-review.v1"); err != nil {
@@ -189,26 +189,22 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 
 func validateOptionalNormalizationMetadata(m NormalizationAttempt) error {
 	if m.Input != nil {
-		if err := validateLinked(m.Input.RunManifest); err != nil {
-			return fmt.Errorf("normalization run manifest identity is invalid")
-		}
-		if err := validateLinked(m.Input.ProviderAttempt); err != nil {
-			return fmt.Errorf("normalization provider attempt identity is invalid")
-		}
-		if err := validateLinked(m.Input.NativeOutput); err != nil {
-			return fmt.Errorf("normalization native output identity is invalid")
-		}
-		if err := validateLinked(m.Input.Diff); err != nil {
-			return fmt.Errorf("normalization diff identity is invalid")
+		if err := validateNormalizationInput(*m.Input); err != nil {
+			return err
 		}
 	}
 	if m.Instruction != nil {
-		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v1"); err != nil {
+		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v2"); err != nil {
 			return err
 		}
 	}
 	if m.OutputSchema != nil {
 		if err := validateVersioned(m.OutputSchema, "output-schema", "normalized-review.v1"); err != nil {
+			return err
+		}
+	}
+	if m.ModelInput != nil {
+		if err := validateRetained(m.ModelInput, "model-input"); err != nil {
 			return err
 		}
 	}
@@ -220,6 +216,56 @@ func validateOptionalNormalizationMetadata(m NormalizationAttempt) error {
 	}
 	if m.RelocatedInlineCount != nil && *m.RelocatedInlineCount < 0 {
 		return fmt.Errorf("normalization inline counts are invalid")
+	}
+	return nil
+}
+
+func validateNormalizationInput(input NormalizationInput) error {
+	if err := validateLinked(input.RunManifest); err != nil {
+		return fmt.Errorf("normalization run manifest identity is invalid")
+	}
+	if err := validateLinked(input.Diff); err != nil {
+		return fmt.Errorf("normalization diff identity is invalid")
+	}
+	if err := validateLinked(input.ModelInput); err != nil {
+		return fmt.Errorf("normalization model input identity is invalid")
+	}
+	if input.ModelInput.Path != "model-input" {
+		return fmt.Errorf("normalization model input identity is invalid")
+	}
+	if len(input.Providers) < 1 {
+		return fmt.Errorf("normalization provider list is invalid")
+	}
+	seen := map[string]struct{}{}
+	for _, item := range input.Providers {
+		if !validProvider(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) {
+			return fmt.Errorf("normalization provider identity is invalid")
+		}
+		if _, dup := seen[item.Provider]; dup {
+			return fmt.Errorf("normalization provider list is invalid")
+		}
+		seen[item.Provider] = struct{}{}
+		if err := validateLinked(item.AttemptManifest); err != nil {
+			return fmt.Errorf("normalization provider attempt identity is invalid")
+		}
+		if item.AttemptManifest.Path != ProviderAttemptPath(item.Provider, item.ProviderAttemptID) {
+			return fmt.Errorf("normalization provider attempt identity is invalid")
+		}
+		if item.NativeOutput != nil {
+			if err := validateLinked(*item.NativeOutput); err != nil {
+				return fmt.Errorf("normalization native output identity is invalid")
+			}
+			if item.NativeOutput.Path != ProviderOutputPath(item.Provider, item.ProviderAttemptID) || item.NativeOutput.SizeBytes < 1 {
+				return fmt.Errorf("normalization native output identity is invalid")
+			}
+		}
+	}
+	return nil
+}
+
+func validateRetained(obj *RetainedObject, path string) error {
+	if obj == nil || obj.Path != path || obj.SizeBytes < 1 || !artifacts.ValidSHA256(obj.SHA256) {
+		return fmt.Errorf("normalization %s identity is invalid", path)
 	}
 	return nil
 }
@@ -279,9 +325,9 @@ func ProviderAttemptPath(provider, attemptID string) string {
 	return "providers/" + provider + "/review/" + attemptID + "/manifest.json"
 }
 
-// NormalizationAttemptPath is the run-relative path for a normalization attempt manifest.
-func NormalizationAttemptPath(provider, attemptID string) string {
-	return "providers/" + provider + "/normalization/" + attemptID + "/manifest.json"
+// NormalizationAttemptPath is the run-relative path for the aggregate normalization manifest.
+func NormalizationAttemptPath(attemptID string) string {
+	return "normalization/" + attemptID + "/manifest.json"
 }
 
 // ProviderOutputPath is the run-relative path for retained native output.
@@ -290,16 +336,21 @@ func ProviderOutputPath(provider, attemptID string) string {
 }
 
 // NormalizationOutputPath is the run-relative path for retained normalized output.
-func NormalizationOutputPath(provider, attemptID string) string {
-	return "providers/" + provider + "/normalization/" + attemptID + "/normalized-output"
+func NormalizationOutputPath(attemptID string) string {
+	return "normalization/" + attemptID + "/normalized-output"
 }
 
 // NormalizationInstructionPath is the run-relative instruction artifact path.
-func NormalizationInstructionPath(provider, attemptID string) string {
-	return "providers/" + provider + "/normalization/" + attemptID + "/instruction"
+func NormalizationInstructionPath(attemptID string) string {
+	return "normalization/" + attemptID + "/instruction"
 }
 
 // NormalizationSchemaPath is the run-relative output-schema artifact path.
-func NormalizationSchemaPath(provider, attemptID string) string {
-	return "providers/" + provider + "/normalization/" + attemptID + "/output-schema"
+func NormalizationSchemaPath(attemptID string) string {
+	return "normalization/" + attemptID + "/output-schema"
+}
+
+// NormalizationModelInputPath is the run-relative composed model-input path.
+func NormalizationModelInputPath(attemptID string) string {
+	return "normalization/" + attemptID + "/model-input"
 }

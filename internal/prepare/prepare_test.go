@@ -28,6 +28,69 @@ func TestParseRepository(t *testing.T) {
 	}
 }
 
+func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
+	ok := Manifest{
+		SchemaVersion:     runManifestSchema,
+		RunID:             "abcdefghijklmnop",
+		Repository:        RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1},
+		PullRequest:       3,
+		BaseCommit:        strings.Repeat("a", 40),
+		HeadCommit:        strings.Repeat("b", 40),
+		MergeBaseCommit:   strings.Repeat("c", 40),
+		SelectedProviders: []string{"codex"},
+		PreparedAt:        "2026-09-04T00:00:00Z",
+		Artifacts: []Artifact{
+			{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)},
+			{Path: "diff.patch", SizeBytes: 1, SHA256: strings.Repeat("b", 64)},
+			{Path: "context/README.md", SizeBytes: 1, SHA256: strings.Repeat("c", 64)},
+		},
+	}
+	if err := ValidateStandaloneManifest(ok); err != nil {
+		t.Fatal(err)
+	}
+	cases := []Manifest{
+		func() Manifest { m := ok; m.BaseCommit = strings.Repeat("A", 40); return m }(),
+		func() Manifest { m := ok; m.PreparedAt = "yesterday"; return m }(),
+		func() Manifest { m := ok; m.Repository.Owner = "../acme"; return m }(),
+		func() Manifest {
+			m := ok
+			m.Artifacts = append(append([]Artifact{}, ok.Artifacts...), Artifact{Path: "../secret", SizeBytes: 1, SHA256: strings.Repeat("d", 64)})
+			return m
+		}(),
+		func() Manifest {
+			m := ok
+			m.Artifacts = append(append([]Artifact{}, ok.Artifacts...), ok.Artifacts[0])
+			return m
+		}(),
+		func() Manifest { m := ok; m.Artifacts = m.Artifacts[:2]; return m }(),
+		func() Manifest { m := ok; m.HeadCommit = "not-a-commit"; return m }(),
+		func() Manifest {
+			m := ok
+			m.Artifacts = []Artifact{
+				{Path: "checkout.tar.gz", SizeBytes: -1, SHA256: strings.Repeat("a", 64)},
+				ok.Artifacts[1],
+				ok.Artifacts[2],
+			}
+			return m
+		}(),
+		func() Manifest {
+			m := ok
+			m.Artifacts = []Artifact{
+				{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("A", 64)},
+				ok.Artifacts[1],
+				ok.Artifacts[2],
+			}
+			return m
+		}(),
+		func() Manifest { m := ok; m.Repository.Name = ""; return m }(),
+	}
+	for i, m := range cases {
+		if err := ValidateStandaloneManifest(m); err == nil {
+			t.Fatalf("case %d was accepted", i)
+		}
+	}
+}
+
 func TestFlattenSlurpRejectsConcatenatedPages(t *testing.T) {
 	if _, err := flattenSlurp([]byte(`[{"id":1}][{"id":2}]`)); err == nil {
 		t.Fatal("concatenated page arrays were accepted")

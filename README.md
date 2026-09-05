@@ -9,18 +9,18 @@ paying for a separate subscription to another review service.
 
 The current local increment prepares one real GitHub pull request into an
 immutable, checksummed S3 snapshot, runs the four native reviewers against
-identical verified copies of that input, independently normalizes each
-successful native result with subscription-authenticated Codex, records the
-run in local PostgreSQL, and publishes each successful normalized review to
-GitHub. AWS infrastructure definition is not implemented yet. The fixture-based
-`demo-native` command remains available as a cheap native-only diagnostic.
+identical verified copies of that input, then synthesizes one Codex
+normalization over every committed provider outcome and publishes at most one
+GitHub review. That loop runs locally through `review-pr`. AWS infrastructure
+definition is not implemented yet. The fixture-based `demo-native` command
+remains available as a cheap native-only diagnostic.
 
 ## Product Principles
 
 - Use each provider's native agent harness and built-in review mode where one
   exists, with only the minimal review instruction needed otherwise.
-- Preserve independent reviewer perspectives instead of blending agents into a
-  single review process.
+- Preserve independent native reviews as raw history, then synthesize one
+  published review from the available outcomes.
 - Make every finding traceable to its source.
 - Measure review activity and outcomes.
 - Keep setup and everyday use simple.
@@ -60,11 +60,14 @@ production model policy is a separate concern.
 ## Review a GitHub pull request
 
 From the repository root, with Docker Compose PostgreSQL, `gh` authentication,
-an AWS Region, and a pre-provisioned development S3 bucket:
+an AWS Region, and a pre-provisioned development S3 bucket. If Open reports a
+stale schema, create a fresh database in the existing container and point
+`MAR_DATABASE_URL` at it; do not delete the PostgreSQL volume.
 
 ```bash
 docker compose up -d --wait
-export MAR_DATABASE_URL='postgres://mar:mar@127.0.0.1:5433/mar?sslmode=disable'
+docker compose exec postgres psql -U mar -d postgres -c "CREATE DATABASE mar_aggregate;"
+export MAR_DATABASE_URL='postgres://mar:mar@127.0.0.1:5433/mar_aggregate?sslmode=disable'
 go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-bucket
 ```
 
@@ -74,12 +77,12 @@ access, database connectivity, and Codex subscription auth (required for
 normalization even when Codex is not a selected reviewer) before creating a
 run. It then prepares one credential-free snapshot, uploads it immutably to
 `runs/{run_id}/...` (writing `run-manifest.json` last), and gives every
-selected provider its own verified S3 download of that same input. Each
-successful native review is independently normalized by Codex against the exact
-reviewed diff; invalid inline locations are moved into the overall body. Each
-terminal branch is then finalized: S3 evidence is revalidated, the run is
-recorded in PostgreSQL, and a successful normalized review is published to
-GitHub as one provider-labelled review against the reviewed head. Use
+selected provider its own verified S3 download of that same input. After every
+provider finishes, one Codex normalization synthesizes a single review from
+the available native results against the exact reviewed diff; invalid inline
+locations are moved into the overall body. One trusted finalizer then
+revalidates S3 evidence, records the run and every attempt in PostgreSQL, and
+publishes at most one GitHub review against the reviewed head. Use
 `--providers codex,grok` to run a subset. Do not use a pull request in this
 repository as the example; choose an external test PR authored by a different
 identity than the configured publisher if the normalized event is `APPROVE`.
@@ -90,14 +93,18 @@ The command prints the run ID, S3 prefix, local run directory, a publication
 preview whose body is the GitHub review body including the hidden marker, and
 every provider-review, normalization, and publication outcome. Provider and
 normalizer failures are recorded product outcomes when finalization succeeds
-and do not fail sibling branches. The command returns nonzero when
+and do not fail sibling providers. The command returns nonzero when
 preparation, S3 handoff, finalization, database, or GitHub publication fails,
-or when a completion manifest cannot be committed. Retry a single branch
+or when a completion manifest cannot be committed. Retry run finalization
 without rerunning a model:
 
 ```bash
-go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/finalize-<provider>.json
+go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/finalize.json
 ```
+
+Rebuild provider images from this tree before the live demo. The normalizer
+CLI now takes `--input` for the composed model input; images built against
+`--native`/`--diff` will fail.
 
 ## Native fixture demo
 

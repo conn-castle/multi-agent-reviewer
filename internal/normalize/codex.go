@@ -28,7 +28,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	if err != nil {
 		return err
 	}
-	prompt, err := buildPrompt(req.NativePath, req.DiffPath)
+	prompt, err := buildPrompt(req.InputPath)
 	if err != nil {
 		return err
 	}
@@ -69,24 +69,15 @@ func (n CodexNormalizer) runner() reviewer.Runner {
 	return n.ProcessRunner()
 }
 
-func buildPrompt(nativePath, diffPath string) ([]byte, error) {
-	native, err := readBoundedFile(nativePath, OutputLimitBytes, "native review")
-	if err != nil {
-		return nil, err
-	}
-	diff, err := readBoundedFile(diffPath, DiffLimitBytes, "reviewed diff")
+func buildPrompt(inputPath string) ([]byte, error) {
+	input, err := readBoundedFile(inputPath, ModelInputLimitBytes, "composed model input")
 	if err != nil {
 		return nil, err
 	}
 	var b []byte
 	b = append(b, Instruction...)
-	b = append(b, "\n\nNative review:\n"...)
-	b = append(b, native...)
-	if len(native) == 0 || native[len(native)-1] != '\n' {
-		b = append(b, '\n')
-	}
-	b = append(b, "\nReviewed diff:\n"...)
-	b = append(b, diff...)
+	b = append(b, "\n\n"...)
+	b = append(b, input...)
 	return b, nil
 }
 
@@ -168,14 +159,10 @@ func copyRawOutput(src, dest string) error {
 
 func validateNormalizeRequest(req Request) error {
 	switch {
-	case req.NativePath == "":
-		return classified(reviewer.InvalidRequest, "request", "native path is required")
-	case !filepath.IsAbs(req.NativePath):
-		return classified(reviewer.InvalidRequest, "request", "native path must be absolute")
-	case req.DiffPath == "":
-		return classified(reviewer.InvalidRequest, "request", "diff path is required")
-	case !filepath.IsAbs(req.DiffPath):
-		return classified(reviewer.InvalidRequest, "request", "diff path must be absolute")
+	case req.InputPath == "":
+		return classified(reviewer.InvalidRequest, "request", "input path is required")
+	case !filepath.IsAbs(req.InputPath):
+		return classified(reviewer.InvalidRequest, "request", "input path must be absolute")
 	case req.SchemaPath == "":
 		return classified(reviewer.InvalidRequest, "request", "schema path is required")
 	case !filepath.IsAbs(req.SchemaPath):
@@ -193,8 +180,7 @@ func validateNormalizeRequest(req Request) error {
 		path  string
 		label string
 	}{
-		{req.NativePath, "native path"},
-		{req.DiffPath, "diff path"},
+		{req.InputPath, "input path"},
 		{req.SchemaPath, "schema path"},
 	} {
 		info, err := os.Stat(item.path)

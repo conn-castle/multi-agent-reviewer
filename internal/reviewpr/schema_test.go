@@ -2,12 +2,14 @@ package reviewpr
 
 import (
 	"encoding/json"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -60,7 +62,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		}
 	}
 
-	successRaw, err := encodeAttempt(AttemptManifest{
+	successRaw, err := stage.EncodeAttempt(AttemptManifest{
 		SchemaVersion:     attemptManifestSchema,
 		RunID:             "abcdefghijklmnop",
 		ProviderAttemptID: "codexattempt0001",
@@ -110,7 +112,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal("failed attempt allowed success classification")
 	}
 
-	credRaw, err := encodeAttempt(AttemptManifest{
+	credRaw, err := stage.EncodeAttempt(AttemptManifest{
 		SchemaVersion:         attemptManifestSchema,
 		RunID:                 "abcdefghijklmnop",
 		ProviderAttemptID:     "codexattempt0002",
@@ -138,7 +140,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 
 	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalized-review.v1.schema.json"))
-	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v1.schema.json"))
+	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v2.schema.json"))
 	reviewRaw, err := json.Marshal(normalize.Review{
 		OverallMarkdown: "Looks good.",
 		Event:           normalize.EventApprove,
@@ -179,17 +181,21 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 
 	accepted, relocated := 1, 0
-	normSuccess, err := encodeNormalization(NormalizationManifest{
+	native := LinkedObject{Path: "providers/codex/review/codexattempt0001/native-output", SizeBytes: 12, SHA256: strings.Repeat("c", 64)}
+	normSuccess, err := stage.EncodeNormalization(NormalizationManifest{
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
-		Provider:               reviewer.Codex,
-		ProviderAttemptID:      "codexattempt0001",
-		NormalizationAttemptID: "codexnormal00001",
+		NormalizationAttemptID: "aggregatenorm000",
 		Input: &NormalizationInput{
-			RunManifest:     LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)},
-			ProviderAttempt: LinkedObject{Path: "providers/codex/review/codexattempt0001/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
-			NativeOutput:    LinkedObject{Path: "providers/codex/review/codexattempt0001/native-output", SizeBytes: 12, SHA256: strings.Repeat("c", 64)},
-			Diff:            LinkedObject{Path: "diff.patch", SizeBytes: 0, SHA256: strings.Repeat("d", 64)},
+			RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)},
+			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 0, SHA256: strings.Repeat("d", 64)},
+			ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
+			Providers: []manifests.NormalizationProviderInput{{
+				Provider:          reviewer.Codex,
+				ProviderAttemptID: "codexattempt0001",
+				AttemptManifest:   LinkedObject{Path: "providers/codex/review/codexattempt0001/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
+				NativeOutput:      &native,
+			}},
 		},
 		Model:                "gpt-5.6-luna",
 		Reasoning:            "low",
@@ -201,8 +207,9 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		RawModelOutputSHA256: strings.Repeat("e", 64),
 		AcceptedInlineCount:  &accepted,
 		RelocatedInlineCount: &relocated,
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v1"},
+		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v2"},
 		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: "normalized-review.v1"},
+		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 		NormalizedOutput:     &RetainedObject{Path: "normalized-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
 	})
 	if err != nil {
@@ -237,17 +244,19 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal("failed normalization retained normalized output")
 	}
 
-	failedInvalidJSON, err := encodeNormalization(NormalizationManifest{
+	failedInvalidJSON, err := stage.EncodeNormalization(NormalizationManifest{
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
-		Provider:               reviewer.Grok,
-		ProviderAttemptID:      "grokattempt00000",
-		NormalizationAttemptID: "groknormal000001",
+		NormalizationAttemptID: "aggregatenorm000",
 		Input: &NormalizationInput{
-			RunManifest:     LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)},
-			ProviderAttempt: LinkedObject{Path: "providers/grok/review/grokattempt00000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
-			NativeOutput:    LinkedObject{Path: "providers/grok/review/grokattempt00000/native-output", SizeBytes: 12, SHA256: strings.Repeat("c", 64)},
-			Diff:            LinkedObject{Path: "diff.patch", SizeBytes: 12, SHA256: strings.Repeat("d", 64)},
+			RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)},
+			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 12, SHA256: strings.Repeat("d", 64)},
+			ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
+			Providers: []manifests.NormalizationProviderInput{{
+				Provider:          reviewer.Grok,
+				ProviderAttemptID: "grokattempt00000",
+				AttemptManifest:   LinkedObject{Path: "providers/grok/review/grokattempt00000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
+			}},
 		},
 		Model:                "gpt-5.6-luna",
 		Reasoning:            "low",
@@ -257,8 +266,9 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		CompletedAt:          "2026-09-04T03:01:00Z",
 		ElapsedMS:            1000,
 		RawModelOutputSHA256: strings.Repeat("e", 64),
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v1"},
+		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v2"},
 		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: "normalized-review.v1"},
+		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -283,12 +293,10 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal("noncredential failure allowed discarded_normalized_output")
 	}
 
-	failureBeforeInput, err := encodeNormalization(NormalizationManifest{
+	failureBeforeInput, err := stage.EncodeNormalization(NormalizationManifest{
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
-		Provider:               reviewer.Grok,
-		ProviderAttemptID:      "grokattempt00000",
-		NormalizationAttemptID: "groknormal000001",
+		NormalizationAttemptID: "aggregatenorm000",
 		Model:                  "gpt-5.6-luna",
 		Reasoning:              "low",
 		Outcome:                "failed",

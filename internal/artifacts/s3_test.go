@@ -33,22 +33,22 @@ func TestValidBucketAndPaths(t *testing.T) {
 	if !ValidID("abcdefghijklmnop") || ValidID("short") || ValidID("ABCDEFGHIJKLMNOP") {
 		t.Fatal("id validation")
 	}
-	prefix, err := NormalizationPrefix("abcdefghijklmnop", "codex", "normalize0000001")
+	prefix, err := NormalizationPrefix("abcdefghijklmnop", "normalize0000001")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prefix != "runs/abcdefghijklmnop/providers/codex/normalization/normalize0000001" {
+	if prefix != "runs/abcdefghijklmnop/normalization/normalize0000001" {
 		t.Fatalf("prefix=%s", prefix)
 	}
-	key, err := NormalizationKey("abcdefghijklmnop", "claude", "normalize0000001", "normalized-output")
+	key, err := NormalizationKey("abcdefghijklmnop", "normalize0000001", "normalized-output")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if key != "runs/abcdefghijklmnop/providers/claude/normalization/normalize0000001/normalized-output" {
+	if key != "runs/abcdefghijklmnop/normalization/normalize0000001/normalized-output" {
 		t.Fatalf("key=%s", key)
 	}
-	if _, err := NormalizationPrefix("abcdefghijklmnop", "unknown", "normalize0000001"); err == nil {
-		t.Fatal("invalid provider was accepted")
+	if _, err := NormalizationPrefix("abcdefghijklmnop", "bad"); err == nil {
+		t.Fatal("invalid attempt id was accepted")
 	}
 }
 
@@ -112,6 +112,35 @@ func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
 	err = store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/missing.patch", &buf, 1, hexSum)
 	if err == nil || !strings.Contains(err.Error(), "missing") {
 		t.Fatalf("missing err=%v", err)
+	}
+}
+
+func TestGetExactRejectsObjectsOverManifestLimit(t *testing.T) {
+	body := bytes.Repeat([]byte("m"), MaxManifestBytes+1)
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/run-manifest.json": body}}
+	store := &S3{Client: fake}
+	var buf bytes.Buffer
+	_, _, err := store.GetExact(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json", &buf, MaxManifestBytes)
+	if err == nil || !strings.Contains(err.Error(), "exceeded the download limit") {
+		t.Fatalf("oversize err=%v", err)
+	}
+	if buf.Len() > MaxManifestBytes {
+		t.Fatalf("buffered %d bytes", buf.Len())
+	}
+}
+
+func TestGetExactAcceptsManifestSizedObject(t *testing.T) {
+	body := []byte(`{"schema_version":"run-manifest.v1"}`)
+	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/run-manifest.json": body}}
+	store := &S3{Client: fake}
+	var buf bytes.Buffer
+	size, sum, err := store.GetExact(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json", &buf, MaxManifestBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSize, wantSum := HashBytes(body)
+	if size != wantSize || sum != wantSum || !bytes.Equal(buf.Bytes(), body) {
+		t.Fatalf("size=%d sum=%s body=%q", size, sum, buf.Bytes())
 	}
 }
 

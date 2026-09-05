@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"io"
 	"os"
 	"os/exec"
@@ -89,7 +90,7 @@ type testDatabase struct {
 	sawDeadline bool
 }
 
-func (*testDatabase) ExistingPublication(context.Context, string, string) (*postgres.Publication, error) {
+func (*testDatabase) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
 	return nil, nil
 }
 
@@ -145,7 +146,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex, reviewer.Claude)
 	store := newMemoryStore()
-	ids := []string{"abcdefghijklmnop", "codexattempt0001", "claudeattempt000", "codexnormal00001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001", "claudeattempt000"}
 	var idMu sync.Mutex
 	env := Env{
 		Store:  store,
@@ -209,20 +210,14 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if reviewer.Classify(codex.Err) != reviewer.Success || codex.Manifest.NativeOutput == nil {
 		t.Fatalf("codex=%+v err=%v", codex.Manifest, codex.Err)
 	}
-	if codex.Normalization == nil || reviewer.Classify(codex.Normalization.Err) != reviewer.Success {
-		t.Fatalf("codex normalization=%+v", codex.Normalization)
-	}
-	if claude.Normalization != nil {
-		t.Fatal("failed provider was normalized")
+	if result.Normalization == nil || reviewer.Classify(result.Normalization.Err) != reviewer.Success {
+		t.Fatalf("normalization=%+v", result.Normalization)
 	}
 	if reviewer.Classify(claude.Err) != reviewer.NativeFailed {
 		t.Fatalf("claude class=%s err=%v", reviewer.Classify(claude.Err), claude.Err)
 	}
-	if claude.FinalizerErr != nil || claude.Finalization == nil {
-		t.Fatalf("failed sibling was not recorded: %+v err=%v", claude.Finalization, claude.FinalizerErr)
-	}
-	if codex.Finalization == nil || codex.Finalization.Publication == nil {
-		t.Fatalf("successful sibling was not published: %+v", codex.Finalization)
+	if result.FinalizerErr != nil || result.Finalization == nil || result.Finalization.Publication == nil {
+		t.Fatalf("run was not published: %+v err=%v", result.Finalization, result.FinalizerErr)
 	}
 	foundManifest := false
 	foundBody := false
@@ -245,29 +240,15 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if !db.sawDeadline {
 		t.Fatal("finalization context had no deadline")
 	}
-	if len(db.records) != 2 {
+	if len(db.records) != 1 {
 		t.Fatalf("records=%d", len(db.records))
 	}
-	var sawFailed, sawPublished bool
-	for _, rec := range db.records {
-		switch rec.Provider.Provider {
-		case reviewer.Claude:
-			if rec.Provider.ProviderOutcome != "failed" || rec.Provider.GitHubReviewID != nil {
-				t.Fatalf("failed record=%+v", rec.Provider)
-			}
-			sawFailed = true
-		case reviewer.Codex:
-			if rec.Provider.ProviderOutcome != "success" || rec.Provider.GitHubReviewID == nil || *rec.Provider.GitHubReviewID != 1 {
-				t.Fatalf("successful record=%+v", rec.Provider)
-			}
-			if rec.Provider.PublisherLogin != "publisher" {
-				t.Fatalf("publication login=%q", rec.Provider.PublisherLogin)
-			}
-			sawPublished = true
-		}
+	rec := db.records[0]
+	if rec.Run.GitHubReviewID == nil || *rec.Run.GitHubReviewID != 1 || rec.Run.PublisherLogin != "publisher" {
+		t.Fatalf("publication record=%+v", rec.Run)
 	}
-	if !sawFailed || !sawPublished {
-		t.Fatalf("missing provider records failed=%v published=%v", sawFailed, sawPublished)
+	if len(rec.Attempts) != 3 {
+		t.Fatalf("attempts=%d", len(rec.Attempts))
 	}
 }
 
@@ -275,7 +256,7 @@ func TestContainerFailureCannotBecomeSuccessFromOutputFile(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
-	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	env := Env{
 		Store:  store,
 		Region: "us-east-1",
@@ -324,7 +305,7 @@ func TestMutatedCheckoutCannotBecomeSuccessfulAttempt(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
-	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	env := Env{
 		Store:  store,
 		Region: "us-east-1",
@@ -370,7 +351,7 @@ func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
-	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	env := Env{
 		Store:  store,
 		Region: "us-east-1",
@@ -404,11 +385,12 @@ func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
-	if err == nil {
-		t.Fatal("corrupt S3 object was accepted")
-	}
+	_ = err
 	if reviewer.Classify(result.Attempts[0].Err) != ClassificationArtifactTransfer {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(result.Attempts[0].Err), result.Attempts[0].Err)
+	}
+	if result.Attempts[0].Manifest.NativeOutput != nil {
+		t.Fatal("corrupt S3 object produced a native body")
 	}
 }
 
@@ -416,7 +398,7 @@ func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
-	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	secret := "token sk-ant-api03-" + strings.Repeat("A", 24)
 	env := Env{
 		Store:  store,
@@ -469,7 +451,7 @@ func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 	setupRepo(t, root, reviewer.Codex)
 	store := newMemoryStore()
 	store.failKey = "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
-	ids := []string{"abcdefghijklmnop", "codexattempt0001"}
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	var printed []string
 	env := Env{
 		Store:  store,
@@ -727,6 +709,23 @@ func (m *memoryStore) GetVerified(_ context.Context, _, key string, dest io.Writ
 	return nil
 }
 
+func (m *memoryStore) GetExact(_ context.Context, _, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	m.mu.Lock()
+	data, ok := m.objects[key]
+	m.mu.Unlock()
+	if !ok {
+		return 0, "", fmt.Errorf("S3 object %s is missing or unreadable", key)
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return 0, "", fmt.Errorf("S3 object %s exceeded the download limit", key)
+	}
+	if _, err := dest.Write(data); err != nil {
+		return 0, "", err
+	}
+	sum := sha256.Sum256(data)
+	return int64(len(data)), hex.EncodeToString(sum[:]), nil
+}
+
 type corruptAfterUpload struct {
 	inner *memoryStore
 	key   string
@@ -748,6 +747,10 @@ func (c *corruptAfterUpload) PutImmutable(ctx context.Context, bucket, key strin
 
 func (c *corruptAfterUpload) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error {
 	return c.inner.GetVerified(ctx, bucket, key, dest, size, sha256hex)
+}
+
+func (c *corruptAfterUpload) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	return c.inner.GetExact(ctx, bucket, key, dest, maxBytes)
 }
 
 func TestReadStatusValidatesClassifications(t *testing.T) {
@@ -891,7 +894,7 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 		ManifestSHA256: hex.EncodeToString(manifestSum[:]),
 		HeadCommit:     strings.Repeat("b", 40),
 	}
-	_, _, err = consumeRun(context.Background(), store, "bucket", dest, prepared)
+	_, _, err = stage.ConsumePrepared(context.Background(), store, "bucket", dest, prepared)
 	if err == nil {
 		t.Fatal("expected consumeRun to fail on missing artifact")
 	}

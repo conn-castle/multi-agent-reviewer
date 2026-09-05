@@ -13,9 +13,7 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 	base := NormalizationAttempt{
 		SchemaVersion:          NormalizationAttemptSchema,
 		RunID:                  "abcdefghijklmnop",
-		Provider:               reviewer.Codex,
-		ProviderAttemptID:      "codexattempt0001",
-		NormalizationAttemptID: "codexnormal00001",
+		NormalizationAttemptID: "aggregatenorm000",
 		Model:                  "gpt-5.6-luna",
 		Reasoning:              "low",
 		Outcome:                "failed",
@@ -40,7 +38,16 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 		{"invalid input path", func(m *NormalizationAttempt) {
 			bad := linked
 			bad.Path = "../secret"
-			m.Input = &NormalizationInput{RunManifest: linked, ProviderAttempt: linked, NativeOutput: linked, Diff: bad}
+			m.Input = &NormalizationInput{
+				RunManifest: linked,
+				Diff:        bad,
+				ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 4, SHA256: validSHA},
+				Providers: []NormalizationProviderInput{{
+					Provider:          reviewer.Codex,
+					ProviderAttemptID: "codexattempt0001",
+					AttemptManifest:   LinkedObject{Path: ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), SizeBytes: 4, SHA256: validSHA},
+				}},
+			}
 		}},
 		{"invalid instruction version", func(m *NormalizationAttempt) {
 			m.Instruction = &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "other"}
@@ -81,9 +88,7 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 	manifest := NormalizationAttempt{
 		SchemaVersion:          NormalizationAttemptSchema,
 		RunID:                  "abcdefghijklmnop",
-		Provider:               reviewer.Codex,
-		ProviderAttemptID:      "codexattempt0001",
-		NormalizationAttemptID: "codexnormal00001",
+		NormalizationAttemptID: "aggregatenorm000",
 		Model:                  "gpt-5.6-luna",
 		Reasoning:              "low",
 		Outcome:                "failed",
@@ -94,13 +99,18 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 		RawModelOutputSHA256:   validSHA,
 		AcceptedInlineCount:    &zero,
 		RelocatedInlineCount:   &zero,
-		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v1"},
+		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v2"},
 		OutputSchema:           &VersionedObject{Path: "output-schema", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v1"},
+		ModelInput:             &RetainedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
 		Input: &NormalizationInput{
-			RunManifest:     LinkedObject{Path: "run-manifest.json", SizeBytes: 8, SHA256: validSHA},
-			ProviderAttempt: LinkedObject{Path: "providers/codex/review/codexattempt0001/manifest.json", SizeBytes: 8, SHA256: validSHA},
-			NativeOutput:    LinkedObject{Path: "providers/codex/review/codexattempt0001/native-output", SizeBytes: 8, SHA256: validSHA},
-			Diff:            LinkedObject{Path: "diff.patch", SizeBytes: 8, SHA256: validSHA},
+			RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: 8, SHA256: validSHA},
+			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 8, SHA256: validSHA},
+			ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
+			Providers: []NormalizationProviderInput{{
+				Provider:          reviewer.Codex,
+				ProviderAttemptID: "codexattempt0001",
+				AttemptManifest:   LinkedObject{Path: ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), SizeBytes: 8, SHA256: validSHA},
+			}},
 		},
 	}
 	raw, err := json.Marshal(manifest)

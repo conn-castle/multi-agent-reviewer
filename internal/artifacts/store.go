@@ -18,11 +18,15 @@ const (
 
 var bucketPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])$`)
 
+// MaxManifestBytes is the maximum accepted run or attempt manifest object.
+const MaxManifestBytes = 1 << 20
+
 // Store is the immutable byte/file artifact boundary.
 type Store interface {
 	HeadBucket(ctx context.Context, bucket string) error
 	PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error
 	GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error
+	GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (size int64, sha256hex string, err error)
 }
 
 // ValidBucket reports whether name is a usable S3 bucket identifier.

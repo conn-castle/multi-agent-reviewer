@@ -17,18 +17,20 @@ const (
 	// InstructionFileName is the attempt-relative S3 name for the static instruction.
 	InstructionFileName = "instruction"
 	// InstructionVersion identifies the static instruction bytes.
-	InstructionVersion = "normalization-instruction.v1"
+	InstructionVersion = "normalization-instruction.v2"
 	// OutputFileName is the canonical normalized artifact name.
 	OutputFileName = "normalized-output"
+	// ModelInputFileName is the composed labeled normalizer input.
+	ModelInputFileName = "model-input"
 
-	// Instruction is the static normalization prompt prefix. Codex and the
-	// retained attempt artifact must use these exact bytes.
-	Instruction = `Convert the native review below into one JSON object that matches the provided output schema.
+	// Instruction is the static aggregate normalization prompt prefix. Codex
+	// and the retained attempt artifact must use these exact bytes.
+	Instruction = `Synthesize one review from all available provider reviews below into one JSON object that matches the provided output schema.
 
 Classification:
-- Use REQUEST_CHANGES when substantive work is required before merge.
-- Use APPROVE when the native result only has nits, style preferences, questions, or optional suggestions.
-- Use COMMENT only when the native result does not support a responsible approval decision.
+- Use REQUEST_CHANGES if any available review identifies a substantive correction required before merge.
+- Use APPROVE when remaining items are only nits, style preferences, questions, or optional suggestions.
+- Use COMMENT only when combined evidence cannot support a responsible decision.
 
 Inline comments:
 - path is a repository-relative file path.
@@ -42,21 +44,25 @@ Inline comments:
 - Do not comment on binary files or pure renames with no hunks.
 - Do not invent paths, lines, or sides that are not in the reviewed diff.
 
-Use only the native review and reviewed diff provided below. Do not read other files. Make no file changes and do not publish a review. Do not include credentials.`
+Use only the labeled provider reviews and reviewed diff provided below. Preserve source labels in the input. Do not invent an additional findings schema. Do not read other files. Make no file changes and do not publish a review. Do not include credentials.`
 
 	// DefaultTimeout is the product hard limit for one normalization attempt.
 	DefaultTimeout = 30 * time.Minute
 
 	// OutputLimitBytes is the maximum accepted raw model output.
 	OutputLimitBytes = reviewer.OutputLimitBytes
+	// NativeBodyLimitBytes is the maximum accepted native provider body.
+	NativeBodyLimitBytes = reviewer.OutputLimitBytes
 	// DiffLimitBytes is the maximum accepted unified diff.
 	DiffLimitBytes = 8 << 20
+	// ModelInputLimitBytes is the maximum accepted composed model input.
+	ModelInputLimitBytes = 13 << 20
 	// GitHubReviewBodyLimit is a conservative UTF-8 byte bound for a pull
 	// request review body. The official create-review OpenAPI schema does not
 	// declare maxLength; GitHub's published OpenAPI uses 65535 for other
 	// Markdown comment bodies (gist comments and check-run summaries).
 	GitHubReviewBodyLimit = 65535
-	// PublicationReserveBytes reserves space for the provider heading,
+	// PublicationReserveBytes reserves space for the run heading,
 	// separators, and hidden publication marker.
 	PublicationReserveBytes = 128
 	// MarkerSentinel is forbidden in normalized content.
@@ -117,17 +123,16 @@ type Location struct {
 	Line int
 }
 
-// Request is the provider-neutral normalizer operation contract.
+// Request is the provider-neutral aggregate normalizer operation contract.
 type Request struct {
-	NativePath string
-	DiffPath   string
+	InputPath  string
 	SchemaPath string
 	OutputPath string
 	Model      string
 	Reasoning  string
 }
 
-// Normalizer converts one native review into schema-shaped JSON at OutputPath.
+// Normalizer converts the composed labeled input into schema-shaped JSON.
 type Normalizer interface {
 	Normalize(context.Context, Request) error
 }

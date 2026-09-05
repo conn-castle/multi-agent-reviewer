@@ -13,8 +13,7 @@ import (
 
 func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	root := t.TempDir()
-	native := filepath.Join(root, "native-output")
-	diff := filepath.Join(root, "diff.patch")
+	input := filepath.Join(root, "model-input")
 	schema := filepath.Join(root, "schema.json")
 	output := filepath.Join(root, "normalized-output")
 	auth := filepath.Join(root, "auth")
@@ -22,10 +21,13 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	if err := os.Mkdir(auth, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(native, []byte("native review body\n"), 0o600); err != nil {
+	composed, err := ComposeModelInput([]ProviderSource{
+		{Provider: reviewer.Codex, Classification: string(reviewer.Success), Body: []byte("native review body\n")},
+	}, []byte(sampleDiff))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(diff, []byte(sampleDiff), 0o600); err != nil {
+	if err := os.WriteFile(input, composed, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(schema, []byte(`{"type":"object"}`), 0o600); err != nil {
@@ -38,9 +40,8 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 		Runtime:    runtime,
 		Runner:     runner,
 	})
-	err := adapter.Normalize(context.Background(), Request{
-		NativePath: native,
-		DiffPath:   diff,
+	err = adapter.Normalize(context.Background(), Request{
+		InputPath:  input,
 		SchemaPath: schema,
 		OutputPath: output,
 		Model:      "gpt-5.6-luna",
@@ -65,6 +66,9 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	if !strings.Contains(string(runner.spec.Stdin), "native review body") {
 		t.Fatal("native review was not provided on stdin")
 	}
+	if !strings.Contains(string(runner.spec.Stdin), "### Codex") {
+		t.Fatal("provider source label was not provided on stdin")
+	}
 	if !strings.Contains(string(runner.spec.Stdin), "diff --git") {
 		t.Fatal("reviewed diff was not provided on stdin")
 	}
@@ -85,9 +89,14 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 
 func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
 	root := t.TempDir()
+	composed, err := ComposeModelInput([]ProviderSource{
+		{Provider: reviewer.Codex, Classification: string(reviewer.Success), Body: []byte("review\n")},
+	}, []byte(sampleDiff))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req := Request{
-		NativePath: writeFile(t, root, "native-output", "review\n"),
-		DiffPath:   writeFile(t, root, "diff.patch", sampleDiff),
+		InputPath:  writeFile(t, root, "model-input", string(composed)),
 		SchemaPath: writeFile(t, root, "schema.json", `{"type":"object"}`),
 		OutputPath: filepath.Join(root, "out.json"),
 		Model:      "gpt-5.6-luna",
@@ -104,7 +113,7 @@ func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
 		Runtime:    filepath.Join(root, "runtime"),
 		Runner:     runner,
 	})
-	err := adapter.Normalize(context.Background(), req)
+	err = adapter.Normalize(context.Background(), req)
 	if reviewer.Classify(err) != reviewer.AuthenticationRequired {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}

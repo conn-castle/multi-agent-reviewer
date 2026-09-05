@@ -422,7 +422,7 @@ esac
 	defer cancel()
 
 	result, err := Run(ctx, Options{
-		RepoRoot:             repoRoot(t),
+		RepoRoot:             cancellationRepoRoot(t),
 		ShortTimeoutProvider: reviewer.Codex,
 		Timeout:              100 * time.Millisecond,
 	})
@@ -492,7 +492,7 @@ esac
 	defer cancel()
 
 	result, err := Run(ctx, Options{
-		RepoRoot:             repoRoot(t),
+		RepoRoot:             cancellationRepoRoot(t),
 		ShortTimeoutProvider: reviewer.Codex,
 		Timeout:              100 * time.Millisecond,
 	})
@@ -514,6 +514,19 @@ esac
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+}
+
+// Cancellation tests fake Docker and must not depend on developer auth state.
+func cancellationRepoRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.Symlink(filepath.Join(repoRoot(t), "fixtures"), filepath.Join(root, "fixtures")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return root
 }
 
 func repoRoot(t *testing.T) string {

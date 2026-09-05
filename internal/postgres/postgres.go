@@ -75,11 +75,40 @@ func (db *DB) migrate(ctx context.Context) error {
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", schemaLockKey1, schemaLockKey2); err != nil {
 		return fmt.Errorf("database schema could not be applied")
 	}
+	if err := rejectStaleSchema(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("database schema could not be applied")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("database schema could not be applied")
+	}
+	return nil
+}
+
+func rejectStaleSchema(ctx context.Context, tx pgx.Tx) error {
+	var stale bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('provider_reviews') IS NOT NULL`).Scan(&stale); err != nil {
+		return fmt.Errorf("database schema could not be applied")
+	}
+	if stale {
+		return fmt.Errorf("database schema is stale; point MAR_DATABASE_URL at a fresh database in the existing PostgreSQL container (see docs/agent-layer/COMMANDS.md)")
+	}
+	var missingTerminal bool
+	if err := tx.QueryRow(ctx, `
+SELECT to_regclass('review_runs') IS NOT NULL
+   AND NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+         WHERE attrelid = to_regclass('review_runs')
+           AND attname = 'github_review_id'
+           AND attnum > 0
+           AND NOT attisdropped
+   )`).Scan(&missingTerminal); err != nil {
+		return fmt.Errorf("database schema could not be applied")
+	}
+	if missingTerminal {
+		return fmt.Errorf("database schema is stale; point MAR_DATABASE_URL at a fresh database in the existing PostgreSQL container (see docs/agent-layer/COMMANDS.md)")
 	}
 	return nil
 }
@@ -99,27 +128,35 @@ type Publication struct {
 	Login    string
 }
 
-// RunRow is the immutable review_runs identity.
+// RunRow is immutable run identity plus the run-scoped terminal outcome.
 type RunRow struct {
-	RunID             string
-	RepositoryOwner   string
-	RepositoryName    string
-	RepositoryID      int64
-	PullRequest       int64
-	BaseCommit        string
-	HeadCommit        string
-	MergeBaseCommit   string
-	SelectedProviders []string
-	PreparedAt        time.Time
-	RunManifestPath   string
-	RunManifestSize   int64
-	RunManifestSHA256 string
+	RunID                       string
+	RepositoryOwner             string
+	RepositoryName              string
+	RepositoryID                int64
+	PullRequest                 int64
+	BaseCommit                  string
+	HeadCommit                  string
+	MergeBaseCommit             string
+	SelectedProviders           []string
+	PreparedAt                  time.Time
+	RunManifestPath             string
+	RunManifestSize             int64
+	RunManifestSHA256           string
+	NormalizationAttemptID      string
+	NormalizationOutcome        string
+	NormalizationClassification string
+	GitHubReviewID              *int64
+	GitHubReviewURL             string
+	GitHubReviewCommit          string
+	PublisherLogin              string
+	FinalizedAt                 time.Time
 }
 
 // AttemptRow is one append-only stage_attempts record.
 type AttemptRow struct {
 	RunID           string
-	Provider        string
+	Scope           string
 	Stage           string
 	AttemptID       string
 	Outcome         string
@@ -139,50 +176,31 @@ type AttemptRow struct {
 	DiscardedReason string
 }
 
-// ProviderRow is the current terminal provider_reviews row.
-type ProviderRow struct {
-	RunID                       string
-	Provider                    string
-	ProviderAttemptID           string
-	ProviderOutcome             string
-	ProviderClassification      string
-	NormalizationAttemptID      string
-	NormalizationOutcome        string
-	NormalizationClassification string
-	ReviewedCommit              string
-	GitHubReviewID              *int64
-	GitHubReviewURL             string
-	GitHubReviewCommit          string
-	PublisherLogin              string
-	FinalizedAt                 time.Time
-}
-
 // Record is one finalizer transaction.
 type Record struct {
 	Run      RunRow
 	Attempts []AttemptRow
-	Provider ProviderRow
 }
 
 // ExistingPublication returns a stored GitHub review identity, if any.
-func (db *DB) ExistingPublication(ctx context.Context, runID, provider string) (*Publication, error) {
+func (db *DB) ExistingPublication(ctx context.Context, runID string) (*Publication, error) {
 	var pub Publication
 	err := db.pool.QueryRow(ctx, `
 SELECT github_review_id, github_review_url, github_review_commit, publisher_login
-  FROM provider_reviews
- WHERE run_id = $1 AND provider = $2 AND github_review_id IS NOT NULL`,
-		runID, provider,
+  FROM review_runs
+ WHERE run_id = $1 AND github_review_id IS NOT NULL`,
+		runID,
 	).Scan(&pub.ReviewID, &pub.URL, &pub.Commit, &pub.Login)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("provider review could not be read")
+		return nil, fmt.Errorf("review run could not be read")
 	}
 	return &pub, nil
 }
 
-// Record inserts or verifies one run, its attempts, and the terminal provider row.
+// Record inserts or verifies one run and every attempt in one transaction.
 func (db *DB) Record(ctx context.Context, rec Record) error {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
@@ -197,7 +215,7 @@ func (db *DB) Record(ctx context.Context, rec Record) error {
 			return err
 		}
 	}
-	if err := upsertProvider(ctx, tx, rec.Provider); err != nil {
+	if err := updateRunOutcome(ctx, tx, rec.Run); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -244,13 +262,13 @@ SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
 func insertOrVerifyAttempt(ctx context.Context, tx pgx.Tx, attempt AttemptRow) error {
 	_, err := tx.Exec(ctx, `
 INSERT INTO stage_attempts (
-    run_id, provider, stage, attempt_id, outcome, classification, model, reasoning,
+    run_id, scope, stage, attempt_id, outcome, classification, model, reasoning,
     started_at, completed_at, elapsed_ms, manifest_path, manifest_size_bytes, manifest_sha256,
     retained_output_path, retained_output_size_bytes, retained_output_sha256,
     discarded_output_sha256, discarded_output_reason
 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-ON CONFLICT (run_id, provider, stage, attempt_id) DO NOTHING`,
-		attempt.RunID, attempt.Provider, attempt.Stage, attempt.AttemptID,
+ON CONFLICT (run_id, stage, attempt_id) DO NOTHING`,
+		attempt.RunID, attempt.Scope, attempt.Stage, attempt.AttemptID,
 		attempt.Outcome, attempt.Classification, attempt.Model, attempt.Reasoning,
 		attempt.StartedAt, attempt.CompletedAt, attempt.ElapsedMS,
 		attempt.ManifestPath, attempt.ManifestSize, attempt.ManifestSHA256,
@@ -263,15 +281,15 @@ ON CONFLICT (run_id, provider, stage, attempt_id) DO NOTHING`,
 	var got AttemptRow
 	var retainedPath, retainedSHA, discardedSHA, discardedReason *string
 	err = tx.QueryRow(ctx, `
-SELECT run_id, provider, stage, attempt_id, outcome, classification, model, reasoning,
+SELECT run_id, scope, stage, attempt_id, outcome, classification, model, reasoning,
        started_at, completed_at, elapsed_ms, manifest_path, manifest_size_bytes, manifest_sha256,
        retained_output_path, retained_output_size_bytes, retained_output_sha256,
        discarded_output_sha256, discarded_output_reason
   FROM stage_attempts
- WHERE run_id = $1 AND provider = $2 AND stage = $3 AND attempt_id = $4`,
-		attempt.RunID, attempt.Provider, attempt.Stage, attempt.AttemptID,
+ WHERE run_id = $1 AND stage = $2 AND attempt_id = $3`,
+		attempt.RunID, attempt.Stage, attempt.AttemptID,
 	).Scan(
-		&got.RunID, &got.Provider, &got.Stage, &got.AttemptID, &got.Outcome, &got.Classification,
+		&got.RunID, &got.Scope, &got.Stage, &got.AttemptID, &got.Outcome, &got.Classification,
 		&got.Model, &got.Reasoning, &got.StartedAt, &got.CompletedAt, &got.ElapsedMS,
 		&got.ManifestPath, &got.ManifestSize, &got.ManifestSHA256,
 		&retainedPath, &got.RetainedSize, &retainedSHA, &discardedSHA, &discardedReason,
@@ -289,91 +307,69 @@ SELECT run_id, provider, stage, attempt_id, outcome, classification, model, reas
 	return nil
 }
 
-func upsertProvider(ctx context.Context, tx pgx.Tx, row ProviderRow) error {
-	tag, err := tx.Exec(ctx, `
-INSERT INTO provider_reviews (
-    run_id, provider, provider_attempt_id, provider_outcome, provider_classification,
-    normalization_attempt_id, normalization_outcome, normalization_classification,
-    reviewed_commit, github_review_id, github_review_url, github_review_commit,
-    publisher_login, finalized_at
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-ON CONFLICT (run_id, provider) DO NOTHING`,
-		row.RunID, row.Provider, row.ProviderAttemptID, row.ProviderOutcome, row.ProviderClassification,
-		nullIfEmpty(row.NormalizationAttemptID), nullIfEmpty(row.NormalizationOutcome),
-		nullIfEmpty(row.NormalizationClassification), row.ReviewedCommit,
-		row.GitHubReviewID, nullIfEmpty(row.GitHubReviewURL), nullIfEmpty(row.GitHubReviewCommit),
-		nullIfEmpty(row.PublisherLogin), row.FinalizedAt,
-	)
-	if err != nil {
-		return databaseError("provider review could not be recorded", err)
-	}
-	if tag.RowsAffected() == 1 {
-		return nil
-	}
-	existing, err := selectProvider(ctx, tx, row.RunID, row.Provider)
+func updateRunOutcome(ctx context.Context, tx pgx.Tx, run RunRow) error {
+	existing, err := selectRun(ctx, tx, run.RunID)
 	if err != nil {
 		return err
 	}
-	if existing.ReviewedCommit != row.ReviewedCommit {
-		return fmt.Errorf("provider review already exists with a different reviewed commit")
-	}
 	if existing.GitHubReviewID != nil {
-		if row.GitHubReviewID != nil && *row.GitHubReviewID != *existing.GitHubReviewID {
-			return fmt.Errorf("provider review already has a different GitHub identity")
+		if run.GitHubReviewID != nil && *run.GitHubReviewID != *existing.GitHubReviewID {
+			return fmt.Errorf("review run already has a different GitHub identity")
 		}
-		row.GitHubReviewID = existing.GitHubReviewID
-		row.GitHubReviewURL = existing.GitHubReviewURL
-		row.GitHubReviewCommit = existing.GitHubReviewCommit
-		row.PublisherLogin = existing.PublisherLogin
+		run.GitHubReviewID = existing.GitHubReviewID
+		run.GitHubReviewURL = existing.GitHubReviewURL
+		run.GitHubReviewCommit = existing.GitHubReviewCommit
+		run.PublisherLogin = existing.PublisherLogin
+		if !existing.FinalizedAt.IsZero() {
+			run.FinalizedAt = existing.FinalizedAt
+		}
 	}
-	tag, err = tx.Exec(ctx, `
-UPDATE provider_reviews SET
-    provider_attempt_id = $3,
-    provider_outcome = $4,
-    provider_classification = $5,
-    normalization_attempt_id = $6,
-    normalization_outcome = $7,
-    normalization_classification = $8,
-    github_review_id = $9,
-    github_review_url = $10,
-    github_review_commit = $11,
-    publisher_login = $12,
-    finalized_at = $13
- WHERE run_id = $1 AND provider = $2
-   AND reviewed_commit = $14
-   AND (github_review_id IS NULL OR github_review_id = $9)`,
-		row.RunID, row.Provider, row.ProviderAttemptID, row.ProviderOutcome, row.ProviderClassification,
-		nullIfEmpty(row.NormalizationAttemptID), nullIfEmpty(row.NormalizationOutcome),
-		nullIfEmpty(row.NormalizationClassification),
-		row.GitHubReviewID, nullIfEmpty(row.GitHubReviewURL), nullIfEmpty(row.GitHubReviewCommit),
-		nullIfEmpty(row.PublisherLogin), row.FinalizedAt, row.ReviewedCommit,
+	tag, err := tx.Exec(ctx, `
+UPDATE review_runs SET
+    normalization_attempt_id = $2,
+    normalization_outcome = $3,
+    normalization_classification = $4,
+    github_review_id = $5,
+    github_review_url = $6,
+    github_review_commit = $7,
+    publisher_login = $8,
+    finalized_at = $9
+ WHERE run_id = $1
+   AND (github_review_id IS NULL OR github_review_id IS NOT DISTINCT FROM $5)`,
+		run.RunID,
+		nullIfEmpty(run.NormalizationAttemptID), nullIfEmpty(run.NormalizationOutcome),
+		nullIfEmpty(run.NormalizationClassification),
+		run.GitHubReviewID, nullIfEmpty(run.GitHubReviewURL), nullIfEmpty(run.GitHubReviewCommit),
+		nullIfEmpty(run.PublisherLogin), run.FinalizedAt,
 	)
 	if err != nil {
-		return databaseError("provider review could not be updated", err)
+		return databaseError("review run could not be updated", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("provider review could not be updated")
+		return fmt.Errorf("review run could not be updated")
 	}
 	return nil
 }
 
-func selectProvider(ctx context.Context, tx pgx.Tx, runID, provider string) (ProviderRow, error) {
-	var row ProviderRow
+func selectRun(ctx context.Context, tx pgx.Tx, runID string) (RunRow, error) {
+	var row RunRow
 	var normID, normOutcome, normClass, url, commit, login *string
+	var finalized *time.Time
 	err := tx.QueryRow(ctx, `
-SELECT run_id, provider, provider_attempt_id, provider_outcome, provider_classification,
+SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
+       base_commit, head_commit, merge_base_commit, selected_providers, prepared_at,
+       run_manifest_path, run_manifest_size_bytes, run_manifest_sha256,
        normalization_attempt_id, normalization_outcome, normalization_classification,
-       reviewed_commit, github_review_id, github_review_url, github_review_commit,
-       publisher_login, finalized_at
-  FROM provider_reviews WHERE run_id = $1 AND provider = $2`,
-		runID, provider,
+       github_review_id, github_review_url, github_review_commit, publisher_login, finalized_at
+  FROM review_runs WHERE run_id = $1`, runID,
 	).Scan(
-		&row.RunID, &row.Provider, &row.ProviderAttemptID, &row.ProviderOutcome, &row.ProviderClassification,
-		&normID, &normOutcome, &normClass, &row.ReviewedCommit, &row.GitHubReviewID,
-		&url, &commit, &login, &row.FinalizedAt,
+		&row.RunID, &row.RepositoryOwner, &row.RepositoryName, &row.RepositoryID, &row.PullRequest,
+		&row.BaseCommit, &row.HeadCommit, &row.MergeBaseCommit, &row.SelectedProviders, &row.PreparedAt,
+		&row.RunManifestPath, &row.RunManifestSize, &row.RunManifestSHA256,
+		&normID, &normOutcome, &normClass, &row.GitHubReviewID, &url, &commit, &login, &finalized,
 	)
 	if err != nil {
-		return ProviderRow{}, fmt.Errorf("provider review could not be read")
+		return RunRow{}, fmt.Errorf("review run could not be read")
 	}
 	row.NormalizationAttemptID = deref(normID)
 	row.NormalizationOutcome = deref(normOutcome)
@@ -381,6 +377,9 @@ SELECT run_id, provider, provider_attempt_id, provider_outcome, provider_classif
 	row.GitHubReviewURL = deref(url)
 	row.GitHubReviewCommit = deref(commit)
 	row.PublisherLogin = deref(login)
+	if finalized != nil {
+		row.FinalizedAt = *finalized
+	}
 	return row, nil
 }
 
@@ -412,7 +411,7 @@ func sameRun(got, want RunRow) bool {
 
 func sameAttempt(got, want AttemptRow) bool {
 	if got.RunID != want.RunID ||
-		got.Provider != want.Provider ||
+		got.Scope != want.Scope ||
 		got.Stage != want.Stage ||
 		got.AttemptID != want.AttemptID ||
 		got.Outcome != want.Outcome ||

@@ -1,3 +1,9 @@
+-- Development schema is replaced, not migrated. The previous provider_reviews
+-- table and provider-local normalization columns exist in older local
+-- databases. Point MAR_DATABASE_URL at a fresh database in the existing
+-- PostgreSQL container before using this schema; do not delete the volume.
+-- CREATE TABLE IF NOT EXISTS will not reshape an old review_runs table.
+
 CREATE TABLE IF NOT EXISTS review_runs (
     run_id TEXT PRIMARY KEY CHECK (run_id ~ '^[a-z0-9]{16}$'),
     repository_owner TEXT NOT NULL CHECK (repository_owner <> ''),
@@ -14,26 +20,7 @@ CREATE TABLE IF NOT EXISTS review_runs (
     prepared_at TIMESTAMPTZ NOT NULL,
     run_manifest_path TEXT NOT NULL CHECK (run_manifest_path = 'run-manifest.json'),
     run_manifest_size_bytes BIGINT NOT NULL CHECK (run_manifest_size_bytes > 0),
-    run_manifest_sha256 TEXT NOT NULL CHECK (run_manifest_sha256 ~ '^[0-9a-f]{64}$')
-);
-
-CREATE TABLE IF NOT EXISTS provider_reviews (
-    run_id TEXT NOT NULL REFERENCES review_runs (run_id),
-    provider TEXT NOT NULL CHECK (provider IN ('codex', 'claude', 'antigravity', 'grok')),
-    provider_attempt_id TEXT NOT NULL CHECK (provider_attempt_id ~ '^[a-z0-9]{16}$'),
-    provider_outcome TEXT NOT NULL CHECK (provider_outcome IN ('success', 'failed')),
-    provider_classification TEXT NOT NULL CHECK (provider_classification IN (
-        'success',
-        'invalid_request',
-        'authentication_required',
-        'launch_failed',
-        'native_failed',
-        'invalid_output',
-        'credential_detected',
-        'timed_out',
-        'cancelled',
-        'artifact_transfer_failed'
-    )),
+    run_manifest_sha256 TEXT NOT NULL CHECK (run_manifest_sha256 ~ '^[0-9a-f]{64}$'),
     normalization_attempt_id TEXT CHECK (
         normalization_attempt_id IS NULL OR normalization_attempt_id ~ '^[a-z0-9]{16}$'
     ),
@@ -54,15 +41,13 @@ CREATE TABLE IF NOT EXISTS provider_reviews (
             'artifact_transfer_failed'
         )
     ),
-    reviewed_commit TEXT NOT NULL CHECK (reviewed_commit ~ '^[0-9a-f]{40}$'),
     github_review_id BIGINT CHECK (github_review_id IS NULL OR github_review_id > 0),
     github_review_url TEXT CHECK (github_review_url IS NULL OR github_review_url <> ''),
     github_review_commit TEXT CHECK (
         github_review_commit IS NULL OR github_review_commit ~ '^[0-9a-f]{40}$'
     ),
     publisher_login TEXT CHECK (publisher_login IS NULL OR publisher_login <> ''),
-    finalized_at TIMESTAMPTZ NOT NULL,
-    PRIMARY KEY (run_id, provider),
+    finalized_at TIMESTAMPTZ,
     CHECK (
         (github_review_id IS NULL)
         = (github_review_url IS NULL)
@@ -71,17 +56,13 @@ CREATE TABLE IF NOT EXISTS provider_reviews (
     ),
     CHECK (
         (
-            provider_outcome = 'failed'
-            AND provider_classification <> 'success'
-            AND normalization_attempt_id IS NULL
+            normalization_attempt_id IS NULL
             AND normalization_outcome IS NULL
             AND normalization_classification IS NULL
             AND github_review_id IS NULL
         )
         OR (
-            provider_outcome = 'success'
-            AND provider_classification = 'success'
-            AND normalization_attempt_id IS NOT NULL
+            normalization_attempt_id IS NOT NULL
             AND normalization_outcome IS NOT NULL
             AND normalization_classification IS NOT NULL
         )
@@ -100,17 +81,18 @@ CREATE TABLE IF NOT EXISTS provider_reviews (
             AND github_review_id IS NOT NULL
         )
     ),
-    CONSTRAINT provider_reviews_github_commit_matches_reviewed
-        CHECK (github_review_id IS NULL OR github_review_commit = reviewed_commit)
+    CONSTRAINT review_runs_github_commit_matches_head
+        CHECK (github_review_id IS NULL OR github_review_commit = head_commit),
+    CHECK (finalized_at IS NOT NULL OR github_review_id IS NULL)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS provider_reviews_github_review_id_uidx
-    ON provider_reviews (github_review_id)
+CREATE UNIQUE INDEX IF NOT EXISTS review_runs_github_review_id_uidx
+    ON review_runs (github_review_id)
     WHERE github_review_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS stage_attempts (
     run_id TEXT NOT NULL REFERENCES review_runs (run_id),
-    provider TEXT NOT NULL CHECK (provider IN ('codex', 'claude', 'antigravity', 'grok')),
+    scope TEXT NOT NULL CHECK (scope <> ''),
     stage TEXT NOT NULL CHECK (stage IN ('provider', 'normalization')),
     attempt_id TEXT NOT NULL CHECK (attempt_id ~ '^[a-z0-9]{16}$'),
     outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failed')),
@@ -147,8 +129,18 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
     discarded_output_reason TEXT CHECK (
         discarded_output_reason IS NULL OR discarded_output_reason = 'credential_detected'
     ),
-    PRIMARY KEY (run_id, provider, stage, attempt_id),
+    PRIMARY KEY (run_id, stage, attempt_id),
     CHECK (completed_at >= started_at),
+    CHECK (
+        (
+            stage = 'provider'
+            AND scope IN ('codex', 'claude', 'antigravity', 'grok')
+        )
+        OR (
+            stage = 'normalization'
+            AND scope = 'aggregate'
+        )
+    ),
     CHECK (
         (retained_output_path IS NULL)
         = (retained_output_size_bytes IS NULL)

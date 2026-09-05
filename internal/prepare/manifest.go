@@ -117,13 +117,83 @@ func listInputFiles(workDir string) ([]string, error) {
 	return names, nil
 }
 
+// ValidateStandaloneManifest checks schema, identity, required objects, and unique paths.
+func ValidateStandaloneManifest(got Manifest) error {
+	if got.SchemaVersion != runManifestSchema {
+		return fmt.Errorf("run manifest schema is invalid")
+	}
+	if !artifacts.ValidID(got.RunID) {
+		return fmt.Errorf("run manifest identity is invalid")
+	}
+	if err := validRepoSegment(got.Repository.Owner); err != nil || validRepoSegment(got.Repository.Name) != nil {
+		return fmt.Errorf("run manifest repository is invalid")
+	}
+	if got.Repository.ID < 1 {
+		return fmt.Errorf("run manifest repository is invalid")
+	}
+	if got.PullRequest < 1 {
+		return fmt.Errorf("run manifest pull request is invalid")
+	}
+	if !validCommit(got.BaseCommit) || !validCommit(got.HeadCommit) || !validCommit(got.MergeBaseCommit) {
+		return fmt.Errorf("run manifest commits are invalid")
+	}
+	if _, err := time.Parse(time.RFC3339, got.PreparedAt); err != nil {
+		return fmt.Errorf("run manifest timestamp is invalid")
+	}
+	if err := validSelectedProviders(got.SelectedProviders); err != nil {
+		return err
+	}
+	seen := map[string]Artifact{}
+	for _, art := range got.Artifacts {
+		if err := artifacts.ValidRelativePath(art.Path); err != nil {
+			return err
+		}
+		if _, dup := seen[art.Path]; dup {
+			return fmt.Errorf("run manifest lists duplicate artifact paths")
+		}
+		if art.SizeBytes < 0 || !artifacts.ValidSHA256(art.SHA256) {
+			return fmt.Errorf("run manifest artifact metadata is invalid")
+		}
+		seen[art.Path] = art
+	}
+	for _, required := range requiredInputObjects {
+		if _, ok := seen[required]; !ok {
+			return fmt.Errorf("run manifest is missing required input %s", required)
+		}
+	}
+	if len(got.Artifacts) == 0 {
+		return fmt.Errorf("prepared input does not list any artifacts")
+	}
+	return nil
+}
+
+func validSelectedProviders(providers []string) error {
+	if len(providers) == 0 {
+		return fmt.Errorf("run manifest providers are invalid")
+	}
+	seen := map[string]struct{}{}
+	for _, provider := range providers {
+		switch provider {
+		case "codex", "claude", "antigravity", "grok":
+		default:
+			return fmt.Errorf("run manifest providers are invalid")
+		}
+		if _, dup := seen[provider]; dup {
+			return fmt.Errorf("run manifest providers are invalid")
+		}
+		seen[provider] = struct{}{}
+	}
+	return nil
+}
+
 // MatchConsumedManifest checks identity, required objects, and unique safe paths
 // against the trusted prepared result.
 func MatchConsumedManifest(got Manifest, prepared Result) error {
+	if err := ValidateStandaloneManifest(got); err != nil {
+		return err
+	}
 	want := prepared.Manifest
 	switch {
-	case got.SchemaVersion != runManifestSchema:
-		return fmt.Errorf("run manifest schema is invalid")
 	case got.RunID != want.RunID:
 		return fmt.Errorf("run manifest identity is invalid")
 	case got.Repository.Owner != prepared.Owner || got.Repository.Name != prepared.Name:
@@ -138,21 +208,7 @@ func MatchConsumedManifest(got Manifest, prepared Result) error {
 	}
 	seen := map[string]Artifact{}
 	for _, art := range got.Artifacts {
-		if err := artifacts.ValidRelativePath(art.Path); err != nil {
-			return err
-		}
-		if _, dup := seen[art.Path]; dup {
-			return fmt.Errorf("run manifest lists duplicate artifact paths")
-		}
-		if art.SizeBytes < 0 || len(art.SHA256) != 64 {
-			return fmt.Errorf("run manifest artifact metadata is invalid")
-		}
 		seen[art.Path] = art
-	}
-	for _, required := range requiredInputObjects {
-		if _, ok := seen[required]; !ok {
-			return fmt.Errorf("run manifest is missing required input %s", required)
-		}
 	}
 	if len(want.Artifacts) == 0 {
 		return fmt.Errorf("prepared input does not list any artifacts")

@@ -1,53 +1,14 @@
 package reviewpr
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
-
-func gitRevParse(ctx context.Context, dir string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
-	cmd.Dir = dir
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_TERMINAL_PROMPT=0",
-	}
-	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-func checkoutIntegrity(ctx context.Context, dir, wantHead string) string {
-	head, err := gitRevParse(ctx, dir)
-	if err != nil || head != wantHead {
-		return "mutated"
-	}
-	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain", "--untracked-files=all", "--ignored")
-	cmd.Dir = dir
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_TERMINAL_PROMPT=0",
-	}
-	out, err := cmd.Output()
-	if err != nil || strings.TrimSpace(string(out)) != "" {
-		return "mutated"
-	}
-	return "clean"
-}
 
 func isAcceptableStatusClassification(class reviewer.Classification) bool {
 	switch class {

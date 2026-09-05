@@ -2,9 +2,10 @@ package manifests
 
 const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v1"
-	NormalizationAttemptSchema     = "normalization-attempt-manifest.v1"
+	NormalizationAttemptSchema     = "normalization-attempt-manifest.v2"
 	RunManifestSchema              = "run-manifest.v1"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
+	ScopeAggregate                 = "aggregate"
 )
 
 // ProviderAttempt is the provider-attempt completion marker.
@@ -49,12 +50,10 @@ type DiscardedObject struct {
 	Reason string `json:"reason"`
 }
 
-// NormalizationAttempt is the normalization-attempt completion marker.
+// NormalizationAttempt is the run-scoped normalization-attempt completion marker.
 type NormalizationAttempt struct {
 	SchemaVersion             string              `json:"schema_version"`
 	RunID                     string              `json:"run_id"`
-	Provider                  string              `json:"provider"`
-	ProviderAttemptID         string              `json:"provider_attempt_id"`
 	NormalizationAttemptID    string              `json:"normalization_attempt_id"`
 	Input                     *NormalizationInput `json:"input,omitempty"`
 	Model                     string              `json:"model"`
@@ -72,16 +71,26 @@ type NormalizationAttempt struct {
 	RelocatedInlineCount      *int                `json:"relocated_inline_count,omitempty"`
 	Instruction               *VersionedObject    `json:"instruction,omitempty"`
 	OutputSchema              *VersionedObject    `json:"output_schema,omitempty"`
+	ModelInput                *RetainedObject     `json:"model_input,omitempty"`
 	NormalizedOutput          *RetainedObject     `json:"normalized_output,omitempty"`
 	DiscardedNormalizedOutput *DiscardedObject    `json:"discarded_normalized_output,omitempty"`
 }
 
-// NormalizationInput binds a normalization attempt to immutable upstream objects.
+// NormalizationInput binds a run-scoped normalization attempt to immutable objects.
 type NormalizationInput struct {
-	RunManifest     LinkedObject `json:"run_manifest"`
-	ProviderAttempt LinkedObject `json:"provider_attempt"`
-	NativeOutput    LinkedObject `json:"native_output"`
-	Diff            LinkedObject `json:"diff"`
+	RunManifest LinkedObject                 `json:"run_manifest"`
+	Diff        LinkedObject                 `json:"diff"`
+	ModelInput  LinkedObject                 `json:"model_input"`
+	Providers   []NormalizationProviderInput `json:"providers"`
+}
+
+// NormalizationProviderInput names one committed provider attempt consumed by
+// aggregate normalization. Failed attempts have no native body.
+type NormalizationProviderInput struct {
+	Provider          string        `json:"provider"`
+	ProviderAttemptID string        `json:"provider_attempt_id"`
+	AttemptManifest   LinkedObject  `json:"attempt_manifest"`
+	NativeOutput      *LinkedObject `json:"native_output,omitempty"`
 }
 
 // LinkedObject is one immutable S3 object identity relative to the run prefix.

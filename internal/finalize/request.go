@@ -12,14 +12,19 @@ import (
 
 const maxManifestBytes = 1 << 20
 
-// Request names immutable run/provider/normalization identities without bodies.
+// Request names immutable run, provider, and normalization identities.
 type Request struct {
 	Bucket               string                    `json:"bucket"`
 	RunID                string                    `json:"run_id"`
-	Provider             string                    `json:"provider"`
 	RunManifest          manifests.ObjectIdentity  `json:"run_manifest"`
-	ProviderAttempt      manifests.ObjectIdentity  `json:"provider_attempt"`
+	ProviderAttempts     []ProviderAttemptRef      `json:"provider_attempts"`
 	NormalizationAttempt *manifests.ObjectIdentity `json:"normalization_attempt,omitempty"`
+}
+
+// ProviderAttemptRef names one committed provider completion manifest.
+type ProviderAttemptRef struct {
+	Provider string                   `json:"provider"`
+	Attempt  manifests.ObjectIdentity `json:"attempt"`
 }
 
 // EncodeRequest writes a retryable finalization request.
@@ -54,20 +59,32 @@ func ValidateRequest(req Request) error {
 	if !artifacts.ValidID(req.RunID) {
 		return fail("request", "run id is invalid")
 	}
-	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
-		return fail("request", "provider is invalid")
-	}
 	if err := validateIdentity(req.RunManifest, "run-manifest.json", maxManifestBytes); err != nil {
 		return fail("request", "run manifest identity is invalid")
 	}
-	if !validAttemptPath(req.ProviderAttempt.Path, "providers/"+req.Provider+"/review/") {
-		return fail("request", "provider attempt path is invalid")
+	if len(req.ProviderAttempts) < 1 {
+		return fail("request", "provider attempt list is invalid")
 	}
-	if err := validateIdentity(req.ProviderAttempt, req.ProviderAttempt.Path, maxManifestBytes); err != nil {
-		return fail("request", "provider attempt identity is invalid")
+	ids := make([]string, 0, len(req.ProviderAttempts))
+	seen := map[string]struct{}{}
+	for _, item := range req.ProviderAttempts {
+		if _, dup := seen[item.Provider]; dup {
+			return fail("request", "provider attempt list is invalid")
+		}
+		seen[item.Provider] = struct{}{}
+		ids = append(ids, item.Provider)
+		if !validProviderAttemptPath(item.Attempt.Path, item.Provider) {
+			return fail("request", "provider attempt path is invalid")
+		}
+		if err := validateIdentity(item.Attempt, item.Attempt.Path, maxManifestBytes); err != nil {
+			return fail("request", "provider attempt identity is invalid")
+		}
+	}
+	if _, err := reviewer.SelectIDs(ids); err != nil {
+		return fail("request", "provider is invalid")
 	}
 	if req.NormalizationAttempt != nil {
-		if !validAttemptPath(req.NormalizationAttempt.Path, "providers/"+req.Provider+"/normalization/") {
+		if !validNormalizationPath(req.NormalizationAttempt.Path) {
 			return fail("request", "normalization attempt path is invalid")
 		}
 		if err := validateIdentity(*req.NormalizationAttempt, req.NormalizationAttempt.Path, maxManifestBytes); err != nil {
@@ -87,7 +104,18 @@ func validateIdentity(id manifests.ObjectIdentity, wantPath string, maxSize int6
 	return nil
 }
 
-func validAttemptPath(path, prefix string) bool {
+func validProviderAttemptPath(path, provider string) bool {
+	prefix := "providers/" + provider + "/review/"
+	const suffix = "/manifest.json"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+		return false
+	}
+	attemptID := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
+	return artifacts.ValidID(attemptID)
+}
+
+func validNormalizationPath(path string) bool {
+	const prefix = "normalization/"
 	const suffix = "/manifest.json"
 	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
 		return false

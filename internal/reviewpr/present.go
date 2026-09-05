@@ -11,22 +11,20 @@ import (
 )
 
 func printPreviews(print func(string), agg Result) {
-	for _, attempt := range agg.Attempts {
-		if attempt.Preview == "" {
-			continue
-		}
-		print("")
-		print(attempt.Preview)
+	if agg.Preview == "" {
+		return
 	}
+	print("")
+	print(agg.Preview)
 }
 
-func renderPreview(runID, provider, head string, review normalize.Review) string {
-	rendered, err := finalize.Render(runID, provider, head, review)
+func renderPreview(runID, head string, review normalize.Review) string {
+	rendered, err := finalize.Render(runID, head, review)
 	if err != nil {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s review preview\n", provider)
+	fmt.Fprintf(&b, "multi-agent review preview\n")
 	fmt.Fprintf(&b, "event: %s\n", rendered.Event)
 	b.WriteString("overall:\n")
 	b.WriteString(strings.TrimRight(rendered.Body, "\n"))
@@ -52,60 +50,56 @@ func printSummary(print func(string), agg Result) {
 	print("local run directory: " + agg.RunDir)
 	var b strings.Builder
 	w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "provider\treview\treview-class\treview-attempt\tnormalize\tnormalize-class\tnormalize-attempt\tartifact\tgithub")
+	_, _ = fmt.Fprintln(w, "provider\treview\treview-class\treview-attempt\tartifact")
 	for _, attempt := range agg.Attempts {
-		normOutcome := "skipped"
-		normClass := ""
-		normAttempt := ""
-		if attempt.Normalization != nil {
-			normOutcome = attempt.Normalization.Manifest.Outcome
-			normClass = attempt.Normalization.Manifest.Classification
-			normAttempt = attempt.Normalization.AttemptID
-		}
-		artifact := reviewArtifact(attempt)
-		github := publicationSummary(attempt)
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
 			attempt.Provider,
 			attempt.Manifest.Outcome,
 			attempt.Manifest.Classification,
 			attempt.AttemptID,
-			normOutcome,
-			normClass,
-			normAttempt,
-			artifact,
-			github,
+			reviewArtifact(attempt),
 		)
 	}
 	_ = w.Flush()
 	for _, line := range strings.Split(strings.TrimRight(b.String(), "\n"), "\n") {
 		print(line)
 	}
+	normOutcome := "skipped"
+	normClass := ""
+	normAttempt := ""
+	if agg.Normalization != nil && !agg.Normalization.Skipped {
+		normOutcome = agg.Normalization.Manifest.Outcome
+		normClass = agg.Normalization.Manifest.Classification
+		normAttempt = agg.Normalization.AttemptID
+	}
+	print("normalize: " + normOutcome)
+	if normClass != "" {
+		print("normalize-class: " + normClass)
+	}
+	if normAttempt != "" {
+		print("normalize-attempt: " + normAttempt)
+	}
+	print("github: " + publicationSummary(agg))
 }
 
-func publicationSummary(attempt ProviderAttempt) string {
-	if attempt.FinalizerErr != nil {
+func publicationSummary(agg Result) string {
+	if agg.FinalizerErr != nil {
 		return "finalizer-failed"
 	}
-	if attempt.Finalization == nil {
+	if agg.Finalization == nil {
 		return ""
 	}
-	if attempt.Finalization.Publication != nil {
+	if agg.Finalization.Publication != nil {
 		status := "published"
-		if attempt.Finalization.Reused {
+		if agg.Finalization.Reused {
 			status = "reused"
 		}
-		return fmt.Sprintf("%s:%d", status, attempt.Finalization.Publication.ReviewID)
+		return fmt.Sprintf("%s:%d", status, agg.Finalization.Publication.ReviewID)
 	}
 	return "recorded"
 }
 
 func reviewArtifact(attempt ProviderAttempt) string {
-	if attempt.Normalization != nil && attempt.Normalization.Manifest.NormalizedOutput != nil {
-		return "normalized-output"
-	}
-	if attempt.Normalization != nil && attempt.Normalization.Manifest.DiscardedNormalizedOutput != nil {
-		return "discarded-normalized"
-	}
 	if attempt.Manifest.NativeOutput != nil {
 		return "native-output"
 	}

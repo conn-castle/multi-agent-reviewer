@@ -62,6 +62,13 @@ func attemptSectionPrefix(runID, provider, attemptID, section string) (string, e
 	return RunPrefix(runID) + "/providers/" + provider + "/" + section + "/" + attemptID, nil
 }
 
+func normalizationPrefix(runID, attemptID string) (string, error) {
+	if !ValidID(runID) || !ValidID(attemptID) {
+		return "", fmt.Errorf("attempt identity is invalid")
+	}
+	return RunPrefix(runID) + "/normalization/" + attemptID, nil
+}
+
 func joinArtifactKey(prefix, relative string) (string, error) {
 	if err := ValidRelativePath(relative); err != nil {
 		return "", err
@@ -87,14 +94,14 @@ func AttemptKey(runID, provider, attemptID, relative string) (string, error) {
 	return joinArtifactKey(prefix, relative)
 }
 
-// NormalizationPrefix is the S3 key prefix for one normalization attempt.
-func NormalizationPrefix(runID, provider, attemptID string) (string, error) {
-	return attemptSectionPrefix(runID, provider, attemptID, "normalization")
+// NormalizationPrefix is the S3 key prefix for the run-scoped normalization attempt.
+func NormalizationPrefix(runID, attemptID string) (string, error) {
+	return normalizationPrefix(runID, attemptID)
 }
 
-// NormalizationKey joins a normalization-attempt prefix with a validated relative path.
-func NormalizationKey(runID, provider, attemptID, relative string) (string, error) {
-	prefix, err := NormalizationPrefix(runID, provider, attemptID)
+// NormalizationKey joins a run-scoped normalization prefix with a relative path.
+func NormalizationKey(runID, attemptID, relative string) (string, error) {
+	prefix, err := NormalizationPrefix(runID, attemptID)
 	if err != nil {
 		return "", err
 	}

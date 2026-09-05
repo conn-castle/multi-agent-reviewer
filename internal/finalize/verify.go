@@ -18,7 +18,7 @@ import (
 
 type verified struct {
 	Run           prepare.Manifest
-	Provider      manifests.ProviderAttempt
+	Providers     []manifests.ProviderAttempt
 	Normalization *manifests.NormalizationAttempt
 	Review        *normalize.Review
 	Publishable   bool
@@ -36,37 +36,42 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if run.RunID != req.RunID {
 		return verified{}, fail("verify", "run manifest identity is invalid")
 	}
-	if !containsProvider(run.SelectedProviders, req.Provider) {
-		return verified{}, fail("verify", "provider is not part of the run")
-	}
-
-	providerRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, req.ProviderAttempt, maxManifestBytes)
-	if err != nil {
-		return verified{}, s3OrVerify(err, "provider attempt manifest could not be verified")
-	}
-	provider, err := manifests.DecodeProviderAttempt(providerRaw)
-	if err != nil {
-		return verified{}, fail("verify", err.Error())
-	}
-	if err := linkProvider(req, run, provider); err != nil {
+	if err := matchProviderOrder(run.SelectedProviders, req.ProviderAttempts); err != nil {
 		return verified{}, err
 	}
 
-	out := verified{
-		Run:      run,
-		Provider: provider,
-	}
-	if provider.Outcome == "failed" {
-		if req.NormalizationAttempt != nil {
-			return verified{}, fail("verify", "failed provider attempt cannot have a normalization manifest")
+	providers := make([]manifests.ProviderAttempt, 0, len(req.ProviderAttempts))
+	anySuccess := false
+	for _, ref := range req.ProviderAttempts {
+		providerRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, ref.Attempt, maxManifestBytes)
+		if err != nil {
+			return verified{}, fail("verify", "provider completion manifest is missing")
 		}
-		if err := attestRetained(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(req.Provider, provider.ProviderAttemptID)); err != nil {
+		provider, err := manifests.DecodeProviderAttempt(providerRaw)
+		if err != nil {
+			return verified{}, fail("verify", err.Error())
+		}
+		if err := linkProvider(req, run, ref, provider); err != nil {
 			return verified{}, err
+		}
+		if err := attestRetained(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID)); err != nil {
+			return verified{}, err
+		}
+		if provider.Outcome == "success" {
+			anySuccess = true
+		}
+		providers = append(providers, provider)
+	}
+
+	out := verified{Run: run, Providers: providers}
+	if !anySuccess {
+		if req.NormalizationAttempt != nil {
+			return verified{}, fail("verify", "failed provider attempts cannot have a normalization manifest")
 		}
 		return out, nil
 	}
 	if req.NormalizationAttempt == nil {
-		return verified{}, fail("verify", "successful provider attempt is missing a normalization manifest")
+		return verified{}, fail("verify", "successful provider attempts are missing a normalization manifest")
 	}
 
 	normRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, *req.NormalizationAttempt, maxManifestBytes)
@@ -77,18 +82,17 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if err != nil {
 		return verified{}, fail("verify", err.Error())
 	}
-	if err := linkNormalization(req, run, provider, req.ProviderAttempt, norm); err != nil {
+	if err := linkNormalization(req, run, providers, norm); err != nil {
 		return verified{}, err
 	}
 	out.Normalization = &norm
-
-	if err := attestRetained(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(req.Provider, provider.ProviderAttemptID)); err != nil {
+	if err := attestVersioned(ctx, store, req, norm.Instruction, manifests.NormalizationInstructionPath(norm.NormalizationAttemptID)); err != nil {
 		return verified{}, err
 	}
-	if err := attestVersioned(ctx, store, req, norm.Instruction, manifests.NormalizationInstructionPath(req.Provider, norm.NormalizationAttemptID)); err != nil {
+	if err := attestVersioned(ctx, store, req, norm.OutputSchema, manifests.NormalizationSchemaPath(norm.NormalizationAttemptID)); err != nil {
 		return verified{}, err
 	}
-	if err := attestVersioned(ctx, store, req, norm.OutputSchema, manifests.NormalizationSchemaPath(req.Provider, norm.NormalizationAttemptID)); err != nil {
+	if err := attestRetained(ctx, store, req, norm.ModelInput, manifests.NormalizationModelInputPath(norm.NormalizationAttemptID)); err != nil {
 		return verified{}, err
 	}
 	if norm.Outcome != "success" {
@@ -106,7 +110,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 		return verified{}, s3OrVerify(err, "reviewed diff could not be verified")
 	}
 	normalized, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
-		Path:      manifests.NormalizationOutputPath(req.Provider, norm.NormalizationAttemptID),
+		Path:      manifests.NormalizationOutputPath(norm.NormalizationAttemptID),
 		SizeBytes: norm.NormalizedOutput.SizeBytes,
 		SHA256:    norm.NormalizedOutput.SHA256,
 	}, normalize.OutputLimitBytes)
@@ -176,12 +180,24 @@ func decodeRunManifest(raw []byte) (prepare.Manifest, error) {
 	return run, nil
 }
 
-func linkProvider(req Request, run prepare.Manifest, provider manifests.ProviderAttempt) error {
-	if provider.RunID != req.RunID || provider.Provider != req.Provider {
+func matchProviderOrder(selected []string, refs []ProviderAttemptRef) error {
+	if len(selected) != len(refs) {
+		return fail("verify", "provider attempt list does not match the run")
+	}
+	for i, provider := range selected {
+		if refs[i].Provider != provider {
+			return fail("verify", "provider attempt list does not match the run")
+		}
+	}
+	return nil
+}
+
+func linkProvider(req Request, run prepare.Manifest, ref ProviderAttemptRef, provider manifests.ProviderAttempt) error {
+	if provider.RunID != req.RunID || provider.Provider != ref.Provider {
 		return fail("verify", "provider attempt does not match the finalization request")
 	}
-	wantPath := manifests.ProviderAttemptPath(req.Provider, provider.ProviderAttemptID)
-	if req.ProviderAttempt.Path != wantPath {
+	wantPath := manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID)
+	if ref.Attempt.Path != wantPath {
 		return fail("verify", "provider attempt path does not match the attempt identity")
 	}
 	if provider.Input.RunManifestPath != "run-manifest.json" ||
@@ -192,11 +208,11 @@ func linkProvider(req Request, run prepare.Manifest, provider manifests.Provider
 	return nil
 }
 
-func linkNormalization(req Request, run prepare.Manifest, provider manifests.ProviderAttempt, providerIdent manifests.ObjectIdentity, norm manifests.NormalizationAttempt) error {
-	if norm.RunID != req.RunID || norm.Provider != req.Provider || norm.ProviderAttemptID != provider.ProviderAttemptID {
-		return fail("verify", "normalization attempt does not match the provider attempt")
+func linkNormalization(req Request, run prepare.Manifest, providers []manifests.ProviderAttempt, norm manifests.NormalizationAttempt) error {
+	if norm.RunID != req.RunID {
+		return fail("verify", "normalization attempt does not match the run")
 	}
-	wantPath := manifests.NormalizationAttemptPath(req.Provider, norm.NormalizationAttemptID)
+	wantPath := manifests.NormalizationAttemptPath(norm.NormalizationAttemptID)
 	if req.NormalizationAttempt == nil || req.NormalizationAttempt.Path != wantPath {
 		return fail("verify", "normalization attempt path does not match the attempt identity")
 	}
@@ -211,20 +227,6 @@ func linkNormalization(req Request, run prepare.Manifest, provider manifests.Pro
 		norm.Input.RunManifest.SizeBytes != req.RunManifest.SizeBytes {
 		return fail("verify", "normalization attempt is not linked to the run manifest")
 	}
-	if norm.Input.ProviderAttempt.Path != providerIdent.Path ||
-		norm.Input.ProviderAttempt.SHA256 != providerIdent.SHA256 ||
-		norm.Input.ProviderAttempt.SizeBytes != providerIdent.SizeBytes {
-		return fail("verify", "normalization attempt is not linked to the provider attempt")
-	}
-	if provider.NativeOutput == nil {
-		return fail("verify", "normalization attempt is missing native output identity")
-	}
-	wantNative := manifests.ProviderOutputPath(req.Provider, provider.ProviderAttemptID)
-	if norm.Input.NativeOutput.Path != wantNative ||
-		norm.Input.NativeOutput.SHA256 != provider.NativeOutput.SHA256 ||
-		norm.Input.NativeOutput.SizeBytes != provider.NativeOutput.SizeBytes {
-		return fail("verify", "normalization attempt native output identity is invalid")
-	}
 	diff, err := runArtifact(run, "diff.patch")
 	if err != nil {
 		return err
@@ -233,6 +235,43 @@ func linkNormalization(req Request, run prepare.Manifest, provider manifests.Pro
 		norm.Input.Diff.SHA256 != diff.SHA256 ||
 		norm.Input.Diff.SizeBytes != diff.SizeBytes {
 		return fail("verify", "normalization attempt diff identity is invalid")
+	}
+	if len(norm.Input.Providers) != len(providers) || len(norm.Input.Providers) != len(req.ProviderAttempts) {
+		return fail("verify", "normalization attempt provider list does not match the run")
+	}
+	for i, item := range norm.Input.Providers {
+		provider := providers[i]
+		ref := req.ProviderAttempts[i]
+		if item.Provider != provider.Provider || item.ProviderAttemptID != provider.ProviderAttemptID {
+			return fail("verify", "normalization attempt provider list does not match the run")
+		}
+		if item.AttemptManifest.Path != ref.Attempt.Path ||
+			item.AttemptManifest.SHA256 != ref.Attempt.SHA256 ||
+			item.AttemptManifest.SizeBytes != ref.Attempt.SizeBytes {
+			return fail("verify", "normalization attempt is not linked to a provider attempt")
+		}
+		if provider.NativeOutput == nil {
+			if item.NativeOutput != nil {
+				return fail("verify", "normalization attempt native output identity is invalid")
+			}
+			continue
+		}
+		if item.NativeOutput == nil {
+			return fail("verify", "normalization attempt is missing native output identity")
+		}
+		wantNative := manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID)
+		if item.NativeOutput.Path != wantNative ||
+			item.NativeOutput.SHA256 != provider.NativeOutput.SHA256 ||
+			item.NativeOutput.SizeBytes != provider.NativeOutput.SizeBytes {
+			return fail("verify", "normalization attempt native output identity is invalid")
+		}
+	}
+	if norm.ModelInput != nil {
+		if norm.Input.ModelInput.Path != "model-input" ||
+			norm.Input.ModelInput.SHA256 != norm.ModelInput.SHA256 ||
+			norm.Input.ModelInput.SizeBytes != norm.ModelInput.SizeBytes {
+			return fail("verify", "normalization attempt model input identity is invalid")
+		}
 	}
 	return nil
 }
@@ -312,15 +351,6 @@ func getVerified(ctx context.Context, store artifacts.Store, bucket, runID strin
 		return err
 	}
 	return store.GetVerified(ctx, bucket, key, dest, ident.SizeBytes, ident.SHA256)
-}
-
-func containsProvider(providers []string, provider string) bool {
-	for _, item := range providers {
-		if item == provider {
-			return true
-		}
-	}
-	return false
 }
 
 func validCommit(value string) bool {
