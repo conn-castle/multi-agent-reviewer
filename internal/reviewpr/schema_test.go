@@ -199,6 +199,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		{name: "absolute inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"/etc/passwd","line":1,"side":"RIGHT"}],"file_comments":[]}`},
 		{name: "dotdot inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"../secret","line":1,"side":"RIGHT"}],"file_comments":[]}`},
 		{name: "dotdot segment inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"a/../b","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "nul file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"file\u0000.go","line":1,"side":"RIGHT"}]}`},
+		{name: "nul inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file\u0000.go","line":1,"side":"RIGHT"}],"file_comments":[]}`},
 	} {
 		if err := validateJSON(reviewSchema, []byte(invalidReview.raw)); err == nil {
 			t.Fatalf("normalized review schema accepted invalid review (%s)", invalidReview.name)
