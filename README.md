@@ -7,15 +7,14 @@ and xAI agents using the user's existing agent subscriptions. It brings those
 reviews into one workflow so developers get multiple perspectives without
 paying for a separate subscription to another review service.
 
-The current local increment prepares one real GitHub pull request into an
-immutable, checksummed S3 snapshot, runs the four native reviewers against
-identical verified copies of that input, then synthesizes one Codex
-normalization over every committed provider outcome and publishes at most one
-GitHub review. That loop still runs locally through `review-pr`. The same
-prepare, review, normalize, and finalize work can also be invoked as explicit
-Docker stages through `reviewer cloud-stage`. AWS infrastructure, Fargate, and
-EFS authentication are not implemented yet. The fixture-based `demo-native`
-command remains available as a cheap native-only diagnostic.
+The current increment prepares one real GitHub pull request into an immutable,
+checksummed S3 snapshot, runs the four native reviewers against identical
+verified copies of that input, then synthesizes one Codex normalization over
+every committed provider outcome and publishes at most one GitHub review. That
+loop runs locally through `review-pr` or on AWS through a manually started
+Step Functions execution. GitHub webhook ingress is not implemented. The
+fixture-based `demo-native` command remains available as a cheap native-only
+diagnostic.
 
 ## Product Principles
 
@@ -62,14 +61,11 @@ production model policy is a separate concern.
 ## Review a GitHub pull request
 
 From the repository root, with Docker Compose PostgreSQL, `gh` authentication,
-an AWS Region, and a pre-provisioned development S3 bucket. If Open reports a
-stale schema, create a fresh database in the existing container and point
-`MAR_DATABASE_URL` at it; do not delete the PostgreSQL volume.
+an AWS Region, and a pre-provisioned development S3 bucket:
 
 ```bash
 docker compose up -d --wait
-docker compose exec postgres psql -U mar -d postgres -c "CREATE DATABASE mar_aggregate;"
-export MAR_DATABASE_URL='postgres://mar:mar@127.0.0.1:5433/mar_aggregate?sslmode=disable'
+export MAR_DATABASE_URL='postgres://mar:mar@127.0.0.1:5433/mar?sslmode=disable'
 go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-bucket
 ```
 
@@ -81,9 +77,8 @@ run. It then prepares one credential-free snapshot, uploads it immutably to
 `runs/{run_id}/...` (writing `run-manifest.json` last), and gives every
 selected provider its own verified S3 download of that same input. After every
 provider finishes, one Codex normalization synthesizes a single review from
-the available native results against the exact reviewed diff. Requested
-inline locations are preserved; unsupported locations fail publication
-explicitly. One trusted finalizer then
+the available native results against the exact reviewed diff; invalid inline
+locations are moved into the overall body. One trusted finalizer then
 revalidates S3 evidence, records the run and every attempt in PostgreSQL, and
 publishes at most one GitHub review against the reviewed head. Use
 `--providers codex,grok` to run a subset. Do not use a pull request in this
@@ -105,39 +100,57 @@ without rerunning a model:
 go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/finalize.json
 ```
 
-Rebuild provider images from this tree before the live demo. The normalizer
-CLI now takes `--input` for the composed model input; images built against
-`--native`/`--diff` will fail.
+## Hosted AWS review
 
-## Container stage runtime
-
-`reviewer cloud-stage prepare|review|normalize|finalize` is the production
-container entrypoint. Each invocation reads one JSON document from
-`MAR_CLOUD_REQUEST`, talks to real S3 as the trusted parent, and writes a
-one-line JSON outcome. Prepare and finalize mint a tightly scoped GitHub App
-installation token. Review and normalize copy mounted subscription auth into a
-task-owned directory and start native children as uid `65532`; original host
-credential files are not chmod'd or chown'd. Native children do not receive
-AWS, GitHub, or database credentials.
-
-Reviewers and the normalizer use native YOLO permissions inside their
-containers. Container isolation and validation remain enforced; there is no
-Agent Layer runtime dependency or per-command approval allowlist.
-
-Build the trusted image plus the provider images you will run:
+Infrastructure lives in `infrastructure/` as a direct TypeScript CDK app. From
+that directory, with AWS profile `multi-agent-reviewer-dev-sso` in account
+`333344445555` and Region `us-east-1`:
 
 ```bash
-docker build --target trusted -t multi-agent-reviewer-trusted:pr2 -f docker/Dockerfile .
-docker build --target codex -t multi-agent-reviewer-codex:pr2 -f docker/Dockerfile .
-docker build --target grok -t multi-agent-reviewer-grok:pr2 -f docker/Dockerfile .
+npx cdk synth
+npx cdk diff
+npx cdk deploy
 ```
 
-Pass AWS credentials only to the trusted parent. Mount existing `.codex` or
-`.grok-config` directories read-only at `/auth`. Finalize also needs
-`MAR_DATABASE_URL` pointing at a fresh local database; do not delete the
-existing PostgreSQL volume. Explicit Docker stage commands are not evidence of
-Fargate or EFS authentication. See [container stages](docs/container-stages.md)
-for request fields, credentials, required container privileges, and invocation.
+The retained artifact bucket is intentionally external to the disposable
+application stack. It must have versioning, S3-managed encryption, and all
+Block Public Access settings enabled. This stack is the sole CloudFormation
+owner of that bucket policy and replaces the complete document on deploy, so
+any extra statements must live in the stack resource. The deny uses
+`Principal: "*"`, which also prevents IAM administrators from deleting objects.
+
+Use AWS SSO device authorization, not a localhost callback. After deploy, seed
+or refresh hosted subscription state (Claude setup token on stdin; Codex,
+Antigravity, and Grok use native device/browser login against isolated EFS):
+
+```bash
+go run ./cmd/reviewer hosted-auth --provider claude < setup-token.txt
+go run ./cmd/reviewer hosted-auth --provider codex
+```
+
+Start one hosted review. The command mints the run and attempt IDs, refuses if
+another hosted execution or authentication task is already running, prints the
+future webhook request contract, and starts the state machine:
+
+```bash
+go run ./cmd/reviewer hosted-start --repo owner/name --pr 123
+```
+
+Prove Map concurrency and sibling isolation without subscription spend or
+GitHub writes. The default fixture succeeds and includes one committed
+provider-model failure. Use `--expect-finalizer-failure` only to prove
+finalizer-failure aggregation; that mode treats the failed execution as
+success after verifying the failure state and cause:
+
+```bash
+go run ./cmd/reviewer hosted-fixture
+go run ./cmd/reviewer hosted-fixture --expect-finalizer-failure
+```
+
+Hosted native processes run as UID 65532 with a closed environment. Fargate
+still exposes the task credential endpoint at `169.254.170.2`; that residual
+risk is documented in the architecture. Application compute scales to zero:
+there is no ECS service, NAT gateway, or load balancer.
 
 ## Native fixture demo
 

@@ -16,12 +16,12 @@ prescribing architecture or future structure.
 ## Implemented application
 
 - [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`,
-  `demo-native`, `cloud-stage`, and the in-container `review` and `normalize`
-  subcommands
+  `demo-native`, hosted start/auth/fixture, `cloud-stage`, and the in-container
+  `review` and `normalize` subcommands
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
 - [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
-  adapter, aggregate composition, and JSON contract validation
+  adapter, JSON contract validation, and diff location checks
 - [`internal/prepare/`](internal/prepare/) — trusted GitHub PR snapshot
   preparation, checkout sanitization, and archive packing
 - [`internal/artifacts/`](internal/artifacts/) — immutable S3 upload and
@@ -29,11 +29,17 @@ prescribing architecture or future structure.
 - [`internal/reviewpr/`](internal/reviewpr/) — `review-pr` orchestration,
   review preview, and run-scoped finalization
 - [`internal/stage/`](internal/stage/) — shared immutable S3 consume/commit
-  logic for provider and aggregate normalization attempts
-- [`internal/cloudstage/`](internal/cloudstage/) — production prepare, review,
-  normalize, and finalize container entrypoints
+  logic for provider and normalization attempts
+- [`internal/cloudstage/`](internal/cloudstage/) — hosted prepare, review,
+  normalize, finalize, auth, and fixture stage hosts
+- [`internal/hosted/`](internal/hosted/) — manual start, overlapping-execution
+  guard, auth CLI, and fixture starter
 - [`internal/githubapp/`](internal/githubapp/) — GitHub App JWT and
-  installation-token minting used by prepare and finalize
+  installation-token minting
+- [`internal/authhandoff/`](internal/authhandoff/) — attempt-scoped SSM
+  checkpoint/response transport for hosted native login
+- [`infrastructure/`](infrastructure/) — TypeScript CDK app, template tests,
+  and Standard Step Functions definition
 - [`internal/finalize/`](internal/finalize/) — trusted S3 revalidation,
   PostgreSQL recording, and GitHub publication
 - [`internal/postgres/`](internal/postgres/) — embedded SQL schema, pool, and
@@ -50,8 +56,7 @@ prescribing architecture or future structure.
   orchestration, manifests, and presentation
 - [`schemas/`](schemas/) — language-neutral run, provider-attempt, normalized
   review, and aggregate normalization-attempt manifest contracts
-- [`docker/Dockerfile`](docker/Dockerfile) — trusted stage image and
-  provider-specific native CLI images
+- [`docker/Dockerfile`](docker/Dockerfile) — provider-specific native CLI images
 - [`docker/antigravity-project-secret.py`](docker/antigravity-project-secret.py)
   — host-side projection of the existing Antigravity Secret Service item
 - [`fixtures/`](fixtures/) — checked-in base/head trees and reviewer-visible PR

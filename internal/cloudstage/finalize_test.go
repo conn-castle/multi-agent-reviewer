@@ -179,6 +179,25 @@ func TestRequestFromExactKeysRequiresCommittedNormalizationWhenAProviderSucceede
 	}
 }
 
+func TestSkipPublisherUsesReservedReviewIDs(t *testing.T) {
+	pub := skipPublisher{runID: "abcdefghijklmnop"}
+	first, err := pub.Create(context.Background(), "acme", "widget", 1, finalize.ReviewRequest{CommitID: stringsRepeat("b", 40)})
+	if err != nil || first == nil {
+		t.Fatalf("create err=%v pub=%v", err, first)
+	}
+	if first.ReviewID <= fixtureReviewIDBase {
+		t.Fatalf("review id %d is not in the reserved fixture range", first.ReviewID)
+	}
+	again, err := pub.Create(context.Background(), "acme", "widget", 1, finalize.ReviewRequest{CommitID: stringsRepeat("b", 40)})
+	if err != nil || again == nil || again.ReviewID != first.ReviewID {
+		t.Fatalf("deterministic id first=%d again=%d err=%v", first.ReviewID, again.ReviewID, err)
+	}
+	found, err := pub.FindMarker(context.Background(), "acme", "widget", 1, "marker")
+	if err != nil || found != nil {
+		t.Fatalf("unpublished fixture marker found=%v err=%v", found, err)
+	}
+}
+
 func TestPublicationPublisherSkipsMintWhenEveryProviderFailed(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	store, run, req := failedProviderFinalize(t)

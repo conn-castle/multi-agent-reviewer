@@ -2,14 +2,12 @@
 
 Status: Milestone 1 architecture agreed. The logical structure,
 review context, artifact strategy, terminal state, local runtime, database,
-normalization, GitHub publication, infrastructure definition, and likely AWS
-compute target are selected. Deferred product behavior remains to be designed
-when scheduled. Local implementation currently covers trusted preparation, S3
-handoff, the four native reviewers, one run-scoped Codex normalization, one
-trusted finalization, local Compose PostgreSQL, one GitHub review, and
-explicit Docker stage entrypoints for prepare, review, normalize, and
-finalize. CDK, Fargate, EFS authentication, and hosted starter/fixture paths
-remain unimplemented.
+normalization, GitHub publication, infrastructure definition, and AWS compute
+target are selected. Deferred product behavior remains to be designed when
+scheduled. The repository currently delivers the local review loop and a
+manually triggered AWS-hosted vertical: TypeScript CDK, Fargate stage tasks,
+one Standard Step Functions Map, Aurora Serverless v2, EFS provider auth, and
+CLI start/auth/fixture paths. GitHub webhook ingress remains out of scope.
 
 ## Goals
 
@@ -37,10 +35,9 @@ PR -> trusted preparer -> immutable checkout + diff in S3
 ```
 
 The orchestrator starts independent provider reviews, waits for all of them,
-then runs one run-scoped Codex normalization and one trusted finalizer. Local
-development uses a small workflow driver against those stage contracts. A
-Standard Step Functions execution remains the selected AWS orchestrator; it is
-not implemented in this increment.
+then runs one run-scoped Codex normalization and one trusted finalizer. In AWS,
+a Standard Step Functions execution is the runtime orchestrator. Local
+development uses a small workflow driver against the same stage contracts.
 
 ## Components
 
@@ -89,11 +86,13 @@ structure only where deterministic validation or another concrete consumer
 requires them; do not build an elaborate context model merely to help an agent
 read the information.
 
-Provider tasks receive only short-lived, object-specific access needed to read
-the prepared input and write their own attempt objects. They do not receive
-a reusable GitHub credential, database authority, or general-purpose AWS
-storage authority. The transport for these narrow object capabilities must keep
-them out of the native agent's environment and logs.
+Provider task roles receive read access only to prepared run-manifest,
+checkout, diff, and context object classes across the protected artifact
+namespace, plus create-only access to their own provider output prefix. The
+aggregate normalizer can read run manifests, diffs, and provider-attempt
+objects, but not checkouts or context objects. Native agent processes do not
+receive the task-role credential endpoint URI. Provider tasks do not receive a
+reusable GitHub credential, database authority, or S3 delete authority.
 
 The initial workflow prepares only the reviewed repository. Allowing users to
 configure additional authorized repository checkouts is a backlog feature.
@@ -219,24 +218,15 @@ that cannot support a responsible decision.
 The normalizer host applies the same credential-detection rule as the provider
 host. A detected credential makes the normalization attempt terminally failed;
 the output body is never persisted, previewed, or published. Trusted code also
-validates the JSON contract without checking whether comment locations appear
-in diff hunks. File, line, side, and body are passed unchanged to GitHub; comments
-are never moved into the overall review or retargeted. GitHub rejection is an
-explicit publication failure, not a rewritten review. The finalizer verifies
-artifact integrity and the stored JSON contract before publication. Milestone 1
-discards credential-rejected bodies instead of redacting or quarantining them:
-credential disclosure should be exceptional, and fail-closed discard
+validates the JSON contract and every inline location against the exact
+reviewed diff. Invalid locations are moved into the overall Markdown with their
+original path, line, side, and body; they are not dropped and do not fail the
+attempt. The finalizer revalidates the stored canonical result before
+publication and refuses to publish a result that no longer matches the reviewed
+diff. Milestone 1 discards rejected bodies instead of redacting or quarantining
+them: credential disclosure should be exceptional, and fail-closed discard
 keeps the safety boundary deterministic. Recorded failure rates can justify a
 more complex recovery path later.
-
-Current limitation: the REST publisher can reject line-specific findings outside
-the PR diff (observed HTTP 422: `Line could not be resolved`). Such rejection
-fails publication explicitly; it does not move or drop the finding. The next
-publication increment will support explicit file-level threads with exact-commit
-line permalinks alongside supported inline comments, within one review. This
-requires draft-review assembly and retry-safe submission; it is separate from
-the container-stage runtime increment. The removed diff-location parser and
-automatic relocation are not part of that planned design.
 
 Normalization runs outside the provider runners. A normalizer needs the labeled
 composed model input, mechanical diff metadata, and the output schema. It does
@@ -269,16 +259,15 @@ manifest is missing, normalization exits nonzero without committing an attempt.
 ### Finalizer and publisher
 
 The finalizer/publisher is trusted, deterministic application code invoked once
-per run after the provider Map and the one normalization task. Locally it runs
-in the review-pr driver. The selected AWS shape is a short-lived Fargate task.
-It:
+per run after the provider Map and the one normalization task. In AWS it runs
+as a short-lived Fargate task. It:
 
 - records the run, every provider attempt, and the optional normalization
   attempt in one PostgreSQL transaction;
-- revalidates the stored canonical schema and scans for credentials before any
-  GitHub write;
+- revalidates the stored canonical schema, inline locations, and credential
+  scan before any GitHub write;
 - creates at most one GitHub review against the exact reviewed head commit
-  containing the overall body, specified inline comments, and normalized review
+  containing the overall body, valid inline comments, and normalized review
   event with sequential retry deduplication, even if the pull request has
   since advanced; and
 - records returned GitHub identities and publication outcomes.
@@ -289,10 +278,12 @@ provider failed. A committed normalization failure is a recorded run outcome
 with no GitHub publication. Finalizer failure is the only workflow-level
 failure after the provider Map.
 
-The normalizer host validates the JSON contract. The finalizer verifies the
-stored result without interpreting or changing comment locations. The publisher
-submits the normalized `APPROVE`, `REQUEST_CHANGES`, or `COMMENT` event. GitHub
-repository permissions, rulesets, and branch protection determine its effect on
+Location validation and relocation of unplaceable inline comments happen in the
+normalizer host. The finalizer does not reinterpret the model output; it
+rechecks the stored canonical result and refuses publication if that result is
+no longer valid for the reviewed diff. The publisher submits the normalized
+`APPROVE`, `REQUEST_CHANGES`, or `COMMENT` event. GitHub repository
+permissions, rulesets, and branch protection determine its effect on
 mergeability; this product does not calculate mergeability or combine provider
 verdicts into repository policy.
 
@@ -422,19 +413,21 @@ manifest last so it is also the completion marker for run input.
 Every attempt prefix is immutable. Producers use conditional object creation,
 have no delete permission, and write `manifest.json` last. The externally
 retained development bucket has versioning, S3-managed encryption, and all four
-Block Public Access settings enabled. Object and object-version deletion must
-remain denied. The manifest is the completion marker and contains the attempt
-outcome, safe tool and execution metadata, and the size and SHA-256 digest of
-each produced object. Exit status zero without a valid manifest is a failed
-attempt. Conversely, a finalizer can retain and classify a complete, verified
-artifact even if a later surrounding task reports failure.
+Block Public Access settings enabled; the CDK-owned bucket policy denies object
+and object-version deletion. The manifest is the completion marker and contains
+the attempt outcome, safe tool and execution metadata, and the size and SHA-256
+digest of each produced object. Exit status zero without a valid manifest is a
+failed attempt. Conversely, a finalizer can retain and classify a complete,
+verified artifact even if the surrounding ECS task later reports failure.
 
 The artifact-transfer boundary attempts to upload available output and a
 failure manifest after normal failure or termination. Locally, this is the
-driver; the hosted mechanism remains an explicit AWS research gate. Forced
-termination can prevent completion of local artifacts, so the architecture does
-not promise recoverable partial output after an uncatchable kill. Missing
-output remains an explicit recorded outcome.
+driver. Hosted provider and normalizer tasks use the same Go stage host and
+immutable S3 contract: the host downloads verified input, invokes the native
+process, and writes the attempt manifest last. Forced termination can prevent
+completion of artifacts, so the architecture does not promise recoverable
+partial output after an uncatchable kill. Missing output remains an explicit
+recorded outcome.
 
 ### Minimal relational model
 
@@ -471,20 +464,21 @@ publication identity.
 
 On every publishable invocation, the finalizer:
 
-1. validates the immutable S3 manifests, objects, sizes, checksums, and schema;
-2. returns successfully without a GitHub write when PostgreSQL already records a
+1. validates the immutable S3 manifests, objects, sizes, checksums, schema, and
+   review locations;
+2. returns successfully without a GitHub write when Aurora already records a
    GitHub review ID for the run;
 3. paginates GitHub's raw review bodies, restricted to the configured publisher
    identity, looking for a deterministic hidden run marker;
 4. reuses the matching review or creates one review against the reviewed commit
    when no marker exists; and
 5. records the run, every attempt, run-scoped normalization outcome, and GitHub
-   identity in one PostgreSQL transaction.
+   identity in one Aurora transaction.
 
 Provider or normalizer failures skip GitHub and are recorded directly in one
-PostgreSQL transaction. A crash after GitHub accepts a review but before the
-database commits is recovered by the next sequential retry, which finds the
-marker and records the existing review. If the pull request advances during review, GitHub
+Aurora transaction. A crash after GitHub accepts a review but before Aurora
+commits is recovered by the next sequential retry, which finds the marker and
+records the existing review. If the pull request advances during review, GitHub
 retains the review against its original commit and may display affected inline
 comments as outdated. Publishing against the reviewed commit preserves useful
 subscription-funded work and follows GitHub's normal commit-specific review
@@ -524,25 +518,28 @@ do not receive database access.
 
 ## Local-First Boundary
 
-Docker Compose defines the local PostgreSQL instance. A thin local driver
-starts provider reviews concurrently against credential-free containers, waits
-for all of them, then normalizes once and finalizes once.
+Docker Compose defines the local PostgreSQL instance, stage images, environment
+configuration, networks, and durable provider-authentication volumes. A thin
+local driver invokes the same one-shot preparer, provider, normalizer, and
+finalizer containers that will run as Fargate tasks. It starts provider reviews
+concurrently, waits for all of them, then normalizes once and finalizes once.
 
 The local driver reports provider and normalizer failures explicitly but treats
-them as recorded product outcomes when trusted finalization succeeds. It fails
-when preparation, orchestration, or trusted finalization fails.
+them as recorded product outcomes when trusted finalization succeeds, matching
+the AWS state machine. It fails when preparation, orchestration, or trusted
+finalization fails.
 
 The driver owns local process orchestration and the mechanical S3 transfer
 around provider and normalizer containers. It downloads verified immutable
 inputs into provider-private directories and uploads the completed local
 artifacts those credential-free containers produce. Trusted host code validates
-normalized JSON and scans for credentials;
+normalized JSON, relocates invalid inline locations, and scans for credentials;
 it does not interpret native review prose, reproduce Step Functions execution
 history, persist a second workflow state model, introduce a queue or
 always-running coordinator, or grow into a general workflow engine. Containers
-use the same versioned request, artifact, and exit contracts. The local driver
-is a thin environment-specific translation of that one application workflow.
-The selected AWS translation is Step Functions; it is not implemented here.
+use the same versioned request, artifact, and exit contracts in both
+environments. The local driver and Step Functions are thin environment-specific
+translations of that one application workflow.
 
 Artifact storage is the deliberate non-local dependency: development uses real
 Amazon S3 rather than a filesystem adapter or third-party S3 emulator. This
@@ -581,23 +578,10 @@ driver transfers immutable inputs and completed outputs for provider and
 normalizer containers; those containers receive no AWS identity. A native model
 process never receives the trusted host's GitHub credential.
 
-Review agents and the Codex normalizer run with native YOLO permissions:
-Codex uses `approval_policy=never` and `sandbox_mode=danger-full-access`;
-Claude and Antigravity use `--dangerously-skip-permissions`; Grok uses
-`--permission-mode bypassPermissions --always-approve`. No command-specific
-approval allowlist or nested native sandbox is imposed. Agent Layer's launch
-code is a reference for these flags, not a runtime dependency.
-
-The container remains the enforced security boundary: no Docker socket or host
-workspace mount, restricted credentials, an unprivileged native child and
-read-only task inputs for stage execution. The local driver mounts the disposable
-checkout read-only and retains checkout mutation checks. Run the local driver
-as a non-root user: its containers inherit the invoking UID, and Claude refuses
-YOLO execution as root. Container stages explicitly drop native children to
-UID 65532. YOLO removes interactive tool approvals;
-it does not grant host access or remove checkout-integrity/output validation.
-Provider authentication is necessarily visible to that provider's child and
-must not be confused with the separate trusted AWS/GitHub/database credentials.
+Grok runs headlessly with `--permission-mode bypassPermissions` and
+`--always-approve`, matching the other reviewers' native YOLO policy. The
+container remains the outer filesystem and process sandbox; Grok is not a
+`dontAsk` allowlist exception.
 
 Trusted preparation and publication initially use a developer-supplied GitHub
 credential with only the repository permissions required by those stages. It
@@ -711,13 +695,50 @@ hosted 1-vCPU, 2-GiB task envelope, adjusted for Claude's current published
 | Codex normalizer (provisional) | 0.5 | 2 GiB | 20 GiB |
 | Trusted finalizer/publisher | 0.25 | 0.5 GiB | 20 GiB |
 
-These are starting allocations, not asserted minimum requirements. The
-provisional normalizer envelope matches the Codex starting allocation while
-allowing less CPU for its narrower task. Capture peak CPU, memory, and disk use
-during representative reviews, then right-size each attempt from evidence.
-Start with Linux x86-64 because every old hosted image used it and provider
-binary support is already known. Reconsider ARM per task after its exact
-provider image is supported and qualified.
+These are starting allocations, not asserted minimum requirements. Fargate's
+default ephemeral volume is 20 GiB; CDK does not set a custom size because AWS
+only accepts explicit values from 21 GiB. The provisional normalizer envelope
+matches the Codex starting allocation while allowing less CPU for its narrower
+task. Capture peak CPU, memory, and disk use during representative reviews,
+then right-size each attempt from evidence. Start with Linux x86-64 because
+every old hosted image used it and provider binary support is already known.
+Reconsider ARM per task after its exact provider image is supported and
+qualified.
+
+Hosted provider and normalizer tasks run the Go stage host as root and the
+native process as UID/GID 65532 through `SysProcAttr.Credential`. After S3
+materialization, the host applies an explicit ownership/mode boundary: reviewed
+checkout, context, native output, diff, and schema trees stay root-owned and
+are made readable but not writable (files `0444`, directories `0555`), including
+nested paths, while escaping symlinks fail closed. Output, home, and work
+directories are child-owned and writable. The child environment is closed and
+does not receive AWS credential variables, GitHub authority, or database
+connectivity. Fargate still exposes the task credential endpoint at
+`169.254.170.2`; without the randomized relative URI the child cannot address
+it, but Fargate offers no in-task packet-filter boundary. This residual risk is
+accepted. `SYS_PTRACE` is never added. Hosted tasks drop exactly
+`AUDIT_WRITE`, `MKNOD`, `NET_BIND_SERVICE`, `NET_RAW`, and `SETFCAP` — the
+default capabilities not required for root directory handoff and child
+signaling — keep `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`,
+`SETGID`, `SETPCAP`, `SETUID`, and `SYS_CHROOT`, use a read-only root
+filesystem with task-local writable mounts, and differ from local Docker
+`no-new-privileges` hardening rather than asserting an equivalent boundary.
+The normalized-review schema is copied into the shared runtime image at
+`/opt/mar/schemas` so the Codex normalizer image has it; it is not trusted-image
+only. `infrastructure/go.mod` is a nested module so `go test ./...` from the
+repository root does not compile AWS CDK Go samples under
+`infrastructure/node_modules`.
+
+Hosted authentication tasks mount provider EFS access points directly at
+`/auth` so login writes persist. Review and normalization tasks copy that
+state from `/auth` into task-local `/work/runtime/auth`; token refreshes in
+those disposable copies are not persisted back to EFS. Claude receives only
+`CLAUDE_CODE_OAUTH_TOKEN` from execution-role secret injection. Manual
+authentication takes a provider-local NFSv4 advisory lock on the EFS home.
+The manual auth command refuses to start while a hosted review is running, and
+the review command refuses to start while an auth task is running. The shared
+lock also protects the credential directory if two manual auth commands race;
+broader automated admission control remains deferred with webhook ingress.
 
 ### Persistent provider authentication
 
@@ -748,12 +769,22 @@ The trusted preparer uses temporary outbound access to GitHub and S3, then
 terminates before any provider task begins.
 
 Each native provider review and normalization has a 30-minute hard limit,
-enforced by the runner host in this increment. The later graceful-finalization
-feature will attempt a provider-specific finalization request at 25 minutes
-without changing that hard deadline. AWS task-stop grace is only an
-infrastructure backstop and does not implement either application behavior.
-The 25-minute request is deferred and must be proven against each provider's
-native session behavior.
+enforced by the hosted Go stage using `reviewer.DefaultTimeout` and
+`normalize.DefaultTimeout`. The Step Functions ECS task timeout of 45 minutes
+includes Fargate provisioning and image-pull headroom and is only an
+infrastructure backstop. ECS allows 120 seconds after task stop begins, while
+terminal attempt-manifest salvage uses a bounded 30-second background upload
+context after the application deadline. The later
+graceful-finalization feature will attempt a provider-specific finalization
+request at 25 minutes without changing the hard deadline. AWS task-stop grace
+does not implement either application behavior. Prepare, provider, and
+normalizer ECS tasks retry only pre-start `ECS.AmazonECSException`,
+`ECS.ServerException`, and `AmazonECS.Unknown` failures; they do not retry
+`States.TaskFailed`. The finalizer may retry deterministic task failure. The
+enclosing Standard workflow
+has a three-hour ceiling so its worst-case state and retry budgets remain inside
+the orchestration deadline. The 25-minute request is deferred and must be proven
+against each provider's native session behavior.
 
 ## Trust and Data Boundaries
 
@@ -790,7 +821,7 @@ provided by output scanning.
 Keeping GitHub write credentials outside model-influenced execution does prevent
 prompt injection from directly turning those credentials into arbitrary GitHub
 API access. The publisher further constrains writes to the configured repository
-and pull request, reviewed head, supported output types, and
+and pull request, reviewed head, supported output types and locations, and
 bounded content.
 
 ## Selected Normalization Boundary
@@ -799,7 +830,7 @@ The selected structure is:
 
 - provider runner container: native review only;
 - isolated normalizer execution: model-assisted conversion to the common
-  schema, with trusted host validation that preserves comment locations; and
+  schema, with trusted host validation and relocation of invalid locations; and
 - trusted finalizer/publisher task: deterministic database ingestion,
   revalidation, and GitHub publication.
 
@@ -837,25 +868,25 @@ not a source of truth for this repository.
 ## First Implementation Milestone
 
 The repository currently delivers trusted GitHub pull-request preparation, S3
-artifact handoff, the four isolated provider adapters, one run-scoped Codex
-normalization, one trusted finalization, local Compose PostgreSQL, and one
-GitHub review. `review-pr` prepares one exact credential-free snapshot, stores
-it immutably in a development S3 bucket, runs selected provider containers
-against independently verified copies of that input, waits for every provider,
-synthesizes one review, records the run in PostgreSQL, and publishes at most
-one GitHub review. `reviewer cloud-stage` exposes the same prepare, review,
-normalize, and finalize contracts as explicit Docker entrypoints with GitHub
-App token minting and unprivileged native children. Docker stage evidence does
-not prove Fargate or EFS authentication. The fixture-based `demo-native`
-command remains as a cheap native-only diagnostic. AWS infrastructure
-definition is not implemented in this increment; it remains part of the
-milestone target below.
+artifact handoff, the four isolated provider adapters, Codex normalization,
+trusted finalization, local Compose PostgreSQL, GitHub publication, and a
+manually triggered AWS-hosted vertical. `review-pr` remains the local driver.
+`hosted-start` starts one Standard Step Functions execution against the same
+stage contracts. `hosted-auth` seeds or refreshes one provider's hosted
+subscription state. `hosted-fixture` uses separate lightweight trusted task
+definitions without provider or GitHub credential injection, and runs a
+credential-free Map and sibling-isolation smoke path without subscription spend
+or GitHub writes; the default fixture succeeds and includes one committed
+provider failure.
+`--expect-finalizer-failure` is the explicit proof of finalizer-failure
+aggregation. The fixture-based `demo-native` command remains as a cheap
+native-only diagnostic.
+Webhook ingress, Check Run UX, and a management UI are not implemented.
 
-When complete, the first milestone targets the entire local product loop with
-all four providers: a CLI-triggered real GitHub pull request is prepared once,
-reviewed independently by every provider through the shared review boundary,
-normalized once, validated, published as at most one combined GitHub review,
-and recorded in local PostgreSQL while all complete artifacts remain in the
-development S3 bucket, running through Docker Compose and the thin local
-driver. Detailed delivery plans and completion checklists are kept as ephemeral
-working artifacts under `.agent-layer/tmp/`, not as repository documentation.
+The first milestone now covers both the local product loop and the hosted
+manual path: a CLI-triggered real GitHub pull request is prepared once,
+reviewed independently by every provider, normalized once, published as at most
+one combined GitHub review, and recorded in PostgreSQL/Aurora with immutable S3
+artifacts. Compute scales to zero. Detailed delivery plans and completion
+checklists are kept as ephemeral working artifacts under `.agent-layer/tmp/`,
+not as repository documentation.
