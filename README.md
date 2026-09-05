@@ -7,15 +7,18 @@ and xAI agents using the user's existing agent subscriptions. It brings those
 reviews into one workflow so developers get multiple perspectives without
 paying for a separate subscription to another review service.
 
-The current local increment prepares one real GitHub pull request into an
-immutable, checksummed S3 snapshot, runs the four native reviewers against
-identical verified copies of that input, then synthesizes one Codex
-normalization over every committed provider outcome and publishes at most one
-GitHub review. That loop still runs locally through `review-pr`. The same
-prepare, review, normalize, and finalize work can also be invoked as explicit
-Docker stages through `reviewer cloud-stage`. AWS infrastructure, Fargate, and
-EFS authentication are not implemented yet. The fixture-based `demo-native`
-command remains available as a cheap native-only diagnostic.
+The current increment prepares one real GitHub pull request into an immutable,
+checksummed S3 snapshot, runs the four native reviewers against identical
+verified copies of that input, then synthesizes one Codex normalization over
+every committed provider outcome and publishes at most one GitHub review. That
+loop still runs locally through `review-pr`. The same prepare, review,
+normalize, and finalize work can also be invoked as explicit Docker stages
+through `reviewer cloud-stage`. AWS infrastructure is defined in
+`infrastructure/` against the existing MultiAgentReviewer stack. The runnable
+hosted path in this increment is the deterministic `hosted-fixture` command.
+Native hosted authentication and live `hosted-start` remain the next increment;
+declared auth task definitions cannot run until then. The fixture-based
+`demo-native` command remains available as a cheap native-only diagnostic.
 
 ## Product Principles
 
@@ -110,6 +113,59 @@ go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/final
 Rebuild provider images from this tree before the live demo. The normalizer
 CLI now takes `--input` for the composed model input; images built against
 `--native`/`--diff` will fail.
+
+## Hosted AWS fixture
+
+Infrastructure lives in `infrastructure/` as a direct TypeScript CDK app. From
+that directory, with AWS profile `multi-agent-reviewer-dev-sso` in account
+`333344445555` and Region `us-east-1`:
+
+```bash
+npx cdk synth
+npx cdk diff
+```
+
+The retained artifact bucket is intentionally external to the
+application stack. It must have versioning, S3-managed encryption, and all
+Block Public Access settings enabled. This stack is the sole CloudFormation
+owner of that bucket policy and replaces the complete document on deploy, so
+any extra statements must live in the stack resource. The deny uses
+`Principal: "*"`, which also prevents IAM administrators from deleting objects.
+
+Use AWS SSO device authorization, not a localhost callback. Deploy only after
+reviewing `cdk diff` against the existing MultiAgentReviewer stack. Do not
+delete or replace EFS, Aurora, or other persistent resources without a new
+authorization.
+Aurora, its database secret, and EFS are retained on stack removal or
+replacement; Aurora also has deletion protection. Teardown therefore does not
+erase history, and retained storage remains billable until explicitly removed.
+
+Prove Map concurrency and sibling isolation without subscription spend or
+GitHub writes. The default fixture succeeds and includes one committed
+provider-model failure. Use `--expect-finalizer-failure` only to prove
+finalizer-failure aggregation; that mode treats the failed execution as
+success after verifying the failure state and cause:
+
+```bash
+go run ./cmd/reviewer hosted-fixture
+go run ./cmd/reviewer hosted-fixture --expect-finalizer-failure
+```
+
+The default four-provider selection exercises the complete fixture. Selecting
+only Claude exercises the all-providers-failed path: normalization is skipped
+and no review is published. The failure fixture requires Grok in the selection.
+
+The fixture uses trusted tasks only. It Canonicalizes a synthetic
+normalized-review.v2 document, records Aurora history, and publishes a reserved
+synthetic GitHub identity. It does not mint GitHub App tokens or claim provider
+authentication. Auth task definitions exist in the stack for the live
+deployment, but `hosted-auth`, `hosted-start`, and `cloud-stage auth` are not
+implemented yet and must not be invoked.
+
+Hosted native processes run as UID 65532 with a closed environment. Fargate
+still exposes the task credential endpoint at `169.254.170.2`; that residual
+risk is documented in the architecture. Application compute scales to zero:
+there is no ECS service, NAT gateway, or load balancer.
 
 ## Container stage runtime
 

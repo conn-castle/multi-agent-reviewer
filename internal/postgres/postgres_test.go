@@ -8,6 +8,31 @@ import (
 	"time"
 )
 
+func TestOpenWithResumeStopsWhenDeadlineHasPassed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	time.Sleep(time.Millisecond)
+	started := time.Now()
+	_, err := OpenWithResume(ctx, "postgres://127.0.0.1:1/db?connect_timeout=5")
+	if err == nil {
+		t.Fatal("expired deadline connected")
+	}
+	if time.Since(started) > time.Second {
+		t.Fatalf("expired resume waited %s", time.Since(started))
+	}
+}
+
+func TestOpenWithResumeRejectsInvalidConfigImmediately(t *testing.T) {
+	for _, url := range []string{"", "postgres://%invalid"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		_, err := OpenWithResume(ctx, url)
+		if err == nil || ctx.Err() != nil {
+			t.Errorf("invalid configuration was not rejected before retry: %v", err)
+		}
+		cancel()
+	}
+}
+
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
 	if URLFromEnv() == "" {

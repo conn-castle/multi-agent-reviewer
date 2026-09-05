@@ -8,8 +8,11 @@ when scheduled. Local implementation currently covers trusted preparation, S3
 handoff, the four native reviewers, one run-scoped Codex normalization, one
 trusted finalization, local Compose PostgreSQL, one GitHub review, and
 explicit Docker stage entrypoints for prepare, review, normalize, and
-finalize. CDK, Fargate, EFS authentication, and hosted starter/fixture paths
-remain unimplemented.
+finalize. The TypeScript CDK app defines the existing MultiAgentReviewer
+deployment, including VPC, Fargate tasks, Standard Step Functions, Aurora,
+EFS, and auth task definitions. This increment's runnable hosted path is the
+deterministic fixture starter; native hosted authentication and live review
+start remain the next increment.
 
 ## Goals
 
@@ -39,8 +42,9 @@ PR -> trusted preparer -> immutable checkout + diff in S3
 The orchestrator starts independent provider reviews, waits for all of them,
 then runs one run-scoped Codex normalization and one trusted finalizer. Local
 development uses a small workflow driver against those stage contracts. A
-Standard Step Functions execution remains the selected AWS orchestrator; it is
-not implemented in this increment.
+Standard Step Functions execution is the AWS orchestrator. The credential-free
+fixture machine is started with `hosted-fixture`. Live `hosted-start` remains
+the next increment.
 
 ## Components
 
@@ -364,6 +368,13 @@ bodies.
 Safe retained native and normalized artifacts do not expire because database
 ingestion or GitHub publication succeeds.
 
+Stack teardown or resource replacement must not delete permanent history or
+provider authentication state. CloudFormation retains the Aurora cluster, its
+database secret, and the EFS file system; Aurora also has deletion protection.
+The external S3 artifact bucket remains outside stack teardown. Retained
+storage continues to incur storage charges. Intentional deletion requires a
+separate explicit decision, not an ordinary deployment or cleanup.
+
 The prepared checkout, diff, and PR-context artifacts are retained with the run
 as its reproducible input history. A future user-directed deletion or retention
 policy may remove a run as a whole; successful publication does not do so.
@@ -572,7 +583,8 @@ history, persist a second workflow state model, introduce a queue or
 always-running coordinator, or grow into a general workflow engine. Containers
 use the same versioned request, artifact, and exit contracts. The local driver
 is a thin environment-specific translation of that one application workflow.
-The selected AWS translation is Step Functions; it is not implemented here.
+The AWS translation is one Standard Step Functions workflow per review, plus a
+separate fixture machine that uses only trusted fixture stage tasks.
 
 Artifact storage is the deliberate non-local dependency: development uses real
 Amazon S3 rather than a filesystem adapter or third-party S3 emulator. This
@@ -588,7 +600,7 @@ provider tools directly on the host is not the supported workflow.
 | Workflow orchestration | Thin local driver | Step Functions Standard |
 | Relational history | Containerized PostgreSQL | Aurora Serverless v2 PostgreSQL |
 | Provider secrets | Docker-mounted native homes and ignored local secrets | Per-provider EFS access points and encrypted secrets |
-| Trigger | CLI or local service | GitHub webhook |
+| Trigger | CLI or local service | Manual hosted CLI; GitHub webhook later |
 | Publication | Trusted finalizer container using GitHub | Trusted finalizer Fargate task using GitHub |
 
 The development path should exercise the actual provider adapters, normalizer
@@ -700,7 +712,7 @@ No additional IaC state backend is introduced.
 
 ## Selected AWS Compute Target
 
-The likely production target is:
+The production target is:
 
 - one trusted repository-preparation Fargate task for each review run;
 - one standalone ECS Fargate task for each provider attempt;
@@ -741,15 +753,39 @@ hosted 1-vCPU, 2-GiB task envelope, adjusted for Claude's current published
 | Codex normalizer (provisional) | 0.5 | 2 GiB | 20 GiB |
 | Trusted finalizer/publisher | 0.25 | 0.5 GiB | 20 GiB |
 
-These are starting allocations, not asserted minimum requirements. The
-provisional normalizer envelope matches the Codex starting allocation while
-allowing less CPU for its narrower task. Capture peak CPU, memory, and disk use
-during representative reviews, then right-size each attempt from evidence.
-Start with Linux x86-64 because every old hosted image used it and provider
-binary support is already known. Reconsider ARM per task after its exact
-provider image is supported and qualified.
+These are starting allocations, not asserted minimum requirements. Fargate's
+default ephemeral volume is 20 GiB; CDK does not set a custom size because AWS
+only accepts explicit values from 21 GiB. The provisional normalizer envelope
+matches the Codex starting allocation while allowing less CPU for its narrower
+task. Capture peak CPU, memory, and disk use during representative reviews,
+then right-size each attempt from evidence. Start with Linux x86-64 because
+every old hosted image used it and provider binary support is already known.
+Reconsider ARM per task after its exact provider image is supported and
+qualified.
+
+Hosted provider and normalizer tasks run the Go stage host as root and the
+native process as UID/GID 65532. The child environment is closed and does not
+receive AWS credential variables, GitHub authority, or database connectivity.
+Fargate still exposes the task credential endpoint at `169.254.170.2`; without
+the randomized relative URI the child cannot address it, but Fargate offers no
+in-task packet-filter boundary. This residual risk is accepted. `SYS_PTRACE` is
+never added. Hosted tasks drop exactly `AUDIT_WRITE`, `MKNOD`,
+`NET_BIND_SERVICE`, `NET_RAW`, and `SETFCAP`, keep `CHOWN`, `DAC_OVERRIDE`,
+`FOWNER`, `FSETID`, `KILL`, `SETGID`, `SETPCAP`, `SETUID`, and `SYS_CHROOT`,
+and use a read-only root filesystem with task-local writable mounts. The
+normalized-review schema is copied into the shared runtime image at
+`/opt/mar/schemas`. `infrastructure/go.mod` is a nested module so
+`go test ./...` from the repository root does not compile AWS CDK Go samples
+under `infrastructure/node_modules`.
 
 ### Persistent provider authentication
+
+The CDK declares one encrypted EFS file system, per-provider access points, and
+auth task definitions so the existing MultiAgentReviewer deployment keeps those
+resources. Those task definitions invoke `cloud-stage auth`, which is not
+implemented in this increment and must not be started. Native hosted
+authentication, bootstrap, handoff, and live starter integration are the next
+PR. Fixture tasks do not mount EFS or receive provider secrets.
 
 Use one small encrypted EFS file system with a separate access point for each
 provider whose native authentication refreshes file-backed state:
@@ -868,24 +904,27 @@ not a source of truth for this repository.
 
 The repository currently delivers trusted GitHub pull-request preparation, S3
 artifact handoff, the four isolated provider adapters, one run-scoped Codex
-normalization, one trusted finalization, local Compose PostgreSQL, and one
-GitHub review. `review-pr` prepares one exact credential-free snapshot, stores
-it immutably in a development S3 bucket, runs selected provider containers
-against independently verified copies of that input, waits for every provider,
-synthesizes one review, records the run in PostgreSQL, and publishes at most
-one GitHub review. `reviewer cloud-stage` exposes the same prepare, review,
-normalize, and finalize contracts as explicit Docker entrypoints with GitHub
-App token minting and unprivileged native children. Docker stage evidence does
-not prove Fargate or EFS authentication. The fixture-based `demo-native`
-command remains as a cheap native-only diagnostic. AWS infrastructure
-definition is not implemented in this increment; it remains part of the
-milestone target below.
+normalization, one trusted finalization, local Compose PostgreSQL, one GitHub
+review, the TypeScript CDK definition of the MultiAgentReviewer stack, and a
+deterministic hosted fixture. `review-pr` prepares one exact credential-free
+snapshot, stores it immutably in a development S3 bucket, runs selected
+provider containers against independently verified copies of that input, waits
+for every provider, synthesizes one review, records the run in PostgreSQL, and
+publishes at most one GitHub review. `reviewer cloud-stage` exposes the same
+prepare, review, normalize, and finalize contracts as explicit Docker
+entrypoints, plus `fixture-prepare` for the hosted fixture. `hosted-fixture`
+starts the credential-free fixture state machine: four parallel trusted review
+attempts, one aggregate Canonicalize/finalize, synthetic GitHub identity, and
+no provider secrets. Declared auth task definitions and the live review machine
+exist in the stack; `hosted-auth` and `hosted-start` are not implemented yet
+and those auth tasks cannot run successfully until the next increment. The
+fixture-based `demo-native` command remains as a cheap native-only diagnostic.
 
 When complete, the first milestone targets the entire local product loop with
-all four providers: a CLI-triggered real GitHub pull request is prepared once,
-reviewed independently by every provider through the shared review boundary,
-normalized once, validated, published as at most one combined GitHub review,
-and recorded in local PostgreSQL while all complete artifacts remain in the
-development S3 bucket, running through Docker Compose and the thin local
-driver. Detailed delivery plans and completion checklists are kept as ephemeral
-working artifacts under `.agent-layer/tmp/`, not as repository documentation.
+all four providers plus hosted live authentication: a CLI-triggered real GitHub
+pull request is prepared once, reviewed independently by every provider through
+the shared review boundary, normalized once, validated, published as at most
+one combined GitHub review, and recorded in PostgreSQL/Aurora while all
+complete artifacts remain in S3. Compute scales to zero. Detailed delivery
+plans and completion checklists are kept as ephemeral working artifacts under
+`.agent-layer/tmp/`, not as repository documentation.

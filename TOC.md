@@ -16,8 +16,8 @@ prescribing architecture or future structure.
 ## Implemented application
 
 - [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`,
-  `demo-native`, `cloud-stage`, and the in-container `review` and `normalize`
-  subcommands
+  `demo-native`, `hosted-fixture`, `cloud-stage`, and the in-container
+  `review` and `normalize` subcommands
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
 - [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
@@ -31,7 +31,11 @@ prescribing architecture or future structure.
 - [`internal/stage/`](internal/stage/) — shared immutable S3 consume/commit
   logic for provider and aggregate normalization attempts
 - [`internal/cloudstage/`](internal/cloudstage/) — production prepare, review,
-  normalize, and finalize container entrypoints
+  normalize, finalize, and fixture-prepare container entrypoints
+- [`internal/hosted/`](internal/hosted/) — fixture starter, overlapping-execution
+  guard, and hosted outputs contract
+- [`infrastructure/`](infrastructure/) — TypeScript CDK app, template tests,
+  and Standard Step Functions definition
 - [`internal/githubapp/`](internal/githubapp/) — GitHub App JWT and
   installation-token minting used by prepare and finalize
 - [`internal/finalize/`](internal/finalize/) — trusted S3 revalidation,

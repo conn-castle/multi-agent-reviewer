@@ -22,8 +22,10 @@ mount Docker sockets or AWS credential files into native containers.
 Each container needs AWS S3 access and a region. Supply credentials through
 environment variables, never literal command arguments. Only prepare/finalize
 receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
-`MAR_GITHUB_APP_PRIVATE_KEY`. Only finalize receives `MAR_DATABASE_URL`.
-The parent does not pass these credentials to the native child.
+`MAR_GITHUB_APP_PRIVATE_KEY`. Finalize receives `MAR_DATABASE_URL` or the
+injected Aurora secret `MAR_DATABASE_SECRET`. Fixture finalize does not receive
+GitHub App credentials. The parent does not pass these credentials to the
+native child.
 
 All reviewers and the Codex normalizer use native YOLO permissions, with no
 interactive approval or command-specific allowlist. The outer container, not
@@ -36,10 +38,12 @@ For Codex/Grok, mount the existing login directory read-only at `/auth`.
 Antigravity also uses `/auth` and may require the host's already-authorized
 Secret Service token projected as a read-only `/antigravity-secret` file, as in
 the local native demo. Claude uses a subscription setup token supplied through
-`CLAUDE_CODE_OAUTH_TOKEN`. No login/bootstrap command is included here.
-Auth is copied into task-owned storage; original files are never chowned or
-chmodded. Token refreshes in these disposable copies are not persisted back to
-the host. Persistent hosted auth is a later increment.
+`CLAUDE_CODE_OAUTH_TOKEN`. The CDK declares hosted auth tasks that would mount
+EFS `/auth` directly, but `cloud-stage auth` and `hosted-auth` are not
+implemented in this increment and must not be invoked. Review/normalize copies
+mounted auth into task-owned storage; original files are never chowned or
+chmodded. Token refreshes in those disposable copies are not persisted back to
+the host or EFS. Fixture tasks do not mount EFS or receive provider secrets.
 
 ## Requests and results
 
@@ -52,12 +56,19 @@ Repository identity for downstream work comes from the verified run manifest.
 | `prepare` | `run_id`, `repository` (`owner/name`), `pull_number`, `bucket`, `normalization_attempt_id`, `providers` |
 | `review` | `run_id`, `bucket`, `provider`, `provider_attempt_id` |
 | `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers` |
+| `fixture-prepare` | same required fields as `prepare` |
 
 `providers` is an array of objects with `provider` and `provider_attempt_id`.
-Use the same run ID, bucket, and selected attempts across stages. Downstream
-requests may carry `repository` and `pull_number`, but these do not override
-verified S3 identity. Native models and reasoning use the documented low-cost
-local development defaults.
+Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
+`native_failed`, or `uncommitted`. `product_outcome` is rejected unless
+`fixture` is true. Fixture normalize/finalize requests must set `fixture`.
+`skip_github` is allowed only on those fixture normalize and finalize
+requests, not on fixture review or `fixture-prepare`. Unknown fields remain
+rejected. Use the same run ID, bucket, and selected attempts across stages.
+Downstream requests may carry `repository` and `pull_number`, but these do not
+override verified S3 identity. Native models and reasoning use the documented
+low-cost local development defaults. Fixture normalize Canonicalizes a
+synthetic `normalized-review.v2` document instead of invoking a model.
 
 Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review
 request and AWS credentials already in the shell environment:
@@ -85,5 +96,8 @@ Finalization verifies S3 evidence, records PostgreSQL history, and publishes at
 most one GitHub review. Retry it with the same request to reuse the publication.
 Missing completion manifests are errors, not successful empty reviews.
 
-These Docker stages do not demonstrate Fargate scheduling, EFS authentication,
-Aurora resume, or scale-to-zero infrastructure.
+Local Docker invocations do not replace the hosted CDK stack. Fargate
+scheduling, Aurora resume, and scale-to-zero infrastructure are defined in
+`infrastructure/` and started with `hosted-fixture`. Declared auth task
+definitions cannot run until the next increment implements `cloud-stage auth`
+and `hosted-auth`.

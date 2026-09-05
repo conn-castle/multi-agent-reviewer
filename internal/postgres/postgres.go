@@ -37,8 +37,63 @@ type DB struct {
 	pool *pgxpool.Pool
 }
 
+const (
+	resumeRetry  = 5 * time.Second
+	resumeBudget = 2 * time.Minute
+)
+
+// OpenWithResume retries ordinary Aurora resume delays, then opens a pool.
+func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
+	cfg, err := parseConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(resumeBudget)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var last error
+	for {
+		if !time.Now().Before(deadline) {
+			break
+		}
+		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
+		db, err := openConfig(attemptCtx, cfg)
+		cancel()
+		if err == nil {
+			return db, nil
+		}
+		last = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !time.Now().Add(resumeRetry).Before(deadline) {
+			break
+		}
+		timer := time.NewTimer(resumeRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if last == nil {
+		last = fmt.Errorf("database connection failed")
+	}
+	return nil, last
+}
+
 // Open pings the database and applies the idempotent schema.
 func Open(ctx context.Context, databaseURL string) (*DB, error) {
+	cfg, err := parseConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return openConfig(ctx, cfg)
+}
+
+func parseConfig(databaseURL string) (*pgxpool.Config, error) {
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, fmt.Errorf("database URL is not configured")
 	}
@@ -50,6 +105,10 @@ func Open(ctx context.Context, databaseURL string) (*DB, error) {
 	cfg.MaxConns = defaultMaxConns
 	cfg.MaxConnIdleTime = defaultIdleLifetime
 	cfg.MaxConnLifetime = 5 * time.Minute
+	return cfg, nil
+}
+
+func openConfig(ctx context.Context, cfg *pgxpool.Config) (*DB, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("database connection failed")

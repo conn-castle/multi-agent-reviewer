@@ -72,6 +72,16 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		SchemaBytes:            schemaBytes,
 	}
 	manifest := stage.NewNormalizationManifest(work.RunID, work.NormalizationAttemptID, work.Model, work.Reasoning, &work.Input, started)
+	instructionObj, schemaObj, modelObj, cfgErr := stage.PersistNormalizationConfig(ctx, store, work)
+	manifest.Instruction = instructionObj
+	manifest.OutputSchema = schemaObj
+	manifest.ModelInput = modelObj
+	if cfgErr != nil {
+		return commitNormalize(ctx, host, store, req, started, &work, &manifest, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "s3-upload", "normalization configuration could not be uploaded"))
+	}
+	if req.Fixture {
+		return fixtureNormalizedResult(ctx, host, store, req, started, work, manifest)
+	}
 	inputDir := filepath.Join(WorkRoot, "norm-input")
 	schemaDir := filepath.Join(WorkRoot, "norm-schema")
 	outputDir := filepath.Join(WorkRoot, "norm-output")
@@ -80,13 +90,6 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	}
 	if err := PrepareNativeRuntime(); err != nil {
 		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
-	}
-	instructionObj, schemaObj, modelObj, cfgErr := stage.PersistNormalizationConfig(ctx, store, work)
-	manifest.Instruction = instructionObj
-	manifest.OutputSchema = schemaObj
-	manifest.ModelInput = modelObj
-	if cfgErr != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "s3-upload", "normalization configuration could not be uploaded"))
 	}
 	if err := stage.MaterializeNormalizerInput(inputDir, schemaDir, work.ModelInput, work.SchemaBytes); err != nil {
 		return commitNormalize(ctx, host, store, req, started, &work, &manifest, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalizer directories could not be created"))

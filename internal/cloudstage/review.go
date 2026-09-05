@@ -17,13 +17,15 @@ func Review(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	ctx, cancel := withStageTimeout(ctx, reviewer.DefaultTimeout)
+	defer cancel()
+	if req.Fixture {
+		return fixtureReview(ctx, req, host)
+	}
 	store, err := host.loadStore(ctx)
 	if err != nil {
 		return uncommittedReview(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
-	var cancel context.CancelFunc
-	ctx, cancel = withStageTimeout(ctx, reviewer.DefaultTimeout)
-	defer cancel()
 	started := host.Now()
 	selection := selectionFor(req.Provider)
 	inputDir := filepath.Join(WorkRoot, "input")
