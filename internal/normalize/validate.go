@@ -32,6 +32,9 @@ func Canonicalize(raw []byte) (CanonicalResult, error) {
 	if result.InlineComments == nil {
 		result.InlineComments = []InlineComment{}
 	}
+	if result.FileComments == nil {
+		result.FileComments = []FileComment{}
+	}
 	if ContainsMarkerSentinel(result) {
 		return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
 	}
@@ -86,33 +89,41 @@ func validateReview(review Review) error {
 		return classified(reviewer.InvalidOutput, "output", "inline comment count exceeds the limit")
 	}
 	for _, comment := range review.InlineComments {
-		if err := validateInline(comment); err != nil {
+		if err := validateLocated(comment.Body, comment.Path, comment.Line, comment.Side, "inline comment"); err != nil {
+			return err
+		}
+	}
+	if len(review.FileComments) > MaxFileComments {
+		return classified(reviewer.InvalidOutput, "output", "file comment count exceeds the limit")
+	}
+	for _, comment := range review.FileComments {
+		if err := validateLocated(comment.Body, comment.Path, comment.Line, comment.Side, "file comment"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateInline(comment InlineComment) error {
-	if strings.TrimSpace(comment.Body) == "" {
-		return classified(reviewer.InvalidOutput, "output", "inline comment body is required")
+func validateLocated(body, path string, line int, side Side, kind string) error {
+	if strings.TrimSpace(body) == "" {
+		return classified(reviewer.InvalidOutput, "output", kind+" body is required")
 	}
-	if err := validateMarkdown(comment.Body, "inline comment body"); err != nil {
+	if err := validateMarkdown(body, kind+" body"); err != nil {
 		return err
 	}
-	if len(comment.Body) > MaxInlineBodyBytes {
-		return classified(reviewer.InvalidOutput, "output", "inline comment body exceeds the size limit")
+	if len(body) > MaxInlineBodyBytes {
+		return classified(reviewer.InvalidOutput, "output", kind+" body exceeds the size limit")
 	}
-	if !validRepositoryPath(comment.Path) {
-		return classified(reviewer.InvalidOutput, "output", "inline comment path is invalid")
+	if !validRepositoryPath(path) {
+		return classified(reviewer.InvalidOutput, "output", kind+" path is invalid")
 	}
-	if comment.Line < 1 || comment.Line > MaxLine {
-		return classified(reviewer.InvalidOutput, "output", "inline comment line is invalid")
+	if line < 1 || line > MaxLine {
+		return classified(reviewer.InvalidOutput, "output", kind+" line is invalid")
 	}
-	switch comment.Side {
+	switch side {
 	case SideLeft, SideRight:
 	default:
-		return classified(reviewer.InvalidOutput, "output", "inline comment side is invalid")
+		return classified(reviewer.InvalidOutput, "output", kind+" side is invalid")
 	}
 	return nil
 }
@@ -149,6 +160,11 @@ func ContainsMarkerSentinel(review Review) bool {
 			return true
 		}
 	}
+	for _, comment := range review.FileComments {
+		if strings.Contains(comment.Body, MarkerSentinel) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -181,6 +197,9 @@ func Revalidate(canonical []byte) (Review, error) {
 func encodeReview(review Review) ([]byte, error) {
 	if review.InlineComments == nil {
 		review.InlineComments = []InlineComment{}
+	}
+	if review.FileComments == nil {
+		review.FileComments = []FileComment{}
 	}
 	raw, err := json.MarshalIndent(review, "", "  ")
 	if err != nil {

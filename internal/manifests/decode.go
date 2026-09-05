@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -160,10 +161,10 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		if err := validateRetained(m.ModelInput, "model-input"); err != nil {
 			return err
 		}
-		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v3"); err != nil {
+		if err := validateVersioned(m.Instruction, "instruction", normalize.InstructionVersion); err != nil {
 			return err
 		}
-		if err := validateVersioned(m.OutputSchema, "output-schema", "normalized-review.v1"); err != nil {
+		if err := validateVersioned(m.OutputSchema, "output-schema", normalize.SchemaVersion); err != nil {
 			return err
 		}
 	} else {
@@ -191,12 +192,12 @@ func validateOptionalNormalizationMetadata(m NormalizationAttempt) error {
 		}
 	}
 	if m.Instruction != nil {
-		if err := validateVersioned(m.Instruction, "instruction", "normalization-instruction.v3"); err != nil {
+		if err := validateVersioned(m.Instruction, "instruction", normalize.InstructionVersion); err != nil {
 			return err
 		}
 	}
 	if m.OutputSchema != nil {
-		if err := validateVersioned(m.OutputSchema, "output-schema", "normalized-review.v1"); err != nil {
+		if err := validateVersioned(m.OutputSchema, "output-schema", normalize.SchemaVersion); err != nil {
 			return err
 		}
 	}

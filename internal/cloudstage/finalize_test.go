@@ -275,8 +275,8 @@ func normalizationFinalize(t *testing.T, outcome string) (*memStore, prepare.Man
 		CompletedAt:            "2026-09-04T00:00:01Z",
 		ElapsedMS:              1000,
 		RawModelOutputSHA256:   validSHA,
-		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v3"},
-		OutputSchema:           &manifests.VersionedObject{Path: "output-schema", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v1"},
+		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v4"},
+		OutputSchema:           &manifests.VersionedObject{Path: "output-schema", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v2"},
 		ModelInput:             &manifests.RetainedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
 		Input: &manifests.NormalizationInput{
 			RunManifest: manifests.LinkedObject{Path: "run-manifest.json", SizeBytes: 8, SHA256: validSHA},

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 const (
@@ -111,6 +113,59 @@ func (c Client) Post(ctx context.Context, path string, payload []byte) (int, []b
 		return status, out, fmt.Errorf("GitHub request for %s failed", path)
 	}
 	return 201, out, nil
+}
+
+// Delete removes a GitHub REST resource.
+func (c Client) Delete(ctx context.Context, path string) (int, []byte, error) {
+	path, err := SafeAPIPath(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	out, err := c.invoke(ctx, apiArgs("--method", "DELETE", path), nil)
+	if err != nil {
+		status := StatusFromError(err, out)
+		if status == 0 {
+			status = 1
+		}
+		return status, out, fmt.Errorf("GitHub request for %s failed", path)
+	}
+	return 204, out, nil
+}
+
+// GraphQL sends a JSON GraphQL document on stdin. HTTP 200 envelopes that
+// contain errors are failures; transport success is not treated as data success.
+func (c Client) GraphQL(ctx context.Context, payload []byte) ([]byte, error) {
+	if len(payload) == 0 {
+		return nil, fmt.Errorf("GitHub GraphQL request failed")
+	}
+	out, err := c.invoke(ctx, apiArgs("graphql", "--input", "-"), payload)
+	if gqlErr := graphqlEnvelopeError(out); gqlErr != nil {
+		return out, gqlErr
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		status := StatusFromError(err, out)
+		if status == 401 || status == 403 {
+			return out, fmt.Errorf("GitHub authentication is required")
+		}
+		return out, fmt.Errorf("GitHub GraphQL request failed")
+	}
+	if len(bytes.TrimSpace(out)) == 0 || !json.Valid(bytes.TrimSpace(out)) {
+		return out, fmt.Errorf("GitHub GraphQL response was not valid JSON")
+	}
+	return out, nil
+}
+
+func graphqlEnvelopeError(body []byte) error {
+	var env struct {
+		Errors []json.RawMessage `json:"errors"`
+	}
+	if json.Unmarshal(body, &env) != nil || len(env.Errors) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s", ParseGraphQLDiagnostic(body).Error())
 }
 
 // ViewerLogin returns the authenticated GitHub actor login. GraphQL's viewer
@@ -255,29 +310,81 @@ func (d Diagnostic) Error() string {
 const maxDiagnosticRunes = 200
 
 // ParseDiagnostic extracts allowlisted GitHub error fields. Arbitrary response
-// text is never returned.
+// text is never returned. Object and string error arrays are both accepted.
 func ParseDiagnostic(status int, body []byte) Diagnostic {
 	diag := Diagnostic{Status: status, Message: "GitHub request failed"}
 	var parsed struct {
-		Message string `json:"message"`
-		Errors  []struct {
-			Resource string `json:"resource"`
-			Field    string `json:"field"`
-			Code     string `json:"code"`
-		} `json:"errors"`
+		Message string          `json:"message"`
+		Errors  json.RawMessage `json:"errors"`
 	}
 	if json.Unmarshal(body, &parsed) != nil {
 		return diag
 	}
-	if msg := clipRunes(parsed.Message, maxDiagnosticRunes); msg != "" && utf8.ValidString(msg) {
+	if msg := safeDiagText(parsed.Message, maxDiagnosticRunes); msg != "" {
 		diag.Message = msg
 	}
-	if len(parsed.Errors) > 0 {
-		diag.Resource = clipToken(parsed.Errors[0].Resource, 64)
-		diag.Field = clipToken(parsed.Errors[0].Field, 64)
-		diag.Code = clipToken(parsed.Errors[0].Code, 64)
+	errors := bytes.TrimSpace(parsed.Errors)
+	if len(errors) == 0 {
+		return diag
+	}
+	var objects []struct {
+		Resource string `json:"resource"`
+		Field    string `json:"field"`
+		Code     string `json:"code"`
+	}
+	if json.Unmarshal(errors, &objects) == nil && len(objects) > 0 {
+		diag.Resource = clipToken(objects[0].Resource, 64)
+		diag.Field = clipToken(objects[0].Field, 64)
+		diag.Code = clipToken(objects[0].Code, 64)
+		return diag
+	}
+	var msgs []string
+	if json.Unmarshal(errors, &msgs) == nil && len(msgs) > 0 {
+		if extra := safeDiagText(msgs[0], maxDiagnosticRunes); extra != "" {
+			if diag.Message == "GitHub request failed" {
+				diag.Message = extra
+			} else if extra != diag.Message {
+				diag.Message = clipRunes(diag.Message+": "+extra, maxDiagnosticRunes)
+			}
+		}
 	}
 	return diag
+}
+
+// ParseGraphQLDiagnostic extracts a bounded GraphQL error message and type.
+func ParseGraphQLDiagnostic(body []byte) Diagnostic {
+	diag := Diagnostic{Message: "GitHub GraphQL request failed"}
+	var env struct {
+		Errors []json.RawMessage `json:"errors"`
+	}
+	if json.Unmarshal(body, &env) != nil || len(env.Errors) == 0 {
+		return diag
+	}
+	var obj struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(env.Errors[0], &obj) == nil {
+		if msg := safeDiagText(obj.Message, maxDiagnosticRunes); msg != "" {
+			diag.Message = msg
+		}
+		diag.Code = clipToken(obj.Type, 64)
+		return diag
+	}
+	var msg string
+	if json.Unmarshal(env.Errors[0], &msg) == nil {
+		if clipped := safeDiagText(msg, maxDiagnosticRunes); clipped != "" {
+			diag.Message = clipped
+		}
+	}
+	return diag
+}
+
+func safeDiagText(value string, limit int) string {
+	if !utf8.ValidString(value) || reviewer.ContainsCredential([]byte(value)) {
+		return ""
+	}
+	return clipRunes(value, limit)
 }
 
 func clipRunes(value string, limit int) string {
@@ -293,6 +400,9 @@ func clipRunes(value string, limit int) string {
 }
 
 func clipToken(value string, limit int) string {
+	if reviewer.ContainsCredential([]byte(value)) {
+		return ""
+	}
 	value = strings.TrimSpace(value)
 	if value == "" || len(value) > limit || strings.ContainsAny(value, " \t\r\n") {
 		return ""

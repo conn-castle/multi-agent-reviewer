@@ -203,12 +203,14 @@ level: the immutable native outputs, composed model input, and normalized
 output are linked through their manifests. Per-comment source spans are not
 part of the initial schema. Raw and normalized artifacts remain separate.
 
-The initial model-produced contract is deliberately small:
+The model-produced contract is deliberately small:
 
 - one Markdown body for the overall review and PR-wide feedback;
-- one review event: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`; and
+- one review event: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`;
 - zero or more inline comments, each with Markdown body, file path, line, and
-  diff side.
+  diff side, for lines that appear in a supplied diff hunk; and
+- zero or more file-level comments with the same location fields, for
+  line-specific findings in changed files that are not on a supplied diff hunk.
 
 Normalizer instructions classify the synthesized review as `REQUEST_CHANGES` if
 any available review identifies a substantive correction required before merge.
@@ -218,25 +220,27 @@ that cannot support a responsible decision.
 
 The normalizer host applies the same credential-detection rule as the provider
 host. A detected credential makes the normalization attempt terminally failed;
-the output body is never persisted, previewed, or published. Trusted code also
+the output body is never persisted, previewed, or published. Trusted code
 validates the JSON contract without checking whether comment locations appear
-in diff hunks. File, line, side, and body are passed unchanged to GitHub; comments
-are never moved into the overall review or retargeted. GitHub rejection is an
-explicit publication failure, not a rewritten review. The finalizer verifies
+in diff hunks and without moving comments between inline, file-level, and
+overall bodies. The publisher obeys the explicit kind. Invalid or unsupported
+locations fail publication; they are not repaired. The finalizer verifies
 artifact integrity and the stored JSON contract before publication. Milestone 1
 discards credential-rejected bodies instead of redacting or quarantining them:
 credential disclosure should be exceptional, and fail-closed discard
 keeps the safety boundary deterministic. Recorded failure rates can justify a
 more complex recovery path later.
 
-Current limitation: the REST publisher can reject line-specific findings outside
-the PR diff (observed HTTP 422: `Line could not be resolved`). Such rejection
-fails publication explicitly; it does not move or drop the finding. The next
-publication increment will support explicit file-level threads with exact-commit
-line permalinks alongside supported inline comments, within one review. This
-requires draft-review assembly and retry-safe submission; it is separate from
-the container-stage runtime increment. The removed diff-location parser and
-automatic relocation are not part of that planned design.
+Native instructions explain inline versus file-level targeting. They do not
+guarantee that the model chooses correctly. There is no restored custom diff
+parser and no silent fallback that relocates a finding.
+
+This normalized-review contract is `normalized-review.v2` with instruction
+`normalization-instruction.v4` and attempt manifest
+`normalization-attempt-manifest.v4`. Immutable artifacts produced under the
+previous schema remain as written. Replaying them requires the matching old
+binary; the current finalizer does not rewrite or accept old normalized
+output.
 
 Normalization runs outside the provider runners. A normalizer needs the labeled
 composed model input, mechanical diff metadata, and the output schema. It does
@@ -278,9 +282,10 @@ It:
 - revalidates the stored canonical schema and scans for credentials before any
   GitHub write;
 - creates at most one GitHub review against the exact reviewed head commit
-  containing the overall body, specified inline comments, and normalized review
-  event with sequential retry deduplication, even if the pull request has
-  since advanced; and
+  containing the overall body, specified inline comments, file-level threads
+  with exact-commit line permalinks, and the normalized review event, with
+  sequential retry deduplication, even if the pull request has since advanced;
+  and
 - records returned GitHub identities and publication outcomes.
 
 A missing selected provider completion manifest is an infrastructure failure
@@ -290,11 +295,25 @@ with no GitHub publication. Finalizer failure is the only workflow-level
 failure after the provider Map.
 
 The normalizer host validates the JSON contract. The finalizer verifies the
-stored result without interpreting or changing comment locations. The publisher
-submits the normalized `APPROVE`, `REQUEST_CHANGES`, or `COMMENT` event. GitHub
-repository permissions, rulesets, and branch protection determine its effect on
-mergeability; this product does not calculate mergeability or combine provider
-verdicts into repository policy.
+stored result without interpreting or changing comment locations. Preview and
+publication use the same rendered contract, including file-level bodies with
+exact-commit line permalinks (`LEFT` uses the merge-base blob, `RIGHT` uses
+the reviewed head). Reviews with only inline comments keep a single REST
+create. Reviews with file-level comments create one pending review with batch
+inline comments, add `FILE` threads through GraphQL using the private review
+`node_id`, require a successful acknowledgement for each write, then submit the
+requested event. The
+publisher submits the normalized `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
+event. GitHub repository permissions, rulesets, and branch protection
+determine its effect on mergeability; this product does not calculate
+mergeability or combine provider verdicts into repository policy.
+
+Publication pauses one second between writes, following
+[GitHub's rate-limit guidance](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api),
+within the existing two-minute finalization deadline. Comment-count
+limits are defensive ceilings, not target review sizes or a guarantee that a
+maximum-size review finishes before that deadline. An expired deadline fails
+explicitly; it never drops comments or submits an incomplete draft.
 
 Native provider posting is not part of the provider runner contract. GitHub
 write authority belongs to the product's publication path so publication can be
@@ -482,9 +501,15 @@ On every publishable invocation, the finalizer:
    identity in one PostgreSQL transaction.
 
 Provider or normalizer failures skip GitHub and are recorded directly in one
-PostgreSQL transaction. A crash after GitHub accepts a review but before the
-database commits is recovered by the next sequential retry, which finds the
-marker and records the existing review. If the pull request advances during review, GitHub
+PostgreSQL transaction. A crash after GitHub accepts a submitted review but
+before the database commits is recovered by the next sequential retry, which
+finds the marker and records the existing review. An ambiguous mutation result
+ends the attempt without guessing. The next invocation checks for that
+submitted marker first, then for one matching unpublished draft: this
+publisher, this run marker, the exact reviewed head, `PENDING`, and no
+submission. Only that draft is deleted and recreated. Unrelated drafts,
+mismatched author or commit, and submitted reviews are never deleted. There is
+no per-comment resume state machine. If the pull request advances during review, GitHub
 retains the review against its original commit and may display affected inline
 comments as outdated. Publishing against the reviewed commit preserves useful
 subscription-funded work and follows GitHub's normal commit-specific review

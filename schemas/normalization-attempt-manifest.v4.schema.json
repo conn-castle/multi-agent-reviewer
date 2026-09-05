@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/normalization-attempt-manifest.v3.schema.json",
-  "title": "Normalization attempt manifest v3",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/normalization-attempt-manifest.v4.schema.json",
+  "title": "Normalization attempt manifest v4",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,7 +18,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "normalization-attempt-manifest.v3"
+      "const": "normalization-attempt-manifest.v4"
     },
     "run_id": {
       "type": "string",
@@ -251,7 +251,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "const": "normalization-instruction.v3"
+          "const": "normalization-instruction.v4"
         }
       }
     },
@@ -272,7 +272,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "const": "normalized-review.v1"
+          "const": "normalized-review.v2"
         }
       }
     },

@@ -44,7 +44,7 @@ func TestCanonicalizeRejectsMarkerSentinel(t *testing.T) {
 }
 
 func TestCanonicalizePreservesCommentLocations(t *testing.T) {
-	raw := []byte(`{"overall_markdown":"Overall unchanged.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"},{"body":"Check old implementation.","path":"old.go","line":99,"side":"LEFT"}]}`)
+	raw := []byte(`{"overall_markdown":"Overall unchanged.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"},{"body":"Check old implementation.","path":"old.go","line":99,"side":"LEFT"}],"file_comments":[{"body":"Check file-level finding.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"}]}`)
 	result, err := Canonicalize(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +58,10 @@ func TestCanonicalizePreservesCommentLocations(t *testing.T) {
 	}
 	if !reflect.DeepEqual(result.Review.InlineComments, want) {
 		t.Fatalf("comments changed: %+v", result.Review.InlineComments)
+	}
+	wantFile := []FileComment{{Body: "Check file-level finding.", Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: SideRight}}
+	if !reflect.DeepEqual(result.Review.FileComments, wantFile) {
+		t.Fatalf("file comments changed: %+v", result.Review.FileComments)
 	}
 	stored, err := Revalidate(result.Canonical)
 	if err != nil {
@@ -86,6 +90,10 @@ func TestCanonicalizeRejectsUnknownFieldsTrailingJSONAndBadValues(t *testing.T) 
 		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":".","line":1,"side":"RIGHT"}]}`,
 		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"..","line":1,"side":"RIGHT"}]}`,
 		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"x","path":"","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"x","path":"file.go","line":0,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"x","path":"file.go","line":1,"side":"UP"}]}`,
+		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"bad\u0007","path":"file.go","line":1,"side":"RIGHT"}]}`,
+		`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"x","path":"../secret","line":1,"side":"RIGHT"}]}`,
 	}
 	for _, raw := range cases {
 		if _, err := Canonicalize([]byte(raw)); reviewer.Classify(err) != reviewer.InvalidOutput {
@@ -152,6 +160,17 @@ func TestInspectRawFileRejectsCredentialsAndLeavesNoBody(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "sk-ant-") {
 		t.Fatalf("leaked credential: %v", err)
+	}
+}
+
+func TestCanonicalizeRejectsFileCommentMarkerAndCredential(t *testing.T) {
+	marker := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"x ` + MarkerSentinel + `","path":"file.go","line":1,"side":"RIGHT"}]}`)
+	if _, err := Canonicalize(marker); reviewer.Classify(err) != reviewer.InvalidOutput {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+	}
+	secret := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA","path":"file.go","line":1,"side":"RIGHT"}]}`)
+	if _, err := Canonicalize(secret); reviewer.Classify(err) != reviewer.CredentialDetected {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}
 }
 
