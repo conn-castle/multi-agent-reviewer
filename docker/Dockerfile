@@ -32,7 +32,6 @@ RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
     install -m 0555 /tmp/gh_2.82.1_linux_amd64/bin/gh /usr/local/bin/gh; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.82.1_linux_amd64
-COPY fixtures /opt/mar/fixtures
 
 FROM runtime-base AS codex
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

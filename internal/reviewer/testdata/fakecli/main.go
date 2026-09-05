@@ -37,9 +37,6 @@ func main() {
 			fmt.Println(item)
 		}
 		return
-	case "print-uid":
-		fmt.Printf("uid=%d gid=%d\n", os.Getuid(), os.Getgid())
-		return
 	case "hang-descendant":
 		hangDescendant()
 		return
