@@ -32,9 +32,6 @@ func Canonicalize(raw []byte) (CanonicalResult, error) {
 	if result.InlineComments == nil {
 		result.InlineComments = []InlineComment{}
 	}
-	if result.FileComments == nil {
-		result.FileComments = []FileComment{}
-	}
 	if ContainsMarkerSentinel(result) {
 		return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
 	}
@@ -92,6 +89,9 @@ func validateReview(review Review) error {
 		if err := validateLocated(comment.Body, comment.Path, comment.Line, comment.Side, "inline comment"); err != nil {
 			return err
 		}
+	}
+	if review.FileComments == nil {
+		return classified(reviewer.InvalidOutput, "output", "file comments are required")
 	}
 	if len(review.FileComments) > MaxFileComments {
 		return classified(reviewer.InvalidOutput, "output", "file comment count exceeds the limit")

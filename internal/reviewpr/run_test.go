@@ -535,7 +535,7 @@ func writeNormalizeSchema(t *testing.T, root string) {
 }
 
 func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`)
+	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`)
 	return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
 }
 

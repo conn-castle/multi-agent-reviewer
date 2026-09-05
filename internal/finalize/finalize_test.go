@@ -352,7 +352,7 @@ func TestFinalizeRejectsExistingPublicationOnDifferentCommit(t *testing.T) {
 
 func TestVerifyRejectsCredentialBearingCanonicalOutput(t *testing.T) {
 	fx := newFixture(t)
-	secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[]}` + "\n")
+	secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[],"file_comments":[]}` + "\n")
 	fx.replaceNormalized(secret)
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
 		t.Fatal("credential-bearing canonical output was accepted")
@@ -422,7 +422,7 @@ func TestFinalizePreservesMixedInlineAndFileLocations(t *testing.T) {
 
 func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
 	fx := newFixture(t)
-	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"bad","path":"README","line":99,"side":"RIGHT"}]}`))
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"bad","path":"README","line":99,"side":"RIGHT"}],"file_comments":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
 
 func TestFinalizeReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
 	fx := newFixture(t)
-	raw := []byte(`{"overall_markdown":"Check navigation.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}]}`)
+	raw := []byte(`{"overall_markdown":"Check navigation.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}],"file_comments":[]}`)
 	canonical, err := normalize.Canonicalize(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -508,7 +508,7 @@ func newFixture(t *testing.T) *fixture {
 `),
 	}
 	native := []byte("useful review")
-	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`))
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}

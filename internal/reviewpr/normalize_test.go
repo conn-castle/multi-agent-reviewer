@@ -169,7 +169,7 @@ func TestOffDiffInlineLocationIsPreservedAndPreviewed(t *testing.T) {
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-		body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"Specific finding.","path":"README","line":99,"side":"RIGHT"}]}`)
+		body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"Specific finding.","path":"README","line":99,"side":"RIGHT"}],"file_comments":[]}`)
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
 	})
 	result, err := Run(context.Background(), Options{
@@ -219,7 +219,7 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
-	secret := `{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[]}`
+	secret := `{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[],"file_comments":[]}`
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {

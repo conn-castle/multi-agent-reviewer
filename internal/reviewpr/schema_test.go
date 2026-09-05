@@ -140,6 +140,19 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 
 	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", normalize.SchemaFileName))
+	for _, path := range []string{"file.go", ".gitignore", ".github/workflows/ci.yml", "dir/file.name", ".../file", "dir with spaces/file.go"} {
+		raw, err := json.Marshal(normalize.Review{
+			OverallMarkdown: "Looks good.", Event: normalize.EventApprove,
+			InlineComments: []normalize.InlineComment{},
+			FileComments:   []normalize.FileComment{{Path: path, Line: 1, Side: normalize.SideRight, Body: "Check this."}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateJSON(reviewSchema, raw); err != nil {
+			t.Fatalf("valid relative path %q: %v", path, err)
+		}
+	}
 	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v4.schema.json"))
 	reviewRaw, err := json.Marshal(normalize.Review{
 		OverallMarkdown: "Looks good.",
@@ -176,9 +189,16 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		{name: "zero inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":0,"side":"RIGHT"}],"file_comments":[]}`},
 		{name: "negative inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":-1,"side":"RIGHT"}],"file_comments":[]}`},
 		{name: "missing file_comments", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}`},
+		{name: "null file_comments", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":null}`},
 		{name: "empty file body", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"","path":"file.go","line":1,"side":"RIGHT"}]}`},
 		{name: "empty file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"","line":1,"side":"RIGHT"}]}`},
 		{name: "zero file line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"file.go","line":0,"side":"RIGHT"}]}`},
+		{name: "absolute file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"/etc/passwd","line":1,"side":"RIGHT"}]}`},
+		{name: "dotdot file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"../secret","line":1,"side":"RIGHT"}]}`},
+		{name: "dotdot segment file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"a/../b","line":1,"side":"RIGHT"}]}`},
+		{name: "absolute inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"/etc/passwd","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "dotdot inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"../secret","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "dotdot segment inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"a/../b","line":1,"side":"RIGHT"}],"file_comments":[]}`},
 	} {
 		if err := validateJSON(reviewSchema, []byte(invalidReview.raw)); err == nil {
 			t.Fatalf("normalized review schema accepted invalid review (%s)", invalidReview.name)

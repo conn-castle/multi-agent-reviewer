@@ -16,7 +16,8 @@ func TestRevalidateRequiresCanonicalBytes(t *testing.T) {
   "event": "REQUEST_CHANGES",
   "inline_comments": [
     {"body": "Valid addition note.", "path": "file.go", "line": 2, "side": "RIGHT"}
-  ]
+  ],
+  "file_comments": []
 }`)
 	canonical, err := Canonicalize(raw)
 	if err != nil {
@@ -37,7 +38,7 @@ func TestRevalidateRequiresCanonicalBytes(t *testing.T) {
 }
 
 func TestCanonicalizeRejectsMarkerSentinel(t *testing.T) {
-	raw := []byte(`{"overall_markdown":"Looks good. ` + MarkerSentinel + `","event":"APPROVE","inline_comments":[]}`)
+	raw := []byte(`{"overall_markdown":"Looks good. ` + MarkerSentinel + `","event":"APPROVE","inline_comments":[],"file_comments":[]}`)
 	if _, err := Canonicalize(raw); reviewer.Classify(err) != reviewer.InvalidOutput {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}
@@ -134,7 +135,7 @@ func TestCanonicalizeReportsControlCharactersAndInvalidPathErrors(t *testing.T) 
 }
 
 func TestCanonicalizeAcceptsAllowedWhitespaceAndUnicodeAboveC1(t *testing.T) {
-	raw := []byte("{\n  \"overall_markdown\": \"Line 1\\twith tab\\r\\nand newline.\\nUnicode: caf\\u00e9 \\u00a0 non-breaking space \\ud83d\\udc4d\",\n  \"event\": \"APPROVE\",\n  \"inline_comments\": [\n    {\"body\": \"Valid \\t \\r\\n caf\\u00e9 \\ud83d\\udc4d\", \"path\": \"file.go\", \"line\": 2, \"side\": \"RIGHT\"}\n  ]\n}")
+	raw := []byte("{\n  \"overall_markdown\": \"Line 1\\twith tab\\r\\nand newline.\\nUnicode: caf\\u00e9 \\u00a0 non-breaking space \\ud83d\\udc4d\",\n  \"event\": \"APPROVE\",\n  \"inline_comments\": [\n    {\"body\": \"Valid \\t \\r\\n caf\\u00e9 \\ud83d\\udc4d\", \"path\": \"file.go\", \"line\": 2, \"side\": \"RIGHT\"}\n  ],\n  \"file_comments\": []\n}")
 	result, err := Canonicalize(raw)
 	if err != nil {
 		t.Fatalf("unexpected error for valid Unicode and allowed whitespace: %v", err)
@@ -163,6 +164,23 @@ func TestInspectRawFileRejectsCredentialsAndLeavesNoBody(t *testing.T) {
 	}
 }
 
+func TestCanonicalizeRejectsOmittedAndNullFileComments(t *testing.T) {
+	omitted := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`)
+	_, err := Canonicalize(omitted)
+	if reviewer.Classify(err) != reviewer.InvalidOutput || err == nil || !strings.Contains(err.Error(), "file comments are required") {
+		t.Fatalf("omitted class=%s err=%v", reviewer.Classify(err), err)
+	}
+	null := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":null}`)
+	_, err = Canonicalize(null)
+	if reviewer.Classify(err) != reviewer.InvalidOutput || err == nil || !strings.Contains(err.Error(), "file comments are required") {
+		t.Fatalf("null class=%s err=%v", reviewer.Classify(err), err)
+	}
+	empty := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`)
+	if _, err := Canonicalize(empty); err != nil {
+		t.Fatalf("empty slice err=%v", err)
+	}
+}
+
 func TestCanonicalizeRejectsFileCommentMarkerAndCredential(t *testing.T) {
 	marker := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"x ` + MarkerSentinel + `","path":"file.go","line":1,"side":"RIGHT"}]}`)
 	if _, err := Canonicalize(marker); reviewer.Classify(err) != reviewer.InvalidOutput {
@@ -180,7 +198,8 @@ func TestCanonicalizeRescansCanonicalOutput(t *testing.T) {
   "event": "APPROVE",
   "inline_comments": [
     {"body": "token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA", "path": "missing.go", "line": 1, "side": "RIGHT"}
-  ]
+  ],
+  "file_comments": []
 }`)
 	_, err := Canonicalize(raw)
 	if reviewer.Classify(err) != reviewer.CredentialDetected {

@@ -3,6 +3,7 @@ package githubcli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -149,6 +150,22 @@ func TestGraphQLTreatsHTTP200ErrorsAsFailure(t *testing.T) {
 	_, err := client.GraphQL(context.Background(), []byte(`{"query":"mutation { addPullRequestReviewThread }"}`))
 	if err == nil || !strings.Contains(err.Error(), "Could not add pull request review thread") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestGraphQLHonorsContextBeforeEnvelope(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	envelope := []byte(`{"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Could not add pull request review thread","path":["addPullRequestReviewThread"]}]}`)
+	client := Client{Run: func(ctx context.Context, _ string, _ []string, _ RunOpts) ([]byte, error) {
+		return envelope, ctx.Err()
+	}}
+	_, err := client.GraphQL(ctx, []byte(`{"query":"mutation { addPullRequestReviewThread }"}`))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "Could not add pull request review thread") {
+		t.Fatalf("masked timeout as GraphQL error: %v", err)
 	}
 }
 

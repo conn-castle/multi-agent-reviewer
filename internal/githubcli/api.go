@@ -139,13 +139,15 @@ func (c Client) GraphQL(ctx context.Context, payload []byte) ([]byte, error) {
 		return nil, fmt.Errorf("GitHub GraphQL request failed")
 	}
 	out, err := c.invoke(ctx, apiArgs("graphql", "--input", "-"), payload)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return out, ctxErr
+		}
+	}
 	if gqlErr := graphqlEnvelopeError(out); gqlErr != nil {
 		return out, gqlErr
 	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return out, ctx.Err()
-		}
 		status := StatusFromError(err, out)
 		if status == 401 || status == 403 {
 			return out, fmt.Errorf("GitHub authentication is required")
