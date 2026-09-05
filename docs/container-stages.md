@@ -23,9 +23,16 @@ Each container needs AWS S3 access and a region. Supply credentials through
 environment variables, never literal command arguments. Only prepare/finalize
 receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
 `MAR_GITHUB_APP_PRIVATE_KEY`. Finalize receives `MAR_DATABASE_URL` or the
-injected Aurora secret `MAR_DATABASE_SECRET`. Fixture finalize does not receive
-GitHub App credentials. The parent does not pass these credentials to the
-native child.
+injected Aurora secret `MAR_DATABASE_SECRET`. When `MAR_DATABASE_SECRET` is
+used, the finalizer connects using `sslmode=verify-full` against the official
+Amazon RDS Global CA bundle pinned at `/etc/ssl/certs/rds-ca-bundle.pem` in
+the trusted container image. To upgrade this trust bundle, download the
+official `global-bundle.pem` from
+`https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`, compute
+its SHA256 digest, update the `ADD --checksum=sha256:...` directive in
+`docker/Dockerfile` (`trusted` target), and rebuild the trusted image.
+Fixture finalize does not receive GitHub App credentials. The parent does
+not pass these credentials to the native child.
 
 All reviewers and the Codex normalizer use native YOLO permissions, with no
 interactive approval or command-specific allowlist. The outer container, not

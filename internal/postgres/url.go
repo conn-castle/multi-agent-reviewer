@@ -22,8 +22,14 @@ type secretFields struct {
 	DBName   string `json:"dbname"`
 }
 
+// DefaultRDSCAPath is the pinned Amazon RDS Global CA bundle location in trusted images.
+// Upgrading the bundle requires pinning the verified SHA256 digest in docker/Dockerfile
+// from https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem.
+const DefaultRDSCAPath = "/etc/ssl/certs/rds-ca-bundle.pem"
+
 // URLFromSecret builds a postgres URL from an RDS-generated secret JSON object.
-// Userinfo is URL-encoded so generated passwords remain valid.
+// Userinfo is URL-encoded so generated passwords remain valid. The connection
+// enforces sslmode=verify-full authenticated by the trusted Amazon RDS CA bundle.
 func URLFromSecret(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -47,7 +53,8 @@ func URLFromSecret(raw string) (string, error) {
 		Path:   "/" + secret.DBName,
 	}
 	q := u.Query()
-	q.Set("sslmode", "require")
+	q.Set("sslmode", "verify-full")
+	q.Set("sslrootcert", DefaultRDSCAPath)
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }

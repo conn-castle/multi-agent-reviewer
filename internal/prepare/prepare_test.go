@@ -34,7 +34,7 @@ func TestParseRepository(t *testing.T) {
 
 func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 	ok := Manifest{
-		SchemaVersion:     runManifestSchema,
+		SchemaVersion:     RunManifestSchema,
 		RunID:             "abcdefghijklmnop",
 		Repository:        RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1},
 		PullRequest:       3,

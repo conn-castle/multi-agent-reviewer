@@ -552,9 +552,14 @@ version and in a Region that support auto-pause, configured with a minimum
 capacity of 0 ACU and the five-minute minimum auto-pause interval. This accepts
 cold-start latency in exchange for zero database compute charges while idle.
 Storage, I/O, backups, and other non-instance resources can still incur idle
-charges. A single writer also does not provide instance-level high
-availability; additional readers are deferred until product availability
-requirements justify their ongoing cost.
+charges. Aurora automated backups provide a 7-day retention window for
+continuous point-in-time recovery (PITR) against operational errors or data
+corruption. Continuous PITR rollback capability is bounded by this 7-day automated
+backup window, whereas indefinite persistence of historical review records is
+provided by cluster lifecycle retention (`RemovalPolicy.RETAIN` and deletion
+protection) rather than continuous point-in-time recovery. A single writer also
+does not provide instance-level high availability; additional readers are
+deferred until product availability requirements justify their ongoing cost.
 
 The application must tolerate an ordinary resume of approximately 15 seconds
 and a potentially longer resume after prolonged inactivity. It must also avoid

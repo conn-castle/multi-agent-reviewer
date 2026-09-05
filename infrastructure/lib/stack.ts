@@ -139,6 +139,9 @@ export class ReviewerStack extends cdk.Stack {
       writer: rds.ClusterInstance.serverlessV2("Writer", {
         publiclyAccessible: false,
       }),
+      backup: {
+        retention: cdk.Duration.days(7),
+      },
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
       securityGroups: [auroraSg],
@@ -552,9 +555,7 @@ function trustedStage(
   mountScratch(container);
   denyDeletes(task.taskRole);
   if (opts.bucket) {
-    for (const pattern of opts.s3ReadPatterns ?? []) {
-      opts.bucket.grantRead(task.taskRole, pattern);
-    }
+    grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
   }
   if (opts.bucket && opts.s3WritePrefix) {
     grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
@@ -640,9 +641,7 @@ function providerStage(
   }
   denyDeletes(task.taskRole);
   if (opts.bucket) {
-    for (const pattern of opts.s3ReadPatterns ?? []) {
-      opts.bucket.grantRead(task.taskRole, pattern);
-    }
+    grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
   }
   if (opts.bucket && opts.s3WritePrefix) {
     grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
@@ -712,6 +711,22 @@ function grantCreateOnly(
     new iam.PolicyStatement({
       actions: ["s3:PutObject", "s3:AbortMultipartUpload"],
       resources: [bucket.arnForObjects(prefix + "*")],
+    }),
+  );
+}
+
+function grantReadOnly(
+  bucket: s3.IBucket,
+  role: iam.IRole,
+  patterns?: string[],
+): void {
+  if (!patterns || patterns.length === 0) {
+    return;
+  }
+  role.addToPrincipalPolicy(
+    new iam.PolicyStatement({
+      actions: ["s3:GetObject", "s3:GetObjectVersion"],
+      resources: patterns.map((pattern) => bucket.arnForObjects(pattern)),
     }),
   );
 }

@@ -39,8 +39,11 @@ type SFNAPI interface {
 
 func LoadClients(ctx context.Context) (Clients, error) {
 	cfg, err := config.LoadDefaultConfig(ctx)
-	if err != nil || strings.TrimSpace(cfg.Region) == "" {
-		return Clients{}, fmt.Errorf("AWS credentials or configuration are not available")
+	if err != nil {
+		return Clients{}, fmt.Errorf("AWS configuration could not be loaded: %w", err)
+	}
+	if strings.TrimSpace(cfg.Region) == "" {
+		return Clients{}, fmt.Errorf("AWS region is not configured")
 	}
 	return Clients{
 		SSM: ssm.NewFromConfig(cfg),

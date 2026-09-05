@@ -161,6 +161,7 @@ test("Aurora is one private serverless v2 writer with min 0 and five-minute paus
   template.hasResourceProperties("AWS::RDS::DBCluster", {
     Engine: "aurora-postgresql",
     EngineVersion: "16.13",
+    BackupRetentionPeriod: 7,
     ServerlessV2ScalingConfiguration: {
       MinCapacity: 0,
       MaxCapacity: 1,
@@ -281,6 +282,13 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       )
       .flatMap(resourcesOf)
       .join(" ");
+    const bucketLevelActions = statements
+      .flatMap(actionsOf)
+      .filter(
+        (action) =>
+          action.startsWith("s3:GetBucket") || action.startsWith("s3:List"),
+      );
+    expect(bucketLevelActions).toEqual([]);
     for (const provider of ["codex", "claude", "antigravity", "grok"]) {
       if (
         id.startsWith(

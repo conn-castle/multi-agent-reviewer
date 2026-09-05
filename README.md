@@ -139,6 +139,13 @@ authorization.
 Aurora, its database secret, and EFS are retained on stack removal or
 replacement; Aurora also has deletion protection. Teardown therefore does not
 erase history, and retained storage remains billable until explicitly removed.
+Aurora automated backups provide continuous point-in-time recovery (PITR) for up
+to 7 days to recover from operational defects or data corruption; indefinite
+retention of historical database records across stack lifecycles is governed by
+cluster lifecycle retention and deletion protection rather than the PITR window.
+Aurora connections established from Secrets Manager credentials enforce
+`sslmode=verify-full` against the Amazon RDS Global CA bundle pinned in the
+trusted image (`/etc/ssl/certs/rds-ca-bundle.pem`).
 
 Prove Map concurrency and sibling isolation without subscription spend or
 GitHub writes. The default fixture succeeds and includes one committed
@@ -156,11 +163,11 @@ only Claude exercises the all-providers-failed path: normalization is skipped
 and no review is published. The failure fixture requires Grok in the selection.
 
 The fixture uses trusted tasks only. It canonicalizes a synthetic
-normalized-review.v2 document, records Aurora history, and publishes a reserved
-synthetic GitHub identity. It does not mint GitHub App tokens or claim provider
-authentication. Auth task definitions exist in the stack for the live
-deployment, but `hosted-auth`, `hosted-start`, and `cloud-stage auth` are not
-implemented yet and must not be invoked.
+normalized-review.v2 document, records Aurora history with a reserved
+synthetic fixture identity without performing GitHub writes, and does not mint
+GitHub App tokens or claim provider authentication. Auth task definitions exist
+in the stack for the live deployment, but `hosted-auth`, `hosted-start`, and
+`cloud-stage auth` are not implemented yet and must not be invoked.
 
 The fixture starter checks for running executions, but simultaneous starts can
 both pass this check. Run `hosted-fixture` commands one at a time to avoid extra

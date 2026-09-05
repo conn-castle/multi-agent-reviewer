@@ -125,7 +125,7 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 		artifactsList = append(artifactsList, prepare.Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
 	manifest := prepare.Manifest{
-		SchemaVersion:     "run-manifest.v1",
+		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             req.RunID,
 		Repository:        prepare.RepositoryIdentity{Owner: owner, Name: name, ID: 1},
 		PullRequest:       req.PullNumber,

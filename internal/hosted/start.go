@@ -189,7 +189,10 @@ func Wait(ctx context.Context, api SFNAPI, arn string) (WaitResult, error) {
 	for {
 		out, err := api.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 		if err != nil {
-			return WaitResult{}, fmt.Errorf("hosted execution could not be described")
+			if ctx.Err() != nil {
+				return WaitResult{}, ctx.Err()
+			}
+			return WaitResult{}, fmt.Errorf("hosted execution could not be described: %w", err)
 		}
 		result := WaitResult{
 			Status: string(out.Status),
