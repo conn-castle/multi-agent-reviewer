@@ -43,7 +43,7 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	if err := os.WriteFile(schema, []byte(`{"type":"object"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runner := &recordingNormalizeRunner{body: []byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}`)}
+	runner := &recordingNormalizeRunner{body: []byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[]}`)}
 	adapter := NewCodex(reviewer.Config{
 		Binary:     "/bin/true",
 		AuthSource: auth,

@@ -29,11 +29,11 @@ func TestDecodeRequestRejectsBodiesAndUnknownFields(t *testing.T) {
 
 func TestRenderRejectsMarkerSentinelAndSharesPreviewBody(t *testing.T) {
 	review := normalize.Review{OverallMarkdown: "Looks good.\n" + MarkerLine("abcdefghijklmnop"), Event: normalize.EventApprove}
-	if _, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review); err == nil {
+	if _, err := Render("abcdefghijklmnop", "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), review); err == nil {
 		t.Fatal("sentinel in overall markdown was rendered")
 	}
 	review.OverallMarkdown = "Looks good."
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestFindMarkerIgnoresOtherAuthorsAndPendingDrafts(t *testing.T) {
 
 func TestCreatePostsExactRenderedPayload(t *testing.T) {
 	review := normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove, InlineComments: []normalize.InlineComment{{Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: normalize.SideRight, Body: "Check navigation."}}}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,7 @@ func TestMissingProviderManifestFailsFinalizer(t *testing.T) {
 
 func TestCreateRejectsDifferentCommit(t *testing.T) {
 	review := normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestFinalizeRejectsCreatedDifferentCommit(t *testing.T) {
 
 func TestFinalizeRejectsMarkerOnDifferentCommitWithoutDuplicate(t *testing.T) {
 	fx := newFixture(t)
-	rendered, err := Render(fx.runID, strings.Repeat("b", 40), normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove})
+	rendered, err := Render(fx.runID, "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestFinalizeRejectsExistingPublicationOnDifferentCommit(t *testing.T) {
 
 func TestVerifyRejectsCredentialBearingCanonicalOutput(t *testing.T) {
 	fx := newFixture(t)
-	secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[]}` + "\n")
+	secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[],"file_comments":[]}` + "\n")
 	fx.replaceNormalized(secret)
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
 		t.Fatal("credential-bearing canonical output was accepted")
@@ -392,17 +392,41 @@ func TestVerifyRejectsCanonicalByteMismatch(t *testing.T) {
 	}
 }
 
-func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
+func TestFinalizePreservesMixedInlineAndFileLocations(t *testing.T) {
 	fx := newFixture(t)
-	invalid, err := json.MarshalIndent(normalize.Review{
-		OverallMarkdown: "Looks good.",
-		Event:           normalize.EventApprove,
-		InlineComments:  []normalize.InlineComment{{Body: "bad", Path: "README", Line: 99, Side: normalize.SideRight}},
-	}, "", "  ")
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Mixed findings.","event":"REQUEST_CHANGES","inline_comments":[{"body":"On the hunk.","path":"README","line":1,"side":"RIGHT"}],"file_comments":[{"body":"Check previous navigation.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"},{"body":"Old line.","path":"old.go","line":9,"side":"LEFT"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	fx.replaceNormalized(append(invalid, '\n'))
+	fx.replaceNormalized(canonical.Canonical)
+	pub := &FakePublisher{Login: "publisher"}
+	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
+		t.Fatal(err)
+	}
+	if pub.Creates != 1 || len(pub.LastCreate.Comments) != 1 || len(pub.LastCreate.FileComments) != 2 {
+		t.Fatalf("published=%+v", pub.LastCreate)
+	}
+	got := pub.LastCreate.Comments[0]
+	if got.Path != "README" || got.Line != 1 || got.Side != "RIGHT" || got.Body != "On the hunk." {
+		t.Fatalf("inline changed: %+v", got)
+	}
+	head := strings.Repeat("b", 40)
+	merge := strings.Repeat("a", 40)
+	if pub.LastCreate.FileComments[0].Path != "src/components/human/ReviewDetail.tsx" || !strings.Contains(pub.LastCreate.FileComments[0].Body, "https://github.com/acme/widget/blob/"+head+"/src/components/human/ReviewDetail.tsx#L149") {
+		t.Fatalf("right file comment=%+v", pub.LastCreate.FileComments[0])
+	}
+	if pub.LastCreate.FileComments[1].Path != "old.go" || !strings.Contains(pub.LastCreate.FileComments[1].Body, "https://github.com/acme/widget/blob/"+merge+"/old.go#L9") {
+		t.Fatalf("left file comment=%+v", pub.LastCreate.FileComments[1])
+	}
+}
+
+func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
+	fx := newFixture(t)
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"bad","path":"README","line":99,"side":"RIGHT"}],"file_comments":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.replaceNormalized(canonical.Canonical)
 	pub := &FakePublisher{Login: "publisher"}
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
 		t.Fatal(err)
@@ -419,7 +443,7 @@ func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
 
 func TestFinalizeReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
 	fx := newFixture(t)
-	raw := []byte(`{"overall_markdown":"Check navigation.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}]}`)
+	raw := []byte(`{"overall_markdown":"Check navigation.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}],"file_comments":[]}`)
 	canonical, err := normalize.Canonicalize(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -484,7 +508,7 @@ func newFixture(t *testing.T) *fixture {
 `),
 	}
 	native := []byte("useful review")
-	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`))
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}

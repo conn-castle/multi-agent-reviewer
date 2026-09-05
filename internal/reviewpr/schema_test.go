@@ -139,12 +139,26 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatal("invalid run manifest was accepted")
 	}
 
-	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalized-review.v1.schema.json"))
-	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v3.schema.json"))
+	reviewSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", normalize.SchemaFileName))
+	for _, path := range []string{"file.go", ".gitignore", ".github/workflows/ci.yml", "dir/file.name", ".../file", "dir with spaces/file.go"} {
+		raw, err := json.Marshal(normalize.Review{
+			OverallMarkdown: "Looks good.", Event: normalize.EventApprove,
+			InlineComments: []normalize.InlineComment{},
+			FileComments:   []normalize.FileComment{{Path: path, Line: 1, Side: normalize.SideRight, Body: "Check this."}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateJSON(reviewSchema, raw); err != nil {
+			t.Fatalf("valid relative path %q: %v", path, err)
+		}
+	}
+	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v4.schema.json"))
 	reviewRaw, err := json.Marshal(normalize.Review{
 		OverallMarkdown: "Looks good.",
 		Event:           normalize.EventApprove,
 		InlineComments:  []normalize.InlineComment{},
+		FileComments:    []normalize.FileComment{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -169,11 +183,24 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		name string
 		raw  string
 	}{
-		{name: "empty overall_markdown", raw: `{"overall_markdown":"","event":"APPROVE","inline_comments":[]}`},
-		{name: "empty inline body", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"","path":"file.go","line":1,"side":"RIGHT"}]}`},
-		{name: "empty inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"","line":1,"side":"RIGHT"}]}`},
-		{name: "zero inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":0,"side":"RIGHT"}]}`},
-		{name: "negative inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":-1,"side":"RIGHT"}]}`},
+		{name: "empty overall_markdown", raw: `{"overall_markdown":"","event":"APPROVE","inline_comments":[],"file_comments":[]}`},
+		{name: "empty inline body", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"","path":"file.go","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "empty inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "zero inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":0,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "negative inline line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file.go","line":-1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "missing file_comments", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}`},
+		{name: "null file_comments", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":null}`},
+		{name: "empty file body", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"","path":"file.go","line":1,"side":"RIGHT"}]}`},
+		{name: "empty file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"","line":1,"side":"RIGHT"}]}`},
+		{name: "zero file line", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"file.go","line":0,"side":"RIGHT"}]}`},
+		{name: "absolute file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"/etc/passwd","line":1,"side":"RIGHT"}]}`},
+		{name: "dotdot file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"../secret","line":1,"side":"RIGHT"}]}`},
+		{name: "dotdot segment file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"a/../b","line":1,"side":"RIGHT"}]}`},
+		{name: "absolute inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"/etc/passwd","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "dotdot inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"../secret","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "dotdot segment inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"a/../b","line":1,"side":"RIGHT"}],"file_comments":[]}`},
+		{name: "nul file path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[{"body":"ok","path":"file\u0000.go","line":1,"side":"RIGHT"}]}`},
+		{name: "nul inline path", raw: `{"overall_markdown":"ok","event":"APPROVE","inline_comments":[{"body":"ok","path":"file\u0000.go","line":1,"side":"RIGHT"}],"file_comments":[]}`},
 	} {
 		if err := validateJSON(reviewSchema, []byte(invalidReview.raw)); err == nil {
 			t.Fatalf("normalized review schema accepted invalid review (%s)", invalidReview.name)
@@ -204,8 +231,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		CompletedAt:          "2026-09-04T03:01:00Z",
 		ElapsedMS:            1000,
 		RawModelOutputSHA256: strings.Repeat("e", 64),
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v3"},
-		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: "normalized-review.v1"},
+		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: normalize.InstructionVersion},
+		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: normalize.SchemaVersion},
 		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 		NormalizedOutput:     &RetainedObject{Path: "normalized-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
 	})
@@ -263,8 +290,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		CompletedAt:          "2026-09-04T03:01:00Z",
 		ElapsedMS:            1000,
 		RawModelOutputSHA256: strings.Repeat("e", 64),
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: "normalization-instruction.v3"},
-		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: "normalized-review.v1"},
+		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: normalize.InstructionVersion},
+		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: normalize.SchemaVersion},
 		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 	})
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -49,6 +50,9 @@ func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
 	}
 	if !slices.Contains(rawArgs, "normalize") {
 		t.Fatal("missing normalize command")
+	}
+	if !slices.Contains(rawArgs, "/schema/"+normalize.SchemaFileName) {
+		t.Fatalf("container default schema file=%s", args)
 	}
 	if strings.Contains(args, "/checkout") {
 		t.Fatal("normalizer received a checkout mount")

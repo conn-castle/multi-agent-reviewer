@@ -3,6 +3,7 @@ package githubcli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -129,6 +130,57 @@ func TestParseDiagnosticAllowlistsFields(t *testing.T) {
 	}
 	if strings.Contains(diag.Error(), "ghp_") {
 		t.Fatal("diagnostic echoed arbitrary error text")
+	}
+}
+
+func TestParseDiagnosticAcceptsStringErrors(t *testing.T) {
+	diag := ParseDiagnostic(422, []byte(`{"message":"Validation Failed","errors":["Line could not be resolved","token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]}`))
+	if !strings.Contains(diag.Error(), "Line could not be resolved") || !strings.Contains(diag.Error(), "HTTP 422") {
+		t.Fatalf("diag=%s", diag.Error())
+	}
+	if strings.Contains(diag.Error(), "ghp_") {
+		t.Fatal("diagnostic echoed a secret-bearing string error")
+	}
+}
+
+func TestGraphQLTreatsHTTP200ErrorsAsFailure(t *testing.T) {
+	client := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return []byte(`{"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Could not add pull request review thread","path":["addPullRequestReviewThread"]}]}`), nil
+	}}
+	_, err := client.GraphQL(context.Background(), []byte(`{"query":"mutation { addPullRequestReviewThread }"}`))
+	if err == nil || !strings.Contains(err.Error(), "Could not add pull request review thread") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestGraphQLHonorsContextBeforeEnvelope(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	envelope := []byte(`{"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Could not add pull request review thread","path":["addPullRequestReviewThread"]}]}`)
+	client := Client{Run: func(ctx context.Context, _ string, _ []string, _ RunOpts) ([]byte, error) {
+		return envelope, ctx.Err()
+	}}
+	_, err := client.GraphQL(ctx, []byte(`{"query":"mutation { addPullRequestReviewThread }"}`))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "Could not add pull request review thread") {
+		t.Fatalf("masked timeout as GraphQL error: %v", err)
+	}
+}
+
+func TestDeleteUsesDeleteMethod(t *testing.T) {
+	var gotArgs []string
+	client := Client{Run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return nil, nil
+	}}
+	status, _, err := client.Delete(context.Background(), "repos/acme/widget/pulls/3/reviews/9")
+	if err != nil || status != 204 {
+		t.Fatalf("status=%d err=%v", status, err)
+	}
+	if methodOf(gotArgs) != "DELETE" {
+		t.Fatalf("args=%v", gotArgs)
 	}
 }
 

@@ -236,7 +236,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if !norm.Skipped {
 		agg.Normalization = &norm
 		if norm.Review != nil {
-			agg.Preview = renderPreview(agg.RunID, prepared.HeadCommit, *norm.Review)
+			agg.Preview = renderPreview(agg.RunID, prepared.Owner, prepared.Name, prepared.HeadCommit, prepared.MergeBase, *norm.Review)
 		}
 	}
 	finalizeRun(ctx, opts, env, &agg)

@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -519,7 +520,7 @@ func makeAuth(t *testing.T, root string, providers ...string) {
 
 func writeNormalizeSchema(t *testing.T, root string) {
 	t.Helper()
-	src := filepath.Join(repoRoot(t), "schemas", "normalized-review.v1.schema.json")
+	src := filepath.Join(repoRoot(t), "schemas", normalize.SchemaFileName)
 	data, err := os.ReadFile(src)
 	if err != nil {
 		t.Fatal(err)
@@ -528,13 +529,13 @@ func writeNormalizeSchema(t *testing.T, root string) {
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(destDir, "normalized-review.v1.schema.json"), data, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(destDir, normalize.SchemaFileName), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`)
+	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`)
 	return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
 }
 

@@ -2,7 +2,7 @@ package manifests
 
 const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v1"
-	NormalizationAttemptSchema     = "normalization-attempt-manifest.v3"
+	NormalizationAttemptSchema     = "normalization-attempt-manifest.v4"
 	RunManifestSchema              = "run-manifest.v1"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"

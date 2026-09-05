@@ -81,8 +81,10 @@ run. It then prepares one credential-free snapshot, uploads it immutably to
 `runs/{run_id}/...` (writing `run-manifest.json` last), and gives every
 selected provider its own verified S3 download of that same input. After every
 provider finishes, one Codex normalization synthesizes a single review from
-the available native results against the exact reviewed diff. Requested
-inline locations are preserved; unsupported locations fail publication
+the available native results against the exact reviewed diff. The normalizer
+explicitly selects inline comments or file-level threads with exact-commit
+line links for off-hunk findings in changed files. Unsupported locations,
+including file-level lines absent from the referenced blob, fail publication
 explicitly. One trusted finalizer then
 revalidates S3 evidence, records the run and every attempt in PostgreSQL, and
 publishes at most one GitHub review against the reviewed head. Use

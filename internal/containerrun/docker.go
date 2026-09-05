@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -380,7 +381,7 @@ func NormalizeArgs(job NormalizeJob) []string {
 	}
 	schemaFile := job.SchemaFile
 	if schemaFile == "" {
-		schemaFile = "normalized-review.v1.schema.json"
+		schemaFile = normalize.SchemaFileName
 	}
 	outputFile := job.OutputFile
 	if outputFile == "" {
