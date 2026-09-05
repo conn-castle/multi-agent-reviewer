@@ -224,7 +224,12 @@ the output body is never persisted, previewed, or published. Trusted code
 validates the JSON contract without checking whether comment locations appear
 in diff hunks and without moving comments between inline, file-level, and
 overall bodies. The publisher obeys the explicit kind. Invalid or unsupported
-locations fail publication; they are not repaired. The finalizer verifies
+locations fail publication; they are not repaired. Mixed publication reads
+each file-comment blob at the preserved head or merge-base commit and fails
+closed if that path is missing, not a file, or the line does not exist. File
+reads use the Contents API's base64 response, limited to 1 MiB per file;
+larger or unreadable files fail explicitly rather than skipping validation. It
+does not relocate findings or parse permalinks. The finalizer verifies
 artifact integrity and the stored JSON contract before publication. Milestone 1
 discards credential-rejected bodies instead of redacting or quarantining them:
 credential disclosure should be exceptional, and fail-closed discard

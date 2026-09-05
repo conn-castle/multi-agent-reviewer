@@ -214,8 +214,13 @@ func SafeAPIPath(path string) (string, error) {
 	if strings.Contains(path, "?") {
 		base, _, _ = strings.Cut(path, "?")
 	}
-	if base == "" || strings.Contains(base, "..") || strings.HasPrefix(base, "/") {
+	if base == "" || strings.HasPrefix(base, "/") {
 		return "", fmt.Errorf("GitHub API path is invalid")
+	}
+	for _, segment := range strings.Split(base, "/") {
+		if segment == "." || segment == ".." {
+			return "", fmt.Errorf("GitHub API path is invalid")
+		}
 	}
 	return path, nil
 }

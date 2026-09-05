@@ -3,8 +3,10 @@ package finalize
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -34,11 +36,11 @@ func TestRenderFileCommentsUseExactCommitLinks(t *testing.T) {
 	}
 	right := "https://github.com/acme/widget/blob/" + head + "/src/a%20b.go#L149"
 	left := "https://github.com/acme/widget/blob/" + merge + "/old.go#L7"
-	if rendered.FileComments[0].Path != "src/a b.go" || !strings.HasSuffix(rendered.FileComments[0].Body, right) {
-		t.Fatalf("right=%q", rendered.FileComments[0].Body)
+	if rendered.FileComments[0].Path != "src/a b.go" || rendered.FileComments[0].Commit != head || rendered.FileComments[0].Line != 149 || !strings.HasSuffix(rendered.FileComments[0].Body, right) {
+		t.Fatalf("right=%+v", rendered.FileComments[0])
 	}
-	if rendered.FileComments[1].Path != "old.go" || !strings.HasSuffix(rendered.FileComments[1].Body, left) {
-		t.Fatalf("left=%q", rendered.FileComments[1].Body)
+	if rendered.FileComments[1].Path != "old.go" || rendered.FileComments[1].Commit != merge || rendered.FileComments[1].Line != 7 || !strings.HasSuffix(rendered.FileComments[1].Body, left) {
+		t.Fatalf("left=%+v", rendered.FileComments[1])
 	}
 	if _, err := json.Marshal(rendered); err != nil {
 		t.Fatal(err)
@@ -101,6 +103,7 @@ func TestCreateFileOnlyUsesPendingGraphQLAndSubmit(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +138,7 @@ func TestCreateMixedReviewPostsInlineThenFileThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err != nil {
 		t.Fatal(err)
 	}
@@ -158,6 +162,7 @@ func TestCreateRecoversMatchingPendingDraftThenPublishesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	gh.failKind = "thread"
 	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil {
 		t.Fatal("interrupted thread creation succeeded")
@@ -190,6 +195,7 @@ func TestCreateInterruptionAfterThreadDoesNotSubmitTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	gh.failKind = "submit"
 	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil {
 		t.Fatal("interrupted submit succeeded")
@@ -215,6 +221,7 @@ func TestCreateReplayAfterSubmitDoesNotDuplicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	first, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
 	if err != nil {
 		t.Fatal(err)
@@ -240,6 +247,7 @@ func TestCreateLostSubmitResponseIsRecoveredByMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	gh.failKind = "submit-lost"
 	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil {
 		t.Fatal("lost submit response succeeded")
@@ -317,6 +325,7 @@ func TestCreateIgnoresOtherAuthorPendingDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	gh.addReview(map[string]any{
 		"id": 9, "body": rendered.Body, "state": "PENDING", "html_url": "https://github.com/acme/widget/pull/3#pullrequestreview-9",
 		"commit_id": strings.Repeat("b", 40), "user": map[string]any{"login": "someone-else"},
@@ -366,6 +375,7 @@ func TestCreateReportsGraphQLEnvelopeErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := newPublicationGitHub(t)
+	gh.allow(rendered.FileComments)
 	gh.failKind = "graphql-errors"
 	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil || !strings.Contains(err.Error(), "Could not add pull request review thread") {
 		t.Fatalf("err=%v", err)
@@ -397,11 +407,165 @@ func TestCreateReportsStringArrayDiagnostics(t *testing.T) {
 	}
 }
 
+func TestCreateFileCommentsAcceptsLeftAndRightBlobs(t *testing.T) {
+	t.Parallel()
+	head := strings.Repeat("b", 40)
+	merge := strings.Repeat("a", 40)
+	review := normalize.Review{
+		OverallMarkdown: "Mixed sides.",
+		Event:           normalize.EventComment,
+		FileComments: []normalize.FileComment{
+			{Body: "Right finding.", Path: "src/new.go", Line: 2, Side: normalize.SideRight},
+			{Body: "Left finding.", Path: "old.go", Line: 1, Side: normalize.SideLeft},
+		},
+	}
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", head, merge, review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := newPublicationGitHub(t)
+	gh.setBlob(head, "src/new.go", []byte("one\ntwo\n"))
+	gh.setBlob(merge, "old.go", []byte("base"))
+	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ReviewID != 1 || gh.creates != 1 || gh.threads != 2 || gh.submits != 1 || gh.deletes != 0 {
+		t.Fatalf("created=%+v gh=%+v", created, gh.counts())
+	}
+}
+
+func TestCreateFileCommentRejectsMissingFileWithoutMutations(t *testing.T) {
+	t.Parallel()
+	review := normalize.Review{
+		OverallMarkdown: "Check navigation.",
+		Event:           normalize.EventComment,
+		FileComments:    []normalize.FileComment{{Body: "Off diff.", Path: "missing.go", Line: 1, Side: normalize.SideRight}},
+	}
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := newPublicationGitHub(t)
+	gh.addReview(map[string]any{
+		"id": 4, "body": rendered.Body, "state": "PENDING", "html_url": "https://github.com/acme/widget/pull/3#pullrequestreview-4",
+		"commit_id": strings.Repeat("b", 40), "user": map[string]any{"login": "publisher"},
+	})
+	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil || !strings.Contains(err.Error(), "file comment location is invalid") {
+		t.Fatalf("err=%v", err)
+	}
+	if gh.deletes != 0 || gh.creates != 0 || gh.threads != 0 || gh.submits != 0 || len(gh.pending()) != 1 {
+		t.Fatalf("mutated on missing file: %+v pending=%d", gh.counts(), len(gh.pending()))
+	}
+}
+
+func TestCreateFileCommentRejectsLinePastEOFWithoutMutations(t *testing.T) {
+	t.Parallel()
+	head := strings.Repeat("b", 40)
+	review := normalize.Review{
+		OverallMarkdown: "Check navigation.",
+		Event:           normalize.EventComment,
+		FileComments:    []normalize.FileComment{{Body: "Off diff.", Path: "file.go", Line: 3, Side: normalize.SideRight}},
+	}
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", head, strings.Repeat("a", 40), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := newPublicationGitHub(t)
+	gh.setBlob(head, "file.go", []byte("one\ntwo\n"))
+	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil || !strings.Contains(err.Error(), "file comment location is invalid") {
+		t.Fatalf("err=%v", err)
+	}
+	if gh.deletes != 0 || gh.creates != 0 || gh.threads != 0 || gh.submits != 0 {
+		t.Fatalf("mutated on EOF: %+v", gh.counts())
+	}
+}
+
+func TestCreateFileCommentRejectsEmptyBlobWithoutMutations(t *testing.T) {
+	t.Parallel()
+	head := strings.Repeat("b", 40)
+	review := normalize.Review{
+		OverallMarkdown: "Check navigation.",
+		Event:           normalize.EventComment,
+		FileComments:    []normalize.FileComment{{Body: "Off diff.", Path: "empty.go", Line: 1, Side: normalize.SideRight}},
+	}
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", head, strings.Repeat("a", 40), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := newPublicationGitHub(t)
+	gh.setBlob(head, "empty.go", []byte{})
+	if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil || !strings.Contains(err.Error(), "file comment location is invalid") {
+		t.Fatalf("err=%v", err)
+	}
+	if gh.deletes != 0 || gh.creates != 0 || gh.threads != 0 || gh.submits != 0 {
+		t.Fatalf("mutated on empty blob: %+v", gh.counts())
+	}
+}
+
+func TestCreateFileCommentRejectsUnreadableBlobWithoutMutations(t *testing.T) {
+	t.Parallel()
+	for _, body := range []string{
+		`[]`,
+		`{"type":"dir"}`,
+		`{"type":"file","encoding":"base64","content":"YQ=="}`,
+		`{"type":"file","size":1,"content":"YQ=="}`,
+		`{"type":"file","encoding":"base64","size":2,"content":"YQ=="}`,
+		`{"type":"file","encoding":"base64","size":1,"content":"invalid"}`,
+	} {
+		gh := newPublicationGitHub(t)
+		rendered, err := Render("abcdefghijklmnop", "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), normalize.Review{
+			OverallMarkdown: "Check file.", Event: normalize.EventComment,
+			FileComments: []normalize.FileComment{{Body: "Finding.", Path: "file.go", Line: 1, Side: normalize.SideRight}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publisher := NewGitHubPublisher(func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
+			if strings.Contains(args[len(args)-1], "/contents/") {
+				return []byte(body), nil
+			}
+			return gh.run(ctx, name, args, opts)
+		})
+		if _, err := publisher.Create(context.Background(), "acme", "widget", 3, rendered); err == nil {
+			t.Fatalf("accepted malformed file response %s", body)
+		}
+		if gh.deletes != 0 || gh.creates != 0 || gh.threads != 0 || gh.submits != 0 {
+			t.Fatalf("mutated on malformed response: %+v", gh.counts())
+		}
+	}
+}
+
+func TestCreateFileCommentAcceptsLastLineWithoutTrailingNewline(t *testing.T) {
+	t.Parallel()
+	head := strings.Repeat("b", 40)
+	review := normalize.Review{
+		OverallMarkdown: "Check navigation.",
+		Event:           normalize.EventComment,
+		FileComments:    []normalize.FileComment{{Body: "Last line.", Path: "file..go", Line: 3, Side: normalize.SideRight}},
+	}
+	rendered, err := Render("abcdefghijklmnop", "acme", "widget", head, strings.Repeat("a", 40), review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := newPublicationGitHub(t)
+	// A legitimate dotted name and an expanded base64 response larger than 1 MiB.
+	gh.setBlob(head, "file..go", []byte(strings.Repeat("x", 800000)+"\ntwo\nthree"))
+	created, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ReviewID != 1 || gh.creates != 1 || gh.threads != 1 || gh.submits != 1 {
+		t.Fatalf("created=%+v gh=%+v", created, gh.counts())
+	}
+}
+
 type publicationGitHub struct {
 	t          *testing.T
 	mu         sync.Mutex
 	reviews    []map[string]any
 	comments   []map[string]string
+	blobs      map[string][]byte
 	nextID     int64
 	failKind   string
 	creates    int
@@ -420,6 +584,28 @@ func newPublicationGitHub(t *testing.T) *publicationGitHub {
 		nextID:   1,
 		reviews:  []map[string]any{},
 		comments: []map[string]string{},
+		blobs:    map[string][]byte{},
+	}
+}
+
+func blobKey(commit, path string) string {
+	return commit + "\x00" + path
+}
+
+func (g *publicationGitHub) setBlob(commit, path string, content []byte) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.blobs[blobKey(commit, path)] = append([]byte(nil), content...)
+}
+
+func (g *publicationGitHub) allow(comments []FileComment) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, comment := range comments {
+		if comment.Commit == "" || comment.Path == "" || comment.Line < 1 {
+			continue
+		}
+		g.blobs[blobKey(comment.Commit, comment.Path)] = bytes.Repeat([]byte("x\n"), comment.Line)
 	}
 }
 
@@ -477,6 +663,8 @@ func (g *publicationGitHub) run(_ context.Context, _ string, args []string, opts
 	path := args[len(args)-1]
 	method := methodOf(args)
 	switch {
+	case strings.Contains(path, "/contents/"):
+		return g.contents(path)
 	case contains(args, "--paginate"):
 		raw, err := json.Marshal([]any{g.reviews})
 		if err != nil {
@@ -569,6 +757,39 @@ func (g *publicationGitHub) run(_ context.Context, _ string, args []string, opts
 	}
 	g.t.Fatalf("unexpected args=%v", args)
 	return nil, nil
+}
+
+func (g *publicationGitHub) contents(path string) ([]byte, error) {
+	ref := ""
+	file := path
+	if i := strings.Index(path, "?ref="); i >= 0 {
+		file = path[:i]
+		ref = path[i+len("?ref="):]
+	}
+	rel := ""
+	if i := strings.Index(file, "/contents/"); i >= 0 {
+		rel = file[i+len("/contents/"):]
+	}
+	decoded, err := url.PathUnescape(rel)
+	if err != nil {
+		decoded = rel
+	}
+	content, ok := g.blobs[blobKey(ref, decoded)]
+	if !ok {
+		return []byte(`{"message":"Not Found"}`), &githubcli.CommandError{Name: "gh", ExitCode: 1, Stdout: []byte(`{"message":"Not Found"}`), Stderr: []byte("(HTTP 404)")}
+	}
+	encoded := base64.StdEncoding.EncodeToString(content)
+	raw, err := json.Marshal(map[string]any{
+		"type":     "file",
+		"encoding": "base64",
+		"size":     len(content),
+		"path":     decoded,
+		"content":  encoded,
+	})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return raw, nil
 }
 
 func reviewStateForEvent(event string) string {

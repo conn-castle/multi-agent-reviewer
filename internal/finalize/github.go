@@ -1,7 +1,9 @@
 package finalize
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
@@ -17,6 +20,7 @@ const (
 	maxReviewListBytes = 8 << 20
 	maxReviewPages     = 20
 	reviewPageSize     = 100
+	maxFileBlobBytes   = 1 << 20
 	pendingState       = "PENDING"
 	addFileThreadQuery = `mutation($input: AddPullRequestReviewThreadInput!) { addPullRequestReviewThread(input: $input) { thread { id } } }`
 )
@@ -262,6 +266,9 @@ func (p *GitHubPublisher) createWithFileComments(ctx context.Context, owner, rep
 		}
 		return scan.submitted, nil
 	}
+	if err := p.verifyFileCommentBlobs(ctx, owner, repo, review.FileComments); err != nil {
+		return nil, err
+	}
 	if scan.pending != nil {
 		if err := p.deleteMatchingPending(ctx, owner, repo, pull, login, marker, review.CommitID, *scan.pending); err != nil {
 			return nil, err
@@ -340,6 +347,105 @@ func (p *GitHubPublisher) createWithFileComments(ctx context.Context, owner, rep
 		return nil, fail("github", "GitHub review identity is invalid")
 	}
 	return submitted.publication(), nil
+}
+
+func (p *GitHubPublisher) verifyFileCommentBlobs(ctx context.Context, owner, repo string, comments []FileComment) error {
+	type blobKey struct {
+		commit string
+		path   string
+	}
+	counts := make(map[blobKey]int, len(comments))
+	for _, comment := range comments {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !validCommit(comment.Commit) || comment.Path == "" || comment.Line < 1 {
+			return fail("github", "file comment location is invalid")
+		}
+		key := blobKey{commit: comment.Commit, path: comment.Path}
+		n, ok := counts[key]
+		if !ok {
+			var err error
+			n, err = p.fileBlobLineCount(ctx, owner, repo, comment.Commit, comment.Path)
+			if err != nil {
+				return err
+			}
+			counts[key] = n
+		}
+		if comment.Line > n {
+			return fail("github", "file comment location is invalid")
+		}
+	}
+	return nil
+}
+
+func (p *GitHubPublisher) fileBlobLineCount(ctx context.Context, owner, repo, commit, path string) (int, error) {
+	apiPath, err := p.contentsPath(owner, repo, commit, path)
+	if err != nil {
+		return 0, err
+	}
+	status, body, err := p.Client.Get(ctx, apiPath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if status == 401 || status == 403 {
+			return 0, fail("github", "GitHub authentication is required")
+		}
+		if status == 404 {
+			return 0, fail("github", "file comment location is invalid")
+		}
+		return 0, fail("github", "file comment blob could not be read")
+	}
+	// Contents JSON includes base64 expansion and line wrapping.
+	if len(body) > 2*maxFileBlobBytes {
+		return 0, fail("github", "file comment blob could not be read")
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] == '[' {
+		return 0, fail("github", "file comment location is invalid")
+	}
+	var parsed struct {
+		Type     string `json:"type"`
+		Encoding string `json:"encoding"`
+		Content  string `json:"content"`
+		Size     *int64 `json:"size"`
+	}
+	if json.Unmarshal(trimmed, &parsed) != nil {
+		return 0, fail("github", "file comment blob could not be read")
+	}
+	if parsed.Type != "file" {
+		return 0, fail("github", "file comment location is invalid")
+	}
+	if parsed.Size == nil || *parsed.Size < 0 || *parsed.Size > maxFileBlobBytes || parsed.Encoding != "base64" {
+		return 0, fail("github", "file comment blob could not be read")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(parsed.Content)
+	if err != nil || int64(len(decoded)) != *parsed.Size {
+		return 0, fail("github", "file comment blob could not be read")
+	}
+	return blobLineCount(decoded), nil
+}
+
+func (p *GitHubPublisher) contentsPath(owner, repo, commit, path string) (string, error) {
+	if owner == "" || repo == "" || strings.Contains(owner, "/") || strings.Contains(repo, "/") {
+		return "", fail("github", "GitHub review path is invalid")
+	}
+	if !validCommit(commit) || artifacts.ValidRelativePath(path) != nil {
+		return "", fail("github", "file comment location is invalid")
+	}
+	return fmt.Sprintf("repos/%s/%s/contents/%s?ref=%s", owner, repo, escapeBlobPath(path), commit), nil
+}
+
+func blobLineCount(content []byte) int {
+	if len(content) == 0 {
+		return 0
+	}
+	n := bytes.Count(content, []byte{'\n'})
+	if content[len(content)-1] != '\n' {
+		n++
+	}
+	return n
 }
 
 type pendingReviewPayload struct {

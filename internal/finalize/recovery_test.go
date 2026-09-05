@@ -21,6 +21,7 @@ func TestLostDraftOrThreadResponseRebuildsOnlyUnpublishedReview(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			gh.allow(rendered.FileComments)
 			gh.failKind = failure
 			if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered); err == nil {
 				t.Fatal("lost response reported success")
@@ -42,11 +43,13 @@ func TestLostDraftOrThreadResponseRebuildsOnlyUnpublishedReview(t *testing.T) {
 
 func TestPublicationDeadlineInterruptsPacingWithoutSubmitting(t *testing.T) {
 	gh := newPublicationGitHub(t)
+	head := strings.Repeat("b", 40)
+	gh.setBlob(head, "file.go", []byte("x\n"))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	_, err := gh.publisher().Create(ctx, "acme", "widget", 3, ReviewRequest{
-		CommitID: strings.Repeat("b", 40), Body: "Review\n\n" + MarkerLine("abcdefghijklmnop"), Event: "COMMENT",
-		FileComments: []FileComment{{Path: "file.go", Body: "Finding"}},
+		CommitID: head, Body: "Review\n\n" + MarkerLine("abcdefghijklmnop"), Event: "COMMENT",
+		FileComments: []FileComment{{Path: "file.go", Body: "Finding", Commit: head, Line: 1}},
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || gh.creates != 1 || gh.threads != 0 || gh.submits != 0 || len(gh.pending()) != 1 {
 		t.Fatalf("deadline did not preserve an unpublished draft: err=%v counts=%v", err, gh.counts())

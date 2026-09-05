@@ -27,8 +27,10 @@ type ReviewComment struct {
 
 // FileComment is one rendered file-level review thread.
 type FileComment struct {
-	Path string
-	Body string
+	Path   string
+	Body   string
+	Commit string
+	Line   int
 }
 
 // MarkerLine is the exact final body line used for publication recovery.
@@ -96,7 +98,7 @@ func renderFileComment(owner, repo, head, mergeBase string, comment normalize.Fi
 	if len(body) > normalize.MaxInlineBodyBytes {
 		return FileComment{}, fail("render", "rendered file comment exceeds the GitHub body limit")
 	}
-	return FileComment{Path: comment.Path, Body: body}, nil
+	return FileComment{Path: comment.Path, Body: body, Commit: commit, Line: comment.Line}, nil
 }
 
 // LinePermalink is the exact-commit blob URL for one preserved file line.
