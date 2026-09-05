@@ -2,10 +2,17 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestOpenWithResumeStopsWhenDeadlineHasPassed(t *testing.T) {
@@ -22,6 +29,22 @@ func TestOpenWithResumeStopsWhenDeadlineHasPassed(t *testing.T) {
 	}
 }
 
+func TestOpenWithResumeReturnsContextErrorWhenContextAlreadyDone(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := OpenWithResume(canceledCtx, "postgres://127.0.0.1:5433/db")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+
+	expiredCtx, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelDeadline()
+	_, err = OpenWithResume(expiredCtx, "postgres://127.0.0.1:5433/db")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded, got %v", err)
+	}
+}
+
 func TestOpenWithResumeRejectsInvalidConfigImmediately(t *testing.T) {
 	for _, url := range []string{"", "postgres://%invalid"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
@@ -30,6 +53,114 @@ func TestOpenWithResumeRejectsInvalidConfigImmediately(t *testing.T) {
 			t.Errorf("invalid configuration was not rejected before retry: %v", err)
 		}
 		cancel()
+	}
+}
+
+func TestIsRetryableDatabaseError(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		retryable bool
+	}{
+		{name: "nil", err: nil, retryable: false},
+		{name: "auth_failed", err: &pgconn.PgError{Code: "28P01"}, retryable: false},
+		{name: "invalid_auth_spec", err: &pgconn.PgError{Code: "28000"}, retryable: false},
+		{name: "db_missing", err: &pgconn.PgError{Code: "3D000"}, retryable: false},
+		{name: "permission_denied", err: &pgconn.PgError{Code: "42501"}, retryable: false},
+		{name: "stale_schema", err: fmt.Errorf("database schema is stale; point MAR_DATABASE_URL at a fresh database in the existing PostgreSQL container (see docs/agent-layer/COMMANDS.md)"), retryable: false},
+		{name: "schema_not_applied", err: fmt.Errorf("database schema could not be applied"), retryable: false},
+		{name: "connection_failure", err: &pgconn.PgError{Code: "08006"}, retryable: true},
+		{name: "cannot_connect_now_starting_up", err: &pgconn.PgError{Code: "57P03"}, retryable: true},
+		{name: "admin_shutdown", err: &pgconn.PgError{Code: "57P01"}, retryable: true},
+		{name: "crash_shutdown", err: &pgconn.PgError{Code: "57P02"}, retryable: true},
+		{name: "database_dropped_not_retryable", err: &pgconn.PgError{Code: "57P04"}, retryable: false},
+		{name: "too_many_connections", err: &pgconn.PgError{Code: "53300"}, retryable: true},
+		{name: "io_eof", err: io.EOF, retryable: true},
+		{name: "io_unexpected_eof", err: io.ErrUnexpectedEOF, retryable: true},
+		{name: "dns_not_found", err: &net.DNSError{Name: "bad.example", Err: "no such host"}, retryable: false},
+		{name: "dns_timeout", err: &net.DNSError{IsTimeout: true}, retryable: true},
+		{name: "dns_temporary", err: &net.DNSError{IsTemporary: true}, retryable: true},
+		{name: "unknown_net_error_not_timeout", err: net.UnknownNetworkError("unknown"), retryable: false},
+		{name: "net_op_error_conn_refused", err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, retryable: true},
+		{name: "syscall_econnrefused", err: syscall.ECONNREFUSED, retryable: true},
+		{name: "syscall_econnreset", err: syscall.ECONNRESET, retryable: true},
+		{name: "syscall_etimedout", err: syscall.ETIMEDOUT, retryable: true},
+		{name: "syscall_epipe", err: syscall.EPIPE, retryable: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isRetryableDatabaseError(tc.err)
+			if got != tc.retryable {
+				t.Fatalf("isRetryableDatabaseError(%v) = %v; want %v", tc.err, got, tc.retryable)
+			}
+		})
+	}
+}
+
+func TestOpenWithResumeRejectsPermanentPostgresErrorsImmediately(t *testing.T) {
+	rawURL := URLFromEnv()
+	if rawURL == "" {
+		t.Skip("MAR_DATABASE_URL is not set")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal("invalid MAR_DATABASE_URL")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Bad password (authentication error)
+	badAuthURL := *parsed
+	username := ""
+	if parsed.User != nil {
+		username = parsed.User.Username()
+	}
+	if username == "" {
+		username = "mar"
+	}
+	badAuthURL.User = url.UserPassword(username, "definitely-invalid-password-pr11")
+
+	started := time.Now()
+	_, err = OpenWithResume(ctx, badAuthURL.String())
+	if err == nil {
+		t.Fatal("expected auth error, got nil")
+	}
+	if time.Since(started) > 3*time.Second {
+		t.Fatalf("permanent auth error waited %s; should fail immediately without retry", time.Since(started))
+	}
+	var authPgErr *pgconn.PgError
+	if !errors.As(err, &authPgErr) {
+		t.Fatalf("expected *pgconn.PgError, got %v", err)
+	}
+	if !strings.HasPrefix(authPgErr.Code, "28") {
+		t.Fatalf("expected Class 28 auth error (e.g. 28P01), got %s", authPgErr.Code)
+	}
+	if err.Error() != "database connection failed" {
+		t.Fatalf("outward error must be sanitized, got %q", err.Error())
+	}
+
+	// 2. Missing database
+	missingDBURL := *parsed
+	missingDBURL.Path = "/nonexistent_db_" + uniqueRunID(t)
+
+	started = time.Now()
+	_, err = OpenWithResume(ctx, missingDBURL.String())
+	if err == nil {
+		t.Fatal("expected missing db error, got nil")
+	}
+	if time.Since(started) > 3*time.Second {
+		t.Fatalf("permanent missing db error waited %s; should fail immediately without retry", time.Since(started))
+	}
+	var missingPgErr *pgconn.PgError
+	if !errors.As(err, &missingPgErr) {
+		t.Fatalf("expected *pgconn.PgError, got %v", err)
+	}
+	if missingPgErr.Code != "3D000" {
+		t.Fatalf("expected SQLSTATE 3D000 (invalid_catalog_name / db missing), got %s", missingPgErr.Code)
+	}
+	if err.Error() != "database connection failed" {
+		t.Fatalf("outward error must be sanitized, got %q", err.Error())
 	}
 }
 

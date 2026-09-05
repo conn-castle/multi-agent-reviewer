@@ -155,12 +155,17 @@ The default four-provider selection exercises the complete fixture. Selecting
 only Claude exercises the all-providers-failed path: normalization is skipped
 and no review is published. The failure fixture requires Grok in the selection.
 
-The fixture uses trusted tasks only. It Canonicalizes a synthetic
+The fixture uses trusted tasks only. It canonicalizes a synthetic
 normalized-review.v2 document, records Aurora history, and publishes a reserved
 synthetic GitHub identity. It does not mint GitHub App tokens or claim provider
 authentication. Auth task definitions exist in the stack for the live
 deployment, but `hosted-auth`, `hosted-start`, and `cloud-stage auth` are not
 implemented yet and must not be invoked.
+
+The fixture starter checks for running executions, but simultaneous starts can
+both pass this check. Run `hosted-fixture` commands one at a time to avoid extra
+compute costs. Each run has separate IDs and artifact prefixes; fixtures do not
+perform live GitHub writes or use shared native authentication.
 
 Hosted native processes run as UID 65532 with a closed environment. Fargate
 still exposes the task credential endpoint at `169.254.170.2`; that residual

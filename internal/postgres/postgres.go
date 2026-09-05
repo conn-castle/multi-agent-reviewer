@@ -5,8 +5,11 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -44,6 +47,9 @@ const (
 
 // OpenWithResume retries ordinary Aurora resume delays, then opens a pool.
 func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg, err := parseConfig(databaseURL)
 	if err != nil {
 		return nil, err
@@ -58,7 +64,7 @@ func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
 			break
 		}
 		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
-		db, err := openConfig(attemptCtx, cfg)
+		db, retryable, err := openConfig(attemptCtx, cfg)
 		cancel()
 		if err == nil {
 			return db, nil
@@ -66,6 +72,9 @@ func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
 		last = err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if !retryable {
+			return nil, err
 		}
 		if !time.Now().Add(resumeRetry).Before(deadline) {
 			break
@@ -77,6 +86,9 @@ func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if last == nil {
 		last = fmt.Errorf("database connection failed")
@@ -90,7 +102,8 @@ func Open(ctx context.Context, databaseURL string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openConfig(ctx, cfg)
+	db, _, err := openConfig(ctx, cfg)
+	return db, err
 }
 
 func parseConfig(databaseURL string) (*pgxpool.Config, error) {
@@ -108,21 +121,83 @@ func parseConfig(databaseURL string) (*pgxpool.Config, error) {
 	return cfg, nil
 }
 
-func openConfig(ctx context.Context, cfg *pgxpool.Config) (*DB, error) {
+type dbError struct {
+	pgError *pgconn.PgError
+}
+
+func (e *dbError) Error() string {
+	return "database connection failed"
+}
+
+func (e *dbError) Unwrap() error {
+	if e.pgError != nil {
+		return e.pgError
+	}
+	return nil
+}
+
+func sanitizeConnectionError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return &dbError{pgError: pgErr}
+	}
+	return fmt.Errorf("database connection failed")
+}
+
+func openConfig(ctx context.Context, cfg *pgxpool.Config) (*DB, bool, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("database connection failed")
+		return nil, isRetryableDatabaseError(err), sanitizeConnectionError(err)
 	}
 	db := &DB{pool: pool}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("database connection failed")
+		return nil, isRetryableDatabaseError(err), sanitizeConnectionError(err)
 	}
 	if err := db.migrate(ctx); err != nil {
 		pool.Close()
-		return nil, err
+		return nil, false, err
 	}
-	return db, nil
+	return db, false, nil
+}
+
+func isRetryableDatabaseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "57P01", "57P02", "57P03": // admin_shutdown, crash_shutdown, cannot_connect_now
+			return true
+		case "53300": // too_many_connections
+			return true
+		default:
+			if strings.HasPrefix(pgErr.Code, "08") { // Class 08: Connection Exception
+				return true
+			}
+			return false
+		}
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsTimeout || dnsErr.IsTemporary
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var syscallErr syscall.Errno
+	if errors.As(err, &syscallErr) {
+		switch syscallErr {
+		case syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ETIMEDOUT, syscall.EPIPE:
+			return true
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
 }
 
 func (db *DB) migrate(ctx context.Context) error {
