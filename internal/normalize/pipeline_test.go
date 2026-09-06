@@ -84,9 +84,9 @@ func TestPipelineKeepsInlineDropsAndGeneralsAndReferences(t *testing.T) {
 		draft: `{"overall_markdown":"Needs work.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Hunk finding.","path":"README","line":1,"side":"RIGHT"},{"body":"Same issue extra.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"},{"body":"Also the hunk.","path":"missing.go","line":9,"side":"RIGHT"},{"body":"PR-wide nit.","path":"other.go","line":3,"side":"RIGHT"}]}`,
 		disp: map[string]string{
 			"f2":      `{"outcome":"reference","target_id":"f1","added_content":"Same issue extra.","rationale":"Same defect as the hunk comment."}`,
-			"f3":      `{"outcome":"drop","rationale":"Stale location without remaining evidence."}`,
-			"f4":      `{"outcome":"general","added_content":"PR-wide nit.","rationale":"Not line-specific."}`,
-			"default": `{"outcome":"drop","rationale":"unused"}`,
+			"f3":      `{"outcome":"drop","target_id":null,"added_content":null,"rationale":"Stale location without remaining evidence."}`,
+			"f4":      `{"outcome":"general","target_id":null,"added_content":"PR-wide nit.","rationale":"Not line-specific."}`,
+			"default": `{"outcome":"drop","target_id":null,"added_content":null,"rationale":"unused"}`,
 		},
 		recon: `{"overall_markdown":"Still request changes.","event":"REQUEST_CHANGES"}`,
 	}
@@ -167,7 +167,7 @@ func TestReconciliationCannotEraseGeneralOrInline(t *testing.T) {
 		t:     t,
 		draft: `{"overall_markdown":"Needs work.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Hunk finding.","path":"README","line":1,"side":"RIGHT"},{"body":"Generalize me.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"}]}`,
 		disp: map[string]string{
-			"default": `{"outcome":"general","added_content":"Generalize me.","rationale":"PR-wide"}`,
+			"default": `{"outcome":"general","target_id":null,"added_content":"Generalize me.","rationale":"PR-wide"}`,
 		},
 		recon: `{"overall_markdown":"All good now.","event":"APPROVE"}`,
 	}
@@ -266,7 +266,7 @@ func TestPipelineLogBytesIncludeDecisionWhenCancelledAfterApply(t *testing.T) {
 		t:     t,
 		draft: `{"overall_markdown":"Needs work.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Off diff.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"}]}`,
 		disp: map[string]string{
-			"default": `{"outcome":"drop","rationale":"Not on the reviewed diff."}`,
+			"default": `{"outcome":"drop","target_id":null,"added_content":null,"rationale":"Not on the reviewed diff."}`,
 		},
 		recon: `{"overall_markdown":"Should not run.","event":"COMMENT"}`,
 	}

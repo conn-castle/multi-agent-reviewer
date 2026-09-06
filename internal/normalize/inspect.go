@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"regexp"
 	"syscall"
 	"unicode/utf8"
 
@@ -44,31 +45,16 @@ func inspectRawBytes(body []byte) InspectedRaw {
 	return InspectedRaw{Classification: reviewer.Success, SHA256: digest, Body: body}
 }
 
-func credentialInModelJSON(raw []byte) bool {
-	var value any
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if decoder.Decode(&value) != nil {
-		return false
-	}
-	return credentialInJSONValue(value)
-}
+// Inspect quoted strings independently of the surrounding document: invalid or
+// concatenated JSON is still retained model output. The standard JSON decoder
+// handles string escapes; this does not accept or repair the model's schema.
+var modelJSONString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 
-func credentialInJSONValue(value any) bool {
-	switch item := value.(type) {
-	case string:
-		return reviewer.ContainsCredential([]byte(item))
-	case []any:
-		for _, child := range item {
-			if credentialInJSONValue(child) {
-				return true
-			}
-		}
-	case map[string]any:
-		for key, child := range item {
-			if reviewer.ContainsCredential([]byte(key)) || credentialInJSONValue(child) {
-				return true
-			}
+func credentialInModelJSON(raw []byte) bool {
+	for _, quoted := range modelJSONString.FindAll(raw, -1) {
+		var value string
+		if json.Unmarshal(quoted, &value) == nil && reviewer.ContainsCredential([]byte(value)) {
+			return true
 		}
 	}
 	return false

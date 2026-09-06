@@ -226,7 +226,8 @@ unavailable diff as a verification failure, not as outside-diff evidence. Diff
 membership is sufficient: the pipeline does not read file contents or claim to
 distinguish absent files from existing non-inline locations. Binary, mode-only,
 and no-hunk changes contribute no commentable lines. Renames use GitHub's
-changed path.
+changed path. LEFT membership is deletion lines only; RIGHT membership is
+additions and context.
 
 Initial synthesis produces a draft of general feedback and line-specific
 findings. Code keeps findings whose locations appear in a supplied hunk. Each
@@ -292,11 +293,14 @@ output-schema mechanism, no repository checkout, and the smallest execution
 permissions needed to read its input and write its result.
 
 The normalizer host retains a tiny provider-neutral boundary: one request with
-composed input, schema, and output paths plus model and reasoning selection,
-and one operation that writes the normalized result. Codex is the only
-Milestone 1 implementation. Adding Claude, Antigravity, or Grok later requires
-another adapter behind that boundary, not changes to orchestration or artifact
-contracts. Model catalogs, authentication management, health checks, and other
+composed input, schema, and output paths plus model, reasoning, and operation
+selection. `InstructionFor` and `SchemaFileFor` choose the draft, disposition,
+or reconcile instruction and schema. Each native call writes one result; the
+trusted host retains the safe draft, the ordered call log, and the final
+output on the attempt. Codex is the only Milestone 1 implementation. Adding
+Claude, Antigravity, or Grok later requires another adapter behind that
+boundary, not changes to orchestration or artifact contracts. Model catalogs,
+authentication management, health checks, and other
 provider capabilities do not belong on this interface. If every selected
 provider has a committed failed manifest, normalization skips Codex and does
 not create a normalization attempt. If any selected provider completion

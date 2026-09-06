@@ -26,3 +26,21 @@ func TestSubmittedReviewIsRecoveredByMarker(t *testing.T) {
 		t.Fatalf("submitted review was not recovered: %v %+v", err, found)
 	}
 }
+
+func TestFinalizeRecoversCreateWhoseResponseWasLost(t *testing.T) {
+	fx := newFixture(t)
+	db := NewMemoryDB()
+	gh := newPublicationGitHub(t)
+	gh.failKind = "create-lost"
+	deps := Deps{Store: fx.store, DB: db, Publisher: gh.publisher()}
+	if _, err := Run(context.Background(), fx.request(true), deps); err == nil {
+		t.Fatal("lost create response must report failure")
+	}
+	if gh.creates != 1 || len(db.Runs) != 0 {
+		t.Fatalf("creates=%d recorded runs=%d", gh.creates, len(db.Runs))
+	}
+	result, err := Run(context.Background(), fx.request(true), deps)
+	if err != nil || !result.Reused || result.Created || gh.creates != 1 || len(db.Runs) != 1 {
+		t.Fatalf("result=%+v err=%v creates=%d recorded runs=%d", result, err, gh.creates, len(db.Runs))
+	}
+}

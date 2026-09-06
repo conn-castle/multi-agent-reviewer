@@ -316,14 +316,14 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	}
 	if obj, err := putOptionalNormalizationObject(uploadCtx, req.Store, work, normalize.DraftOutputFileName, canonicalBytes(req.Draft), "application/json"); err != nil {
 		class = ClassificationArtifactTransfer
-		runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "normalized output could not be uploaded")
+		runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "draft output could not be uploaded")
 		req.Canonical = nil
 	} else if obj != nil {
 		manifest.DraftOutput = obj
 	}
 	if obj, err := putOptionalNormalizationObject(uploadCtx, req.Store, work, normalize.CallLogFileName, req.LogBytes, "application/json"); err != nil {
 		class = ClassificationArtifactTransfer
-		runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "normalized output could not be uploaded")
+		runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "call log could not be uploaded")
 		req.Canonical = nil
 		manifest.NormalizedOutput = nil
 	} else if obj != nil {

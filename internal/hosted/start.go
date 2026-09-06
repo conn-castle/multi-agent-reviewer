@@ -59,8 +59,10 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	if opts.Fixture {
 		machine = outputs.FixtureStateMachineArn
 	}
-	if err := rejectActive(ctx, clients.SFN, outputs.StateMachineArn); err != nil {
-		return "", err
+	if outputs.StateMachineArn != "" {
+		if err := rejectActive(ctx, clients.SFN, outputs.StateMachineArn); err != nil {
+			return "", err
+		}
 	}
 	if outputs.FixtureStateMachineArn != "" && outputs.FixtureStateMachineArn != outputs.StateMachineArn {
 		if err := rejectActive(ctx, clients.SFN, outputs.FixtureStateMachineArn); err != nil {

@@ -181,6 +181,43 @@ func TestInspectRawFileRejectsEscapedJSONCredentialsIncludingKeys(t *testing.T) 
 	}
 }
 
+func TestInspectRawFileRejectsEscapedCredentialInLaterJSONValue(t *testing.T) {
+	escaped := `\u0073k-ant-api03-` + strings.Repeat("A", 24)
+	path := filepath.Join(t.TempDir(), "normalized-output")
+	raw := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}{"secret":"` + escaped + `"}`)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inspected, err := InspectRawFile(path)
+	if err == nil || !inspected.CredentialDetected || inspected.Body != nil {
+		t.Fatalf("inspected=%+v err=%v", inspected, err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatal("credential body remained on disk")
+	}
+}
+
+func TestInspectRawFileRejectsEscapedCredentialInMalformedJSON(t *testing.T) {
+	quoted := `"\u0073k-ant-api03-` + strings.Repeat("A", 24) + `"`
+	for _, raw := range []string{
+		`{"secret":` + quoted,
+		`invalid-prefix {"secret":` + quoted + `}`,
+		`{"safe":true} trailing {"secret":` + quoted + `}`,
+	} {
+		path := filepath.Join(t.TempDir(), "normalized-output")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		inspected, err := InspectRawFile(path)
+		if err == nil || !inspected.CredentialDetected || inspected.Body != nil {
+			t.Fatalf("credential retained: classification=%s err=%v", inspected.Classification, err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("credential body remained on disk")
+		}
+	}
+}
+
 func TestCanonicalizeRejectsFileCommentsField(t *testing.T) {
 	raw := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`)
 	if _, err := Canonicalize(raw); reviewer.Classify(err) != reviewer.InvalidOutput {

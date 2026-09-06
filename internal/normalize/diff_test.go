@@ -21,17 +21,43 @@ rename to new.go
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.Contains("new.go", SideRight, 1) || !got.Contains("new.go", SideLeft, 1) {
-		t.Fatal("context line missing on both sides")
+	if !got.Contains("new.go", SideRight, 1) || got.Contains("new.go", SideLeft, 1) {
+		t.Fatal("context line must be RIGHT-only")
 	}
 	if !got.Contains("new.go", SideLeft, 2) || got.Contains("new.go", SideRight, 2) == false {
 		t.Fatal("delete/add line membership is wrong")
 	}
-	if got.Contains("new.go", SideRight, 2) == false || got.Contains("new.go", SideLeft, 3) == false {
-		t.Fatal("added or trailing context missing")
+	if !got.Contains("new.go", SideRight, 3) || got.Contains("new.go", SideLeft, 3) {
+		t.Fatal("trailing context must be RIGHT-only")
 	}
 	if got.Contains("old.go", SideRight, 1) {
 		t.Fatal("rename used the old path")
+	}
+}
+
+func TestParseMembershipLeftSkipsContextBetweenDeletions(t *testing.T) {
+	diff := []byte(`diff --git a/file.go b/file.go
+--- a/file.go
++++ b/file.go
+@@ -1,5 +1,3 @@
+ keep
+-del-a
+ keep-mid
+-del-b
+ keep-end
+`)
+	got, err := ParseMembership(diff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Contains("file.go", SideLeft, 2) || !got.Contains("file.go", SideLeft, 4) {
+		t.Fatal("deletion lines missing from LEFT")
+	}
+	if got.Contains("file.go", SideLeft, 1) || got.Contains("file.go", SideLeft, 3) || got.Contains("file.go", SideLeft, 5) {
+		t.Fatal("context lines were admitted on LEFT")
+	}
+	if !got.Contains("file.go", SideRight, 1) || !got.Contains("file.go", SideRight, 2) || !got.Contains("file.go", SideRight, 3) {
+		t.Fatal("remaining new-file lines missing from RIGHT")
 	}
 }
 

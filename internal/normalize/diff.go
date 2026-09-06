@@ -50,14 +50,25 @@ func ParseMembership(diff []byte) (Membership, error) {
 			if err := frag.Validate(); err != nil {
 				return Membership{}, classified(reviewer.InvalidRequest, "diff", "reviewed diff could not be parsed")
 			}
-			// Validated hunk contents exhaust each side's contiguous line range:
-			// context/deletions on LEFT, context/additions on RIGHT. Retain two
-			// ranges per hunk rather than allocating an entry for every source line.
-			if frag.OldLines > 0 {
-				out.lines[path] = append(out.lines[path], hunkLines{SideLeft, frag.OldPosition, frag.OldLines})
-			}
+			// RIGHT includes all new-file hunk lines (additions and context).
 			if frag.NewLines > 0 {
 				out.lines[path] = append(out.lines[path], hunkLines{SideRight, frag.NewPosition, frag.NewLines})
+			}
+			// LEFT includes deletion runs only, never unchanged context.
+			oldLine := frag.OldPosition
+			for i := 0; i < len(frag.Lines); i++ {
+				switch frag.Lines[i].Op {
+				case gitdiff.OpDelete:
+					start := oldLine
+					oldLine++
+					for i+1 < len(frag.Lines) && frag.Lines[i+1].Op == gitdiff.OpDelete {
+						i++
+						oldLine++
+					}
+					out.lines[path] = append(out.lines[path], hunkLines{SideLeft, start, oldLine - start})
+				case gitdiff.OpContext:
+					oldLine++
+				}
 			}
 		}
 	}

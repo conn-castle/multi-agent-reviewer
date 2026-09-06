@@ -562,7 +562,7 @@ func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) (
 	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`)
 	switch job.Operation {
 	case string(normalize.OpDisposition):
-		body = []byte(`{"outcome":"drop","rationale":"Not on the reviewed diff and not a PR-wide defect."}`)
+		body = []byte(`{"outcome":"drop","target_id":null,"added_content":null,"rationale":"Not on the reviewed diff and not a PR-wide defect."}`)
 	case string(normalize.OpReconcile):
 		body = []byte(`{"overall_markdown":"Looks good.","event":"APPROVE"}`)
 	}

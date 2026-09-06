@@ -208,7 +208,7 @@ func TestOffDiffFindingIsRoutedToOverallBody(t *testing.T) {
 		var body []byte
 		switch job.Operation {
 		case string(normalize.OpDisposition):
-			body = []byte(`{"outcome":"general","added_content":"Specific finding.","rationale":"The line is not in the reviewed diff."}`)
+			body = []byte(`{"outcome":"general","target_id":null,"added_content":"Specific finding.","rationale":"The line is not in the reviewed diff."}`)
 		case string(normalize.OpReconcile):
 			body = []byte(`{"overall_markdown":"Looks good.","event":"COMMENT"}`)
 		default:

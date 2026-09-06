@@ -151,6 +151,9 @@ func (g *publicationGitHub) run(_ context.Context, _ string, args []string, opts
 			review["submitted_at"] = "2026-09-05T00:00:00Z"
 		}
 		g.reviews = append(g.reviews, review)
+		if g.failKind == "create-lost" {
+			return nil, fmt.Errorf("connection closed before response")
+		}
 		raw, err := json.Marshal(review)
 		if err != nil {
 			g.t.Fatal(err)

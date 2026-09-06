@@ -23,7 +23,10 @@ type fakeSFN struct {
 	describeStatus types.ExecutionStatus
 }
 
-func (f *fakeSFN) ListExecutions(context.Context, *sfn.ListExecutionsInput, ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error) {
+func (f *fakeSFN) ListExecutions(_ context.Context, params *sfn.ListExecutionsInput, _ ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error) {
+	if params == nil || params.StateMachineArn == nil || strings.TrimSpace(*params.StateMachineArn) == "" {
+		return nil, errors.New("StateMachineArn is required")
+	}
 	out := &sfn.ListExecutionsOutput{}
 	if f.running > 0 {
 		out.Executions = []types.ExecutionListItem{{}}
@@ -97,6 +100,21 @@ func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
 	}
 	if input.Providers[0].ProviderAttemptID == input.NormalizationAttemptID {
 		t.Fatal("normalization attempt id reused a provider attempt id")
+	}
+}
+
+func TestStartFixtureDoesNotListEmptyLiveStateMachine(t *testing.T) {
+	sfnAPI := &fakeSFN{}
+	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
+	arn, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
+		FixtureStateMachineArn: fixture,
+		Bucket:                 "mar-dev-bucket",
+	})
+	if err != nil || arn == "" {
+		t.Fatalf("Start=%q err=%v", arn, err)
+	}
+	if sfnAPI.machine != fixture {
+		t.Fatalf("machine=%q want %q", sfnAPI.machine, fixture)
 	}
 }
 
