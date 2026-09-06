@@ -141,7 +141,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if err := requireCodexAuth(opts.RepoRoot); err != nil {
 		return Result{}, err
 	}
-	schemaBytes, err := loadNormalizeSchema(opts.RepoRoot)
+	schemas, err := loadNormalizeSchemas(opts.RepoRoot)
 	if err != nil {
 		return Result{}, err
 	}
@@ -232,11 +232,11 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	wg.Wait()
 	agg.Attempts = attempts
 
-	norm := startNormalization(ctx, opts, env, agg, schemaBytes, normAttemptID)
+	norm := startNormalization(ctx, opts, env, agg, schemas, normAttemptID)
 	if !norm.Skipped {
 		agg.Normalization = &norm
 		if norm.Review != nil {
-			agg.Preview = renderPreview(agg.RunID, prepared.Owner, prepared.Name, prepared.HeadCommit, prepared.MergeBase, *norm.Review)
+			agg.Preview = renderPreview(agg.RunID, prepared.HeadCommit, *norm.Review)
 		}
 	}
 	finalizeRun(ctx, opts, env, &agg)
@@ -317,7 +317,11 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	}
 
 	auth := filepath.Join(opts.RepoRoot, containerrun.AuthDir(provider))
-	if _, err := os.Stat(auth); err != nil {
+	if provider == reviewer.Antigravity {
+		if _, err := os.Stat(auth); err != nil {
+			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
+		}
+	} else if !reviewer.HasRequiredCredentials(provider, auth) {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
 	}
 	job := containerrun.Job{

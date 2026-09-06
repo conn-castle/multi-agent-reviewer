@@ -24,11 +24,11 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	if err != nil {
 		return err
 	}
-	home, auth, work, err := n.InvocationRuntime(provider)
+	home, auth, work, persist, err := n.InvocationRuntimePersist(provider)
 	if err != nil {
 		return err
 	}
-	prompt, err := buildPrompt(req.InputPath)
+	prompt, err := buildPrompt(req)
 	if err != nil {
 		return err
 	}
@@ -61,23 +61,28 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	}
 	result, runErr := n.runner().Run(ctx, spec)
 	if err := reviewer.ClassifyNativeFailure(provider, "exec-normalize", result, runErr); err != nil {
-		return err
+		result.Zero()
+		return reviewer.CombineRunPersist(err, persist())
 	}
 	result.Zero()
-	return copyRawOutput(lastMessage, req.OutputPath)
+	return reviewer.CombineRunPersist(copyRawOutput(lastMessage, req.OutputPath), persist())
 }
 
 func (n CodexNormalizer) runner() reviewer.Runner {
 	return n.ProcessRunner()
 }
 
-func buildPrompt(inputPath string) ([]byte, error) {
-	input, err := readBoundedFile(inputPath, ModelInputLimitBytes, "composed model input")
+func buildPrompt(req Request) ([]byte, error) {
+	instruction, _, err := InstructionFor(req.Operation)
+	if err != nil {
+		return nil, err
+	}
+	input, err := readBoundedFile(req.InputPath, ModelInputLimitBytes, "composed model input")
 	if err != nil {
 		return nil, err
 	}
 	var b []byte
-	b = append(b, Instruction...)
+	b = append(b, instruction...)
 	b = append(b, "\n\n"...)
 	b = append(b, input...)
 	return b, nil
@@ -177,6 +182,9 @@ func validateNormalizeRequest(req Request) error {
 		return classified(reviewer.InvalidRequest, "request", "model is required")
 	case req.Reasoning == "":
 		return classified(reviewer.InvalidRequest, "request", "reasoning is required")
+	}
+	if _, _, err := InstructionFor(req.Operation); err != nil {
+		return err
 	}
 	for _, item := range []struct {
 		path  string

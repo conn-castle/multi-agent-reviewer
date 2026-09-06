@@ -1,11 +1,9 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -105,10 +103,10 @@ func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context
 	return context.WithTimeout(ctx, limit)
 }
 
-func loadNormalizationSchema() ([]byte, error) {
-	body, err := os.ReadFile(filepath.Join("/opt/mar/schemas", normalize.SchemaFileName))
-	if err != nil || len(bytes.TrimSpace(body)) == 0 {
-		return nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "normalized review schema is missing")
+func loadNormalizationSchemas() (normalize.OperationSchemas, error) {
+	schemas, err := normalize.LoadOperationSchemas("/opt/mar/schemas")
+	if err != nil {
+		return normalize.OperationSchemas{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "normalized review schema is missing")
 	}
-	return body, nil
+	return schemas, nil
 }

@@ -162,14 +162,58 @@ func TestNormalizationFailureIsRecordedWithoutPublication(t *testing.T) {
 	}
 }
 
-func TestOffDiffInlineLocationIsPreservedAndPreviewed(t *testing.T) {
+func TestNormalizationClassifiesAuthFailureOnLaterCall(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+	var calls []string
+	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		calls = append(calls, job.Operation)
+		if job.Operation == string(normalize.OpDraft) || job.Operation == "" {
+			return writeApprovedNormalized(context.Background(), job)
+		}
+		status := []byte(`{"classification":"authentication_required","phase":"auth","message":"need login"}`)
+		if err := os.WriteFile(filepath.Join(job.OutputDir, "status.json"), status, 0o600); err != nil {
+			return nil, err
+		}
+		return nil, &containerrun.ExitError{Code: 1}
+	})
+	result, err := Run(context.Background(), Options{
+		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
+	}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err != nil || result.Failed {
+		t.Fatalf("recorded later-call auth failure failed the aggregate: err=%v failed=%v", err, result.Failed)
+	}
+	if len(calls) < 2 {
+		t.Fatalf("later call was not attempted: %v", calls)
+	}
+	if result.Normalization == nil || reviewer.Classify(result.Normalization.Err) != reviewer.AuthenticationRequired {
+		t.Fatalf("lost later-call auth classification: %+v", result.Normalization)
+	}
+}
+
+func TestOffDiffFindingIsRoutedToOverallBody(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-		body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"Specific finding.","path":"README","line":99,"side":"RIGHT"}],"file_comments":[]}`)
+		var body []byte
+		switch job.Operation {
+		case string(normalize.OpDisposition):
+			body = []byte(`{"outcome":"general","added_content":"Specific finding.","rationale":"The line is not in the reviewed diff."}`)
+		case string(normalize.OpReconcile):
+			body = []byte(`{"overall_markdown":"Looks good.","event":"COMMENT"}`)
+		default:
+			body = []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"Specific finding.","path":"README","line":99,"side":"RIGHT"}]}`)
+		}
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
 	})
 	result, err := Run(context.Background(), Options{
@@ -186,11 +230,11 @@ func TestOffDiffInlineLocationIsPreservedAndPreviewed(t *testing.T) {
 	if norm == nil || norm.Review == nil {
 		t.Fatal("missing canonical review")
 	}
-	if len(norm.Review.InlineComments) != 1 || norm.Review.InlineComments[0].Line != 99 || norm.Review.InlineComments[0].Path != "README" {
-		t.Fatalf("requested location changed: %#v", norm.Review.InlineComments)
+	if len(norm.Review.InlineComments) != 0 {
+		t.Fatalf("off-diff finding stayed inline: %#v", norm.Review.InlineComments)
 	}
-	if norm.Review.OverallMarkdown != "Looks good." {
-		t.Fatalf("overall body changed: %s", norm.Review.OverallMarkdown)
+	if !strings.Contains(norm.Review.OverallMarkdown, "Specific finding.") {
+		t.Fatalf("overall body lost general-routed finding: %s", norm.Review.OverallMarkdown)
 	}
 	if !strings.Contains(result.Preview, "Specific finding.") {
 		t.Fatalf("preview=%s", result.Preview)
@@ -200,14 +244,14 @@ func TestOffDiffInlineLocationIsPreservedAndPreviewed(t *testing.T) {
 		t.Fatal("store")
 	}
 	raw := store.objects["runs/abcdefghijklmnop/normalization/aggregatenorm000/normalized-output"]
-	if !bytes.Contains(raw, []byte(`"line": 99`)) {
-		t.Fatalf("canonical artifact lost requested inline: %s", raw)
+	if bytes.Contains(raw, []byte(`"line": 99`)) {
+		t.Fatalf("canonical artifact kept off-diff inline: %s", raw)
 	}
 	var stored normalize.Review
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if got := renderPreview(result.RunID, result.Prepared.Owner, result.Prepared.Name, result.Prepared.HeadCommit, result.Prepared.MergeBase, stored); got != result.Preview {
+	if got := renderPreview(result.RunID, result.Prepared.HeadCommit, stored); got != result.Preview {
 		t.Fatalf("preview diverged from stored canonical result\nwant: %s\ngot: %s", got, result.Preview)
 	}
 	if !strings.Contains(result.Preview, finalize.MarkerLine(result.RunID)) {
@@ -219,7 +263,7 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
-	secret := `{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[],"file_comments":[]}`
+	secret := `{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[]}`
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
@@ -294,15 +338,19 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	normPrefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
 	instructionKey := normPrefix + "instruction"
 	schemaKey := normPrefix + "output-schema"
+	draftOut := normPrefix + "draft-output"
+	callLog := normPrefix + "call-log"
 	normOut := normPrefix + "normalized-output"
 	normMan := normPrefix + "manifest.json"
 	instructionAt := strings.Index(joined, instructionKey)
 	schemaAt := strings.Index(joined, schemaKey)
+	draftAt := strings.Index(joined, draftOut)
+	logAt := strings.Index(joined, callLog)
 	normOutAt := strings.Index(joined, normOut)
 	normManAt := strings.Index(joined, normMan)
 	modelInputKey := normPrefix + "model-input"
 	modelInputAt := strings.Index(joined, modelInputKey)
-	if nativeAt < 0 || reviewManifestAt <= nativeAt || instructionAt <= reviewManifestAt || schemaAt <= instructionAt || modelInputAt <= schemaAt || normOutAt <= modelInputAt || normManAt <= normOutAt {
+	if nativeAt < 0 || reviewManifestAt <= nativeAt || instructionAt <= reviewManifestAt || schemaAt <= instructionAt || modelInputAt <= schemaAt || draftAt <= modelInputAt || logAt <= draftAt || normOutAt <= logAt || normManAt <= normOutAt {
 		t.Fatalf("upload order=%v", ordered.keys)
 	}
 	if string(inner.objects[instructionKey]) != normalize.Instruction {
@@ -324,7 +372,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	if manifest.Input == nil || manifest.Input.Diff.Path != "diff.patch" || len(manifest.Input.Providers) != 1 || manifest.Input.Providers[0].NativeOutput == nil {
 		t.Fatalf("input linkage=%+v", manifest.Input)
 	}
-	if manifest.NormalizedOutput == nil || manifest.RawModelOutputSHA256 == "" {
+	if manifest.NormalizedOutput == nil || manifest.RawModelOutputSHA256 == "" || manifest.DraftOutput == nil || manifest.CallLog == nil {
 		t.Fatalf("output identity=%+v", manifest)
 	}
 	if manifest.Instruction == nil || manifest.Instruction.Path != "instruction" || manifest.Instruction.Version != normalize.InstructionVersion || manifest.Instruction.SHA256 == "" {
@@ -338,7 +386,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 func validateStoredNormalizationManifest(t *testing.T, raw []byte) {
 	t.Helper()
 	compiler := jsonschema.NewCompiler()
-	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v4.schema.json"))
+	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v5.schema.json"))
 	if err := validateJSON(schema, raw); err != nil {
 		t.Fatalf("stored normalization manifest: %v\n%s", err, raw)
 	}
@@ -389,7 +437,7 @@ func TestIndependentReviewAndNormalizeDeadlines(t *testing.T) {
 func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 	runID := "abcdefghijklmnop"
 	head := strings.Repeat("b", 40)
-	got := renderPreview(runID, "acme", "widget", head, strings.Repeat("a", 40), normalize.Review{
+	got := renderPreview(runID, head, normalize.Review{
 		Event:           normalize.EventRequestChanges,
 		OverallMarkdown: "Please fix the widget.",
 		InlineComments: []normalize.InlineComment{{
@@ -406,30 +454,21 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 	}
 }
 
-func TestPreviewRendersFileCommentPermalink(t *testing.T) {
-	runID := "abcdefghijklmnop"
-	head := strings.Repeat("b", 40)
-	merge := strings.Repeat("a", 40)
-	got := renderPreview(runID, "acme", "widget", head, merge, normalize.Review{
+func TestPreviewOmitsFileCommentSection(t *testing.T) {
+	got := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{
 		Event:           normalize.EventRequestChanges,
-		OverallMarkdown: "Check navigation.",
-		FileComments: []normalize.FileComment{{
-			Body: "Check previous navigation.",
-			Path: "src/components/human/ReviewDetail.tsx",
-			Line: 149,
-			Side: normalize.SideRight,
-		}},
+		OverallMarkdown: "Check previous navigation in ReviewDetail.",
 	})
-	link := "https://github.com/acme/widget/blob/" + head + "/src/components/human/ReviewDetail.tsx#L149"
-	for _, want := range []string{"file comments:", `"src/components/human/ReviewDetail.tsx"`, "Check previous navigation.", link, "inline comments: none"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("missing %q in %s", want, got)
-		}
+	if strings.Contains(got, "file comments:") {
+		t.Fatalf("preview still renders file comments: %s", got)
+	}
+	if !strings.Contains(got, "Check previous navigation in ReviewDetail.") || !strings.Contains(got, "inline comments: none") {
+		t.Fatalf("preview=%s", got)
 	}
 }
 
 func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
-	got := renderPreview("abcdefghijklmnop", "acme", "widget", strings.Repeat("b", 40), strings.Repeat("a", 40), normalize.Review{
+	got := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{
 		Event:           normalize.EventApprove,
 		OverallMarkdown: "Looks good.",
 		InlineComments: []normalize.InlineComment{{
@@ -485,7 +524,9 @@ func TestNormalizerInputIsMaterializedFromS3NotProviderMemory(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		sawInput = string(input)
+		if job.Operation == string(normalize.OpDraft) || job.Operation == "" {
+			sawInput = string(input)
+		}
 		if job.InputDir == filepath.Join(filepath.Dir(job.OutputDir), "output") {
 			t.Error("normalizer reused the provider output directory")
 			return nil, nil

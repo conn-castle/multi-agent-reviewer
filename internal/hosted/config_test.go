@@ -28,6 +28,14 @@ func (f *fakeSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(
 	}, nil
 }
 
+func (f *fakeSSM) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	return nil, errors.New("put not implemented")
+}
+
+func (f *fakeSSM) DeleteParameter(context.Context, *ssm.DeleteParameterInput, ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+	return nil, errors.New("delete not implemented")
+}
+
 func TestLoadOutputsValid(t *testing.T) {
 	jsonVal := `{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket"}`
 	api := &fakeSSM{val: aws.String(jsonVal)}
@@ -102,7 +110,7 @@ func TestLoadClientsSucceedsWithConfiguredRegion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected success with region, got %v", err)
 	}
-	if clients.SSM == nil || clients.SFN == nil {
-		t.Fatal("expected non-nil SSM and SFN clients")
+	if clients.SSM == nil || clients.SFN == nil || clients.ECS == nil {
+		t.Fatal("expected non-nil SSM, SFN, and ECS clients")
 	}
 }

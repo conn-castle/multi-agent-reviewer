@@ -15,6 +15,76 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
+func TestProjectJobAuthExcludesDeveloperHomeContamination(t *testing.T) {
+	root := t.TempDir()
+	durable := filepath.Join(root, ".codex")
+	if err := os.MkdirAll(filepath.Join(durable, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(durable, "auth.json"), []byte(`{"auth_mode":"chatgpt"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(durable, "history.jsonl"), []byte("prior-session"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	projected, persist, err := projectJobAuth(reviewer.Codex, durable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projected == durable {
+		t.Fatal("developer home was mounted as native auth")
+	}
+	if _, err := os.Stat(filepath.Join(projected, "history.jsonl")); !os.IsNotExist(err) {
+		t.Fatal("developer history was projected")
+	}
+	if err := os.WriteFile(filepath.Join(projected, "auth.json"), []byte(`{"auth_mode":"chatgpt","last_refresh":"new"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := persist(); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(durable, "auth.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != `{"auth_mode":"chatgpt","last_refresh":"new"}` {
+		t.Fatalf("durable=%s", body)
+	}
+	if _, err := os.Stat(filepath.Join(durable, "history.jsonl")); err != nil {
+		t.Fatal("developer home incidental files were deleted")
+	}
+}
+
+func TestProjectJobAuthProjectsClaudeCredentialsOnly(t *testing.T) {
+	root := t.TempDir()
+	durable := filepath.Join(root, ".claude-config")
+	if err := os.MkdirAll(filepath.Join(durable, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(durable, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"x"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(durable, "history.jsonl"), []byte("prior-session"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	projected, persist, err := projectJobAuth(reviewer.Claude, durable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projected == durable {
+		t.Fatal("developer Claude home was mounted")
+	}
+	if _, err := os.Stat(filepath.Join(projected, "history.jsonl")); !os.IsNotExist(err) {
+		t.Fatal("Claude session history was projected")
+	}
+	if _, err := os.Stat(filepath.Join(projected, ".credentials.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := persist(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProjectAntigravitySecretSkipsWhenScriptMissing(t *testing.T) {
 	path, cleanup, err := ProjectAntigravitySecret(context.Background(), t.TempDir())
 	if err != nil {
@@ -45,8 +115,11 @@ func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
 	if !strings.Contains(args, "/tmp/norm-schema:/schema:ro") {
 		t.Fatalf("missing schema mount: %s", args)
 	}
-	if !strings.Contains(args, "/tmp/codex-auth:/auth:ro") {
+	if !strings.Contains(args, "/tmp/codex-auth:/auth") {
 		t.Fatalf("missing auth mount: %s", args)
+	}
+	if strings.Contains(args, "/tmp/codex-auth:/auth:ro") {
+		t.Fatal("credential projection must stay writable for refresh persistence")
 	}
 	if !slices.Contains(rawArgs, "normalize") {
 		t.Fatal("missing normalize command")

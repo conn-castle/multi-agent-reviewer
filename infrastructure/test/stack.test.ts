@@ -387,6 +387,32 @@ test("EFS has isolated provider access points", () => {
   template.hasResourceProperties("AWS::EFS::FileSystem", { Encrypted: true });
 });
 
+test("provider auth mounts EFS behind a root-only parent", () => {
+  const template = synth();
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  let mounts = 0;
+  for (const [id, resource] of Object.entries(tasks)) {
+    const container = (
+      resource.Properties as {
+        ContainerDefinitions: Array<{
+          MountPoints?: Array<{
+            ContainerPath?: string;
+            SourceVolume?: string;
+          }>;
+        }>;
+      }
+    ).ContainerDefinitions[0];
+    for (const mount of container.MountPoints ?? []) {
+      if (mount.SourceVolume === "auth") {
+        mounts += 1;
+        expect(mount.ContainerPath).toBe("/var/lib/mar/auth");
+        expect(id.startsWith("Fixture")).toBe(false);
+      }
+    }
+  }
+  expect(mounts).toBeGreaterThan(0);
+});
+
 test("Step Functions Standard Map has concurrency 4 and no copied provider branches", () => {
   const template = synth();
   template.resourceCountIs("AWS::StepFunctions::StateMachine", 2);

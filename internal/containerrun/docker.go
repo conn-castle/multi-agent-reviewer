@@ -50,6 +50,7 @@ type NormalizeJob struct {
 	OutputFile string
 	InputFile  string
 	SchemaFile string
+	Operation  string
 	Model      string
 	Reasoning  string
 }
@@ -106,12 +107,80 @@ func BuildImages(ctx context.Context, repoRoot string, providers []string) error
 
 // Run starts and waits for one provider container.
 func Run(ctx context.Context, job Job) ([]int, error) {
-	return runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
+	projected, persist, err := projectJobAuth(job.Provider, job.Auth)
+	if err != nil {
+		return nil, err
+	}
+	job.Auth = projected
+	pids, runErr := runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
+	return pids, reviewer.CombineRunPersist(runErr, persist())
 }
 
 // RunNormalize starts and waits for one normalizer container.
 func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
-	return runNamedContainer(ctx, job.Name, job.Provider, "normalizer container could not start", NormalizeArgs(job))
+	projected, persist, err := projectJobAuth(job.Provider, job.Auth)
+	if err != nil {
+		return nil, err
+	}
+	job.Auth = projected
+	pids, runErr := runNamedContainer(ctx, job.Name, job.Provider, "normalizer container could not start", NormalizeArgs(job))
+	return pids, reviewer.CombineRunPersist(runErr, persist())
+}
+
+func projectJobAuth(provider, durable string) (string, func() error, error) {
+	if strings.TrimSpace(durable) == "" {
+		return durable, func() error { return nil }, nil
+	}
+	scratch, err := agentLayerTmp()
+	if err != nil {
+		return "", nil, reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "subscription auth state could not be projected")
+	}
+	dir, err := os.MkdirTemp(scratch, "mar-auth-")
+	if err != nil {
+		return "", nil, reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "subscription auth state could not be projected")
+	}
+	require := provider == reviewer.Codex || provider == reviewer.Grok || provider == reviewer.Claude
+	if err := reviewer.ProjectCredentials(provider, durable, dir, require); err != nil {
+		rmErr := os.RemoveAll(dir)
+		if rmErr != nil {
+			return "", nil, reviewer.CombineRunPersist(err, rmErr)
+		}
+		return "", nil, err
+	}
+	persist := func() error {
+		persistErr := reviewer.PersistCredentials(provider, dir, durable)
+		rmErr := os.RemoveAll(dir)
+		if persistErr != nil {
+			return persistErr
+		}
+		if rmErr != nil {
+			return reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "projected credentials could not be removed")
+		}
+		return nil
+	}
+	return dir, persist, nil
+}
+
+func agentLayerTmp() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	dir := wd
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			scratch := filepath.Join(dir, ".agent-layer", "tmp")
+			if err := os.MkdirAll(scratch, 0o700); err != nil {
+				return "", err
+			}
+			return scratch, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", errors.New("repository root could not be found")
+		}
+		dir = parent
+	}
 }
 
 func runNamedContainer(ctx context.Context, name, provider, launchMessage string, args []string) ([]int, error) {
@@ -335,7 +404,7 @@ func hardenedRunPrefix(name string) []string {
 // RunArgs is the docker run argument list for one job.
 func RunArgs(job Job) []string {
 	args := append(hardenedRunPrefix(job.Name),
-		"-v", job.Auth+":/auth:ro",
+		"-v", job.Auth+":/auth",
 		"-v", job.Checkout+":/checkout:ro",
 	)
 	contextPath := "/context/" + job.ContextRel
@@ -388,7 +457,7 @@ func NormalizeArgs(job NormalizeJob) []string {
 		outputFile = "normalized-output"
 	}
 	args := append(hardenedRunPrefix(job.Name),
-		"-v", job.Auth+":/auth:ro",
+		"-v", job.Auth+":/auth",
 		"-v", job.InputDir+":/input:ro",
 		"-v", job.SchemaDir+":/schema:ro",
 		"-v", job.OutputDir+":/output",
@@ -404,6 +473,9 @@ func NormalizeArgs(job NormalizeJob) []string {
 		"--model", job.Model,
 		"--reasoning", job.Reasoning,
 	)
+	if job.Operation != "" {
+		args = append(args, "--operation", job.Operation)
+	}
 	return args
 }
 

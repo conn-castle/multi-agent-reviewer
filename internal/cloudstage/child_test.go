@@ -3,7 +3,9 @@ package cloudstage
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -151,10 +153,21 @@ func TestHandOffWritableDirIsChildWritable(t *testing.T) {
 
 func TestPrepareNativeRuntimeHandsOffNestedAdapterDirectories(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "runtime")
-	if err := prepareNativeRuntime(root, os.Getuid(), os.Getgid()); err != nil {
+	tempDir := t.TempDir()
+	if err := os.Chmod(tempDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{root, filepath.Join(root, "home"), filepath.Join(root, "work")} {
+	if err := prepareNativeRuntime(root, tempDir, os.Getuid(), os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o777 || info.Mode()&os.ModeSticky == 0 {
+		t.Fatalf("temporary directory is not sticky and child-writable: %v", info.Mode())
+	}
+	for _, path := range []string{root, filepath.Join(root, "home"), filepath.Join(root, "auth"), filepath.Join(root, "work")} {
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -169,50 +182,100 @@ func TestPrepareNativeRuntimeHandsOffNestedAdapterDirectories(t *testing.T) {
 	}
 }
 
-func TestConsumeAuthDoesNotMutateOriginal(t *testing.T) {
+func TestStageReviewerConfigRejectsChildAccessibleDurableAuth(t *testing.T) {
 	root := t.TempDir()
-	src := filepath.Join(root, "original-auth")
-	dest := filepath.Join(root, "consumed-auth")
-	if err := os.MkdirAll(src, 0o700); err != nil {
+	parent := filepath.Join(root, "open")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	file := filepath.Join(src, "auth.json")
+	mount := filepath.Join(parent, "auth")
+	if err := os.MkdirAll(mount, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prev := durableAuthMount
+	durableAuthMount = mount
+	t.Cleanup(func() { durableAuthMount = prev })
+	_, err := StageReviewerConfig(reviewer.Codex)
+	if err == nil {
+		t.Fatal("child-accessible durable auth was accepted")
+	}
+}
+
+func TestStageReviewerConfigRejectsNonRootOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can own the required parent")
+	}
+	root := t.TempDir()
+	parent := filepath.Join(root, "mar")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mount := filepath.Join(parent, "auth")
+	if err := os.MkdirAll(mount, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prev := durableAuthMount
+	durableAuthMount = mount
+	t.Cleanup(func() { durableAuthMount = prev })
+	_, err := StageReviewerConfig(reviewer.Codex)
+	if err == nil {
+		t.Fatal("non-root durable parent was accepted")
+	}
+}
+
+func TestStageReviewerConfigUsesIsolatedDurableAuthWithoutConsumingIt(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("root-owned parent requires uid 0")
+	}
+	root := t.TempDir()
+	parent := filepath.Join(root, "mar")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(parent, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	mount := filepath.Join(parent, "auth")
+	if err := os.MkdirAll(mount, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(mount, "auth.json")
 	if err := os.WriteFile(file, []byte("subscription"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mount, "history.jsonl"), []byte("prior-session"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeDir, err := os.Stat(src)
+	prev := durableAuthMount
+	durableAuthMount = mount
+	t.Cleanup(func() { durableAuthMount = prev })
+	cfg, err := StageReviewerConfig(reviewer.Codex)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := consumeAuth(src, dest, os.Getuid(), os.Getgid()); err != nil {
-		t.Fatal(err)
+	if cfg.AuthSource != mount {
+		t.Fatalf("AuthSource=%s", cfg.AuthSource)
+	}
+	if cfg.Runtime != RuntimeRoot {
+		t.Fatalf("Runtime=%s", cfg.Runtime)
 	}
 	after, err := os.Stat(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	afterDir, err := os.Stat(src)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if after.Mode() != before.Mode() {
 		t.Fatalf("original auth mode changed from %s to %s", before.Mode(), after.Mode())
 	}
-	if afterDir.Mode() != beforeDir.Mode() {
-		t.Fatalf("original auth dir mode changed from %s to %s", beforeDir.Mode(), afterDir.Mode())
+	projected := filepath.Join(root, "runtime-auth")
+	if err := reviewer.ProjectCredentials(reviewer.Codex, mount, projected, true); err != nil {
+		t.Fatal(err)
 	}
-	beforeStat := before.Sys().(*syscall.Stat_t)
-	afterStat := after.Sys().(*syscall.Stat_t)
-	if afterStat.Uid != beforeStat.Uid || afterStat.Gid != beforeStat.Gid {
-		t.Fatalf("original auth ownership changed from %d:%d to %d:%d", beforeStat.Uid, beforeStat.Gid, afterStat.Uid, afterStat.Gid)
-	}
-	copied, err := os.ReadFile(filepath.Join(dest, "auth.json"))
-	if err != nil || string(copied) != "subscription" {
-		t.Fatalf("consumed auth=%q err=%v", copied, err)
+	if _, err := os.Stat(filepath.Join(projected, "history.jsonl")); !os.IsNotExist(err) {
+		t.Fatal("durable history was projected into the native home")
 	}
 }
 
@@ -269,5 +332,102 @@ func TestWithStageTimeoutCapsLongerParentDeadline(t *testing.T) {
 	remaining := time.Until(deadline)
 	if remaining < reviewer.DefaultTimeout-time.Second || remaining > reviewer.DefaultTimeout {
 		t.Fatalf("deadline remaining=%s", remaining)
+	}
+}
+
+func TestHandOffSearchPathLetsNativeUIDReadCallSchema(t *testing.T) {
+	root := t.TempDir()
+	restoreWritable(t, root)
+	work := filepath.Join(root, "work")
+	norm := filepath.Join(work, "normalization")
+	schemaDir := filepath.Join(norm, "call-01", "schema")
+	hostOnly := filepath.Join(norm, "host-only")
+	if err := os.MkdirAll(schemaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(work, 0o700); err != nil || os.Chmod(norm, 0o700) != nil {
+		t.Fatal("could not lock ancestor directories")
+	}
+	schema := filepath.Join(schemaDir, "normalized-review-draft.v1.schema.json")
+	if err := os.WriteFile(schema, []byte(`{"title":"draft"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostOnly, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := HandOffReadableTree(schemaDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := HandOffSearchPath(schemaDir, work); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{work, norm, filepath.Join(norm, "call-01"), schemaDir} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o111 != 0o111 {
+			t.Fatalf("%s missing search bits: %s", dir, info.Mode())
+		}
+	}
+	workInfo, err := os.Stat(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workInfo.Mode().Perm()&0o044 != 0 {
+		t.Fatalf("work dir became listable: %s", workInfo.Mode())
+	}
+	hostInfo, err := os.Stat(hostOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hostInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("host-only file mode changed: %s", hostInfo.Mode())
+	}
+	proveUnprivilegedRead(t, work, schema, hostOnly)
+}
+
+func proveUnprivilegedRead(t *testing.T, work, schema, hostOnly string) {
+	t.Helper()
+	if _, err := exec.LookPath("docker"); err != nil {
+		if os.Geteuid() != 0 {
+			t.Fatal("docker is required to prove uid 65532 traversal when not root")
+		}
+		proveWithSetuid(t, schema, hostOnly)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--user", "65532:65532",
+		"-v", work+":/work:ro", "debian:trixie-slim",
+		"sh", "-c", "cat /work/normalization/call-01/schema/normalized-review-draft.v1.schema.json && ! cat /work/normalization/host-only && ! ls /work >/dev/null")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if os.Geteuid() == 0 {
+			proveWithSetuid(t, schema, hostOnly)
+			return
+		}
+		t.Fatalf("uid 65532 could not read the schema without listing host-only files: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), `{"title":"draft"}`) {
+		t.Fatalf("schema body missing: %s", out)
+	}
+}
+
+func proveWithSetuid(t *testing.T, schema, hostOnly string) {
+	t.Helper()
+	if err := syscall.Seteuid(NativeUID); err != nil {
+		t.Fatalf("seteuid: %v", err)
+	}
+	defer func() { _ = syscall.Seteuid(0) }()
+	body, err := os.ReadFile(schema)
+	if err != nil {
+		t.Fatalf("native uid could not read schema: %v", err)
+	}
+	if string(body) != `{"title":"draft"}` {
+		t.Fatalf("schema=%s", body)
+	}
+	if _, err := os.ReadFile(hostOnly); err == nil {
+		t.Fatal("native uid read host-only output")
 	}
 }

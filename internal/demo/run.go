@@ -233,7 +233,13 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 		return result
 	}
 	printer.Event(provider, "started")
-	if _, err := os.Stat(auth); err != nil {
+	if provider == reviewer.Antigravity {
+		if _, err := os.Stat(auth); err != nil {
+			result.Err = reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "subscription auth source is absent")
+			finalizeProvider(runDir, checkout, fixture, started, &result, printer)
+			return result
+		}
+	} else if !reviewer.HasRequiredCredentials(provider, auth) {
 		result.Err = reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "subscription auth source is absent")
 		finalizeProvider(runDir, checkout, fixture, started, &result, printer)
 		return result

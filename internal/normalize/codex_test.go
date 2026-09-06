@@ -31,6 +31,9 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	if err := os.Mkdir(auth, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(auth, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	composed, err := ComposeModelInput([]ProviderSource{
 		{Provider: reviewer.Codex, Classification: string(reviewer.Success), Body: []byte("native review body\n")},
 	}, []byte(sampleDiff))
@@ -43,7 +46,7 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	if err := os.WriteFile(schema, []byte(`{"type":"object"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runner := &recordingNormalizeRunner{body: []byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[],"file_comments":[]}`)}
+	runner := &recordingNormalizeRunner{body: []byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}`)}
 	adapter := NewCodex(reviewer.Config{
 		Binary:     "/bin/true",
 		AuthSource: auth,
@@ -56,6 +59,7 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 		OutputPath: output,
 		Model:      "gpt-5.6-luna",
 		Reasoning:  "low",
+		Operation:  OpDraft,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -119,9 +123,13 @@ func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
 		OutputPath: filepath.Join(root, "out.json"),
 		Model:      "gpt-5.6-luna",
 		Reasoning:  "low",
+		Operation:  OpDraft,
 	}
 	auth := filepath.Join(root, "auth")
 	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(auth, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runner := failingRunner{stderr: []byte("authentication required")}
@@ -134,6 +142,46 @@ func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
 	err = adapter.Normalize(context.Background(), req)
 	if reviewer.Classify(err) != reviewer.AuthenticationRequired {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+	}
+}
+
+func TestNormalizeStartsFreshOnSequentialInvocations(t *testing.T) {
+	root := t.TempDir()
+	auth := filepath.Join(root, "auth")
+	runtime := filepath.Join(root, "runtime")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(auth, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	composed, err := ComposeModelInput([]ProviderSource{
+		{Provider: reviewer.Codex, Classification: string(reviewer.Success), Body: []byte("native review body\n")},
+	}, []byte(sampleDiff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := Request{
+		InputPath:  writeFile(t, root, "model-input", string(composed)),
+		SchemaPath: writeFile(t, root, "schema.json", `{"type":"object"}`),
+		OutputPath: filepath.Join(root, "out.json"),
+		Model:      "gpt-5.6-luna",
+		Reasoning:  "low",
+		Operation:  OpDraft,
+	}
+	first := &recordingNormalizeRunner{body: []byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}`), writeHistory: true}
+	cfg := reviewer.Config{Binary: "/bin/true", AuthSource: auth, Runtime: runtime, Runner: first}
+	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	second := &recordingNormalizeRunner{body: first.body, inspect: true}
+	cfg.Runner = second
+	req.OutputPath = filepath.Join(root, "out2.json")
+	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if second.sawHistory {
+		t.Fatal("normalizer inherited prior history")
 	}
 }
 
@@ -156,12 +204,26 @@ func envValue(env []reviewer.EnvAssignment, name string) string {
 }
 
 type recordingNormalizeRunner struct {
-	spec reviewer.ProcessSpec
-	body []byte
+	spec         reviewer.ProcessSpec
+	body         []byte
+	writeHistory bool
+	inspect      bool
+	sawHistory   bool
 }
 
 func (r *recordingNormalizeRunner) Run(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
 	r.spec = spec
+	auth := envValue(spec.ExtraEnv, "CODEX_HOME")
+	if r.inspect {
+		if _, err := os.Stat(filepath.Join(auth, "history.jsonl")); err == nil {
+			r.sawHistory = true
+		}
+	}
+	if r.writeHistory && auth != "" {
+		if err := os.WriteFile(filepath.Join(auth, "history.jsonl"), []byte("learned-instructions"), 0o600); err != nil {
+			return reviewer.ProcessResult{}, err
+		}
+	}
 	path := ""
 	for i, arg := range spec.Args {
 		if arg == "--output-last-message" && i+1 < len(spec.Args) {

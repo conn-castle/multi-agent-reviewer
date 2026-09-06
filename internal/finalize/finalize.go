@@ -77,7 +77,7 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		rendered, err := Render(req.RunID, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.HeadCommit, verified.Run.MergeBaseCommit, *verified.Review)
+		rendered, err := Render(req.RunID, verified.Run.HeadCommit, *verified.Review)
 		if err != nil {
 			return Result{}, err
 		}

@@ -14,11 +14,12 @@ every committed provider outcome and publishes at most one GitHub review. That
 loop still runs locally through `review-pr`. The same prepare, review,
 normalize, and finalize work can also be invoked as explicit Docker stages
 through `reviewer cloud-stage`. AWS infrastructure is defined in
-`infrastructure/` against the existing MultiAgentReviewer stack. The runnable
-hosted path in this increment is the deterministic `hosted-fixture` command.
-Native hosted authentication and live `hosted-start` remain the next increment;
-declared auth task definitions cannot run until then. The fixture-based
-`demo-native` command remains available as a cheap native-only diagnostic.
+`infrastructure/` against the existing MultiAgentReviewer stack. The
+`hosted-fixture` command provides a deterministic hosted diagnostic.
+Native hosted authentication is `hosted-auth`; live reviews are started with
+`hosted-start`. Local `demo-native` remains available as a cheap native-only
+diagnostic. Both local and hosted review paths project only required
+credentials into a fresh native home.
 
 ## Product Principles
 
@@ -84,11 +85,10 @@ run. It then prepares one credential-free snapshot, uploads it immutably to
 `runs/{run_id}/...` (writing `run-manifest.json` last), and gives every
 selected provider its own verified S3 download of that same input. After every
 provider finishes, one Codex normalization synthesizes a single review from
-the available native results against the exact reviewed diff. The normalizer
-explicitly selects inline comments or file-level threads with exact-commit
-line links for off-hunk findings in changed files. Unsupported locations,
-including file-level lines absent from the referenced blob, fail publication
-explicitly. One trusted finalizer then
+the available native results against the exact reviewed diff. Trusted code
+keeps inline comments on supplied hunk lines and requires an explicit
+per-finding outcome for every other location: reference a valid inline
+finding, drop it, or add it to the overall body. One trusted finalizer then
 revalidates S3 evidence, records the run and every attempt in PostgreSQL, and
 publishes at most one GitHub review against the reviewed head. Use
 `--providers codex,grok` to run a subset. Do not use a pull request in this
@@ -163,11 +163,13 @@ only Claude exercises the all-providers-failed path: normalization is skipped
 and no review is published. The failure fixture requires Grok in the selection.
 
 The fixture uses trusted tasks only. It canonicalizes a synthetic
-normalized-review.v2 document, records Aurora history with a reserved
+normalized-review.v3 document, records Aurora history with a reserved
 synthetic fixture identity without performing GitHub writes, and does not mint
 GitHub App tokens or claim provider authentication. Auth task definitions exist
-in the stack for the live deployment, but `hosted-auth`, `hosted-start`, and
-`cloud-stage auth` are not implemented yet and must not be invoked.
+in the stack for the live deployment. `hosted-auth` and `cloud-stage auth`
+run native provider login; `hosted-start` starts a live review with no
+fixture product outcomes. Persist only required credentials across
+invocations; do not copy developer homes into native processes.
 
 The fixture starter checks for running executions, but simultaneous starts can
 both pass this check. Run `hosted-fixture` commands one at a time to avoid extra

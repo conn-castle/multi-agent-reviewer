@@ -19,10 +19,11 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := resolveInvocationRuntime(provider, r.Config)
+	inv, err := openInvocation(provider, r.Config)
 	if err != nil {
 		return err
 	}
+	runtime := inv.projectedRuntime
 	// Grok's internal Linux sandbox requires namespace privileges intentionally
 	// absent from the provider container. The hardened container is the sandbox:
 	// it has a read-only root, dropped capabilities, explicit mounts, and a
@@ -49,15 +50,16 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "single", result, runErr); err != nil {
-		return err
+		result.zero()
+		return inv.finish(err)
 	}
 	body, err := extractGrokResult(result.Stdout)
 	result.zero()
 	if err != nil {
-		return err
+		return inv.finish(err)
 	}
 	_, err = writeAcceptedOutput(provider, req.OutputPath, body)
-	return err
+	return inv.finish(err)
 }
 
 func extractGrokResult(stdout []byte) ([]byte, error) {

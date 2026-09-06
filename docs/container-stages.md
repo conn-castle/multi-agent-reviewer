@@ -18,6 +18,8 @@ CHOWN, DAC_OVERRIDE, FOWNER, SETUID, and SETGID capabilities to read mounted
 credentials, prepare permissions, and drop the child's identity. Keep the
 root filesystem read-only with private writable `/work` and `/tmp`. Do not
 mount Docker sockets or AWS credential files into native containers.
+Before launching a native child, the parent restores `/tmp` to sticky mode
+`1777`: Fargate's empty volume otherwise hides the image's directory permissions.
 
 Each container needs AWS S3 access and a region. Supply credentials through
 environment variables, never literal command arguments. Only prepare/finalize
@@ -41,16 +43,24 @@ to its own native child; trusted orchestration credentials do not. This does
 not require an Agent Layer installation in the images. Do not run the native
 `review`/`normalize` entrypoints directly on an unsandboxed development host.
 
-For Codex/Grok, mount the existing login directory read-only at `/auth`.
-Antigravity also uses `/auth` and may require the host's already-authorized
-Secret Service token projected as a read-only `/antigravity-secret` file, as in
-the local native demo. Claude uses a subscription setup token supplied through
-`CLAUDE_CODE_OAUTH_TOKEN`. The CDK declares hosted auth tasks that would mount
-EFS `/auth` directly, but `cloud-stage auth` and `hosted-auth` are not
-implemented in this increment and must not be invoked. Review/normalize copies
-mounted auth into task-owned storage; original files are never chowned or
-chmodded. Token refreshes in those disposable copies are not persisted back to
-the host or EFS. Fixture tasks do not mount EFS or receive provider secrets.
+Hosted review, normalize, and auth tasks mount durable credentials at
+`/var/lib/mar/auth` behind a root-only parent. The native child cannot traverse
+that parent. The stage host projects only required credential files into a
+fresh task-local home and points `CODEX_HOME` / `GROK_HOME` /
+`JETSKI_APP_DATA_DIR` at that home, never at the durable store. After the native
+process exits, refreshed credentials are written back with atomic replacement.
+Credential-save failures are errors, not successful completion. An uncatchable
+task termination before write-back can lose a refreshed credential and require
+a new login; atomic replacement protects the stored file from a partial write,
+not from that interruption window.
+Local `demo-native` and `review-pr` use the same credential-only projection and
+do not bind-mount developer homes. Antigravity may also receive the host's
+already-authorized Secret Service token as a read-only `/antigravity-secret`
+file. Hosted Claude uses a subscription setup token supplied through
+`CLAUDE_CODE_OAUTH_TOKEN`. Local Claude projects only `.credentials.json`.
+`cloud-stage auth` and `hosted-auth` run native
+login; they also use a fresh home and persist only credentials. Fixture tasks
+do not mount EFS or receive provider secrets.
 
 ## Requests and results
 
@@ -64,6 +74,7 @@ Repository identity for downstream work comes from the verified run manifest.
 | `review` | `run_id`, `bucket`, `provider`, `provider_attempt_id` |
 | `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers` |
 | `fixture-prepare` | same required fields as `prepare` |
+| `auth` | `provider`, `attempt_id`, `handoff_id`, `checkpoint_parameter`; Antigravity also sends `response_parameter` |
 
 `providers` is an array of objects with `provider` and `provider_attempt_id`.
 Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
@@ -75,7 +86,7 @@ rejected. Use the same run ID, bucket, and selected attempts across stages.
 Downstream requests may carry `repository` and `pull_number`, but these do not
 override verified S3 identity. Native models and reasoning use the documented
 low-cost local development defaults. Fixture normalize Canonicalizes a
-synthetic `normalized-review.v2` document instead of invoking a model.
+synthetic `normalized-review.v3` document instead of invoking a model.
 
 Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review
 request and AWS credentials already in the shell environment:
@@ -85,7 +96,7 @@ docker run --rm --read-only --security-opt no-new-privileges \
   --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
   --cap-add SETUID --cap-add SETGID \
   --tmpfs /work:rw,exec,mode=755 --tmpfs /tmp:rw,exec,mode=1777 \
-  --mount "type=bind,src=$PWD/.codex,dst=/auth,readonly" \
+  --mount "type=bind,src=$PWD/.codex,dst=/var/lib/mar/auth" \
   --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY --env AWS_SESSION_TOKEN \
   --env AWS_REGION --env MAR_CLOUD_REQUEST \
   multi-agent-reviewer-codex:pr2 cloud-stage review
@@ -105,6 +116,6 @@ Missing completion manifests are errors, not successful empty reviews.
 
 Local Docker invocations do not replace the hosted CDK stack. Fargate
 scheduling, Aurora resume, and scale-to-zero infrastructure are defined in
-`infrastructure/` and started with `hosted-fixture`. Declared auth task
-definitions cannot run until the next increment implements `cloud-stage auth`
-and `hosted-auth`.
+`infrastructure/` and started with `hosted-fixture` or `hosted-start`.
+`hosted-auth` starts the declared auth task definitions. Auth has a 15-minute
+deadline. Live input must not contain fixture `product_outcome` values.

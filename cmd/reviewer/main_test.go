@@ -3,13 +3,46 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
+
+func TestClaudeSetupTokenReadsSubmittedLineWithoutEOF(t *testing.T) {
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	go func() { _, _ = w.Write([]byte("synthetic-token\n")) }()
+	done := make(chan error, 1)
+	go func() {
+		token, err := readClaudeSetupToken(r)
+		if err == nil && token != "synthetic-token" {
+			err = errors.New("wrong token")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("submitted line required EOF")
+	}
+}
+
+func TestClaudeSetupTokenRejectsEmptyAndOversizedInput(t *testing.T) {
+	for _, input := range []string{"", "\n", strings.Repeat("x", 4097) + "\n"} {
+		if _, err := readClaudeSetupToken(strings.NewReader(input)); err == nil {
+			t.Fatal("invalid token input accepted")
+		}
+	}
+}
 
 func TestParseDemoOptionsDistinguishesUnsetAndEmptyProviders(t *testing.T) {
 	unset, err := parseDemoOptions(nil)
@@ -74,14 +107,27 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 		t.Fatalf("missing request exit=%d", code)
 	}
 	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop"}`)
-	if code := runCloudStage([]string{"auth"}); code != 2 {
-		t.Fatalf("deferred auth command exit=%d", code)
+	if code := runCloudStage([]string{"auth"}); code != 1 {
+		t.Fatalf("invalid auth request exit=%d", code)
 	}
 	if code := runCloudStage([]string{"fixture-prepare"}); code != 1 {
 		t.Fatalf("invalid fixture request exit=%d", code)
 	}
 	if code := runCloudStage([]string{"unknown-stage"}); code != 2 {
 		t.Fatalf("unknown command exit=%d", code)
+	}
+}
+
+func TestHostedAuthProviderUsesCanonicalID(t *testing.T) {
+	got, err := hostedAuthProvider(" " + reviewer.Claude + " ")
+	if err != nil || got != reviewer.Claude {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	if _, err := hostedAuthProvider(""); err == nil {
+		t.Fatal("empty provider was accepted")
+	}
+	if _, err := hostedAuthProvider("not-a-provider"); err == nil {
+		t.Fatal("unknown provider was accepted")
 	}
 }
 

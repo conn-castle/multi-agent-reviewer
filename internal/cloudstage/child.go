@@ -14,9 +14,13 @@ const (
 	NativeGID = 65532
 
 	WorkRoot    = "/work"
-	AuthMount   = "/auth"
+	AuthMount   = "/var/lib/mar/auth"
 	RuntimeRoot = "/work/runtime"
 )
+
+// durableAuthMount is the host-only credential store. The unprivileged child
+// cannot traverse its parent directory. Tests may retarget it.
+var durableAuthMount = AuthMount
 
 // NativeCredential drops to the unprivileged child. A nil Groups slice still
 // clears supplementary groups: Go calls setgroups(0) unless NoSetGroups is set.
@@ -29,14 +33,19 @@ func NativeCredential() *syscall.Credential {
 // nested directories must be created before the child starts; otherwise the
 // root host would create them with root ownership during adapter setup.
 func PrepareNativeRuntime() error {
-	return prepareNativeRuntime(RuntimeRoot, NativeUID, NativeGID)
+	return prepareNativeRuntime(RuntimeRoot, "/tmp", NativeUID, NativeGID)
 }
 
-func prepareNativeRuntime(root string, uid, gid int) error {
+func prepareNativeRuntime(root, tempDir string, uid, gid int) error {
+	// Fargate's empty volume hides the image's /tmp permissions. Restore the
+	// standard sticky, writable temporary directory before dropping privileges.
+	if err := os.Chmod(tempDir, 0o777|os.ModeSticky); err != nil {
+		return handoffFailure("task temporary directory permissions could not be prepared")
+	}
 	if err := handOffWritableDir(root, uid, gid); err != nil {
 		return err
 	}
-	for _, dir := range []string{filepath.Join(root, "home"), filepath.Join(root, "work")} {
+	for _, dir := range []string{filepath.Join(root, "home"), filepath.Join(root, "auth"), filepath.Join(root, "work")} {
 		if err := handOffWritableDir(dir, uid, gid); err != nil {
 			return err
 		}
@@ -49,6 +58,47 @@ func prepareNativeRuntime(root string, uid, gid int) error {
 // Escaping symlinks fail closed. Nested files and directories are included.
 func HandOffReadableTree(root string) error {
 	return handOffTree(root, -1, -1, false)
+}
+
+// HandOffSearchPath adds directory-execute on path and its ancestors up to
+// stop (inclusive) so the native child can traverse to a handed-off tree.
+// It does not add read or write bits and does not change ownership.
+func HandOffSearchPath(path, stop string) error {
+	path = filepath.Clean(path)
+	stop = filepath.Clean(stop)
+	if stop == "" || path == "" {
+		return handoffFailure("task-local path could not be handed off")
+	}
+	rel, err := filepath.Rel(stop, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return handoffFailure("task-local path could not be handed off")
+	}
+	for {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return handoffFailure("task-local path could not be handed off")
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return handoffFailure("task-local path contains an unsafe symlink")
+		}
+		if info.IsDir() {
+			perm := info.Mode().Perm()
+			want := perm | 0o111
+			if want != perm {
+				if err := os.Chmod(path, want); err != nil {
+					return handoffFailure("task-local path could not be handed off")
+				}
+			}
+		}
+		if path == stop {
+			return nil
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return handoffFailure("task-local path could not be handed off")
+		}
+		path = parent
+	}
 }
 
 // HandOffWritableDir creates root if needed and makes it child-writable.
@@ -134,30 +184,10 @@ func requireInternalSymlink(root, link string) error {
 	return nil
 }
 
-// consumeAuth copies src into dest and hands dest to the native child.
-// Source ownership and mode are left unchanged.
-func consumeAuth(src, dest string, uid, gid int) error {
-	info, err := os.Lstat(src)
-	if err != nil || !info.IsDir() {
-		return reviewerClass("", reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent")
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return handoffFailure("task-local path contains an unsafe symlink")
-	}
-	if err := os.MkdirAll(dest, 0o700); err != nil {
-		return handoffFailure("task-local directory could not be created")
-	}
-	if err := reviewer.CopyAuthDir(src, dest); err != nil {
-		return reviewerClass("", reviewer.LaunchFailed, "auth-source", "subscription auth state could not be projected")
-	}
-	return handOffWritableDir(dest, uid, gid)
-}
-
 func StageReviewerConfig(provider string) (reviewer.Config, error) {
 	cfg := reviewer.Config{
-		Runtime:     RuntimeRoot,
-		DurableAuth: true,
-		Credential:  NativeCredential(),
+		Runtime:    RuntimeRoot,
+		Credential: NativeCredential(),
 	}
 	if provider == reviewer.Claude {
 		token := os.Getenv("CLAUDE_CODE_OAUTH_TOKEN")
@@ -171,16 +201,37 @@ func StageReviewerConfig(provider string) (reviewer.Config, error) {
 		}
 		return cfg, nil
 	}
-	consumed := filepath.Join(RuntimeRoot, "auth")
-	if err := consumeAuth(AuthMount, consumed, NativeUID, NativeGID); err != nil {
-		if classified, ok := err.(*reviewer.Error); ok {
-			classified.Provider = provider
-			return reviewer.Config{}, classified
-		}
+	if err := requireDurableAuthIsolated(durableAuthMount); err != nil {
 		return reviewer.Config{}, err
 	}
-	cfg.AuthSource = consumed
+	cfg.AuthSource = durableAuthMount
 	return cfg, nil
+}
+
+func requireDurableAuthIsolated(mount string) error {
+	info, err := os.Lstat(mount)
+	if err != nil || !info.IsDir() {
+		return reviewerClass("", reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent")
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return handoffFailure("task-local path contains an unsafe symlink")
+	}
+	parent := filepath.Dir(filepath.Clean(mount))
+	parentInfo, err := os.Lstat(parent)
+	if err != nil || !parentInfo.IsDir() {
+		return handoffFailure("durable auth parent could not be verified")
+	}
+	if parentInfo.Mode()&os.ModeSymlink != 0 {
+		return handoffFailure("task-local path contains an unsafe symlink")
+	}
+	if parentInfo.Mode().Perm()&0o011 != 0 {
+		return handoffFailure("durable auth store is child-accessible")
+	}
+	stat, ok := parentInfo.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != 0 {
+		return handoffFailure("durable auth store is child-accessible")
+	}
+	return nil
 }
 
 func reviewerClass(provider string, class reviewer.Classification, phase, message string) error {
