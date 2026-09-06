@@ -23,7 +23,10 @@ type fakeSFN struct {
 	describeStatus types.ExecutionStatus
 }
 
-func (f *fakeSFN) ListExecutions(context.Context, *sfn.ListExecutionsInput, ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error) {
+func (f *fakeSFN) ListExecutions(_ context.Context, params *sfn.ListExecutionsInput, _ ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error) {
+	if params == nil || params.StateMachineArn == nil || strings.TrimSpace(*params.StateMachineArn) == "" {
+		return nil, errors.New("StateMachineArn is required")
+	}
 	out := &sfn.ListExecutionsOutput{}
 	if f.running > 0 {
 		out.Executions = []types.ExecutionListItem{{}}
@@ -73,6 +76,7 @@ func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
 		PullNumber: 9,
 		Providers:  []string{reviewer.Codex, reviewer.Grok},
 		Bucket:     "mar-dev-bucket",
+		Fixture:    true,
 		Stdout:     &buf,
 	}, Clients{SFN: sfnAPI}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
 	if err != nil || arn == "" {
@@ -99,11 +103,26 @@ func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
 	}
 }
 
+func TestStartFixtureDoesNotListEmptyLiveStateMachine(t *testing.T) {
+	sfnAPI := &fakeSFN{}
+	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
+	arn, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
+		FixtureStateMachineArn: fixture,
+		Bucket:                 "mar-dev-bucket",
+	})
+	if err != nil || arn == "" {
+		t.Fatalf("Start=%q err=%v", arn, err)
+	}
+	if sfnAPI.machine != fixture {
+		t.Fatalf("machine=%q want %q", sfnAPI.machine, fixture)
+	}
+}
+
 func TestStartFixtureUsesFixtureStateMachine(t *testing.T) {
 	sfnAPI := &fakeSFN{}
 	live := "arn:aws:states:us-east-1:1:stateMachine:review"
 	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
-	arn, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket"}, Clients{SFN: sfnAPI}, Outputs{
+	arn, err := Start(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
 		StateMachineArn:        live,
 		FixtureStateMachineArn: fixture,
 		Bucket:                 "mar-dev-bucket",
@@ -124,7 +143,7 @@ func TestStartFixtureUsesFixtureStateMachine(t *testing.T) {
 }
 
 func TestNewExecutionInputFixtureOutcomes(t *testing.T) {
-	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket"})
+	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +167,7 @@ func TestNewExecutionInputFixtureOutcomes(t *testing.T) {
 		t.Fatal("default fixture injected an uncommitted finalizer failure")
 	}
 
-	failInput, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, ExpectFinalizerFailure: true, Bucket: "mar-dev-bucket"})
+	failInput, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, ExpectFinalizerFailure: true, Bucket: "mar-dev-bucket", Fixture: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +198,7 @@ func TestWaitResultProvedFinalizerFailure(t *testing.T) {
 func TestFailureFixtureRequiresGrokBeforeStarting(t *testing.T) {
 	api := &fakeSFN{}
 	_, err := Start(context.Background(), StartOptions{
-		Providers: []string{reviewer.Codex}, ExpectFinalizerFailure: true,
+		Providers: []string{reviewer.Codex}, ExpectFinalizerFailure: true, Fixture: true,
 	}, Clients{SFN: api}, Outputs{
 		StateMachineArn: "arn:live", FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket",
 	})
@@ -189,7 +208,7 @@ func TestFailureFixtureRequiresGrokBeforeStarting(t *testing.T) {
 }
 
 func TestStartUsesDiscardWriterWithoutPanic(t *testing.T) {
-	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Stdout: io.Discard}, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:state", Bucket: "mar-dev-bucket"})
+	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true, Stdout: io.Discard}, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:state", Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +237,58 @@ func TestWaitWrapsDescribeExecutionError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "hosted execution could not be described") {
 		t.Fatalf("unexpected message: %v", err)
+	}
+}
+
+func TestStartLiveUsesLiveMachineWithoutProductOutcomes(t *testing.T) {
+	sfnAPI := &fakeSFN{}
+	live := "arn:aws:states:us-east-1:1:stateMachine:review"
+	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
+	var buf strings.Builder
+	arn, err := Start(context.Background(), StartOptions{
+		Repository: "conn-castle/example-service",
+		PullNumber: 79,
+		Providers:  []string{reviewer.Codex, reviewer.Grok},
+		Bucket:     "mar-dev-bucket",
+		Stdout:     &buf,
+	}, Clients{SFN: sfnAPI}, Outputs{
+		StateMachineArn:        live,
+		FixtureStateMachineArn: fixture,
+		Bucket:                 "mar-dev-bucket",
+	})
+	if err != nil || arn == "" {
+		t.Fatalf("Start=%q err=%v", arn, err)
+	}
+	if sfnAPI.machine != live {
+		t.Fatalf("machine=%q want %q", sfnAPI.machine, live)
+	}
+	if strings.Contains(buf.String(), "fixture execution input") {
+		t.Fatalf("live start printed fixture input: %s", buf.String())
+	}
+	var input ExecutionInput
+	if err := json.Unmarshal([]byte(sfnAPI.input), &input); err != nil {
+		t.Fatal(err)
+	}
+	if input.Repository != "conn-castle/example-service" || input.PullNumber != 79 {
+		t.Fatalf("%+v", input)
+	}
+	for _, item := range input.Providers {
+		if item.ProductOutcome != "" {
+			t.Fatalf("live input contained product_outcome: %+v", item)
+		}
+	}
+}
+
+func TestStartLiveRequiresPullRequest(t *testing.T) {
+	api := &fakeSFN{}
+	_, err := Start(context.Background(), StartOptions{
+		Repository: "conn-castle/example-service",
+		Bucket:     "mar-dev-bucket",
+	}, Clients{SFN: api}, Outputs{
+		StateMachineArn: "arn:live", FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket",
+	})
+	if err == nil || !strings.Contains(err.Error(), "pull request number is required") || api.started != 0 {
+		t.Fatalf("err=%v started=%d", err, api.started)
 	}
 }
 

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"os"
+	"regexp"
 	"syscall"
 	"unicode/utf8"
 
@@ -32,7 +34,7 @@ func inspectRawBytes(body []byte) InspectedRaw {
 		return InspectedRaw{Classification: reviewer.InvalidOutput, Message: "normalized output exceeds the size limit"}
 	}
 	digest := sha256Hex(body)
-	if reviewer.ContainsCredential(body) {
+	if reviewer.ContainsCredential(body) || credentialInModelJSON(body) {
 		return InspectedRaw{
 			Classification:     reviewer.CredentialDetected,
 			Message:            "normalized output contained a credential and was discarded",
@@ -41,6 +43,21 @@ func inspectRawBytes(body []byte) InspectedRaw {
 		}
 	}
 	return InspectedRaw{Classification: reviewer.Success, SHA256: digest, Body: body}
+}
+
+// Inspect quoted strings independently of the surrounding document: invalid or
+// concatenated JSON is still retained model output. The standard JSON decoder
+// handles string escapes; this does not accept or repair the model's schema.
+var modelJSONString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+
+func credentialInModelJSON(raw []byte) bool {
+	for _, quoted := range modelJSONString.FindAll(raw, -1) {
+		var value string
+		if json.Unmarshal(quoted, &value) == nil && reviewer.ContainsCredential([]byte(value)) {
+			return true
+		}
+	}
+	return false
 }
 
 func sha256Hex(body []byte) string {

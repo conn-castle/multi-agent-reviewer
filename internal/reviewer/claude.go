@@ -19,10 +19,11 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := resolveInvocationRuntime(provider, r.Config)
+	inv, err := openInvocation(provider, r.Config)
 	if err != nil {
 		return err
 	}
+	runtime := inv.projectedRuntime
 	args := []string{
 		"--print", "/review\n\n" + reviewInstruction(req),
 		"--output-format", "json",
@@ -54,15 +55,16 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "print-review", result, runErr); err != nil {
-		return err
+		result.zero()
+		return inv.finish(err)
 	}
 	body, err := extractClaudeResult(result.Stdout)
 	result.zero()
 	if err != nil {
-		return err
+		return inv.finish(err)
 	}
 	_, err = writeAcceptedOutput(provider, req.OutputPath, body)
-	return err
+	return inv.finish(err)
 }
 
 func extractClaudeResult(stdout []byte) ([]byte, error) {

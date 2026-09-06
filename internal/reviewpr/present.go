@@ -18,8 +18,8 @@ func printPreviews(print func(string), agg Result) {
 	print(agg.Preview)
 }
 
-func renderPreview(runID, owner, repo, head, mergeBase string, review normalize.Review) string {
-	rendered, err := finalize.Render(runID, owner, repo, head, mergeBase, review)
+func renderPreview(runID, head string, review normalize.Review) string {
+	rendered, err := finalize.Render(runID, head, review)
 	if err != nil {
 		return ""
 	}
@@ -30,7 +30,6 @@ func renderPreview(runID, owner, repo, head, mergeBase string, review normalize.
 	b.WriteString(strings.TrimRight(rendered.Body, "\n"))
 	b.WriteByte('\n')
 	writePreviewComments(&b, "inline comments", rendered.Comments)
-	writePreviewFileComments(&b, rendered.FileComments)
 	return strings.TrimRight(b.String(), "\n")
 }
 
@@ -42,19 +41,6 @@ func writePreviewComments(b *strings.Builder, heading string, comments []finaliz
 	b.WriteString(heading + ":\n")
 	for i, comment := range comments {
 		fmt.Fprintf(b, "%d. %s %s:%d\n", i+1, strconv.Quote(comment.Path), comment.Side, comment.Line)
-		b.WriteString(strings.TrimRight(comment.Body, "\n"))
-		b.WriteByte('\n')
-	}
-}
-
-func writePreviewFileComments(b *strings.Builder, comments []finalize.FileComment) {
-	if len(comments) == 0 {
-		b.WriteString("file comments: none")
-		return
-	}
-	b.WriteString("file comments:\n")
-	for i, comment := range comments {
-		fmt.Fprintf(b, "%d. %s\n", i+1, strconv.Quote(comment.Path))
 		b.WriteString(strings.TrimRight(comment.Body, "\n"))
 		b.WriteByte('\n')
 	}

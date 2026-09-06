@@ -22,7 +22,11 @@ func ProjectAntigravitySecret(ctx context.Context, repoRoot string) (string, fun
 	if err != nil {
 		return "", nil, nil
 	}
-	dir, err := os.MkdirTemp("", "mar-agy-secret-")
+	scratch, err := agentLayerTmp()
+	if err != nil {
+		return "", nil, err
+	}
+	dir, err := os.MkdirTemp(scratch, "mar-agy-secret-")
 	if err != nil {
 		return "", nil, err
 	}

@@ -19,20 +19,18 @@ import (
 
 func requireCodexAuth(repoRoot string) error {
 	auth := filepath.Join(repoRoot, containerrun.AuthDir(reviewer.Codex))
-	info, err := os.Stat(auth)
-	if err != nil || !info.IsDir() {
+	if !reviewer.HasRequiredCredentials(reviewer.Codex, auth) {
 		return reviewerClass(reviewer.Codex, reviewer.AuthenticationRequired, "auth-source", "normalizer subscription auth source is absent")
 	}
 	return nil
 }
 
-func loadNormalizeSchema(repoRoot string) ([]byte, error) {
-	path := filepath.Join(repoRoot, "schemas", normalize.SchemaFileName)
-	data, err := os.ReadFile(path)
-	if err != nil || len(bytes.TrimSpace(data)) == 0 {
-		return nil, fmt.Errorf("normalized review schema is missing")
+func loadNormalizeSchemas(repoRoot string) (normalize.OperationSchemas, error) {
+	schemas, err := normalize.LoadOperationSchemas(filepath.Join(repoRoot, "schemas"))
+	if err != nil {
+		return normalize.OperationSchemas{}, fmt.Errorf("normalized review schema is missing")
 	}
-	return data, nil
+	return schemas, nil
 }
 
 func withNormalizerImage(providers []string) []string {
@@ -47,7 +45,7 @@ func withNormalizerImage(providers []string) []string {
 	return out
 }
 
-func startNormalization(ctx context.Context, opts Options, env Env, agg Result, schemaBytes []byte, attemptID string) NormalizationAttempt {
+func startNormalization(ctx context.Context, opts Options, env Env, agg Result, schemas normalize.OperationSchemas, attemptID string) NormalizationAttempt {
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(ctx, normalize.DefaultTimeout)
 	defer cancel()
@@ -78,7 +76,7 @@ func startNormalization(ctx context.Context, opts Options, env Env, agg Result, 
 			NormalizationAttemptID: attemptID,
 			Model:                  containerrun.Defaults[reviewer.Codex].Model,
 			Reasoning:              containerrun.Defaults[reviewer.Codex].Reasoning,
-		}, stage.NewNormalizationManifest(agg.RunID, attemptID, containerrun.Defaults[reviewer.Codex].Model, containerrun.Defaults[reviewer.Codex].Reasoning, nil, started), started, nil, nil, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "s3-download", "reviewed diff could not be verified"))
+		}, stage.NewNormalizationManifest(agg.RunID, attemptID, containerrun.Defaults[reviewer.Codex].Model, containerrun.Defaults[reviewer.Codex].Reasoning, nil, started), started, normalize.PipelineResult{}, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "s3-download", "reviewed diff could not be verified"))
 	}
 	defer zero(diff)
 	modelInput, err := normalize.ComposeModelInput(stage.ComposeSources(loaded), diff)
@@ -89,7 +87,7 @@ func startNormalization(ctx context.Context, opts Options, env Env, agg Result, 
 			NormalizationAttemptID: attemptID,
 			Model:                  containerrun.Defaults[reviewer.Codex].Model,
 			Reasoning:              containerrun.Defaults[reviewer.Codex].Reasoning,
-		}, stage.NewNormalizationManifest(agg.RunID, attemptID, containerrun.Defaults[reviewer.Codex].Model, containerrun.Defaults[reviewer.Codex].Reasoning, nil, started), started, nil, nil, err)
+		}, stage.NewNormalizationManifest(agg.RunID, attemptID, containerrun.Defaults[reviewer.Codex].Model, containerrun.Defaults[reviewer.Codex].Reasoning, nil, started), started, normalize.PipelineResult{}, err)
 	}
 	input, err := stage.NormalizationInputFrom(runLoaded.Size, runLoaded.SHA256, runLoaded.Manifest.Artifacts, loaded, modelInput)
 	if err != nil {
@@ -99,7 +97,7 @@ func startNormalization(ctx context.Context, opts Options, env Env, agg Result, 
 			NormalizationAttemptID: attemptID,
 			Model:                  containerrun.Defaults[reviewer.Codex].Model,
 			Reasoning:              containerrun.Defaults[reviewer.Codex].Reasoning,
-		}, stage.NewNormalizationManifest(agg.RunID, attemptID, containerrun.Defaults[reviewer.Codex].Model, containerrun.Defaults[reviewer.Codex].Reasoning, nil, started), started, nil, nil, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "input", err.Error()))
+		}, stage.NewNormalizationManifest(agg.RunID, attemptID, containerrun.Defaults[reviewer.Codex].Model, containerrun.Defaults[reviewer.Codex].Reasoning, nil, started), started, normalize.PipelineResult{}, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "input", err.Error()))
 	}
 	selection := containerrun.Defaults[reviewer.Codex]
 	work := stage.NormalizationWork{
@@ -110,7 +108,8 @@ func startNormalization(ctx context.Context, opts Options, env Env, agg Result, 
 		Reasoning:              selection.Reasoning,
 		Input:                  input,
 		ModelInput:             modelInput,
-		SchemaBytes:            append([]byte(nil), schemaBytes...),
+		SchemaBytes:            append([]byte(nil), schemas.Final...),
+		Schemas:                schemas,
 	}
 	return executeNormalization(ctx, env, opts.RepoRoot, agg.RunDir, work, diff)
 }
@@ -120,11 +119,8 @@ func executeNormalization(ctx context.Context, env Env, repoRoot, runDir string,
 	manifest := stage.NewNormalizationManifest(work.RunID, work.NormalizationAttemptID, work.Model, work.Reasoning, &work.Input, started)
 
 	base := filepath.Join(runDir, "normalization", work.NormalizationAttemptID)
-	inputDir := filepath.Join(base, "input")
-	schemaDir := filepath.Join(base, "schema")
-	outputDir := filepath.Join(base, "output")
-	if err := os.MkdirAll(inputDir, 0o755); err != nil || os.MkdirAll(schemaDir, 0o755) != nil || os.MkdirAll(outputDir, 0o755) != nil {
-		return finishLocalNormalization(env, work, manifest, started, nil, nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalizer directories could not be created"))
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return finishLocalNormalization(env, work, manifest, started, normalize.PipelineResult{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalizer directories could not be created"))
 	}
 
 	uploadCtx, cancelUpload := context.WithTimeout(context.Background(), 30*time.Second)
@@ -134,76 +130,102 @@ func executeNormalization(ctx context.Context, env Env, repoRoot, runDir string,
 	manifest.OutputSchema = schemaObj
 	manifest.ModelInput = modelObj
 	if cfgErr != nil {
-		return finishLocalNormalization(env, work, manifest, started, nil, nil, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "s3-upload", "normalization configuration could not be uploaded"))
+		return finishLocalNormalization(env, work, manifest, started, normalize.PipelineResult{}, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "s3-upload", "normalization configuration could not be uploaded"))
 	}
 
-	if err := stage.MaterializeNormalizerInput(inputDir, schemaDir, work.ModelInput, work.SchemaBytes); err != nil {
-		return finishLocalNormalization(env, work, manifest, started, nil, nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalizer directories could not be created"))
+	adapter := dockerNormalizer{
+		run:   env.RunNormalize,
+		runID: work.RunID,
+		auth:  filepath.Join(repoRoot, containerrun.AuthDir(reviewer.Codex)),
 	}
-
-	job := containerrun.NormalizeJob{
-		Provider:   reviewer.Codex,
-		Name:       containerrun.ContainerName("norm", work.RunID, "aggregate"),
-		Image:      containerrun.ImageName(reviewer.Codex),
-		Auth:       filepath.Join(repoRoot, containerrun.AuthDir(reviewer.Codex)),
-		InputDir:   inputDir,
-		SchemaDir:  schemaDir,
-		OutputDir:  outputDir,
-		OutputFile: normalize.OutputFileName,
-		InputFile:  normalize.ModelInputFileName,
-		SchemaFile: normalize.SchemaFileName,
+	piped, pipeErr := normalize.RunPipeline(ctx, &adapter, normalize.PipelineWork{
 		Model:      work.Model,
 		Reasoning:  work.Reasoning,
+		ModelInput: work.ModelInput,
+		Diff:       diff,
+		WorkDir:    base,
+		Schemas:    work.Schemas,
+	})
+	if len(piped.Log) > 0 {
+		encoded, err := normalize.EncodeCallLog(piped.Log)
+		if err != nil && pipeErr == nil {
+			pipeErr = err
+		} else if err == nil {
+			piped.LogBytes = encoded
+		}
 	}
-	_, runErr := env.RunNormalize(ctx, job)
-	outputPath := filepath.Join(outputDir, normalize.OutputFileName)
-	inspected, inspectErr := normalize.InspectRawFile(outputPath)
-	if runErr != nil {
+	if pipeErr != nil {
 		var containerExit *containerrun.ExitError
-		if errors.As(runErr, &containerExit) {
+		if errors.As(pipeErr, &containerExit) {
 			code := containerExit.Code
 			manifest.ContainerExitCode = &code
 		}
-		if inspected.Body != nil {
-			zero(inspected.Body)
-			inspected.Body = nil
-			_ = os.Remove(outputPath)
-		}
-		class := reviewer.Classify(runErr)
+		class := reviewer.Classify(pipeErr)
 		if class == reviewer.TimedOut || class == reviewer.Cancelled {
-			return finishLocalNormalization(env, work, manifest, started, &inspected, nil, reviewerClass(reviewer.Codex, class, "docker-wait", runErr.Error()))
+			return finishLocalNormalization(env, work, manifest, started, piped, reviewerClass(reviewer.Codex, class, "docker-wait", pipeErr.Error()))
 		}
-		if statusErr := readStatus(outputDir, reviewer.Codex); statusErr != nil {
-			return finishLocalNormalization(env, work, manifest, started, &inspected, nil, statusErr)
-		}
-		return finishLocalNormalization(env, work, manifest, started, &inspected, nil, reviewerClass(reviewer.Codex, reviewer.Classify(runErr), "docker-wait", "normalizer container failed"))
+		return finishLocalNormalization(env, work, manifest, started, piped, pipeErr)
 	}
-	if inspectErr != nil {
-		return finishLocalNormalization(env, work, manifest, started, &inspected, nil, inspectErr)
+	if piped.Final == nil {
+		return finishLocalNormalization(env, work, manifest, started, piped, reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "output", "normalized output is missing"))
 	}
-	canonical, canonErr := normalize.Canonicalize(inspected.Body)
-	zero(inspected.Body)
-	inspected.Body = nil
-	if canonErr != nil {
-		_ = os.Remove(outputPath)
-		return finishLocalNormalization(env, work, manifest, started, &inspected, nil, canonErr)
+	outputPath := filepath.Join(base, normalize.OutputFileName)
+	if err := stage.WriteLocalCanonical(outputPath, piped.Final.Canonical); err != nil {
+		return finishLocalNormalization(env, work, manifest, started, piped, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalized output could not be written"))
 	}
-	if err := stage.WriteLocalCanonical(outputPath, canonical.Canonical); err != nil {
-		zero(canonical.Canonical)
-		return finishLocalNormalization(env, work, manifest, started, &inspected, nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalized output could not be written"))
-	}
-	return finishLocalNormalization(env, work, manifest, started, &inspected, &canonical, nil)
+	return finishLocalNormalization(env, work, manifest, started, piped, nil)
 }
 
-func finishLocalNormalization(env Env, work stage.NormalizationWork, manifest stage.NormalizationManifest, started time.Time, inspected *normalize.InspectedRaw, canonical *normalize.CanonicalResult, runErr error) NormalizationAttempt {
+type dockerNormalizer struct {
+	run   func(context.Context, containerrun.NormalizeJob) ([]int, error)
+	runID string
+	auth  string
+	call  int
+}
+
+func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+	d.call++
+	job := containerrun.NormalizeJob{
+		Provider:   reviewer.Codex,
+		Name:       containerrun.ContainerName("norm", d.runID, fmt.Sprintf("c%02d", d.call)),
+		Image:      containerrun.ImageName(reviewer.Codex),
+		Auth:       d.auth,
+		InputDir:   filepath.Dir(req.InputPath),
+		SchemaDir:  filepath.Dir(req.SchemaPath),
+		OutputDir:  filepath.Dir(req.OutputPath),
+		OutputFile: filepath.Base(req.OutputPath),
+		InputFile:  filepath.Base(req.InputPath),
+		SchemaFile: filepath.Base(req.SchemaPath),
+		Operation:  string(req.Operation),
+		Model:      req.Model,
+		Reasoning:  req.Reasoning,
+	}
+	_, err := d.run(ctx, job)
+	if err == nil {
+		return nil
+	}
+	class := reviewer.Classify(err)
+	if class == reviewer.TimedOut || class == reviewer.Cancelled {
+		return err
+	}
+	if statusErr := readStatus(job.OutputDir, reviewer.Codex); statusErr != nil {
+		return statusErr
+	}
+	return err
+}
+
+func finishLocalNormalization(env Env, work stage.NormalizationWork, manifest stage.NormalizationManifest, started time.Time, piped normalize.PipelineResult, runErr error) NormalizationAttempt {
 	committed := stage.CommitNormalization(context.Background(), stage.NormalizationCommit{
 		Store:     env.Store,
 		Now:       env.Now,
 		Work:      work,
 		Manifest:  manifest,
 		Started:   started,
-		Inspected: inspected,
-		Canonical: canonical,
+		Inspected: piped.Inspected,
+		Canonical: piped.Final,
+		Draft:     piped.Draft,
+		DraftRaw:  draftRawPtr(piped),
+		LogBytes:  piped.LogBytes,
 		RunErr:    runErr,
 	})
 	return NormalizationAttempt{
@@ -214,6 +236,14 @@ func finishLocalNormalization(env Env, work stage.NormalizationWork, manifest st
 		Review:         committed.Review,
 		Err:            committed.Err,
 	}
+}
+
+func draftRawPtr(piped normalize.PipelineResult) *normalize.InspectedRaw {
+	if piped.DraftRaw.SHA256 == "" && piped.DraftRaw.Body == nil && !piped.DraftRaw.CredentialDetected {
+		return piped.Inspected
+	}
+	raw := piped.DraftRaw
+	return &raw
 }
 
 func failedNormalization(attemptID string, started, completed time.Time, class reviewer.Classification, message string) NormalizationAttempt {

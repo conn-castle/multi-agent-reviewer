@@ -2,6 +2,8 @@ package hosted
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,8 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 
@@ -24,6 +28,7 @@ type StartOptions struct {
 	PullNumber             int
 	Providers              []string
 	Bucket                 string
+	Fixture                bool
 	ExpectFinalizerFailure bool
 	Stdout                 io.Writer
 }
@@ -41,22 +46,31 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	if opts.Bucket == "" {
 		opts.Bucket = outputs.Bucket
 	}
-	if opts.PullNumber < 1 {
+	if opts.Fixture && opts.PullNumber < 1 {
 		opts.PullNumber = 1
 	}
-	if strings.TrimSpace(opts.Repository) == "" {
+	if opts.Fixture && strings.TrimSpace(opts.Repository) == "" {
 		opts.Repository = "acme/widget"
 	}
 	if err := validateStart(opts, outputs); err != nil {
 		return "", err
 	}
-	if err := rejectActive(ctx, clients.SFN, outputs.StateMachineArn); err != nil {
-		return "", err
+	machine := outputs.StateMachineArn
+	if opts.Fixture {
+		machine = outputs.FixtureStateMachineArn
+	}
+	if outputs.StateMachineArn != "" {
+		if err := rejectActive(ctx, clients.SFN, outputs.StateMachineArn); err != nil {
+			return "", err
+		}
 	}
 	if outputs.FixtureStateMachineArn != "" && outputs.FixtureStateMachineArn != outputs.StateMachineArn {
 		if err := rejectActive(ctx, clients.SFN, outputs.FixtureStateMachineArn); err != nil {
 			return "", err
 		}
+	}
+	if err := rejectActiveAuth(ctx, clients.ECS, outputs); err != nil {
+		return "", err
 	}
 	input, err := NewExecutionInput(opts)
 	if err != nil {
@@ -67,11 +81,15 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 		return "", fmt.Errorf("execution input could not be encoded")
 	}
 	if opts.Stdout != nil {
-		fmt.Fprintln(opts.Stdout, "fixture execution input:")
+		if opts.Fixture {
+			fmt.Fprintln(opts.Stdout, "fixture execution input:")
+		} else {
+			fmt.Fprintln(opts.Stdout, "execution input:")
+		}
 		fmt.Fprintln(opts.Stdout, string(raw))
 	}
 	out, err := clients.SFN.StartExecution(ctx, &sfn.StartExecutionInput{
-		StateMachineArn: aws.String(outputs.FixtureStateMachineArn),
+		StateMachineArn: aws.String(machine),
 		Name:            aws.String(input.RunID),
 		Input:           aws.String(string(raw)),
 	})
@@ -111,7 +129,9 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		item := cloudstage.ProviderWork{
 			Provider:          provider,
 			ProviderAttemptID: providerAttempt,
-			ProductOutcome:    fixtureOutcome(provider, opts.ExpectFinalizerFailure),
+		}
+		if opts.Fixture {
+			item.ProductOutcome = fixtureOutcome(provider, opts.ExpectFinalizerFailure)
 		}
 		work = append(work, item)
 	}
@@ -150,6 +170,48 @@ func (r WaitResult) ProvedFinalizerFailure() bool {
 	return r.Failed() && r.Error == "finalizer_failed"
 }
 
+func rejectActiveAuth(ctx context.Context, api ECSAPI, outputs Outputs) error {
+	if len(outputs.Auth) == 0 {
+		return nil
+	}
+	if api == nil || outputs.ClusterName == "" {
+		return fmt.Errorf("hosted auth configuration is invalid")
+	}
+	for _, task := range outputs.Auth {
+		family, err := taskDefinitionFamily(task.TaskDefinition)
+		if err != nil {
+			return err
+		}
+		out, err := api.ListTasks(ctx, &ecs.ListTasksInput{
+			Cluster:       aws.String(outputs.ClusterName),
+			Family:        aws.String(family),
+			DesiredStatus: ecstypes.DesiredStatusRunning,
+			MaxResults:    aws.Int32(1),
+		})
+		if err != nil {
+			return fmt.Errorf("hosted auth tasks could not be listed")
+		}
+		if len(out.TaskArns) > 0 {
+			return fmt.Errorf("hosted authentication is already running")
+		}
+	}
+	return nil
+}
+
+func taskDefinitionFamily(arn string) (string, error) {
+	name := arn
+	if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+		name = name[slash+1:]
+	}
+	if colon := strings.LastIndexByte(name, ':'); colon >= 0 {
+		name = name[:colon]
+	}
+	if strings.TrimSpace(name) == "" {
+		return "", fmt.Errorf("hosted auth task definition is invalid")
+	}
+	return name, nil
+}
+
 func validateStart(opts StartOptions, outputs Outputs) error {
 	if _, _, err := prepare.ParseRepository(opts.Repository); err != nil {
 		return err
@@ -164,8 +226,14 @@ func validateStart(opts StartOptions, outputs Outputs) error {
 	if !artifacts.ValidBucket(bucket) {
 		return fmt.Errorf("S3 bucket name is invalid")
 	}
-	if outputs.FixtureStateMachineArn == "" {
-		return fmt.Errorf("fixture state machine is not configured")
+	if opts.Fixture {
+		if outputs.FixtureStateMachineArn == "" {
+			return fmt.Errorf("fixture state machine is not configured")
+		}
+		return nil
+	}
+	if outputs.StateMachineArn == "" {
+		return fmt.Errorf("live state machine is not configured")
 	}
 	return nil
 }
@@ -212,4 +280,12 @@ func Wait(ctx context.Context, api SFNAPI, arn string) (WaitResult, error) {
 		case <-time.After(5 * time.Second):
 		}
 	}
+}
+
+func NewHandoffID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+		return "", fmt.Errorf("handoff id could not be minted")
+	}
+	return hex.EncodeToString(buf), nil
 }

@@ -88,8 +88,8 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 		CompletedAt:            "2026-09-04T04:01:00Z",
 		ElapsedMS:              1000,
 		RawModelOutputSHA256:   validSHA,
-		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v4"},
-		OutputSchema:           &VersionedObject{Path: "output-schema", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v2"},
+		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v5"},
+		OutputSchema:           &VersionedObject{Path: "output-schema", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v3"},
 		ModelInput:             &RetainedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
 		Input: &NormalizationInput{
 			RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: 8, SHA256: validSHA},

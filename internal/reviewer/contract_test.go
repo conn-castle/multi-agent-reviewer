@@ -91,11 +91,38 @@ func initGitCheckout(t *testing.T, dir string) string {
 
 func testAdapter(t *testing.T, provider string, cfg Config) Reviewer {
 	t.Helper()
+	if cfg.AuthSource != "" {
+		if err := os.MkdirAll(cfg.AuthSource, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		seedTestCredentials(t, provider, cfg.AuthSource)
+	}
 	reviewer, err := Lookup(provider, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return reviewer
+}
+
+func seedTestCredentials(t *testing.T, provider, dir string) {
+	t.Helper()
+	if HasRequiredCredentials(provider, dir) {
+		return
+	}
+	switch provider {
+	case Codex, Grok:
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	case Antigravity:
+		if err := os.WriteFile(filepath.Join(dir, antigravityOAuthTokenName), []byte(`{"token":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	case Claude:
+		if err := os.WriteFile(filepath.Join(dir, claudeCredentialsRel), []byte(`{"claudeAiOauth":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestMapWiresFourProviders(t *testing.T) {
@@ -226,7 +253,7 @@ func TestAdaptersExtractNativeBodies(t *testing.T) {
 				Runtime:    filepath.Join(root, "runtime"),
 				Runner:     injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "success"}}},
 			})
-			if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := adapter.Review(context.Background(), req); err != nil {
@@ -334,7 +361,7 @@ func TestAdaptersRejectInvalidAndCredentialOutput(t *testing.T) {
 				Runtime:    filepath.Join(root, "runtime"),
 				Runner:     injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "invalid"}}},
 			})
-			_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+			_ = os.MkdirAll(filepath.Join(root, "auth"), 0o700)
 			err := adapter.Review(context.Background(), req)
 			if Classify(err) != InvalidOutput {
 				t.Fatalf("invalid envelope class=%s err=%v", Classify(err), err)
@@ -348,7 +375,7 @@ func TestAdaptersRejectInvalidAndCredentialOutput(t *testing.T) {
 				Runtime:    filepath.Join(root, "runtime"),
 				Runner:     injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "credential"}}},
 			})
-			_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+			_ = os.MkdirAll(filepath.Join(root, "auth"), 0o700)
 			err := adapter.Review(context.Background(), req)
 			if Classify(err) != CredentialDetected {
 				t.Fatalf("class=%s err=%v", Classify(err), err)
@@ -377,7 +404,7 @@ func TestAdaptersRejectAuthenticationBodyInsideSuccessEnvelope(t *testing.T) {
 					{Name: "REVIEW_FAKE_BEHAVIOR", Value: "auth-success"},
 				}},
 			})
-			if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			err := adapter.Review(context.Background(), req)
@@ -402,7 +429,7 @@ func TestClaudeRejectsSessionLimitBodyInsideSuccessEnvelope(t *testing.T) {
 			{Name: "REVIEW_FAKE_BEHAVIOR", Value: "limit-success"},
 		}},
 	})
-	if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	err := adapter.Review(context.Background(), req)
@@ -428,7 +455,7 @@ func TestAdaptersRecordNativeExitCodeWithoutReturningNativeText(t *testing.T) {
 					{Name: "REVIEW_FAKE_BEHAVIOR", Value: "rejected-arguments"},
 				}},
 			})
-			if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			err := adapter.Review(context.Background(), req)
@@ -469,7 +496,7 @@ func TestFailClosedWithoutSubscriptionDoesNotUseAPIKey(t *testing.T) {
 					{Name: "REVIEW_FAKE_ENVDUMP", Value: dump},
 				}},
 			})
-			_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+			_ = os.MkdirAll(filepath.Join(root, "auth"), 0o700)
 			err := adapter.Review(context.Background(), req)
 			if Classify(err) != AuthenticationRequired {
 				t.Fatalf("class=%s err=%v", Classify(err), err)
@@ -522,7 +549,7 @@ func TestAntigravityInstallsOAuthTokenFile(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "gemini-metered-forbidden")
 	req, root := testRequest(t)
 	auth := filepath.Join(root, "auth")
-	if err := os.MkdirAll(filepath.Join(auth, "antigravity-cli"), 0o700); err != nil {
+	if err := os.MkdirAll(auth, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	secret := filepath.Join(root, "projected-secret")
@@ -531,16 +558,19 @@ func TestAntigravityInstallsOAuthTokenFile(t *testing.T) {
 	}
 	t.Setenv("ANTIGRAVITY_SECRET_FILE", secret)
 	runner := &captureRunner{stdout: []byte(`{"event":"result","result":{"status":"SUCCESS","response":"antigravity native review"}}`)}
-	adapter := testAdapter(t, Antigravity, Config{
+	adapter, err := Lookup(Antigravity, Config{
 		Binary:     "/bin/true",
 		AuthSource: auth,
 		Runtime:    filepath.Join(root, "runtime"),
 		Runner:     runner,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Review(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
-	installed := filepath.Join(root, "runtime", "auth", "antigravity-cli", antigravityOAuthTokenName)
+	installed := filepath.Join(root, "runtime", "auth", antigravityOAuthTokenName)
 	info, err := os.Stat(installed)
 	if err != nil || info.Size() == 0 {
 		t.Fatalf("projected token missing: %v", err)
@@ -551,7 +581,7 @@ func TestAntigravityInstallsOAuthTokenFile(t *testing.T) {
 			t.Fatalf("secret-bearing name assigned: %s", item.Name)
 		}
 	}
-	if !strings.HasSuffix(envValue(runner.spec, "JETSKI_APP_DATA_DIR"), filepath.Join("runtime", "auth", "antigravity-cli")) {
+	if !strings.HasSuffix(envValue(runner.spec, "JETSKI_APP_DATA_DIR"), filepath.Join("runtime", "auth")) {
 		t.Fatalf("JETSKI_APP_DATA_DIR=%q", envValue(runner.spec, "JETSKI_APP_DATA_DIR"))
 	}
 }
@@ -577,12 +607,15 @@ func (r *captureRunner) Run(_ context.Context, spec ProcessSpec) (ProcessResult,
 
 func TestMissingAuthSourceIsAuthenticationRequired(t *testing.T) {
 	req, root := testRequest(t)
-	adapter := testAdapter(t, Codex, Config{
+	adapter, err := Lookup(Codex, Config{
 		Binary:     buildFakeCLI(t),
 		AuthSource: filepath.Join(root, "missing-auth"),
 		Runtime:    filepath.Join(root, "runtime"),
 	})
-	err := adapter.Review(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = adapter.Review(context.Background(), req)
 	if Classify(err) != AuthenticationRequired {
 		t.Fatalf("class=%s err=%v", Classify(err), err)
 	}
@@ -619,7 +652,7 @@ func TestReviewRespectsCancellation(t *testing.T) {
 			{Name: "REVIEW_FAKE_READY", Value: filepath.Join(root, "ready")},
 		}},
 	})
-	_ = os.Mkdir(filepath.Join(root, "auth"), 0o700)
+	_ = os.MkdirAll(filepath.Join(root, "auth"), 0o700)
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
 	err := adapter.Review(ctx, req)

@@ -23,8 +23,8 @@ func TestFixtureCanonicalReviewUsesCurrentSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revalidated.FileComments == nil {
-		t.Fatal("canonical fixture omitted file_comments")
+	if revalidated.InlineComments == nil {
+		t.Fatal("canonical fixture omitted inline_comments")
 	}
 	if !bytes.HasSuffix(got.Canonical, []byte("\n")) || !bytes.Contains(got.Canonical, []byte("\n  ")) {
 		t.Fatalf("canonical encoding missing: %s", got.Canonical)

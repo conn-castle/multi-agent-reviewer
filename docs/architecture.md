@@ -7,12 +7,11 @@ compute target are selected. Deferred product behavior remains to be designed
 when scheduled. Local implementation currently covers trusted preparation, S3
 handoff, the four native reviewers, one run-scoped Codex normalization, one
 trusted finalization, local Compose PostgreSQL, one GitHub review, and
-explicit Docker stage entrypoints for prepare, review, normalize, and
-finalize. The TypeScript CDK app defines the existing MultiAgentReviewer
-deployment, including VPC, Fargate tasks, Standard Step Functions, Aurora,
-EFS, and auth task definitions. This increment's runnable hosted path is the
-deterministic fixture starter; native hosted authentication and live review
-start remain the next increment.
+explicit Docker stage entrypoints for prepare, review, normalize,
+finalize, and auth. The TypeScript CDK app defines the existing
+MultiAgentReviewer deployment, including VPC, Fargate tasks, Standard Step
+Functions, Aurora, EFS, and auth task definitions. Hosted fixture start,
+native hosted authentication, and live `hosted-start` are implemented.
 
 ## Goals
 
@@ -43,8 +42,8 @@ The orchestrator starts independent provider reviews, waits for all of them,
 then runs one run-scoped Codex normalization and one trusted finalizer. Local
 development uses a small workflow driver against those stage contracts. A
 Standard Step Functions execution is the AWS orchestrator. The credential-free
-fixture machine is started with `hosted-fixture`. Live `hosted-start` remains
-the next increment.
+fixture machine is started with `hosted-fixture`. Live reviews are started
+with `hosted-start` after native `hosted-auth` for each selected provider.
 
 ## Components
 
@@ -207,14 +206,12 @@ level: the immutable native outputs, composed model input, and normalized
 output are linked through their manifests. Per-comment source spans are not
 part of the initial schema. Raw and normalized artifacts remain separate.
 
-The model-produced contract is deliberately small:
+The published model-produced contract is deliberately small:
 
 - one Markdown body for the overall review and PR-wide feedback;
-- one review event: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`;
+- one review event: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`; and
 - zero or more inline comments, each with Markdown body, file path, line, and
-  diff side, for lines that appear in a supplied diff hunk; and
-- zero or more file-level comments with the same location fields, for
-  line-specific findings in changed files that are not on a supplied diff hunk.
+  diff side, only for lines that appear in a supplied diff hunk.
 
 Normalizer instructions classify the synthesized review as `REQUEST_CHANGES` if
 any available review identifies a substantive correction required before merge.
@@ -222,34 +219,61 @@ any available review identifies a substantive correction required before merge.
 questions, or optional suggestions. `COMMENT` is reserved for combined evidence
 that cannot support a responsible decision.
 
+Trusted hosts run one shared pipeline for local Docker and hosted Codex
+execution. Native children remain single-call adapters. The host parses the
+verified git diff with an established parser and treats a malformed or
+unavailable diff as a verification failure, not as outside-diff evidence. Diff
+membership is sufficient: the pipeline does not read file contents or claim to
+distinguish absent files from existing non-inline locations. Binary, mode-only,
+and no-hunk changes contribute no commentable lines. Renames use GitHub's
+changed path. LEFT membership is deletion lines only; RIGHT membership is
+additions and context.
+
+Initial synthesis produces a draft of general feedback and line-specific
+findings. Code keeps findings whose locations appear in a supplied hunk. Each
+non-inline finding, including a well-formed location that does not exist, receives
+exactly one closed outcome from a separate normalizer call:
+
+- reference an existing valid inline finding and append any distinct useful
+  information; leave its body unchanged when it already covers the issue;
+- drop the finding from publication; or
+- add it to the general block of the overall review body.
+
+There is no fourth outcome for inventing or independently re-anchoring a
+location. References cannot target other unresolved findings. An empty valid
+inline set makes `reference` invalid. After every outcome is applied, a
+required reconciliation call may update only the summary and event. Code
+retains inline comments and explicitly general-routed content so
+reconciliation cannot erase them. The reconciliation response contains the
+summary only; code appends the separately retained general additions.
+Dropping a finding does not by itself turn
+`REQUEST_CHANGES` into `APPROVE`.
+
 The normalizer host applies the same credential-detection rule as the provider
-host. A detected credential makes the normalization attempt terminally failed;
-the output body is never persisted, previewed, or published. Trusted code
-validates the JSON contract without checking whether comment locations appear
-in diff hunks and without moving comments between inline, file-level, and
-overall bodies. The publisher obeys the explicit kind. Invalid or unsupported
-locations fail publication; they are not repaired. Mixed publication reads
-each file-comment blob at the preserved head or merge-base commit and fails
-closed if that path is missing, not a file, or the line does not exist. File
-reads use the Contents API's base64 response, limited to 1 MiB per file;
-larger or unreadable files fail explicitly rather than skipping validation. It
-does not relocate findings or parse permalinks. The finalizer verifies
-artifact integrity and the stored JSON contract before publication. Milestone 1
-discards credential-rejected bodies instead of redacting or quarantining them:
-credential disclosure should be exceptional, and fail-closed discard
-keeps the safety boundary deterministic. Recorded failure rates can justify a
-more complex recovery path later.
+host at every new model-output boundary. A detected credential makes the
+normalization attempt terminally failed; that body is never persisted,
+previewed, or published. Safe draft output and an ordered log of each call's
+safe input/output, exact instruction and schema, decision, and rationale are
+retained and linked from the attempt manifest on success or failure. Partial
+progress is committed on deadline or failure; a hard kill may still prevent
+committing the manifest.
+The call log is bounded at 32 MiB. Before starting another model call, the host
+reserves room for its bounded response and decision metadata, including JSON
+encoding expansion. Insufficient room fails before invoking that call, keeping
+all previously completed safe responses.
+The finalizer verifies artifact integrity and the stored JSON contract before
+publication. It publishes the resolved inline/general review; it does not make
+disposition judgments. Milestone 1 discards credential-rejected bodies instead
+of redacting or quarantining them.
 
-Native instructions explain inline versus file-level targeting. They do not
-guarantee that the model chooses correctly. There is no restored custom diff
-parser and no silent fallback that relocates a finding.
-
-This normalized-review contract is `normalized-review.v2` with instruction
-`normalization-instruction.v4` and attempt manifest
-`normalization-attempt-manifest.v4`. Immutable artifacts produced under the
-previous schema remain as written. Replaying them requires the matching old
+This published contract is `normalized-review.v3` with draft instruction
+`normalization-instruction.v5` and attempt manifest
+`normalization-attempt-manifest.v5`. Immutable artifacts produced under
+previous schemas remain as written. Replaying them requires the matching old
 binary; the current finalizer does not rewrite or accept old normalized
 output.
+
+#### Normalizer execution boundary
 
 Normalization runs outside the provider runners. A normalizer needs the labeled
 composed model input, mechanical diff metadata, and the output schema. It does
@@ -269,11 +293,14 @@ output-schema mechanism, no repository checkout, and the smallest execution
 permissions needed to read its input and write its result.
 
 The normalizer host retains a tiny provider-neutral boundary: one request with
-composed input, schema, and output paths plus model and reasoning selection,
-and one operation that writes the normalized result. Codex is the only
-Milestone 1 implementation. Adding Claude, Antigravity, or Grok later requires
-another adapter behind that boundary, not changes to orchestration or artifact
-contracts. Model catalogs, authentication management, health checks, and other
+composed input, schema, and output paths plus model, reasoning, and operation
+selection. `InstructionFor` and `SchemaFileFor` choose the draft, disposition,
+or reconcile instruction and schema. Each native call writes one result; the
+trusted host retains the safe draft, the ordered call log, and the final
+output on the attempt. Codex is the only Milestone 1 implementation. Adding
+Claude, Antigravity, or Grok later requires another adapter behind that
+boundary, not changes to orchestration or artifact contracts. Model catalogs,
+authentication management, health checks, and other
 provider capabilities do not belong on this interface. If every selected
 provider has a committed failed manifest, normalization skips Codex and does
 not create a normalization attempt. If any selected provider completion
@@ -291,9 +318,9 @@ It:
 - revalidates the stored canonical schema and scans for credentials before any
   GitHub write;
 - creates at most one GitHub review against the exact reviewed head commit
-  containing the overall body, specified inline comments, file-level threads
-  with exact-commit line permalinks, and the normalized review event, with
-  sequential retry deduplication, even if the pull request has since advanced;
+  containing the overall body, specified inline comments, and the normalized
+  review event, with sequential retry deduplication, even if the pull request
+  has since advanced;
   and
 - records returned GitHub identities and publication outcomes.
 
@@ -305,24 +332,17 @@ failure after the provider Map.
 
 The normalizer host validates the JSON contract. The finalizer verifies the
 stored result without interpreting or changing comment locations. Preview and
-publication use the same rendered contract, including file-level bodies with
-exact-commit line permalinks (`LEFT` uses the merge-base blob, `RIGHT` uses
-the reviewed head). Reviews with only inline comments keep a single REST
-create. Reviews with file-level comments create one pending review with batch
-inline comments, add `FILE` threads through GraphQL using the private review
-`node_id`, require a successful acknowledgement for each write, then submit the
-requested event. The
-publisher submits the normalized `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
+publication use the same rendered inline/general contract. Publication is one
+REST create of the overall body, inline comments, and review event. Submitted
+reviews are recovered by publisher identity, exact-commit, and the run marker.
+The publisher submits the normalized `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
 event. GitHub repository permissions, rulesets, and branch protection
 determine its effect on mergeability; this product does not calculate
 mergeability or combine provider verdicts into repository policy.
 
-Publication pauses one second between writes, following
-[GitHub's rate-limit guidance](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api),
-within the existing two-minute finalization deadline. Comment-count
-limits are defensive ceilings, not target review sizes or a guarantee that a
-maximum-size review finishes before that deadline. An expired deadline fails
-explicitly; it never drops comments or submits an incomplete draft.
+Comment-count limits are defensive ceilings, not target review sizes. An
+expired deadline fails explicitly; it never drops comments or submits an
+incomplete draft.
 
 Native provider posting is not part of the provider runner contract. GitHub
 write authority belongs to the product's publication path so publication can be
@@ -778,7 +798,7 @@ never added. Hosted tasks drop exactly `AUDIT_WRITE`, `MKNOD`,
 `NET_BIND_SERVICE`, `NET_RAW`, and `SETFCAP`, keep `CHOWN`, `DAC_OVERRIDE`,
 `FOWNER`, `FSETID`, `KILL`, `SETGID`, `SETPCAP`, `SETUID`, and `SYS_CHROOT`,
 and use a read-only root filesystem with task-local writable mounts. The
-normalized-review schema is copied into the shared runtime image at
+normalization schemas are copied into the shared runtime image at
 `/opt/mar/schemas`. `infrastructure/go.mod` is a nested module so
 `go test ./...` from the repository root does not compile AWS CDK Go samples
 under `infrastructure/node_modules`.
@@ -786,27 +806,36 @@ under `infrastructure/node_modules`.
 ### Persistent provider authentication
 
 The CDK declares one encrypted EFS file system, per-provider access points, and
-auth task definitions so the existing MultiAgentReviewer deployment keeps those
-resources. Those task definitions invoke `cloud-stage auth`, which is not
-implemented in this increment and must not be started. Native hosted
-authentication, bootstrap, handoff, and live starter integration are the next
-PR. Fixture tasks do not mount EFS or receive provider secrets.
+auth task definitions. `hosted-auth` starts those tasks and `cloud-stage auth`
+runs native login. Fixture tasks do not mount EFS or receive provider secrets.
 
-Use one small encrypted EFS file system with a separate access point for each
-provider whose native authentication refreshes file-backed state:
+Durable authentication stores only the required credential files, not native
+homes. EFS is mounted at `/var/lib/mar/auth` behind a root-only parent so the
+unprivileged child cannot traverse it. Each review and normalization projects
+those files into a fresh task-local home and never points `CODEX_HOME`,
+`GROK_HOME`, or `JETSKI_APP_DATA_DIR` at the accumulated store. After the native
+process exits, including failure or cancellation, refreshed credentials are
+written back with atomic replacement. Product artifacts in S3 and Aurora are
+separate and are not deleted.
 
-- Codex retains its native `CODEX_HOME` on its access point.
-- Antigravity retains its native application state and required installed CLI
-  files on its access point; D-Bus, keyring processes, sockets, and other runtime
-  state remain task-local.
-- Grok retains only its native durable authentication state on its access point.
-- Claude's subscription `setup-token` remains a standalone encrypted secret
-  rather than an EFS home.
+- Codex persists `$CODEX_HOME/auth.json`. Official Codex CI/CD auth keeps the
+  refreshed file; `--ephemeral` drops session files, not credentials.
+- Grok persists `$GROK_HOME/auth.json`. The CLI stores and refreshes that file.
+- Antigravity persists `antigravity-oauth-token` (and the nested
+  `antigravity-cli/` path when that is where the native file appears).
+- Claude hosted login stores an encrypted SSM setup-token and injects
+  `CLAUDE_CODE_OAUTH_TOKEN`. Local review projects only
+  `.credentials.json` from the Claude config directory.
 
-Review tasks may update only their own provider state when native token refresh
-requires it. Authentication and concurrent-refresh behavior must be requalified
-per provider; the old implementation's completed review cycles do not prove all
-fresh-authentication, expiry, revocation, or concurrency cases.
+`hosted-auth` uses each provider's native login. Codex and Grok use device
+login; Antigravity uses interactive login with the authorization response
+supplied on stdin; Claude reads the setup-token from stdin into SSM. There is
+no custom OAuth refresh client. Login also uses a fresh home and persists only
+credentials, so acquisition does not promote a full native home onto EFS.
+`hosted-auth` and `hosted-start` reject an already-running review or auth task
+as a best-effort preflight, not an atomic lock. Same-run reviewers use
+different providers; the Codex normalizer follows the Codex review. A write
+lock is not used around native refresh.
 
 ### Network and deadlines
 
@@ -916,13 +945,14 @@ snapshot, stores it immutably in a development S3 bucket, runs selected
 provider containers against independently verified copies of that input, waits
 for every provider, synthesizes one review, records the run in PostgreSQL, and
 publishes at most one GitHub review. `reviewer cloud-stage` exposes the same
-prepare, review, normalize, and finalize contracts as explicit Docker
+prepare, review, normalize, finalize, and auth contracts as explicit Docker
 entrypoints, plus `fixture-prepare` for the hosted fixture. `hosted-fixture`
 starts the credential-free fixture state machine: four parallel trusted review
 attempts, one aggregate Canonicalize/finalize, synthetic GitHub identity, and
-no provider secrets. Declared auth task definitions and the live review machine
-exist in the stack; `hosted-auth` and `hosted-start` are not implemented yet
-and those auth tasks cannot run successfully until the next increment. The
+no provider secrets. `hosted-auth` logs a provider in through its native CLI
+and `hosted-start` starts the live review machine with no fixture product
+outcomes. Local `demo-native` and `review-pr` project the same credential-only
+input and do not copy developer homes into the native process. The
 fixture-based `demo-native` command remains as a cheap native-only diagnostic.
 
 When complete, the first milestone targets the entire local product loop with

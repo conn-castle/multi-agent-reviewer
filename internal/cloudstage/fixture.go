@@ -97,7 +97,6 @@ func fixtureCanonicalReview() (normalize.CanonicalResult, error) {
 		OverallMarkdown: "fixture review",
 		Event:           normalize.EventComment,
 		InlineComments:  []normalize.InlineComment{},
-		FileComments:    []normalize.FileComment{},
 	})
 	if err != nil {
 		return normalize.CanonicalResult{}, err
@@ -108,11 +107,21 @@ func fixtureCanonicalReview() (normalize.CanonicalResult, error) {
 func fixtureNormalizedResult(ctx context.Context, host Host, store artifacts.Store, req NormalizeRequest, started time.Time, work stage.NormalizationWork, manifest stage.NormalizationManifest) (Outcome, error) {
 	canonical, err := fixtureCanonicalReview()
 	if err != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, nil, nil, err)
+		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, normalize.PipelineResult{}, err)
 	}
 	_, sum := artifacts.HashBytes(canonical.Canonical)
-	inspected := normalize.InspectedRaw{SHA256: sum, Body: canonical.Canonical}
-	return finishHostedNormalization(ctx, host, store, req, started, work, manifest, &inspected, &canonical, nil)
+	logBytes, err := normalize.EncodeCallLog(nil)
+	if err != nil {
+		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, normalize.PipelineResult{}, err)
+	}
+	piped := normalize.PipelineResult{
+		Final:     &canonical,
+		Draft:     &canonical,
+		DraftRaw:  normalize.InspectedRaw{SHA256: sum, Body: canonical.Canonical},
+		Inspected: &normalize.InspectedRaw{SHA256: sum, Body: canonical.Canonical},
+		LogBytes:  logBytes,
+	}
+	return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, nil)
 }
 
 func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now time.Time) (prepare.Result, error) {

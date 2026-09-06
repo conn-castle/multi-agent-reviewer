@@ -330,9 +330,9 @@ export class ReviewerStack extends cdk.Stack {
       databaseSecret: aurora.secret,
     });
 
-    // Auth task definitions are declared with the live stack so deploy does not
-    // delete EFS or auth resources. cloud-stage auth and hosted-auth are not
-    // implemented in this increment; do not invoke these tasks.
+    // Auth task definitions mount EFS behind /var/lib/mar so the native child
+    // cannot traverse the durable store. cloud-stage auth and hosted-auth start
+    // those tasks.
     const authTasks: Record<string, StageTask> = {};
     for (const provider of ["codex", "antigravity", "grok"] as const) {
       authTasks[provider] = providerStage(
@@ -620,7 +620,7 @@ function providerStage(
   mountScratch(container);
   if (opts.authFs && opts.accessPoint) {
     container.addMountPoints({
-      containerPath: "/auth",
+      containerPath: "/var/lib/mar/auth",
       sourceVolume: "auth",
       readOnly: false,
     });

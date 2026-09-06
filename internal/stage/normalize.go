@@ -41,6 +41,7 @@ type NormalizationWork struct {
 	Input                  NormalizationInput
 	ModelInput             []byte
 	SchemaBytes            []byte
+	Schemas                normalize.OperationSchemas
 }
 
 type NormalizationResult struct {
@@ -276,6 +277,9 @@ type NormalizationCommit struct {
 	Started   time.Time
 	Inspected *normalize.InspectedRaw
 	Canonical *normalize.CanonicalResult
+	Draft     *normalize.CanonicalResult
+	DraftRaw  *normalize.InspectedRaw
+	LogBytes  []byte
 	RunErr    error
 }
 
@@ -284,8 +288,14 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	if req.Inspected != nil && req.Inspected.Body != nil {
 		defer zero(req.Inspected.Body)
 	}
+	if req.DraftRaw != nil && req.DraftRaw.Body != nil {
+		defer zero(req.DraftRaw.Body)
+	}
 	if req.Canonical != nil && req.Canonical.Canonical != nil {
 		defer zero(req.Canonical.Canonical)
+	}
+	if req.Draft != nil && req.Draft.Canonical != nil {
+		defer zero(req.Draft.Canonical)
 	}
 	now := time.Now().UTC()
 	if req.Now != nil {
@@ -299,8 +309,25 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	runErr := req.RunErr
 	class := reviewer.Classify(runErr)
 	attempt := NormalizationResult{AttemptID: work.NormalizationAttemptID}
-	if req.Inspected != nil && req.Inspected.SHA256 != "" {
+	if req.DraftRaw != nil && req.DraftRaw.SHA256 != "" {
+		manifest.RawModelOutputSHA256 = req.DraftRaw.SHA256
+	} else if req.Inspected != nil && req.Inspected.SHA256 != "" {
 		manifest.RawModelOutputSHA256 = req.Inspected.SHA256
+	}
+	if obj, err := putOptionalNormalizationObject(uploadCtx, req.Store, work, normalize.DraftOutputFileName, canonicalBytes(req.Draft), "application/json"); err != nil {
+		class = ClassificationArtifactTransfer
+		runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "draft output could not be uploaded")
+		req.Canonical = nil
+	} else if obj != nil {
+		manifest.DraftOutput = obj
+	}
+	if obj, err := putOptionalNormalizationObject(uploadCtx, req.Store, work, normalize.CallLogFileName, req.LogBytes, "application/json"); err != nil {
+		class = ClassificationArtifactTransfer
+		runErr = Classified(manifests.ScopeAggregate, class, "s3-upload", "call log could not be uploaded")
+		req.Canonical = nil
+		manifest.NormalizedOutput = nil
+	} else if obj != nil {
+		manifest.CallLog = obj
 	}
 	switch {
 	case req.Inspected != nil && req.Inspected.CredentialDetected:
@@ -383,6 +410,28 @@ func markNormalizationUncommitted(manifest NormalizationManifest) NormalizationM
 	manifest.NormalizedOutput = nil
 	manifest.DiscardedNormalizedOutput = nil
 	return manifest
+}
+
+func canonicalBytes(result *normalize.CanonicalResult) []byte {
+	if result == nil {
+		return nil
+	}
+	return result.Canonical
+}
+
+func putOptionalNormalizationObject(ctx context.Context, store artifacts.Store, work NormalizationWork, relative string, body []byte, contentType string) (*RetainedObject, error) {
+	if len(body) < 1 {
+		return nil, nil
+	}
+	key, err := artifacts.NormalizationKey(work.RunID, work.NormalizationAttemptID, relative)
+	if err != nil {
+		return nil, err
+	}
+	size, sum := artifacts.HashBytes(body)
+	if err := store.PutImmutable(ctx, work.Bucket, key, bytes.NewReader(body), size, sum, contentType); err != nil {
+		return nil, err
+	}
+	return &RetainedObject{Path: relative, SizeBytes: size, SHA256: sum}, nil
 }
 
 func FailedNormalization(attemptID string, started, completed time.Time, class reviewer.Classification, message string) NormalizationResult {

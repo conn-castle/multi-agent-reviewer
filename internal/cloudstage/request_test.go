@@ -99,6 +99,28 @@ func TestDeferredAuthFieldsAreRejected(t *testing.T) {
 	}
 }
 
+func TestDecodeAuthRequiresHandoffPrefix(t *testing.T) {
+	valid := `{"provider":"codex","attempt_id":"codexattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/x/checkpoint"}`
+	if _, err := DecodeAuth([]byte(valid)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeAuth([]byte(strings.Replace(valid, `"codex"`, `"antigravity"`, 1))); err == nil {
+		t.Fatal("Antigravity auth without a response parameter was accepted")
+	}
+	claude := `{"provider":"claude","attempt_id":"claudeattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/x/checkpoint"}`
+	if _, err := DecodeAuth([]byte(claude)); err == nil {
+		t.Fatal("Claude cloud-stage auth was accepted")
+	}
+	outside := `{"provider":"codex","attempt_id":"codexattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/other/checkpoint"}`
+	if _, err := DecodeAuth([]byte(outside)); err == nil {
+		t.Fatal("parameter outside the auth-handoff prefix was accepted")
+	}
+	responseOutside := `{"provider":"antigravity","attempt_id":"antigravity00001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/x/checkpoint","response_parameter":"/other/response"}`
+	if _, err := DecodeAuth([]byte(responseOutside)); err == nil {
+		t.Fatal("response parameter outside the auth-handoff prefix was accepted")
+	}
+}
+
 func TestSecretSafeRequestErrors(t *testing.T) {
 	_, err := DecodePrepare([]byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"token":"ghs_this-must-not-appear"}`))
 	if err == nil {

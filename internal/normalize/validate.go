@@ -18,14 +18,23 @@ type CanonicalResult struct {
 	Canonical []byte
 }
 
-// Canonicalize decodes model JSON, validates the contract, and reserializes it
-// without changing comment locations or moving comments into the overall body.
+// Canonicalize decodes published-review JSON, validates the v3 contract, and
+// reserializes it without changing comment locations.
 func Canonicalize(raw []byte) (CanonicalResult, error) {
+	return canonicalizeReview(raw, MaxInlineComments)
+}
+
+// CanonicalizeDraft validates a draft with the larger finding capacity.
+func CanonicalizeDraft(raw []byte) (CanonicalResult, error) {
+	return canonicalizeReview(raw, MaxDraftFindings)
+}
+
+func canonicalizeReview(raw []byte, maxInline int) (CanonicalResult, error) {
 	var decoded Review
 	if err := decodeExactlyOneJSON(raw, &decoded); err != nil {
 		return CanonicalResult{}, err
 	}
-	if err := validateReview(decoded); err != nil {
+	if err := validateReview(decoded, maxInline); err != nil {
 		return CanonicalResult{}, err
 	}
 	result := decoded
@@ -67,7 +76,7 @@ func decodeExactlyOneJSON(data []byte, dest any) error {
 	}
 }
 
-func validateReview(review Review) error {
+func validateReview(review Review, maxInline int) error {
 	if strings.TrimSpace(review.OverallMarkdown) == "" {
 		return classified(reviewer.InvalidOutput, "output", "overall markdown is required")
 	}
@@ -82,22 +91,11 @@ func validateReview(review Review) error {
 	default:
 		return classified(reviewer.InvalidOutput, "output", "review event is invalid")
 	}
-	if len(review.InlineComments) > MaxInlineComments {
+	if len(review.InlineComments) > maxInline {
 		return classified(reviewer.InvalidOutput, "output", "inline comment count exceeds the limit")
 	}
 	for _, comment := range review.InlineComments {
 		if err := validateLocated(comment.Body, comment.Path, comment.Line, comment.Side, "inline comment"); err != nil {
-			return err
-		}
-	}
-	if review.FileComments == nil {
-		return classified(reviewer.InvalidOutput, "output", "file comments are required")
-	}
-	if len(review.FileComments) > MaxFileComments {
-		return classified(reviewer.InvalidOutput, "output", "file comment count exceeds the limit")
-	}
-	for _, comment := range review.FileComments {
-		if err := validateLocated(comment.Body, comment.Path, comment.Line, comment.Side, "file comment"); err != nil {
 			return err
 		}
 	}
@@ -160,16 +158,11 @@ func ContainsMarkerSentinel(review Review) bool {
 			return true
 		}
 	}
-	for _, comment := range review.FileComments {
-		if strings.Contains(comment.Body, MarkerSentinel) {
-			return true
-		}
-	}
 	return false
 }
 
-// Revalidate validates a stored review and requires canonical bytes without
-// changing the requested comment locations.
+// Revalidate validates a stored published review and requires canonical bytes
+// without changing the requested comment locations.
 func Revalidate(canonical []byte) (Review, error) {
 	if reviewer.ContainsCredential(canonical) {
 		return Review{}, classified(reviewer.CredentialDetected, "output", "normalized output contained a credential and was discarded")
@@ -178,7 +171,7 @@ func Revalidate(canonical []byte) (Review, error) {
 	if err := decodeExactlyOneJSON(canonical, &decoded); err != nil {
 		return Review{}, err
 	}
-	if err := validateReview(decoded); err != nil {
+	if err := validateReview(decoded, MaxInlineComments); err != nil {
 		return Review{}, err
 	}
 	if ContainsMarkerSentinel(decoded) {
@@ -198,14 +191,97 @@ func encodeReview(review Review) ([]byte, error) {
 	if review.InlineComments == nil {
 		review.InlineComments = []InlineComment{}
 	}
-	if review.FileComments == nil {
-		review.FileComments = []FileComment{}
-	}
 	raw, err := json.MarshalIndent(review, "", "  ")
 	if err != nil {
 		return nil, classified(reviewer.InvalidOutput, "output", "normalized output could not be encoded")
 	}
 	return append(raw, '\n'), nil
+}
+
+func parseDisposition(raw []byte) (Disposition, error) {
+	var decoded Disposition
+	if err := decodeExactlyOneJSON(raw, &decoded); err != nil {
+		return Disposition{}, err
+	}
+	if err := validateMarkdown(decoded.Rationale, "disposition rationale"); err != nil {
+		return Disposition{}, err
+	}
+	if strings.TrimSpace(decoded.Rationale) == "" || len(decoded.Rationale) > MaxRationaleBytes {
+		return Disposition{}, classified(reviewer.InvalidOutput, "output", "disposition rationale is invalid")
+	}
+	if strings.Contains(decoded.Rationale, MarkerSentinel) {
+		return Disposition{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
+	}
+	added := dispositionString(decoded.AddedContent)
+	target := dispositionString(decoded.TargetID)
+	if added != "" {
+		if err := validateMarkdown(added, "disposition added content"); err != nil {
+			return Disposition{}, err
+		}
+		if len(added) > MaxInlineBodyBytes {
+			return Disposition{}, classified(reviewer.InvalidOutput, "output", "disposition added content exceeds the size limit")
+		}
+		if strings.Contains(added, MarkerSentinel) {
+			return Disposition{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
+		}
+	}
+	switch decoded.Outcome {
+	case OutcomeReference:
+		if target == "" || !validFindingID(target) {
+			return Disposition{}, classified(reviewer.InvalidOutput, "output", "disposition target is invalid")
+		}
+	case OutcomeDrop:
+		if target != "" || strings.TrimSpace(added) != "" {
+			return Disposition{}, classified(reviewer.InvalidOutput, "output", "drop disposition must not include a target or added content")
+		}
+	case OutcomeGeneral:
+		if target != "" {
+			return Disposition{}, classified(reviewer.InvalidOutput, "output", "general disposition must not include a target")
+		}
+	default:
+		return Disposition{}, classified(reviewer.InvalidOutput, "output", "disposition outcome is invalid")
+	}
+	return decoded, nil
+}
+
+func parseReconciliation(raw []byte) (Reconciliation, error) {
+	var decoded Reconciliation
+	if err := decodeExactlyOneJSON(raw, &decoded); err != nil {
+		return Reconciliation{}, err
+	}
+	if strings.TrimSpace(decoded.OverallMarkdown) == "" {
+		return Reconciliation{}, classified(reviewer.InvalidOutput, "output", "overall markdown is required")
+	}
+	if err := validateMarkdown(decoded.OverallMarkdown, "overall markdown"); err != nil {
+		return Reconciliation{}, err
+	}
+	if len(decoded.OverallMarkdown) > MaxOverallMarkdownBytes {
+		return Reconciliation{}, classified(reviewer.InvalidOutput, "output", "overall markdown exceeds the size limit")
+	}
+	switch decoded.Event {
+	case EventApprove, EventRequestChanges, EventComment:
+	default:
+		return Reconciliation{}, classified(reviewer.InvalidOutput, "output", "review event is invalid")
+	}
+	if strings.Contains(decoded.OverallMarkdown, MarkerSentinel) {
+		return Reconciliation{}, classified(reviewer.InvalidOutput, "output", "normalized output contains the publication marker sentinel")
+	}
+	return decoded, nil
+}
+
+func validFindingID(id string) bool {
+	if len(id) < 2 || id[0] != 'f' {
+		return false
+	}
+	if id[1] < '1' || id[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func classified(class reviewer.Classification, phase, message string) error {

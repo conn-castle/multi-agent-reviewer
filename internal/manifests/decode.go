@@ -149,14 +149,20 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		return err
 	}
 	if m.Outcome == "success" {
-		if m.Input == nil || m.NormalizedOutput == nil || m.ModelInput == nil || m.DiscardedNormalizedOutput != nil {
+		if m.Input == nil || m.NormalizedOutput == nil || m.ModelInput == nil || m.DraftOutput == nil || m.CallLog == nil || m.DiscardedNormalizedOutput != nil {
 			return fmt.Errorf("successful normalization attempt is missing output")
 		}
 		if m.RawModelOutputSHA256 == "" {
 			return fmt.Errorf("normalization raw output digest is invalid")
 		}
-		if m.NormalizedOutput.Path != "normalized-output" || m.NormalizedOutput.SizeBytes < 1 || !artifacts.ValidSHA256(m.NormalizedOutput.SHA256) {
-			return fmt.Errorf("normalized output identity is invalid")
+		if err := validateRetained(m.NormalizedOutput, "normalized-output"); err != nil {
+			return err
+		}
+		if err := validateRetained(m.DraftOutput, "draft-output"); err != nil {
+			return err
+		}
+		if err := validateRetained(m.CallLog, "call-log"); err != nil {
+			return err
 		}
 		if err := validateRetained(m.ModelInput, "model-input"); err != nil {
 			return err
@@ -203,6 +209,16 @@ func validateOptionalNormalizationMetadata(m NormalizationAttempt) error {
 	}
 	if m.ModelInput != nil {
 		if err := validateRetained(m.ModelInput, "model-input"); err != nil {
+			return err
+		}
+	}
+	if m.DraftOutput != nil {
+		if err := validateRetained(m.DraftOutput, "draft-output"); err != nil {
+			return err
+		}
+	}
+	if m.CallLog != nil {
+		if err := validateRetained(m.CallLog, "call-log"); err != nil {
 			return err
 		}
 	}
@@ -345,4 +361,14 @@ func NormalizationSchemaPath(attemptID string) string {
 // NormalizationModelInputPath is the run-relative composed model-input path.
 func NormalizationModelInputPath(attemptID string) string {
 	return "normalization/" + attemptID + "/model-input"
+}
+
+// NormalizationDraftPath is the run-relative canonical draft output path.
+func NormalizationDraftPath(attemptID string) string {
+	return "normalization/" + attemptID + "/draft-output"
+}
+
+// NormalizationCallLogPath is the run-relative per-call history path.
+func NormalizationCallLogPath(attemptID string) string {
+	return "normalization/" + attemptID + "/call-log"
 }

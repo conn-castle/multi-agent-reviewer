@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,6 +44,10 @@ func main() {
 		os.Exit(runFinalize(os.Args[2:]))
 	case "cloud-stage":
 		os.Exit(runCloudStage(os.Args[2:]))
+	case "hosted-start":
+		os.Exit(runHostedStart(os.Args[2:]))
+	case "hosted-auth":
+		os.Exit(runHostedAuth(os.Args[2:]))
 	case "hosted-fixture":
 		os.Exit(runHostedFixture(os.Args[2:]))
 	case "-h", "--help", "help":
@@ -60,8 +66,10 @@ func usage() {
   reviewer review-pr --repo <owner/name> --pr <number> --bucket <bucket> [--providers <provider,...>]
   reviewer finalize --input <request.json>
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
-  reviewer normalize --input --schema --output --model --reasoning
-  reviewer cloud-stage prepare|review|normalize|finalize|fixture-prepare
+  reviewer normalize --input --schema --output --model --reasoning --operation
+  reviewer cloud-stage prepare|review|normalize|finalize|auth|fixture-prepare
+  reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>]
+  reviewer hosted-auth --provider <provider>
   reviewer hosted-fixture [--providers <provider,...>] [--expect-finalizer-failure]
 `)
 }
@@ -299,6 +307,7 @@ func runNormalize(args []string) int {
 	output := fs.String("output", "", "exclusive normalized output path")
 	model := fs.String("model", "", "normalizer model")
 	reasoning := fs.String("reasoning", "", "normalizer reasoning")
+	operation := fs.String("operation", "", "draft, disposition, or reconcile")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -317,6 +326,7 @@ func runNormalize(args []string) int {
 		OutputPath: *output,
 		Model:      *model,
 		Reasoning:  *reasoning,
+		Operation:  normalize.Operation(*operation),
 	}
 	statusPath := statusPathFor(*output)
 	err := normalize.NewCodex(reviewer.Config{}).Normalize(ctx, req)
@@ -389,6 +399,8 @@ func runCloudStage(args []string) int {
 		out, err = cloudstage.Normalize(ctx, raw, cloudstage.Host{})
 	case "finalize":
 		out, err = cloudstage.Finalize(ctx, raw, cloudstage.Host{})
+	case "auth":
+		out, err = cloudstage.Authenticate(ctx, raw, cloudstage.Host{})
 	case "fixture-prepare":
 		out, err = cloudstage.FixturePrepare(ctx, raw, cloudstage.Host{})
 	default:
@@ -404,6 +416,122 @@ func runCloudStage(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func runHostedStart(args []string) int {
+	fs := flag.NewFlagSet("hosted-start", flag.ContinueOnError)
+	repo := fs.String("repo", "", "GitHub repository as owner/name")
+	pr := fs.Int("pr", 0, "pull request number")
+	bucket := fs.String("bucket", "", "artifact bucket (defaults to the deployed bucket)")
+	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	providersSet := false
+	fs.Visit(func(item *flag.Flag) {
+		if item.Name == "providers" {
+			providersSet = true
+		}
+	})
+	var selected []string
+	if providersSet {
+		selected = strings.Split(*providers, ",")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	clients, err := hosted.LoadClients(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	arn, err := hosted.Start(ctx, hosted.StartOptions{
+		Repository: *repo,
+		PullNumber: *pr,
+		Providers:  selected,
+		Bucket:     *bucket,
+		Stdout:     os.Stdout,
+	}, clients, outputs)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	result, err := hosted.Wait(ctx, clients.SFN, arn)
+	fmt.Fprintln(os.Stdout, "review status:", result.Status)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func runHostedAuth(args []string) int {
+	fs := flag.NewFlagSet("hosted-auth", flag.ContinueOnError)
+	provider := fs.String("provider", "", "canonical provider id")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	providerID, err := hostedAuthProvider(*provider)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	token := ""
+	if providerID == reviewer.Claude {
+		// Read before intercepting signals so Ctrl-C still terminates a terminal
+		// wait. A submitted line does not require the operator to send EOF.
+		token, err = readClaudeSetupToken(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	clients, err := hosted.LoadClients(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := hosted.Authenticate(ctx, hosted.AuthOptions{
+		Provider:       providerID,
+		SetupToken:     token,
+		Stdout:         os.Stdout,
+		ResponseReader: os.Stdin,
+	}, clients, outputs); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func hostedAuthProvider(raw string) (string, error) {
+	ids, err := reviewer.SelectIDs([]string{raw})
+	if err != nil {
+		return "", err
+	}
+	return ids[0], nil
+}
+
+func readClaudeSetupToken(r io.Reader) (string, error) {
+	line, err := bufio.NewReader(io.LimitReader(r, 4098)).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("Claude setup token could not be read")
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if len(line) > 4096 || strings.TrimSpace(line) == "" {
+		return "", fmt.Errorf("Claude setup token is missing or exceeds the size limit")
+	}
+	return line, nil
 }
 
 func runHostedFixture(args []string) int {
@@ -439,6 +567,7 @@ func runHostedFixture(args []string) int {
 		Repository:             "acme/widget",
 		PullNumber:             1,
 		Providers:              selected,
+		Fixture:                true,
 		ExpectFinalizerFailure: *expectFinalizerFailure,
 		Stdout:                 os.Stdout,
 	}, clients, outputs)

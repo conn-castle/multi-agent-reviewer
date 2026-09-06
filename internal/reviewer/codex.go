@@ -21,10 +21,11 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err != nil {
 		return err
 	}
-	runtime, err := resolveInvocationRuntime(provider, r.Config)
+	inv, err := openInvocation(provider, r.Config)
 	if err != nil {
 		return err
 	}
+	runtime := inv.projectedRuntime
 	nativePath := filepath.Join(runtime.Work, "last-message")
 	args := []string{
 		"exec",
@@ -56,11 +57,12 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "exec-review", result, runErr); err != nil {
-		return err
+		result.zero()
+		return inv.finish(err)
 	}
 	result.zero()
 	_, err = promoteAcceptedOutput(provider, nativePath, req.OutputPath)
-	return err
+	return inv.finish(err)
 }
 
 // QuoteTOML returns a double-quoted TOML string.

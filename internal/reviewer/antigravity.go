@@ -28,20 +28,21 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	if err != nil {
 		return err
 	}
-	runtime, err := resolveInvocationRuntime(provider, r.Config)
+	inv, err := openInvocation(provider, r.Config)
 	if err != nil {
 		return err
 	}
+	runtime := inv.projectedRuntime
 	// Native CLI reads $HOME/.gemini/{antigravity-cli,config}. The workspace
 	// auth dir uses that same layout under .agy. In containers, 1.1.25 uses
 	// file-backed antigravity-oauth-token instead of Secret Service.
 	geminiHome := filepath.Join(runtime.Home, ".gemini")
 	_ = os.RemoveAll(geminiHome)
 	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
-		return classified(provider, "runtime", LaunchFailed, "could not project Antigravity home state")
+		return inv.finish(classified(provider, "runtime", LaunchFailed, "could not project Antigravity home state"))
 	}
 	if err := installAntigravitySecret(runtime.Auth, r.Credential); err != nil {
-		return classified(provider, "runtime", LaunchFailed, "could not project Antigravity subscription state")
+		return inv.finish(classified(provider, "runtime", LaunchFailed, "could not project Antigravity subscription state"))
 	}
 	appData := runtime.Auth
 	if nested := filepath.Join(runtime.Auth, "antigravity-cli"); isDir(nested) {
@@ -76,15 +77,16 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "print", result, runErr); err != nil {
-		return err
+		result.zero()
+		return inv.finish(err)
 	}
 	body, err := extractAntigravityResult(result.Stdout)
 	result.zero()
 	if err != nil {
-		return err
+		return inv.finish(err)
 	}
 	_, err = writeAcceptedOutput(provider, req.OutputPath, body)
-	return err
+	return inv.finish(err)
 }
 
 func printTimeoutFor(ctx context.Context) time.Duration {
@@ -162,29 +164,23 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 const antigravityOAuthTokenName = "antigravity-oauth-token"
 
 func installAntigravitySecret(authDest string, credential *syscall.Credential) error {
+	if HasRequiredCredentials(Antigravity, authDest) {
+		return nil
+	}
 	src := os.Getenv("ANTIGRAVITY_SECRET_FILE")
 	if src == "" {
 		src = "/antigravity-secret"
 	}
-	info, err := os.Stat(src)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+	info, err := os.Lstat(src)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Mode()&os.ModeSymlink != 0 {
 		return nil
 	}
-	dests := []string{filepath.Join(authDest, antigravityOAuthTokenName)}
-	if nested := filepath.Join(authDest, "antigravity-cli"); isDir(nested) {
-		dests = append(dests, filepath.Join(nested, antigravityOAuthTokenName))
+	body, err := readConfinedFile(src)
+	if err != nil {
+		return err
 	}
-	for _, dest := range dests {
-		if err := copyFile(src, dest, 0o600); err != nil {
-			return err
-		}
-		if credential != nil {
-			if err := os.Chown(dest, int(credential.Uid), int(credential.Gid)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	defer zero(body)
+	return writeConfinedFile(authDest, antigravityOAuthTokenName, body, credential)
 }
 
 func isDir(path string) bool {

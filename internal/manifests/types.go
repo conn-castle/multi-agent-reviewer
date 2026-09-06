@@ -2,7 +2,7 @@ package manifests
 
 const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v1"
-	NormalizationAttemptSchema     = "normalization-attempt-manifest.v4"
+	NormalizationAttemptSchema     = "normalization-attempt-manifest.v5"
 	RunManifestSchema              = "run-manifest.v1"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
@@ -71,6 +71,8 @@ type NormalizationAttempt struct {
 	OutputSchema              *VersionedObject    `json:"output_schema,omitempty"`
 	ModelInput                *RetainedObject     `json:"model_input,omitempty"`
 	NormalizedOutput          *RetainedObject     `json:"normalized_output,omitempty"`
+	DraftOutput               *RetainedObject     `json:"draft_output,omitempty"`
+	CallLog                   *RetainedObject     `json:"call_log,omitempty"`
 	DiscardedNormalizedOutput *DiscardedObject    `json:"discarded_normalized_output,omitempty"`
 }
 

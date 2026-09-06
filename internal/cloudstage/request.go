@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	RequestEnv      = "MAR_CLOUD_REQUEST"
-	maxRequestBytes = 32 << 10
+	RequestEnv        = "MAR_CLOUD_REQUEST"
+	maxRequestBytes   = 32 << 10
+	AuthHandoffPrefix = "/multi-agent-reviewer/auth-handoff"
 )
 
 type ProviderWork struct {
@@ -64,6 +65,14 @@ type FinalizeRequest struct {
 	Providers              []ProviderWork `json:"providers"`
 	Fixture                bool           `json:"fixture,omitempty"`
 	SkipGitHub             bool           `json:"skip_github,omitempty"`
+}
+
+type AuthRequest struct {
+	Provider            string `json:"provider"`
+	AttemptID           string `json:"attempt_id"`
+	HandoffID           string `json:"handoff_id"`
+	CheckpointParameter string `json:"checkpoint_parameter"`
+	ResponseParameter   string `json:"response_parameter,omitempty"`
 }
 
 type Outcome struct {
@@ -160,6 +169,17 @@ func DecodeFinalize(raw []byte) (FinalizeRequest, error) {
 	return req, nil
 }
 
+func DecodeAuth(raw []byte) (AuthRequest, error) {
+	var req AuthRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return AuthRequest{}, err
+	}
+	if err := validateAuth(req); err != nil {
+		return AuthRequest{}, err
+	}
+	return req, nil
+}
+
 func validatePrepare(req PrepareRequest) error {
 	if !artifacts.ValidID(req.RunID) {
 		return fmt.Errorf("run id is invalid")
@@ -221,6 +241,31 @@ func validateFinalize(req FinalizeRequest) error {
 	return requireFixtureMode(req.Fixture, req.SkipGitHub, providerProductOutcome(req.Providers))
 }
 
+func validateAuth(req AuthRequest) error {
+	if req.Provider == reviewer.Claude {
+		return fmt.Errorf("Claude authentication uses the operator setup-token parameter")
+	}
+	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
+		return err
+	}
+	if !artifacts.ValidID(req.AttemptID) {
+		return fmt.Errorf("attempt identity is invalid")
+	}
+	if !validHandoffID(req.HandoffID) {
+		return fmt.Errorf("handoff id is invalid")
+	}
+	if !validHandoffParameter(req.CheckpointParameter) {
+		return fmt.Errorf("checkpoint parameter is invalid")
+	}
+	if req.Provider == reviewer.Antigravity && req.ResponseParameter == "" {
+		return fmt.Errorf("Antigravity authorization requires a response parameter")
+	}
+	if req.ResponseParameter != "" && !validHandoffParameter(req.ResponseParameter) {
+		return fmt.Errorf("response parameter is invalid")
+	}
+	return nil
+}
+
 func validateProviderWork(providers []ProviderWork) error {
 	if len(providers) == 0 {
 		return fmt.Errorf("provider selection is required")
@@ -267,6 +312,41 @@ func requireFixtureMode(fixture, skipGitHub bool, productOutcome string) error {
 		return fmt.Errorf("product outcome requires fixture mode")
 	}
 	return nil
+}
+
+func validHandoffID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validParameterName(name string) bool {
+	if name == "" || len(name) > 256 || !strings.HasPrefix(name, "/") {
+		return false
+	}
+	for _, r := range name {
+		if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '/' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validHandoffParameter(name string) bool {
+	if !validParameterName(name) {
+		return false
+	}
+	prefix := AuthHandoffPrefix + "/"
+	return strings.HasPrefix(name, prefix) && len(name) > len(prefix)
 }
 
 func SelectedProviders(work []ProviderWork) []string {

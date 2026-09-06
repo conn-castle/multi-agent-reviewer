@@ -512,30 +512,60 @@ func setupRepo(t *testing.T, root string, providers ...string) {
 func makeAuth(t *testing.T, root string, providers ...string) {
 	t.Helper()
 	for _, provider := range providers {
-		if err := os.MkdirAll(filepath.Join(root, containerrun.AuthDir(provider)), 0o700); err != nil {
+		dir := filepath.Join(root, containerrun.AuthDir(provider))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
+		}
+		switch provider {
+		case reviewer.Codex, reviewer.Grok:
+			if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		case reviewer.Antigravity:
+			if err := os.WriteFile(filepath.Join(dir, "antigravity-oauth-token"), []byte(`{"token":{}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		case reviewer.Claude:
+			if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(`{"claudeAiOauth":{}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }
 
 func writeNormalizeSchema(t *testing.T, root string) {
 	t.Helper()
-	src := filepath.Join(repoRoot(t), "schemas", normalize.SchemaFileName)
-	data, err := os.ReadFile(src)
-	if err != nil {
-		t.Fatal(err)
-	}
+	srcDir := filepath.Join(repoRoot(t), "schemas")
 	destDir := filepath.Join(root, "schemas")
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(destDir, normalize.SchemaFileName), data, 0o644); err != nil {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(srcDir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(destDir, entry.Name()), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
 func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[],"file_comments":[]}`)
+	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`)
+	switch job.Operation {
+	case string(normalize.OpDisposition):
+		body = []byte(`{"outcome":"drop","target_id":null,"added_content":null,"rationale":"Not on the reviewed diff and not a PR-wide defect."}`)
+	case string(normalize.OpReconcile):
+		body = []byte(`{"overall_markdown":"Looks good.","event":"APPROVE"}`)
+	}
 	return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
 }
 

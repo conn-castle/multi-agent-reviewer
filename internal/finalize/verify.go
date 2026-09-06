@@ -95,6 +95,12 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if err := attestRetained(ctx, store, req, norm.ModelInput, manifests.NormalizationModelInputPath(norm.NormalizationAttemptID)); err != nil {
 		return verified{}, err
 	}
+	if err := attestRetained(ctx, store, req, norm.DraftOutput, manifests.NormalizationDraftPath(norm.NormalizationAttemptID)); err != nil {
+		return verified{}, err
+	}
+	if err := attestRetained(ctx, store, req, norm.CallLog, manifests.NormalizationCallLogPath(norm.NormalizationAttemptID)); err != nil {
+		return verified{}, err
+	}
 	if norm.Outcome != "success" {
 		return out, nil
 	}

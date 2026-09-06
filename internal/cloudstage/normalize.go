@@ -52,7 +52,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, started, nil, nil, err)
 	}
-	schemaBytes, err := loadNormalizationSchema()
+	schemas, err := loadNormalizationSchemas()
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, started, nil, nil, err)
 	}
@@ -69,7 +69,8 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		Reasoning:              selection.Reasoning,
 		Input:                  input,
 		ModelInput:             modelInput,
-		SchemaBytes:            schemaBytes,
+		SchemaBytes:            schemas.Final,
+		Schemas:                schemas,
 	}
 	manifest := stage.NewNormalizationManifest(work.RunID, work.NormalizationAttemptID, work.Model, work.Reasoning, &work.Input, started)
 	instructionObj, schemaObj, modelObj, cfgErr := stage.PersistNormalizationConfig(ctx, store, work)
@@ -82,63 +83,84 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if req.Fixture {
 		return fixtureNormalizedResult(ctx, host, store, req, started, work, manifest)
 	}
-	inputDir := filepath.Join(WorkRoot, "norm-input")
-	schemaDir := filepath.Join(WorkRoot, "norm-schema")
-	outputDir := filepath.Join(WorkRoot, "norm-output")
-	if err := os.MkdirAll(outputDir, 0o700); err != nil {
+	workDir := filepath.Join(WorkRoot, "normalization")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return commitNormalize(ctx, host, store, req, started, &work, &manifest, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "private output directory could not be created"))
 	}
 	if err := PrepareNativeRuntime(); err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
-	}
-	if err := stage.MaterializeNormalizerInput(inputDir, schemaDir, work.ModelInput, work.SchemaBytes); err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalizer directories could not be created"))
-	}
-	if err := HandOffReadableTree(inputDir); err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
-	}
-	if err := HandOffReadableTree(schemaDir); err != nil {
 		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
 	}
 	cfg, err := StageReviewerConfig(reviewer.Codex)
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
 	}
-	outputPath := filepath.Join(outputDir, normalize.OutputFileName)
-	runErr := normalize.NewCodex(cfg).Normalize(ctx, normalize.Request{
-		InputPath:  filepath.Join(inputDir, normalize.ModelInputFileName),
-		SchemaPath: filepath.Join(schemaDir, normalize.SchemaFileName),
-		OutputPath: outputPath,
+	piped, pipeErr := normalize.RunPipeline(ctx, hostedNormalizer{cfg: cfg}, normalize.PipelineWork{
 		Model:      work.Model,
 		Reasoning:  work.Reasoning,
+		ModelInput: work.ModelInput,
+		Diff:       diff,
+		WorkDir:    workDir,
+		Schemas:    work.Schemas,
 	})
-	inspected, inspectErr := normalize.InspectRawFile(outputPath)
-	if runErr != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, &inspected, nil, runErr)
+	if len(piped.Log) > 0 {
+		encoded, err := normalize.EncodeCallLog(piped.Log)
+		if err != nil && pipeErr == nil {
+			pipeErr = err
+		} else if err == nil {
+			piped.LogBytes = encoded
+		}
 	}
-	if inspectErr != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, &inspected, nil, inspectErr)
+	if pipeErr != nil {
+		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, pipeErr)
 	}
-	canonical, canonErr := normalize.Canonicalize(inspected.Body)
-	if canonErr != nil {
-		_ = os.Remove(outputPath)
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, &inspected, nil, canonErr)
+	if piped.Final == nil {
+		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "output", "normalized output is missing"))
 	}
-	if err := stage.WriteLocalCanonical(outputPath, canonical.Canonical); err != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, &inspected, nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalized output could not be written"))
+	outputPath := filepath.Join(workDir, normalize.OutputFileName)
+	if err := stage.WriteLocalCanonical(outputPath, piped.Final.Canonical); err != nil {
+		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalized output could not be written"))
 	}
-	return finishHostedNormalization(ctx, host, store, req, started, work, manifest, &inspected, &canonical, nil)
+	return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, nil)
 }
 
-func finishHostedNormalization(ctx context.Context, host Host, store artifacts.Store, req NormalizeRequest, started time.Time, work stage.NormalizationWork, manifest stage.NormalizationManifest, inspected *normalize.InspectedRaw, canonical *normalize.CanonicalResult, runErr error) (Outcome, error) {
+type hostedNormalizer struct {
+	cfg reviewer.Config
+}
+
+func (h hostedNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+	inputDir := filepath.Dir(req.InputPath)
+	schemaDir := filepath.Dir(req.SchemaPath)
+	outputDir := filepath.Dir(req.OutputPath)
+	if err := HandOffReadableTree(inputDir); err != nil {
+		return err
+	}
+	if err := HandOffReadableTree(schemaDir); err != nil {
+		return err
+	}
+	if err := HandOffSearchPath(inputDir, WorkRoot); err != nil {
+		return err
+	}
+	if err := HandOffSearchPath(schemaDir, WorkRoot); err != nil {
+		return err
+	}
+	if err := HandOffSearchPath(outputDir, WorkRoot); err != nil {
+		return err
+	}
+	return normalize.NewCodex(h.cfg).Normalize(ctx, req)
+}
+
+func finishHostedNormalization(ctx context.Context, host Host, store artifacts.Store, req NormalizeRequest, started time.Time, work stage.NormalizationWork, manifest stage.NormalizationManifest, piped normalize.PipelineResult, runErr error) (Outcome, error) {
 	committed := stage.CommitNormalization(ctx, stage.NormalizationCommit{
 		Store:     store,
 		Now:       host.Now,
 		Work:      work,
 		Manifest:  manifest,
 		Started:   started,
-		Inspected: inspected,
-		Canonical: canonical,
+		Inspected: piped.Inspected,
+		Canonical: piped.Final,
+		Draft:     piped.Draft,
+		DraftRaw:  hostedDraftRaw(piped),
+		LogBytes:  piped.LogBytes,
 		RunErr:    runErr,
 	})
 	if !stage.ManifestCommittedNormalization(committed) {
@@ -167,7 +189,15 @@ func commitNormalize(ctx context.Context, host Host, store artifacts.Store, req 
 		m := stage.NewNormalizationManifest(work.RunID, work.NormalizationAttemptID, work.Model, work.Reasoning, nil, started)
 		manifest = &m
 	}
-	return finishHostedNormalization(ctx, host, store, req, started, *work, *manifest, nil, nil, runErr)
+	return finishHostedNormalization(ctx, host, store, req, started, *work, *manifest, normalize.PipelineResult{}, runErr)
+}
+
+func hostedDraftRaw(piped normalize.PipelineResult) *normalize.InspectedRaw {
+	if piped.DraftRaw.SHA256 == "" && piped.DraftRaw.Body == nil && !piped.DraftRaw.CredentialDetected {
+		return piped.Inspected
+	}
+	raw := piped.DraftRaw
+	return &raw
 }
 
 func uncommittedNormalize(req NormalizeRequest, host Host, class reviewer.Classification, message string) (Outcome, error) {

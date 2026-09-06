@@ -16,12 +16,13 @@ prescribing architecture or future structure.
 ## Implemented application
 
 - [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`,
-  `demo-native`, `hosted-fixture`, `cloud-stage`, and the in-container
+  `demo-native`, `hosted-start`, `hosted-auth`, `hosted-fixture`, `cloud-stage`, and the in-container
   `review` and `normalize` subcommands
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
 - [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
-  adapter, aggregate composition, and JSON contract validation
+  adapter, diff membership, per-finding disposition pipeline, and JSON
+  contract validation
 - [`internal/prepare/`](internal/prepare/) — trusted GitHub PR snapshot
   preparation, checkout sanitization, and archive packing
 - [`internal/artifacts/`](internal/artifacts/) — immutable S3 upload and
@@ -31,9 +32,11 @@ prescribing architecture or future structure.
 - [`internal/stage/`](internal/stage/) — shared immutable S3 consume/commit
   logic for provider and aggregate normalization attempts
 - [`internal/cloudstage/`](internal/cloudstage/) — production prepare, review,
-  normalize, finalize, and fixture-prepare container entrypoints
-- [`internal/hosted/`](internal/hosted/) — fixture starter, overlapping-execution
-  guard, and hosted outputs contract
+  normalize, finalize, auth, and fixture-prepare container entrypoints
+- [`internal/hosted/`](internal/hosted/) — live/fixture starters, native login,
+  overlapping-execution preflight, and hosted outputs contract
+- [`internal/authhandoff/`](internal/authhandoff/) — encrypted, attempt-scoped
+  SSM checkpoint/response transport for hosted native login
 - [`infrastructure/`](infrastructure/) — TypeScript CDK app, template tests,
   and Standard Step Functions definition
 - [`internal/githubapp/`](internal/githubapp/) — GitHub App JWT and
@@ -53,7 +56,8 @@ prescribing architecture or future structure.
 - [`internal/demo/`](internal/demo/) — fixture materialization, demo
   orchestration, manifests, and presentation
 - [`schemas/`](schemas/) — language-neutral run, provider-attempt, normalized
-  review, and aggregate normalization-attempt manifest contracts
+  review, disposition, reconciliation, and aggregate normalization-attempt
+  manifest contracts
 - [`docker/Dockerfile`](docker/Dockerfile) — trusted stage image and
   provider-specific native CLI images
 - [`docker/antigravity-project-secret.py`](docker/antigravity-project-secret.py)
