@@ -39,17 +39,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          # Old-project packages occupy the original repository-name namespace.
-          # Never push to an existing public package during private development.
-          export IMAGE_NAMESPACE="${GITHUB_REPOSITORY,,}-release"
+          # Let GITHUB_TOKEN create and connect release packages automatically.
+          # Keep this namespace separate from manually published demo packages.
+          export IMAGE_NAMESPACE="${GITHUB_REPOSITORY_OWNER,,}/mar"
           node --input-type=module <<'JS'
           import { spawnSync } from 'node:child_process';
           const [owner, repo] = process.env.IMAGE_NAMESPACE.split('/');
           for (const target of ['trusted','codex','claude','antigravity','grok','webhook','review-status']) {
             const result = spawnSync('gh', ['api', `/orgs/${owner}/packages/container/${encodeURIComponent(`${repo}/${target}`)}`], {encoding:'utf8'});
             const pkg = JSON.parse(result.stdout);
-            if (result.status === 0 ? pkg.visibility !== 'private' : pkg.status !== '404') {
-              throw new Error(`Cannot confirm private package destination for ${target}: ${result.stderr}`);
+            const connected = pkg.repository?.full_name?.toLowerCase() === process.env.GITHUB_REPOSITORY.toLowerCase();
+            if (result.status === 0 ? pkg.visibility !== 'private' || !connected : pkg.status !== '404') {
+              throw new Error(`Package ${target} must be absent or private and connected to ${process.env.GITHUB_REPOSITORY}: ${result.stderr}`);
             }
           }
           JS
@@ -61,6 +62,12 @@ jobs:
               --target "$target" --file docker/Dockerfile --tag "$image" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --metadata-file ".agent-layer/tmp/release-images/$target.json" --push .
+            if ! gh api "/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/mar%2F${target}" \
+              | jq -e --arg repository "$GITHUB_REPOSITORY" \
+                '.visibility == "private" and ((.repository.full_name // "" | ascii_downcase) == ($repository | ascii_downcase))' >/dev/null; then
+              echo "Package $target could not be verified as private and connected to $GITHUB_REPOSITORY" >&2
+              exit 1
+            fi
           done
           node --input-type=module <<'JS'
           import fs from 'node:fs';

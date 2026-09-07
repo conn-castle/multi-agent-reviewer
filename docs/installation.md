@@ -130,16 +130,17 @@ Publishing the draft is a separate human action. Do not change package visibilit
 to public until public distribution, including third-party redistribution rights,
 has been reviewed. Never include native authentication in the image build context.
 
-Images use `ghcr.io/conn-castle/multi-agent-reviewer-release/<target>`; the older
-`multi-agent-reviewer/<target>` namespace belongs to the failed project and contains
-public packages. The workflow checks existing destination visibility before pushing
-and refuses non-private packages during private development.
+Images use `ghcr.io/conn-castle/mar/<target>`. The first release workflow creates
+these packages using its own `GITHUB_TOKEN`, so GitHub connects them to this
+repository and grants workflow access automatically. No manual package setup or
+additional publishing token is required. Let the workflow create these packages;
+publish any separate development demos outside this namespace.
 
-If maintainers publish demo images from the command line before the first workflow
-release, connect those packages to this repository and grant the repository write
-access under each package's **Manage Actions access** settings. A personal CLI login
-does not grant the workflow's `GITHUB_TOKEN` access. This is release-maintainer
-setup, not something AWS installers must configure.
+Before pushing, the workflow requires each destination to be absent or private
+and connected to this repository. After each push, it verifies both privacy and
+repository linkage before continuing. The old public `multi-agent-reviewer/*`
+packages and private `multi-agent-reviewer-release/*` demo packages are separate;
+existing installations continue using their embedded image references.
 
 For packaging an already-published set of images, `scripts/package-release.mjs`
 takes a version, an `images.json` mapping of the seven targets to GHCR digest
