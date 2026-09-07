@@ -44,6 +44,9 @@ type Deps struct {
 	Run       Runner
 	Now       func() time.Time
 	RemoteURL func(owner, name string) string
+	// ClaimHead runs once after resolving the current head and before cloning.
+	// Hosted preparation uses it to atomically suppress duplicate reviews.
+	ClaimHead func(context.Context, int64, int, string) error
 }
 
 func (d Deps) defaults() Deps {
@@ -123,6 +126,11 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	req.Owner = resolved.Owner
 	req.Name = resolved.Name
+	if deps.ClaimHead != nil {
+		if err := deps.ClaimHead(ctx, resolved.RepositoryID, req.PullNumber, resolved.HeadCommit); err != nil {
+			return Result{}, err
+		}
+	}
 
 	checkout := filepath.Join(req.WorkDir, "checkout")
 	if err := os.MkdirAll(checkout, 0o755); err != nil {

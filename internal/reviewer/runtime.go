@@ -11,14 +11,26 @@ type projectedRuntime struct {
 	Work string
 }
 
-// InvocationRuntimePersist projects a fresh credential-only native home and
-// returns a persist function that writes refreshed credentials back to AuthSource.
-func (c Config) InvocationRuntimePersist(provider string) (home, auth, work string, persist func() error, err error) {
+// InvocationRuntime creates a private native home linked to shared
+// credentials. The returned function checks credential storage after execution;
+// it never copies credentials back from a private snapshot.
+func (c Config) InvocationRuntime(provider string) (home, auth, work string, checkAuth func() error, err error) {
 	inv, err := openInvocation(provider, c)
 	if err != nil {
 		return "", "", "", nil, err
 	}
-	return inv.Home, inv.Auth, inv.Work, inv.persist, nil
+	return inv.Home, inv.Auth, inv.Work, inv.checkAuth, nil
+}
+
+// LoginRuntime is the same shared credential layout but permits absent credentials
+// while the native login acquires them.
+func (c Config) LoginRuntime(provider string) (home, auth string, check func() error, err error) {
+	runtime, durable, err := projectCredentialRuntime(provider, c, true)
+	if err != nil {
+		return "", "", nil, err
+	}
+	inv := invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable}
+	return inv.Home, inv.Auth, inv.checkAuth, nil
 }
 
 func gitSafeEnv(checkout string) []EnvAssignment {

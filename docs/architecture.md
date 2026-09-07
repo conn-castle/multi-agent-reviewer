@@ -11,7 +11,9 @@ explicit Docker stage entrypoints for prepare, review, normalize,
 finalize, and auth. The TypeScript CDK app defines the existing
 MultiAgentReviewer deployment, including VPC, Fargate tasks, Standard Step
 Functions, Aurora, EFS, and auth task definitions. Hosted fixture start,
-native hosted authentication, and live `hosted-start` are implemented.
+native hosted authentication, live `hosted-start`, and signed GitHub-triggered
+reviews are implemented. Deploying code and configuring the GitHub App webhook
+are separate operational steps.
 
 ## Goals
 
@@ -625,7 +627,7 @@ provider tools directly on the host is not the supported workflow.
 | Workflow orchestration | Thin local driver | Step Functions Standard |
 | Relational history | Containerized PostgreSQL | Aurora Serverless v2 PostgreSQL |
 | Provider secrets | Docker-mounted native homes and ignored local secrets | Per-provider EFS access points and encrypted secrets |
-| Trigger | CLI or local service | Manual hosted CLI; GitHub webhook later |
+| Trigger | CLI | Signed GitHub webhook or hosted CLI |
 | Publication | Trusted finalizer container using GitHub | Trusted finalizer Fargate task using GitHub |
 
 The development path should exercise the actual provider adapters, normalizer
@@ -805,37 +807,100 @@ under `infrastructure/node_modules`.
 
 ### Persistent provider authentication
 
+The selected concurrency design is one shared authentication directory per
+provider and subscription identity, mounted into that provider's concurrent
+tasks. Native harnesses read and update the same credentials directly; the
+product does not serialize reviews or add a custom refresh lock. Shared
+storage is not a guarantee that concurrent native token refresh is safe. This
+is an accepted operational risk for the proof of concept: address demonstrated
+provider problems rather than building speculative coordination now.
+
+Only authentication state is shared. Session history, memories, learned
+instructions, caches, and review workspaces remain task-local. Product history
+in S3 and Aurora is independent of what reviewing agents can access. Hosted
+Claude continues to use its SSM setup-token rather than acquiring a shared
+directory unnecessarily.
+
+Authentication, credential access, and credential-save failures must produce
+explicit failed stage outcomes with actionable, secret-safe diagnostics. They
+must not be reported as successful reviews, silently switch to API-key billing,
+or cause every task to start an interactive login. Do not log credential values.
+
 The CDK declares one encrypted EFS file system, per-provider access points, and
 auth task definitions. `hosted-auth` starts those tasks and `cloud-stage auth`
 runs native login. Fixture tasks do not mount EFS or receive provider secrets.
 
-Durable authentication stores only the required credential files, not native
-homes. EFS is mounted at `/var/lib/mar/auth` behind a root-only parent so the
-unprivileged child cannot traverse it. Each review and normalization projects
-those files into a fresh task-local home and never points `CODEX_HOME`,
-`GROK_HOME`, or `JETSKI_APP_DATA_DIR` at the accumulated store. After the native
-process exits, including failure or cancellation, refreshed credentials are
-written back with atomic replacement. Product artifacts in S3 and Aurora are
-separate and are not deleted.
+EFS is mounted at `/var/lib/mar/auth`, accessible to the unprivileged native
+child through a root-owned traversable parent. Native homes remain task-local:
+Codex, Antigravity, and local Claude receive credential-file symlinks into the
+shared store; Grok uses its separate `GROK_AUTH_PATH`. Native writers update the
+shared credential files directly. There is no invocation snapshot to copy back
+on exit. The host checks for missing/invalid credentials and detached credential
+links, reporting failures instead of silently saving an isolated replacement.
+This checks observable filesystem failures, not whether a provider accepted a
+token refresh remotely or silently swallowed an internal error.
 
 - Codex persists `$CODEX_HOME/auth.json`. Official Codex CI/CD auth keeps the
   refreshed file; `--ephemeral` drops session files, not credentials.
-- Grok persists `$GROK_HOME/auth.json`. The CLI stores and refreshes that file.
+- Grok persists `auth.json` at `GROK_AUTH_PATH`; `GROK_HOME` remains private.
 - Antigravity persists `antigravity-oauth-token` (and the nested
   `antigravity-cli/` path when that is where the native file appears).
 - Claude hosted login stores an encrypted SSM setup-token and injects
-  `CLAUDE_CODE_OAUTH_TOKEN`. Local review projects only
-  `.credentials.json` from the Claude config directory.
+  `CLAUDE_CODE_OAUTH_TOKEN`. Local review links only `.credentials.json` into
+  its private Claude config directory.
+
+Local Docker runs use `.mar-auth/<provider>/` as the canonical shared store.
+The first run imports only credentials from the old workspace auth directory;
+subsequent runs use the shared store without reimporting or copying back to the
+old directory. Both Git and Docker build contexts exclude `.mar-auth/`.
 
 `hosted-auth` uses each provider's native login. Codex and Grok use device
 login; Antigravity uses interactive login with the authorization response
 supplied on stdin; Claude reads the setup-token from stdin into SSM. There is
-no custom OAuth refresh client. Login also uses a fresh home and persists only
-credentials, so acquisition does not promote a full native home onto EFS.
-`hosted-auth` and `hosted-start` reject an already-running review or auth task
-as a best-effort preflight, not an atomic lock. Same-run reviewers use
-different providers; the Codex normalizer follows the Codex review. A write
-lock is not used around native refresh.
+no custom OAuth refresh client. Login uses the same private-home/shared-credential
+layout. Neither review start nor login rejects an active review. Interactive
+`hosted-auth` retains a best-effort check against another interactive auth task;
+this is not an atomic lock or a concurrency guarantee. The Codex normalizer
+follows its run's reviewers, but can overlap other runs' Codex invocations.
+
+### Automatic GitHub triggers
+
+A scale-to-zero Go Lambda Function URL receives GitHub App webhooks. It verifies
+the SHA-256 HMAC over the original request bytes using an SSM SecureString secret
+and checks the configured installation. `pull_request` actions `opened`,
+`reopened`, `synchronize`, and `ready_for_review` on open PRs trigger all four
+providers, including draft PRs. Other actions do not start work. There is no
+debounce, supersession cancellation, or per-agent configuration in this increment.
+
+The webhook starts the existing Standard Step Functions workflow and returns
+without waiting for Fargate. GitHub delivery identity provides a deterministic
+execution name for redelivery suppression. It does not pin the payload's head:
+the preparer resolves the current head immediately before checkout preparation.
+
+Before cloning, preparation conditionally creates
+`review-heads/<repository-id>/<pr-number>/<head-sha>.json` in S3 using
+`If-None-Match: *`. Only the owning run may proceed. Concurrent triggers that
+resolve the same head finish as `duplicate_head`, before starting reviewers.
+The claim recognizes its original run if that run invokes preparation again;
+this is not a promise that the entire preparation stage is retryable after
+partial immutable uploads. Preparation does not automatically retry execution
+failures. Claims are permanent, including when preparation fails after claiming
+but before any agent starts; a new run cannot review that head again. This
+increment favors at-most-once review admission over automatic recovery of a
+failed preparation. The small, read-only preparation-result fetch has bounded
+retries. Distinct PRs or heads may proceed concurrently. Existing reviews are
+never cancelled when a newer head appears. Do not delete claims to bypass this
+guarantee.
+
+Preparation writes `runs/<run-id>/preparation.json`, which Step Functions reads
+to distinguish a prepared snapshot from a duplicate. Missing/invalid results
+and S3 failures fail the workflow; they are not interpreted as duplicates.
+Full native review history remains in S3/Aurora, independently of head claims.
+There is no additional database, always-running listener, or authentication queue.
+
+A failure to authenticate a delivery or start its workflow returns an explicit
+HTTP error and safe diagnostics. GitHub does not automatically redeliver failed
+webhooks: the operator must resolve the problem and redeliver from GitHub.
 
 ### Network and deadlines
 
@@ -920,7 +985,7 @@ narrower credential exposure, full raw history, and simpler provider runners.
 The following choices are not part of the current architecture agreement:
 
 - archive size limits and initial submodule and Git LFS behavior;
-- webhook ingestion and debounce behavior;
+- configurable trigger policies and debounce behavior;
 - provider authentication user experience;
 - management UI and operator authentication;
 - operational GitHub Check Run updates;

@@ -47,14 +47,6 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 		return err
 	}
 	provider := providers[0]
-	if err := rejectActive(ctx, clients.SFN, outputs.StateMachineArn); err != nil {
-		return err
-	}
-	if outputs.FixtureStateMachineArn != "" && outputs.FixtureStateMachineArn != outputs.StateMachineArn {
-		if err := rejectActive(ctx, clients.SFN, outputs.FixtureStateMachineArn); err != nil {
-			return err
-		}
-	}
 	if provider == reviewer.Claude {
 		return writeClaudeToken(ctx, clients.SSM, outputs.ClaudeSetupTokenParameter, opts.SetupToken)
 	}

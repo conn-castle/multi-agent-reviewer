@@ -462,6 +462,9 @@ func runHostedStart(args []string) int {
 	}
 	result, err := hosted.Wait(ctx, clients.SFN, arn)
 	fmt.Fprintln(os.Stdout, "review status:", result.Status)
+	if result.Output != "" {
+		fmt.Fprintln(os.Stdout, "review outcome:", result.Output)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

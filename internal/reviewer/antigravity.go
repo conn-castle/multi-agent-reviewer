@@ -41,9 +41,6 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
 		return inv.finish(classified(provider, "runtime", LaunchFailed, "could not project Antigravity home state"))
 	}
-	if err := installAntigravitySecret(runtime.Auth, r.Credential); err != nil {
-		return inv.finish(classified(provider, "runtime", LaunchFailed, "could not project Antigravity subscription state"))
-	}
 	appData := runtime.Auth
 	if nested := filepath.Join(runtime.Auth, "antigravity-cli"); isDir(nested) {
 		appData = nested

@@ -47,41 +47,67 @@ func CredentialRelPaths(provider string) []string {
 
 type invocationRuntime struct {
 	projectedRuntime
-	provider string
-	durable  string
+	provider        string
+	durable         string
+	environmentAuth bool
 }
 
 func openInvocation(provider string, cfg Config) (invocationRuntime, error) {
-	runtime, durable, err := projectCredentialRuntime(provider, cfg)
+	runtime, durable, err := projectCredentialRuntime(provider, cfg, false)
 	if err != nil {
 		return invocationRuntime{}, err
 	}
-	return invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable}, nil
+	return invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable, environmentAuth: provider == Claude && cfg.ClaudeOAuthToken != ""}, nil
 }
 
-func (inv invocationRuntime) persist() error {
+func (inv invocationRuntime) checkAuth() error {
+	if inv.environmentAuth {
+		return nil
+	}
 	if inv.durable == "" || inv.Auth == "" {
 		return classified(inv.provider, "auth-source", LaunchFailed, "subscription auth source is absent")
 	}
-	return PersistCredentials(inv.provider, inv.Auth, inv.durable)
+	// Native writers update the shared store directly. Never copy an invocation's
+	// snapshot back: an unchanged invocation could undo another one's refresh.
+	for _, rel := range CredentialRelPaths(inv.provider) {
+		if inv.provider == Grok {
+			continue
+		}
+		link := filepath.Join(inv.Auth, rel)
+		if strings.ContainsRune(rel, os.PathSeparator) && !isDir(filepath.Dir(link)) {
+			continue
+		}
+		target, err := os.Readlink(link)
+		if err != nil || target != filepath.Join(inv.durable, rel) {
+			return classified(inv.provider, "auth-source", LaunchFailed, "native credential writer replaced the shared credential link; authentication storage requires attention")
+		}
+	}
+	_, err := CredentialDigest(inv.provider, inv.durable)
+	if err != nil {
+		return err
+	}
+	if !HasRequiredCredentials(inv.provider, inv.durable) {
+		return classified(inv.provider, "auth-source", AuthenticationRequired, "shared subscription credentials are missing or empty; run hosted-auth")
+	}
+	return nil
 }
 
 func (inv invocationRuntime) finish(runErr error) error {
-	return CombineRunPersist(runErr, inv.persist())
+	return CombineRunAuthCheck(runErr, inv.checkAuth())
 }
 
-// CombineRunPersist returns runErr, persistErr, or both. Callers must not ignore persist errors.
-func CombineRunPersist(runErr, persistErr error) error {
-	if persistErr == nil {
+// CombineRunAuthCheck preserves both native and shared-storage failures.
+func CombineRunAuthCheck(runErr, authErr error) error {
+	if authErr == nil {
 		return runErr
 	}
 	if runErr == nil {
-		return persistErr
+		return authErr
 	}
-	return errors.Join(runErr, persistErr)
+	return errors.Join(runErr, authErr)
 }
 
-func projectCredentialRuntime(provider string, cfg Config) (projectedRuntime, string, error) {
+func projectCredentialRuntime(provider string, cfg Config, login bool) (projectedRuntime, string, error) {
 	durable, err := cfg.resolvedAuth(provider)
 	if err != nil {
 		return projectedRuntime{}, "", err
@@ -93,16 +119,61 @@ func projectCredentialRuntime(provider string, cfg Config) (projectedRuntime, st
 	home := filepath.Join(root, "home")
 	auth := filepath.Join(root, "auth")
 	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(root, credentialDirMode); err != nil {
+		return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime root could not be created")
+	}
+	if err := applyCredential(root, cfg.Credential); err != nil {
+		return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime root could not be handed off")
+	}
 	for _, dir := range []string{home, auth, work} {
 		if err := resetPrivateDir(dir, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime directory could not be created")
 		}
 	}
-	require := provider == Codex || provider == Grok || (provider == Claude && cfg.ClaudeOAuthToken == "")
-	if err := projectCredentials(provider, durable, auth, require, cfg.Credential); err != nil {
-		return projectedRuntime{}, "", err
+	require := !login && !(provider == Claude && cfg.ClaudeOAuthToken != "")
+	if provider == Antigravity {
+		if err := installAntigravitySecret(durable, cfg.Credential); err != nil {
+			return projectedRuntime{}, "", err
+		}
+	}
+	if !(provider == Claude && cfg.ClaudeOAuthToken != "") {
+		if err := linkCredentials(provider, durable, auth, require, cfg.Credential); err != nil {
+			return projectedRuntime{}, "", err
+		}
 	}
 	return projectedRuntime{Root: root, Home: home, Auth: auth, Work: work}, durable, nil
+}
+
+// linkCredentials keeps the native home private while authentication files are
+// shared. Directory mounts, rather than bind mounts of individual files, allow
+// providers with an explicit auth path to replace credentials atomically.
+func linkCredentials(provider, durable, auth string, require bool, cred *syscall.Credential) error {
+	if require && !HasRequiredCredentials(provider, durable) {
+		return classified(provider, "auth-source", AuthenticationRequired, "subscription authentication is required")
+	}
+	for _, rel := range CredentialRelPaths(provider) {
+		if _, err := confinedCredentialPath(durable, rel); err != nil && !errors.Is(err, errCredentialMissing) {
+			return classified(provider, "auth-source", LaunchFailed, credentialMessage(err, "shared credentials could not be accessed"))
+		}
+		if provider == Grok {
+			continue
+		} // GROK_AUTH_PATH points directly into the shared directory.
+		// Antigravity may use a nested home. Do not create a second native
+		// profile merely because the adapter understands both credential paths.
+		if strings.ContainsRune(rel, os.PathSeparator) && !isDir(filepath.Dir(filepath.Join(durable, rel))) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(auth, rel)), credentialDirMode); err != nil {
+			return classified(provider, "runtime", LaunchFailed, "private auth directory could not be created")
+		}
+		if err := applyCredential(filepath.Dir(filepath.Join(auth, rel)), cred); err != nil {
+			return classified(provider, "runtime", LaunchFailed, "private auth directory could not be handed off")
+		}
+		if err := os.Symlink(filepath.Join(durable, rel), filepath.Join(auth, rel)); err != nil {
+			return classified(provider, "runtime", LaunchFailed, "shared credential link could not be created")
+		}
+	}
+	return nil
 }
 
 func resetPrivateDir(path string, cred *syscall.Credential) error {
@@ -146,36 +217,6 @@ func projectCredentials(provider, src, dst string, require bool, cred *syscall.C
 	}
 	if require && len(CredentialRelPaths(provider)) > 0 && !found {
 		return classified(provider, "auth-source", AuthenticationRequired, "subscription authentication is required")
-	}
-	return nil
-}
-
-// PersistCredentials writes refreshed credential files from runtimeAuth into durable.
-func PersistCredentials(provider, runtimeAuth, durable string) error {
-	if durable == "" || runtimeAuth == "" {
-		return classified(provider, "auth-source", LaunchFailed, "subscription auth source is absent")
-	}
-	if err := requireRealDir(runtimeAuth); err != nil {
-		return classified(provider, "auth-source", LaunchFailed, persistMessage(err))
-	}
-	if err := requireRealDir(durable); err != nil {
-		return classified(provider, "auth-source", LaunchFailed, persistMessage(err))
-	}
-	found := false
-	for _, rel := range CredentialRelPaths(provider) {
-		copied, err := persistCredentialFile(provider, runtimeAuth, durable, rel)
-		if err != nil {
-			return err
-		}
-		if copied {
-			found = true
-		}
-	}
-	if len(CredentialRelPaths(provider)) > 0 && !found {
-		if provider == Claude {
-			return nil
-		}
-		return classified(provider, "auth-source", LaunchFailed, "refreshed credentials are absent")
 	}
 	return nil
 }
@@ -226,30 +267,6 @@ func projectCredentialFile(provider, src, dst, rel string, cred *syscall.Credent
 	}
 	zero(body)
 	return true, nil
-}
-
-func persistCredentialFile(provider, runtimeAuth, durable, rel string) (bool, error) {
-	_, err := confinedCredentialPath(runtimeAuth, rel)
-	if errors.Is(err, errCredentialMissing) {
-		return false, nil
-	}
-	if err != nil {
-		return false, classified(provider, "auth-source", LaunchFailed, persistMessage(err))
-	}
-	body, err := readConfinedCredential(runtimeAuth, rel)
-	if err != nil {
-		return false, classified(provider, "auth-source", LaunchFailed, persistMessage(err))
-	}
-	if err := writeConfinedFile(durable, rel, body, nil); err != nil {
-		zero(body)
-		return false, classified(provider, "auth-source", LaunchFailed, "refreshed credentials could not be persisted")
-	}
-	zero(body)
-	return true, nil
-}
-
-func persistMessage(err error) string {
-	return credentialMessage(err, "refreshed credentials could not be persisted")
 }
 
 func credentialMessage(err error, fallback string) string {

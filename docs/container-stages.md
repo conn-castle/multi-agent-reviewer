@@ -43,24 +43,27 @@ to its own native child; trusted orchestration credentials do not. This does
 not require an Agent Layer installation in the images. Do not run the native
 `review`/`normalize` entrypoints directly on an unsandboxed development host.
 
-Hosted review, normalize, and auth tasks mount durable credentials at
-`/var/lib/mar/auth` behind a root-only parent. The native child cannot traverse
-that parent. The stage host projects only required credential files into a
-fresh task-local home and points `CODEX_HOME` / `GROK_HOME` /
-`JETSKI_APP_DATA_DIR` at that home, never at the durable store. After the native
-process exits, refreshed credentials are written back with atomic replacement.
-Credential-save failures are errors, not successful completion. An uncatchable
-task termination before write-back can lose a refreshed credential and require
-a new login; atomic replacement protects the stored file from a partial write,
-not from that interruption window.
-Local `demo-native` and `review-pr` use the same credential-only projection and
-do not bind-mount developer homes. Antigravity may also receive the host's
+Hosted review, normalize, and auth tasks mount shared provider credentials at
+`/var/lib/mar/auth`. The root-owned parent permits traversal by the native child.
+`CODEX_HOME`, `GROK_HOME`, and `JETSKI_APP_DATA_DIR` remain private: credential
+links (or Grok's separate `GROK_AUTH_PATH`) point at shared files without sharing
+sessions, caches, or memories. Native credential updates go directly to the
+shared store. There is no exit-time copy-back. Native failures, invalid or
+missing credentials, and detached credential links are explicit failures.
+Shared storage is not a guarantee against native refresh races.
+
+Local `demo-native` and `review-pr` mount `.mar-auth/<provider>/`, importing only
+credentials from the old workspace directory on first use. They do not mount
+developer homes or copy credentials back to them. Antigravity may also receive the host's
 already-authorized Secret Service token as a read-only `/antigravity-secret`
 file. Hosted Claude uses a subscription setup token supplied through
-`CLAUDE_CODE_OAUTH_TOKEN`. Local Claude projects only `.credentials.json`.
+`CLAUDE_CODE_OAUTH_TOKEN`. Local Claude links only `.credentials.json`.
 `cloud-stage auth` and `hosted-auth` run native
 login; they also use a fresh home and persist only credentials. Fixture tasks
 do not mount EFS or receive provider secrets.
+
+See [Persistent provider authentication](architecture.md#persistent-provider-authentication)
+for the accepted native-concurrency risk and the shared-store contract.
 
 ## Requests and results
 
@@ -89,14 +92,18 @@ low-cost local development defaults. Fixture normalize Canonicalizes a
 synthetic `normalized-review.v3` document instead of invoking a model.
 
 Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review
-request and AWS credentials already in the shell environment:
+request and AWS credentials already in the shell environment. `MAR_STAGE_AUTH_DIR`
+must identify a dedicated credential-only directory accessible and writable by
+UID/GID 65532, matching the hosted EFS access-point identity. Do not mount a
+developer home. For ordinary local development use `review-pr`, whose containers
+run as the host user against `.mar-auth/` instead.
 
 ```bash
 docker run --rm --read-only --security-opt no-new-privileges \
   --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
   --cap-add SETUID --cap-add SETGID \
   --tmpfs /work:rw,exec,mode=755 --tmpfs /tmp:rw,exec,mode=1777 \
-  --mount "type=bind,src=$PWD/.codex,dst=/var/lib/mar/auth" \
+  --mount "type=bind,src=$MAR_STAGE_AUTH_DIR,dst=/var/lib/mar/auth" \
   --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY --env AWS_SESSION_TOKEN \
   --env AWS_REGION --env MAR_CLOUD_REQUEST \
   multi-agent-reviewer-codex:pr2 cloud-stage review
@@ -104,8 +111,11 @@ docker run --rm --read-only --security-opt no-new-privileges \
 
 Once a valid stage command starts, stdout contains one JSON outcome. `recorded`
 means the stage committed its result, not necessarily that the model succeeded;
-check `classification`. `noop` means all selected reviews failed, so there is
-nothing to normalize. Infrastructure/uncommitted-handoff failures exit nonzero.
+check `classification`. Normalization's `noop` means all selected reviews failed,
+so there is nothing to normalize. Preparation's `noop` with `duplicate_head`
+means another run already claimed that PR head. Preparation also writes
+`runs/<run_id>/preparation.json`; the hosted workflow reads its decision before
+launching any reviewers. Infrastructure/uncommitted-handoff failures exit nonzero.
 Invalid CLI usage also exits nonzero. Errors are written to stderr without
 native output or credentials. Preparation and native work have a 30-minute
 deadline; finalization uses its existing shorter deadline.

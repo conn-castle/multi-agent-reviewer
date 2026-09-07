@@ -182,10 +182,10 @@ func TestPrepareNativeRuntimeHandsOffNestedAdapterDirectories(t *testing.T) {
 	}
 }
 
-func TestStageReviewerConfigRejectsChildAccessibleDurableAuth(t *testing.T) {
+func TestStageReviewerConfigRejectsInaccessibleSharedAuth(t *testing.T) {
 	root := t.TempDir()
 	parent := filepath.Join(root, "open")
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	mount := filepath.Join(parent, "auth")
@@ -197,7 +197,7 @@ func TestStageReviewerConfigRejectsChildAccessibleDurableAuth(t *testing.T) {
 	t.Cleanup(func() { durableAuthMount = prev })
 	_, err := StageReviewerConfig(reviewer.Codex)
 	if err == nil {
-		t.Fatal("child-accessible durable auth was accepted")
+		t.Fatal("inaccessible shared auth was accepted")
 	}
 }
 
@@ -229,7 +229,7 @@ func TestStageReviewerConfigUsesIsolatedDurableAuthWithoutConsumingIt(t *testing
 	}
 	root := t.TempDir()
 	parent := filepath.Join(root, "mar")
-	if err := os.MkdirAll(parent, 0o700); err != nil {
+	if err := os.MkdirAll(parent, 0o711); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chown(parent, 0, 0); err != nil {

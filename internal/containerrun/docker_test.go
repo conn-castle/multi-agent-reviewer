@@ -27,7 +27,7 @@ func TestProjectJobAuthExcludesDeveloperHomeContamination(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(durable, "history.jsonl"), []byte("prior-session"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	projected, persist, err := projectJobAuth(reviewer.Codex, durable)
+	projected, err := sharedJobAuth(reviewer.Codex, durable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,10 +40,11 @@ func TestProjectJobAuthExcludesDeveloperHomeContamination(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(projected, "auth.json"), []byte(`{"auth_mode":"chatgpt","last_refresh":"new"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := persist(); err != nil {
-		t.Fatal(err)
+	again, err := sharedJobAuth(reviewer.Codex, durable)
+	if err != nil || again != projected {
+		t.Fatalf("shared store not reused: %q %v", again, err)
 	}
-	body, err := os.ReadFile(filepath.Join(durable, "auth.json"))
+	body, err := os.ReadFile(filepath.Join(again, "auth.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +68,7 @@ func TestProjectJobAuthProjectsClaudeCredentialsOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(durable, "history.jsonl"), []byte("prior-session"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	projected, persist, err := projectJobAuth(reviewer.Claude, durable)
+	projected, err := sharedJobAuth(reviewer.Claude, durable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,8 +81,29 @@ func TestProjectJobAuthProjectsClaudeCredentialsOnly(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(projected, ".credentials.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err := persist(); err != nil {
+}
+
+func TestSharedJobAuthRejectsEmptyExistingStore(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, ".mar-auth", reviewer.Codex)
+	if err := os.MkdirAll(shared, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	_, err := sharedJobAuth(reviewer.Codex, shared)
+	if reviewer.Classify(err) != reviewer.AuthenticationRequired {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestSharedJobAuthAllowsEmptyExistingAntigravityStore(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, ".mar-auth", reviewer.Antigravity)
+	if err := os.MkdirAll(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sharedJobAuth(reviewer.Antigravity, shared)
+	if err != nil || got != shared {
+		t.Fatalf("got=%q err=%v", got, err)
 	}
 }
 
@@ -325,6 +347,10 @@ func TestContainerAbsentDistinguishesExplicitNotFound(t *testing.T) {
 }
 
 func TestRunReturnsWhenDockerBlocks(t *testing.T) {
+	auth := t.TempDir()
+	if err := os.WriteFile(filepath.Join(auth, "auth.json"), []byte(`{"auth_mode":"test"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", blockingDockerDir(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
@@ -332,6 +358,7 @@ func TestRunReturnsWhenDockerBlocks(t *testing.T) {
 	_, err := Run(ctx, Job{
 		Provider: reviewer.Codex,
 		Name:     "mar-native-test-block",
+		Auth:     auth,
 	})
 	if elapsed := time.Since(started); elapsed > 8*time.Second {
 		t.Fatalf("Run blocked for %s", elapsed)

@@ -316,7 +316,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, err)
 	}
 
-	auth := filepath.Join(opts.RepoRoot, containerrun.AuthDir(provider))
+	auth := containerrun.AuthPath(opts.RepoRoot, provider)
 	if provider == reviewer.Antigravity {
 		if _, err := os.Stat(auth); err != nil {
 			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))

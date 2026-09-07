@@ -57,14 +57,14 @@ func (f *fakeSFN) DescribeExecution(context.Context, *sfn.DescribeExecutionInput
 	return &sfn.DescribeExecutionOutput{Status: status}, nil
 }
 
-func TestStartRejectsOverlappingExecutions(t *testing.T) {
+func TestStartAllowsOverlappingExecutions(t *testing.T) {
 	sfnAPI := &fakeSFN{running: 1}
 	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket"}, Clients{SFN: sfnAPI}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
-	if err == nil || !strings.Contains(err.Error(), "already running") {
+	if err != nil {
 		t.Fatalf("overlap error=%v", err)
 	}
-	if sfnAPI.started != 0 {
-		t.Fatal("overlapping execution was started")
+	if sfnAPI.started != 1 {
+		t.Fatal("parallel execution was not started")
 	}
 }
 

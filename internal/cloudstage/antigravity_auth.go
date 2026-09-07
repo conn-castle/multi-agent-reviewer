@@ -34,13 +34,12 @@ type authResponse struct {
 	err   error
 }
 
-func runAntigravityAuth(ctx context.Context, path string, env []string, handoff *authhandoff.Handoff, authRoot, workDir string) error {
+func runAntigravityAuth(ctx context.Context, path string, env []string, handoff *authhandoff.Handoff, authRoot, credentialRoot, workDir string) error {
 	geminiHome := filepath.Join(workDir, ".gemini")
-	_ = os.RemoveAll(geminiHome)
 	if err := os.Symlink(authRoot, geminiHome); err != nil {
 		return reviewerClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "could not project Antigravity home state")
 	}
-	return runAntigravityAuthProcess(ctx, path, env, handoff, NativeCredential(), authRoot, workDir)
+	return runAntigravityAuthProcess(ctx, path, env, handoff, NativeCredential(), credentialRoot, workDir)
 }
 
 func runAntigravityAuthProcess(ctx context.Context, path string, env []string, handoff *authhandoff.Handoff, credential *syscall.Credential, authRoot, workDir string) error {

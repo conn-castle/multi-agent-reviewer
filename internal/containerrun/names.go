@@ -1,6 +1,11 @@
 package containerrun
 
-import "github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+import (
+	"os"
+	"path/filepath"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
 
 // Selection is one confirmed native model/reasoning pair.
 type Selection struct {
@@ -30,6 +35,16 @@ func AuthDir(provider string) string {
 	default:
 		return ""
 	}
+}
+
+// AuthPath prefers the canonical product store once it exists. The legacy
+// workspace directory is only an initial import source, never a refresh sink.
+func AuthPath(repoRoot, provider string) string {
+	shared := filepath.Join(repoRoot, ".mar-auth", provider)
+	if _, err := os.Lstat(shared); !os.IsNotExist(err) {
+		return shared
+	}
+	return filepath.Join(repoRoot, AuthDir(provider))
 }
 
 // ImageName is the local image tag for a provider.

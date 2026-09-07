@@ -91,7 +91,11 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 			return ctx.Err()
 		}
 		if isPreconditionFailure(err) {
-			return fmt.Errorf("S3 object %s already exists", key)
+			return fmt.Errorf("S3 object %s already exists: %w", key, ErrAlreadyExists)
+		}
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "ConditionalRequestConflict" {
+			return fmt.Errorf("S3 object %s: %w", key, ErrConditionalConflict)
 		}
 		return fmt.Errorf("S3 upload of %s failed", key)
 	}

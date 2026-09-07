@@ -18,7 +18,7 @@ import (
 )
 
 func requireCodexAuth(repoRoot string) error {
-	auth := filepath.Join(repoRoot, containerrun.AuthDir(reviewer.Codex))
+	auth := containerrun.AuthPath(repoRoot, reviewer.Codex)
 	if !reviewer.HasRequiredCredentials(reviewer.Codex, auth) {
 		return reviewerClass(reviewer.Codex, reviewer.AuthenticationRequired, "auth-source", "normalizer subscription auth source is absent")
 	}
@@ -136,7 +136,7 @@ func executeNormalization(ctx context.Context, env Env, repoRoot, runDir string,
 	adapter := dockerNormalizer{
 		run:   env.RunNormalize,
 		runID: work.RunID,
-		auth:  filepath.Join(repoRoot, containerrun.AuthDir(reviewer.Codex)),
+		auth:  containerrun.AuthPath(repoRoot, reviewer.Codex),
 	}
 	piped, pipeErr := normalize.RunPipeline(ctx, &adapter, normalize.PipelineWork{
 		Model:      work.Model,

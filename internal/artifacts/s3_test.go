@@ -99,6 +99,20 @@ func TestPutImmutableCollisionIsExplicit(t *testing.T) {
 	}
 }
 
+type conflictClient struct{ *memoryS3 }
+
+func (conflictClient) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	return nil, &smithy.GenericAPIError{Code: "ConditionalRequestConflict", Message: "sensitive-detail-must-not-escape"}
+}
+func TestConditionalConflictHasSecretSafeTypedError(t *testing.T) {
+	body := []byte("claim")
+	size, sum := HashBytes(body)
+	err := (&S3{Client: conflictClient{}}).PutImmutable(context.Background(), "mar-dev-bucket", "review-heads/42/79/head.json", bytes.NewReader(body), size, sum, "application/json")
+	if !errors.Is(err, ErrConditionalConflict) || strings.Contains(err.Error(), "sensitive-detail") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
 	body := []byte("snapshot")
 	_, hexSum := HashBytes(body)

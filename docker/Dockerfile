@@ -9,6 +9,11 @@ COPY go.mod go.sum ./
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /out/reviewer ./cmd/reviewer
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/bootstrap ./cmd/webhook
+
+FROM public.ecr.aws/lambda/provided:al2023 AS webhook
+COPY --from=build --chmod=0555 /out/bootstrap /var/runtime/bootstrap
+CMD ["bootstrap"]
 
 FROM --platform=linux/amd64 debian:trixie-slim AS runtime-base
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
@@ -18,7 +23,7 @@ RUN apt-get update \
  && groupadd --gid 65532 review \
  && useradd --uid 65532 --gid 65532 --home-dir /runtime/home --shell /usr/sbin/nologin review \
  && install -d -m 0755 /opt/providers /runtime /checkout /context /input /output /work /opt/mar \
- && install -d -m 0700 /var/lib/mar \
+ && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 COPY schemas /opt/mar/schemas
