@@ -1,0 +1,80 @@
+name: Private release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+  packages: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infrastructure/package-lock.json
+      - name: Validate and test
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+          go test ./...
+          npm ci --prefix infrastructure
+          npm run lint --prefix infrastructure
+          npm run build --prefix infrastructure
+          npm test --prefix infrastructure -- --runInBand
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Publish images and package binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Old-project packages occupy the original repository-name namespace.
+          # Never push to an existing public package during private development.
+          export IMAGE_NAMESPACE="${GITHUB_REPOSITORY,,}-release"
+          node --input-type=module <<'JS'
+          import { spawnSync } from 'node:child_process';
+          const [owner, repo] = process.env.IMAGE_NAMESPACE.split('/');
+          for (const target of ['trusted','codex','claude','antigravity','grok','webhook','review-status']) {
+            const result = spawnSync('gh', ['api', `/orgs/${owner}/packages/container/${encodeURIComponent(`${repo}/${target}`)}`], {encoding:'utf8'});
+            const pkg = JSON.parse(result.stdout);
+            if (result.status === 0 ? pkg.visibility !== 'private' : pkg.status !== '404') {
+              throw new Error(`Cannot confirm private package destination for ${target}: ${result.stderr}`);
+            }
+          }
+          JS
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir -p .agent-layer/tmp/release-images
+          for target in trusted codex claude antigravity grok webhook review-status; do
+            image="ghcr.io/$IMAGE_NAMESPACE/$target:$TAG"
+            docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+              --target "$target" --file docker/Dockerfile --tag "$image" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --metadata-file ".agent-layer/tmp/release-images/$target.json" --push .
+          done
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const targets = ['trusted','codex','claude','antigravity','grok','webhook','review-status'];
+          const images = Object.fromEntries(targets.map(target => {
+            const metadata = JSON.parse(fs.readFileSync(`.agent-layer/tmp/release-images/${target}.json`));
+            return [target, `ghcr.io/${process.env.IMAGE_NAMESPACE}/${target}@${metadata['containerimage.digest']}`];
+          }));
+          fs.writeFileSync('.agent-layer/tmp/release-images/images.json', JSON.stringify(images));
+          JS
+          node scripts/package-release.mjs --version "$TAG" --images .agent-layer/tmp/release-images/images.json --out .agent-layer/tmp/release
+      - name: Create draft release for human approval
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes \
+            .agent-layer/tmp/release/mar_*.tar.gz \
+            .agent-layer/tmp/release/checksums.txt .agent-layer/tmp/release/release.json

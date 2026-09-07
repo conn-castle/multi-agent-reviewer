@@ -1,0 +1,92 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+)
+
+func main() {
+	cfg, err := config.LoadDefaultConfig(context.Background())
+	if err != nil {
+		log.Fatal("AWS reporting configuration could not be loaded")
+	}
+	appID, err := strconv.ParseInt(os.Getenv("MAR_GITHUB_APP_ID"), 10, 64)
+	if err != nil || appID <= 0 {
+		log.Fatal("GitHub App ID is invalid")
+	}
+	installation, err := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
+	if err != nil || installation <= 0 {
+		log.Fatal("GitHub installation ID is invalid")
+	}
+	objects, parameters := s3.NewFromConfig(cfg), ssm.NewFromConfig(cfg)
+	bucket := os.Getenv("MAR_BUCKET")
+	reporter := reviewstatus.Reporter{
+		SFN: sfn.NewFromConfig(cfg), ExecutionPrefix: os.Getenv("MAR_EXECUTION_PREFIX"), Bucket: bucket,
+		Read: func(ctx context.Context, key string) ([]byte, error) {
+			out, err := objects.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+			if err != nil {
+				var api smithy.APIError
+				if errors.As(err, &api) && api.ErrorCode() == "NoSuchKey" {
+					return nil, nil
+				}
+				return nil, fmt.Errorf("reporting artifact %s could not be read; check S3 access and connectivity", key)
+			}
+			defer out.Body.Close()
+			raw, err := io.ReadAll(io.LimitReader(out.Body, (1<<20)+1))
+			if err != nil || len(raw) > 1<<20 {
+				return nil, fmt.Errorf("reporting artifact %s is unreadable or oversized", key)
+			}
+			return raw, nil
+		},
+		GitHub: func(ctx context.Context, repository string) (reviewstatus.GitHub, error) {
+			owner, name, err := prepare.ParseRepository(repository)
+			if err != nil {
+				return reviewstatus.GitHub{}, err
+			}
+			key, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(os.Getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")), WithDecryption: aws.Bool(true)})
+			if err != nil || key.Parameter == nil || key.Parameter.Value == nil {
+				return reviewstatus.GitHub{}, fmt.Errorf("reporting GitHub App private key could not be read; check SSM permissions")
+			}
+			client := githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: appID, InstallationID: installation}}
+			token, err := client.MintReporting(ctx, name, *key.Parameter.Value)
+			return reviewstatus.GitHub{Token: token, AppID: appID}, err
+		},
+	}
+	lambda.Start(func(ctx context.Context, event reviewstatus.Event) error {
+		var err error
+		for attempt := 1; attempt <= 3; attempt++ {
+			err = reporter.Report(ctx, event)
+			if err == nil {
+				return nil
+			}
+			log.Printf("ERROR review_status_update_failed execution=%s event_execution=%s attempt=%d error=%v", event.ExecutionARN, event.Detail.ExecutionARN, attempt, err)
+			if attempt < 3 {
+				timer := time.NewTimer(time.Duration(attempt) * time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return fmt.Errorf("GitHub reporting deadline exceeded")
+				case <-timer.C:
+				}
+			}
+		}
+		return err
+	})
+}

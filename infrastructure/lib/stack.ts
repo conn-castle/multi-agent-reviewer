@@ -1,7 +1,5 @@
-import * as path from "path";
 import * as cdk from "aws-cdk-lib";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
-import * as ecr_assets from "aws-cdk-lib/aws-ecr-assets";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as efs from "aws-cdk-lib/aws-efs";
 import * as ecr from "aws-cdk-lib/aws-ecr";
@@ -13,6 +11,8 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
+import * as events from "aws-cdk-lib/aws-events";
+import * as targets from "aws-cdk-lib/aws-events-targets";
 import { Construct } from "constructs";
 
 export const DROPPED_CAPABILITIES = [
@@ -40,7 +40,20 @@ export interface ReviewerStackProps extends cdk.StackProps {
   githubInstallationId: number;
   githubPrivateKeyParameterName: string;
   artifactBucketName: string;
+  imageRepositoryName: string;
+  imageDigests: Record<ImageTarget, string>;
 }
+
+export const IMAGE_TARGETS = [
+  "trusted",
+  "codex",
+  "claude",
+  "antigravity",
+  "grok",
+  "webhook",
+  "review-status",
+] as const;
+export type ImageTarget = (typeof IMAGE_TARGETS)[number];
 
 interface StageTask {
   definition: ecs.FargateTaskDefinition;
@@ -48,6 +61,7 @@ interface StageTask {
 }
 
 function requirePositiveInteger(name: string, value: number): number {
+  if (cdk.Token.isUnresolved(value)) return value;
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`${name} must be a positive integer`);
   }
@@ -107,6 +121,14 @@ export class ReviewerStack extends cdk.Stack {
       policyDocument: {
         Version: "2012-10-17",
         Statement: [
+          {
+            Sid: "DenyInsecureTransport",
+            Effect: "Deny",
+            Principal: "*",
+            Action: "s3:*",
+            Resource: [bucket.bucketArn, bucket.arnForObjects("*")],
+            Condition: { Bool: { "aws:SecureTransport": "false" } },
+          },
           {
             Sid: "DenyArtifactDeletion",
             Effect: "Deny",
@@ -179,23 +201,38 @@ export class ReviewerStack extends cdk.Stack {
       },
     );
 
-    const repoRoot = path.join(__dirname, "..", "..");
-    const trustedImage = containerImage(
+    const repository = ecr.Repository.fromRepositoryName(
       this,
-      "TrustedImage",
-      repoRoot,
-      "trusted",
+      "ReleaseImages",
+      props.imageRepositoryName,
     );
+    for (const target of IMAGE_TARGETS) {
+      const digest = props.imageDigests[target];
+      if (
+        !cdk.Token.isUnresolved(digest) &&
+        !/^sha256:[a-f0-9]{64}$/.test(digest ?? "")
+      ) {
+        throw new Error(`invalid image digest for ${target}`);
+      }
+    }
+    // CDK's tag-or-digest helper treats unresolved parameters as tags. Bind the
+    // digest URI explicitly, retaining the task execution role's pull grant.
+    const image = (target: ImageTarget): ecs.ContainerImage => ({
+      bind: (_scope, container) => {
+        repository.grantPull(container.taskDefinition.obtainExecutionRole());
+        return {
+          imageName: repository.repositoryUriForDigest(
+            props.imageDigests[target],
+          ),
+        };
+      },
+    });
+    const trustedImage = image("trusted");
     const providerImages = {
-      codex: containerImage(this, "CodexImage", repoRoot, "codex"),
-      claude: containerImage(this, "ClaudeImage", repoRoot, "claude"),
-      antigravity: containerImage(
-        this,
-        "AntigravityImage",
-        repoRoot,
-        "antigravity",
-      ),
-      grok: containerImage(this, "GrokImage", repoRoot, "grok"),
+      codex: image("codex"),
+      claude: image("claude"),
+      antigravity: image("antigravity"),
+      grok: image("grok"),
     };
 
     const prepareTask = trustedStage(this, "PrepareTask", {
@@ -356,6 +393,50 @@ export class ReviewerStack extends cdk.Stack {
         },
       );
     }
+    const reportingCode = lambda.DockerImageCode.fromEcr(repository, {
+      tagOrDigest: props.imageDigests["review-status"],
+    });
+    const reporting = new lambda.DockerImageFunction(this, "ReviewStatus", {
+      code: reportingCode,
+      architecture: lambda.Architecture.X86_64,
+      memorySize: 256,
+      timeout: cdk.Duration.seconds(90),
+      // Serialize only brief status writes, never native reviews. Each invocation
+      // reloads canonical state so delayed events cannot overwrite newer status.
+      reservedConcurrentExecutions: 1,
+      retryAttempts: 2,
+      environment: {
+        MAR_EXECUTION_PREFIX: `arn:${this.partition}:states:${this.region}:${this.account}:execution:`,
+        MAR_BUCKET: bucket.bucketName,
+        MAR_GITHUB_APP_ID: String(props.githubAppId),
+        MAR_GITHUB_INSTALLATION_ID: String(props.githubInstallationId),
+        MAR_GITHUB_PRIVATE_KEY_PARAMETER: props.githubPrivateKeyParameterName,
+      },
+      logGroup: new logs.LogGroup(this, "ReviewStatusLogs", {
+        retention: logs.RetentionDays.ONE_WEEK,
+      }),
+    });
+    // Explicit digest URI also handles unresolved release parameters for Lambda.
+    (reporting.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests["review-status"]),
+    );
+    githubKey.grantRead(reporting);
+    grantReadOnly(bucket, reporting.role!, [
+      "runs/*/head.json",
+      "runs/*/preparation.json",
+      "runs/*/run-manifest.json",
+      "runs/*/providers/*/review/*/manifest.json",
+      "runs/*/normalization/*/manifest.json",
+    ]);
+    // S3 needs ListBucket to distinguish an absent completion marker (404)
+    // from denied access (403). Never list or read native review bodies.
+    reporting.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:ListBucket"],
+        resources: [bucket.bucketArn],
+      }),
+    );
     const reviewMachine = stateMachine(this, "ReviewMachine", {
       vpc,
       cluster,
@@ -368,6 +449,41 @@ export class ReviewerStack extends cdk.Stack {
       finalizerSg,
       fixture: false,
       bucket,
+      reporting,
+    });
+    // Separate policy avoids a CloudFormation dependency cycle between the
+    // function and the workflow that invokes it.
+    new iam.Policy(this, "ReviewStatusExecutionRead", {
+      roles: [reporting.role!],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ["states:DescribeExecution", "states:GetExecutionHistory"],
+          resources: [
+            this.formatArn({
+              service: "states",
+              resource: "execution",
+              resourceName: `${reviewMachine.stateMachineName}:*`,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ],
+        }),
+      ],
+    });
+    new events.Rule(this, "ReviewStatusTerminal", {
+      eventPattern: {
+        source: ["aws.states"],
+        detailType: ["Step Functions Execution Status Change"],
+        detail: {
+          stateMachineArn: [reviewMachine.stateMachineArn],
+          status: ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"],
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(reporting, {
+          retryAttempts: 3,
+          maxEventAge: cdk.Duration.hours(1),
+        }),
+      ],
     });
     const fixtureMachine = stateMachine(this, "FixtureMachine", {
       vpc,
@@ -392,20 +508,9 @@ export class ReviewerStack extends cdk.Stack {
           parameterName: webhookSecretName,
         },
       );
-    const webhookCode =
-      process.env.MAR_CDK_SKIP_IMAGE_BUILD === "1"
-        ? lambda.DockerImageCode.fromEcr(
-            ecr.Repository.fromRepositoryName(
-              this,
-              "TestWebhookRepository",
-              "test-webhook",
-            ),
-          )
-        : lambda.DockerImageCode.fromImageAsset(repoRoot, {
-            file: "docker/Dockerfile",
-            target: "webhook",
-            platform: ecr_assets.Platform.LINUX_AMD64,
-          });
+    const webhookCode = lambda.DockerImageCode.fromEcr(repository, {
+      tagOrDigest: props.imageDigests.webhook,
+    });
     const webhook = new lambda.DockerImageFunction(this, "Webhook", {
       code: webhookCode,
       architecture: lambda.Architecture.X86_64,
@@ -421,12 +526,41 @@ export class ReviewerStack extends cdk.Stack {
         retention: logs.RetentionDays.ONE_WEEK,
       }),
     });
+    (webhook.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests.webhook),
+    );
     webhookSecret.grantRead(webhook);
     reviewMachine.grantStartExecution(webhook);
     const webhookUrl = webhook.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
     });
-    new cdk.CfnOutput(this, "WebhookUrl", { value: webhookUrl.url });
+    const connected =
+      cdk.Token.isUnresolved(props.githubAppId) ||
+      cdk.Token.isUnresolved(props.githubInstallationId)
+        ? new cdk.CfnCondition(this, "GitHubConnected", {
+            expression: cdk.Fn.conditionAnd(
+              cdk.Fn.conditionNot(cdk.Fn.conditionEquals(props.githubAppId, 0)),
+              cdk.Fn.conditionNot(
+                cdk.Fn.conditionEquals(props.githubInstallationId, 0),
+              ),
+            ),
+          })
+        : undefined;
+    // Installation precedes onboarding. Do not expose a public endpoint until
+    // an operator supplies the GitHub connection parameters.
+    for (const node of webhook.node.findAll()) {
+      if (
+        node instanceof lambda.CfnUrl ||
+        node instanceof lambda.CfnPermission
+      ) {
+        node.cfnOptions.condition = connected;
+      }
+    }
+    new cdk.CfnOutput(this, "WebhookUrl", {
+      value: webhookUrl.url,
+      condition: connected,
+    });
 
     const outputs = {
       stateMachineArn: reviewMachine.stateMachineArn,
@@ -487,32 +621,6 @@ function accessPoint(
     posixUser: { uid: "65532", gid: "65532" },
     createAcl: { ownerUid: "65532", ownerGid: "65532", permissions: "0700" },
   });
-}
-
-function containerImage(
-  scope: Construct,
-  id: string,
-  repoRoot: string,
-  target: string,
-): ecs.ContainerImage {
-  if (process.env.MAR_CDK_SKIP_IMAGE_BUILD === "1") {
-    if (!process.env.JEST_WORKER_ID) {
-      throw new Error(
-        "MAR_CDK_SKIP_IMAGE_BUILD is only supported in Jest tests",
-      );
-    }
-    return ecs.ContainerImage.fromRegistry(
-      `multi-agent-reviewer-${target}:test`,
-    );
-  }
-  return ecs.ContainerImage.fromDockerImageAsset(
-    new ecr_assets.DockerImageAsset(scope, id, {
-      directory: repoRoot,
-      file: "docker/Dockerfile",
-      target,
-      platform: ecr_assets.Platform.LINUX_AMD64,
-    }),
-  );
 }
 
 function capitalize(value: string): string {
@@ -785,6 +893,7 @@ function grantReadOnly(
 }
 
 interface MachineOpts {
+  reporting?: lambda.IFunction;
   bucket: s3.IBucket;
   vpc: ec2.Vpc;
   cluster: ecs.Cluster;
@@ -838,6 +947,7 @@ function stateMachine(
   );
 
   const definition = reviewDefinition(scope, id, opts);
+  if (opts.reporting) opts.reporting.grantInvoke(role);
   if (!opts.fixture) {
     role.addToPrincipalPolicy(
       new iam.PolicyStatement({
@@ -909,10 +1019,29 @@ function reviewDefinition(
     outputs: '{% "succeeded" %}',
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
-  finalize.addCatch(failed, preserve);
-  finalize.next(succeeded);
-  normalize.addCatch(finalize, preserve);
-  normalize.next(finalize);
+  const reportFailure = reportThen(
+    scope,
+    `${id}ReportFailure`,
+    opts.reporting,
+    failed,
+    true,
+  );
+  const reportComplete = reportThen(
+    scope,
+    `${id}ReportComplete`,
+    opts.reporting,
+    succeeded,
+  );
+  const reportNormalized = reportThen(
+    scope,
+    `${id}ReportNormalized`,
+    opts.reporting,
+    finalize,
+  );
+  finalize.addCatch(reportFailure, preserve);
+  finalize.next(reportComplete);
+  normalize.addCatch(reportNormalized, preserve);
+  normalize.next(reportNormalized);
   map.next(normalize);
   if (opts.fixture) {
     return prepare.next(map);
@@ -949,7 +1078,7 @@ function reviewDefinition(
     sfn.Condition.jsonata(
       `{% $states.input.preparation.duplicate_head = false %}`,
     ),
-    map,
+    reportThen(scope, `${id}ReportPrepared`, opts.reporting, map),
   );
   decision.when(
     sfn.Condition.jsonata(
@@ -962,6 +1091,8 @@ function reviewDefinition(
       error: "invalid_preparation_result",
     }),
   );
+  prepare.addCatch(reportFailure, preserve);
+  prepared.addCatch(reportFailure, preserve);
   return prepare.next(prepared).next(decision);
 }
 
@@ -991,6 +1122,12 @@ function branch(
     queryLanguage: sfn.QueryLanguage.JSONATA,
     outputs: "{% $states.input %}",
   });
+  const reported = reportThen(
+    scope,
+    `${id}ReportProvider`,
+    opts.reporting,
+    done,
+  );
   const reviewChoice = new sfn.Choice(scope, `${id}ReviewChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
@@ -1005,8 +1142,8 @@ function branch(
       45 * 60,
       false,
     );
-    review.addCatch(done, preserve);
-    review.next(done);
+    review.addCatch(reported, preserve);
+    review.next(reported);
     reviewChoice.when(
       sfn.Condition.jsonata(`{% $states.input.provider = '${provider}' %}`),
       review,
@@ -1017,6 +1154,52 @@ function branch(
     outputs: "{% $states.input %}",
   });
   return reviewChoice.otherwise(otherwise);
+}
+
+function reportThen(
+  scope: Construct,
+  id: string,
+  fn: lambda.IFunction | undefined,
+  next: sfn.IChainable,
+  failed = false,
+): sfn.IChainable {
+  if (!fn) return next;
+  const report = new sfn.CustomState(scope, id, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: {
+        FunctionName: fn.functionArn,
+        Payload: {
+          execution_arn: "{% $states.context.Execution.Id %}",
+          failed,
+        },
+      },
+      Output: "{% $states.input %}",
+      TimeoutSeconds: 100,
+      Retry: [
+        {
+          ErrorEquals: [
+            "Lambda.TooManyRequestsException",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+          ],
+          IntervalSeconds: 2,
+          BackoffRate: 2,
+          MaxAttempts: 5,
+        },
+      ],
+    },
+  });
+  (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
+    sfn.QueryLanguage.JSONATA;
+  // Lambda logs reporting errors. Failed invocations are also retained in
+  // execution history, but cannot change the underlying review's outcome.
+  report.addCatch(next, { outputs: "{% $states.input %}" });
+  report.next(next);
+  return report;
 }
 
 function ecsTask(

@@ -140,7 +140,7 @@ func classifyProviderBody(provider string, body []byte) (Classification, string,
 		return AuthenticationRequired, "subscription authentication is required", true
 	}
 	if provider == Claude && isClaudeUsageLimitBody(body) {
-		return InvalidOutput, "native output is a subscription usage-limit notice", true
+		return UsageLimit, "native output is a subscription usage-limit notice", true
 	}
 	return "", "", false
 }

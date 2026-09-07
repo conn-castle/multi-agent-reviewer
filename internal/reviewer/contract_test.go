@@ -433,7 +433,7 @@ func TestClaudeRejectsSessionLimitBodyInsideSuccessEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := adapter.Review(context.Background(), req)
-	if Classify(err) != InvalidOutput {
+	if Classify(err) != UsageLimit {
 		t.Fatalf("class=%s err=%v", Classify(err), err)
 	}
 	if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {

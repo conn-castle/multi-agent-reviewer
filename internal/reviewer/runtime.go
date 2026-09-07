@@ -99,7 +99,7 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 		return LaunchFailed, "native sandbox could not start", true
 	}
 	if provider == Claude && (strings.Contains(text, "you've hit your session limit") || strings.Contains(text, "hit your session limit")) {
-		return NativeFailed, "subscription usage limit was reached", true
+		return UsageLimit, "subscription usage limit was reached", true
 	}
 	return "", "", false
 }

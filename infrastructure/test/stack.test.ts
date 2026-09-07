@@ -4,12 +4,22 @@ import {
   DROPPED_CAPABILITIES,
   KEPT_CAPABILITIES,
   ReviewerStack,
+  IMAGE_TARGETS,
+  ImageTarget,
 } from "../lib/stack";
+import { imageParameter, releaseStacks } from "../lib/release";
+
+const releaseImages = {
+  imageRepositoryName: "mar-images",
+  imageDigests: Object.fromEntries(
+    IMAGE_TARGETS.map((target) => [target, `sha256:${"a".repeat(64)}`]),
+  ) as Record<ImageTarget, string>,
+};
 
 function synth(): Template {
-  process.env.MAR_CDK_SKIP_IMAGE_BUILD = "1";
   const app = new cdk.App();
   const stack = new ReviewerStack(app, "Test", {
+    ...releaseImages,
     env: { account: "333344445555", region: "us-east-1" },
     githubAppId: 4697897,
     githubInstallationId: 156094796,
@@ -20,14 +30,124 @@ function synth(): Template {
   return Template.fromStack(stack);
 }
 
-test("placeholder images cannot be synthesized outside tests", () => {
-  const worker = process.env.JEST_WORKER_ID;
-  delete process.env.JEST_WORKER_ID;
-  try {
-    expect(() => synth()).toThrow("only supported in Jest tests");
-  } finally {
-    process.env.JEST_WORKER_ID = worker;
+test("release templates need no development account or local Docker assets", () => {
+  const app = new cdk.App();
+  const stacks = releaseStacks(app);
+  const template = Template.fromStack(stacks.reviewer).toJSON();
+  const serialized = JSON.stringify(template);
+  for (const forbidden of [
+    "333344445555",
+    "mar-v3-development",
+    "hnb659fds",
+    "aws:asset:path",
+  ]) {
+    expect(serialized).not.toContain(forbidden);
   }
+  expect(template.Parameters.GitHubAppId.Default).toBe(0);
+  expect(template.Parameters.GitHubInstallationId.Default).toBe(0);
+  for (const [id, resource] of Object.entries(template.Resources) as Array<
+    [
+      string,
+      {
+        Type: string;
+        Condition?: string;
+      },
+    ]
+  >) {
+    if (
+      id.startsWith("Webhook") &&
+      ["AWS::Lambda::Url", "AWS::Lambda::Permission"].includes(resource.Type)
+    ) {
+      expect(resource.Condition).toBeDefined();
+    }
+  }
+  const assets = Template.fromStack(stacks.assets);
+  assets.resourceCountIs("AWS::S3::Bucket", 1);
+  assets.resourceCountIs("AWS::ECR::Repository", 1);
+  assets.hasResourceProperties("AWS::S3::Bucket", {
+    VersioningConfiguration: { Status: "Enabled" },
+  });
+  assets.hasResourceProperties("AWS::ECR::Repository", {
+    ImageTagMutability: "IMMUTABLE",
+    RepositoryPolicyText: {
+      Statement: [
+        Match.objectLike({
+          Effect: "Allow",
+          Principal: { Service: "lambda.amazonaws.com" },
+          Action: ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
+          Condition: {
+            ArnLike: {
+              "aws:SourceArn": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    { Ref: "AWS::Partition" },
+                    ":lambda:",
+                    { Ref: "AWS::Region" },
+                    ":",
+                    { Ref: "AWS::AccountId" },
+                    ":function:*",
+                  ],
+                ],
+              },
+            },
+          },
+        }),
+      ],
+    },
+  });
+});
+
+test("release ECS and Lambda images pull by parameterized digest, never by tag", () => {
+  const { reviewer } = releaseStacks(new cdk.App());
+  const template = Template.fromStack(reviewer);
+  const seen = new Set<string>();
+  const assertDigest = (uri: { "Fn::Join": [string, unknown[]] }) => {
+    const [separator, parts] = uri["Fn::Join"];
+    expect(separator).toBe("");
+    expect(parts.slice(-3, -1)).toEqual([{ Ref: "ImageRepositoryName" }, "@"]);
+    const parameter = (parts.at(-1) as { Ref: string }).Ref;
+    expect(IMAGE_TARGETS.map(imageParameter)).toContain(parameter);
+    seen.add(parameter);
+  };
+  for (const task of Object.values(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
+    for (const container of task.Properties.ContainerDefinitions) {
+      assertDigest(container.Image);
+    }
+    // Custom digest binding must retain ECR access on the execution role.
+    const roleID = task.Properties.ExecutionRoleArn["Fn::GetAtt"][0];
+    for (const action of [
+      "ecr:BatchGetImage",
+      "ecr:GetDownloadUrlForLayer",
+      "ecr:GetAuthorizationToken",
+    ]) {
+      const policies = Object.values(
+        template.findResources("AWS::IAM::Policy"),
+      ).filter((policy) =>
+        policy.Properties.Roles.some(
+          (role: { Ref: string }) => role.Ref === roleID,
+        ),
+      );
+      expect(
+        policies.some((policy) =>
+          policy.Properties.PolicyDocument.Statement.some(
+            (statement: { Effect: string; Action: string | string[] }) =>
+              statement.Effect === "Allow" &&
+              [statement.Action].flat().includes(action),
+          ),
+        ),
+      ).toBe(true);
+    }
+  }
+  const functions = Object.values(
+    template.findResources("AWS::Lambda::Function"),
+  );
+  expect(functions).toHaveLength(2);
+  for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
+  expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
 
 function flatten(value: unknown): string {
@@ -139,7 +259,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero and can only start the live workflow and read its signing secret", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 1);
+  template.resourceCountIs("AWS::Lambda::Function", 2);
   template.resourceCountIs("AWS::Lambda::Url", 1);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -195,11 +315,99 @@ test("live workflow reads an explicit preparation decision before agent fan-out"
     states[choices.find((choice) => choice.Condition.includes("= true"))!.Next]
       .Type,
   ).toBe("Succeed");
-  expect(
-    states[choices.find((choice) => choice.Condition.includes("= false"))!.Next]
-      .Type,
-  ).toBe("Map");
+  const report =
+    states[
+      choices.find((choice) => choice.Condition.includes("= false"))!.Next
+    ];
+  expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
+  expect(states[String(report.Next)].Type).toBe("Map");
   expect(states[String(decision.Default)].Type).toBe("Fail");
+});
+
+test("status reporting is isolated, event-driven, and cannot fail a review", () => {
+  const template = synth();
+  template.hasResourceProperties("AWS::Lambda::Function", {
+    MemorySize: 256,
+    Timeout: 90,
+    ReservedConcurrentExecutions: 1,
+    VpcConfig: Match.absent(),
+    Environment: {
+      Variables: Match.objectLike({
+        MAR_GITHUB_PRIVATE_KEY_PARAMETER:
+          "/multi-agent-reviewer/github-app/conn-castle/private-key",
+      }),
+    },
+  });
+  template.hasResourceProperties("AWS::Events::Rule", {
+    EventPattern: {
+      source: ["aws.states"],
+      "detail-type": ["Step Functions Execution Status Change"],
+      detail: {
+        stateMachineArn: Match.anyValue(),
+        status: ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"],
+      },
+    },
+    ScheduleExpression: Match.absent(),
+  });
+  const policies = JSON.stringify(
+    Object.entries(template.findResources("AWS::IAM::Policy")).filter(([id]) =>
+      id.startsWith("ReviewStatus"),
+    ),
+  );
+  expect(policies).toContain("states:DescribeExecution");
+  expect(policies).toContain("states:GetExecutionHistory");
+  expect(policies).toContain("/manifest.json");
+  expect(policies).toContain("/head.json");
+  for (const forbidden of [
+    "s3:PutObject",
+    "native-output",
+    "normalized-output",
+    "ecs:",
+    "states:StartExecution",
+    "secretsmanager:",
+    "elasticfilesystem:",
+  ])
+    expect(policies).not.toContain(forbidden);
+
+  const live = parseDefinition(
+    machineDefinitions(template).find((text) =>
+      text.includes("PreparationResult"),
+    )!,
+  );
+  const states = live.States as Record<string, Record<string, unknown>>;
+  const checkReporting = (all: Record<string, Record<string, unknown>>) => {
+    for (const state of Object.values(all)) {
+      if (state.Resource !== "arn:aws:states:::lambda:invoke") continue;
+      expect(state.Output).toBe("{% $states.input %}");
+      const catches = state.Catch as Array<Record<string, unknown>>;
+      expect(catches).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            ErrorEquals: ["States.ALL"],
+            Next: state.Next,
+            Output: "{% $states.input %}",
+          }),
+        ]),
+      );
+      expect(JSON.stringify(state.Retry)).not.toContain("States.ALL");
+    }
+  };
+  checkReporting(states);
+  const map = Object.values(states).find((state) => state.Type === "Map")!;
+  const branches = (
+    map.ItemProcessor as { States: Record<string, Record<string, unknown>> }
+  ).States;
+  checkReporting(branches);
+  for (const state of Object.values(branches)) {
+    if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") continue;
+    expect(branches[String(state.Next)].Resource).toBe(
+      "arn:aws:states:::lambda:invoke",
+    );
+  }
+  const fixture = machineDefinitions(template).find(
+    (text) => !text.includes("PreparationResult"),
+  )!;
+  expect(fixture).not.toContain("lambda:invoke");
 });
 
 test("history, database credentials, and provider auth survive stack removal or replacement", () => {
@@ -407,8 +615,8 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
 });
 
 test("rejects non-positive GitHub identifiers", () => {
-  process.env.MAR_CDK_SKIP_IMAGE_BUILD = "1";
   const props = {
+    ...releaseImages,
     env: { account: "333344445555", region: "us-east-1" },
     githubPrivateKeyParameterName:
       "/multi-agent-reviewer/github-app/conn-castle/private-key",

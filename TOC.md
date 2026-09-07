@@ -7,6 +7,7 @@ prescribing architecture or future structure.
 
 - [`README.md`](README.md) — Product overview and current project status
 - [`NORTH_STAR.md`](NORTH_STAR.md) — Product purpose and decision compass
+- [`docs/installation.md`](docs/installation.md) — Packaged CLI installation, AWS prerequisites, and verification
 - [`docs/architecture.md`](docs/architecture.md) — Logical system structure,
   boundaries, and deferred decisions
 - [`docs/container-stages.md`](docs/container-stages.md) — Container invocation,
@@ -15,6 +16,9 @@ prescribing architecture or future structure.
 
 ## Implemented application
 
+- [`cmd/mar/`](cmd/mar/) — Self-contained release installer and hosted verification CLI
+- [`internal/install/`](internal/install/) — Release validation, account checks, image copying, and CloudFormation installation
+- [`scripts/package-release.mjs`](scripts/package-release.mjs) — Versioned binary archives with embedded release assets and checksums
 - [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`,
   `demo-native`, `hosted-start`, `hosted-auth`, `hosted-fixture`, `cloud-stage`, and the in-container
   `review` and `normalize` subcommands

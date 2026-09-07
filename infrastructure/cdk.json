@@ -15,12 +15,6 @@
     ]
   },
   "context": {
-    "@aws-cdk/aws-iam:minimizePolicies": true,
-    "account": "333344445555",
-    "region": "us-east-1",
-    "githubAppId": 4697897,
-    "githubInstallationId": 156094796,
-    "githubPrivateKeyParameterName": "/multi-agent-reviewer/github-app/conn-castle/private-key",
-    "artifactBucketName": "mar-v3-development-artifacts-333344445555"
+    "@aws-cdk/aws-iam:minimizePolicies": true
   }
 }

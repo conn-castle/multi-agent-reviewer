@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -49,7 +50,28 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		RunID:      req.RunID,
 		WorkDir:    workDir,
 	}, prepare.Deps{ClaimHead: func(ctx context.Context, repoID int64, pr int, head string) error {
-		return claimHead(ctx, store, req.Bucket, req.RunID, repoID, pr, head)
+		if err := claimHead(ctx, store, req.Bucket, req.RunID, repoID, pr, head); err != nil {
+			return err
+		}
+		// Preserve the resolved identity before cloning so preparation failures
+		// can be reported against that head, not a later push. Reporting cannot
+		// prevent the review; the complete run manifest also records this head.
+		body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
+		size, sum := artifacts.HashBytes(body)
+		reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		key := "runs/" + req.RunID + "/head.json"
+		err := store.PutImmutable(reportCtx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
+		if errors.Is(err, artifacts.ErrAlreadyExists) {
+			var existing bytes.Buffer
+			if _, _, readErr := store.GetExact(reportCtx, req.Bucket, key, &existing, 1024); readErr == nil && bytes.Equal(existing.Bytes(), body) {
+				err = nil
+			}
+		}
+		if err != nil {
+			log.Printf("ERROR review_status_head_write_failed run_id=%s", req.RunID)
+		}
+		return nil
 	}})
 	if errors.Is(err, errDuplicateHead) {
 		if err := writePreparationResult(ctx, store, req, true); err != nil {

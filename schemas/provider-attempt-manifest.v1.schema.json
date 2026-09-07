@@ -69,6 +69,7 @@
         "authentication_required",
         "launch_failed",
         "native_failed",
+        "usage_limit",
         "invalid_output",
         "credential_detected",
         "timed_out",

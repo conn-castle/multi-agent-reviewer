@@ -69,15 +69,20 @@ func mintFailure(class error) error {
 
 // Mint returns a selected-repository read-only installation token.
 func (c Client) Mint(ctx context.Context, repository, privateKey string) (string, error) {
-	return c.mint(ctx, repository, privateKey, false)
+	return c.mint(ctx, repository, privateKey, map[string]string{"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "statuses": "read"})
 }
 
 // MintPublication returns a selected-repository token with pull-request write.
 func (c Client) MintPublication(ctx context.Context, repository, privateKey string) (string, error) {
-	return c.mint(ctx, repository, privateKey, true)
+	return c.mint(ctx, repository, privateKey, map[string]string{"contents": "read", "pull_requests": "write"})
 }
 
-func (c Client) mint(ctx context.Context, repository, privateKey string, publication bool) (string, error) {
+// MintReporting is restricted to Check updates, PR metadata, and reactions.
+func (c Client) MintReporting(ctx context.Context, repository, privateKey string) (string, error) {
+	return c.mint(ctx, repository, privateKey, map[string]string{"checks": "write", "issues": "write", "pull_requests": "read"})
+}
+
+func (c Client) mint(ctx context.Context, repository, privateKey string, permissions map[string]string) (string, error) {
 	if err := c.Config.Validate(repository); err != nil || len(privateKey) == 0 || len(privateKey) > maxResponseBytes {
 		return "", mintFailure(ErrMintConfiguration)
 	}
@@ -92,10 +97,6 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, publica
 	jwt, err := signJWT(c.Config.AppID, key, now)
 	if err != nil {
 		return "", mintFailure(ErrMintPrivateKey)
-	}
-	permissions := map[string]string{"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "statuses": "read"}
-	if publication {
-		permissions = map[string]string{"contents": "read", "pull_requests": "write"}
 	}
 	body, err := json.Marshal(map[string]any{"repositories": []string{repository}, "permissions": permissions})
 	if err != nil {
@@ -139,7 +140,7 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, publica
 		return "", fmt.Errorf("%w: %w: HTTP %d", ErrMintFailed, ErrMintStatus, response.StatusCode)
 	}
 	var tokenResponse installationTokenResponse
-	if json.Unmarshal(data, &tokenResponse) != nil || !validResponse(tokenResponse, c.Config.Owner, repository, now, publication) {
+	if json.Unmarshal(data, &tokenResponse) != nil || !validResponse(tokenResponse, c.Config.Owner, repository, now, permissions) {
 		return "", mintFailure(ErrMintResponse)
 	}
 	return tokenResponse.Token, nil
@@ -165,7 +166,7 @@ type repository struct {
 	FullName string `json:"full_name"`
 }
 
-func validResponse(response installationTokenResponse, owner, name string, now time.Time, publication bool) bool {
+func validResponse(response installationTokenResponse, owner, name string, now time.Time, permissions map[string]string) bool {
 	if len(response.Token) == 0 || len(response.Token) > maxTokenBytes || response.RepositorySelection != "selected" || len(response.Repositories) != 1 || !strings.EqualFold(response.Repositories[0].FullName, owner+"/"+name) {
 		return false
 	}
@@ -173,32 +174,16 @@ func validResponse(response installationTokenResponse, owner, name string, now t
 	if err != nil || expires.Before(now.Add(minTokenLifetime)) || expires.After(now.Add(maxTokenLifetime+jwtClockSkew)) {
 		return false
 	}
-	if response.Permissions["contents"] != "read" {
-		return false
-	}
-	if publication {
-		return response.Permissions["pull_requests"] == "write" && allPublicationPermissions(response.Permissions)
-	}
-	if response.Permissions["pull_requests"] != "read" {
-		return false
-	}
-	allowed := map[string]struct{}{"contents": {}, "pull_requests": {}, "issues": {}, "checks": {}, "statuses": {}, "metadata": {}}
-	for name := range allowed {
-		if name != "metadata" && response.Permissions[name] != "read" {
+	for name, value := range permissions {
+		if response.Permissions[name] != value {
 			return false
 		}
 	}
 	for name, value := range response.Permissions {
-		if _, ok := allowed[name]; !ok || value != "read" {
-			return false
+		if name == "metadata" && value == "read" {
+			continue
 		}
-	}
-	return true
-}
-
-func allPublicationPermissions(permissions map[string]string) bool {
-	for name, value := range permissions {
-		if (name != "contents" && name != "pull_requests" && name != "metadata") || (name == "contents" && value != "read") || (name == "pull_requests" && value != "write") || (name == "metadata" && value != "read") {
+		if expected, ok := permissions[name]; !ok || value != expected {
 			return false
 		}
 	}
