@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -91,8 +92,12 @@ func TestConcurrentReviewsShareCredentialsButNotSessionState(t *testing.T) {
 func TestLostCredentialLinkFailsEvenWhenOldCredentialStillExists(t *testing.T) {
 	root := t.TempDir()
 	auth := filepath.Join(root, "auth")
-	os.Mkdir(auth, 0700)
-	os.WriteFile(filepath.Join(auth, "auth.json"), []byte("synthetic"), 0600)
+	if err := os.Mkdir(auth, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(auth, "auth.json"), []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	inv, err := openInvocation(Codex, Config{AuthSource: auth, Runtime: filepath.Join(root, "runtime")})
 	if err != nil {
 		t.Fatal(err)
@@ -100,8 +105,15 @@ func TestLostCredentialLinkFailsEvenWhenOldCredentialStillExists(t *testing.T) {
 	if err := os.Remove(filepath.Join(inv.Auth, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err := inv.checkAuth(); err == nil {
+	err = inv.checkAuth()
+	if err == nil {
 		t.Fatal("lost shared credential link was reported as success")
+	}
+	if Classify(err) != LaunchFailed || !strings.Contains(err.Error(), "replaced the shared credential link") {
+		t.Fatalf("err=%v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(auth, "auth.json")); statErr != nil {
+		t.Fatal(statErr)
 	}
 }
 

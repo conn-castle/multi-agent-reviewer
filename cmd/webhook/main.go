@@ -18,7 +18,7 @@ import (
 func main() {
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
-		log.Fatal("AWS configuration could not be loaded")
+		log.Fatalf("AWS configuration could not be loaded: %v", err)
 	}
 	installation, err := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	if err != nil || installation <= 0 {

@@ -135,9 +135,13 @@ func sharedJobAuth(provider, durable string) (_ string, retErr error) {
 	if filepath.Base(filepath.Dir(durable)) == ".mar-auth" {
 		shared = durable
 	}
+	require := provider == reviewer.Codex || provider == reviewer.Grok || provider == reviewer.Claude
 	if info, err := os.Lstat(shared); err == nil {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth store is not a real directory")
+		}
+		if require && !reviewer.HasRequiredCredentials(provider, shared) {
+			return "", reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "subscription authentication is required")
 		}
 		return shared, nil
 	} else if !os.IsNotExist(err) {
@@ -155,7 +159,6 @@ func sharedJobAuth(provider, durable string) (_ string, retErr error) {
 			retErr = errors.Join(retErr, reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "temporary credential import could not be removed"))
 		}
 	}()
-	require := provider == reviewer.Codex || provider == reviewer.Grok || provider == reviewer.Claude
 	if err := reviewer.ProjectCredentials(provider, durable, dir, require); err != nil {
 		return "", err
 	}

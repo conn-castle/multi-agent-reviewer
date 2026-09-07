@@ -82,6 +82,9 @@ func TestInvalidAndUnneededDeliveriesDoNotStartWork(t *testing.T) {
 		{"secret-unavailable", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) {
 			h.Secret = func(context.Context) ([]byte, error) { return nil, errors.New("unavailable") }
 		}},
+		{"missing-machine", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.Machine = "" }},
+		{"missing-bucket", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.Bucket = "" }},
+		{"invalid-bucket", 503, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.Bucket = "AB" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeStarter{}

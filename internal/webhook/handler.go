@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
@@ -115,6 +116,10 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	delivery := headers["x-github-delivery"]
 	if delivery == "" || len(delivery) > 128 {
 		return reply(400, "delivery identity required")
+	}
+	if strings.TrimSpace(h.Machine) == "" || !artifacts.ValidBucket(h.Bucket) {
+		slog.ErrorContext(ctx, "GitHub webhook is missing required workflow configuration")
+		return reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
 	}
 	input, err := hosted.NewExecutionInput(hosted.StartOptions{Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket})
 	if err != nil {

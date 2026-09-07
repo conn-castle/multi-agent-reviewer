@@ -83,6 +83,30 @@ func TestProjectJobAuthProjectsClaudeCredentialsOnly(t *testing.T) {
 	}
 }
 
+func TestSharedJobAuthRejectsEmptyExistingStore(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, ".mar-auth", reviewer.Codex)
+	if err := os.MkdirAll(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sharedJobAuth(reviewer.Codex, shared)
+	if reviewer.Classify(err) != reviewer.AuthenticationRequired {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestSharedJobAuthAllowsEmptyExistingAntigravityStore(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, ".mar-auth", reviewer.Antigravity)
+	if err := os.MkdirAll(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sharedJobAuth(reviewer.Antigravity, shared)
+	if err != nil || got != shared {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+}
+
 func TestProjectAntigravitySecretSkipsWhenScriptMissing(t *testing.T) {
 	path, cleanup, err := ProjectAntigravitySecret(context.Background(), t.TempDir())
 	if err != nil {
