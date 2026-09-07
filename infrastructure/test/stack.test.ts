@@ -193,7 +193,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(2);
+  expect(functions).toHaveLength(3);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -307,8 +307,8 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero and can only start the live workflow and read its signing secret", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 2);
-  template.resourceCountIs("AWS::Lambda::Url", 1);
+  template.resourceCountIs("AWS::Lambda::Function", 3);
+  template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
     PackageType: "Image",
@@ -340,6 +340,58 @@ test("webhook scales to zero and can only start the live workflow and read its s
     expect(text).not.toContain(forbidden);
   }
   template.resourceCountIs("AWS::Lambda::Alias", 0);
+});
+
+test("management is independently reachable and has only auth storage permissions", () => {
+  const { reviewer } = releaseStacks(new cdk.App());
+  const template = Template.fromStack(reviewer);
+  const raw = template.toJSON();
+  template.hasResourceProperties("AWS::DynamoDB::Table", {
+    BillingMode: "PAY_PER_REQUEST",
+    KeySchema: [
+      { AttributeName: "pk", KeyType: "HASH" },
+      { AttributeName: "sk", KeyType: "RANGE" },
+    ],
+    TimeToLiveSpecification: { AttributeName: "expires", Enabled: true },
+  });
+  const entries = Object.entries(raw.Resources) as Array<
+    [
+      string,
+      { Type: string; Condition?: string; Properties: Record<string, unknown> },
+    ]
+  >;
+  const urls = entries.filter(
+    ([id, r]) => id.startsWith("Management") && r.Type === "AWS::Lambda::Url",
+  );
+  expect(urls).toHaveLength(1);
+  expect(urls[0][1].Condition).toBeUndefined();
+  expect(urls[0][1].Properties.AuthType).toBe("NONE");
+  const policies = entries.filter(
+    ([id, r]) => id.startsWith("Management") && r.Type === "AWS::IAM::Policy",
+  );
+  const text = JSON.stringify(policies);
+  expect(text).toContain("/multi-agent-reviewer/management/oauth");
+  expect(text).toContain("dynamodb:DeleteItem");
+  for (const forbidden of [
+    "ssm:PutParameter",
+    "ssm:GetParameterHistory",
+    "ssm:DescribeParameters",
+    "private-key",
+    "setup-token",
+    "states:StartExecution",
+    "ecs:RunTask",
+    "dynamodb:Scan",
+  ])
+    expect(text).not.toContain(forbidden);
+  expect(raw.Outputs.ManagementUrl).toBeDefined();
+  // No function environment reference to its own URL: deployable dependency graph.
+  const fn = entries.find(
+    ([id, r]) =>
+      id.startsWith("Management") && r.Type === "AWS::Lambda::Function",
+  )!;
+  expect(JSON.stringify(fn[1].Properties.Environment)).not.toContain(
+    urls[0][0],
+  );
 });
 
 test("live workflow reads an explicit preparation decision before agent fan-out", () => {

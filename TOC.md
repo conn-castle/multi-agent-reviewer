@@ -17,6 +17,8 @@ prescribing architecture or future structure.
 ## Implemented application
 
 - [`cmd/mar/`](cmd/mar/) — Self-contained release installer and hosted verification CLI
+- [`cmd/management/`](cmd/management/) — Hosted management Lambda entrypoint
+- [`internal/management/`](internal/management/) — GitHub sign-in, username access grants, sessions, and embedded access page
 - [`internal/install/`](internal/install/) — Release validation, account checks, image copying, and CloudFormation installation
 - [`scripts/package-release.mjs`](scripts/package-release.mjs) — Versioned binary archives with embedded release assets and checksums
 - [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`,

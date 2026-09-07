@@ -1,0 +1,119 @@
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strconv"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+)
+
+var ErrMissing = errors.New("record not found")
+var ErrExists = errors.New("record already exists")
+
+type Record struct {
+	User       User   `json:"user"`
+	Generation string `json:"generation"`
+	Grant      string `json:"grant"`
+	CSRF       string `json:"csrf"`
+	Verifier   string `json:"verifier"`
+	Expires    int64  `json:"expires"`
+}
+
+type Store interface {
+	Get(context.Context, string, string) (Record, error)
+	Create(context.Context, string, string, Record) error
+	Take(context.Context, string, string) (Record, error)
+	List(context.Context, string) ([]Record, error)
+}
+
+type DynamoAPI interface {
+	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
+	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
+	DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
+	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
+}
+
+type DynamoStore struct {
+	API   DynamoAPI
+	Table string
+}
+
+func key(pk, sk string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}, "sk": &types.AttributeValueMemberS{Value: sk}}
+}
+
+func decodeRecord(item map[string]types.AttributeValue) (Record, error) {
+	if len(item) == 0 {
+		return Record{}, ErrMissing
+	}
+	raw, ok := item["data"].(*types.AttributeValueMemberS)
+	var r Record
+	if !ok || json.Unmarshal([]byte(raw.Value), &r) != nil {
+		return r, errors.New("invalid auth record")
+	}
+	return r, nil
+}
+
+func (s DynamoStore) Get(ctx context.Context, pk, sk string) (Record, error) {
+	out, err := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: key(pk, sk), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return Record{}, errors.New("auth record read failed")
+	}
+	return decodeRecord(out.Item)
+}
+
+func (s DynamoStore) Create(ctx context.Context, pk, sk string, r Record) error {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return errors.New("auth record encoding failed")
+	}
+	item := key(pk, sk)
+	item["data"] = &types.AttributeValueMemberS{Value: string(raw)}
+	if r.Expires > 0 {
+		item["expires"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(r.Expires, 10)}
+	}
+	_, err = s.API.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(s.Table), Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)")})
+	var conflict *types.ConditionalCheckFailedException
+	if errors.As(err, &conflict) {
+		return ErrExists
+	}
+	if err != nil {
+		return errors.New("auth record write failed")
+	}
+	return nil
+}
+
+// Take consumes a record atomically, so concurrent callbacks cannot both use it.
+func (s DynamoStore) Take(ctx context.Context, pk, sk string) (Record, error) {
+	out, err := s.API.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: aws.String(s.Table), Key: key(pk, sk), ReturnValues: types.ReturnValueAllOld})
+	if err != nil {
+		return Record{}, errors.New("auth record removal failed")
+	}
+	return decodeRecord(out.Attributes)
+}
+
+func (s DynamoStore) List(ctx context.Context, pk string) ([]Record, error) {
+	in := &dynamodb.QueryInput{TableName: aws.String(s.Table), ConsistentRead: aws.Bool(true), KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: map[string]types.AttributeValue{":pk": &types.AttributeValueMemberS{Value: pk}}}
+	var records []Record
+	for {
+		out, err := s.API.Query(ctx, in)
+		if err != nil {
+			return nil, errors.New("access list read failed")
+		}
+		for _, item := range out.Items {
+			r, err := decodeRecord(item)
+			if err != nil {
+				return nil, err
+			}
+			records = append(records, r)
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			return records, nil
+		}
+		in.ExclusiveStartKey = out.LastEvaluatedKey
+	}
+}

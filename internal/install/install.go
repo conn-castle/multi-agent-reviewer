@@ -85,15 +85,15 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, b.ID(), out); err != nil {
 			return err
 		}
-		fmt.Fprintln(out, "This exact release is already installed. Run mar verify to exercise it; GitHub/provider onboarding is separate.")
+		fmt.Fprintln(out, "This exact release is already installed. Run mar verify to exercise it; mar access configure sets up management sign-in.")
 		return nil
 	}
 	quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
 	if err != nil {
 		return fmt.Errorf("check Lambda concurrency: %w", err)
 	}
-	if quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 101 {
-		return fmt.Errorf("Lambda needs 101 available unreserved concurrency slots before reserving one reporter slot; request a regional concurrency quota increase (no resources created)")
+	if quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 103 {
+		return fmt.Errorf("Lambda needs 103 available unreserved concurrency slots before reserving one reporter and two management slots; request a regional concurrency quota increase (no resources created)")
 	}
 	sourceAuth, err := releaseAuth(opts.ReleaseUsername, opts.ReleaseToken)
 	if err != nil {
@@ -107,7 +107,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			return fmt.Errorf("%s: %w", target, err)
 		}
 	}
-	fmt.Fprintln(out, "This creates private S3/ECR storage, a VPC, EFS, Aurora, Fargate task definitions, workflows, and Lambda functions. AWS usage/storage charges apply. No GitHub or provider accounts are connected.")
+	fmt.Fprintln(out, "This creates private S3/ECR storage, a VPC, EFS, Aurora, DynamoDB authentication storage, Fargate task definitions, workflows, and Lambda functions. AWS usage/storage charges apply. No GitHub or provider accounts are connected.")
 	if !opts.Yes {
 		fmt.Fprintf(out, "Type %s to install into this account: ", opts.Account)
 		response, err := bufio.NewReader(in).ReadString('\n')
@@ -180,6 +180,9 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		return fmt.Errorf("deployment completed without fixture workflow output")
 	}
 	fmt.Fprintln(out, "Infrastructure installed. GitHub and provider onboarding are not configured.")
+	if outputs["ManagementUrl"] != "" {
+		fmt.Fprintln(out, "Management:", outputs["ManagementUrl"], "(locked until mar access configure)")
+	}
 	fmt.Fprintf(out, "Verify: mar verify --account %s --region %s", opts.Account, opts.Region)
 	if opts.Profile != "" {
 		fmt.Fprintf(out, " --profile %s", opts.Profile)

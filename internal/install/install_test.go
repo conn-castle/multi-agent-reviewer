@@ -251,7 +251,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 				account = "999999999999"
 			}
 			err := Install(context.Background(), testBundle(), Options{Account: account, Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
-			want := "Lambda needs 101"
+			want := "Lambda needs 103"
 			if wrongAccount {
 				want = "does not match"
 			}

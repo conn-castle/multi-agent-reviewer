@@ -45,7 +45,7 @@ jobs:
           node --input-type=module <<'JS'
           import { spawnSync } from 'node:child_process';
           const [owner, repo] = process.env.IMAGE_NAMESPACE.split('/');
-          for (const target of ['trusted','codex','claude','antigravity','grok','webhook','review-status']) {
+          for (const target of ['trusted','codex','claude','antigravity','grok','webhook','review-status','management']) {
             const result = spawnSync('gh', ['api', `/orgs/${owner}/packages/container/${encodeURIComponent(`${repo}/${target}`)}`], {encoding:'utf8'});
             const pkg = JSON.parse(result.stdout);
             if (result.status === 0 ? pkg.visibility !== 'private' : pkg.status !== '404') {
@@ -55,7 +55,7 @@ jobs:
           JS
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           mkdir -p .agent-layer/tmp/release-images
-          for target in trusted codex claude antigravity grok webhook review-status; do
+          for target in trusted codex claude antigravity grok webhook review-status management; do
             image="ghcr.io/$IMAGE_NAMESPACE/$target:$TAG"
             package_name="${IMAGE_NAMESPACE#*/}/${target}"
             encoded_package_name="$(jq -rn --arg package "$package_name" '$package | @uri')"
@@ -73,7 +73,7 @@ jobs:
           done
           node --input-type=module <<'JS'
           import fs from 'node:fs';
-          const targets = ['trusted','codex','claude','antigravity','grok','webhook','review-status'];
+          const targets = ['trusted','codex','claude','antigravity','grok','webhook','review-status','management'];
           const images = Object.fromEntries(targets.map(target => {
             const metadata = JSON.parse(fs.readFileSync(`.agent-layer/tmp/release-images/${target}.json`));
             return [target, `ghcr.io/${process.env.IMAGE_NAMESPACE}/${target}@${metadata['containerimage.digest']}`];

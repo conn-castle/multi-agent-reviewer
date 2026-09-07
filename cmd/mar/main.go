@@ -34,11 +34,13 @@ Usage:
   mar version
   mar install --account <12 digits> --region <region> [--profile <profile>] [--yes]
   mar verify  --account <12 digits> --region <region> [--profile <profile>]
+  mar access configure --owner <GitHub username> --client-id <App client ID> --account <account> --region <region> [--profile <profile>] [--replace]
 
 Install uses a packaged release, not a source checkout or local Docker/CDK.
 Private images require MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN in the environment.
 Verify runs a credential-free hosted fixture; AWS usage charges apply.
-GitHub/provider onboarding, upgrades, and uninstallation are separate from this installer.`)
+Access configure reads the existing GitHub App's OAuth client secret from stdin (hidden in a terminal).
+Review/provider onboarding, upgrades, and uninstallation are separate from this installer.`)
 		return nil
 	}
 	if args[0] == "version" || args[0] == "--version" {
@@ -49,6 +51,9 @@ GitHub/provider onboarding, upgrades, and uninstallation are separate from this 
 			fmt.Fprintln(out, "mar", b.Version)
 		}
 		return nil
+	}
+	if args[0] == "access" {
+		return access(ctx, args[1:], in, out)
 	}
 	if args[0] != "install" && args[0] != "verify" {
 		return fmt.Errorf("unknown command %q; run mar help", args[0])
