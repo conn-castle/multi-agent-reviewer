@@ -136,9 +136,11 @@ repository and grants workflow access automatically. No manual package setup or
 additional publishing token is required. Let the workflow create these packages;
 publish any separate development demos outside this namespace.
 
-Before pushing, the workflow requires each destination to be absent or private
-and connected to this repository. After each push, it verifies both privacy and
-repository linkage before continuing. The old public `multi-agent-reviewer/*`
+Before pushing, the workflow requires each destination to be absent or private.
+Each authenticated push verifies workflow write access, and the workflow checks
+package privacy afterward. GitHub omits repository metadata from package API
+responses to `GITHUB_TOKEN`, so that field is not used as a release gate.
+The old public `multi-agent-reviewer/*`
 packages and private `multi-agent-reviewer-release/*` demo packages are separate;
 existing installations continue using their embedded image references.
 
