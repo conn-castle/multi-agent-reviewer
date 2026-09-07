@@ -29,6 +29,7 @@ var classifications = map[string]struct{}{
 	string(reviewer.AuthenticationRequired): {},
 	string(reviewer.LaunchFailed):           {},
 	string(reviewer.NativeFailed):           {},
+	string(reviewer.UsageLimit):             {},
 	string(reviewer.InvalidOutput):          {},
 	string(reviewer.CredentialDetected):     {},
 	string(reviewer.TimedOut):               {},

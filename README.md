@@ -14,7 +14,9 @@ every committed provider outcome and publishes at most one GitHub review. That
 loop still runs locally through `review-pr`. The same prepare, review,
 normalize, and finalize work can also be invoked as explicit Docker stages
 through `reviewer cloud-stage`. AWS infrastructure is defined in
-`infrastructure/` against the existing MultiAgentReviewer stack. The
+`infrastructure/` and packaged for the Go `mar` installer. See
+[AWS installation](docs/installation.md) for release download, prerequisites,
+installation, and credential-free verification. The
 `hosted-fixture` command provides a deterministic hosted diagnostic.
 Native hosted authentication is `hosted-auth`; live reviews are started with
 `hosted-start`, or automatically from signed GitHub App webhooks once configured.
@@ -32,21 +34,23 @@ permissions are required):
 | --- | --- | --- |
 | Contents | Read-only | Clone the repository and read commits/files |
 | Pull requests | Read and write | Read PRs/discussions and publish reviews |
-| Issues | Read-only | Read PR conversation, timeline, and linked issues |
-| Checks | Read-only | Read check runs and annotations |
+| Issues | Read and write | Read conversation/linked issues and add the 👀 reaction to the PR description |
+| Checks | Read and write | Read check context and publish operational review status |
 | Commit statuses | Read-only | Read combined and individual commit statuses |
 | Metadata | Read-only (automatic) | Identify the repository |
 
 **Checks and Commit statuses are separate permissions; both are required.**
-The development App historically has Checks write access, but the product only
-needs read access. Preparation requests a single-repository token with the five
-explicit read permissions above. Publication requests only Contents read and
-Pull requests write; neither token is given to a review agent.
+Preparation requests a single-repository token with Contents, Pull requests,
+Issues, Checks, and Commit statuses read. Publication requests only Contents read
+and Pull requests write. The status reporter requests Checks write, Issues write,
+and Pull requests read. None of these tokens is given to a review agent.
 
 Install the App on each repository to be reviewed. After changing App permissions,
 the installation owner must approve the new permissions before new tokens can
 use them. Store the private key in SSM SecureString and configure the App ID,
-installation ID, and private-key parameter name in the CDK context. Never store
+installation ID in the application stack's `GitHubAppId` and
+`GitHubInstallationId` parameters. The release template reads the private key at
+`/multi-agent-reviewer/github-app/private-key`. Never store
 the key in source control. Automatic per-user App creation is not implemented;
 any future registration manifest must use this permission set.
 
@@ -54,7 +58,9 @@ Enable webhooks and subscribe to **Pull request** events. No other event
 subscription is required for automatic reviews; review comments and issue
 comments do not trigger a new review.
 
-The CDK stack exposes a `WebhookUrl` output backed by a scale-to-zero Lambda.
+Once GitHub connection parameters are configured, the CDK stack exposes a
+`WebhookUrl` output backed by a scale-to-zero Lambda. Fresh installs do not
+expose this public endpoint before onboarding.
 Store a webhook secret as an SSM SecureString at
 `/multi-agent-reviewer/github-app/webhook-secret`, then configure the same secret
 and URL in the GitHub App's webhook settings. Subscribe to **Pull request** events.
@@ -68,6 +74,37 @@ or workflow-start requests require operator redelivery from GitHub; check the
 delivery response and Lambda logs. Claims remain even if preparation fails after
 claiming a head but before the agents start; this increment does not automatically
 recover those reviews.
+
+### Review progress and errors
+
+Once preparation has produced the review snapshot, one **Multi-Agent Review**
+Check shows each agent's progress and outcome, followed by normalization and
+publication/history completion. The bot also adds 👀 to the PR description and
+leaves it there as acknowledgment—not as a live-running indicator. No status
+comments are added to the PR conversation.
+
+Partial reviews are explicitly incomplete. Login and subscription-limit failures
+produce `action_required` with next steps; other operational failures produce a
+failed Check. These statuses describe execution health, not the agents' code
+verdicts. Repository rules still determine mergeability.
+
+Duplicate-head runs do not create another Check. Preparation failures use the
+resolved head when available. If preparation failed before a snapshot identity
+was recorded, the Check explicitly states that it is attached to the PR's current
+head and does **not** claim that commit was reviewed.
+
+Reporting runs in a separate scale-to-zero Lambda. Status requests have bounded
+retries; unresolved errors appear in its CloudWatch logs and failed invocations
+in Step Functions history. Reporting failure does not fail the underlying review,
+but GitHub may show stale or missing status while reporting is unavailable.
+Give the Check's run ID to the operator for investigation. Local CLI and the
+credential-free hosted fixture do not publish Checks or reactions.
+
+Before deploying, the AWS Region's Lambda concurrency quota must leave room for
+one reserved reporting invocation plus AWS's 100-slot unreserved minimum (at least
+101 total, assuming no other reservations). This limits reporting to one update
+at a time; it does not provision idle workers or change Fargate review concurrency.
+See [AWS reserved concurrency requirements](https://docs.aws.amazon.com/lambda/latest/dg/per-function-concurrency.html).
 
 Local Docker runs initially import workspace credentials into the ignored
 `.mar-auth/<provider>/` directories. Those become the canonical local stores;
@@ -170,24 +207,26 @@ CLI now takes `--input` for the composed model input; images built against
 
 ## Hosted AWS fixture
 
-Infrastructure lives in `infrastructure/` as a direct TypeScript CDK app. From
-that directory, with AWS profile `multi-agent-reviewer-dev-sso` in account
-`333344445555` and Region `us-east-1`:
+Infrastructure lives in `infrastructure/` as a direct TypeScript CDK app.
+Releases embed its account-independent templates in `mar`; installation does
+not need the CDK CLI or a source checkout. Maintainers can synthesize from
+that directory without AWS credentials:
 
 ```bash
 npx cdk synth
-npx cdk diff
 ```
 
-The retained artifact bucket is intentionally external to the
-application stack. It must have versioning, S3-managed encryption, and all
-Block Public Access settings enabled. This stack is the sole CloudFormation
+`mar install` creates the retained artifact bucket and image repository in
+`MarAssets` before deploying `MultiAgentReviewer`. The bucket has versioning,
+S3-managed encryption, and all Block Public Access settings enabled. The
+application stack is the sole CloudFormation
 owner of that bucket policy and replaces the complete document on deploy, so
 any extra statements must live in the stack resource. The deny uses
 `Principal: "*"`, which also prevents IAM administrators from deleting objects.
 
-Use AWS SSO device authorization, not a localhost callback. Deploy only after
-reviewing `cdk diff` against the existing MultiAgentReviewer stack. Do not
+Use AWS SSO device authorization, not a localhost callback. Follow the
+[installation guide](docs/installation.md); this first installer creates new
+installations and does not perform upgrades. Do not
 delete or replace EFS, Aurora, or other persistent resources without a new
 authorization.
 Aurora, its database secret, and EFS are retained on stack removal or

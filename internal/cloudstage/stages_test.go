@@ -1,9 +1,13 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +32,55 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	}})
 	if !called || !errors.Is(err, want) || out.Status != StatusFinalizerFailed {
 		t.Fatalf("outcome=%+v err=%v called=%v", out, err, called)
+	}
+}
+
+type failStore struct {
+	memStore
+	err error
+}
+
+func (s *failStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
+	return s.err
+}
+
+func TestWriteReportingHeadLogsUnderlyingError(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	want := errors.New("AccessDenied")
+	writeReportingHead(context.Background(), &failStore{err: want}, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
+	got := logs.String()
+	if !strings.Contains(got, "ERROR review_status_head_write_failed") || !strings.Contains(got, "abcdefghijklmnop") || !strings.Contains(got, "AccessDenied") {
+		t.Fatalf("log=%q", got)
+	}
+}
+
+func TestWriteReportingHeadSuccessIsSilent(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	store := &memStore{objects: map[string][]byte{}}
+	writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
+	if strings.Contains(logs.String(), "ERROR") {
+		t.Fatalf("log=%q", logs.String())
+	}
+	body, ok := store.objects["runs/abcdefghijklmnop/head.json"]
+	if !ok || !bytes.Contains(body, []byte(`"head_commit"`)) {
+		t.Fatalf("head.json=%q ok=%v", body, ok)
+	}
+}
+
+func TestWriteReportingHeadTreatsIdenticalObjectAsSuccess(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	head := strings.Repeat("a", 40)
+	body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
+	store := &claimStore{memStore: memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/head.json": body}}}
+	writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", head)
+	if strings.Contains(logs.String(), "ERROR") {
+		t.Fatalf("log=%q", logs.String())
 	}
 }
 

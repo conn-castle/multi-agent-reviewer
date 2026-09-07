@@ -13,6 +13,7 @@ const (
 	AuthenticationRequired Classification = "authentication_required"
 	LaunchFailed           Classification = "launch_failed"
 	NativeFailed           Classification = "native_failed"
+	UsageLimit             Classification = "usage_limit"
 	InvalidOutput          Classification = "invalid_output"
 	CredentialDetected     Classification = "credential_detected"
 	TimedOut               Classification = "timed_out"

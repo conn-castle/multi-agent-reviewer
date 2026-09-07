@@ -643,8 +643,8 @@ test objects use distinct prefixes. A low AWS budget alert provides a cost
 guardrail, but artifacts are not automatically expired because complete review
 history is a product requirement.
 
-For Milestone 1, that bucket is a documented, pre-provisioned development
-prerequisite rather than an application-managed resource. The trusted preparer
+The local review driver requires an existing development bucket; `mar install`
+now provisions the hosted artifact bucket through `MarAssets`. The trusted preparer
 and finalizer and the local driver receive the development AWS identity. The
 driver transfers immutable inputs and completed outputs for provider and
 normalizer containers; those containers receive no AWS identity. A native model
@@ -700,10 +700,12 @@ select a language or framework for a future management interface.
 
 Define AWS infrastructure with one AWS CDK application written in TypeScript.
 The CDK synthesizes ordinary CloudFormation, and CloudFormation remains the
-deployment engine and owner of deployed stack state. Use the standard CDK CLI
-for synthesis, change review, deployment, and destruction. The product must not
-implement its own deployment ledger, change-set manager, repair workflow,
-release coordinator, or CloudFormation lifecycle wrapper. TypeScript is CDK's
+deployment engine and owner of deployed stack state. Release production uses CDK
+for synthesis; the Go `mar` installer submits packaged templates through the AWS
+SDK so installation needs no Node.js, Docker, or source checkout. Do not add a
+separate deployment ledger, generic repair framework, or automatic updater.
+The first installer creates new installations, reuses the same release, and
+rejects implicit upgrades or adoption. TypeScript is CDK's
 native interface; using CDK's Go bindings would still require the Node.js/JSII
 toolchain without improving the separate Go application runtime.
 
@@ -732,10 +734,23 @@ between preparation, providers, normalization, and finalization. These tests
 supplement review of `cdk diff`; they do not replace a real development-stack
 deployment before production.
 
-Each AWS account and Region used by the CDK requires the standard CDK bootstrap
-stack. Its persistent artifact bucket, image repository, and deployment roles
-can incur storage and request costs but do not keep application compute running.
-No additional IaC state backend is introduced.
+Published templates do not require CDK bootstrap. The CDK-defined `MarAssets`
+stack creates the destination account's private S3 bucket and ECR repository;
+`mar` copies digest-pinned images there before creating the application stack.
+The application owns the bucket's single TLS/history-protection policy. No
+additional IaC state backend is introduced. Storage/request costs remain even
+when application compute scales to zero.
+
+Private release archives contain self-contained Go binaries for Linux/macOS,
+amd64/arm64, with checksums and embedded templates/image references. GitHub package
+download credentials remain local to installation, separate from AWS deployment
+credentials and native-provider/GitHub App authentication. Homebrew distribution
+and public releases are later efforts. See [installation](installation.md).
+
+Fresh installation precedes onboarding: GitHub identifiers default to unconfigured,
+no public webhook URL is created, and no provider credentials are fabricated or
+copied from a development account. `mar verify` exercises the credential-free
+hosted fixture; it is not proof of native authentication or GitHub publication.
 
 ## Selected AWS Compute Target
 
@@ -980,6 +995,41 @@ This adds one aggregate execution launch and artifact handoff after the
 provider Map. That cost is accepted for one consistent normalization contract,
 narrower credential exposure, full raw history, and simpler provider runners.
 
+## GitHub Operational Status
+
+One trusted reporting Lambda projects Step Functions execution history and
+immutable S3 completion manifests onto one `Multi-Agent Review` Check per run.
+Preparation retains the resolved head before cloning when possible; the complete
+run manifest remains the canonical review snapshot. A failed early preparation
+with no recorded snapshot is labeled explicitly as not having reviewed the
+current head. Successful duplicate-head suppression produces no additional Check.
+
+The workflow invokes reporting after preparation, after each provider finishes,
+after normalization, and after finalization (including caught failures). Reporting
+does not grant GitHub or AWS write access to native agents. Its GitHub token is
+single-repository Checks write, Issues write, and Pull requests read. Its AWS
+permissions read only the live workflow's execution history, completion metadata,
+and App private key; it cannot read native output bodies or write review artifacts.
+
+Only reporting invocations are serialized, using Lambda reserved concurrency one.
+Each invocation reloads canonical state and finds the Check by App identity, head,
+and run ID before creating or updating it. This also recovers a Check whose create
+response was lost. Provider reviews remain concurrent. No second status database,
+continuously running service, or review/authentication lock is introduced.
+
+A terminal Step Functions EventBridge rule additionally reports execution timeout
+and operator abort, when ordinary workflow steps may not run. This is event-driven,
+not an idle polling service. Event delivery and GitHub availability are not an
+absolute guarantee: bounded retries and explicit CloudWatch errors expose reporting
+problems, but cannot guarantee an always-current GitHub display during outages.
+The underlying review continues when status reporting fails.
+
+The persistent 👀 reaction acknowledges that the PR was picked up. Only the Check
+describes current progress. Completed Checks distinguish full success, partial or
+failed execution, authentication/usage-limit action required, timeout, and abort.
+They do not infer code approval or change repository merge policy. Raw model text
+and error response bodies are never copied into operational status.
+
 ## Deliberately Deferred
 
 The following choices are not part of the current architecture agreement:
@@ -988,12 +1038,11 @@ The following choices are not part of the current architecture agreement:
 - configurable trigger policies and debounce behavior;
 - provider authentication user experience;
 - management UI and operator authentication;
-- operational GitHub Check Run updates;
 - agent responses to human discussion in review threads;
 - queryable findings, analytics, and retrospective processing;
 - automatic model-stage retries and advanced checkpoint recovery;
 - automated S3/database reconciliation;
-- release, installation, and update infrastructure; and
+- upgrade/uninstallation workflows and public/package-manager distribution; and
 - GitHub presentation beyond the initial Milestone 1 review format.
 
 The failed implementation may provide evidence for these decisions, but it is

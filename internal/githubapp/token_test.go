@@ -12,10 +12,47 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestReportingTokenHasOnlyReportingPermissions(t *testing.T) {
+	key := testKey(t, false)
+	want := map[string]string{"checks": "write", "issues": "write", "pull_requests": "read"}
+	for _, extra := range []bool{false, true} {
+		t.Run(fmtBool(extra), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Repositories []string          `json:"repositories"`
+					Permissions  map[string]string `json:"permissions"`
+				}
+				if json.NewDecoder(r.Body).Decode(&request) != nil || !reflect.DeepEqual(request.Permissions, want) || !reflect.DeepEqual(request.Repositories, []string{"repo"}) {
+					t.Errorf("scope=%+v", request)
+				}
+				permissions := map[string]string{"checks": "write", "issues": "write", "pull_requests": "read", "metadata": "read"}
+				if extra {
+					permissions["contents"] = "read"
+				}
+				w.WriteHeader(201)
+				json.NewEncoder(w).Encode(map[string]any{"token": "test", "expires_at": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339), "repository_selection": "selected", "repositories": []map[string]string{{"full_name": "acme/repo"}}, "permissions": permissions})
+			}))
+			defer server.Close()
+			_, err := (Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, APIURL: server.URL}).MintReporting(context.Background(), "repo", key)
+			if (err != nil) != extra {
+				t.Fatalf("extra=%v err=%v", extra, err)
+			}
+		})
+	}
+}
+
+func fmtBool(value bool) string {
+	if value {
+		return "excess scope rejected"
+	}
+	return "exact scope accepted"
+}
 
 func TestMintScopesAndSignsInstallationToken(t *testing.T) {
 	now := time.Date(2026, 8, 23, 20, 0, 0, 0, time.UTC)

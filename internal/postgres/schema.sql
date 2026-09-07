@@ -1,8 +1,6 @@
--- Development schema is replaced, not migrated. The previous provider_reviews
--- table and provider-local normalization columns exist in older local
--- databases. Point MAR_DATABASE_URL at a fresh database in the existing
--- PostgreSQL container before using this schema; do not delete the volume.
--- CREATE TABLE IF NOT EXISTS will not reshape an old review_runs table.
+-- Pre-aggregate development schemas are rejected rather than reshaped. Existing
+-- aggregate review history is preserved; compatible changes are applied below.
+-- Never replace the database or delete its volume to apply an upgrade.
 
 CREATE TABLE IF NOT EXISTS review_runs (
     run_id TEXT PRIMARY KEY CHECK (run_id ~ '^[a-z0-9]{16}$'),
@@ -27,13 +25,14 @@ CREATE TABLE IF NOT EXISTS review_runs (
     normalization_outcome TEXT CHECK (
         normalization_outcome IS NULL OR normalization_outcome IN ('success', 'failed')
     ),
-    normalization_classification TEXT CHECK (
+    normalization_classification TEXT CONSTRAINT review_runs_normalization_classification_check_v2 CHECK (
         normalization_classification IS NULL OR normalization_classification IN (
             'success',
             'invalid_request',
             'authentication_required',
             'launch_failed',
             'native_failed',
+            'usage_limit',
             'invalid_output',
             'credential_detected',
             'timed_out',
@@ -96,12 +95,13 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
     stage TEXT NOT NULL CHECK (stage IN ('provider', 'normalization')),
     attempt_id TEXT NOT NULL CHECK (attempt_id ~ '^[a-z0-9]{16}$'),
     outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failed')),
-    classification TEXT NOT NULL CHECK (classification IN (
+    classification TEXT NOT NULL CONSTRAINT stage_attempts_classification_check_v2 CHECK (classification IN (
         'success',
         'invalid_request',
         'authentication_required',
         'launch_failed',
         'native_failed',
+        'usage_limit',
         'invalid_output',
         'credential_detected',
         'timed_out',
@@ -171,3 +171,27 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
         OR discarded_output_sha256 IS NULL
     )
 );
+
+-- Widen the existing aggregate schema's allowed classifications without
+-- replacing tables or altering any historical records. migrate() holds the
+-- schema advisory lock and applies this transactionally.
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'review_runs'::regclass
+               AND conname = 'review_runs_normalization_classification_check') THEN
+        ALTER TABLE review_runs DROP CONSTRAINT review_runs_normalization_classification_check;
+        ALTER TABLE review_runs ADD CONSTRAINT review_runs_normalization_classification_check_v2
+            CHECK (normalization_classification IS NULL OR normalization_classification IN (
+                'success', 'invalid_request', 'authentication_required', 'launch_failed',
+                'native_failed', 'usage_limit', 'invalid_output', 'credential_detected',
+                'timed_out', 'cancelled', 'artifact_transfer_failed'));
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'stage_attempts'::regclass
+               AND conname = 'stage_attempts_classification_check') THEN
+        ALTER TABLE stage_attempts DROP CONSTRAINT stage_attempts_classification_check;
+        ALTER TABLE stage_attempts ADD CONSTRAINT stage_attempts_classification_check_v2
+            CHECK (classification IN (
+                'success', 'invalid_request', 'authentication_required', 'launch_failed',
+                'native_failed', 'usage_limit', 'invalid_output', 'credential_detected',
+                'timed_out', 'cancelled', 'artifact_transfer_failed'));
+    END IF;
+END $$;

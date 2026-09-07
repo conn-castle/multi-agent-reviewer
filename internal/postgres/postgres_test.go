@@ -275,6 +275,52 @@ func TestRecordInsertsAndRejectsImmutableConflict(t *testing.T) {
 	}
 }
 
+func TestRecordPreservesUsageLimitClassification(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	rec := failedRecord(uniqueRunID(t), time.Now().UTC().Truncate(time.Second))
+	rec.Attempts[0].Classification = "usage_limit"
+	if err := db.Record(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	var class string
+	if err := db.pool.QueryRow(ctx, "SELECT classification FROM stage_attempts WHERE run_id=$1 AND scope='codex'", rec.Run.RunID).Scan(&class); err != nil || class != "usage_limit" {
+		t.Fatalf("class=%s err=%v", class, err)
+	}
+}
+
+func TestUsageLimitUpgradePreservesOldRowsAndIsRepeatable(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	tx, err := db.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	// Transaction-local tables isolate the historical constraint fixture from
+	// the user's database. Nothing is deleted or replaced outside this rollback.
+	schema := "status_test_" + uniqueRunID(t)
+	_, err = tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+`; CREATE TABLE review_runs (normalization_classification TEXT CONSTRAINT review_runs_normalization_classification_check CHECK (normalization_classification IN ('native_failed'))); CREATE TABLE stage_attempts (classification TEXT CONSTRAINT stage_attempts_classification_check CHECK (classification IN ('native_failed'))); INSERT INTO review_runs VALUES ('native_failed'); INSERT INTO stage_attempts VALUES ('native_failed');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migration := schemaSQL[strings.Index(schemaSQL, "-- Widen the existing"):]
+	for i := 0; i < 2; i++ {
+		if _, err := tx.Exec(ctx, migration); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Exec(ctx, "INSERT INTO review_runs VALUES ('usage_limit'); INSERT INTO stage_attempts VALUES ('usage_limit')"); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"review_runs", "stage_attempts"} {
+		var count int
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil || count != 2 {
+			t.Fatalf("table=%s count=%d err=%v", table, count, err)
+		}
+	}
+}
+
 func TestRecordRollsBackWhenLaterRowConflicts(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
