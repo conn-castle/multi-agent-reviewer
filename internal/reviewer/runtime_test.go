@@ -17,7 +17,7 @@ func TestInvocationRuntimeProjectsCredentialsNotAuthSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{AuthSource: auth, Runtime: runtime}
-	home, authHome, work, _, err := cfg.InvocationRuntimePersist(Codex)
+	home, authHome, work, _, err := cfg.InvocationRuntime(Codex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestInvocationRuntimeProjectsCredentialsNotAuthSource(t *testing.T) {
 func TestMissingAuthSourceDoesNotCreateProjection(t *testing.T) {
 	root := t.TempDir()
 	cfg := Config{Runtime: filepath.Join(root, "runtime")}
-	_, _, _, _, err := cfg.InvocationRuntimePersist(Codex)
+	_, _, _, _, err := cfg.InvocationRuntime(Codex)
 	if Classify(err) != AuthenticationRequired {
 		t.Fatalf("missing durable auth source class=%s err=%v", Classify(err), err)
 	}

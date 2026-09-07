@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 )
 
@@ -42,6 +43,7 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		ExtraEnv: append([]EnvAssignment{
 			{Name: "HOME", Value: runtime.Home},
 			{Name: "GROK_HOME", Value: runtime.Auth},
+			{Name: "GROK_AUTH_PATH", Value: filepath.Join(inv.durable, "auth.json")},
 			{Name: "GROK_DISABLE_API_KEY_AUTH", Value: "true"},
 			{Name: "GROK_DISABLE_AUTOUPDATER", Value: "true"},
 			{Name: "GROK_MEMORY", Value: "0"},

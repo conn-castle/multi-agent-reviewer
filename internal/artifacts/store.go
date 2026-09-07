@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,12 @@ var bucketPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])$`)
 
 // MaxManifestBytes is the maximum accepted run or attempt manifest object.
 const MaxManifestBytes = 1 << 20
+
+// ErrAlreadyExists is a failed conditional create, never an overwrite.
+var ErrAlreadyExists = errors.New("object already exists")
+
+// ErrConditionalConflict means S3 could not settle a concurrent conditional write.
+var ErrConditionalConflict = errors.New("conditional write conflicted")
 
 // Store is the immutable byte/file artifact boundary.
 type Store interface {

@@ -92,7 +92,7 @@ func TestProjectCredentialsExcludesContamination(t *testing.T) {
 	}
 }
 
-func TestPersistCredentialsSurvivesAtomicReplacement(t *testing.T) {
+func TestCredentialImportUsesOnlyCompletedCredentialFiles(t *testing.T) {
 	root := t.TempDir()
 	durable := filepath.Join(root, "durable")
 	runtimeAuth := filepath.Join(root, "runtime-auth")
@@ -115,7 +115,7 @@ func TestPersistCredentialsSurvivesAtomicReplacement(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runtimeAuth, "sessions.json"), []byte("session-history"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := PersistCredentials(Codex, runtimeAuth, durable); err != nil {
+	if err := ProjectCredentials(Codex, runtimeAuth, durable, true); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(filepath.Join(durable, "auth.json"))
@@ -133,7 +133,7 @@ func TestPersistCredentialsSurvivesAtomicReplacement(t *testing.T) {
 	}
 }
 
-func TestPersistCredentialsRejectsSymlinkAndEmpty(t *testing.T) {
+func TestCredentialImportRejectsSymlinkAndEmpty(t *testing.T) {
 	root := t.TempDir()
 	durable := filepath.Join(root, "durable")
 	runtimeAuth := filepath.Join(root, "runtime-auth")
@@ -150,7 +150,7 @@ func TestPersistCredentialsRejectsSymlinkAndEmpty(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(runtimeAuth, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
-	err := PersistCredentials(Codex, runtimeAuth, durable)
+	err := ProjectCredentials(Codex, runtimeAuth, durable, true)
 	if err == nil || !strings.Contains(err.Error(), "unsafe symlink") {
 		t.Fatalf("symlink credential err=%v", err)
 	}
@@ -161,7 +161,7 @@ func TestPersistCredentialsRejectsSymlinkAndEmpty(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runtimeAuth, "auth.json"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err = PersistCredentials(Codex, runtimeAuth, durable)
+	err = ProjectCredentials(Codex, runtimeAuth, durable, true)
 	if err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("empty credential err=%v", err)
 	}
@@ -268,7 +268,7 @@ func TestReviewJoinsNativeAndPersistFailures(t *testing.T) {
 		if Classify(item) == NativeFailed {
 			foundNative = true
 		}
-		if strings.Contains(item.Error(), "unsafe symlink") || strings.Contains(item.Error(), "not a regular file") {
+		if strings.Contains(item.Error(), "shared credential link") {
 			foundPersist = true
 		}
 	}
@@ -350,6 +350,16 @@ func TestUnprivilegedChildCanReadAndReplaceProjectedCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	cred := &syscall.Credential{Uid: 65532, Gid: 65532}
+	for _, path := range []string{filepath.Dir(root), root} {
+		if err := os.Chmod(path, 0711); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{durable, filepath.Join(durable, "auth.json")} {
+		if err := os.Chown(path, 65532, 65532); err != nil {
+			t.Fatal(err)
+		}
+	}
 	inv, err := openInvocation(Codex, Config{AuthSource: durable, Runtime: runtime, Credential: cred})
 	if err != nil {
 		t.Fatal(err)
@@ -364,7 +374,7 @@ func TestUnprivilegedChildCanReadAndReplaceProjectedCredentials(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("unprivileged child: %v\n%s", err, out)
 	}
-	if err := inv.persist(); err != nil {
+	if err := inv.checkAuth(); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(filepath.Join(durable, "auth.json"))
@@ -414,8 +424,16 @@ func (r *refreshThenFailRunner) Run(ctx context.Context, spec ProcessSpec) (Proc
 			if err := os.Symlink("/etc/passwd", filepath.Join(r.authHome, "auth.json")); err != nil {
 				return ProcessResult{}, err
 			}
-		} else if err := atomicReplaceFile(filepath.Join(r.authHome, "auth.json"), r.body, 0o600, nil); err != nil {
-			return ProcessResult{}, err
+		} else {
+			// Grok uses an explicit auth path and atomic replacement. Codex's
+			// pinned native writer writes through the credential symlink.
+			if authPath := envValue(spec, "GROK_AUTH_PATH"); authPath != "" {
+				if err := atomicReplaceFile(authPath, r.body, 0o600, nil); err != nil {
+					return ProcessResult{}, err
+				}
+			} else if err := os.WriteFile(filepath.Join(r.authHome, "auth.json"), r.body, 0o600); err != nil {
+				return ProcessResult{}, err
+			}
 		}
 	}
 	if r.cancel {

@@ -17,9 +17,32 @@ through `reviewer cloud-stage`. AWS infrastructure is defined in
 `infrastructure/` against the existing MultiAgentReviewer stack. The
 `hosted-fixture` command provides a deterministic hosted diagnostic.
 Native hosted authentication is `hosted-auth`; live reviews are started with
-`hosted-start`. Local `demo-native` remains available as a cheap native-only
-diagnostic. Both local and hosted review paths project only required
-credentials into a fresh native home.
+`hosted-start`, or automatically from signed GitHub App webhooks once configured.
+Local `demo-native` remains available as a cheap native-only diagnostic. Reviews
+share only provider credentials; native sessions, memories, and caches remain private.
+
+## GitHub automatic reviews
+
+The CDK stack exposes a `WebhookUrl` output backed by a scale-to-zero Lambda.
+Store a webhook secret as an SSM SecureString at
+`/multi-agent-reviewer/github-app/webhook-secret`, then configure the same secret
+and URL in the GitHub App's webhook settings. Subscribe to **Pull request** events.
+Do not put the secret in source code, command-line arguments, or logs.
+
+Opening, reopening, updating, or marking an open PR ready starts all four agents,
+including for drafts. Preparation reviews the current head, not the webhook's
+possibly stale head. A permanent S3 claim prevents a second run from reviewing
+the same PR head. New commits do not cancel existing reviews. Failed delivery
+or workflow-start requests require operator redelivery from GitHub; check the
+delivery response and Lambda logs. Claims remain even if preparation fails after
+claiming a head but before the agents start; this increment does not automatically
+recover those reviews.
+
+Local Docker runs initially import workspace credentials into the ignored
+`.mar-auth/<provider>/` directories. Those become the canonical local stores;
+after reauthentication, update only their credential files rather than the old
+import source. Do not use a shared store as a native session home. No review
+history or native home is imported, and credentials are never copied back.
 
 ## Product Principles
 

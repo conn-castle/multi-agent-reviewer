@@ -107,58 +107,69 @@ func BuildImages(ctx context.Context, repoRoot string, providers []string) error
 
 // Run starts and waits for one provider container.
 func Run(ctx context.Context, job Job) ([]int, error) {
-	projected, persist, err := projectJobAuth(job.Provider, job.Auth)
+	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
 	}
-	job.Auth = projected
-	pids, runErr := runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
-	return pids, reviewer.CombineRunPersist(runErr, persist())
+	job.Auth = shared
+	return runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
 }
 
 // RunNormalize starts and waits for one normalizer container.
 func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
-	projected, persist, err := projectJobAuth(job.Provider, job.Auth)
+	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
 	}
-	job.Auth = projected
-	pids, runErr := runNamedContainer(ctx, job.Name, job.Provider, "normalizer container could not start", NormalizeArgs(job))
-	return pids, reviewer.CombineRunPersist(runErr, persist())
+	job.Auth = shared
+	return runNamedContainer(ctx, job.Name, job.Provider, "normalizer container could not start", NormalizeArgs(job))
 }
 
-func projectJobAuth(provider, durable string) (string, func() error, error) {
+// sharedJobAuth imports credentials once into a dedicated product store. Never
+// mount a developer home or copy stale credentials back after an invocation.
+func sharedJobAuth(provider, durable string) (_ string, retErr error) {
 	if strings.TrimSpace(durable) == "" {
-		return durable, func() error { return nil }, nil
+		return "", reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "subscription auth source is required")
 	}
-	scratch, err := agentLayerTmp()
+	shared := filepath.Join(filepath.Dir(durable), ".mar-auth", provider)
+	if filepath.Base(filepath.Dir(durable)) == ".mar-auth" {
+		shared = durable
+	}
+	if info, err := os.Lstat(shared); err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth store is not a real directory")
+		}
+		return shared, nil
+	} else if !os.IsNotExist(err) {
+		return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth store could not be accessed")
+	}
+	if err := os.MkdirAll(filepath.Dir(shared), 0o700); err != nil {
+		return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth parent could not be created")
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(shared), ".initializing-")
 	if err != nil {
-		return "", nil, reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "subscription auth state could not be projected")
+		return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth store could not be initialized")
 	}
-	dir, err := os.MkdirTemp(scratch, "mar-auth-")
-	if err != nil {
-		return "", nil, reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "subscription auth state could not be projected")
-	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			retErr = errors.Join(retErr, reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "temporary credential import could not be removed"))
+		}
+	}()
 	require := provider == reviewer.Codex || provider == reviewer.Grok || provider == reviewer.Claude
 	if err := reviewer.ProjectCredentials(provider, durable, dir, require); err != nil {
-		rmErr := os.RemoveAll(dir)
-		if rmErr != nil {
-			return "", nil, reviewer.CombineRunPersist(err, rmErr)
-		}
-		return "", nil, err
+		return "", err
 	}
-	persist := func() error {
-		persistErr := reviewer.PersistCredentials(provider, dir, durable)
-		rmErr := os.RemoveAll(dir)
-		if persistErr != nil {
-			return persistErr
-		}
-		if rmErr != nil {
-			return reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "projected credentials could not be removed")
-		}
-		return nil
+	// Even an initially empty Antigravity store is nonempty, making concurrent
+	// directory rename publication exclusive instead of replacing another store.
+	if err := os.WriteFile(filepath.Join(dir, ".initialized"), nil, 0o600); err != nil {
+		return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth initialization marker could not be written")
 	}
-	return dir, persist, nil
+	if err := os.Rename(dir, shared); err != nil {
+		if _, statErr := os.Stat(filepath.Join(shared, ".initialized")); statErr != nil {
+			return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth store could not be published")
+		}
+	}
+	return shared, nil
 }
 
 func agentLayerTmp() (string, error) {

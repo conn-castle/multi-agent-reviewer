@@ -46,27 +46,10 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err := PrepareNativeRuntime(); err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
-	home := filepath.Join(WorkRoot, "home")
-	auth := filepath.Join(RuntimeRoot, "auth")
-	if err := os.RemoveAll(home); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, handoffFailure("task-local directory could not be created")
-	}
-	if err := os.RemoveAll(auth); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, handoffFailure("task-local directory could not be created")
-	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, handoffFailure("task-local directory could not be created")
-	}
-	if err := os.MkdirAll(auth, 0o700); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, handoffFailure("task-local directory could not be created")
-	}
-	if err := reviewer.ProjectCredentials(req.Provider, durableAuthMount, auth, false); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
-	}
-	if err := HandOffWritableDir(home); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
-	}
-	if err := HandOffWritableDir(auth); err != nil {
+	home, auth, checkAuth, err := (reviewer.Config{
+		AuthSource: durableAuthMount, Runtime: RuntimeRoot, Credential: NativeCredential(),
+	}).LoginRuntime(req.Provider)
+	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	cfg, err := config.LoadDefaultConfig(ctx)
@@ -84,8 +67,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
-	persistErr := reviewer.PersistCredentials(req.Provider, auth, durableAuthMount)
-	if err := reviewer.CombineRunPersist(runErr, persistErr); err != nil {
+	if err := reviewer.CombineRunAuthCheck(runErr, checkAuth()); err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: "success"}
@@ -104,7 +86,7 @@ func defaultRunAuthProcess(ctx context.Context, provider, home, auth string, han
 		return err
 	}
 	if provider == reviewer.Antigravity {
-		return runAntigravityAuth(ctx, path, env, handoff, auth, home)
+		return runAntigravityAuth(ctx, path, env, handoff, auth, durableAuthMount, home)
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = env
@@ -140,7 +122,7 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 	case reviewer.Codex:
 		return "/opt/providers/codex/codex", []string{"login", "--device-auth"}, append(base, "CODEX_HOME="+auth, "CODEX_DISABLE_AUTO_UPDATE=1"), nil
 	case reviewer.Grok:
-		return "/opt/providers/grok/grok", []string{"login", "--device-auth"}, append(base, "GROK_HOME="+auth, "GROK_DISABLE_API_KEY_AUTH=true", "GROK_DISABLE_AUTOUPDATER=true"), nil
+		return "/opt/providers/grok/grok", []string{"login", "--device-auth"}, append(base, "GROK_HOME="+auth, "GROK_AUTH_PATH="+filepath.Join(durableAuthMount, "auth.json"), "GROK_DISABLE_API_KEY_AUTH=true", "GROK_DISABLE_AUTOUPDATER=true"), nil
 	case reviewer.Antigravity:
 		return "/opt/providers/antigravity/agy", nil, append(base,
 			"JETSKI_APP_DATA_DIR="+auth,

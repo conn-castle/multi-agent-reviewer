@@ -1,12 +1,15 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
@@ -45,15 +48,32 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		Providers:  SelectedProviders(req.Providers),
 		RunID:      req.RunID,
 		WorkDir:    workDir,
-	}, prepare.Deps{})
+	}, prepare.Deps{ClaimHead: func(ctx context.Context, repoID int64, pr int, head string) error {
+		return claimHead(ctx, store, req.Bucket, req.RunID, repoID, pr, head)
+	}})
+	if errors.Is(err, errDuplicateHead) {
+		if err := writePreparationResult(ctx, store, req, true); err != nil {
+			return Outcome{Status: StatusFinalizerFailed}, err
+		}
+		return Outcome{Status: StatusNoop, Classification: "duplicate_head"}, nil
+	}
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	if err := stage.UploadRun(ctx, store, req.Bucket, prepared, workDir); err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	if err := writePreparationResult(ctx, store, req, false); err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	return out, nil
+}
+
+func writePreparationResult(ctx context.Context, store artifacts.Store, req PrepareRequest, duplicate bool) error {
+	body := []byte(fmt.Sprintf(`{"duplicate_head":%t}`, duplicate))
+	size, sum := artifacts.HashBytes(body)
+	return store.PutImmutable(ctx, req.Bucket, "runs/"+req.RunID+"/preparation.json", bytes.NewReader(body), size, sum, "application/json")
 }
 
 func createPrepareWorkDir(root string) (string, error) {

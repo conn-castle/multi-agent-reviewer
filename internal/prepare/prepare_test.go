@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -213,6 +214,29 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 	diff, err := os.ReadFile(filepath.Join(work, "diff.patch"))
 	if err != nil || !strings.Contains(string(diff), "README") {
 		t.Fatalf("diff=%s err=%v", diff, err)
+	}
+}
+
+func TestPrepareClaimsCurrentResolvedHeadBeforeClone(t *testing.T) {
+	_, base, head := localRepo(t)
+	work := t.TempDir()
+	claimed := false
+	duplicate := errors.New("already claimed")
+	_, err := Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 7, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work}, Deps{
+		Run: githubStub(t, base, head),
+		ClaimHead: func(_ context.Context, repoID int64, pr int, sha string) error {
+			claimed = true
+			if repoID <= 0 || pr != 7 || sha != head {
+				t.Fatalf("claim identity=%d/%d/%s", repoID, pr, sha)
+			}
+			return duplicate
+		},
+	})
+	if !claimed || !errors.Is(err, duplicate) {
+		t.Fatalf("claimed=%v err=%v", claimed, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "checkout")); !os.IsNotExist(err) {
+		t.Fatal("duplicate head was cloned")
 	}
 }
 

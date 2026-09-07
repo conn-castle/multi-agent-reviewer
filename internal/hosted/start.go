@@ -59,19 +59,6 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	if opts.Fixture {
 		machine = outputs.FixtureStateMachineArn
 	}
-	if outputs.StateMachineArn != "" {
-		if err := rejectActive(ctx, clients.SFN, outputs.StateMachineArn); err != nil {
-			return "", err
-		}
-	}
-	if outputs.FixtureStateMachineArn != "" && outputs.FixtureStateMachineArn != outputs.StateMachineArn {
-		if err := rejectActive(ctx, clients.SFN, outputs.FixtureStateMachineArn); err != nil {
-			return "", err
-		}
-	}
-	if err := rejectActiveAuth(ctx, clients.ECS, outputs); err != nil {
-		return "", err
-	}
 	input, err := NewExecutionInput(opts)
 	if err != nil {
 		return "", err
@@ -234,21 +221,6 @@ func validateStart(opts StartOptions, outputs Outputs) error {
 	}
 	if outputs.StateMachineArn == "" {
 		return fmt.Errorf("live state machine is not configured")
-	}
-	return nil
-}
-
-func rejectActive(ctx context.Context, api SFNAPI, machine string) error {
-	out, err := api.ListExecutions(ctx, &sfn.ListExecutionsInput{
-		StateMachineArn: aws.String(machine),
-		StatusFilter:    types.ExecutionStatusRunning,
-		MaxResults:      1,
-	})
-	if err != nil {
-		return fmt.Errorf("hosted executions could not be listed")
-	}
-	if len(out.Executions) > 0 {
-		return fmt.Errorf("a hosted review execution is already running")
 	}
 	return nil
 }

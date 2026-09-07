@@ -29,8 +29,8 @@ func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
 	if !strings.Contains(runtime, "useradd --uid 65532 --gid 65532") {
 		t.Fatal("runtime-base does not create the unprivileged native identity")
 	}
-	if !strings.Contains(runtime, "install -d -m 0700 /var/lib/mar") {
-		t.Fatal("runtime-base does not create a root-only parent for durable auth")
+	if !strings.Contains(runtime, "install -d -m 0711 /var/lib/mar") {
+		t.Fatal("runtime-base does not allow the native child to traverse to shared auth")
 	}
 }
 

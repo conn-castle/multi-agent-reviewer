@@ -26,6 +26,39 @@ type authSSM struct {
 	putErr error
 }
 
+func TestAntigravityLoginKeepsGeminiHomePrivateAndObservesSharedToken(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, "shared")
+	if err := os.Mkdir(shared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	home, auth, check, err := (reviewer.Config{AuthSource: shared, Runtime: filepath.Join(root, "private")}).LoginRuntime(reviewer.Antigravity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Cancellation prevents a native process or OAuth request. Exercise the
+	// login's actual filesystem wiring before the process boundary.
+	_ = runAntigravityAuth(ctx, "/bin/true", nil, nil, auth, shared, home)
+	gemini := filepath.Join(home, ".gemini")
+	if target, err := os.Readlink(gemini); err != nil || target != auth {
+		t.Fatalf("Gemini home target=%q err=%v", target, err)
+	}
+	if err := os.WriteFile(filepath.Join(gemini, "history"), []byte("private-login-state"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gemini, "antigravity-oauth-token"), []byte("synthetic-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 || entries[0].Name() != "antigravity-oauth-token" {
+		t.Fatalf("shared entries=%v err=%v", entries, err)
+	}
+}
+
 func (f *authSSM) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -18,8 +18,7 @@ const (
 	RuntimeRoot = "/work/runtime"
 )
 
-// durableAuthMount is the host-only credential store. The unprivileged child
-// cannot traverse its parent directory. Tests may retarget it.
+// durableAuthMount is the shared, provider-specific credential store. Tests may retarget it.
 var durableAuthMount = AuthMount
 
 // NativeCredential drops to the unprivileged child. A nil Groups slice still
@@ -224,12 +223,12 @@ func requireDurableAuthIsolated(mount string) error {
 	if parentInfo.Mode()&os.ModeSymlink != 0 {
 		return handoffFailure("task-local path contains an unsafe symlink")
 	}
-	if parentInfo.Mode().Perm()&0o011 != 0 {
-		return handoffFailure("durable auth store is child-accessible")
+	if parentInfo.Mode().Perm()&0o001 == 0 {
+		return handoffFailure("shared auth parent is not traversable by the native child")
 	}
 	stat, ok := parentInfo.Sys().(*syscall.Stat_t)
 	if !ok || stat.Uid != 0 {
-		return handoffFailure("durable auth store is child-accessible")
+		return handoffFailure("shared auth parent must be owned by the trusted host")
 	}
 	return nil
 }

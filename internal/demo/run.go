@@ -208,7 +208,7 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 	base := filepath.Join(runDir, "providers", provider)
 	checkout := filepath.Join(base, "checkout")
 	outputDir := filepath.Join(base, "output")
-	auth := filepath.Join(repoRoot, containerrun.AuthDir(provider))
+	auth := containerrun.AuthPath(repoRoot, provider)
 	name := containerrun.ContainerName("native", runID, provider)
 	result := providerResult{
 		Provider:  provider,

@@ -137,6 +137,71 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
   template.resourceCountIs("AWS::ElasticLoadBalancing::LoadBalancer", 0);
 });
 
+test("webhook scales to zero and can only start the live workflow and read its signing secret", () => {
+  const template = synth();
+  template.resourceCountIs("AWS::Lambda::Function", 1);
+  template.resourceCountIs("AWS::Lambda::Url", 1);
+  template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
+  template.hasResourceProperties("AWS::Lambda::Function", {
+    PackageType: "Image",
+    MemorySize: 128,
+    Timeout: 8,
+    Environment: {
+      Variables: Match.objectLike({
+        MAR_WEBHOOK_SECRET_PARAMETER:
+          "/multi-agent-reviewer/github-app/webhook-secret",
+      }),
+    },
+    VpcConfig: Match.absent(),
+  });
+  const policies = template.findResources("AWS::IAM::Policy");
+  const webhookPolicies = Object.entries(policies).filter(([id]) =>
+    id.startsWith("WebhookServiceRole"),
+  );
+  expect(webhookPolicies.length).toBeGreaterThan(0);
+  const text = JSON.stringify(webhookPolicies);
+  expect(text).toContain("states:StartExecution");
+  expect(text).toContain("webhook-secret");
+  for (const forbidden of [
+    "s3:",
+    "ecs:",
+    "secretsmanager:",
+    "elasticfilesystem:",
+    "states:StopExecution",
+  ]) {
+    expect(text).not.toContain(forbidden);
+  }
+  template.resourceCountIs("AWS::Lambda::Alias", 0);
+});
+
+test("live workflow reads an explicit preparation decision before agent fan-out", () => {
+  const defs = machineDefinitions(synth());
+  const live = parseDefinition(
+    defs.find((text) => text.includes("PreparationResult"))!,
+  );
+  const states = live.States as Record<string, Record<string, unknown>>;
+  const preparation = Object.entries(states).find(([name]) =>
+    name.endsWith("Prepare"),
+  )![1];
+  const resultName = String(preparation.Next);
+  const result = states[resultName];
+  expect(result.Resource).toBe("arn:aws:states:::aws-sdk:s3:getObject");
+  expect(JSON.stringify(result.Arguments)).toContain("/preparation.json");
+  expect(String(result.Output)).toContain("$parse($states.result.Body)");
+  const decision = states[String(result.Next)];
+  expect(decision.Type).toBe("Choice");
+  const choices = decision.Choices as Array<Record<string, string>>;
+  expect(
+    states[choices.find((choice) => choice.Condition.includes("= true"))!.Next]
+      .Type,
+  ).toBe("Succeed");
+  expect(
+    states[choices.find((choice) => choice.Condition.includes("= false"))!.Next]
+      .Type,
+  ).toBe("Map");
+  expect(states[String(decision.Default)].Type).toBe("Fail");
+});
+
 test("history, database credentials, and provider auth survive stack removal or replacement", () => {
   const template = synth();
   for (const type of [
@@ -331,7 +396,11 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(reads).toContain("runs/");
       expect(secretNames).toEqual(["MAR_DATABASE_SECRET"]);
     }
-    if (id.startsWith("PrepareTask") || id.startsWith("FixturePrepareTask")) {
+    if (id.startsWith("PrepareTask")) {
+      expect(reads).toContain("review-heads/*");
+      expect(reads).not.toContain("runs/");
+    }
+    if (id.startsWith("FixturePrepareTask")) {
       expect(reads).toBe("");
     }
   }
@@ -387,7 +456,7 @@ test("EFS has isolated provider access points", () => {
   template.hasResourceProperties("AWS::EFS::FileSystem", { Encrypted: true });
 });
 
-test("provider auth mounts EFS behind a root-only parent", () => {
+test("provider auth mounts one provider-specific shared EFS directory", () => {
   const template = synth();
   const tasks = template.findResources("AWS::ECS::TaskDefinition");
   let mounts = 0;

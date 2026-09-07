@@ -41,3 +41,6 @@ __pycache__/
 # Optional: keep uncommented to ignore VS Code settings.
 /.vscode/settings.json
 # <<< agent-layer
+
+# Product-local shared subscription credentials (not native homes).
+/.mar-auth/

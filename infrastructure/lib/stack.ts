@@ -4,6 +4,8 @@ import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecr_assets from "aws-cdk-lib/aws-ecr-assets";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as efs from "aws-cdk-lib/aws-efs";
+import * as ecr from "aws-cdk-lib/aws-ecr";
+import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as rds from "aws-cdk-lib/aws-rds";
@@ -217,6 +219,12 @@ export class ReviewerStack extends cdk.Stack {
       bucket,
       s3WritePrefix: "runs/",
     });
+    prepareTask.definition.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject", "s3:GetObject"],
+        resources: [bucket.arnForObjects("review-heads/*")],
+      }),
+    );
 
     const reviewTasks: Record<string, StageTask> = {};
     for (const provider of [
@@ -330,9 +338,7 @@ export class ReviewerStack extends cdk.Stack {
       databaseSecret: aurora.secret,
     });
 
-    // Auth task definitions mount EFS behind /var/lib/mar so the native child
-    // cannot traverse the durable store. cloud-stage auth and hosted-auth start
-    // those tasks.
+    // Each provider mounts its shared credentials; all native session state is task-local.
     const authTasks: Record<string, StageTask> = {};
     for (const provider of ["codex", "antigravity", "grok"] as const) {
       authTasks[provider] = providerStage(
@@ -361,6 +367,7 @@ export class ReviewerStack extends cdk.Stack {
       finalize: finalizeTask,
       finalizerSg,
       fixture: false,
+      bucket,
     });
     const fixtureMachine = stateMachine(this, "FixtureMachine", {
       vpc,
@@ -373,7 +380,53 @@ export class ReviewerStack extends cdk.Stack {
       finalize: fixtureFinalizeTask,
       finalizerSg,
       fixture: true,
+      bucket,
     });
+
+    const webhookSecretName = "/multi-agent-reviewer/github-app/webhook-secret";
+    const webhookSecret =
+      ssm.StringParameter.fromSecureStringParameterAttributes(
+        this,
+        "WebhookSecret",
+        {
+          parameterName: webhookSecretName,
+        },
+      );
+    const webhookCode =
+      process.env.MAR_CDK_SKIP_IMAGE_BUILD === "1"
+        ? lambda.DockerImageCode.fromEcr(
+            ecr.Repository.fromRepositoryName(
+              this,
+              "TestWebhookRepository",
+              "test-webhook",
+            ),
+          )
+        : lambda.DockerImageCode.fromImageAsset(repoRoot, {
+            file: "docker/Dockerfile",
+            target: "webhook",
+            platform: ecr_assets.Platform.LINUX_AMD64,
+          });
+    const webhook = new lambda.DockerImageFunction(this, "Webhook", {
+      code: webhookCode,
+      architecture: lambda.Architecture.X86_64,
+      memorySize: 128,
+      timeout: cdk.Duration.seconds(8),
+      environment: {
+        MAR_STATE_MACHINE_ARN: reviewMachine.stateMachineArn,
+        MAR_BUCKET: bucket.bucketName,
+        MAR_GITHUB_INSTALLATION_ID: String(props.githubInstallationId),
+        MAR_WEBHOOK_SECRET_PARAMETER: webhookSecretName,
+      },
+      logGroup: new logs.LogGroup(this, "WebhookLogs", {
+        retention: logs.RetentionDays.ONE_WEEK,
+      }),
+    });
+    webhookSecret.grantRead(webhook);
+    reviewMachine.grantStartExecution(webhook);
+    const webhookUrl = webhook.addFunctionUrl({
+      authType: lambda.FunctionUrlAuthType.NONE,
+    });
+    new cdk.CfnOutput(this, "WebhookUrl", { value: webhookUrl.url });
 
     const outputs = {
       stateMachineArn: reviewMachine.stateMachineArn,
@@ -732,6 +785,7 @@ function grantReadOnly(
 }
 
 interface MachineOpts {
+  bucket: s3.IBucket;
   vpc: ec2.Vpc;
   cluster: ecs.Cluster;
   prepare: StageTask;
@@ -784,6 +838,14 @@ function stateMachine(
   );
 
   const definition = reviewDefinition(scope, id, opts);
+  if (!opts.fixture) {
+    role.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [opts.bucket.arnForObjects("runs/*/preparation.json")],
+      }),
+    );
+  }
   return new sfn.StateMachine(scope, id, {
     stateMachineType: sfn.StateMachineType.STANDARD,
     role,
@@ -851,7 +913,56 @@ function reviewDefinition(
   finalize.next(succeeded);
   normalize.addCatch(finalize, preserve);
   normalize.next(finalize);
-  return prepare.next(map).next(normalize);
+  map.next(normalize);
+  if (opts.fixture) {
+    return prepare.next(map);
+  }
+  const prepared = new sfn.CustomState(scope, `${id}PreparationResult`, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::aws-sdk:s3:getObject",
+      Retry: [
+        {
+          ErrorEquals: ["States.TaskFailed"],
+          IntervalSeconds: 2,
+          MaxAttempts: 3,
+          BackoffRate: 2,
+        },
+      ],
+      Arguments: {
+        Bucket: "{% $states.input.bucket %}",
+        Key: '{% "runs/" & $states.input.run_id & "/preparation.json" %}',
+      },
+      Output:
+        '{% $merge([$states.input, {"preparation": $parse($states.result.Body)}]) %}',
+    },
+  });
+  const decision = new sfn.Choice(scope, `${id}HeadClaim`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+  });
+  const duplicate = new sfn.Succeed(scope, `${id}DuplicateHead`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+    outputs: '{% "duplicate_head" %}',
+  });
+  decision.when(
+    sfn.Condition.jsonata(
+      `{% $states.input.preparation.duplicate_head = false %}`,
+    ),
+    map,
+  );
+  decision.when(
+    sfn.Condition.jsonata(
+      `{% $states.input.preparation.duplicate_head = true %}`,
+    ),
+    duplicate,
+  );
+  decision.otherwise(
+    new sfn.Fail(scope, `${id}InvalidPreparation`, {
+      error: "invalid_preparation_result",
+    }),
+  );
+  return prepare.next(prepared).next(decision);
 }
 
 function itemSelector(fixture: boolean): string {

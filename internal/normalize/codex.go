@@ -24,7 +24,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	if err != nil {
 		return err
 	}
-	home, auth, work, persist, err := n.InvocationRuntimePersist(provider)
+	home, auth, work, checkAuth, err := n.InvocationRuntime(provider)
 	if err != nil {
 		return err
 	}
@@ -62,10 +62,10 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	result, runErr := n.runner().Run(ctx, spec)
 	if err := reviewer.ClassifyNativeFailure(provider, "exec-normalize", result, runErr); err != nil {
 		result.Zero()
-		return reviewer.CombineRunPersist(err, persist())
+		return reviewer.CombineRunAuthCheck(err, checkAuth())
 	}
 	result.Zero()
-	return reviewer.CombineRunPersist(copyRawOutput(lastMessage, req.OutputPath), persist())
+	return reviewer.CombineRunAuthCheck(copyRawOutput(lastMessage, req.OutputPath), checkAuth())
 }
 
 func (n CodexNormalizer) runner() reviewer.Runner {

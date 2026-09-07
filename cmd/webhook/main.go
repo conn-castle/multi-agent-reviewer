@@ -1,0 +1,41 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"os"
+	"strconv"
+
+	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
+)
+
+func main() {
+	cfg, err := config.LoadDefaultConfig(context.Background())
+	if err != nil {
+		log.Fatal("AWS configuration could not be loaded")
+	}
+	installation, err := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
+	if err != nil || installation <= 0 {
+		log.Fatal("GitHub installation is not configured")
+	}
+	parameters := ssm.NewFromConfig(cfg)
+	handler := webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: os.Getenv("MAR_STATE_MACHINE_ARN"), Bucket: os.Getenv("MAR_BUCKET"), InstallationID: installation,
+		Secret: func(ctx context.Context) ([]byte, error) {
+			out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(os.Getenv("MAR_WEBHOOK_SECRET_PARAMETER")), WithDecryption: aws.Bool(true)})
+			if err != nil {
+				return nil, err
+			}
+			if out.Parameter == nil || out.Parameter.Value == nil {
+				return nil, errors.New("webhook secret unavailable")
+			}
+			return []byte(*out.Parameter.Value), nil
+		},
+	}
+	lambda.Start(handler.Handle)
+}

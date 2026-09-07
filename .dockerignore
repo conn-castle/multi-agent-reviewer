@@ -1,5 +1,6 @@
 .git
 .agent-layer
+.mar-auth
 .codex
 .claude-config
 .agy
