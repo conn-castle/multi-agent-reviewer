@@ -264,17 +264,19 @@ func writeChecks(ctx context.Context, hub githubCLI, dest string, observed time.
 }
 
 func writeStatuses(ctx context.Context, hub githubCLI, dest string, observed time.Time, owner, name, head string) error {
-	status, combined, err := hub.get(ctx, fmt.Sprintf("repos/%s/%s/commits/%s/status", owner, name, head))
+	path := fmt.Sprintf("repos/%s/%s/commits/%s/status", owner, name, head)
+	status, combined, err := hub.get(ctx, path)
 	if err != nil {
 		if status == 401 || status == 403 {
-			return fmt.Errorf("GitHub authentication is required")
+			return fmt.Errorf("GitHub GET %s returned HTTP %d; verify token validity, repository access, Commit statuses read permission, and API rate limits", safeAPIPath(path), status)
 		}
 		return fmt.Errorf("GitHub commit statuses were unavailable")
 	}
-	listStatus, listBody, err := hub.slurp(ctx, fmt.Sprintf("repos/%s/%s/commits/%s/statuses?per_page=100", owner, name, head))
+	path = fmt.Sprintf("repos/%s/%s/commits/%s/statuses?per_page=100", owner, name, head)
+	listStatus, listBody, err := hub.slurp(ctx, path)
 	if err != nil {
 		if listStatus == 401 || listStatus == 403 {
-			return fmt.Errorf("GitHub authentication is required")
+			return fmt.Errorf("GitHub GET %s returned HTTP %d; verify token validity, repository access, Commit statuses read permission, and API rate limits", safeAPIPath(path), listStatus)
 		}
 		return fmt.Errorf("GitHub commit statuses were unavailable")
 	}

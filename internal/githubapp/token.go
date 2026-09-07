@@ -93,7 +93,7 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, publica
 	if err != nil {
 		return "", mintFailure(ErrMintPrivateKey)
 	}
-	permissions := map[string]string{"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read"}
+	permissions := map[string]string{"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "statuses": "read"}
 	if publication {
 		permissions = map[string]string{"contents": "read", "pull_requests": "write"}
 	}
@@ -182,7 +182,12 @@ func validResponse(response installationTokenResponse, owner, name string, now t
 	if response.Permissions["pull_requests"] != "read" {
 		return false
 	}
-	allowed := map[string]struct{}{"contents": {}, "pull_requests": {}, "issues": {}, "checks": {}, "metadata": {}}
+	allowed := map[string]struct{}{"contents": {}, "pull_requests": {}, "issues": {}, "checks": {}, "statuses": {}, "metadata": {}}
+	for name := range allowed {
+		if name != "metadata" && response.Permissions[name] != "read" {
+			return false
+		}
+	}
 	for name, value := range response.Permissions {
 		if _, ok := allowed[name]; !ok || value != "read" {
 			return false

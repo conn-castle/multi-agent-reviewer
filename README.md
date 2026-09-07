@@ -23,6 +23,37 @@ share only provider credentials; native sessions, memories, and caches remain pr
 
 ## GitHub automatic reviews
 
+### GitHub App setup
+
+Create the App with these **repository permissions** (no organization or account
+permissions are required):
+
+| GitHub setting | Minimum access | Purpose |
+| --- | --- | --- |
+| Contents | Read-only | Clone the repository and read commits/files |
+| Pull requests | Read and write | Read PRs/discussions and publish reviews |
+| Issues | Read-only | Read PR conversation, timeline, and linked issues |
+| Checks | Read-only | Read check runs and annotations |
+| Commit statuses | Read-only | Read combined and individual commit statuses |
+| Metadata | Read-only (automatic) | Identify the repository |
+
+**Checks and Commit statuses are separate permissions; both are required.**
+The development App historically has Checks write access, but the product only
+needs read access. Preparation requests a single-repository token with the five
+explicit read permissions above. Publication requests only Contents read and
+Pull requests write; neither token is given to a review agent.
+
+Install the App on each repository to be reviewed. After changing App permissions,
+the installation owner must approve the new permissions before new tokens can
+use them. Store the private key in SSM SecureString and configure the App ID,
+installation ID, and private-key parameter name in the CDK context. Never store
+the key in source control. Automatic per-user App creation is not implemented;
+any future registration manifest must use this permission set.
+
+Enable webhooks and subscribe to **Pull request** events. No other event
+subscription is required for automatic reviews; review comments and issue
+comments do not trigger a new review.
+
 The CDK stack exposes a `WebhookUrl` output backed by a scale-to-zero Lambda.
 Store a webhook secret as an SSM SecureString at
 `/multi-agent-reviewer/github-app/webhook-secret`, then configure the same secret

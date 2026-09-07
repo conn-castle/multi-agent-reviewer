@@ -474,6 +474,25 @@ func TestCheckAnnotationsRecordUnavailableRuns(t *testing.T) {
 	}
 }
 
+func TestCommitStatusPermissionErrorsIdentifyTheEndpoint(t *testing.T) {
+	for _, suffix := range []string{"/status", "/statuses?per_page=100"} {
+		t.Run(suffix, func(t *testing.T) {
+			hub := githubCLI{run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
+				for _, arg := range args {
+					if strings.HasSuffix(arg, suffix) {
+						return nil, &CommandError{Name: "gh", Stderr: []byte("secret-response HTTP 403")}
+					}
+				}
+				return []byte(`{"state":"success","statuses":[]}`), nil
+			}}
+			err := writeStatuses(context.Background(), hub, filepath.Join(t.TempDir(), "statuses.json"), time.Now(), "acme", "widget", strings.Repeat("a", 40))
+			if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "Commit statuses read") || !strings.Contains(err.Error(), strings.Split(suffix, "?")[0]) || strings.Contains(err.Error(), "secret-response") {
+				t.Fatalf("status error = %v", err)
+			}
+		})
+	}
+}
+
 func TestLinkedIssuePermissionFailureIsExplicit(t *testing.T) {
 	dir := t.TempDir()
 	hub := githubCLI{run: func(_ context.Context, _ string, args []string, opts RunOpts) ([]byte, error) {
