@@ -56,21 +56,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		// Preserve the resolved identity before cloning so preparation failures
 		// can be reported against that head, not a later push. Reporting cannot
 		// prevent the review; the complete run manifest also records this head.
-		body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
-		size, sum := artifacts.HashBytes(body)
-		reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		key := "runs/" + req.RunID + "/head.json"
-		err := store.PutImmutable(reportCtx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
-		if errors.Is(err, artifacts.ErrAlreadyExists) {
-			var existing bytes.Buffer
-			if _, _, readErr := store.GetExact(reportCtx, req.Bucket, key, &existing, 1024); readErr == nil && bytes.Equal(existing.Bytes(), body) {
-				err = nil
-			}
-		}
-		if err != nil {
-			log.Printf("ERROR review_status_head_write_failed run_id=%s", req.RunID)
-		}
+		writeReportingHead(ctx, store, req.Bucket, req.RunID, head)
 		return nil
 	}})
 	if errors.Is(err, errDuplicateHead) {
@@ -90,6 +76,24 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	}
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	return out, nil
+}
+
+func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runID, head string) {
+	body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
+	size, sum := artifacts.HashBytes(body)
+	reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	key := "runs/" + runID + "/head.json"
+	err := store.PutImmutable(reportCtx, bucket, key, bytes.NewReader(body), size, sum, "application/json")
+	if errors.Is(err, artifacts.ErrAlreadyExists) {
+		var existing bytes.Buffer
+		if _, _, readErr := store.GetExact(reportCtx, bucket, key, &existing, 1024); readErr == nil && bytes.Equal(existing.Bytes(), body) {
+			err = nil
+		}
+	}
+	if err != nil {
+		log.Printf("ERROR review_status_head_write_failed run_id=%s error=%v", runID, err)
+	}
 }
 
 func writePreparationResult(ctx context.Context, store artifacts.Store, req PrepareRequest, duplicate bool) error {

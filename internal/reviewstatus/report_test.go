@@ -46,13 +46,14 @@ func (s *executionStub) GetExecutionHistory(_ context.Context, in *sfn.GetExecut
 }
 
 type harness struct {
-	r         Reporter
-	execution *executionStub
-	objects   map[string][]byte
-	checks    []Check
-	eyes      int
-	requests  int
-	input     cloudstage.PrepareRequest
+	r          Reporter
+	execution  *executionStub
+	objects    map[string][]byte
+	checks     []Check
+	eyes       int
+	eyesStatus int
+	requests   int
+	input      cloudstage.PrepareRequest
 }
 
 func newHarness(t *testing.T) *harness {
@@ -83,6 +84,10 @@ func newHarness(t *testing.T) *harness {
 				t.Error(err)
 			}
 		case r.Method == "POST" && r.URL.Path == "/repos/acme/widget/issues/7/reactions":
+			if h.eyesStatus != 0 {
+				http.Error(w, "reaction rejected", h.eyesStatus)
+				return
+			}
 			var body map[string]string
 			json.NewDecoder(r.Body).Decode(&body)
 			if body["content"] != "eyes" {
@@ -258,6 +263,19 @@ func TestNoCheckForUnresolvedRunningOrDuplicateHead(t *testing.T) {
 				t.Fatalf("unexpected GitHub requests: %d", h.requests)
 			}
 		})
+	}
+}
+
+func TestReactionFailureFailsReportingAfterSuccessfulCheck(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.eyesStatus = http.StatusForbidden
+	err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("err=%v", err)
+	}
+	if len(h.checks) != 1 || h.eyes != 0 {
+		t.Fatalf("checks=%d eyes=%d", len(h.checks), h.eyes)
 	}
 }
 

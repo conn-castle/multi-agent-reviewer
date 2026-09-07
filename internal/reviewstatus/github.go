@@ -37,21 +37,27 @@ type Output struct {
 }
 
 func (g GitHub) request(ctx context.Context, method, path string, body, result any) error {
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("GitHub reporting request could not be encoded")
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("GitHub reporting request could not be encoded")
+		}
+		reader = bytes.NewReader(raw)
 	}
 	base := g.URL
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, method, base+path, reader)
 	if err != nil {
 		return fmt.Errorf("GitHub reporting URL is invalid")
 	}
 	req.Header.Set("Authorization", "Bearer "+g.Token)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	client := http.Client{Timeout: 10 * time.Second}
 	if g.HTTP != nil {

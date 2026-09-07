@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,6 +76,30 @@ func TestLookupPaginatesAndDoesNotUpdateAnotherAppsCheck(t *testing.T) {
 	}
 	if gets != 2 || patches != 1 {
 		t.Fatalf("gets=%d patches=%d", gets, patches)
+	}
+}
+
+func TestReportingGETOmitsJSONBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s", r.Method)
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			t.Errorf("Content-Type = %q", ct)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(body) != 0 {
+			t.Errorf("GET body = %q", body)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"head": map[string]string{"sha": strings.Repeat("a", 40)}})
+	}))
+	defer server.Close()
+	head, err := (GitHub{URL: server.URL, Token: "secret-token"}).Head(context.Background(), "acme/widget", 7)
+	if err != nil || head != strings.Repeat("a", 40) {
+		t.Fatalf("head=%s err=%v", head, err)
 	}
 }
 
