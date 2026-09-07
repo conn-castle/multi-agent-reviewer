@@ -45,6 +45,8 @@ test("release templates need no development account or local Docker assets", () 
   }
   expect(template.Parameters.GitHubAppId.Default).toBe(0);
   expect(template.Parameters.GitHubInstallationId.Default).toBe(0);
+  let webhookUrls = 0;
+  let webhookPermissions = 0;
   for (const [id, resource] of Object.entries(template.Resources) as Array<
     [
       string,
@@ -54,13 +56,18 @@ test("release templates need no development account or local Docker assets", () 
       },
     ]
   >) {
-    if (
-      id.startsWith("Webhook") &&
-      ["AWS::Lambda::Url", "AWS::Lambda::Permission"].includes(resource.Type)
-    ) {
+    if (!id.startsWith("Webhook")) continue;
+    if (resource.Type === "AWS::Lambda::Url") {
       expect(resource.Condition).toBeDefined();
+      webhookUrls++;
+    }
+    if (resource.Type === "AWS::Lambda::Permission") {
+      expect(resource.Condition).toBeDefined();
+      webhookPermissions++;
     }
   }
+  expect(webhookUrls).toBeGreaterThan(0);
+  expect(webhookPermissions).toBeGreaterThan(0);
   const assets = Template.fromStack(stacks.assets);
   assets.resourceCountIs("AWS::S3::Bucket", 1);
   assets.resourceCountIs("AWS::ECR::Repository", 1);
@@ -97,6 +104,47 @@ test("release templates need no development account or local Docker assets", () 
       ],
     },
   });
+});
+
+test("release GitHub ID parameters remain CloudFormation references in runtime environment", () => {
+  const { reviewer } = releaseStacks(new cdk.App());
+  const template = Template.fromStack(reviewer).toJSON();
+  const appIds: unknown[] = [];
+  const installationIds: unknown[] = [];
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (
+          item &&
+          typeof item === "object" &&
+          "Name" in item &&
+          "Value" in item
+        ) {
+          const env = item as { Name: string; Value: unknown };
+          if (env.Name === "MAR_GITHUB_APP_ID") appIds.push(env.Value);
+          if (env.Name === "MAR_GITHUB_INSTALLATION_ID")
+            installationIds.push(env.Value);
+        }
+        visit(item);
+      }
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    if (rec.MAR_GITHUB_APP_ID !== undefined) appIds.push(rec.MAR_GITHUB_APP_ID);
+    if (rec.MAR_GITHUB_INSTALLATION_ID !== undefined)
+      installationIds.push(rec.MAR_GITHUB_INSTALLATION_ID);
+    for (const value of Object.values(rec)) visit(value);
+  };
+  visit(template.Resources);
+  expect(appIds.length).toBeGreaterThan(0);
+  expect(installationIds.length).toBeGreaterThan(0);
+  for (const value of appIds) {
+    expect(value).toEqual({ Ref: "GitHubAppId" });
+  }
+  for (const value of installationIds) {
+    expect(value).toEqual({ Ref: "GitHubInstallationId" });
+  }
 });
 
 test("release ECS and Lambda images pull by parameterized digest, never by tag", () => {

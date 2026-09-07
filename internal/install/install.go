@@ -128,7 +128,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if assets["RepositoryUri"] != expectedURI {
 		return fmt.Errorf("asset repository does not belong to expected destination account/region")
 	}
-	authorization, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{RegistryIds: []string{opts.Account}})
+	authorization, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
 	if err != nil {
 		return fmt.Errorf("authorize destination ECR: %w", err)
 	}

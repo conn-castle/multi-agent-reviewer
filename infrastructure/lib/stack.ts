@@ -68,6 +68,10 @@ function requirePositiveInteger(name: string, value: number): number {
   return value;
 }
 
+function githubIdString(id: number): string {
+  return cdk.Tokenization.stringifyNumber(id);
+}
+
 export class ReviewerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ReviewerStackProps) {
     super(scope, id, props);
@@ -408,8 +412,8 @@ export class ReviewerStack extends cdk.Stack {
       environment: {
         MAR_EXECUTION_PREFIX: `arn:${this.partition}:states:${this.region}:${this.account}:execution:`,
         MAR_BUCKET: bucket.bucketName,
-        MAR_GITHUB_APP_ID: String(props.githubAppId),
-        MAR_GITHUB_INSTALLATION_ID: String(props.githubInstallationId),
+        MAR_GITHUB_APP_ID: githubIdString(props.githubAppId),
+        MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
         MAR_GITHUB_PRIVATE_KEY_PARAMETER: props.githubPrivateKeyParameterName,
       },
       logGroup: new logs.LogGroup(this, "ReviewStatusLogs", {
@@ -519,7 +523,7 @@ export class ReviewerStack extends cdk.Stack {
       environment: {
         MAR_STATE_MACHINE_ARN: reviewMachine.stateMachineArn,
         MAR_BUCKET: bucket.bucketName,
-        MAR_GITHUB_INSTALLATION_ID: String(props.githubInstallationId),
+        MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
         MAR_WEBHOOK_SECRET_PARAMETER: webhookSecretName,
       },
       logGroup: new logs.LogGroup(this, "WebhookLogs", {
@@ -686,8 +690,10 @@ function trustedStage(
     secrets.MAR_GITHUB_APP_PRIVATE_KEY = ecs.Secret.fromSsmParameter(
       opts.githubKey,
     );
-    environment.MAR_GITHUB_APP_ID = String(opts.githubAppId);
-    environment.MAR_GITHUB_INSTALLATION_ID = String(opts.githubInstallationId);
+    environment.MAR_GITHUB_APP_ID = githubIdString(opts.githubAppId);
+    environment.MAR_GITHUB_INSTALLATION_ID = githubIdString(
+      opts.githubInstallationId,
+    );
   }
   if (opts.databaseSecret) {
     secrets.MAR_DATABASE_SECRET = ecs.Secret.fromSecretsManager(

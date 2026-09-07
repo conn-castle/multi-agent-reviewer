@@ -9,9 +9,10 @@ is planned separately.
 
 - A published release and permission to download its private GitHub assets and
   GHCR packages. Releases remain private during development.
-- AWS credentials for the intended account and region. For this initial installer,
-  use an administrator deployment identity; it creates IAM roles and policies.
-  Do not use a production account for disposable development demos.
+- AWS credentials for a dedicated disposable or non-production account and
+  region. For this initial installer, use a short-lived administrator
+  deployment identity (IAM Identity Center / SSO or an assumed role); it
+  creates IAM roles and policies. Do not use a production account.
 - A commercial AWS region supporting Aurora PostgreSQL 16.13 and Serverless v2
   auto-pause. Other AWS partitions are not supported by this installer.
 - At least 101 available unreserved Lambda concurrency slots before installation.
