@@ -48,9 +48,8 @@ jobs:
           for (const target of ['trusted','codex','claude','antigravity','grok','webhook','review-status']) {
             const result = spawnSync('gh', ['api', `/orgs/${owner}/packages/container/${encodeURIComponent(`${repo}/${target}`)}`], {encoding:'utf8'});
             const pkg = JSON.parse(result.stdout);
-            const connected = pkg.repository?.full_name?.toLowerCase() === process.env.GITHUB_REPOSITORY.toLowerCase();
-            if (result.status === 0 ? pkg.visibility !== 'private' || !connected : pkg.status !== '404') {
-              throw new Error(`Package ${target} must be absent or private and connected to ${process.env.GITHUB_REPOSITORY}: ${result.stderr}`);
+            if (result.status === 0 ? pkg.visibility !== 'private' : pkg.status !== '404') {
+              throw new Error(`Package ${target} must be absent or private: ${result.stderr}`);
             }
           }
           JS
@@ -64,10 +63,11 @@ jobs:
               --target "$target" --file docker/Dockerfile --tag "$image" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --metadata-file ".agent-layer/tmp/release-images/$target.json" --push .
+            # GITHUB_TOKEN omits repository metadata from this API response.
+            # The authenticated push above verifies workflow write access.
             if ! gh api "/orgs/${IMAGE_NAMESPACE%%/*}/packages/container/${encoded_package_name}" \
-              | jq -e --arg repository "$GITHUB_REPOSITORY" \
-                '.visibility == "private" and ((.repository.full_name // "" | ascii_downcase) == ($repository | ascii_downcase))' >/dev/null; then
-              echo "Package $target could not be verified as private and connected to $GITHUB_REPOSITORY" >&2
+              | jq -e '.visibility == "private"' >/dev/null; then
+              echo "Package $target could not be verified as private" >&2
               exit 1
             fi
           done
