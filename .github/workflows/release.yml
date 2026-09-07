@@ -58,11 +58,13 @@ jobs:
           mkdir -p .agent-layer/tmp/release-images
           for target in trusted codex claude antigravity grok webhook review-status; do
             image="ghcr.io/$IMAGE_NAMESPACE/$target:$TAG"
+            package_name="${IMAGE_NAMESPACE#*/}/${target}"
+            encoded_package_name="$(jq -rn --arg package "$package_name" '$package | @uri')"
             docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
               --target "$target" --file docker/Dockerfile --tag "$image" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --metadata-file ".agent-layer/tmp/release-images/$target.json" --push .
-            if ! gh api "/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/mar%2F${target}" \
+            if ! gh api "/orgs/${IMAGE_NAMESPACE%%/*}/packages/container/${encoded_package_name}" \
               | jq -e --arg repository "$GITHUB_REPOSITORY" \
                 '.visibility == "private" and ((.repository.full_name // "" | ascii_downcase) == ($repository | ascii_downcase))' >/dev/null; then
               echo "Package $target could not be verified as private and connected to $GITHUB_REPOSITORY" >&2
