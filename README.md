@@ -25,6 +25,12 @@ share only provider credentials; native sessions, memories, and caches remain pr
 
 ## GitHub automatic reviews
 
+The hosted management access page uses the **same GitHub App** for user sign-in,
+with explicit administrator grants entered by GitHub username. Configure its
+initial owner using `mar access configure`; see
+[management sign-in and recovery](docs/installation.md#management-sign-in-and-access).
+This does not replace the review connection setup below or provider onboarding.
+
 ### GitHub App setup
 
 Create the App with these **repository permissions** (no organization or account

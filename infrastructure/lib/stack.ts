@@ -13,6 +13,7 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import { Construct } from "constructs";
 
 export const DROPPED_CAPABILITIES = [
@@ -52,6 +53,7 @@ export const IMAGE_TARGETS = [
   "grok",
   "webhook",
   "review-status",
+  "management",
 ] as const;
 export type ImageTarget = (typeof IMAGE_TARGETS)[number];
 
@@ -565,6 +567,61 @@ export class ReviewerStack extends cdk.Stack {
       value: webhookUrl.url,
       condition: connected,
     });
+
+    const authTable = new dynamodb.Table(this, "ManagementAuth", {
+      partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: "expires",
+      encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    const management = new lambda.DockerImageFunction(this, "Management", {
+      code: lambda.DockerImageCode.fromEcr(repository, {
+        tagOrDigest: props.imageDigests.management,
+      }),
+      architecture: lambda.Architecture.X86_64,
+      memorySize: 128,
+      timeout: cdk.Duration.seconds(30),
+      reservedConcurrentExecutions: 2,
+      environment: { MAR_AUTH_TABLE: authTable.tableName },
+      logGroup: new logs.LogGroup(this, "ManagementLogs", {
+        retention: logs.RetentionDays.ONE_WEEK,
+      }),
+    });
+    (management.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests.management),
+    );
+    authTable.grant(
+      management,
+      "dynamodb:GetItem",
+      "dynamodb:PutItem",
+      "dynamodb:DeleteItem",
+      "dynamodb:Query",
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter", "ssm:GetParameters"],
+        resources: ["oauth", "outputs"].map((name) =>
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: `multi-agent-reviewer/management/${name}`,
+          }),
+        ),
+      }),
+    );
+    const managementURL = management.addFunctionUrl({
+      authType: lambda.FunctionUrlAuthType.NONE,
+    });
+    // No URL -> function environment reference: it would create a dependency cycle.
+    // Runtime and CLI read this trusted URL directly from deployment outputs.
+    new ssm.StringParameter(this, "ManagementOutputs", {
+      parameterName: "/multi-agent-reviewer/management/outputs",
+      stringValue: JSON.stringify({ url: managementURL.url }),
+    });
+    new cdk.CfnOutput(this, "ManagementUrl", { value: managementURL.url });
 
     const outputs = {
       stateMachineArn: reviewMachine.stateMachineArn,

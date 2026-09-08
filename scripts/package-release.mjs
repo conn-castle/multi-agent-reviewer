@@ -16,11 +16,11 @@ if (!/^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(values.versi
 }
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const out = path.resolve(values.out);
-const targets = ["trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status"];
+const targets = ["trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status", "management"];
 const images = JSON.parse(fs.readFileSync(values.images, "utf8"));
 if (Object.keys(images).sort().join() !== [...targets].sort().join() ||
     targets.some(target => !/^ghcr\.io\/[a-z0-9/_.-]+@sha256:[a-f0-9]{64}$/.test(images[target]))) {
-  throw new Error("images.json must contain exactly seven digest-pinned GHCR references");
+  throw new Error(`images.json must contain exactly ${targets.length} digest-pinned GHCR references`);
 }
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.mkdirSync(out); // Refuse to overwrite an earlier release build.

@@ -251,7 +251,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 				account = "999999999999"
 			}
 			err := Install(context.Background(), testBundle(), Options{Account: account, Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
-			want := "Lambda needs 101"
+			want := "Lambda needs 103"
 			if wrongAccount {
 				want = "does not match"
 			}
@@ -262,5 +262,17 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 				t.Fatalf("preflight performed unexpected calls: mutations=%d cloud=%d", mutations, cloudCalls)
 			}
 		})
+	}
+}
+
+func TestApplicationOutputsRequireManagementURL(t *testing.T) {
+	if err := requiredApplicationOutputs(map[string]string{"FixtureStateMachineArn": "arn"}); err == nil || !strings.Contains(err.Error(), "management URL") {
+		t.Fatalf("missing management URL accepted: %v", err)
+	}
+	if err := requiredApplicationOutputs(map[string]string{"ManagementUrl": "https://workspace.example"}); err == nil {
+		t.Fatal("missing fixture output accepted")
+	}
+	if err := requiredApplicationOutputs(map[string]string{"FixtureStateMachineArn": "arn", "ManagementUrl": "https://workspace.example"}); err != nil {
+		t.Fatal(err)
 	}
 }

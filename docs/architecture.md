@@ -1030,6 +1030,34 @@ failed execution, authentication/usage-limit action required, timeout, and abort
 They do not infer code approval or change repository merge policy. Raw model text
 and error response bodies are never copied into operational status.
 
+## Management authentication
+
+The management slice is a separate Go Lambda Function URL serving embedded HTML,
+with two reserved concurrency slots. It remains reachable while review connection
+parameters are unset, but is locked until an AWS-authorized operator configures
+the existing GitHub App's OAuth credentials and initial owner. The management
+Lambda can read only its OAuth/deployment parameters and access its DynamoDB auth
+table; it cannot read review/provider credentials or start review tasks.
+
+OAuth uses browser-bound, single-use state and PKCE S256. Opaque HttpOnly/Secure
+SameSite=Lax session cookies identify hashed DynamoDB records with an eight-hour
+expiry; application checks, not delayed TTL cleanup, enforce expiry. Exact-origin
+and session-CSRF checks protect mutations. Unauthenticated login starts are
+bounded per client address from the Function URL source IP; a browser that still
+has a valid pending flow reuses it instead of creating another. Every authorized
+request reads current configuration and a strongly consistent grant. Recovery generations isolate old
+grants; grant generations prevent removed/re-added users from reviving sessions.
+GitHub user access/refresh tokens are not retained after identity verification.
+
+The AWS-only `mar access configure` command saves the initial owner's stable GitHub
+ID and OAuth settings in SSM SecureString. `--replace` resets all access to a new
+owner/configuration generation. The current origin comes from a separate deployed
+SSM output to avoid a Function URL dependency cycle and stale secret copies.
+Additional administrators are added through username lookup and confirmation.
+All admitted users have management permissions; teams and automatic organization
+membership/departure enforcement are not implemented. See the
+[installation guide](installation.md#management-sign-in-and-access) for setup and limits.
+
 ## Deliberately Deferred
 
 The following choices are not part of the current architecture agreement:
@@ -1037,7 +1065,7 @@ The following choices are not part of the current architecture agreement:
 - archive size limits and initial submodule and Git LFS behavior;
 - configurable trigger policies and debounce behavior;
 - provider authentication user experience;
-- management UI and operator authentication;
+- management UI beyond the sign-in/access page, including guided integration setup;
 - agent responses to human discussion in review threads;
 - queryable findings, analytics, and retrospective processing;
 - automatic model-stage retries and advanced checkpoint recovery;

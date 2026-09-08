@@ -14,7 +14,7 @@ import (
 //go:embed assets/*
 var assets embed.FS
 
-var Targets = []string{"trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status"}
+var Targets = []string{"trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status", "management"}
 var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$`)
 
 type Bundle struct {
@@ -38,7 +38,7 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 		return b, fmt.Errorf("invalid embedded release: %w", err)
 	}
 	if !versionPattern.MatchString(b.Version) || len(b.Images) != len(Targets) {
-		return b, fmt.Errorf("release must have a version and exactly seven images")
+		return b, fmt.Errorf("release must have a version and exactly %d images", len(Targets))
 	}
 	for _, target := range Targets {
 		ref, err := name.NewDigest(b.Images[target], name.StrictValidation)
