@@ -22,15 +22,25 @@ func (c Config) InvocationRuntime(provider string) (home, auth, work string, che
 	return inv.Home, inv.Auth, inv.Work, inv.checkAuth, nil
 }
 
-// LoginRuntime is the same shared credential layout but permits absent credentials
-// while the native login acquires them.
-func (c Config) LoginRuntime(provider string) (home, auth string, check func() error, err error) {
+// LoginRuntime prepares native login and returns its completion function. Codex
+// starts without existing credentials because device login deletes/revokes them.
+// Only a successful native login publishes its newly acquired auth.json; this
+// is not review-time snapshot copy-back. Other providers use shared credentials.
+func (c Config) LoginRuntime(provider string) (home, auth string, complete func(error) error, err error) {
 	runtime, durable, err := projectCredentialRuntime(provider, c, true)
 	if err != nil {
 		return "", "", nil, err
 	}
 	inv := invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable}
-	return inv.Home, inv.Auth, inv.checkAuth, nil
+	if provider == Codex {
+		return inv.Home, inv.Auth, func(runErr error) error {
+			if runErr != nil {
+				return runErr
+			}
+			return projectCredentials(provider, inv.Auth, durable, true, c.Credential)
+		}, nil
+	}
+	return inv.Home, inv.Auth, inv.finish, nil
 }
 
 func gitSafeEnv(checkout string) []EnvAssignment {

@@ -16,12 +16,14 @@ var ErrMissing = errors.New("record not found")
 var ErrExists = errors.New("record already exists")
 
 type Record struct {
-	User       User   `json:"user"`
-	Generation string `json:"generation"`
-	Grant      string `json:"grant"`
-	CSRF       string `json:"csrf"`
-	Verifier   string `json:"verifier"`
-	Expires    int64  `json:"expires"`
+	stored     string
+	User       User               `json:"user"`
+	Generation string             `json:"generation"`
+	Grant      string             `json:"grant"`
+	CSRF       string             `json:"csrf"`
+	Verifier   string             `json:"verifier"`
+	Expires    int64              `json:"expires"`
+	Connection *ConnectionAttempt `json:"connection,omitempty"`
 }
 
 type Store interface {
@@ -43,6 +45,38 @@ type DynamoStore struct {
 	Table string
 }
 
+// Replace changes only the exact attempt observed by the caller. A stale form
+// or concurrent start must never overwrite a newer connection attempt.
+func (s DynamoStore) Replace(ctx context.Context, pk, sk string, before, after Record) error {
+	old, err := json.Marshal(before)
+	if err != nil {
+		return errors.New("auth record encoding failed")
+	}
+	if before.stored != "" {
+		old = []byte(before.stored)
+	}
+	raw, err := json.Marshal(after)
+	if err != nil {
+		return errors.New("auth record encoding failed")
+	}
+	item := key(pk, sk)
+	item["data"] = &types.AttributeValueMemberS{Value: string(raw)}
+	_, err = s.API.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: aws.String(s.Table), Item: item,
+		ConditionExpression:       aws.String("#data = :before"),
+		ExpressionAttributeNames:  map[string]string{"#data": "data"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":before": &types.AttributeValueMemberS{Value: string(old)}},
+	})
+	var conflict *types.ConditionalCheckFailedException
+	if errors.As(err, &conflict) {
+		return ErrExists
+	}
+	if err != nil {
+		return fmt.Errorf("connection attempt update failed: %w", err)
+	}
+	return nil
+}
+
 func key(pk, sk string) map[string]types.AttributeValue {
 	return map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}, "sk": &types.AttributeValueMemberS{Value: sk}}
 }
@@ -56,6 +90,7 @@ func decodeRecord(item map[string]types.AttributeValue) (Record, error) {
 	if !ok || json.Unmarshal([]byte(raw.Value), &r) != nil {
 		return r, errors.New("invalid auth record")
 	}
+	r.stored = raw.Value
 	return r, nil
 }
 

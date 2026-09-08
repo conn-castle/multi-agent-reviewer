@@ -847,8 +847,8 @@ runs native login. Fixture tasks do not mount EFS or receive provider secrets.
 
 EFS is mounted at `/var/lib/mar/auth`, accessible to the unprivileged native
 child through a root-owned traversable parent. Native homes remain task-local:
-Codex, Antigravity, and local Claude receive credential-file symlinks into the
-shared store; Grok uses its separate `GROK_AUTH_PATH`. Native writers update the
+Codex reviews/normalization, Antigravity, and local Claude receive credential-file
+symlinks into the shared store; Grok uses its separate `GROK_AUTH_PATH`. Native writers update the
 shared credential files directly. There is no invocation snapshot to copy back
 on exit. The host checks for missing/invalid credentials and detached credential
 links, reporting failures instead of silently saving an isolated replacement.
@@ -872,8 +872,16 @@ old directory. Both Git and Docker build contexts exclude `.mar-auth/`.
 `hosted-auth` uses each provider's native login. Codex and Grok use device
 login; Antigravity uses interactive login with the authorization response
 supplied on stdin; Claude reads the setup-token from stdin into SSM. There is
-no custom OAuth refresh client. Login uses the same private-home/shared-credential
-layout. Neither review start nor login rejects an active review. Interactive
+no custom OAuth refresh client. Codex device login clears/revokes its existing
+login before acquiring a new credential, so it starts in an empty private home
+without a shared credential link. After native login succeeds, the host securely
+publishes only the new `auth.json` to EFS with an atomic replacement and native-user
+ownership. Failed or cancelled login never publishes its private candidate;
+existing shared credentials are not exposed to native login for revocation.
+This explicit login publication is separate from review-time refresh: reviews
+still write directly to shared credentials and never copy a snapshot back.
+Other providers retain the private-home/shared-credential login layout.
+Neither review start nor login rejects an active review. Interactive
 `hosted-auth` retains a best-effort check against another interactive auth task;
 this is not an atomic lock or a concurrency guarantee. The Codex normalizer
 follows its run's reviewers, but can overlap other runs' Codex invocations.
@@ -1034,10 +1042,12 @@ and error response bodies are never copied into operational status.
 
 The management slice is a separate Go Lambda Function URL serving embedded HTML,
 with two reserved concurrency slots. It remains reachable while review connection
-parameters are unset, but is locked until an AWS-authorized operator configures
-the existing GitHub App's OAuth credentials and initial owner. The management
-Lambda can read only its OAuth/deployment parameters and access its DynamoDB auth
-table; it cannot read review/provider credentials or start review tasks.
+parameters are unset, but is locked until an AWS-authorized installer completes
+the GitHub App Manifest flow and configures OAuth credentials and the initial owner. The management
+Lambda can read its OAuth/deployment parameters and access its DynamoDB auth
+table. It can start and describe only the dedicated Codex connection workflow,
+and read/delete checkpoints under its UI-specific SSM handoff prefix. It cannot
+read durable review/provider credentials, pass IAM roles, or start review tasks.
 
 OAuth uses browser-bound, single-use state and PKCE S256. Opaque HttpOnly/Secure
 SameSite=Lax session cookies identify hashed DynamoDB records with an eight-hour
@@ -1049,14 +1059,43 @@ request reads current configuration and a strongly consistent grant. Recovery ge
 grants; grant generations prevent removed/re-added users from reviving sessions.
 GitHub user access/refresh tokens are not retained after identity verification.
 
-The AWS-only `mar access configure` command saves the initial owner's stable GitHub
-ID and OAuth settings in SSM SecureString. `--replace` resets all access to a new
-owner/configuration generation. The current origin comes from a separate deployed
+Normal `mar install` or resumable `mar github connect` creates the review App
+through GitHub's official Manifest flow. The existing management Function URL
+hosts an unguessable, expiring setup route and one-time conversion callback. It
+can read only the request/completion markers and write only the temporary
+credential result; it cannot read that result or canonical App credentials. The
+AWS-authorized CLI copies the PEM, OAuth client secret, and webhook secret directly
+to SSM SecureString, validates the App and installation, and updates only the two
+CloudFormation GitHub ID parameters while preserving every other parameter.
+
+The AWS-only `mar access configure` command remains a recovery path for adopting
+an existing App. `--replace` resets all access to a new owner/configuration
+generation. The current origin comes from a separate deployed
 SSM output to avoid a Function URL dependency cycle and stale secret copies.
 Additional administrators are added through username lookup and confirmation.
 All admitted users have management permissions; teams and automatic organization
 membership/departure enforcement are not implemented. See the
 [installation guide](installation.md#management-sign-in-and-access) for setup and limits.
+
+### Native Codex connection
+
+An authenticated connection page wraps the existing Codex authentication task in
+a dedicated Standard Step Functions execution, limited to twenty minutes including
+Fargate startup; native login retains its fifteen-minute deadline. Its role can
+run only CodexAuthTask, with scoped ECS-sync EventBridge/stop/describe permissions.
+There are no automatic model-task retries. A non-expiring DynamoDB attempt pointer
+is claimed before starting AWS execution; conditional replacement and frozen
+execution input/name make duplicate clicks and uncertain starts resumable.
+
+The page reads a validated, non-consuming checkpoint from encrypted SSM. It renders
+only the fixed Codex device-approval URL and validated code to admitted users, with
+no-store headers and no external referrers. Device codes are not copied into
+DynamoDB or application logs. Native exit performs bounded checkpoint cleanup;
+the page also cleans terminal attempts. Abrupt task termination may leave a
+checkpoint until the page is reopened or retried. Success is the native task's
+terminal result, not a credential-health probe. Missing execution history is
+explicitly unknown. Timeout/cancellation retry waits for the native deadline to
+elapse before allowing another writer; CLI/browser simultaneous login is unsupported.
 
 ## Deliberately Deferred
 
@@ -1064,8 +1103,8 @@ The following choices are not part of the current architecture agreement:
 
 - archive size limits and initial submodule and Git LFS behavior;
 - configurable trigger policies and debounce behavior;
-- provider authentication user experience;
-- management UI beyond the sign-in/access page, including guided integration setup;
+- other provider connection interfaces and immediate native-login cancellation;
+- the first-review management UI beyond the implemented GitHub App setup;
 - agent responses to human discussion in review threads;
 - queryable findings, analytics, and retrospective processing;
 - automatic model-stage retries and advanced checkpoint recovery;

@@ -34,14 +34,46 @@ func (d *fakeDynamo) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...
 	if d.fail != nil {
 		return nil, d.fail
 	}
-	if aws.ToString(in.ConditionExpression) != "attribute_not_exists(pk)" {
-		d.t.Error("create can overwrite")
+	switch aws.ToString(in.ConditionExpression) {
+	case "attribute_not_exists(pk)":
+	case "#data = :before":
+		before, ok := in.ExpressionAttributeValues[":before"].(*dbtypes.AttributeValueMemberS)
+		current, exists := d.item["data"].(*dbtypes.AttributeValueMemberS)
+		if !ok || !exists || in.ExpressionAttributeNames["#data"] != "data" || before.Value != current.Value {
+			return nil, &dbtypes.ConditionalCheckFailedException{}
+		}
+	default:
+		d.t.Error("unconditional write")
 	}
 	if d.conflict {
 		return nil, &dbtypes.ConditionalCheckFailedException{}
 	}
 	d.item = in.Item
 	return &dynamodb.PutItemOutput{}, nil
+}
+
+func TestConnectionPointerCASUsesStoredBytesAndHasNoTTL(t *testing.T) {
+	d := &fakeDynamo{t: t, item: map[string]dbtypes.AttributeValue{
+		"pk":   &dbtypes.AttributeValueMemberS{Value: "connection:codex"},
+		"sk":   &dbtypes.AttributeValueMemberS{Value: "current"},
+		"data": &dbtypes.AttributeValueMemberS{Value: `{ "connection": { "id": "older" }, "extra": true }`},
+	}}
+	s := DynamoStore{API: d, Table: "auth"}
+	ctx := context.Background()
+	before, err := s.Get(ctx, "connection:codex", "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := Record{Connection: &ConnectionAttempt{ID: "newer"}}
+	if err := s.Replace(ctx, "connection:codex", "current", before, after); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.item["expires"]; ok {
+		t.Fatal("attempt pointer can expire while native login runs")
+	}
+	if err := s.Replace(ctx, "connection:codex", "current", before, after); !errors.Is(err, ErrExists) {
+		t.Fatal("stale replacement accepted")
+	}
 }
 func (d *fakeDynamo) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
 	if d.fail != nil {
@@ -183,6 +215,12 @@ func TestConfigureOwnerSecureStorageAndExplicitRecovery(t *testing.T) {
 	}
 	if p.batches != 1 || p.gets != getsBefore {
 		t.Fatalf("config load was not one GetParameters call: batches=%d gets=%d", p.batches, p.gets-getsBefore)
+	}
+	if _, err = ConfigureGenerated(ctx, p, f.h.GitHub, "owner", "client", "secret"); err != nil {
+		t.Fatalf("same generated configuration did not resume: %v", err)
+	}
+	if _, err = ConfigureGenerated(ctx, p, f.h.GitHub, "owner", "client", "different"); err == nil {
+		t.Fatal("generated configuration replaced a different secret")
 	}
 	if _, err = Configure(ctx, p, f.h.GitHub, "alice", "client", "secret", false); err == nil {
 		t.Fatal("owner silently replaced")

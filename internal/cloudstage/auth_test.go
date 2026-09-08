@@ -3,6 +3,8 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,46 @@ type authSSM struct {
 	mu     sync.Mutex
 	values map[string]string
 	putErr error
+}
+
+func TestNativeAuthFinishesWithBoundedCleanupEvenAfterCancellation(t *testing.T) {
+	for _, authErr := range []error{nil, errors.New("native login failed"), context.DeadlineExceeded} {
+		api := &authSSM{values: map[string]string{}}
+		h, err := authhandoff.New(api, authhandoff.Binding{Provider: "codex", AttemptID: "testattempt00001", HandoffID: "0123456789abcdef0123456789abcdef", CheckpointParameter: "/multi-agent-reviewer/auth-handoff/ui-codex/test/checkpoint"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := h.Publish(ctx, authhandoff.Checkpoint{URL: "https://auth.openai.com/codex/device", Code: "ABCD-1234", ResponseShape: "browser-device-approval"}); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		out, got := finishNativeAuth(ctx, "codex", authErr, func(clean context.Context) error {
+			if clean.Err() != nil {
+				t.Fatal("cleanup inherited cancelled login context")
+			}
+			deadline, ok := clean.Deadline()
+			if !ok || time.Until(deadline) > 10*time.Second {
+				t.Fatal("cleanup is unbounded")
+			}
+			return h.Cleanup(clean)
+		})
+		if len(api.values) != 0 {
+			t.Fatal("native exit left approval checkpoint behind")
+		}
+		if authErr == nil {
+			if got != nil || out.Status != StatusRecorded {
+				t.Fatal("successful cleanup did not complete auth")
+			}
+		} else if !errors.Is(got, authErr) || out.Status != StatusFinalizerFailed {
+			t.Fatal("native error hidden")
+		}
+	}
+	cleanupErr := errors.New("checkpoint cleanup failed")
+	out, err := finishNativeAuth(context.Background(), "codex", nil, func(context.Context) error { return cleanupErr })
+	if !errors.Is(err, cleanupErr) || out.Status != StatusFinalizerFailed {
+		t.Fatal("cleanup failure reported as unqualified success")
+	}
 }
 
 func TestAntigravityLoginKeepsGeminiHomePrivateAndObservesSharedToken(t *testing.T) {
@@ -51,7 +93,7 @@ func TestAntigravityLoginKeepsGeminiHomePrivateAndObservesSharedToken(t *testing
 	if err := os.WriteFile(filepath.Join(gemini, "antigravity-oauth-token"), []byte("synthetic-token"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := check(); err != nil {
+	if err := check(nil); err != nil {
 		t.Fatal(err)
 	}
 	if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 || entries[0].Name() != "antigravity-oauth-token" {
@@ -163,7 +205,7 @@ func TestAuthObserverParsesPinnedGrokDeviceInstructions(t *testing.T) {
 func TestAuthCommandUsesFreshHomeNotDurableMount(t *testing.T) {
 	home := filepath.Join(WorkRoot, "home")
 	auth := filepath.Join(RuntimeRoot, "auth")
-	_, _, env, err := authCommand(reviewer.Codex, home, auth)
+	_, args, env, err := authCommand(reviewer.Codex, home, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +215,9 @@ func TestAuthCommandUsesFreshHomeNotDurableMount(t *testing.T) {
 	}
 	if strings.Contains(joined, "CODEX_HOME="+AuthMount) {
 		t.Fatal("Codex login pointed CODEX_HOME at the durable mount")
+	}
+	if !strings.Contains(strings.Join(args, " "), `-c cli_auth_credentials_store="file"`) {
+		t.Fatal("Codex login must save to its file credential store")
 	}
 }
 
@@ -185,8 +230,19 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic-test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic-test")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	ssmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Amz-Target") != "AmazonSSM.DeleteParameter" {
+			t.Errorf("unexpected SSM operation: %s", r.Header.Get("X-Amz-Target"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer ssmServer.Close()
+	t.Setenv("AWS_ENDPOINT_URL_SSM", ssmServer.URL)
 	parent := t.TempDir()
-	if err := os.Chmod(parent, 0700); err != nil {
+	if err := os.Chmod(parent, 0711); err != nil {
 		t.Fatal(err)
 	}
 	source := filepath.Join(parent, "credentials")
@@ -197,7 +253,7 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 	durableAuthMount = source
 	t.Cleanup(func() { durableAuthMount, runAuthProcess = oldMount, oldRun })
 	runAuthProcess = func(ctx context.Context, provider, home, auth string, _ *authhandoff.Handoff) error {
-		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `test ! -r "$STORE" && test -w "$HOME" && /usr/bin/mktemp /tmp/mar-auth-test.XXXXXX >/dev/null && printf synthetic-login > "$AUTH/auth.json"`)
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `test ! -e "$AUTH/auth.json" && test ! -L "$AUTH/auth.json" && test -w "$HOME" && printf synthetic-login > "$AUTH/auth.json"`)
 		cmd.Env = []string{"HOME=" + home, "AUTH=" + auth, "STORE=" + source}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: NativeCredential()}
 		return cmd.Run()
@@ -210,6 +266,29 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 	body, err := os.ReadFile(filepath.Join(source, "auth.json"))
 	if err != nil || string(body) != "synthetic-login" {
 		t.Fatalf("native credential was not persisted: %v", err)
+	}
+	writeCandidate := runAuthProcess
+	for _, nativeErr := range []error{errors.New("native login failed"), context.Canceled, context.DeadlineExceeded} {
+		t.Run(nativeErr.Error(), func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(source, "auth.json"), []byte("existing-synthetic"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			runAuthProcess = func(ctx context.Context, provider, home, auth string, h *authhandoff.Handoff) error {
+				if err := writeCandidate(ctx, provider, home, auth, h); err != nil {
+					t.Errorf("native candidate setup failed: %v", err)
+					return err
+				}
+				return nativeErr
+			}
+			result, err := Authenticate(context.Background(), request, Host{})
+			if !errors.Is(err, nativeErr) || result.Status != StatusFinalizerFailed {
+				t.Fatalf("native failure lost: outcome=%+v err=%v", result, err)
+			}
+			body, err := os.ReadFile(filepath.Join(source, "auth.json"))
+			if err != nil || string(body) != "existing-synthetic" {
+				t.Fatal("failed native login published its private candidate")
+			}
+		})
 	}
 }
 

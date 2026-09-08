@@ -75,6 +75,7 @@ func TestInvalidAndUnneededDeliveriesDoNotStartWork(t *testing.T) {
 		{"tampered", 401, func(r *events.LambdaFunctionURLRequest, _ *Handler) { r.Body += " " }},
 		{"missing-signature", 401, func(r *events.LambdaFunctionURLRequest, _ *Handler) { delete(r.Headers, "x-hub-signature-256") }},
 		{"wrong-installation", 403, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.InstallationID = 321 }},
+		{"unconfigured-installation", 403, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.InstallationID = 0 }},
 		{"ignored-action", 200, func(r *events.LambdaFunctionURLRequest, _ *Handler) { *r = signedRequest("edited") }},
 		{"ping", 200, func(r *events.LambdaFunctionURLRequest, _ *Handler) { r.Headers["x-github-event"] = "ping" }},
 		{"missing-delivery", 400, func(r *events.LambdaFunctionURLRequest, _ *Handler) { delete(r.Headers, "x-github-delivery") }},

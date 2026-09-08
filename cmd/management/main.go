@@ -8,7 +8,9 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -22,6 +24,11 @@ func main() {
 		log.Fatal("management auth table is not configured")
 	}
 	p := ssm.NewFromConfig(cfg)
-	h := management.Handler{Store: management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, GitHub: management.NewGitHub(), Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
+	store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}
+	machine := os.Getenv("MAR_CODEX_AUTH_MACHINE")
+	if machine == "" {
+		log.Fatal("Codex connection workflow is not configured")
+	}
+	h := management.Handler{Store: store, Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
 	lambda.Start(management.FunctionURL(h))
 }

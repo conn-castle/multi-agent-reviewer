@@ -77,6 +77,28 @@ func TestTakeCheckpointRejectsWrongBinding(t *testing.T) {
 	}
 }
 
+func TestPeekSurvivesRefreshUntilConsumed(t *testing.T) {
+	api := &fakeSSM{}
+	h := testHandoff(t, api)
+	ctx := context.Background()
+	checkpoint := Checkpoint{URL: "https://auth.openai.com/codex/device", Code: "ABCD-1234", ResponseShape: "browser-device-approval"}
+	if err := h.Publish(ctx, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got, found, err := h.PeekCheckpoint(ctx)
+		if err != nil || !found || got != checkpoint {
+			t.Fatalf("peek: %v %v", found, err)
+		}
+	}
+	if _, found, err := h.TakeCheckpoint(ctx); err != nil || !found {
+		t.Fatal("CLI consume failed")
+	}
+	if _, found, err := h.PeekCheckpoint(ctx); err != nil || found {
+		t.Fatal("consumed checkpoint still present")
+	}
+}
+
 func TestWaitResponseFailsWhenDeleteFails(t *testing.T) {
 	raw := `{"kind":"response","provider":"codex","attempt_id":"codexattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","response":"secret-code"}`
 	ssm := &fakeSSM{values: map[string]string{"/multi-agent-reviewer/auth-handoff/x/response": raw}, failDel: true}
