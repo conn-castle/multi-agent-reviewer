@@ -64,6 +64,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	}
 	fmt.Fprintf(out, "Release %s → AWS account %s, region %s\n", b.Version, opts.Account, opts.Region)
 	cfn := cloudformation.NewFromConfig(cfg)
+	var assetsStack *cfntypes.Stack
 	// Inspect both names before creating anything. Never adopt existing resources
 	// just because they happen to have the expected names.
 	for _, stackName := range []string{"MarAssets", "MultiAgentReviewer"} {
@@ -75,6 +76,12 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			if err = checkStack(stack, b.ID()); err != nil {
 				return err
 			}
+			if err = checkPendingUpdate(ctx, cfn, stack, b.ID()); err != nil {
+				return err
+			}
+		}
+		if stackName == "MarAssets" {
+			assetsStack = stack
 		}
 	}
 	existing, err := findStack(ctx, cfn, "MultiAgentReviewer")
@@ -82,22 +89,30 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		return err
 	}
 	if existing != nil {
-		if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, b.ID(), out); err != nil {
+		if err = checkAssetBindings(assetsStack, existing); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "This exact release is already installed. Run mar verify to exercise it. Connect GitHub next:\n  mar github connect --organization <github-org> --admin <github-user> --account %s --region %s", opts.Account, opts.Region)
-		if opts.Profile != "" {
-			fmt.Fprintf(out, " --profile %s", opts.Profile)
+	}
+	if existing != nil && assetsStack != nil && releaseID(assetsStack) == b.ID() && (releaseID(existing) == b.ID() || updating(existing)) {
+		outputs, waitErr := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, b.ID(), out)
+		if waitErr != nil {
+			return waitErr
 		}
-		fmt.Fprintln(out)
+		if err = requiredApplicationOutputs(outputs); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "This exact release is already installed.")
+		printInstallNextSteps(out, opts, outputs, existing)
 		return nil
 	}
-	quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
-	if err != nil {
-		return fmt.Errorf("check Lambda concurrency: %w", err)
-	}
-	if quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 103 {
-		return fmt.Errorf("Lambda needs 103 available unreserved concurrency slots before reserving one reporter and two management slots; request a regional concurrency quota increase (no resources created)")
+	if existing == nil {
+		quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
+		if err != nil {
+			return fmt.Errorf("check Lambda concurrency: %w", err)
+		}
+		if quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 103 {
+			return fmt.Errorf("Lambda needs 103 available unreserved concurrency slots before reserving one reporter and two management slots; request a regional concurrency quota increase (no resources created)")
+		}
 	}
 	sourceAuth, err := releaseAuth(opts.ReleaseUsername, opts.ReleaseToken)
 	if err != nil {
@@ -111,7 +126,11 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			return fmt.Errorf("%s: %w", target, err)
 		}
 	}
-	fmt.Fprintln(out, "This creates private S3/ECR storage, a VPC, EFS, Aurora, DynamoDB authentication storage, Fargate task definitions, workflows, and Lambda functions. AWS usage/storage charges apply. No GitHub or provider accounts are connected.")
+	if existing == nil {
+		fmt.Fprintln(out, "This creates private S3/ECR storage, a VPC, EFS, Aurora, DynamoDB authentication storage, Fargate task definitions, workflows, and Lambda functions. AWS usage/storage charges apply. No GitHub or provider accounts are connected.")
+	} else {
+		fmt.Fprintln(out, "This updates the existing MAR installation using inspected CloudFormation change sets. Existing GitHub configuration and stored credentials are preserved. Resource removal and persistent-resource replacement are refused. AWS usage/storage charges apply.")
+	}
 	if !opts.Yes {
 		fmt.Fprintf(out, "Type %s to install into this account: ", opts.Account)
 		response, err := bufio.NewReader(in).ReadString('\n')
@@ -127,6 +146,10 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		if assets[key] == "" {
 			return fmt.Errorf("asset stack is missing %s output", key)
 		}
+	}
+	storageParameters, err := applicationStorageParameters(existing, assets)
+	if err != nil {
+		return err
 	}
 	expectedURI := fmt.Sprintf("%s.dkr.ecr.%s.amazonaws.com/%s", opts.Account, opts.Region, assets["RepositoryName"])
 	if assets["RepositoryUri"] != expectedURI {
@@ -160,10 +183,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if err != nil {
 		return fmt.Errorf("upload deployment template: %w", err)
 	}
-	parameters := []cfntypes.Parameter{
-		{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String(assets["Bucket"])},
-		{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])},
-	}
+	parameters := storageParameters
 	for _, target := range Targets {
 		ref, _ := name.NewDigest(b.Images[target], name.StrictValidation)
 		parts := strings.Split(target, "-")
@@ -183,18 +203,72 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if err = requiredApplicationOutputs(outputs); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "Infrastructure installed. GitHub and provider onboarding are not configured.")
-	fmt.Fprintln(out, "Management:", outputs["ManagementUrl"], "(locked until GitHub is connected)")
-	fmt.Fprintf(out, "Connect GitHub:\n  mar github connect --organization <github-org> --admin <github-user> --account %s --region %s", opts.Account, opts.Region)
-	if opts.Profile != "" {
-		fmt.Fprintf(out, " --profile %s", opts.Profile)
+	if existing == nil {
+		fmt.Fprintln(out, "Infrastructure installed. GitHub and provider onboarding are not configured.")
+	} else {
+		fmt.Fprintln(out, "Infrastructure updated. Existing GitHub configuration and stored credentials were preserved; run verification to check the updated installation.")
 	}
-	fmt.Fprintln(out)
+	printInstallNextSteps(out, opts, outputs, existing)
+	return nil
+}
+
+func printInstallNextSteps(out io.Writer, opts Options, outputs map[string]string, existing *cfntypes.Stack) {
+	fmt.Fprintln(out, "Management:", outputs["ManagementUrl"])
+	configured := map[string]bool{}
+	if existing != nil {
+		for _, p := range existing.Parameters {
+			configured[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue) != "" && aws.ToString(p.ParameterValue) != "0"
+		}
+	}
+	if !configured["GitHubAppId"] || !configured["GitHubInstallationId"] {
+		fmt.Fprintf(out, "Connect GitHub:\n  mar github connect --organization <github-org> --admin <github-user> --account %s --region %s", opts.Account, opts.Region)
+		if opts.Profile != "" {
+			fmt.Fprintf(out, " --profile %s", opts.Profile)
+		}
+		fmt.Fprintln(out)
+	}
 	fmt.Fprintf(out, "Verify: mar verify --account %s --region %s", opts.Account, opts.Region)
 	if opts.Profile != "" {
 		fmt.Fprintf(out, " --profile %s", opts.Profile)
 	}
 	fmt.Fprintln(out)
+}
+
+func applicationStorageParameters(existing *cfntypes.Stack, assets map[string]string) ([]cfntypes.Parameter, error) {
+	if existing != nil {
+		// Recheck AFTER assets update, before copying images or constructing the
+		// application plan. Adding a bucket and changing an output is not a
+		// CloudFormation replacement, but must not redirect an existing app.
+		stack := &cfntypes.Stack{Outputs: []cfntypes.Output{
+			{OutputKey: aws.String("Bucket"), OutputValue: aws.String(assets["Bucket"])},
+			{OutputKey: aws.String("RepositoryName"), OutputValue: aws.String(assets["RepositoryName"])},
+		}}
+		if err := checkAssetBindings(stack, existing); err != nil {
+			return nil, err
+		}
+		return nil, nil // updateParameters uses the prior storage values.
+	}
+	return []cfntypes.Parameter{
+		{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String(assets["Bucket"])},
+		{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])},
+	}, nil
+}
+
+func checkAssetBindings(assets, application *cfntypes.Stack) error {
+	if assets == nil {
+		return fmt.Errorf("existing application has no MAR asset stack; refusing to create replacement storage")
+	}
+	outputs := map[string]string{}
+	for _, value := range assets.Outputs {
+		outputs[aws.ToString(value.OutputKey)] = aws.ToString(value.OutputValue)
+	}
+	parameters := map[string]string{}
+	for _, value := range application.Parameters {
+		parameters[aws.ToString(value.ParameterKey)] = aws.ToString(value.ParameterValue)
+	}
+	if outputs["Bucket"] == "" || outputs["RepositoryName"] == "" || parameters["ArtifactsBucket"] != outputs["Bucket"] || parameters["ImageRepositoryName"] != outputs["RepositoryName"] {
+		return fmt.Errorf("existing application's storage references do not match MarAssets; refusing to redirect existing data")
+	}
 	return nil
 }
 

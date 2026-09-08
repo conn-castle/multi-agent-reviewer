@@ -704,8 +704,10 @@ deployment engine and owner of deployed stack state. Release production uses CDK
 for synthesis; the Go `mar` installer submits packaged templates through the AWS
 SDK so installation needs no Node.js, Docker, or source checkout. Do not add a
 separate deployment ledger, generic repair framework, or automatic updater.
-The first installer creates new installations, reuses the same release, and
-rejects implicit upgrades or adoption. TypeScript is CDK's
+The installer creates new installations, reuses the same release, and updates
+MAR-owned installations through inspected CloudFormation change sets while
+preserving configuration. Resource removal and stateful replacement require
+separately reviewed migrations; unowned stacks are never adopted. TypeScript is CDK's
 native interface; using CDK's Go bindings would still require the Node.js/JSII
 toolchain without improving the separate Go application runtime.
 
@@ -1205,7 +1207,7 @@ The following choices are not part of the current architecture agreement:
 - queryable findings, analytics, and retrospective processing;
 - automatic model-stage retries and advanced checkpoint recovery;
 - automated S3/database reconciliation;
-- upgrade/uninstallation workflows and public/package-manager distribution; and
+- destructive migration/uninstallation workflows and public/package-manager distribution; and
 - GitHub presentation beyond the initial Milestone 1 review format.
 
 The failed implementation may provide evidence for these decisions, but it is

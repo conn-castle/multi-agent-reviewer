@@ -232,8 +232,8 @@ any extra statements must live in the stack resource. The deny uses
 `Principal: "*"`, which also prevents IAM administrators from deleting objects.
 
 Use AWS SSO device authorization, not a localhost callback. Follow the
-[installation guide](docs/installation.md); this first installer creates new
-installations and does not perform upgrades. Do not
+[installation guide](docs/installation.md); the installer creates new
+installations and performs guarded in-place updates of MAR-owned stacks. Do not
 delete or replace EFS, Aurora, or other persistent resources without a new
 authorization.
 Aurora, its database secret, and EFS are retained on stack removal or

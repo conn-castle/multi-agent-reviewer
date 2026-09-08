@@ -84,7 +84,7 @@ authenticated account fails before any resources are changed. The CLI prints the
 account, region, release, and resource summary, then asks you to type the account
 number. `--yes` skips only that confirmation, not identity or prerequisite checks.
 
-Installation performs these steps:
+A new installation performs these steps (the update path is described below):
 
 1. Check AWS identity, existing stack ownership, Lambda quota, and release image access.
 2. Create `MarAssets`: a private, encrypted, versioned S3 bucket and private ECR repository.
@@ -106,10 +106,42 @@ binary; CloudFormation owns deployed stack state. GitHub download credentials ar
 not passed to AWS tasks or persisted by the installer.
 
 Rerunning the same release reuses its completed stacks and identical image tags.
-An interrupted create can be waited on again. A differently owned/versioned stack
-or a failed deployment produces an explicit error; this command does not adopt,
-upgrade, repair, or delete it. If the local process stops, an already-started AWS
-deployment continues. Inspect CloudFormation events before resolving failures.
+To update an existing MAR installation, download the desired release and run its
+`mar install` with the same account, region, and profile. Existing GitHub IDs,
+management configuration, and provider credentials are not reset; GitHub onboarding
+flags are unnecessary for an already configured installation.
+
+The installer updates only MAR-owned stacks. It preserves existing parameter values
+unless the release supplies a replacement image digest, preserves other stack tags,
+and inspects all pages of CloudFormation
+UPDATE change sets before execution. It refuses resource removal/import, nested
+stack changes, and replacement or potentially replacing modifications of S3, ECR,
+RDS, EFS, DynamoDB, Secrets Manager, SSM, and workflow identities. Function URL
+configuration changes are refused too; a conditional URL change is allowed only
+when its sole property dependency is the ARN of a Lambda function that AWS confirms
+will not be replaced. Storage references are checked again after the assets update
+and retained with `UsePreviousValue`, never redirected to a newly added bucket.
+Changes requiring such a migration fail explicitly; deleting the installation is
+not an update workaround. This is not a general database/schema migration engine
+or a promise that arbitrary older releases can be installed over newer ones.
+
+Updates proceed assets-first, then application; they are not an atomic transaction
+across both stacks. A failure can leave the assets stack on the requested release
+while the application remains on the previous release. Rerun the same installer
+to resume. Interrupted creates and identified same-release updates can be waited
+on again. Failed updates roll back through CloudFormation and are reported as
+failures, never as successful installs; after rollback completes, another update
+attempt is allowed. Other failed states require inspection of CloudFormation events.
+If the local process stops, an already-started AWS deployment continues. Unowned
+resources and concurrent updates targeting another release are never adopted.
+Unexecuted failed change sets are cleared so a later retry is not stuck on an old
+plan. An empty plan is not success unless the stack independently confirms the
+requested release. Updates leave existing Lambda reservations in place rather
+than applying the new-installation concurrency preflight again; AWS can still reject
+new resource requirements, which is reported as an update failure.
+
+After updating, run `mar verify` and a real PR review to verify infrastructure and
+current provider/GitHub access. Do not reconnect accounts merely to apply an update.
 
 ## Verify infrastructure
 
@@ -132,8 +164,8 @@ provider credentials are connected separately.
 
 Releases built with management support include a small hosted access page. Older
 published releases do not gain this feature by rerunning their installer. The
-installer still does not upgrade existing stacks; do not delete a deployment to
-work around this restriction.
+new installer must be downloaded to update existing stacks; rerunning an older
+binary does not fetch newer code. Do not delete a deployment to perform an update.
 
 Normal installation automatically configures management sign-in from the **same
 GitHub App** used for reviews. The user does not handle its OAuth client secret.

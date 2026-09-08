@@ -40,11 +40,14 @@ func checkStack(stack *types.Stack, bundleID string) error {
 	for _, t := range stack.Tags {
 		tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
 	}
-	if tags["mar:managed-by"] != "mar" || tags["mar:release-id"] != bundleID {
-		return fmt.Errorf("stack %s is not owned by this exact mar release; refusing to adopt or upgrade it", aws.ToString(stack.StackName))
+	if tags["mar:managed-by"] != "mar" || tags["mar:release-id"] == "" {
+		return fmt.Errorf("stack %s is not owned by mar; refusing to adopt it", aws.ToString(stack.StackName))
+	}
+	if stack.StackStatus == types.StackStatusCreateInProgress && releaseID(stack) != bundleID {
+		return fmt.Errorf("stack %s is being created by another release; wait for it to finish", aws.ToString(stack.StackName))
 	}
 	switch stack.StackStatus {
-	case types.StackStatusCreateComplete, types.StackStatusUpdateComplete, types.StackStatusCreateInProgress:
+	case types.StackStatusCreateComplete, types.StackStatusUpdateComplete, types.StackStatusCreateInProgress, types.StackStatusUpdateInProgress, types.StackStatusUpdateCompleteCleanupInProgress, types.StackStatusUpdateRollbackInProgress, types.StackStatusUpdateRollbackCompleteCleanupInProgress, types.StackStatusUpdateRollbackComplete:
 		return nil
 	default:
 		return fmt.Errorf("stack %s is %s; inspect its CloudFormation events and resolve the failed deployment before rerunning (mar will not delete it)", aws.ToString(stack.StackName), stack.StackStatus)
@@ -56,6 +59,8 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 	if err != nil {
 		return nil, err
 	}
+	initial := stack
+	startedUpdate := false
 	if stack == nil {
 		input.Tags = []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(bundleID)}}
 		fmt.Fprintln(out, "Creating", aws.ToString(input.StackName))
@@ -65,6 +70,13 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 		}
 	} else if err = checkStack(stack, bundleID); err != nil {
 		return nil, err
+	} else if err = checkPendingUpdate(ctx, api, stack, bundleID); err != nil {
+		return nil, err
+	} else if !updating(stack) && releaseID(stack) != bundleID {
+		if err = updateStack(ctx, api, stack, input, bundleID, out); err != nil {
+			return nil, err
+		}
+		startedUpdate = true
 	}
 	previous := types.StackStatus("")
 	for {
@@ -79,7 +91,18 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 			fmt.Fprintln(out, aws.ToString(input.StackName), stack.StackStatus)
 			previous = stack.StackStatus
 		}
-		if err = checkStack(stack, bundleID); err != nil {
+		err = checkStack(stack, bundleID)
+		staleObservation := startedUpdate && initial != nil && stack.StackStatus == initial.StackStatus && aws.ToTime(stack.LastUpdatedTime).Equal(aws.ToTime(initial.LastUpdatedTime)) && aws.ToString(stack.ChangeSetId) == aws.ToString(initial.ChangeSetId) && releaseID(stack) == releaseID(initial)
+		if err == nil && updating(stack) {
+			err = checkPendingUpdate(ctx, api, stack, bundleID)
+		}
+		if !staleObservation && stack.StackStatus == types.StackStatusUpdateRollbackComplete && releaseID(stack) != bundleID {
+			err = fmt.Errorf("stack %s update rolled back; requested release is not installed", aws.ToString(stack.StackName))
+		}
+		if initial != nil && releaseID(stack) != bundleID && releaseID(stack) != releaseID(initial) {
+			err = fmt.Errorf("stack %s now belongs to a different release; refusing to claim update success", aws.ToString(stack.StackName))
+		}
+		if err != nil {
 			events, eventErr := api.DescribeStackEvents(ctx, &cloudformation.DescribeStackEventsInput{StackName: stack.StackId})
 			if eventErr != nil {
 				fmt.Fprintln(out, "Could not retrieve failure events:", eventErr)
@@ -92,7 +115,7 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 			}
 			return nil, err
 		}
-		if stack.StackStatus == types.StackStatusCreateComplete || stack.StackStatus == types.StackStatusUpdateComplete {
+		if (stack.StackStatus == types.StackStatusCreateComplete || stack.StackStatus == types.StackStatusUpdateComplete || stack.StackStatus == types.StackStatusUpdateRollbackComplete) && releaseID(stack) == bundleID {
 			result := map[string]string{}
 			for _, v := range stack.Outputs {
 				result[aws.ToString(v.OutputKey)] = aws.ToString(v.OutputValue)

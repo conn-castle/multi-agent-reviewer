@@ -111,15 +111,13 @@ func TestStackCreationAndRepeat(t *testing.T) {
 	}
 }
 
-func TestStackRefusesAdoptionUpgradeAndFailedDeployment(t *testing.T) {
-	for _, scenario := range []string{"unowned", "different release", "failed", "describe denied"} {
+func TestStackRefusesAdoptionAndFailedDeployment(t *testing.T) {
+	for _, scenario := range []string{"unowned", "failed", "describe denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("bundle")}}}}
 			switch scenario {
 			case "unowned":
 				f.stack.Tags = nil
-			case "different release":
-				f.stack.Tags[1].Value = aws.String("other")
 			case "failed":
 				f.stack.StackStatus = types.StackStatusRollbackComplete
 			case "describe denied":

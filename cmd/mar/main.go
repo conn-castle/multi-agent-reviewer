@@ -42,7 +42,8 @@ Private images require MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN in the environ
 Verify runs a credential-free hosted fixture; AWS usage charges apply.
 GitHub connect creates and configures the App; the user only approves GitHub's creation and installation screens.
 Access configure is the recovery path for adopting an existing App and reads its OAuth client secret from stdin.
-Review/provider onboarding, upgrades, and uninstallation are separate from this installer.`)
+Install also updates existing MAR-owned deployments while preserving configuration.
+Destructive migrations and uninstallation are not supported.`)
 		return nil
 	}
 	if args[0] == "version" || args[0] == "--version" {
