@@ -73,6 +73,7 @@ type AuthRequest struct {
 	HandoffID           string `json:"handoff_id"`
 	CheckpointParameter string `json:"checkpoint_parameter"`
 	ResponseParameter   string `json:"response_parameter,omitempty"`
+	ResultParameter     string `json:"result_parameter,omitempty"`
 }
 
 type Outcome struct {
@@ -242,9 +243,6 @@ func validateFinalize(req FinalizeRequest) error {
 }
 
 func validateAuth(req AuthRequest) error {
-	if req.Provider == reviewer.Claude {
-		return fmt.Errorf("Claude authentication uses the operator setup-token parameter")
-	}
 	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
 		return err
 	}
@@ -257,11 +255,14 @@ func validateAuth(req AuthRequest) error {
 	if !validHandoffParameter(req.CheckpointParameter) {
 		return fmt.Errorf("checkpoint parameter is invalid")
 	}
-	if req.Provider == reviewer.Antigravity && req.ResponseParameter == "" {
-		return fmt.Errorf("Antigravity authorization requires a response parameter")
+	if (req.Provider == reviewer.Antigravity || req.Provider == reviewer.Claude) && req.ResponseParameter == "" {
+		return fmt.Errorf("authorization requires a response parameter")
 	}
 	if req.ResponseParameter != "" && !validHandoffParameter(req.ResponseParameter) {
 		return fmt.Errorf("response parameter is invalid")
+	}
+	if req.ResultParameter != "" && (req.ResultParameter != strings.TrimSuffix(req.CheckpointParameter, "/checkpoint")+"/result" || !strings.HasSuffix(req.CheckpointParameter, "/checkpoint")) {
+		return fmt.Errorf("result parameter must belong to the same handoff")
 	}
 	return nil
 }

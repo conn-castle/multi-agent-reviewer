@@ -20,7 +20,7 @@ import (
 
 func TestReportingTokenHasOnlyReportingPermissions(t *testing.T) {
 	key := testKey(t, false)
-	want := map[string]string{"checks": "write", "issues": "write", "pull_requests": "read"}
+	want := map[string]string{"checks": "write", "pull_requests": "write"}
 	for _, extra := range []bool{false, true} {
 		t.Run(fmtBool(extra), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,7 +31,7 @@ func TestReportingTokenHasOnlyReportingPermissions(t *testing.T) {
 				if json.NewDecoder(r.Body).Decode(&request) != nil || !reflect.DeepEqual(request.Permissions, want) || !reflect.DeepEqual(request.Repositories, []string{"repo"}) {
 					t.Errorf("scope=%+v", request)
 				}
-				permissions := map[string]string{"checks": "write", "issues": "write", "pull_requests": "read", "metadata": "read"}
+				permissions := map[string]string{"checks": "write", "pull_requests": "write", "metadata": "read"}
 				if extra {
 					permissions["contents"] = "read"
 				}

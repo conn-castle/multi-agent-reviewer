@@ -28,6 +28,7 @@ type Check struct {
 	RunID      string `json:"external_id"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion,omitempty"`
+	DetailsURL string `json:"details_url,omitempty"`
 	Output     Output `json:"output"`
 }
 
@@ -71,7 +72,7 @@ func (g GitHub) request(ctx context.Context, method, path string, body, result a
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		return fmt.Errorf("GitHub reporting %s failed: HTTP %d; check App permissions, installation access, and API rate limits", method, resp.StatusCode)
+		return fmt.Errorf("GitHub reporting %s %s failed: HTTP %d; check App permissions, installation access, and API rate limits", method, req.URL.Path, resp.StatusCode)
 	}
 	if result != nil {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(result); err != nil {

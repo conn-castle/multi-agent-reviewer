@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -34,12 +35,12 @@ type authResponse struct {
 	err   error
 }
 
-func runAntigravityAuth(ctx context.Context, path string, env []string, handoff *authhandoff.Handoff, authRoot, credentialRoot, workDir string) error {
+func runAntigravityAuth(ctx context.Context, path string, env []string, handoff *authhandoff.Handoff, authRoot, workDir string) error {
 	geminiHome := filepath.Join(workDir, ".gemini")
 	if err := os.Symlink(authRoot, geminiHome); err != nil {
 		return reviewerClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "could not project Antigravity home state")
 	}
-	return runAntigravityAuthProcess(ctx, path, env, handoff, NativeCredential(), credentialRoot, workDir)
+	return runAntigravityAuthProcess(ctx, path, env, handoff, NativeCredential(), authRoot, workDir)
 }
 
 func runAntigravityAuthProcess(ctx context.Context, path string, env []string, handoff *authhandoff.Handoff, credential *syscall.Credential, authRoot, workDir string) error {
@@ -68,6 +69,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 		return fmt.Errorf("%w: %v", reviewerClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "native authentication could not start"), err)
 	}
 	defer terminal.Close()
+	handoff.Progress(ctx, "native_started")
 
 	reads := make(chan ptyRead, 1)
 	go readPTY(runCtx, terminal, reads)
@@ -153,6 +155,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 				return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "native authentication input failed")
 			}
 			submitted = true
+			handoff.Progress(ctx, "response_written_to_native")
 		case <-ticker.C:
 			if !submitted {
 				continue
@@ -167,6 +170,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 				stable = 0
 			}
 			if stable >= 2 {
+				handoff.Progress(ctx, "native_credentials_observed")
 				cancel()
 				select {
 				case <-waited:
@@ -213,7 +217,9 @@ func validProviderURL(provider, raw string) bool {
 	case reviewer.Codex:
 		return raw == codexDeviceURL
 	case reviewer.Grok:
-		return parsed.Hostname() == "accounts.x.ai" && strings.HasPrefix(parsed.Path, "/oauth2/device")
+		return parsed.Hostname() == "accounts.x.ai" && parsed.Path == "/oauth2/device"
+	case reviewer.Claude:
+		return parsed.Hostname() == "claude.com" && parsed.Path == "/cai/oauth/authorize" && parsed.Query().Get("code") == "true" && parsed.Query().Get("response_type") == "code" && parsed.Query().Get("state") != "" && parsed.Query().Get("code_challenge") != ""
 	case reviewer.Antigravity:
 		return (parsed.Hostname() == "accounts.google.com" || parsed.Hostname() == "antigravity.google") && parsed.RawQuery != ""
 	default:
@@ -227,6 +233,31 @@ func validAntigravityResponse(value string) bool {
 	}
 	lower := strings.ToLower(value)
 	return !strings.Contains(lower, "api_key") && !strings.HasPrefix(value, "AIza")
+}
+
+var approvalCodePattern = regexp.MustCompile(`^[A-Z0-9]{4,16}(-[A-Z0-9]{2,12}){0,5}$`)
+
+// ValidApprovalCheckpoint is shared by native login and the authenticated UI.
+func ValidApprovalCheckpoint(provider string, c authhandoff.Checkpoint) bool {
+	if !validProviderURL(provider, c.URL) {
+		return false
+	}
+	if provider == reviewer.Claude || provider == reviewer.Antigravity {
+		return c.ResponseShape == "authorization-code" && c.Code == ""
+	}
+	return c.ResponseShape == "browser-device-approval" && approvalCodePattern.MatchString(c.Code)
+}
+
+func ValidAuthorizationResponse(value string) bool {
+	if !validAntigravityResponse(value) || len(value) > 2048 || strings.HasPrefix(value, "sk-") {
+		return false
+	}
+	for _, r := range value {
+		if r < 33 || r > 126 {
+			return false
+		}
+	}
+	return true
 }
 
 func antigravityDenied(plain string) bool {

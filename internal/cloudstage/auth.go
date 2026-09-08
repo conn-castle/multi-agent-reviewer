@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,13 +34,23 @@ var (
 	deviceCodePattern = regexp.MustCompile(`(?i:one-time code(?:[ \t]+is)?|enter this code|device code|confirm this code in your browser)[ \t]*(?:\([^\r\n]*\))?[: \t\r\n]*([A-Z0-9]{4,16}(?:-[A-Z0-9]{2,12}){0,5})[ \t]*\r?\n`)
 )
 
-func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
+func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resultErr error) {
 	req, err := DecodeAuth(raw)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	started := time.Now()
+	slog.InfoContext(ctx, "provider_auth_progress", "provider", req.Provider, "attempt_id", req.AttemptID, "event", "task_entered", "time_unix_ms", started.UnixMilli())
+	defer func() {
+		slog.InfoContext(ctx, "provider_auth_progress", "provider", req.Provider, "attempt_id", req.AttemptID,
+			"event", "task_finished", "time_unix_ms", time.Now().UnixMilli(), "elapsed_ms", time.Since(started).Milliseconds(),
+			"success", resultErr == nil, "deadline_exceeded", errors.Is(resultErr, context.DeadlineExceeded))
+	}()
 	ctx, cancel := withStageTimeout(ctx, hostedAuthDeadline)
 	defer cancel()
+	if req.Provider == reviewer.Claude {
+		return authenticateClaude(ctx, req)
+	}
 	if err := requireDurableAuthIsolated(durableAuthMount); err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
@@ -62,12 +73,18 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		HandoffID:           req.HandoffID,
 		CheckpointParameter: req.CheckpointParameter,
 		ResponseParameter:   req.ResponseParameter,
+		ResultParameter:     req.ResultParameter,
 	})
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
 	authErr := completeLogin(runErr)
+	if authErr == nil {
+		handoff.Progress(ctx, "credentials_saved")
+		authErr = handoff.PublishConnected(ctx)
+	}
+	handoff.Progress(ctx, "cleanup_starting")
 	return finishNativeAuth(ctx, req.Provider, authErr, handoff.Cleanup)
 }
 
@@ -102,7 +119,7 @@ func defaultRunAuthProcess(ctx context.Context, provider, home, auth string, han
 		return err
 	}
 	if provider == reviewer.Antigravity {
-		return runAntigravityAuth(ctx, path, env, handoff, auth, durableAuthMount, home)
+		return runAntigravityAuth(ctx, path, env, handoff, auth, home)
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = env
@@ -113,7 +130,9 @@ func defaultRunAuthProcess(ctx context.Context, provider, home, auth string, han
 	stdout := &authObserver{ctx: ctx, provider: provider, handoff: handoff}
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
+	handoff.Progress(ctx, "native_starting")
 	err = cmd.Run()
+	handoff.Progress(ctx, "native_exited")
 	if stdout.err != nil {
 		return stdout.err
 	}
@@ -241,8 +260,13 @@ func stripANSI(raw []byte) string {
 }
 
 func firstProviderURL(provider, plain string) string {
-	for _, match := range httpsURLPattern.FindAllString(plain, -1) {
-		candidate := strings.TrimRight(match, ".,)")
+	for _, bounds := range httpsURLPattern.FindAllStringIndex(plain, -1) {
+		// PTY reads can split a URL at any byte; OAuth state must not
+		// be published until the native terminal supplies its delimiter.
+		if (provider == reviewer.Claude || provider == reviewer.Antigravity) && bounds[1] == len(plain) {
+			continue
+		}
+		candidate := strings.TrimRight(plain[bounds[0]:bounds[1]], ".,)")
 		if validProviderURL(provider, candidate) {
 			return candidate
 		}

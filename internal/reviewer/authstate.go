@@ -131,7 +131,7 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 		}
 	}
 	require := !login && !(provider == Claude && cfg.ClaudeOAuthToken != "")
-	if provider == Antigravity {
+	if provider == Antigravity && !login {
 		if err := installAntigravitySecret(durable, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", err
 		}
@@ -139,7 +139,7 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	// Codex device login deletes auth.json before acquiring a new credential.
 	// Do not give it a shared link or an existing credential to revoke. Only
 	// successful login completion publishes its newly acquired credential.
-	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !(provider == Codex && login) {
+	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !((provider == Codex || provider == Antigravity) && login) {
 		if err := linkCredentials(provider, durable, auth, require, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", err
 		}

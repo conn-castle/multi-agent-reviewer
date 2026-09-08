@@ -855,6 +855,33 @@ links, reporting failures instead of silently saving an isolated replacement.
 This checks observable filesystem failures, not whether a provider accepted a
 token refresh remotely or silently swallowed an internal error.
 
+Authentication lifecycle logs correlate provider and attempt ID with millisecond
+timestamps: task entry, approval readiness, response storage and receipt, native
+input delivery/result, credential persistence, cleanup start, and task completion.
+Task completion includes duration and success/deadline flags. Logs never include
+approval URLs, codes, tokens, handoff IDs, or raw terminal output. Compare these
+with Step Functions timestamps to separate task startup, user approval, native
+processing, and AWS completion reporting. Device-flow providers do not expose the
+instant of browser approval; their approval-to-native-exit interval includes user time.
+
+Interactive Codex and Antigravity login instead use fresh private candidate
+credentials: Codex can delete old credentials during login, and Antigravity
+replaces its credential file atomically. Only successful login publishes the
+credential-only candidate to EFS. Failed reconnects preserve existing credentials.
+Claude setup-token completion is recognized from the complete native success
+screen before stopping its interactive process and saving the token to SSM.
+Claude's authorization code is submitted using terminal bracketed paste followed
+by Enter; unframed long input can cause its native UI to swallow the submit key.
+
+New management attempts include an optional, attempt-bound SSM result parameter.
+Only the native auth task can write its connected receipt, after durable credential
+persistence. Management can read/delete it but cannot write it. Temporary approval
+cleanup never deletes the receipt; retiring an old attempt removes it before the
+next one starts. The UI uses the receipt immediately, without waiting for ECS/SFN
+completion, and retains success with a warning if background cleanup fails. Older
+attempts without a receipt keep the existing terminal-execution fallback. Active
+tasks cannot be reconnected even if their receipt already confirms success.
+
 - Codex persists `$CODEX_HOME/auth.json`. Official Codex CI/CD auth keeps the
   refreshed file; `--ephemeral` drops session files, not credentials.
 - Grok persists `auth.json` at `GROK_AUTH_PATH`; `GROK_HOME` remains private.
@@ -1015,7 +1042,9 @@ current head. Successful duplicate-head suppression produces no additional Check
 The workflow invokes reporting after preparation, after each provider finishes,
 after normalization, and after finalization (including caught failures). Reporting
 does not grant GitHub or AWS write access to native agents. Its GitHub token is
-single-repository Checks write, Issues write, and Pull requests read. Its AWS
+single-repository Checks write and Pull requests write (required for reactions
+on PRs; Issues write alone does not suffice). The reporting token has no Contents
+permission. GitHub does not offer a reaction-only PR permission. Its AWS
 permissions read only the live workflow's execution history, completion metadata,
 and App private key; it cannot read native output bodies or write review artifacts.
 
@@ -1045,9 +1074,11 @@ with two reserved concurrency slots. It remains reachable while review connectio
 parameters are unset, but is locked until an AWS-authorized installer completes
 the GitHub App Manifest flow and configures OAuth credentials and the initial owner. The management
 Lambda can read its OAuth/deployment parameters and access its DynamoDB auth
-table. It can start and describe only the dedicated Codex connection workflow,
-and read/delete checkpoints under its UI-specific SSM handoff prefix. It cannot
-read durable review/provider credentials, pass IAM roles, or start review tasks.
+table. It can start and describe the four dedicated provider connection workflows,
+read/delete their UI-specific handoff parameters, and write authorization responses
+for Claude and Antigravity. It reads the GitHub App private key to verify current
+installation permissions and discover repositories using a metadata-only token.
+It cannot read provider credentials, pass IAM roles, or start review tasks.
 
 OAuth uses browser-bound, single-use state and PKCE S256. Opaque HttpOnly/Secure
 SameSite=Lax session cookies identify hashed DynamoDB records with an eight-hour
@@ -1063,7 +1094,7 @@ Normal `mar install` or resumable `mar github connect` creates the review App
 through GitHub's official Manifest flow. The existing management Function URL
 hosts an unguessable, expiring setup route and one-time conversion callback. It
 can read only the request/completion markers and write only the temporary
-credential result; it cannot read that result or canonical App credentials. The
+credential result; it cannot read that temporary result. The
 AWS-authorized CLI copies the PEM, OAuth client secret, and webhook secret directly
 to SSM SecureString, validates the App and installation, and updates only the two
 CloudFormation GitHub ID parameters while preserving every other parameter.
@@ -1077,25 +1108,88 @@ All admitted users have management permissions; teams and automatic organization
 membership/departure enforcement are not implemented. See the
 [installation guide](installation.md#management-sign-in-and-access) for setup and limits.
 
-### Native Codex connection
+### Native provider connections
 
-An authenticated connection page wraps the existing Codex authentication task in
+Each authenticated connection page wraps its provider's authentication task in
 a dedicated Standard Step Functions execution, limited to twenty minutes including
-Fargate startup; native login retains its fifteen-minute deadline. Its role can
-run only CodexAuthTask, with scoped ECS-sync EventBridge/stop/describe permissions.
+Fargate startup; native login retains its fifteen-minute deadline. Each role can
+run only its own auth task, with scoped ECS-sync EventBridge/stop/describe permissions.
 There are no automatic model-task retries. A non-expiring DynamoDB attempt pointer
 is claimed before starting AWS execution; conditional replacement and frozen
 execution input/name make duplicate clicks and uncertain starts resumable.
 
 The page reads a validated, non-consuming checkpoint from encrypted SSM. It renders
-only the fixed Codex device-approval URL and validated code to admitted users, with
+only a provider-validated approval URL and code to admitted users, with
 no-store headers and no external referrers. Device codes are not copied into
 DynamoDB or application logs. Native exit performs bounded checkpoint cleanup;
 the page also cleans terminal attempts. Abrupt task termination may leave a
-checkpoint until the page is reopened or retried. Success is the native task's
-terminal result, not a credential-health probe. Missing execution history is
+checkpoint until the page is reopened or retried. New attempts show Connected
+after an attempt-bound receipt confirms native success and durable credential
+storage, even while task cleanup continues. Older attempts without a receipt
+fall back to successful execution completion. Neither is a credential-health
+probe. Missing execution history is
 explicitly unknown. Timeout/cancellation retry waits for the native deadline to
 elapse before allowing another writer; CLI/browser simultaneous login is unsupported.
+
+Codex and Grok use native device approval. Claude and Antigravity accept a one-time
+authorization code through a CSRF-protected POST bound to the provider and current
+attempt; the page pauses refresh while typing and resumes after submission.
+Claude runs native `setup-token` in a private PTY without existing credentials or EFS.
+Only its task can write the resulting token to the canonical Claude SSM parameter;
+the token never enters management, the checkpoint, or logs. Native exit and successful
+SSM storage are required before login succeeds; the interactive success screen
+is explicitly terminated once its complete token has been captured.
+
+The workspace combines last native sign-in outcomes with current GitHub installation,
+permission, suspension, and repository checks. It reports setup completion, not ongoing
+provider credential health. Its first-review guidance points to authorized repositories
+and the existing GitHub Check; no new review-history store or review trigger is introduced.
+
+### Authentication timing telemetry
+
+Authentication remains on-demand. Two EventBridge rules send allowlisted task and
+workflow lifecycle metadata directly to the `AuthTimingLogs` CloudWatch log group
+(14-day retention); no telemetry worker or polling service is introduced. Task
+events are restricted to this cluster's four current authentication task definitions,
+at RUNNING and STOPPED. Workflow events are restricted to the four connection
+state machines. Raw ECS/Step Functions events are never logged: they can contain
+command overrides, handoff parameters, inputs, and outputs. Only identifiers,
+status, timestamps, task sizing, availability zone, platform version, image digest,
+and the fixed ECS stop-code classification are retained. Native output, stop-reason
+text, approval URLs/codes, credentials, and handoff IDs are excluded.
+
+The connection execution ARN ends with the attempt ID used by application
+`provider_auth_progress` logs. The application log stream ends with the ECS task ID,
+which joins to `task_arn` in the timing log. Step Functions execution history also
+links the workflow to its submitted task. This allows investigation after the
+short-lived ECS task record is no longer available. Provider task logs retain
+14 days; management submission logs retain seven days. Capture evidence within
+those windows rather than assuming this is permanent analytics storage.
+
+Use the source timestamps, not CloudWatch ingestion time:
+
+| Measurement | Boundaries |
+| --- | --- |
+| Workflow scheduling | Workflow `started_at` to ECS `created_at` |
+| Pre-image startup (provisioning and prerequisites) | ECS `created_at` to `pull_started_at` |
+| Image loading | ECS `pull_started_at` to `pull_stopped_at` |
+| Total prompt startup | Workflow `started_at` to application `approval_ready` |
+| Native initialization | Application `task_entered` to `approval_ready` |
+| Submitted-code handoff | Management `response_stored` to task `response_received` |
+| Credential completion | Task `response_received` to `connection_confirmed` |
+| Cleanup | `connection_confirmed` to `task_finished`, then ECS/workflow stop |
+
+Workflow start/stop values and application `time_unix_ms` are epoch milliseconds;
+ECS times are ISO timestamps. Application `elapsed_ms` is local to the process's
+handoff initialization, so use absolute timestamps to compare processes. Missing
+fields are unknown, not zero. Source timestamps can overlap and event delivery can
+be delayed, duplicated, or missing; deduplicate by task/status or execution/status
+and do not sum overlapping phases. A missing terminal event does not prove success.
+For device-approval providers (Codex/Grok), the browser approval occurs outside MAR:
+approval-ready to native completion includes human wait and provider polling, which
+cannot be separated precisely with current telemetry. Claude/Antigravity code
+submission has the explicit handoff boundaries above. No browser-render timing or
+latency target is claimed.
 
 ## Deliberately Deferred
 
@@ -1103,8 +1197,7 @@ The following choices are not part of the current architecture agreement:
 
 - archive size limits and initial submodule and Git LFS behavior;
 - configurable trigger policies and debounce behavior;
-- other provider connection interfaces and immediate native-login cancellation;
-- the first-review management UI beyond the implemented GitHub App setup;
+- immediate native-login cancellation;
 - agent responses to human discussion in review threads;
 - queryable findings, analytics, and retrospective processing;
 - automatic model-stage retries and advanced checkpoint recovery;

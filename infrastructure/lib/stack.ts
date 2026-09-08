@@ -383,7 +383,12 @@ export class ReviewerStack extends cdk.Stack {
 
     // Each provider mounts its shared credentials; all native session state is task-local.
     const authTasks: Record<string, StageTask> = {};
-    for (const provider of ["codex", "antigravity", "grok"] as const) {
+    for (const provider of [
+      "codex",
+      "claude",
+      "antigravity",
+      "grok",
+    ] as const) {
       authTasks[provider] = providerStage(
         this,
         `${capitalize(provider)}AuthTask`,
@@ -393,12 +398,25 @@ export class ReviewerStack extends cdk.Stack {
           image: providerImages[provider],
           command: ["cloud-stage", "auth"],
           securityGroup: modelSg,
-          authFs,
-          accessPoint: accessPoints[provider],
+          authFs: provider === "claude" ? undefined : authFs,
+          accessPoint:
+            provider === "claude" ? undefined : accessPoints[provider],
           authHandoff: true,
         },
       );
     }
+    authTasks.claude.definition.taskRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:PutParameter"],
+        resources: [
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: "multi-agent-reviewer/claude/setup-token",
+          }),
+        ],
+      }),
+    );
     const reportingCode = lambda.DockerImageCode.fromEcr(repository, {
       tagOrDigest: props.imageDigests["review-status"],
     });
@@ -546,49 +564,166 @@ export class ReviewerStack extends cdk.Stack {
     });
 
     // A durable execution owns native login after the browser request ends.
-    // It can run only the existing Codex authentication task, never a review.
-    const connectionRole = new iam.Role(this, "CodexConnectionRole", {
-      assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
+    // Each workflow can run only its provider's authentication task.
+    const connectionMachines: Record<string, sfn.StateMachine> = {};
+    for (const provider of ["codex", "claude", "antigravity", "grok"]) {
+      const connectionRole = new iam.Role(
+        this,
+        `${capitalize(provider)}ConnectionRole`,
+        {
+          assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
+        },
+      );
+      authTasks[provider].definition.grantRun(connectionRole);
+      connectionRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: [
+            "events:PutTargets",
+            "events:PutRule",
+            "events:DescribeRule",
+          ],
+          resources: [
+            this.formatArn({
+              service: "events",
+              resource: "rule",
+              resourceName: "StepFunctionsGetEventsForECSTaskRule",
+            }),
+          ],
+        }),
+      );
+      connectionRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: ["ecs:DescribeTasks", "ecs:StopTask"],
+          resources: ["*"],
+          conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+        }),
+      );
+      const connectionTask = ecsTask(
+        this,
+        `${capitalize(provider)}ConnectionLogin`,
+        cluster,
+        vpc,
+        authTasks[provider],
+        modelSg,
+        20 * 60,
+        false,
+        "{% $string($states.input) %}",
+        false,
+      );
+      connectionMachines[provider] = new sfn.StateMachine(
+        this,
+        `${capitalize(provider)}Connection`,
+        {
+          stateMachineType: sfn.StateMachineType.STANDARD,
+          role: connectionRole,
+          definitionBody: sfn.DefinitionBody.fromChainable(connectionTask),
+          queryLanguage: sfn.QueryLanguage.JSONATA,
+          timeout: cdk.Duration.minutes(20),
+        },
+      );
+    }
+
+    // ECS task records are short-lived. Preserve only timing/identity fields,
+    // never the raw event (which includes command/environment overrides).
+    const authTimingLogs = new logs.LogGroup(this, "AuthTimingLogs", {
+      retention: logs.RetentionDays.TWO_WEEKS,
     });
-    authTasks.codex.definition.grantRun(connectionRole);
-    connectionRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["events:PutTargets", "events:PutRule", "events:DescribeRule"],
-        resources: [
-          this.formatArn({
-            service: "events",
-            resource: "rule",
-            resourceName: "StepFunctionsGetEventsForECSTaskRule",
-          }),
+    const authTimingPolicy = new logs.ResourcePolicy(this, "AuthTimingPolicy", {
+      policyStatements: [
+        new iam.PolicyStatement({
+          principals: [
+            new iam.ServicePrincipal("events.amazonaws.com"),
+            new iam.ServicePrincipal("delivery.logs.amazonaws.com"),
+          ],
+          actions: ["logs:CreateLogStream", "logs:PutLogEvents"],
+          resources: [authTimingLogs.logGroupArn],
+        }),
+      ],
+    });
+    const timingEvents: Array<{
+      id: string;
+      source: string;
+      detailType: string;
+      detail: Record<string, string[]>;
+      fields: Record<string, string>;
+    }> = [
+      {
+        id: "AuthTaskTiming",
+        source: "aws.ecs",
+        detailType: "ECS Task State Change",
+        detail: {
+          clusterArn: [cluster.clusterArn],
+          taskDefinitionArn: Object.values(authTasks).map(
+            (task) => task.definition.taskDefinitionArn,
+          ),
+          lastStatus: ["RUNNING", "STOPPED"],
+        },
+        fields: {
+          task_arn: "$.detail.taskArn",
+          task_definition: "$.detail.taskDefinitionArn",
+          status: "$.detail.lastStatus",
+          created_at: "$.detail.createdAt",
+          pull_started_at: "$.detail.pullStartedAt",
+          pull_stopped_at: "$.detail.pullStoppedAt",
+          started_at: "$.detail.startedAt",
+          stopped_at: "$.detail.stoppedAt",
+          availability_zone: "$.detail.availabilityZone",
+          cpu: "$.detail.cpu",
+          memory: "$.detail.memory",
+          platform_version: "$.detail.platformVersion",
+          image_digest: "$.detail.containers[0].imageDigest",
+          stop_code: "$.detail.stopCode",
+        },
+      },
+      {
+        id: "AuthWorkflowTiming",
+        source: "aws.states",
+        detailType: "Step Functions Execution Status Change",
+        detail: {
+          stateMachineArn: Object.values(connectionMachines).map(
+            (machine) => machine.stateMachineArn,
+          ),
+        },
+        fields: {
+          execution_arn: "$.detail.executionArn",
+          status: "$.detail.status",
+          started_at: "$.detail.startDate",
+          stopped_at: "$.detail.stopDate",
+        },
+      },
+    ];
+    for (const event of timingEvents) {
+      const { fields } = event;
+      const rule = new events.CfnRule(this, event.id, {
+        eventPattern: {
+          source: [event.source],
+          "detail-type": [event.detailType],
+          detail: event.detail,
+        },
+        targets: [
+          {
+            id: "TimingLog",
+            arn: this.formatArn({
+              service: "logs",
+              resource: "log-group",
+              resourceName: authTimingLogs.logGroupName,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+            inputTransformer: {
+              inputPathsMap: { eventTime: "$.time", ...fields },
+              // Keep optional fields inside the message string: an absent ECS
+              // timestamp becomes empty rather than invalid JSON or zero latency.
+              inputTemplate: `{"timestamp":<eventTime>,"message":${JSON.stringify(
+                `event=${event.id} ${Object.keys(fields)
+                  .map((key) => `${key}=<${key}>`)
+                  .join(" ")}`,
+              )}}`,
+            },
+          },
         ],
-      }),
-    );
-    connectionRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["ecs:DescribeTasks", "ecs:StopTask"],
-        resources: ["*"],
-        conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
-      }),
-    );
-    const connectionTask = ecsTask(
-      this,
-      "CodexConnectionLogin",
-      cluster,
-      vpc,
-      authTasks.codex,
-      modelSg,
-      20 * 60,
-      false,
-      "{% $string($states.input) %}",
-      false,
-    );
-    const connectionMachine = new sfn.StateMachine(this, "CodexConnection", {
-      stateMachineType: sfn.StateMachineType.STANDARD,
-      role: connectionRole,
-      definitionBody: sfn.DefinitionBody.fromChainable(connectionTask),
-      queryLanguage: sfn.QueryLanguage.JSONATA,
-      timeout: cdk.Duration.minutes(20),
-    });
+      });
+      rule.node.addDependency(authTimingPolicy);
+    }
 
     const authTable = new dynamodb.Table(this, "ManagementAuth", {
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
@@ -608,7 +743,14 @@ export class ReviewerStack extends cdk.Stack {
       reservedConcurrentExecutions: 2,
       environment: {
         MAR_AUTH_TABLE: authTable.tableName,
-        MAR_CODEX_AUTH_MACHINE: connectionMachine.stateMachineArn,
+        ...Object.fromEntries(
+          Object.entries(connectionMachines).map(([provider, machine]) => [
+            `MAR_${provider.toUpperCase()}_AUTH_MACHINE`,
+            machine.stateMachineArn,
+          ]),
+        ),
+        MAR_GITHUB_APP_ID: githubIdString(props.githubAppId),
+        MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
       },
       logGroup: new logs.LogGroup(this, "ManagementLogs", {
         retention: logs.RetentionDays.ONE_WEEK,
@@ -661,31 +803,53 @@ export class ReviewerStack extends cdk.Stack {
         ),
       }),
     );
-    connectionMachine.grantStartExecution(management);
     management.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["states:DescribeExecution"],
-        resources: [
-          this.formatArn({
-            service: "states",
-            resource: "execution",
-            resourceName: `${connectionMachine.stateMachineName}:*`,
-            arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-          }),
-        ],
+        actions: ["ssm:GetParameter"],
+        resources: [githubKey.parameterArn],
+      }),
+    );
+    for (const connectionMachine of Object.values(connectionMachines)) {
+      connectionMachine.grantStartExecution(management);
+      management.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["states:DescribeExecution"],
+          resources: [
+            this.formatArn({
+              service: "states",
+              resource: "execution",
+              resourceName: `${connectionMachine.stateMachineName}:*`,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ],
+        }),
+      );
+    }
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter", "ssm:DeleteParameter"],
+        resources: ["codex", "claude", "antigravity", "grok"].flatMap(
+          (provider) =>
+            ["checkpoint", "response", "result"].map((name) =>
+              this.formatArn({
+                service: "ssm",
+                resource: "parameter",
+                resourceName: `multi-agent-reviewer/auth-handoff/ui-${provider}/*/${name}`,
+              }),
+            ),
+        ),
       }),
     );
     management.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["ssm:GetParameter", "ssm:DeleteParameter"],
-        resources: [
+        actions: ["ssm:PutParameter"],
+        resources: ["claude", "antigravity"].map((provider) =>
           this.formatArn({
             service: "ssm",
             resource: "parameter",
-            resourceName:
-              "multi-agent-reviewer/auth-handoff/ui-codex/*/checkpoint",
+            resourceName: `multi-agent-reviewer/auth-handoff/ui-${provider}/*/response`,
           }),
-        ],
+        ),
       }),
     );
     const managementURL = management.addFunctionUrl({

@@ -94,6 +94,9 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 	terminal := execution.Status != types.ExecutionStatusRunning || event.Failed
 	finished := terminal || states["Finalize"] == "success"
 	check := Check{Name: CheckName, RunID: req.RunID, Status: "in_progress", Output: Output{Title: "Review in progress"}}
+	// An omitted details URL defaults to the App's homepage, which can be an
+	// obsolete installation callback. Keep the Check linked to the actual PR.
+	check.DetailsURL = fmt.Sprintf("https://github.com/%s/pull/%d", req.Repository, req.PullNumber)
 	read := func(path string) ([]byte, error) { return r.Read(ctx, "runs/"+req.RunID+"/"+path) }
 	runRaw, err := read("run-manifest.json")
 	if err != nil {
