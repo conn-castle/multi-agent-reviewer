@@ -414,15 +414,40 @@ func (a appAPI) verifyApp(ctx context.Context, request Request, result Result) e
 	}
 	var hook struct {
 		URL         string `json:"url"`
-		InsecureSSL string `json:"insecure_ssl"`
+		InsecureSSL any    `json:"insecure_ssl"`
 	}
 	if err = a.request(ctx, http.MethodGet, "/app/hook/config", token, nil, &hook, http.StatusOK); err != nil {
 		return err
 	}
-	if hook.URL != request.WebhookURL || (hook.InsecureSSL != "" && hook.InsecureSSL != "0") {
+	insecure, ok := webhookInsecure(hook.InsecureSSL)
+	if !ok {
+		return errors.New("GitHub verification response is invalid")
+	}
+	if hook.URL != request.WebhookURL || insecure {
 		return errors.New("created GitHub App webhook settings do not match this installation")
 	}
 	return nil
+}
+
+func webhookInsecure(value any) (bool, bool) {
+	switch v := value.(type) {
+	case nil:
+		return false, true
+	case string:
+		return v != "" && v != "0", true
+	case float64:
+		return v != 0, true
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return false, false
+		}
+		return n != 0, true
+	case bool:
+		return v, true
+	default:
+		return false, false
+	}
 }
 
 type installation struct {

@@ -139,7 +139,7 @@ func ConfigureGenerated(ctx context.Context, p Parameters, g GitHub, owner, clie
 	}
 	existing, err := LoadConfig(ctx, p)
 	if err == nil {
-		if existing.Owner.ID == u.ID && subtle.ConstantTimeCompare([]byte(existing.ClientID), []byte(strings.TrimSpace(clientID))) == 1 && subtle.ConstantTimeCompare([]byte(existing.ClientSecret), []byte(strings.TrimSpace(clientSecret))) == 1 {
+		if generatedMatches(existing, u, clientID, clientSecret) {
 			return SetupResult{Origin: existing.Origin, Owner: existing.Owner}, nil
 		}
 		return SetupResult{}, errors.New("management is already configured for a different GitHub App or owner")
@@ -153,8 +153,23 @@ func ConfigureGenerated(ctx context.Context, p Parameters, g GitHub, owner, clie
 	}
 	raw, _ := json.Marshal(c)
 	_, err = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(ConfigParameter), Type: types.ParameterTypeSecureString, Value: aws.String(string(raw)), Overwrite: aws.Bool(false)})
+	if err == nil {
+		return SetupResult{Origin: c.Origin, Owner: u}, nil
+	}
+	var exists *types.ParameterAlreadyExists
+	if !errors.As(err, &exists) {
+		return SetupResult{}, errors.New("management configuration write failed")
+	}
+	existing, err = LoadConfig(ctx, p)
 	if err != nil {
 		return SetupResult{}, errors.New("management configuration write failed")
 	}
-	return SetupResult{Origin: c.Origin, Owner: u}, nil
+	if generatedMatches(existing, u, clientID, clientSecret) {
+		return SetupResult{Origin: existing.Origin, Owner: existing.Owner}, nil
+	}
+	return SetupResult{}, errors.New("management is already configured for a different GitHub App or owner")
+}
+
+func generatedMatches(existing Config, owner User, clientID, clientSecret string) bool {
+	return existing.Owner.ID == owner.ID && subtle.ConstantTimeCompare([]byte(existing.ClientID), []byte(strings.TrimSpace(clientID))) == 1 && subtle.ConstantTimeCompare([]byte(existing.ClientSecret), []byte(strings.TrimSpace(clientSecret))) == 1
 }

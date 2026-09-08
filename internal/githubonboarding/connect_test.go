@@ -173,6 +173,60 @@ func TestAppAndWebhookConfigurationAreVerified(t *testing.T) {
 	}
 }
 
+func TestVerifyAppAcceptsSecureInsecureSSLEncodings(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	request := Request{Owner: "conn-castle", OwnerType: "Organization", WebhookURL: "https://webhook.example/"}
+	result := Result{ID: 123, Slug: "mar-test", ClientID: "id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
+	secure := []string{
+		`{"url":"https://webhook.example/","insecure_ssl":"0"}`,
+		`{"url":"https://webhook.example/","insecure_ssl":0}`,
+		`{"url":"https://webhook.example/","insecure_ssl":null}`,
+		`{"url":"https://webhook.example/"}`,
+	}
+	insecure := []string{
+		`{"url":"https://webhook.example/","insecure_ssl":"1"}`,
+		`{"url":"https://webhook.example/","insecure_ssl":1}`,
+	}
+	for _, body := range secure {
+		server := httptest.NewServer(hookConfigServer(t, result, body))
+		a := appAPI{HTTP: server.Client(), BaseURL: server.URL, AppID: 123, Key: keyPEM, Now: func() time.Time { return time.Now().UTC() }}
+		if err = a.verifyApp(context.Background(), request, result); err != nil {
+			t.Fatalf("secure hook %s rejected: %v", body, err)
+		}
+		server.Close()
+	}
+	for _, body := range insecure {
+		server := httptest.NewServer(hookConfigServer(t, result, body))
+		a := appAPI{HTTP: server.Client(), BaseURL: server.URL, AppID: 123, Key: keyPEM, Now: func() time.Time { return time.Now().UTC() }}
+		if a.verifyApp(context.Background(), request, result) == nil {
+			t.Fatalf("insecure hook %s accepted", body)
+		}
+		server.Close()
+	}
+}
+
+func hookConfigServer(t *testing.T, app Result, hookJSON string) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			t.Error("missing App authentication")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/app":
+			json.NewEncoder(w).Encode(app)
+		case "/app/hook/config":
+			w.Write([]byte(hookJSON))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
 func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	state := strings.Repeat("b", 43)
