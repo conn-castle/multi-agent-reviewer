@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -119,4 +120,56 @@ func Configure(ctx context.Context, p Parameters, g GitHub, owner, clientID, cli
 		return SetupResult{}, errors.New("management configuration write failed")
 	}
 	return SetupResult{Origin: c.Origin, Owner: u}, nil
+}
+
+// ConfigureGenerated stores credentials returned directly by GitHub's App
+// Manifest conversion. Repeating the same completed onboarding is idempotent;
+// it never replaces a different administrator or App.
+func ConfigureGenerated(ctx context.Context, p Parameters, g GitHub, owner, clientID, clientSecret string) (SetupResult, error) {
+	if !ValidUsername(owner) || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
+		return SetupResult{}, errors.New("valid generated management credentials are required")
+	}
+	origin, err := LoadOrigin(ctx, p)
+	if err != nil {
+		return SetupResult{}, err
+	}
+	u, err := g.Lookup(ctx, owner)
+	if err != nil {
+		return SetupResult{}, err
+	}
+	existing, err := LoadConfig(ctx, p)
+	if err == nil {
+		if generatedMatches(existing, u, clientID, clientSecret) {
+			return SetupResult{Origin: existing.Origin, Owner: existing.Owner}, nil
+		}
+		return SetupResult{}, errors.New("management is already configured for a different GitHub App or owner")
+	}
+	if !errors.Is(err, ErrMissing) {
+		return SetupResult{}, err
+	}
+	c := Config{ClientID: strings.TrimSpace(clientID), ClientSecret: strings.TrimSpace(clientSecret), Origin: origin, Owner: u, Generation: secret()}
+	if !c.Valid() {
+		return SetupResult{}, errors.New("invalid generated management configuration")
+	}
+	raw, _ := json.Marshal(c)
+	_, err = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(ConfigParameter), Type: types.ParameterTypeSecureString, Value: aws.String(string(raw)), Overwrite: aws.Bool(false)})
+	if err == nil {
+		return SetupResult{Origin: c.Origin, Owner: u}, nil
+	}
+	var exists *types.ParameterAlreadyExists
+	if !errors.As(err, &exists) {
+		return SetupResult{}, errors.New("management configuration write failed")
+	}
+	existing, err = LoadConfig(ctx, p)
+	if err != nil {
+		return SetupResult{}, errors.New("management configuration write failed")
+	}
+	if generatedMatches(existing, u, clientID, clientSecret) {
+		return SetupResult{Origin: existing.Origin, Owner: existing.Owner}, nil
+	}
+	return SetupResult{}, errors.New("management is already configured for a different GitHub App or owner")
+}
+
+func generatedMatches(existing Config, owner User, clientID, clientSecret string) bool {
+	return existing.Owner.ID == owner.ID && subtle.ConstantTimeCompare([]byte(existing.ClientID), []byte(strings.TrimSpace(clientID))) == 1 && subtle.ConstantTimeCompare([]byte(existing.ClientSecret), []byte(strings.TrimSpace(clientSecret))) == 1
 }

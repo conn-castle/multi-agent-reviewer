@@ -34,14 +34,46 @@ func (d *fakeDynamo) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...
 	if d.fail != nil {
 		return nil, d.fail
 	}
-	if aws.ToString(in.ConditionExpression) != "attribute_not_exists(pk)" {
-		d.t.Error("create can overwrite")
+	switch aws.ToString(in.ConditionExpression) {
+	case "attribute_not_exists(pk)":
+	case "#data = :before":
+		before, ok := in.ExpressionAttributeValues[":before"].(*dbtypes.AttributeValueMemberS)
+		current, exists := d.item["data"].(*dbtypes.AttributeValueMemberS)
+		if !ok || !exists || in.ExpressionAttributeNames["#data"] != "data" || before.Value != current.Value {
+			return nil, &dbtypes.ConditionalCheckFailedException{}
+		}
+	default:
+		d.t.Error("unconditional write")
 	}
 	if d.conflict {
 		return nil, &dbtypes.ConditionalCheckFailedException{}
 	}
 	d.item = in.Item
 	return &dynamodb.PutItemOutput{}, nil
+}
+
+func TestConnectionPointerCASUsesStoredBytesAndHasNoTTL(t *testing.T) {
+	d := &fakeDynamo{t: t, item: map[string]dbtypes.AttributeValue{
+		"pk":   &dbtypes.AttributeValueMemberS{Value: "connection:codex"},
+		"sk":   &dbtypes.AttributeValueMemberS{Value: "current"},
+		"data": &dbtypes.AttributeValueMemberS{Value: `{ "connection": { "id": "older" }, "extra": true }`},
+	}}
+	s := DynamoStore{API: d, Table: "auth"}
+	ctx := context.Background()
+	before, err := s.Get(ctx, "connection:codex", "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := Record{Connection: &ConnectionAttempt{ID: "newer"}}
+	if err := s.Replace(ctx, "connection:codex", "current", before, after); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.item["expires"]; ok {
+		t.Fatal("attempt pointer can expire while native login runs")
+	}
+	if err := s.Replace(ctx, "connection:codex", "current", before, after); !errors.Is(err, ErrExists) {
+		t.Fatal("stale replacement accepted")
+	}
 }
 func (d *fakeDynamo) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
 	if d.fail != nil {
@@ -184,6 +216,12 @@ func TestConfigureOwnerSecureStorageAndExplicitRecovery(t *testing.T) {
 	if p.batches != 1 || p.gets != getsBefore {
 		t.Fatalf("config load was not one GetParameters call: batches=%d gets=%d", p.batches, p.gets-getsBefore)
 	}
+	if _, err = ConfigureGenerated(ctx, p, f.h.GitHub, "owner", "client", "secret"); err != nil {
+		t.Fatalf("same generated configuration did not resume: %v", err)
+	}
+	if _, err = ConfigureGenerated(ctx, p, f.h.GitHub, "owner", "client", "different"); err == nil {
+		t.Fatal("generated configuration replaced a different secret")
+	}
 	if _, err = Configure(ctx, p, f.h.GitHub, "alice", "client", "secret", false); err == nil {
 		t.Fatal("owner silently replaced")
 	}
@@ -210,5 +248,54 @@ func TestConfigureOwnerSecureStorageAndExplicitRecovery(t *testing.T) {
 	p.absent = true
 	if _, err := LoadConfig(ctx, p); !errors.Is(err, ErrMissing) {
 		t.Fatal("missing config not distinguished")
+	}
+}
+
+type generatedRaceParameters struct {
+	stored      string
+	configLoads int
+}
+
+func (p *generatedRaceParameters) outputs() ssmtypes.Parameter {
+	return ssmtypes.Parameter{Name: aws.String(OutputsParameter), Value: aws.String(`{"url":"https://workspace.example/"}`)}
+}
+
+func (p *generatedRaceParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if aws.ToString(in.Name) != OutputsParameter {
+		return nil, &ssmtypes.ParameterNotFound{}
+	}
+	out := p.outputs()
+	return &ssm.GetParameterOutput{Parameter: &out}, nil
+}
+
+func (p *generatedRaceParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	p.configLoads++
+	out := &ssm.GetParametersOutput{Parameters: []ssmtypes.Parameter{p.outputs()}}
+	if p.configLoads > 1 {
+		out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(ConfigParameter), Value: aws.String(p.stored)})
+		return out, nil
+	}
+	out.InvalidParameters = append(out.InvalidParameters, ConfigParameter)
+	return out, nil
+}
+
+func (p *generatedRaceParameters) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	return nil, &ssmtypes.ParameterAlreadyExists{}
+}
+
+func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
+	f := newFixture(t)
+	stored := Config{ClientID: "client", ClientSecret: "secret", Owner: f.user, Generation: secret()}
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	setup, err := ConfigureGenerated(ctx, &generatedRaceParameters{stored: string(raw)}, f.h.GitHub, "owner", "client", "secret")
+	if err != nil || setup.Owner.ID != 10 || setup.Origin != "https://workspace.example" {
+		t.Fatalf("matching concurrent write rejected: %+v %v", setup, err)
+	}
+	if _, err = ConfigureGenerated(ctx, &generatedRaceParameters{stored: string(raw)}, f.h.GitHub, "owner", "client", "different"); err == nil {
+		t.Fatal("mismatched concurrent write accepted")
 	}
 }

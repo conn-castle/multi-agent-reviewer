@@ -68,9 +68,16 @@ the token on a command line or in a tracked file. These are download credentials
 not the GitHub App or native-provider credentials used by reviews. Public images
 can be read without these variables when distribution becomes public.
 
+For an organization installation, include the GitHub organization and initial
+management administrator:
+
 ```bash
-./mar install --profile your-profile --account YOUR_12_DIGIT_ACCOUNT --region us-east-1
+./mar install --profile your-profile --account YOUR_12_DIGIT_ACCOUNT --region us-east-1 \
+  --github-organization YOUR_GITHUB_ORG --github-admin YOUR_GITHUB_USERNAME
 ```
+
+For a personal installation, use `--github-personal YOUR_GITHUB_USERNAME`; that
+user is also the initial administrator unless `--github-admin` overrides it.
 
 `--account` is an expectation, not a way to select credentials: a mismatched
 authenticated account fails before any resources are changed. The CLI prints the
@@ -83,7 +90,15 @@ Installation performs these steps:
 2. Create `MarAssets`: a private, encrypted, versioned S3 bucket and private ECR repository.
 3. Copy eight digest-pinned images into ECR in your account/region, without Docker.
 4. Upload the embedded CDK-generated application template and create `MultiAgentReviewer`.
-5. Report CloudFormation completion, the locked management URL, and the verification command.
+5. Open one secure setup link. GitHub asks the user to approve private App
+   creation and then choose repository access.
+6. Receive the App's one-time private key, OAuth client secret, and webhook
+   secret directly from GitHub; store them in SSM SecureString without a download,
+   file, prompt, or command-line value.
+7. Verify App ownership, exact permissions/events, webhook and callback URLs,
+   installation permissions, and repository access; then update and verify the
+   CloudFormation App/installation IDs.
+8. Report the management URL and verification command.
 
 No existing bucket, CDK bootstrap stack, development-account resources, or stored
 provider credentials are assumed. Templates and image digests are embedded in the
@@ -107,10 +122,11 @@ parallel fixture reviewers, normalization, and history finalization. It includes
 one simulated provider failure to exercise sibling isolation. It does not invoke
 native subscription agents or write to GitHub. The execution ARN and result are printed.
 
-**Infrastructure installed does not mean onboarding is complete.** GitHub connection
-parameters default to unconfigured, the public webhook URL is absent, and no provider
-credentials are created. Guided GitHub/provider onboarding is a later increment.
-Existing operator-only hosted authentication commands remain documented separately.
+If GitHub flags were omitted, infrastructure is installed but GitHub remains
+unconfigured. Resume the automatic flow with `mar github connect --organization
+ORG --admin USER ...` or `mar github connect --personal USER ...`. Rerunning that
+command resumes the same durable attempt; it does not create another App. Native
+provider credentials are connected separately.
 
 ## Management sign-in and access
 
@@ -119,9 +135,9 @@ published releases do not gain this feature by rerunning their installer. The
 installer still does not upgrade existing stacks; do not delete a deployment to
 work around this restriction.
 
-Use the **same GitHub App** as reviews. Its OAuth client ID and client secret
-are separate from its App ID, installation ID, private key, and webhook secret.
-In that App's GitHub settings, generate a client secret if needed. Then run:
+Normal installation automatically configures management sign-in from the **same
+GitHub App** used for reviews. The user does not handle its OAuth client secret.
+For recovery or deliberate adoption of an existing App only, run:
 
 ```bash
 mar access configure --owner YOUR_GITHUB_USERNAME --client-id YOUR_APP_CLIENT_ID \
@@ -132,7 +148,7 @@ The command verifies your AWS account, resolves the owner username to a stable
 GitHub user ID, and prompts for the client secret without terminal echo. Piped
 stdin is supported; do not pass secrets as flags or put them in tracked files.
 It stores the configuration as SSM SecureString and prints the exact Callback
-URL to set in the existing GitHub App and the management URL to open. Saving
+URL to set manually in the adopted GitHub App and the management URL to open. Saving
 configuration is not proof of successful OAuth; complete sign-in in your browser.
 There is no public first-visitor setup or automatic organization access.
 
@@ -161,8 +177,31 @@ It never changes review credentials. Use it if the owner loses access or the App
 must be replaced. If only the management URL changes, update the App callback to
 the current deployment URL; the application reads that URL from current outputs.
 
-This increment manages sign-in/access only. Review setup and provider login still
-use the documented operator workflow. It does not add a first-review dashboard.
+## Connect Codex in the browser
+
+Releases with provider connection support show **Manage Codex connection** on the
+signed-in workspace. Open it and choose **Connect Codex**. AWS starts the existing
+native login task; preparation can take a few minutes. Open the displayed Codex
+approval link, enter its one-time code, and return to the workspace. Do not share
+the code or copy provider credentials into chat, local environment files, or SSM.
+The native task stores Codex credentials in the installation's private EFS storage.
+
+The page refreshes every ten seconds while running and resumes after closing and
+reopening the tab. Duplicate clicks reuse the active attempt. If a start response
+is lost, **Retry starting Codex** resumes the same attempt safely. Approval alone
+is not success: the page waits for the native task to complete. A successful
+connection is the last login result, not a guarantee that credentials remain valid.
+
+The native login has a fifteen-minute limit, with twenty minutes allowed for AWS
+preparation and execution together. Closing the page does not cancel it. After an
+AWS timeout or operator cancellation, reconnect is temporarily withheld to let
+the native task stop (17 minutes after AWS reports the execution stopped). Normal task
+failures can be retried immediately. Expired device codes are not reused for a new
+attempt. Do not run CLI and browser provider logins simultaneously.
+
+Codex is required for normalization even when another agent reviews the code.
+GitHub review setup and other providers still use the documented operator workflow;
+this page does not yet provide a first-review dashboard or claim review readiness.
 
 ## Data retention and removal
 

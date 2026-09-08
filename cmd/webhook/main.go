@@ -21,8 +21,8 @@ func main() {
 		log.Fatalf("AWS configuration could not be loaded: %v", err)
 	}
 	installation, err := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
-	if err != nil || installation <= 0 {
-		log.Fatal("GitHub installation is not configured")
+	if err != nil || installation < 0 {
+		log.Fatal("GitHub installation configuration is invalid")
 	}
 	parameters := ssm.NewFromConfig(cfg)
 	handler := webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: os.Getenv("MAR_STATE_MACHINE_ARN"), Bucket: os.Getenv("MAR_BUCKET"), InstallationID: installation,

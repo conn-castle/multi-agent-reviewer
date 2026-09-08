@@ -136,7 +136,10 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 			return projectedRuntime{}, "", err
 		}
 	}
-	if !(provider == Claude && cfg.ClaudeOAuthToken != "") {
+	// Codex device login deletes auth.json before acquiring a new credential.
+	// Do not give it a shared link or an existing credential to revoke. Only
+	// successful login completion publishes its newly acquired credential.
+	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !(provider == Codex && login) {
 		if err := linkCredentials(provider, durable, auth, require, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", err
 		}

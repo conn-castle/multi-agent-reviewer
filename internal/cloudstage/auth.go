@@ -46,7 +46,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err := PrepareNativeRuntime(); err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
-	home, auth, checkAuth, err := (reviewer.Config{
+	home, auth, completeLogin, err := (reviewer.Config{
 		AuthSource: durableAuthMount, Runtime: RuntimeRoot, Credential: NativeCredential(),
 	}).LoginRuntime(req.Provider)
 	if err != nil {
@@ -67,10 +67,26 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
-	if err := reviewer.CombineRunAuthCheck(runErr, checkAuth()); err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+	authErr := completeLogin(runErr)
+	return finishNativeAuth(ctx, req.Provider, authErr, handoff.Cleanup)
+}
+
+func finishNativeAuth(ctx context.Context, provider string, authErr error, cleanup func(context.Context) error) (Outcome, error) {
+	// Browser closure must not retain expired approval codes indefinitely.
+	// Cleanup is bounded independently of a cancelled native-login context.
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	cleanupErr := cleanup(cleanupCtx)
+	cleanupCancel()
+	if authErr != nil {
+		if cleanupErr != nil {
+			return Outcome{Status: StatusFinalizerFailed, Provider: provider}, errors.Join(authErr, cleanupErr)
+		}
+		return Outcome{Status: StatusFinalizerFailed, Provider: provider}, authErr
 	}
-	out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: "success"}
+	if err := cleanupErr; err != nil {
+		return Outcome{Status: StatusFinalizerFailed, Provider: provider}, err
+	}
+	out := Outcome{Status: StatusRecorded, Provider: provider, Classification: "success"}
 	return out, nil
 }
 
@@ -120,7 +136,7 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 	}
 	switch provider {
 	case reviewer.Codex:
-		return "/opt/providers/codex/codex", []string{"login", "--device-auth"}, append(base, "CODEX_HOME="+auth, "CODEX_DISABLE_AUTO_UPDATE=1"), nil
+		return "/opt/providers/codex/codex", []string{"login", "--device-auth", "-c", `cli_auth_credentials_store="file"`}, append(base, "CODEX_HOME="+auth, "CODEX_DISABLE_AUTO_UPDATE=1"), nil
 	case reviewer.Grok:
 		return "/opt/providers/grok/grok", []string{"login", "--device-auth"}, append(base, "GROK_HOME="+auth, "GROK_AUTH_PATH="+filepath.Join(durableAuthMount, "auth.json"), "GROK_DISABLE_API_KEY_AUTH=true", "GROK_DISABLE_AUTOUPDATER=true"), nil
 	case reviewer.Antigravity:

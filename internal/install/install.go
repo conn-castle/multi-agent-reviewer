@@ -85,7 +85,11 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, b.ID(), out); err != nil {
 			return err
 		}
-		fmt.Fprintln(out, "This exact release is already installed. Run mar verify to exercise it; mar access configure sets up management sign-in.")
+		fmt.Fprintf(out, "This exact release is already installed. Run mar verify to exercise it. Connect GitHub next:\n  mar github connect --organization <github-org> --admin <github-user> --account %s --region %s", opts.Account, opts.Region)
+		if opts.Profile != "" {
+			fmt.Fprintf(out, " --profile %s", opts.Profile)
+		}
+		fmt.Fprintln(out)
 		return nil
 	}
 	quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
@@ -180,7 +184,12 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		return err
 	}
 	fmt.Fprintln(out, "Infrastructure installed. GitHub and provider onboarding are not configured.")
-	fmt.Fprintln(out, "Management:", outputs["ManagementUrl"], "(locked until mar access configure)")
+	fmt.Fprintln(out, "Management:", outputs["ManagementUrl"], "(locked until GitHub is connected)")
+	fmt.Fprintf(out, "Connect GitHub:\n  mar github connect --organization <github-org> --admin <github-user> --account %s --region %s", opts.Account, opts.Region)
+	if opts.Profile != "" {
+		fmt.Fprintf(out, " --profile %s", opts.Profile)
+	}
+	fmt.Fprintln(out)
 	fmt.Fprintf(out, "Verify: mar verify --account %s --region %s", opts.Account, opts.Region)
 	if opts.Profile != "" {
 		fmt.Fprintf(out, " --profile %s", opts.Profile)

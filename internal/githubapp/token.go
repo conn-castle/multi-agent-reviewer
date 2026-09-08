@@ -231,3 +231,16 @@ func signJWT(appID int64, key *rsa.PrivateKey, now time.Time) (string, error) {
 	}
 	return unsigned + "." + base64.RawURLEncoding.EncodeToString(signature), nil
 }
+
+// AppJWT creates a short-lived App authentication token for installation
+// discovery and configuration verification. It never persists the key.
+func AppJWT(appID int64, privateKey string, now time.Time) (string, error) {
+	if appID <= 0 || len(privateKey) == 0 || len(privateKey) > maxResponseBytes {
+		return "", mintFailure(ErrMintConfiguration)
+	}
+	key, err := parsePrivateKey([]byte(privateKey))
+	if err != nil {
+		return "", mintFailure(ErrMintPrivateKey)
+	}
+	return signJWT(appID, key, now.UTC())
+}

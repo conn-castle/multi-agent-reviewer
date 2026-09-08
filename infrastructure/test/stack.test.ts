@@ -58,11 +58,11 @@ test("release templates need no development account or local Docker assets", () 
   >) {
     if (!id.startsWith("Webhook")) continue;
     if (resource.Type === "AWS::Lambda::Url") {
-      expect(resource.Condition).toBeDefined();
+      expect(resource.Condition).toBeUndefined();
       webhookUrls++;
     }
     if (resource.Type === "AWS::Lambda::Permission") {
-      expect(resource.Condition).toBeDefined();
+      expect(resource.Condition).toBeUndefined();
       webhookPermissions++;
     }
   }
@@ -342,7 +342,7 @@ test("webhook scales to zero and can only start the live workflow and read its s
   template.resourceCountIs("AWS::Lambda::Alias", 0);
 });
 
-test("management is independently reachable and has only auth storage permissions", () => {
+test("management is independently reachable and limited to sign-in and Codex connection operations", () => {
   const { reviewer } = releaseStacks(new cdk.App());
   const template = Template.fromStack(reviewer);
   const raw = template.toJSON();
@@ -373,18 +373,50 @@ test("management is independently reachable and has only auth storage permission
   expect(text).toContain("/multi-agent-reviewer/management/oauth");
   expect(text).toContain("ssm:GetParameters");
   expect(text).toContain("dynamodb:DeleteItem");
+  expect(text).toContain("github-app/onboarding/*/request");
+  expect(text).toContain("github-app/onboarding/*/result");
   for (const forbidden of [
-    "ssm:PutParameter",
     "ssm:GetParameterHistory",
     "ssm:DescribeParameters",
     "private-key",
     "setup-token",
-    "states:StartExecution",
     "ecs:RunTask",
     "dynamodb:Scan",
   ])
     expect(text).not.toContain(forbidden);
   expect(raw.Outputs.ManagementUrl).toBeDefined();
+  expect(raw.Outputs.WebhookUrl).toBeDefined();
+  const statements = policies.flatMap(
+    ([, r]) =>
+      (r.Properties.PolicyDocument as { Statement: Record<string, unknown>[] })
+        .Statement,
+  );
+  const onboardingGets = statements.filter(
+    (s) =>
+      actionsOf(s).includes("ssm:GetParameter") &&
+      JSON.stringify(s.Resource).includes("github-app/onboarding"),
+  );
+  expect(JSON.stringify(onboardingGets)).not.toContain("*/result");
+  const onboardingPuts = statements.filter((s) =>
+    actionsOf(s).includes("ssm:PutParameter"),
+  );
+  expect(JSON.stringify(onboardingPuts)).toContain("*/result");
+  expect(JSON.stringify(onboardingPuts)).not.toContain("private-key");
+  const start = policies
+    .flatMap(
+      ([, r]) =>
+        (
+          r.Properties.PolicyDocument as {
+            Statement: Record<string, unknown>[];
+          }
+        ).Statement,
+    )
+    .filter((s) => actionsOf(s).includes("states:StartExecution"));
+  expect(start).toHaveLength(1);
+  expect(JSON.stringify(start[0].Resource)).toContain("CodexConnection");
+  expect(JSON.stringify(start[0].Resource)).not.toContain("ReviewMachine");
+  expect(text).toContain("auth-handoff/ui-codex/*/checkpoint");
+  expect(text).not.toContain("iam:PassRole");
   // No function environment reference to its own URL: deployable dependency graph.
   const fn = entries.find(
     ([id, r]) =>
@@ -393,6 +425,36 @@ test("management is independently reachable and has only auth storage permission
   expect(JSON.stringify(fn[1].Properties.Environment)).not.toContain(
     urls[0][0],
   );
+});
+
+test("Codex connection runs only native auth with bounded duration and no model retries", () => {
+  const template = synth();
+  const def = machineDefinitions(template).find((d) =>
+    d.includes("CodexConnectionLogin"),
+  );
+  expect(def).toBeDefined();
+  const parsed = parseDefinition(def!);
+  expect(parsed.TimeoutSeconds).toBe(1200);
+  const states = parsed.States as Record<string, Record<string, unknown>>;
+  expect(Object.keys(states)).toHaveLength(1);
+  const task = Object.values(states)[0];
+  expect(task.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+  expect(task.TimeoutSeconds).toBe(1200);
+  expect(task.Retry).toBeUndefined();
+  const machine = Object.entries(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  ).find(([id]) => id.startsWith("CodexConnection"))![1];
+  const rawDefinition = JSON.stringify(machine.Properties.DefinitionString);
+  expect(rawDefinition).toContain("CodexAuthTask");
+  expect(rawDefinition).not.toContain("ReviewTask");
+  const role = Object.keys(template.findResources("AWS::IAM::Role")).find((k) =>
+    k.startsWith("CodexConnectionRole"),
+  )!;
+  const statements = statementsForRole(template, role);
+  const runs = statements.filter((s) => actionsOf(s).includes("ecs:RunTask"));
+  expect(runs).toHaveLength(1);
+  expect(JSON.stringify(runs[0].Resource)).toContain("CodexAuthTask");
+  expect(JSON.stringify(statements)).not.toContain("ssm:GetParameter");
 });
 
 test("live workflow reads an explicit preparation decision before agent fan-out", () => {
@@ -793,12 +855,16 @@ test("provider auth mounts one provider-specific shared EFS directory", () => {
 
 test("Step Functions Standard Map has concurrency 4 and no copied provider branches", () => {
   const template = synth();
-  template.resourceCountIs("AWS::StepFunctions::StateMachine", 2);
+  template.resourceCountIs("AWS::StepFunctions::StateMachine", 3);
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
   for (const resource of Object.values(machines)) {
     expect(resource.Properties.StateMachineType).toBe("STANDARD");
   }
-  for (const def of machineDefinitions(template)) {
+  const reviewDefinitions = machineDefinitions(template).filter((def) =>
+    def.includes("MachinePrepare"),
+  );
+  expect(reviewDefinitions).toHaveLength(2);
+  for (const def of reviewDefinitions) {
     const parsed = parseDefinition(def);
     let maps = 0;
     walkStates(parsed, (_name, state) => {
@@ -918,7 +984,9 @@ test("dropped capabilities match DROPPED_CAPABILITIES and never add SYS_PTRACE",
 
 test("Map item selector and ECS tasks preserve branch input with exact JSONata", () => {
   const template = synth();
-  for (const def of machineDefinitions(template)) {
+  for (const def of machineDefinitions(template).filter((def) =>
+    def.includes("MachinePrepare"),
+  )) {
     expect(def).toContain("$states.context.Map.Item.Value");
     expect(def).not.toContain("$states.context.Value");
     const parsed = parseDefinition(def);
@@ -987,7 +1055,9 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
 
 test("workflow controls fixture mode and leaves deadline headroom", () => {
   const template = synth();
-  for (const def of machineDefinitions(template)) {
+  for (const def of machineDefinitions(template).filter((def) =>
+    def.includes("MachinePrepare"),
+  )) {
     const parsed = parseDefinition(def);
     expect(parsed.TimeoutSeconds).toBe(3 * 60 * 60);
     const fixtureMachine = def.includes("FixtureMachinePrepare");

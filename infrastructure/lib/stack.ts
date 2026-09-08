@@ -541,31 +541,53 @@ export class ReviewerStack extends cdk.Stack {
     const webhookUrl = webhook.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
     });
-    const connected =
-      cdk.Token.isUnresolved(props.githubAppId) ||
-      cdk.Token.isUnresolved(props.githubInstallationId)
-        ? new cdk.CfnCondition(this, "GitHubConnected", {
-            expression: cdk.Fn.conditionAnd(
-              cdk.Fn.conditionNot(cdk.Fn.conditionEquals(props.githubAppId, 0)),
-              cdk.Fn.conditionNot(
-                cdk.Fn.conditionEquals(props.githubInstallationId, 0),
-              ),
-            ),
-          })
-        : undefined;
-    // Installation precedes onboarding. Do not expose a public endpoint until
-    // an operator supplies the GitHub connection parameters.
-    for (const node of webhook.node.findAll()) {
-      if (
-        node instanceof lambda.CfnUrl ||
-        node instanceof lambda.CfnPermission
-      ) {
-        node.cfnOptions.condition = connected;
-      }
-    }
     new cdk.CfnOutput(this, "WebhookUrl", {
       value: webhookUrl.url,
-      condition: connected,
+    });
+
+    // A durable execution owns native login after the browser request ends.
+    // It can run only the existing Codex authentication task, never a review.
+    const connectionRole = new iam.Role(this, "CodexConnectionRole", {
+      assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
+    });
+    authTasks.codex.definition.grantRun(connectionRole);
+    connectionRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["events:PutTargets", "events:PutRule", "events:DescribeRule"],
+        resources: [
+          this.formatArn({
+            service: "events",
+            resource: "rule",
+            resourceName: "StepFunctionsGetEventsForECSTaskRule",
+          }),
+        ],
+      }),
+    );
+    connectionRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:DescribeTasks", "ecs:StopTask"],
+        resources: ["*"],
+        conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+      }),
+    );
+    const connectionTask = ecsTask(
+      this,
+      "CodexConnectionLogin",
+      cluster,
+      vpc,
+      authTasks.codex,
+      modelSg,
+      20 * 60,
+      false,
+      "{% $string($states.input) %}",
+      false,
+    );
+    const connectionMachine = new sfn.StateMachine(this, "CodexConnection", {
+      stateMachineType: sfn.StateMachineType.STANDARD,
+      role: connectionRole,
+      definitionBody: sfn.DefinitionBody.fromChainable(connectionTask),
+      queryLanguage: sfn.QueryLanguage.JSONATA,
+      timeout: cdk.Duration.minutes(20),
     });
 
     const authTable = new dynamodb.Table(this, "ManagementAuth", {
@@ -584,7 +606,10 @@ export class ReviewerStack extends cdk.Stack {
       memorySize: 128,
       timeout: cdk.Duration.seconds(30),
       reservedConcurrentExecutions: 2,
-      environment: { MAR_AUTH_TABLE: authTable.tableName },
+      environment: {
+        MAR_AUTH_TABLE: authTable.tableName,
+        MAR_CODEX_AUTH_MACHINE: connectionMachine.stateMachineArn,
+      },
       logGroup: new logs.LogGroup(this, "ManagementLogs", {
         retention: logs.RetentionDays.ONE_WEEK,
       }),
@@ -612,6 +637,57 @@ export class ReviewerStack extends cdk.Stack {
         ),
       }),
     );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter"],
+        resources: ["request", "complete", "ready", "failed"].map((name) =>
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: `multi-agent-reviewer/github-app/onboarding/*/${name}`,
+          }),
+        ),
+      }),
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:PutParameter"],
+        resources: ["result", "complete"].map((name) =>
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: `multi-agent-reviewer/github-app/onboarding/*/${name}`,
+          }),
+        ),
+      }),
+    );
+    connectionMachine.grantStartExecution(management);
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["states:DescribeExecution"],
+        resources: [
+          this.formatArn({
+            service: "states",
+            resource: "execution",
+            resourceName: `${connectionMachine.stateMachineName}:*`,
+            arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+          }),
+        ],
+      }),
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter", "ssm:DeleteParameter"],
+        resources: [
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName:
+              "multi-agent-reviewer/auth-handoff/ui-codex/*/checkpoint",
+          }),
+        ],
+      }),
+    );
     const managementURL = management.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
     });
@@ -619,7 +695,10 @@ export class ReviewerStack extends cdk.Stack {
     // Runtime and CLI read this trusted URL directly from deployment outputs.
     new ssm.StringParameter(this, "ManagementOutputs", {
       parameterName: "/multi-agent-reviewer/management/outputs",
-      stringValue: JSON.stringify({ url: managementURL.url }),
+      stringValue: JSON.stringify({
+        url: managementURL.url,
+        webhook_url: webhookUrl.url,
+      }),
     });
     new cdk.CfnOutput(this, "ManagementUrl", { value: managementURL.url });
 
@@ -1275,6 +1354,7 @@ function ecsTask(
   timeoutSeconds: number,
   retry: boolean,
   request: string = "{% $string($states.input) %}",
+  retryTransient = true,
 ): sfn.CustomState {
   const state: Record<string, unknown> = {
     Type: "Task",
@@ -1331,7 +1411,7 @@ function ecsTask(
       BackoffRate: 2.0,
     });
   }
-  state.Retry = retries;
+  if (retryTransient) state.Retry = retries;
   const custom = new sfn.CustomState(scope, id, { stateJson: state });
   // CustomState does not take queryLanguage, so Catch Output is omitted unless set.
   (custom as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =

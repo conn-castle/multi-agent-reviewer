@@ -23,10 +23,12 @@ const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
-	Store  Store
-	GitHub GitHub
-	Config func(context.Context) (Config, error)
-	Now    func() time.Time
+	Connections *Connections
+	Store       Store
+	GitHub      GitHub
+	Onboarding  http.Handler
+	Config      func(context.Context) (Config, error)
+	Now         func() time.Time
 }
 
 type page struct {
@@ -34,6 +36,9 @@ type page struct {
 	User, Owner          User
 	Grants               []Record
 	Candidate            *User
+	Connection           *connectionView
+	HasConnections       bool
+	BackURL              string
 }
 
 func (h Handler) now() time.Time {
@@ -89,6 +94,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// only our trusted OAuth origin in addition to this application's origin.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+	if strings.HasPrefix(r.URL.Path, "/github/") {
+		if h.Onboarding == nil {
+			failure(w, 404, "This page does not exist.")
+			return
+		}
+		h.Onboarding.ServeHTTP(w, r)
+		return
+	}
 	if r.Method != "GET" && r.Method != "POST" {
 		w.Header().Set("Allow", "GET, POST")
 		failure(w, 405, "Method not allowed.")
@@ -96,7 +109,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := h.Config(r.Context())
 	if errors.Is(err, ErrMissing) {
-		render(w, 503, page{Title: "Set up GitHub sign-in", Message: "This installation is locked. Its AWS operator must run mar access configure with the existing GitHub App's client ID and an owner username. No visitor can claim access."})
+		render(w, 503, page{Title: "Connect GitHub", Message: "This installation is locked until its AWS operator completes mar github connect. The recovery-only mar access configure command can adopt an existing App. No visitor can claim access."})
 		return
 	}
 	if err != nil || !c.Valid() {
@@ -144,6 +157,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/connections/codex":
+		h.connection(w, r, c, s)
 	case r.URL.Path == "/" && r.Method == "GET":
 		h.home(w, r, c, s, nil)
 	case r.URL.Path == "/auth/logout" && r.Method == "POST":
@@ -371,5 +386,5 @@ func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record
 		return
 	}
 	sort.Slice(grants, func(i, j int) bool { return grants[i].User.Login < grants[j].User.Login })
-	render(w, 200, page{Title: "Manage access", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate})
+	render(w, 200, page{Title: "Your workspace", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate, HasConnections: h.Connections != nil})
 }

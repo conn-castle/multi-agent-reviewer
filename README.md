@@ -26,15 +26,17 @@ share only provider credentials; native sessions, memories, and caches remain pr
 ## GitHub automatic reviews
 
 The hosted management access page uses the **same GitHub App** for user sign-in,
-with explicit administrator grants entered by GitHub username. Configure its
-initial owner using `mar access configure`; see
+with explicit administrator grants entered by GitHub username. A normal
+`mar install` creates and configures that App through GitHub's approval screens; see
 [management sign-in and recovery](docs/installation.md#management-sign-in-and-access).
-This does not replace the review connection setup below or provider onboarding.
+The workspace also supports [native Codex sign-in](docs/installation.md#connect-codex-in-the-browser)
+with a resumable device-approval page. GitHub review setup below and other provider
+connections still use the operator workflow.
 
 ### GitHub App setup
 
-Create the App with these **repository permissions** (no organization or account
-permissions are required):
+The installer creates a private App with these **repository permissions** (no
+organization or account permissions are required):
 
 | GitHub setting | Minimum access | Purpose |
 | --- | --- | --- |
@@ -51,26 +53,25 @@ Issues, Checks, and Commit statuses read. Publication requests only Contents rea
 and Pull requests write. The status reporter requests Checks write, Issues write,
 and Pull requests read. None of these tokens is given to a review agent.
 
-Install the App on each repository to be reviewed. After changing App permissions,
+During installation, approve the App for each repository to be reviewed. After changing App permissions,
 the installation owner must approve the new permissions before new tokens can
-use them. Store the private key in SSM SecureString and configure the App ID,
-installation ID in the application stack's `GitHubAppId` and
-`GitHubInstallationId` parameters. The release template reads the private key at
-`/multi-agent-reviewer/github-app/private-key`. Never store
-the key in source control. Automatic per-user App creation is not implemented;
-any future registration manifest must use this permission set.
+use them. GitHub's App Manifest response delivers the private key, OAuth client
+secret, and webhook secret directly to the installation. The CLI keeps them in
+memory, stores them in SSM SecureString, configures the App and installation IDs,
+and verifies the final settings. Users never download or copy these credentials.
+The private key's canonical parameter is
+`/multi-agent-reviewer/github-app/private-key`; never store it in source control.
 
 Enable webhooks and subscribe to **Pull request** events. No other event
 subscription is required for automatic reviews; review comments and issue
 comments do not trigger a new review.
 
-Once GitHub connection parameters are configured, the CDK stack exposes a
-`WebhookUrl` output backed by a scale-to-zero Lambda. Fresh installs do not
-expose this public endpoint before onboarding.
-Store a webhook secret as an SSM SecureString at
-`/multi-agent-reviewer/github-app/webhook-secret`, then configure the same secret
-and URL in the GitHub App's webhook settings. Subscribe to **Pull request** events.
-Do not put the secret in source code, command-line arguments, or logs.
+The CDK stack exposes a `WebhookUrl` backed by a scale-to-zero Lambda so the
+installer can include the exact URL in the App Manifest. Before onboarding it is
+inert: missing authentication/configuration cannot start a review. The installer
+receives and stores the matching SSM webhook secret automatically and subscribes
+only to **Pull request** events. No secret appears in source, command arguments,
+files, or logs.
 
 Opening, reopening, updating, or marking an open PR ready starts all four agents,
 including for drafts. Preparation reviews the current head, not the webhook's
