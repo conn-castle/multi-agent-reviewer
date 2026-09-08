@@ -234,6 +234,43 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	}
 }
 
+func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T) {
+	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	state := strings.Repeat("c", 43)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AppName: "MAR conn-castle test", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
+	reqRaw, _ := json.Marshal(req)
+	resultRaw, _ := json.Marshal(result)
+	params := &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/app":
+			json.NewEncoder(w).Encode(result)
+		case "/app/hook/config":
+			json.NewEncoder(w).Encode(map[string]string{"url": "https://wrong.example/", "insecure_ssl": "0"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("release")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String(req.ManagementURL)}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String(req.WebhookURL)}}, Parameters: []types.Parameter{{ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
+	err = Connect(context.Background(), ConnectOptions{Owner: req.Owner, OwnerType: req.OwnerType, Admin: req.Admin, BundleID: "release", Out: &bytes.Buffer{}, Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}, HTTP: server.Client(), GitHubAPI: server.URL, ManagementGitHub: management.GitHub{HTTP: server.Client(), APIURL: server.URL, OAuthURL: server.URL}})
+	if err == nil {
+		t.Fatal("verification failure accepted")
+	}
+	for _, name := range []string{PrivateKeyParameter, WebhookSecretParameter, management.ConfigParameter} {
+		if params.values[name] != "" {
+			t.Fatalf("canonical %s written before verification succeeded", name)
+		}
+	}
+}
+
 func TestConnectValidatesAdminBeforeCreatingAttempt(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	params := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}

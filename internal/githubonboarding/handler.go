@@ -91,7 +91,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/github/setup":
-		complete, markerErr := h.complete(r.Context(), state)
+		complete, markerErr := h.converted(r.Context(), state)
 		if markerErr != nil {
 			h.render(w, http.StatusServiceUnavailable, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
 			return
@@ -135,12 +135,12 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
-	complete, err := h.complete(r.Context(), req.State)
+	converted, err := h.converted(r.Context(), req.State)
 	if err != nil {
 		h.render(w, http.StatusServiceUnavailable, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
 		return
 	}
-	if complete {
+	if converted {
 		http.Redirect(w, r, "/github/setup?state="+url.QueryEscape(req.State), http.StatusSeeOther)
 		return
 	}
@@ -151,8 +151,8 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 	}
 	result, err := h.GitHub.Convert(r.Context(), code)
 	if err != nil {
-		complete, markerErr := h.complete(r.Context(), req.State)
-		if markerErr == nil && complete {
+		converted, markerErr := h.converted(r.Context(), req.State)
+		if markerErr == nil && converted {
 			h.render(w, http.StatusOK, page{Title: "GitHub App created", Message: "Return to the installer to resume setup."})
 			return
 		}
@@ -168,12 +168,12 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		h.render(w, http.StatusBadGateway, page{Title: "Unable to continue", Message: "GitHub returned credentials too large for secure storage. Return to the installer for recovery instructions."})
 		return
 	}
+	var exists *types.ParameterAlreadyExists
 	for attempt := 0; attempt < 3; attempt++ {
 		_, err = h.Parameters.PutParameter(r.Context(), &ssm.PutParameterInput{Name: aws.String(path(req.State, "result")), Type: types.ParameterTypeSecureString, Value: aws.String(string(raw)), Overwrite: aws.Bool(false)})
 		if err == nil {
 			break
 		}
-		var exists *types.ParameterAlreadyExists
 		if errors.As(err, &exists) {
 			break
 		}
@@ -183,13 +183,22 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}
-	var exists *types.ParameterAlreadyExists
-	if err != nil && !errors.As(err, &exists) {
+	if errors.As(err, &exists) {
+		stored, found, loadErr := h.loadResult(r.Context(), req.State)
+		if loadErr != nil || !found {
+			h.render(w, http.StatusServiceUnavailable, page{Title: "App created but setup needs recovery", Message: "The one-time credentials could not be retained. Do not create another App; return to the installer for recovery instructions."})
+			return
+		}
+		if !sameConversion(stored, result) {
+			h.render(w, http.StatusConflict, page{Title: "App created but setup needs recovery", Message: "Credentials from an earlier App creation are already stored. Do not create another App; return to the installer for recovery instructions."})
+			return
+		}
+		result = stored
+	} else if err != nil {
 		h.render(w, http.StatusServiceUnavailable, page{Title: "App created but setup needs recovery", Message: "The one-time credentials could not be retained. Do not create another App; return to the installer for recovery instructions."})
 		return
 	}
-	_, markerErr := h.Parameters.PutParameter(r.Context(), &ssm.PutParameterInput{Name: aws.String(path(req.State, "complete")), Type: types.ParameterTypeString, Value: aws.String(result.Slug), Overwrite: aws.Bool(false)})
-	if markerErr != nil && !errors.As(markerErr, &exists) {
+	if markerErr := h.markComplete(r.Context(), req.State, result.Slug); markerErr != nil {
 		h.render(w, http.StatusServiceUnavailable, page{Title: "App created; installer confirmation delayed", Message: "The credentials are safe. Return to the installer; it can resume setup."})
 		return
 	}
@@ -224,6 +233,63 @@ func (h Handler) loadRequest(ctx context.Context, state string) (Request, error)
 func (h Handler) complete(ctx context.Context, state string) (bool, error) {
 	value, err := h.marker(ctx, state, "complete")
 	return value != "", err
+}
+
+func (h Handler) converted(ctx context.Context, state string) (bool, error) {
+	complete, err := h.complete(ctx, state)
+	if err != nil || complete {
+		return complete, err
+	}
+	stored, found, err := h.loadResult(ctx, state)
+	if err != nil || !found {
+		return false, err
+	}
+	_ = h.markComplete(ctx, state, stored.Slug)
+	return true, nil
+}
+
+func (h Handler) loadResult(ctx context.Context, state string) (Result, bool, error) {
+	var result Result
+	out, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(state, "result")), WithDecryption: aws.Bool(true)})
+	if err != nil {
+		if parameterNotFound(err) {
+			return result, false, nil
+		}
+		return result, false, err
+	}
+	if out == nil || out.Parameter == nil || out.Parameter.Value == nil || len(*out.Parameter.Value) > 4096 || json.Unmarshal([]byte(*out.Parameter.Value), &result) != nil {
+		return result, false, errors.New("stored conversion result is invalid")
+	}
+	if err = validateConvertibleResult(result); err != nil {
+		return result, false, err
+	}
+	return result, true, nil
+}
+
+func (h Handler) markComplete(ctx context.Context, state, slug string) error {
+	if !slugPattern.MatchString(slug) {
+		return errors.New("complete marker slug is invalid")
+	}
+	_, err := h.Parameters.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(path(state, "complete")), Type: types.ParameterTypeString, Value: aws.String(slug), Overwrite: aws.Bool(false)})
+	if err == nil {
+		return nil
+	}
+	var exists *types.ParameterAlreadyExists
+	if !errors.As(err, &exists) {
+		return err
+	}
+	existing, markerErr := h.marker(ctx, state, "complete")
+	if markerErr != nil {
+		return markerErr
+	}
+	if existing != slug {
+		return errors.New("complete marker already records a different App")
+	}
+	return nil
+}
+
+func sameConversion(stored, incoming Result) bool {
+	return stored.ID == incoming.ID && stored.Slug == incoming.Slug && stored.ClientID == incoming.ClientID && stored.ClientSecret == incoming.ClientSecret && stored.WebhookSecret == incoming.WebhookSecret && stored.PEM == incoming.PEM
 }
 
 func (h Handler) marker(ctx context.Context, state, name string) (string, error) {

@@ -128,6 +128,85 @@ func TestSetupWaitsForReadyBeforeInstall(t *testing.T) {
 	}
 }
 
+func TestSetupRecoversFromStoredResultWithoutOfferingCreation(t *testing.T) {
+	h, p, g, state, _ := fixture(t)
+	stored, _ := json.Marshal(g.result)
+	p.values[path(state, "result")] = string(stored)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
+	body := w.Body.String()
+	if w.Code != 200 || strings.Contains(body, "Create GitHub App") || strings.Contains(body, "settings/apps/new") {
+		t.Fatalf("setup offered another App creation: %d %s", w.Code, body)
+	}
+	if w.Header().Get("Refresh") != "3" || !strings.Contains(body, "Securing App credentials") {
+		t.Fatalf("stored result did not resume credential securing: %s", body)
+	}
+	if p.values[path(state, "complete")] != "mar-test" {
+		t.Fatalf("complete marker not recovered from stored result: %q", p.values[path(state, "complete")])
+	}
+}
+
+func TestCallbackDoesNotConvertWhenResultAlreadyStored(t *testing.T) {
+	h, p, g, state, _ := fixture(t)
+	first := g.result
+	stored, _ := json.Marshal(first)
+	p.values[path(state, "result")] = string(stored)
+	g.result = Result{ID: 999, Slug: "other-app", ClientID: "Iv1.other", ClientSecret: "other-secret", WebhookSecret: "other-hook", PEM: "-----BEGIN RSA PRIVATE KEY-----\nother\n-----END RSA PRIVATE KEY-----", Owner: Owner{Login: "conn-castle", ID: 9, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=second-app", nil))
+	if w.Code != http.StatusSeeOther || g.calls != 0 {
+		t.Fatalf("callback reconverted stored result: %d calls=%d", w.Code, g.calls)
+	}
+	if p.values[path(state, "result")] != string(stored) {
+		t.Fatal("stored conversion was replaced")
+	}
+	if p.values[path(state, "complete")] != first.Slug {
+		t.Fatalf("complete marked with %q, want %q", p.values[path(state, "complete")], first.Slug)
+	}
+}
+
+type resultRaceParameters struct {
+	*memoryParameters
+	resultGets int
+}
+
+func (r *resultRaceParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if strings.HasSuffix(aws.ToString(in.Name), "/result") {
+		r.resultGets++
+		if r.resultGets == 1 {
+			return nil, &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "missing"}
+		}
+	}
+	return r.memoryParameters.GetParameter(ctx, in, opts...)
+}
+
+func (r *resultRaceParameters) PutParameter(ctx context.Context, in *ssm.PutParameterInput, opts ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	if strings.HasSuffix(aws.ToString(in.Name), "/result") {
+		return nil, &types.ParameterAlreadyExists{}
+	}
+	return r.memoryParameters.PutParameter(ctx, in, opts...)
+}
+
+func TestCallbackRejectsMismatchedStoredConversion(t *testing.T) {
+	h, p, g, state, _ := fixture(t)
+	first := g.result
+	stored, _ := json.Marshal(first)
+	p.values[path(state, "result")] = string(stored)
+	h.Parameters = &resultRaceParameters{memoryParameters: p}
+	g.result = Result{ID: 999, Slug: "other-app", ClientID: "Iv1.other", ClientSecret: "other-secret", WebhookSecret: "other-hook", PEM: "-----BEGIN RSA PRIVATE KEY-----\nother\n-----END RSA PRIVATE KEY-----", Owner: Owner{Login: "conn-castle", ID: 9, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=second-app", nil))
+	if w.Code != http.StatusConflict || g.calls != 1 {
+		t.Fatalf("mismatched conversion not rejected: %d calls=%d body=%s", w.Code, g.calls, w.Body.String())
+	}
+	if p.values[path(state, "complete")] != "" {
+		t.Fatalf("complete marked from second App: %q", p.values[path(state, "complete")])
+	}
+	if p.values[path(state, "result")] != string(stored) {
+		t.Fatal("first conversion was replaced")
+	}
+}
+
 func TestCallbackRejectsMismatchedOrOversizedResult(t *testing.T) {
 	for _, scenario := range []string{"key", "size"} {
 		t.Run(scenario, func(t *testing.T) {

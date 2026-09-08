@@ -130,6 +130,15 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) e
 		_ = putSameOrNew(ctx, clients.SSM, path(attempt.State, "failed"), "app-settings-mismatch", ssmtypes.ParameterTypeString)
 		return errors.New("stored GitHub App credentials do not match this onboarding request")
 	}
+	clock := opts.Now
+	if clock == nil {
+		clock = time.Now
+	}
+	api := appAPI{HTTP: clients.HTTP, BaseURL: clients.GitHubAPI, AppID: result.ID, Key: result.PEM, Now: clock}
+	// Verify the App JWT and live GitHub settings before writing canonical secrets.
+	if err = api.verifyApp(ctx, attempt, result); err != nil {
+		return err
+	}
 	if err = putSameOrNew(ctx, clients.SSM, PrivateKeyParameter, result.PEM, ssmtypes.ParameterTypeSecureString); err != nil {
 		return err
 	}
@@ -138,14 +147,6 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) e
 	}
 	if _, err = management.ConfigureGenerated(ctx, clients.SSM, mg, opts.Admin, result.ClientID, result.ClientSecret); err != nil {
 		return fmt.Errorf("configure management sign-in: %w", err)
-	}
-	clock := opts.Now
-	if clock == nil {
-		clock = time.Now
-	}
-	api := appAPI{HTTP: clients.HTTP, BaseURL: clients.GitHubAPI, AppID: result.ID, Key: result.PEM, Now: clock}
-	if err = api.verifyApp(ctx, attempt, result); err != nil {
-		return err
 	}
 	if err = putSameOrNew(ctx, clients.SSM, path(attempt.State, "ready"), result.Slug, ssmtypes.ParameterTypeString); err != nil {
 		return err
