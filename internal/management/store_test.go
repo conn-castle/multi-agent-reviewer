@@ -18,15 +18,22 @@ type fakeDynamo struct {
 	item       map[string]dbtypes.AttributeValue
 	queryCalls int
 	conflict   bool
+	fail       error
 }
 
 func (d *fakeDynamo) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if d.fail != nil {
+		return nil, d.fail
+	}
 	if !aws.ToBool(in.ConsistentRead) {
 		d.t.Error("revocation read is eventual")
 	}
 	return &dynamodb.GetItemOutput{Item: d.item}, nil
 }
 func (d *fakeDynamo) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	if d.fail != nil {
+		return nil, d.fail
+	}
 	if aws.ToString(in.ConditionExpression) != "attribute_not_exists(pk)" {
 		d.t.Error("create can overwrite")
 	}
@@ -37,6 +44,9 @@ func (d *fakeDynamo) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...
 	return &dynamodb.PutItemOutput{}, nil
 }
 func (d *fakeDynamo) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	if d.fail != nil {
+		return nil, d.fail
+	}
 	if in.ReturnValues != dbtypes.ReturnValueAllOld {
 		d.t.Error("consume does not atomically return old value")
 	}
@@ -45,6 +55,9 @@ func (d *fakeDynamo) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput,
 	return &dynamodb.DeleteItemOutput{Attributes: old}, nil
 }
 func (d *fakeDynamo) Query(_ context.Context, in *dynamodb.QueryInput, _ ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	if d.fail != nil {
+		return nil, d.fail
+	}
 	if !aws.ToBool(in.ConsistentRead) || aws.ToString(in.KeyConditionExpression) != "pk = :pk" {
 		d.t.Error("invalid grant query")
 	}
@@ -89,22 +102,59 @@ func TestDynamoConditionalWritesConsumeAndPagination(t *testing.T) {
 	if _, err := s.Get(ctx, "x", "y"); err == nil {
 		t.Fatal("corrupt record accepted")
 	}
+	cause := errors.New("throttled")
+	d.fail = cause
+	if _, err := s.Get(ctx, "x", "y"); !errors.Is(err, cause) {
+		t.Fatalf("read cause discarded: %v", err)
+	}
+	if err := s.Create(ctx, "x", "y", r); !errors.Is(err, cause) {
+		t.Fatalf("write cause discarded: %v", err)
+	}
+	if _, err := s.Take(ctx, "x", "y"); !errors.Is(err, cause) {
+		t.Fatalf("remove cause discarded: %v", err)
+	}
+	if _, err := s.List(ctx, "grants:test"); !errors.Is(err, cause) {
+		t.Fatalf("list cause discarded: %v", err)
+	}
 }
 
 type fakeParameters struct {
-	value  string
-	put    *ssm.PutParameterInput
-	absent bool
+	value   string
+	put     *ssm.PutParameterInput
+	absent  bool
+	gets    int
+	batches int
 }
 
-func (p *fakeParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if aws.ToString(in.Name) == OutputsParameter {
-		return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(`{"url":"https://workspace.example/"}`)}}, nil
+func (p *fakeParameters) lookup(name string) (*ssmtypes.Parameter, error) {
+	if name == OutputsParameter {
+		return &ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(`{"url":"https://workspace.example/"}`)}, nil
 	}
 	if p.absent {
 		return nil, &ssmtypes.ParameterNotFound{}
 	}
-	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(p.value)}}, nil
+	return &ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(p.value)}, nil
+}
+func (p *fakeParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	p.gets++
+	param, err := p.lookup(aws.ToString(in.Name))
+	if err != nil {
+		return nil, err
+	}
+	return &ssm.GetParameterOutput{Parameter: param}, nil
+}
+func (p *fakeParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	p.batches++
+	out := &ssm.GetParametersOutput{}
+	for _, name := range in.Names {
+		param, err := p.lookup(name)
+		if err != nil {
+			out.InvalidParameters = append(out.InvalidParameters, name)
+			continue
+		}
+		out.Parameters = append(out.Parameters, *param)
+	}
+	return out, nil
 }
 func (p *fakeParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	p.put = in
@@ -126,9 +176,13 @@ func TestConfigureOwnerSecureStorageAndExplicitRecovery(t *testing.T) {
 	if aws.ToString(p.put.Name) != ConfigParameter || p.put.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(p.put.Overwrite) {
 		t.Fatal("unsafe config write")
 	}
+	getsBefore := p.gets
 	c, err := LoadConfig(ctx, p)
 	if err != nil || c.Owner.ID != 10 {
 		t.Fatal("owner not bound to stable ID")
+	}
+	if p.batches != 1 || p.gets != getsBefore {
+		t.Fatalf("config load was not one GetParameters call: batches=%d gets=%d", p.batches, p.gets-getsBefore)
 	}
 	if _, err = Configure(ctx, p, f.h.GitHub, "alice", "client", "secret", false); err == nil {
 		t.Fatal("owner silently replaced")

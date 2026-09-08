@@ -25,6 +25,7 @@ type Config struct {
 
 type Parameters interface {
 	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
+	GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error)
 	PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error)
 }
 
@@ -34,19 +35,30 @@ func (c Config) Valid() bool {
 }
 
 func LoadConfig(ctx context.Context, p Parameters) (Config, error) {
-	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(ConfigParameter), WithDecryption: aws.Bool(true)})
-	var missing *types.ParameterNotFound
-	if errors.As(err, &missing) {
-		return Config{}, ErrMissing
-	}
-	if err != nil || out == nil || out.Parameter == nil {
+	out, err := p.GetParameters(ctx, &ssm.GetParametersInput{Names: []string{ConfigParameter, OutputsParameter}, WithDecryption: aws.Bool(true)})
+	if err != nil || out == nil {
 		return Config{}, errors.New("management configuration read failed")
 	}
+	values := make(map[string]string, len(out.Parameters))
+	for _, param := range out.Parameters {
+		name := aws.ToString(param.Name)
+		if name != "" && param.Value != nil {
+			values[name] = aws.ToString(param.Value)
+		}
+	}
+	raw, ok := values[ConfigParameter]
+	if !ok || raw == "" {
+		return Config{}, ErrMissing
+	}
 	var c Config
-	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &c) != nil {
+	if json.Unmarshal([]byte(raw), &c) != nil {
 		return c, errors.New("management configuration is invalid")
 	}
-	c.Origin, err = LoadOrigin(ctx, p)
+	origin, ok := values[OutputsParameter]
+	if !ok || origin == "" {
+		return c, errors.New("management deployment outputs are unavailable; install a release with management support")
+	}
+	c.Origin, err = originFromValue(origin)
 	if err != nil {
 		return c, err
 	}
@@ -56,18 +68,22 @@ func LoadConfig(ctx context.Context, p Parameters) (Config, error) {
 	return c, nil
 }
 
+func originFromValue(raw string) (string, error) {
+	var deployment struct {
+		URL string `json:"url"`
+	}
+	if json.Unmarshal([]byte(raw), &deployment) != nil {
+		return "", errors.New("invalid management deployment outputs")
+	}
+	return strings.TrimSuffix(deployment.URL, "/"), nil
+}
+
 func LoadOrigin(ctx context.Context, p Parameters) (string, error) {
 	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(OutputsParameter)})
 	if err != nil || out == nil || out.Parameter == nil {
 		return "", errors.New("management deployment outputs are unavailable; install a release with management support")
 	}
-	var deployment struct {
-		URL string `json:"url"`
-	}
-	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &deployment) != nil {
-		return "", errors.New("invalid management deployment outputs")
-	}
-	return strings.TrimSuffix(deployment.URL, "/"), nil
+	return originFromValue(aws.ToString(out.Parameter.Value))
 }
 
 // SetupResult exposes only non-secret confirmation data to the operator.

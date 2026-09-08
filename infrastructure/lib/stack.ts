@@ -602,7 +602,7 @@ export class ReviewerStack extends cdk.Stack {
     );
     management.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["ssm:GetParameter"],
+        actions: ["ssm:GetParameter", "ssm:GetParameters"],
         resources: ["oauth", "outputs"].map((name) =>
           this.formatArn({
             service: "ssm",

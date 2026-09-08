@@ -176,17 +176,25 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if err != nil {
 		return err
 	}
-	if outputs["FixtureStateMachineArn"] == "" {
-		return fmt.Errorf("deployment completed without fixture workflow output")
+	if err = requiredApplicationOutputs(outputs); err != nil {
+		return err
 	}
 	fmt.Fprintln(out, "Infrastructure installed. GitHub and provider onboarding are not configured.")
-	if outputs["ManagementUrl"] != "" {
-		fmt.Fprintln(out, "Management:", outputs["ManagementUrl"], "(locked until mar access configure)")
-	}
+	fmt.Fprintln(out, "Management:", outputs["ManagementUrl"], "(locked until mar access configure)")
 	fmt.Fprintf(out, "Verify: mar verify --account %s --region %s", opts.Account, opts.Region)
 	if opts.Profile != "" {
 		fmt.Fprintf(out, " --profile %s", opts.Profile)
 	}
 	fmt.Fprintln(out)
+	return nil
+}
+
+func requiredApplicationOutputs(outputs map[string]string) error {
+	if outputs["FixtureStateMachineArn"] == "" {
+		return fmt.Errorf("deployment completed without fixture workflow output")
+	}
+	if outputs["ManagementUrl"] == "" {
+		return fmt.Errorf("deployment completed without management URL output")
+	}
 	return nil
 }

@@ -371,6 +371,7 @@ test("management is independently reachable and has only auth storage permission
   );
   const text = JSON.stringify(policies);
   expect(text).toContain("/multi-agent-reviewer/management/oauth");
+  expect(text).toContain("ssm:GetParameters");
   expect(text).toContain("dynamodb:DeleteItem");
   for (const forbidden of [
     "ssm:PutParameter",

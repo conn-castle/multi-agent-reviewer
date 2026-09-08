@@ -53,6 +53,9 @@ func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLR
 		if err != nil {
 			return bad, nil
 		}
+		if ip := event.RequestContext.HTTP.SourceIP; ip != "" {
+			r.RemoteAddr = ip
+		}
 		for k, v := range event.Headers {
 			if !strings.EqualFold(k, "cookie") {
 				r.Header.Set(k, v)

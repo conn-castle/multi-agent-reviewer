@@ -7,6 +7,7 @@ import (
 	"errors"
 	"html/template"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -184,7 +185,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", 303)
 	case r.URL.Path == "/access/remove" && r.Method == "POST":
 		id, parseErr := strconv.ParseInt(r.PostForm.Get("id"), 10, 64)
-		if parseErr != nil || id <= 0 || id == c.Owner.ID {
+		if parseErr != nil || id <= 0 {
+			failure(w, 400, "The account to remove is missing or invalid.")
+			return
+		}
+		if id == c.Owner.ID {
 			failure(w, 400, "The installation owner cannot be removed here.")
 			return
 		}
@@ -236,15 +241,34 @@ func (h Handler) session(r *http.Request, c Config) (Record, error) {
 	return s, nil
 }
 
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
 func (h Handler) login(w http.ResponseWriter, r *http.Request, c Config) {
-	state, verifier := secret(), secret()
-	// Repeated login clicks in a browser replace its previous pending flow.
 	if old := readCookie(r, flowCookie); old != "" {
-		if _, err := h.Store.Take(r.Context(), "flow:"+digest(old), "value"); err != nil && !errors.Is(err, ErrMissing) {
+		f, err := h.Store.Get(r.Context(), "flow:"+digest(old), "value")
+		if err == nil && f.Expires > h.now().Unix() && f.Generation == c.Generation && len(f.Verifier) == 43 {
+			http.Redirect(w, r, h.GitHub.Authorize(c, old, f.Verifier), 303)
+			return
+		}
+		if err != nil && !errors.Is(err, ErrMissing) {
+			unavailable(w, err)
+			return
+		}
+		if _, err = h.Store.Take(r.Context(), "flow:"+digest(old), "value"); err != nil && !errors.Is(err, ErrMissing) {
 			unavailable(w, err)
 			return
 		}
 	}
+	if !h.admitLogin(w, r) {
+		return
+	}
+	state, verifier := secret(), secret()
 	err := h.Store.Create(r.Context(), "flow:"+digest(state), "value", Record{Verifier: verifier, Generation: c.Generation, Expires: h.now().Add(5 * time.Minute).Unix()})
 	if err != nil {
 		unavailable(w, err)
@@ -252,6 +276,40 @@ func (h Handler) login(w http.ResponseWriter, r *http.Request, c Config) {
 	}
 	cookie(w, flowCookie, state, 300)
 	http.Redirect(w, r, h.GitHub.Authorize(c, state, verifier), 303)
+}
+
+func (h Handler) admitLogin(w http.ResponseWriter, r *http.Request) bool {
+	ip := clientIP(r)
+	if ip == "" {
+		failure(w, 400, "Sign-in could not be started from this request.")
+		return false
+	}
+	key := "login-rate:" + digest(ip)
+	existing, err := h.Store.Get(r.Context(), key, "value")
+	switch {
+	case err == nil && existing.Expires > h.now().Unix():
+		failure(w, 429, "Too many sign-in attempts. Retry shortly.")
+		return false
+	case err == nil:
+		if _, err = h.Store.Take(r.Context(), key, "value"); err != nil && !errors.Is(err, ErrMissing) {
+			unavailable(w, err)
+			return false
+		}
+	case errors.Is(err, ErrMissing):
+	default:
+		unavailable(w, err)
+		return false
+	}
+	err = h.Store.Create(r.Context(), key, "value", Record{Expires: h.now().Add(5 * time.Second).Unix()})
+	if errors.Is(err, ErrExists) {
+		failure(w, 429, "Too many sign-in attempts. Retry shortly.")
+		return false
+	}
+	if err != nil {
+		unavailable(w, err)
+		return false
+	}
+	return true
 }
 
 func (h Handler) callback(w http.ResponseWriter, r *http.Request, c Config) {

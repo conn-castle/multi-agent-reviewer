@@ -150,6 +150,7 @@ func resultCookie(t *testing.T, w *httptest.ResponseRecorder, name string) *http
 }
 func (f *fixture) start(t *testing.T) (string, *http.Cookie) {
 	t.Helper()
+	f.now = f.now.Add(6 * time.Second) // past the unauthenticated login bound
 	w := f.request("POST", "/auth/login", nil)
 	if w.Code != 303 {
 		t.Fatalf("login: %d %s", w.Code, w.Body.String())
@@ -231,6 +232,10 @@ func TestAddConfirmRevokeAndRegrant(t *testing.T) {
 	if w = f.request("POST", "/access/add", form, owner); w.Code != 303 {
 		t.Fatalf("add: %d %s", w.Code, w.Body.String())
 	}
+	home := f.request("GET", "/", nil, owner)
+	if home.Code != 200 || !strings.Contains(home.Body.String(), `aria-label="Remove access for @alice"`) {
+		t.Fatal("remove control is not distinctly labelled")
+	}
 	alice := f.login(t)
 	if w = f.request("GET", "/", nil, alice); w.Code != 200 || !strings.Contains(w.Body.String(), "Signed in as") {
 		t.Fatal("allowed user cannot enter")
@@ -288,7 +293,10 @@ func TestCSRFLogoutRecoveryAndFailClosed(t *testing.T) {
 	f := newFixture(t)
 	s := f.login(t)
 	token := csrf(t, f.request("GET", "/", nil, s))
-	if w := f.request("POST", "/access/remove", url.Values{"id": {"10"}, "csrf": {token}}, s); w.Code != 400 {
+	if w := f.request("POST", "/access/remove", url.Values{"id": {"nope"}, "csrf": {token}}, s); w.Code != 400 || !strings.Contains(w.Body.String(), "missing or invalid") {
+		t.Fatal("malformed id looked like owner removal")
+	}
+	if w := f.request("POST", "/access/remove", url.Values{"id": {"10"}, "csrf": {token}}, s); w.Code != 400 || !strings.Contains(w.Body.String(), "installation owner") {
 		t.Fatal("owner removable")
 	}
 	if w := f.request("POST", "/access/add", url.Values{"username": {"alice"}, "id": {"20"}}, s); w.Code != 403 {
@@ -423,13 +431,17 @@ func TestFunctionURLAdapterPreservesCookiesAndRejectsBadBodies(t *testing.T) {
 		if c, _ := r.Cookie("test"); c == nil || c.Value != "yes" {
 			t.Error("lost cookie")
 		}
+		if r.RemoteAddr != "203.0.113.8" {
+			t.Errorf("client address %q", r.RemoteAddr)
+		}
 		cookie(w, sessionCookie, strings.Repeat("a", 43), 3600)
 		cookie(w, flowCookie, "", -1)
 		w.WriteHeader(303)
 	})
 	adapter := FunctionURL(h)
-	e := events.LambdaFunctionURLRequest{RawPath: "/auth/callback", RawQueryString: "state=abc", Cookies: []string{"test=yes"}}
+	e := events.LambdaFunctionURLRequest{RawPath: "/auth/callback", RawQueryString: "state=abc", Cookies: []string{"test=yes"}, Headers: map[string]string{"x-forwarded-for": "198.51.100.1"}}
 	e.RequestContext.HTTP.Method = "GET"
+	e.RequestContext.HTTP.SourceIP = "203.0.113.8"
 	out, err := adapter(context.Background(), e)
 	if err != nil || out.StatusCode != 303 || len(out.Cookies) != 2 {
 		t.Fatalf("bad adapter: %+v %v", out, err)
@@ -438,5 +450,43 @@ func TestFunctionURLAdapterPreservesCookiesAndRejectsBadBodies(t *testing.T) {
 	e.Body = "%%%"
 	if out, _ = adapter(context.Background(), e); out.StatusCode != 400 {
 		t.Fatal("malformed body accepted")
+	}
+}
+
+func TestLoginFlowCreationIsBoundedPerClient(t *testing.T) {
+	f := newFixture(t)
+	first := f.request("POST", "/auth/login", nil)
+	if first.Code != 303 {
+		t.Fatalf("login: %d %s", first.Code, first.Body.String())
+	}
+	if second := f.request("POST", "/auth/login", nil); second.Code != 429 {
+		t.Fatal("unbounded login flow creation")
+	}
+	flow := resultCookie(t, first, flowCookie)
+	reuse := f.request("POST", "/auth/login", nil, flow)
+	if reuse.Code != 303 || reuse.Header().Get("Location") != first.Header().Get("Location") {
+		t.Fatal("pending browser flow was not reused")
+	}
+	dummy := httptest.NewRequest("POST", f.config.Origin+"/auth/login", nil)
+	dummy.Header.Set("Origin", f.config.Origin)
+	dummy.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	dummy.AddCookie(&http.Cookie{Name: flowCookie, Value: strings.Repeat("b", 43)})
+	dummyBlocked := httptest.NewRecorder()
+	f.h.ServeHTTP(dummyBlocked, dummy)
+	if dummyBlocked.Code != 429 {
+		t.Fatal("forged flow cookie bypassed the login bound")
+	}
+	other := httptest.NewRequest("POST", f.config.Origin+"/auth/login", nil)
+	other.Header.Set("Origin", f.config.Origin)
+	other.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	other.RemoteAddr = "198.51.100.9:9"
+	otherAllowed := httptest.NewRecorder()
+	f.h.ServeHTTP(otherAllowed, other)
+	if otherAllowed.Code != 303 {
+		t.Fatal("distinct client blocked")
+	}
+	f.now = f.now.Add(6 * time.Second)
+	if retry := f.request("POST", "/auth/login", nil); retry.Code != 303 {
+		t.Fatal("elapsed login bound still blocking")
 	}
 }

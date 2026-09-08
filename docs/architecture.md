@@ -1042,8 +1042,10 @@ table; it cannot read review/provider credentials or start review tasks.
 OAuth uses browser-bound, single-use state and PKCE S256. Opaque HttpOnly/Secure
 SameSite=Lax session cookies identify hashed DynamoDB records with an eight-hour
 expiry; application checks, not delayed TTL cleanup, enforce expiry. Exact-origin
-and session-CSRF checks protect mutations. Every authorized request reads current
-configuration and a strongly consistent grant. Recovery generations isolate old
+and session-CSRF checks protect mutations. Unauthenticated login starts are
+bounded per client address from the Function URL source IP; a browser that still
+has a valid pending flow reuses it instead of creating another. Every authorized
+request reads current configuration and a strongly consistent grant. Recovery generations isolate old
 grants; grant generations prevent removed/re-added users from reviving sessions.
 GitHub user access/refresh tokens are not retained after identity verification.
 

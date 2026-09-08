@@ -148,6 +148,9 @@ is not supported by this unauthenticated lookup.
 
 Sessions last eight hours. Logout removes the session; access removal rejects
 that user's sessions on subsequent authorization checks, including after re-add.
+Repeated sign-in clicks in the same browser reuse a pending GitHub redirect.
+Additional unauthenticated login starts from the same client address are limited;
+wait a few seconds and retry.
 An already-authorized in-flight operation may finish. No GitHub user/refresh
 tokens are retained. Existing GitHub account security protects sign-in; this
 does not independently enforce an organization's MFA or SSO policy.

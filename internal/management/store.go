@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -61,7 +62,7 @@ func decodeRecord(item map[string]types.AttributeValue) (Record, error) {
 func (s DynamoStore) Get(ctx context.Context, pk, sk string) (Record, error) {
 	out, err := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: key(pk, sk), ConsistentRead: aws.Bool(true)})
 	if err != nil {
-		return Record{}, errors.New("auth record read failed")
+		return Record{}, fmt.Errorf("auth record read failed: %w", err)
 	}
 	return decodeRecord(out.Item)
 }
@@ -82,7 +83,7 @@ func (s DynamoStore) Create(ctx context.Context, pk, sk string, r Record) error 
 		return ErrExists
 	}
 	if err != nil {
-		return errors.New("auth record write failed")
+		return fmt.Errorf("auth record write failed: %w", err)
 	}
 	return nil
 }
@@ -91,7 +92,7 @@ func (s DynamoStore) Create(ctx context.Context, pk, sk string, r Record) error 
 func (s DynamoStore) Take(ctx context.Context, pk, sk string) (Record, error) {
 	out, err := s.API.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: aws.String(s.Table), Key: key(pk, sk), ReturnValues: types.ReturnValueAllOld})
 	if err != nil {
-		return Record{}, errors.New("auth record removal failed")
+		return Record{}, fmt.Errorf("auth record removal failed: %w", err)
 	}
 	return decodeRecord(out.Attributes)
 }
@@ -102,7 +103,7 @@ func (s DynamoStore) List(ctx context.Context, pk string) ([]Record, error) {
 	for {
 		out, err := s.API.Query(ctx, in)
 		if err != nil {
-			return nil, errors.New("access list read failed")
+			return nil, fmt.Errorf("access list read failed: %w", err)
 		}
 		for _, item := range out.Items {
 			r, err := decodeRecord(item)
