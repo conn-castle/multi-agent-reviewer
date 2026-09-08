@@ -29,20 +29,20 @@ The hosted management access page uses the **same GitHub App** for user sign-in,
 with explicit administrator grants entered by GitHub username. A normal
 `mar install` creates and configures that App through GitHub's approval screens; see
 [management sign-in and recovery](docs/installation.md#management-sign-in-and-access).
-The workspace also supports [native Codex sign-in](docs/installation.md#connect-codex-in-the-browser)
-with a resumable device-approval page. GitHub review setup below and other provider
-connections still use the operator workflow.
+The workspace supports [connecting all four reviewer accounts](docs/installation.md#connect-reviewer-accounts)
+through resumable approval pages. It checks GitHub repository access, shows remaining
+setup steps, and guides you to your first automatic review.
 
 ### GitHub App setup
 
 The installer creates a private App with these **repository permissions** (no
 organization or account permissions are required):
 
-| GitHub setting | Minimum access | Purpose |
+| GitHub setting | Requested App access | Purpose |
 | --- | --- | --- |
 | Contents | Read-only | Clone the repository and read commits/files |
-| Pull requests | Read and write | Read PRs/discussions and publish reviews |
-| Issues | Read and write | Read conversation/linked issues and add the 👀 reaction to the PR description |
+| Pull requests | Read and write | Read PRs/discussions, publish reviews, and add the 👀 reaction to the PR description |
+| Issues | Read and write | Read conversation/linked issues (preparation requests only read access) |
 | Checks | Read and write | Read check context and publish operational review status |
 | Commit statuses | Read-only | Read combined and individual commit statuses |
 | Metadata | Read-only (automatic) | Identify the repository |
@@ -50,8 +50,8 @@ organization or account permissions are required):
 **Checks and Commit statuses are separate permissions; both are required.**
 Preparation requests a single-repository token with Contents, Pull requests,
 Issues, Checks, and Commit statuses read. Publication requests only Contents read
-and Pull requests write. The status reporter requests Checks write, Issues write,
-and Pull requests read. None of these tokens is given to a review agent.
+and Pull requests write. The status reporter requests Checks write and Pull
+requests write (required for reactions on PRs). None of these tokens is given to a review agent.
 
 During installation, approve the App for each repository to be reviewed. After changing App permissions,
 the installation owner must approve the new permissions before new tokens can

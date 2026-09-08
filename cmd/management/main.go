@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -29,6 +31,12 @@ func main() {
 	if machine == "" {
 		log.Fatal("Codex connection workflow is not configured")
 	}
-	h := management.Handler{Store: store, Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
+	machines := map[string]string{}
+	for _, provider := range []string{"codex", "claude", "antigravity", "grok"} {
+		machines[provider] = os.Getenv("MAR_" + strings.ToUpper(provider) + "_AUTH_MACHINE")
+	}
+	appID, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_APP_ID"), 10, 64)
+	installationID, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
+	h := management.Handler{Store: store, Readiness: githubonboarding.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
 	lambda.Start(management.FunctionURL(h))
 }

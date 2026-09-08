@@ -77,9 +77,11 @@ func (c Client) MintPublication(ctx context.Context, repository, privateKey stri
 	return c.mint(ctx, repository, privateKey, map[string]string{"contents": "read", "pull_requests": "write"})
 }
 
-// MintReporting is restricted to Check updates, PR metadata, and reactions.
+// MintReporting scopes the reporting token to one repository. GitHub applies
+// pull-request write permission to reactions on a PR, even though its reaction
+// endpoint and accepted-permissions header call the resource an issue.
 func (c Client) MintReporting(ctx context.Context, repository, privateKey string) (string, error) {
-	return c.mint(ctx, repository, privateKey, map[string]string{"checks": "write", "issues": "write", "pull_requests": "read"})
+	return c.mint(ctx, repository, privateKey, map[string]string{"checks": "write", "pull_requests": "write"})
 }
 
 func (c Client) mint(ctx context.Context, repository, privateKey string, permissions map[string]string) (string, error) {

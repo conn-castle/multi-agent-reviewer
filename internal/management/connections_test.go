@@ -156,7 +156,7 @@ func TestConnectionHTTPAuthorizationAndLifecycle(t *testing.T) {
 	publishApproval(t, f, c, authhandoff.Checkpoint{Type: "device_code", URL: codexApprovalURL, Code: "ABCD-1234", ResponseShape: "browser-device-approval"})
 	for range 2 {
 		w = f.request("GET", "/connections/codex", nil, cookie)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), "ABCD-1234") || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Refresh") != "10" {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "ABCD-1234") || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `data-poll="true"`) || !strings.Contains(w.Body.String(), `http-equiv="refresh" content="2"`) {
 			t.Fatal("approval lost or cached")
 		}
 	}

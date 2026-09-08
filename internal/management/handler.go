@@ -24,6 +24,7 @@ const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
 	Connections *Connections
+	Readiness   func(context.Context) (InstallationStatus, error)
 	Store       Store
 	GitHub      GitHub
 	Onboarding  http.Handler
@@ -39,6 +40,10 @@ type page struct {
 	Connection           *connectionView
 	HasConnections       bool
 	BackURL              string
+	Providers            []connectionView
+	Installation         InstallationStatus
+	GitHubMessage        string
+	Ready                bool
 }
 
 func (h Handler) now() time.Time {
@@ -92,8 +97,13 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	// Browsers enforce form-action on the POST's redirect chain too. Permit
 	// only our trusted OAuth origin in addition to this application's origin.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+	if r.Method == "GET" && r.URL.Path == "/assets/connection.js" {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = w.Write(connectionScript)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/github/") {
 		if h.Onboarding == nil {
 			failure(w, 404, "This page does not exist.")
@@ -157,7 +167,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case r.URL.Path == "/connections/codex":
+	case strings.HasPrefix(r.URL.Path, "/connections/") && providerNames[strings.TrimPrefix(r.URL.Path, "/connections/")] != "":
 		h.connection(w, r, c, s)
 	case r.URL.Path == "/" && r.Method == "GET":
 		h.home(w, r, c, s, nil)
@@ -386,5 +396,9 @@ func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record
 		return
 	}
 	sort.Slice(grants, func(i, j int) bool { return grants[i].User.Login < grants[j].User.Login })
-	render(w, 200, page{Title: "Your workspace", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate, HasConnections: h.Connections != nil})
+	p := page{Title: "Your workspace", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate, HasConnections: h.Connections != nil}
+	if h.Connections != nil {
+		h.readiness(r.Context(), &p)
+	}
+	render(w, 200, p)
 }

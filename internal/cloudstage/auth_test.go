@@ -82,7 +82,7 @@ func TestAntigravityLoginKeepsGeminiHomePrivateAndObservesSharedToken(t *testing
 	cancel()
 	// Cancellation prevents a native process or OAuth request. Exercise the
 	// login's actual filesystem wiring before the process boundary.
-	_ = runAntigravityAuth(ctx, "/bin/true", nil, nil, auth, shared, home)
+	_ = runAntigravityAuth(ctx, "/bin/true", nil, nil, auth, home)
 	gemini := filepath.Join(home, ".gemini")
 	if target, err := os.Readlink(gemini); err != nil || target != auth {
 		t.Fatalf("Gemini home target=%q err=%v", target, err)
@@ -129,6 +129,31 @@ func (f *authSSM) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInpu
 	defer f.mu.Unlock()
 	delete(f.values, aws.ToString(in.Name))
 	return &ssm.DeleteParameterOutput{}, nil
+}
+
+func TestAntigravityApprovalWaitsForCompleteURLAcrossWrites(t *testing.T) {
+	client := &authSSM{values: map[string]string{}}
+	handoff, err := authhandoff.New(client, authhandoff.Binding{Provider: reviewer.Antigravity, AttemptID: "agyattempt00001", HandoffID: "0123456789abcdef0123456789abcdef", CheckpointParameter: "/test/checkpoint"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := &authObserver{ctx: context.Background(), provider: reviewer.Antigravity, handoff: handoff}
+	const url = "https://accounts.google.com/o/oauth2/auth?client_id=synthetic&redirect_uri=https%3A%2F%2Fantigravity.google&state=complete-state"
+	for _, b := range []byte(url) {
+		if _, err := observer.Write([]byte{b}); err != nil {
+			t.Fatal(err)
+		}
+		if len(client.values) != 0 {
+			t.Fatal("unterminated approval URL published before all terminal bytes arrived")
+		}
+	}
+	if _, err := observer.Write([]byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, found, err := handoff.PeekCheckpoint(context.Background())
+	if err != nil || !found || checkpoint.URL != url {
+		t.Fatalf("complete approval not published: found=%v err=%v", found, err)
+	}
 }
 
 func TestAuthObserverPreservesHandoffPublishError(t *testing.T) {
@@ -360,10 +385,11 @@ func TestAntigravityTokenDigestTreatsEmptyFileAsUnwritten(t *testing.T) {
 	}
 }
 
-func TestAntigravityAuthRunsInteractivePTYAndConfirmsDurableToken(t *testing.T) {
+func TestAntigravityAuthRunsInteractivePTYAndPublishesAtomicToken(t *testing.T) {
 	root := t.TempDir()
-	authRoot := filepath.Join(root, "auth")
-	if err := os.Mkdir(authRoot, 0o700); err != nil {
+	shared := t.TempDir()
+	_, authRoot, complete, err := (reviewer.Config{AuthSource: shared, Runtime: filepath.Join(root, "login")}).LoginRuntime(reviewer.Antigravity)
+	if err != nil {
 		t.Fatal(err)
 	}
 	script := filepath.Join(root, "fake-antigravity")
@@ -373,7 +399,8 @@ func TestAntigravityAuthRunsInteractivePTYAndConfirmsDurableToken(t *testing.T) 
 		"printf 'https://accounts.google.com/o/oauth2/auth?state=test\\n'\n" +
 		"IFS= read -r response\n" +
 		"test \"$response\" = 'code-part#state-part'\n" +
-		"printf 'durable-token' > \"$TEST_AUTH_ROOT/antigravity-oauth-token\"\n" +
+		"printf 'durable-token' > \"$TEST_AUTH_ROOT/native.tmp\"\n" +
+		"mv \"$TEST_AUTH_ROOT/native.tmp\" \"$TEST_AUTH_ROOT/antigravity-oauth-token\"\n" +
 		"sleep 30\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
@@ -404,7 +431,10 @@ func TestAntigravityAuthRunsInteractivePTYAndConfirmsDurableToken(t *testing.T) 
 	if err := runAntigravityAuthProcess(ctx, script, env, handoff, nil, authRoot, root); err != nil {
 		t.Fatal(err)
 	}
-	if digest, err := antigravityTokenDigest(authRoot); err != nil || digest == "" {
+	if err := complete(nil); err != nil {
+		t.Fatal(err)
+	}
+	if digest, err := antigravityTokenDigest(shared); err != nil || digest == "" {
 		t.Fatalf("digest=%q err=%v", digest, err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -37,6 +38,7 @@ type Envelope struct {
 	HandoffID  string      `json:"handoff_id"`
 	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 	Response   string      `json:"response,omitempty"`
+	Result     string      `json:"result,omitempty"`
 }
 
 type Binding struct {
@@ -45,18 +47,71 @@ type Binding struct {
 	HandoffID           string
 	CheckpointParameter string
 	ResponseParameter   string
+	ResultParameter     string
 }
 
 type Handoff struct {
 	client  SSMClient
 	binding Binding
+	started time.Time
 }
 
 func New(client SSMClient, binding Binding) (*Handoff, error) {
 	if client == nil || binding.Provider == "" || binding.AttemptID == "" || binding.HandoffID == "" || binding.CheckpointParameter == "" {
 		return nil, ErrInvalid
 	}
-	return &Handoff{client: client, binding: binding}, nil
+	return &Handoff{client: client, binding: binding, started: time.Now()}, nil
+}
+
+// Progress records fixed lifecycle labels only, never native output, URLs,
+// authorization codes, handoff IDs, credential contents, or error strings.
+// Absolute timestamps correlate browser submission with the separate task;
+// elapsed time is relative to this process's handoff initialization.
+func (h *Handoff) Progress(ctx context.Context, event string) {
+	slog.InfoContext(ctx, "provider_auth_progress", "provider", h.binding.Provider,
+		"attempt_id", h.binding.AttemptID, "event", event,
+		"time_unix_ms", time.Now().UnixMilli(), "elapsed_ms", time.Since(h.started).Milliseconds())
+}
+
+// PublishConnected follows native success and durable credential persistence.
+// This receipt survives temporary approval cleanup.
+func (h *Handoff) PublishConnected(ctx context.Context) error {
+	if h.binding.ResultParameter == "" {
+		return nil
+	}
+	body, err := json.Marshal(Envelope{Kind: "result", Provider: h.binding.Provider, AttemptID: h.binding.AttemptID, HandoffID: h.binding.HandoffID, Result: "connected"})
+	if err != nil {
+		return ErrInvalid
+	}
+	_, err = h.client.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(h.binding.ResultParameter), Value: aws.String(string(body)), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(false)})
+	if err != nil {
+		return errors.New("saved connection could not be confirmed")
+	}
+	h.Progress(ctx, "connection_confirmed")
+	return nil
+}
+
+func (h *Handoff) Connected(ctx context.Context) (bool, error) {
+	if h.binding.ResultParameter == "" {
+		return false, nil
+	}
+	raw, found, err := h.get(ctx, h.binding.ResultParameter)
+	if err != nil || !found {
+		return false, err
+	}
+	env, err := h.decodeEnvelope(raw, "result")
+	if err != nil || env.Result != "connected" || env.Checkpoint != nil || env.Response != "" {
+		return false, ErrInvalid
+	}
+	return true, nil
+}
+
+// ForgetResult retires a terminal attempt, never a running task's receipt.
+func (h *Handoff) ForgetResult(ctx context.Context) error {
+	if h.binding.ResultParameter == "" {
+		return nil
+	}
+	return h.delete(ctx, h.binding.ResultParameter)
 }
 
 func (h *Handoff) Publish(ctx context.Context, checkpoint Checkpoint) error {
@@ -82,6 +137,7 @@ func (h *Handoff) Publish(ctx context.Context, checkpoint Checkpoint) error {
 	if err != nil {
 		return fmt.Errorf("authentication checkpoint could not be published: %w", err)
 	}
+	h.Progress(ctx, "approval_ready")
 	return nil
 }
 
@@ -137,6 +193,7 @@ func (h *Handoff) PutResponse(ctx context.Context, response string) error {
 	if err != nil {
 		return fmt.Errorf("authentication response could not be stored: %w", err)
 	}
+	h.Progress(ctx, "response_stored")
 	return nil
 }
 
@@ -159,6 +216,7 @@ func (h *Handoff) WaitResponse(ctx context.Context) (string, error) {
 			if err := h.delete(ctx, h.binding.ResponseParameter); err != nil {
 				return "", err
 			}
+			h.Progress(ctx, "response_received")
 			return env.Response, nil
 		}
 		select {

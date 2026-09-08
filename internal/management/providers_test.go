@@ -1,0 +1,152 @@
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+)
+
+func TestProviderFailuresIdentifyTheAffectedProvider(t *testing.T) {
+	for _, provider := range connectionProviders {
+		t.Run(provider, func(t *testing.T) {
+			f, cloud := connectionFixture(t)
+			c := f.h.Connections
+			c.Provider = provider
+			cloud.failStart = true
+			err := c.Start(context.Background(), "", time.Now())
+			if err == nil || !strings.HasPrefix(err.Error(), providerNames[provider]+" start") {
+				t.Fatalf("wrong provider in start error: %v", err)
+			}
+			r, err := c.current(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cloud.failStatus = true
+			_, err = c.status(context.Background(), r, time.Now())
+			if err == nil || !strings.HasPrefix(err.Error(), providerNames[provider]+" connection") {
+				t.Fatalf("wrong provider in status error: %v", err)
+			}
+		})
+	}
+}
+
+func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	f.h.Connections.Machines = map[string]string{}
+	for _, p := range connectionProviders {
+		f.h.Connections.Machines[p] = "arn:aws:states:us-east-1:123456789012:stateMachine:" + p
+	}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Total: 1, Repositories: []Repository{{Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/1"}, nil
+	}
+	cookie := f.login(t)
+	for _, p := range connectionProviders {
+		path := "/connections/" + p
+		if w := f.request("GET", path, nil); w.Code != 401 {
+			t.Fatal("anonymous provider access")
+		}
+		w := f.request("GET", path, nil, cookie)
+		token := csrf(t, w)
+		if w := f.request("POST", path, nil, cookie); w.Code != 403 {
+			t.Fatal("missing CSRF accepted")
+		}
+		if w := f.request("POST", path, url.Values{"csrf": {token}}, cookie); w.Code != 303 {
+			t.Fatal("start failed")
+		}
+		input := cloud.starts[len(cloud.starts)-1]
+		req, err := cloudstage.DecodeAuth([]byte(*input.Input))
+		if err != nil || req.Provider != p {
+			t.Fatalf("request: %v", err)
+		}
+		checkpoint := authhandoff.Checkpoint{ResponseShape: "browser-device-approval", Code: "ABCD-1234", URL: codexApprovalURL}
+		switch p {
+		case "grok":
+			checkpoint.URL = "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234"
+		case "claude":
+			checkpoint = authhandoff.Checkpoint{ResponseShape: "authorization-code", URL: "https://claude.com/cai/oauth/authorize?code=true&response_type=code&state=synthetic&code_challenge=synthetic"}
+		case "antigravity":
+			checkpoint = authhandoff.Checkpoint{ResponseShape: "authorization-code", URL: "https://accounts.google.com/o/oauth2/auth?state=synthetic"}
+		}
+		raw, _ := json.Marshal(authhandoff.Envelope{Kind: "checkpoint", Provider: p, AttemptID: req.AttemptID, HandoffID: req.HandoffID, Checkpoint: &checkpoint})
+		cloud.values[req.CheckpointParameter] = string(raw)
+		w = f.request("GET", path, nil, cookie)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "Open "+providerNames[p]+" approval page") {
+			t.Fatal("missing approval")
+		}
+		if req.ResponseParameter != "" {
+			if w.Header().Get("Refresh") != "" {
+				t.Fatal("refresh destroys typed authorization code")
+			}
+			form := url.Values{"csrf": {token}, "attempt": {"stale"}, "action": {"respond"}, "response": {"synthetic-code"}}
+			if w = f.request("POST", path, form, cookie); w.Code == 303 {
+				t.Fatal("stale response accepted")
+			}
+			form.Set("attempt", req.AttemptID)
+			if w = f.request("POST", path, form, cookie); w.Code != 303 {
+				t.Fatal("response rejected")
+			}
+			var env authhandoff.Envelope
+			if json.Unmarshal([]byte(cloud.values[req.ResponseParameter]), &env) != nil || env.Provider != p || env.AttemptID != req.AttemptID || env.Response != "synthetic-code" {
+				t.Fatal("response binding lost")
+			}
+			w = f.request("GET", path, nil, cookie)
+			if !strings.Contains(w.Body.String(), `data-poll="true"`) || !strings.Contains(w.Body.String(), "Completing sign-in") || strings.Contains(w.Body.String(), "name=\"response\"") {
+				t.Fatal("submitted form did not resume progress checks")
+			}
+		} else {
+			before := len(cloud.values)
+			form := url.Values{"csrf": {token}, "action": {"respond"}, "attempt": {req.AttemptID}, "response": {"synthetic-code"}}
+			if w = f.request("POST", path, form, cookie); w.Code != 503 || len(cloud.values) != before {
+				t.Fatal("device approval provider accepted a pasted authorization code")
+			}
+		}
+		w = f.request("GET", "/", nil, cookie)
+		if strings.Contains(w.Body.String(), "ABCD-1234") || strings.Contains(w.Body.String(), "state=synthetic") || strings.Contains(w.Body.String(), "Setup complete") {
+			t.Fatal("home leaked approval or claimed ready")
+		}
+		r, _ := f.h.Connections.forProvider(p).current(context.Background())
+		cloud.states[r.Connection.arn()] = types.ExecutionStatusSucceeded
+	}
+	w := f.request("GET", "/", nil, cookie)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Setup complete") || !strings.Contains(w.Body.String(), "https://github.com/acme/widget/pulls") {
+		t.Fatal("first review guidance unavailable")
+	}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{}, errors.New("GitHub unavailable")
+	}
+	w = f.request("GET", "/", nil, cookie)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "Setup complete") || !strings.Contains(w.Body.String(), "GitHub unavailable") {
+		t.Fatal("GitHub failure hidden or page unusable")
+	}
+}
+
+func TestGitHubReadinessUsesIndependentDeadline(t *testing.T) {
+	f, _ := connectionFixture(t)
+	var remaining time.Duration
+	f.h.Readiness = func(ctx context.Context) (InstallationStatus, error) {
+		if err := ctx.Err(); err != nil {
+			t.Errorf("GitHub readiness received a spent context: %v", err)
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("GitHub readiness inherited no deadline")
+		}
+		remaining = time.Until(deadline)
+		return InstallationStatus{Total: 1, Repositories: []Repository{{Name: "acme/widget"}}}, nil
+	}
+	cookie := f.login(t)
+	if w := f.request("GET", "/", nil, cookie); w.Code != 200 {
+		t.Fatalf("home=%d", w.Code)
+	}
+	if remaining < 7*time.Second || remaining > 8*time.Second {
+		t.Fatalf("GitHub deadline remaining=%s, want ~8s independent of the 12s provider checks", remaining)
+	}
+}

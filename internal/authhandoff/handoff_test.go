@@ -1,8 +1,11 @@
 package authhandoff
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +14,73 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 )
+
+func TestConnectedReceiptSurvivesCleanupAndRejectsWrongBinding(t *testing.T) {
+	client := &fakeSSM{}
+	h := testHandoff(t, client)
+	h.binding.ResultParameter = "/test/result"
+	ctx := context.Background()
+	if ok, err := h.Connected(ctx); ok || err != nil {
+		t.Fatal("missing result claimed connected")
+	}
+	if err := h.PublishConnected(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client.failDel = true
+	if err := h.Cleanup(ctx); err == nil {
+		t.Fatal("cleanup error hidden")
+	}
+	if ok, err := h.Connected(ctx); !ok || err != nil {
+		t.Fatal("cleanup failure erased success")
+	}
+	h.binding.AttemptID = "other-attempt"
+	if _, err := h.Connected(ctx); err == nil {
+		t.Fatal("wrong attempt accepted")
+	}
+	client.failDel = false
+	if err := h.ForgetResult(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := h.Connected(ctx); ok || err != nil {
+		t.Fatal("result not retired")
+	}
+}
+
+func TestLifecycleLogsCorrelateWithoutSecrets(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	h := testHandoff(t, &fakeSSM{})
+	ctx := context.Background()
+	if err := h.Publish(ctx, Checkpoint{Type: "oauth_url", URL: "https://example.com/approve?secret=private-url", ResponseShape: "authorization-code"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PutResponse(ctx, "private-authorization-code"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.WaitResponse(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected three lifecycle events, got %d", len(lines))
+	}
+	for i, event := range []string{"approval_ready", "response_stored", "response_received"} {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(lines[i]), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["event"] != event || record["provider"] != "codex" || record["attempt_id"] != "codexattempt0001" || record["time_unix_ms"].(float64) <= 0 || record["elapsed_ms"].(float64) < 0 {
+			t.Fatalf("invalid timing record: %v", record)
+		}
+	}
+	for _, secret := range []string{"private-url", "private-authorization-code", h.binding.HandoffID, h.binding.CheckpointParameter, "https://"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatal("authentication logs leaked secret material")
+		}
+	}
+}
 
 type fakeSSM struct {
 	mu      sync.Mutex

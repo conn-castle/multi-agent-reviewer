@@ -1,0 +1,220 @@
+package cloudstage
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/creack/pty"
+)
+
+const claudeSetupParameter = "/multi-agent-reviewer/claude/setup-token"
+
+var claudeTokenPattern = regexp.MustCompile(`sk-ant-oat01-[A-Za-z0-9_-]{20,512}`)
+
+func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
+	if err := PrepareNativeRuntime(); err != nil {
+		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+	}
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, errors.New("Claude authentication AWS configuration is unavailable")
+	}
+	api := ssm.NewFromConfig(cfg)
+	h, err := authhandoff.New(api, authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResponseParameter: req.ResponseParameter, ResultParameter: req.ResultParameter})
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, err
+	}
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + RuntimeRoot + "/home", "CLAUDE_CONFIG_DIR=" + RuntimeRoot + "/claude-login", "LANG=C.UTF-8", "TERM=xterm-256color", "BROWSER=true", "DISABLE_AUTOUPDATER=1"}
+	err = runClaudeAuth(ctx, "/opt/providers/claude/claude", env, RuntimeRoot, NativeCredential(), h, func(ctx context.Context, token string) error {
+		_, err := api.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(claudeSetupParameter), Value: aws.String(token), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(true)})
+		if err != nil {
+			return errors.New("Claude credentials could not be stored; reconnect to retry")
+		}
+		h.Progress(ctx, "credentials_saved")
+		return h.PublishConnected(ctx)
+	})
+	h.Progress(ctx, "cleanup_starting")
+	return finishNativeAuth(ctx, req.Provider, err, h.Cleanup)
+}
+
+// Native output is private to this process. Only the approval URL is published;
+// the long-lived token goes directly from memory to its canonical SSM parameter.
+func runClaudeAuth(ctx context.Context, path string, env []string, work string, credential *syscall.Credential, h *authhandoff.Handoff, save func(context.Context, string) error) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, path, "setup-token")
+	cmd.Env, cmd.Dir = env, work
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
+	cmd.WaitDelay = authWaitHangDelay
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 4096})
+	if err != nil {
+		return errors.New("Claude sign-in could not start")
+	}
+	defer terminal.Close()
+	h.Progress(ctx, "native_started")
+	reads := make(chan ptyRead, 1)
+	go readPTY(runCtx, terminal, reads)
+	waited := make(chan error, 1)
+	go func(out chan<- error) { out <- cmd.Wait() }(waited)
+	defer func() {
+		cancel()
+		if waited != nil {
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}()
+	responses := make(chan authResponse, 1)
+	go func(out chan<- authResponse) {
+		value, err := h.WaitResponse(runCtx)
+		out <- authResponse{value: value, err: err}
+	}(responses)
+	var output []byte
+	defer func() { clear(output) }()
+	published, submitted, ended := false, false, false
+	observed := map[string]bool{}
+	var processErr error
+	for {
+		if submitted {
+			token, stateErr := claudeAuthResult(output)
+			if stateErr != nil {
+				h.Progress(ctx, "native_result_rejected")
+				return stateErr
+			}
+			if token != "" {
+				h.Progress(ctx, "native_success_observed")
+				// setup-token renders its result in an interactive screen. Do not
+				// wait for that screen to exit before persisting the complete token.
+				if ended && processErr != nil {
+					return errors.New("Claude sign-in did not complete; reconnect to retry")
+				}
+				cancel()
+				if waited != nil {
+					select {
+					case <-waited:
+						waited = nil
+					case <-time.After(5 * time.Second):
+						return errors.New("Claude sign-in process could not be stopped")
+					}
+				}
+				return save(ctx, token)
+			}
+		}
+		if ended && reads == nil {
+			if processErr != nil || !submitted {
+				return errors.New("Claude sign-in did not complete; reconnect to retry")
+			}
+			return errors.New("Claude sign-in returned no complete setup-token success screen")
+		}
+		select {
+		case <-ctx.Done():
+			h.Progress(ctx, "native_wait_timed_out_or_cancelled")
+			return ctx.Err()
+		case processErr = <-waited:
+			h.Progress(ctx, "native_exited")
+			ended = true
+			waited = nil
+		case item := <-reads:
+			if item.err != nil {
+				if !errors.Is(item.err, io.EOF) && !errors.Is(item.err, syscall.EIO) {
+					return errors.New("Claude sign-in output could not be read")
+				}
+				reads = nil
+				continue
+			}
+			if len(output)+len(item.body) > 1<<20 {
+				return errors.New("Claude sign-in output exceeded its limit")
+			}
+			output = append(output, item.body...)
+			compact := strings.Join(strings.Fields(stripANSI(output)), "")
+			for marker, event := range map[string]string{
+				"Pastecodehereifprompted":              "native_code_prompt_observed",
+				"Long-livedauthenticationtokencreated": "native_success_heading_observed",
+				"sk-ant-oat01-":                        "native_token_prefix_observed",
+				"OAutherror:":                          "native_error_screen_observed",
+			} {
+				if !observed[event] && strings.Contains(compact, marker) {
+					observed[event] = true
+					h.Progress(ctx, event)
+				}
+			}
+			if !published {
+				url := firstProviderURL("claude", stripANSI(output))
+				if url != "" {
+					if err := h.Publish(ctx, authhandoff.Checkpoint{Type: "oauth_url", URL: url, ResponseShape: "authorization-code"}); err != nil {
+						return err
+					}
+					published = true
+				}
+			}
+		case response := <-responses:
+			responses = nil
+			if response.err != nil {
+				return response.err
+			}
+			if !published || !ValidAuthorizationResponse(response.value) {
+				return errors.New("Claude authorization code is invalid")
+			}
+			// Ink treats long unframed input as a paste, including trailing Enter.
+			// Bracketed paste separates the code from the submit key.
+			if _, err := io.WriteString(terminal, "\x1b[200~"+response.value+"\x1b[201~\r"); err != nil {
+				return errors.New("Claude authorization code could not be submitted")
+			}
+			submitted = true
+			h.Progress(ctx, "response_written_to_native")
+		}
+	}
+}
+
+// Require the native success frame AND its footer. A token-shaped prefix in a
+// partial PTY read must never become a stored (truncated) credential. Terminal
+// cursor movements can replace spaces, so match labels without whitespace.
+func claudeAuthResult(output []byte) (string, error) {
+	plain := stripANSI(output)
+	compact := strings.Join(strings.Fields(plain), "")
+	if strings.Contains(compact, "OAutherror:") {
+		return "", errors.New("Claude rejected the sign-in code; reconnect and paste the full code, including the # suffix")
+	}
+	start := strings.Index(compact, "Long-livedauthenticationtokencreatedsuccessfully!")
+	if start < 0 {
+		return "", nil
+	}
+	frame := compact[start:]
+	end := strings.Index(frame, "Storethistokensecurely.")
+	if end < 0 {
+		return "", nil
+	}
+	tokens := claudeTokenPattern.FindAllString(frame[:end], -1)
+	if len(tokens) == 0 {
+		return "", errors.New("Claude success screen contained no setup token")
+	}
+	for _, other := range tokens {
+		if other != tokens[0] {
+			return "", errors.New("Claude sign-in returned conflicting tokens")
+		}
+	}
+	return tokens[0], nil
+}

@@ -24,15 +24,15 @@ func (c Config) InvocationRuntime(provider string) (home, auth, work string, che
 
 // LoginRuntime prepares native login and returns its completion function. Codex
 // starts without existing credentials because device login deletes/revokes them.
-// Only a successful native login publishes its newly acquired auth.json; this
-// is not review-time snapshot copy-back. Other providers use shared credentials.
+// Antigravity also needs a private candidate because it replaces files atomically.
+// Only successful login publishes credentials; review-time storage is unchanged.
 func (c Config) LoginRuntime(provider string) (home, auth string, complete func(error) error, err error) {
 	runtime, durable, err := projectCredentialRuntime(provider, c, true)
 	if err != nil {
 		return "", "", nil, err
 	}
 	inv := invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable}
-	if provider == Codex {
+	if provider == Codex || provider == Antigravity {
 		return inv.Home, inv.Auth, func(runErr error) error {
 			if runErr != nil {
 				return runErr

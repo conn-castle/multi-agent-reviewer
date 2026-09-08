@@ -30,6 +30,120 @@ function synth(): Template {
   return Template.fromStack(stack);
 }
 
+test("auth timing preserves only scoped lifecycle metadata, never auth payloads", () => {
+  const template = synth();
+  const resources = template.toJSON().Resources;
+  const timingLog = Object.entries(resources).find(([id]) =>
+    id.startsWith("AuthTimingLogs"),
+  )!;
+  expect((timingLog[1] as any).Properties.RetentionInDays).toBe(14);
+  const rules = Object.entries(resources).filter(
+    ([id, resource]) =>
+      (resource as any).Type === "AWS::Events::Rule" &&
+      /Auth(Task|Workflow)Timing/.test(id),
+  );
+  expect(rules).toHaveLength(2);
+  for (const [id, resource] of rules) {
+    const props = (resource as any).Properties;
+    const target = props.Targets[0];
+    const targetArn = JSON.stringify(target.Arn);
+    expect(targetArn).toContain(":log-group:");
+    expect(targetArn).toContain(JSON.stringify({ Ref: timingLog[0] }));
+    expect(targetArn).not.toContain("*");
+    expect(target.Input).toBeUndefined();
+    expect(target.InputPath).toBeUndefined();
+    const paths = Object.values(target.InputTransformer.InputPathsMap);
+    expect(paths).toContain("$.time");
+    expect(paths.every((path) => typeof path === "string")).toBe(true);
+    if (id.startsWith("AuthTaskTiming")) {
+      expect(props.EventPattern.source).toEqual(["aws.ecs"]);
+      expect(props.EventPattern.detail.lastStatus).toEqual([
+        "RUNNING",
+        "STOPPED",
+      ]);
+      expect(props.EventPattern.detail.clusterArn).toHaveLength(1);
+      const definitions = props.EventPattern.detail.taskDefinitionArn;
+      expect(definitions).toHaveLength(4);
+      for (const ref of definitions) {
+        const task = resources[ref.Ref];
+        expect(task.Type).toBe("AWS::ECS::TaskDefinition");
+        expect(task.Properties.ContainerDefinitions[0].Command).toEqual([
+          "cloud-stage",
+          "auth",
+        ]);
+      }
+      expect(paths.sort()).toEqual(
+        [
+          "$.time",
+          "$.detail.taskArn",
+          "$.detail.taskDefinitionArn",
+          "$.detail.lastStatus",
+          "$.detail.createdAt",
+          "$.detail.pullStartedAt",
+          "$.detail.pullStoppedAt",
+          "$.detail.startedAt",
+          "$.detail.stoppedAt",
+          "$.detail.availabilityZone",
+          "$.detail.cpu",
+          "$.detail.memory",
+          "$.detail.platformVersion",
+          "$.detail.containers[0].imageDigest",
+          "$.detail.stopCode",
+        ].sort(),
+      );
+    } else {
+      expect(props.EventPattern.source).toEqual(["aws.states"]);
+      expect(props.EventPattern.detail.stateMachineArn).toHaveLength(4);
+      expect(paths.sort()).toEqual(
+        [
+          "$.time",
+          "$.detail.executionArn",
+          "$.detail.status",
+          "$.detail.startDate",
+          "$.detail.stopDate",
+        ].sort(),
+      );
+    }
+    const body = JSON.parse(
+      target.InputTransformer.InputTemplate.replace(
+        "<eventTime>",
+        '"<eventTime>"',
+      ),
+    );
+    expect(typeof body.message).toBe("string");
+    expect(body.timestamp).toBe("<eventTime>");
+    expect(body.message).not.toMatch(
+      /aws.events.event|overrides|checkpoint|response/,
+    );
+  }
+  const policy = Object.entries(resources).find(([id]) =>
+    id.startsWith("AuthTimingPolicy"),
+  )![1] as any;
+  const fragments = policy.Properties.PolicyDocument["Fn::Join"][1];
+  expect(fragments.filter((part: unknown) => typeof part !== "string")).toEqual(
+    [{ "Fn::GetAtt": [timingLog[0], "Arn"] }],
+  );
+  const statement = JSON.parse(
+    fragments
+      .map((part: unknown) =>
+        typeof part === "string" ? part : "timing-log-arn",
+      )
+      .join(""),
+  ).Statement[0];
+  expect(statement.Action).toEqual([
+    "logs:CreateLogStream",
+    "logs:PutLogEvents",
+  ]);
+  expect(statement.Resource).toBe("timing-log-arn");
+  expect(statement.Principal.Service).toEqual([
+    "events.amazonaws.com",
+    "delivery.logs.amazonaws.com",
+  ]);
+  expect(statement.Condition).toEqual({
+    StringEquals: { "aws:SourceAccount": "333344445555" },
+  });
+});
+
 test("release templates need no development account or local Docker assets", () => {
   const app = new cdk.App();
   const stacks = releaseStacks(app);
@@ -342,7 +456,7 @@ test("webhook scales to zero and can only start the live workflow and read its s
   template.resourceCountIs("AWS::Lambda::Alias", 0);
 });
 
-test("management is independently reachable and limited to sign-in and Codex connection operations", () => {
+test("management is limited to sign-in, repository checks and provider connections", () => {
   const { reviewer } = releaseStacks(new cdk.App());
   const template = Template.fromStack(reviewer);
   const raw = template.toJSON();
@@ -378,7 +492,6 @@ test("management is independently reachable and limited to sign-in and Codex con
   for (const forbidden of [
     "ssm:GetParameterHistory",
     "ssm:DescribeParameters",
-    "private-key",
     "setup-token",
     "ecs:RunTask",
     "dynamodb:Scan",
@@ -396,6 +509,12 @@ test("management is independently reachable and limited to sign-in and Codex con
       actionsOf(s).includes("ssm:GetParameter") &&
       JSON.stringify(s.Resource).includes("github-app/onboarding"),
   );
+  const privateKeyGets = statements.filter(
+    (s) =>
+      actionsOf(s).includes("ssm:GetParameter") &&
+      JSON.stringify(s.Resource).includes("github-app/private-key"),
+  );
+  expect(privateKeyGets).toHaveLength(1);
   expect(JSON.stringify(onboardingGets)).not.toContain("*/result");
   const onboardingPuts = statements.filter((s) =>
     actionsOf(s).includes("ssm:PutParameter"),
@@ -412,11 +531,24 @@ test("management is independently reachable and limited to sign-in and Codex con
         ).Statement,
     )
     .filter((s) => actionsOf(s).includes("states:StartExecution"));
-  expect(start).toHaveLength(1);
+  expect(start).toHaveLength(4);
   expect(JSON.stringify(start[0].Resource)).toContain("CodexConnection");
   expect(JSON.stringify(start[0].Resource)).not.toContain("ReviewMachine");
   expect(text).toContain("auth-handoff/ui-codex/*/checkpoint");
   expect(text).not.toContain("iam:PassRole");
+  for (const provider of ["codex", "claude", "antigravity", "grok"]) {
+    expect(text).toContain(`auth-handoff/ui-${provider}/*/result`);
+    expect(JSON.stringify(onboardingPuts)).not.toContain(
+      `auth-handoff/ui-${provider}/*/result`,
+    );
+  }
+  for (const provider of ["codex", "claude", "antigravity", "grok"])
+    expect(text).toContain(`auth-handoff/ui-${provider}/*/checkpoint`);
+  for (const provider of ["claude", "antigravity"])
+    expect(JSON.stringify(onboardingPuts)).toContain(
+      `auth-handoff/ui-${provider}/*/response`,
+    );
+  expect(JSON.stringify(start)).not.toContain("ReviewMachine");
   // No function environment reference to its own URL: deployable dependency graph.
   const fn = entries.find(
     ([id, r]) =>
@@ -427,34 +559,57 @@ test("management is independently reachable and limited to sign-in and Codex con
   );
 });
 
-test("Codex connection runs only native auth with bounded duration and no model retries", () => {
+test.each(["Codex", "Claude", "Antigravity", "Grok"])(
+  "%s connection runs only native auth with bounded duration and no model retries",
+  (provider) => {
+    const template = synth();
+    const def = machineDefinitions(template).find((d) =>
+      d.includes(`${provider}ConnectionLogin`),
+    );
+    expect(def).toBeDefined();
+    const parsed = parseDefinition(def!);
+    expect(parsed.TimeoutSeconds).toBe(1200);
+    const states = parsed.States as Record<string, Record<string, unknown>>;
+    expect(Object.keys(states)).toHaveLength(1);
+    const task = Object.values(states)[0];
+    expect(task.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+    expect(task.TimeoutSeconds).toBe(1200);
+    expect(task.Retry).toBeUndefined();
+    const machine = Object.entries(
+      template.findResources("AWS::StepFunctions::StateMachine"),
+    ).find(([id]) => id.startsWith(`${provider}Connection`))![1];
+    const rawDefinition = JSON.stringify(machine.Properties.DefinitionString);
+    expect(rawDefinition).toContain(`${provider}AuthTask`);
+    expect(rawDefinition).not.toContain("ReviewTask");
+    const role = Object.keys(template.findResources("AWS::IAM::Role")).find(
+      (k) => k.startsWith(`${provider}ConnectionRole`),
+    )!;
+    const statements = statementsForRole(template, role);
+    const runs = statements.filter((s) => actionsOf(s).includes("ecs:RunTask"));
+    expect(runs).toHaveLength(1);
+    expect(JSON.stringify(runs[0].Resource)).toContain(`${provider}AuthTask`);
+    expect(JSON.stringify(statements)).not.toContain("ssm:GetParameter");
+  },
+);
+
+test("Claude login writes its canonical token without reading tokens or mounting EFS", () => {
   const template = synth();
-  const def = machineDefinitions(template).find((d) =>
-    d.includes("CodexConnectionLogin"),
-  );
-  expect(def).toBeDefined();
-  const parsed = parseDefinition(def!);
-  expect(parsed.TimeoutSeconds).toBe(1200);
-  const states = parsed.States as Record<string, Record<string, unknown>>;
-  expect(Object.keys(states)).toHaveLength(1);
-  const task = Object.values(states)[0];
-  expect(task.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
-  expect(task.TimeoutSeconds).toBe(1200);
-  expect(task.Retry).toBeUndefined();
-  const machine = Object.entries(
-    template.findResources("AWS::StepFunctions::StateMachine"),
-  ).find(([id]) => id.startsWith("CodexConnection"))![1];
-  const rawDefinition = JSON.stringify(machine.Properties.DefinitionString);
-  expect(rawDefinition).toContain("CodexAuthTask");
-  expect(rawDefinition).not.toContain("ReviewTask");
-  const role = Object.keys(template.findResources("AWS::IAM::Role")).find((k) =>
-    k.startsWith("CodexConnectionRole"),
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  const task = Object.entries(tasks).find(([id]) =>
+    id.startsWith("ClaudeAuthTask"),
+  )![1];
+  const text = JSON.stringify(task);
+  expect(text).not.toContain("EFSVolumeConfiguration");
+  expect(text).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+  const role = Object.keys(template.findResources("AWS::IAM::Role")).find(
+    (id) => id.startsWith("ClaudeAuthTaskTaskRole"),
   )!;
   const statements = statementsForRole(template, role);
-  const runs = statements.filter((s) => actionsOf(s).includes("ecs:RunTask"));
-  expect(runs).toHaveLength(1);
-  expect(JSON.stringify(runs[0].Resource)).toContain("CodexAuthTask");
-  expect(JSON.stringify(statements)).not.toContain("ssm:GetParameter");
+  const token = statements.filter((s) =>
+    JSON.stringify(s.Resource).includes("claude/setup-token"),
+  );
+  expect(token).toHaveLength(1);
+  expect(actionsOf(token[0])).toEqual(["ssm:PutParameter"]);
 });
 
 test("live workflow reads an explicit preparation decision before agent fan-out", () => {
@@ -855,7 +1010,7 @@ test("provider auth mounts one provider-specific shared EFS directory", () => {
 
 test("Step Functions Standard Map has concurrency 4 and no copied provider branches", () => {
   const template = synth();
-  template.resourceCountIs("AWS::StepFunctions::StateMachine", 3);
+  template.resourceCountIs("AWS::StepFunctions::StateMachine", 6);
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
   for (const resource of Object.values(machines)) {
     expect(resource.Properties.StateMachineType).toBe("STANDARD");
@@ -904,7 +1059,12 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "/multi-agent-reviewer/claude/setup-token",
   );
   const auth = parsed.auth as Record<string, Record<string, unknown>>;
-  expect(Object.keys(auth).sort()).toEqual(["antigravity", "codex", "grok"]);
+  expect(Object.keys(auth).sort()).toEqual([
+    "antigravity",
+    "claude",
+    "codex",
+    "grok",
+  ]);
   for (const task of Object.values(auth)) {
     expect(Object.keys(task).sort()).toEqual([
       "securityGroups",

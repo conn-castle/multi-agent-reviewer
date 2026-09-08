@@ -167,6 +167,9 @@ func (h *harness) report(t *testing.T) Check {
 	if len(h.checks) != 1 {
 		t.Fatalf("checks = %d", len(h.checks))
 	}
+	if h.checks[0].DetailsURL != "https://github.com/acme/widget/pull/7" {
+		t.Fatalf("check details must link to reviewed PR: %q", h.checks[0].DetailsURL)
+	}
 	return h.checks[0]
 }
 

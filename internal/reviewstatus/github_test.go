@@ -114,7 +114,7 @@ func TestReportingNeverFollowsRedirectOrEchoesResponse(t *testing.T) {
 	}))
 	defer source.Close()
 	err := (GitHub{URL: source.URL, Token: "secret-token"}).Eyes(context.Background(), "acme/widget", 7)
-	if err == nil || leaked || strings.Contains(err.Error(), "secret") {
+	if err == nil || leaked || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "/repos/acme/widget/issues/7/reactions") {
 		t.Fatalf("err=%v leaked=%v", err, leaked)
 	}
 }

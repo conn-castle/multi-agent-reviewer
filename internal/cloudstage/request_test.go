@@ -104,12 +104,21 @@ func TestDecodeAuthRequiresHandoffPrefix(t *testing.T) {
 	if _, err := DecodeAuth([]byte(valid)); err != nil {
 		t.Fatal(err)
 	}
+	for _, path := range []string{"/multi-agent-reviewer/auth-handoff/x/result", "/multi-agent-reviewer/auth-handoff/other/result", "/other/result", "/multi-agent-reviewer/auth-handoff/x/checkpoint"} {
+		_, err := DecodeAuth([]byte(strings.TrimSuffix(valid, "}") + `,"result_parameter":"` + path + `"}`))
+		if (err == nil) != (path == "/multi-agent-reviewer/auth-handoff/x/result") {
+			t.Fatalf("wrong result path acceptance: %s", path)
+		}
+	}
 	if _, err := DecodeAuth([]byte(strings.Replace(valid, `"codex"`, `"antigravity"`, 1))); err == nil {
 		t.Fatal("Antigravity auth without a response parameter was accepted")
 	}
-	claude := `{"provider":"claude","attempt_id":"claudeattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/x/checkpoint"}`
+	claude := `{"provider":"claude","attempt_id":"claudeattempt001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/x/checkpoint"}`
 	if _, err := DecodeAuth([]byte(claude)); err == nil {
-		t.Fatal("Claude cloud-stage auth was accepted")
+		t.Fatal("Claude cloud-stage auth without a response was accepted")
+	}
+	if _, err := DecodeAuth([]byte(strings.TrimSuffix(claude, "}") + `,"response_parameter":"/multi-agent-reviewer/auth-handoff/x/response"}`)); err != nil {
+		t.Fatalf("Claude native setup-token request rejected: %v", err)
 	}
 	outside := `{"provider":"codex","attempt_id":"codexattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/other/checkpoint"}`
 	if _, err := DecodeAuth([]byte(outside)); err == nil {

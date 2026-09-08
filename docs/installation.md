@@ -177,20 +177,34 @@ It never changes review credentials. Use it if the owner loses access or the App
 must be replaced. If only the management URL changes, update the App callback to
 the current deployment URL; the application reads that URL from current outputs.
 
-## Connect Codex in the browser
+## Connect reviewer accounts
 
-Releases with provider connection support show **Manage Codex connection** on the
-signed-in workspace. Open it and choose **Connect Codex**. AWS starts the existing
-native login task; preparation can take a few minutes. Open the displayed Codex
-approval link, enter its one-time code, and return to the workspace. Do not share
-the code or copy provider credentials into chat, local environment files, or SSM.
-The native task stores Codex credentials in the installation's private EFS storage.
+The signed-in workspace lists Codex, Claude, Antigravity, and Grok. Connect all four
+accounts; every automatic review uses all four and Codex also combines the findings.
+Choose **Connect** for an account. Preparing its private login task can take a few minutes.
 
-The page refreshes every ten seconds while running and resumes after closing and
-reopening the tab. Duplicate clicks reuse the active attempt. If a start response
-is lost, **Retry starting Codex** resumes the same attempt safely. Approval alone
-is not success: the page waits for the native task to complete. A successful
-connection is the last login result, not a guarantee that credentials remain valid.
+- **Codex and Grok:** open the displayed approval link, enter the displayed one-time
+  code if requested, approve access, and return to MAR.
+- **Claude and Antigravity:** open the approval link and sign in. Copy the one-time
+  authorization code shown by the provider into MAR and choose **Complete connection**.
+  Copy the whole code, including any `#` suffix.
+  The page stays still while you type, then checks progress automatically.
+
+You never download or copy provider credential files. Claude's native `setup-token`
+command generates its subscription token inside the private task and stores it directly
+in SSM SecureString. The other providers store only their credentials in private EFS.
+No provider credentials are displayed in the workspace or copied to application logs.
+
+While waiting, connection status updates in place every two seconds without
+reloading the page. Code-entry forms stay untouched; browsers without JavaScript
+refresh only waiting pages. Duplicate clicks reuse the active attempt. If a start
+response is lost, **Retry starting** resumes the same attempt safely. Approval alone
+is not success: **Connected** appears only after native authentication succeeds and
+credentials are securely saved. Container shutdown and temporary approval cleanup
+continue in the background. A cleanup failure does not erase the saved connection
+and remains visible in task logs and connection status. A successful connection is
+the last login result, not a guarantee that credentials remain valid. Reconnecting
+is disabled until the previous task has stopped.
 
 The native login has a fifteen-minute limit, with twenty minutes allowed for AWS
 preparation and execution together. Closing the page does not cancel it. After an
@@ -199,9 +213,24 @@ the native task stop (17 minutes after AWS reports the execution stopped). Norma
 failures can be retried immediately. Expired device codes are not reused for a new
 attempt. Do not run CLI and browser provider logins simultaneously.
 
-Codex is required for normalization even when another agent reviews the code.
-GitHub review setup and other providers still use the documented operator workflow;
-this page does not yet provide a first-review dashboard or claim review readiness.
+The workspace checks current GitHub installation permissions and repository access.
+Use **Manage repositories** to change the App's repository selection in GitHub.
+If GitHub is unavailable, the workspace remains usable but does not report setup complete.
+
+Once all four sign-ins complete and GitHub has at least one authorized repository,
+the workspace shows **Setup complete · Try your first review**. Open a pull request
+or push a new commit to an existing PR in one of the listed repositories. Follow the
+**Multi-Agent Review** check in GitHub, then read the combined review. This real run
+verifies current subscription access, webhook delivery, review execution, and publication;
+the setup checklist alone does not prove those things.
+
+If the check requests sign-in, reconnect that provider. Reconnecting does not retry
+an already claimed commit: push a new commit to test again. For a subscription limit,
+wait for the provider allowance to reset. Missing checks require webhook investigation.
+Operator CLI authentication remains available for recovery; do not use CLI and browser
+login simultaneously for the same provider.
+
+<a id="connect-codex-in-the-browser"></a>
 
 ## Data retention and removal
 

@@ -131,7 +131,7 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 		}
 	}
 	require := !login && !(provider == Claude && cfg.ClaudeOAuthToken != "")
-	if provider == Antigravity {
+	if provider == Antigravity && !login {
 		if err := installAntigravitySecret(durable, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", err
 		}
@@ -139,7 +139,7 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	// Codex device login deletes auth.json before acquiring a new credential.
 	// Do not give it a shared link or an existing credential to revoke. Only
 	// successful login completion publishes its newly acquired credential.
-	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !(provider == Codex && login) {
+	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !((provider == Codex || provider == Antigravity) && login) {
 		if err := linkCredentials(provider, durable, auth, require, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", err
 		}
@@ -197,6 +197,8 @@ func applyCredential(path string, cred *syscall.Credential) error {
 }
 
 // ProjectCredentials copies only required credential files from src into dst.
+// A successful copy replaces the provider's supported credential set: destination
+// paths absent from the candidate are removed.
 func ProjectCredentials(provider, src, dst string, require bool) error {
 	return projectCredentials(provider, src, dst, require, nil)
 }
@@ -208,18 +210,36 @@ func projectCredentials(provider, src, dst string, require bool, cred *syscall.C
 	if err := applyCredential(dst, cred); err != nil {
 		return classified(provider, "runtime", LaunchFailed, "private runtime directory could not be created")
 	}
-	found := false
+	present := make(map[string]bool, len(CredentialRelPaths(provider)))
 	for _, rel := range CredentialRelPaths(provider) {
 		ok, err := projectCredentialFile(provider, src, dst, rel, cred)
 		if err != nil {
 			return err
 		}
 		if ok {
-			found = true
+			present[rel] = true
 		}
 	}
-	if require && len(CredentialRelPaths(provider)) > 0 && !found {
+	if require && len(CredentialRelPaths(provider)) > 0 && len(present) == 0 {
 		return classified(provider, "auth-source", AuthenticationRequired, "subscription authentication is required")
+	}
+	if len(present) == 0 {
+		return nil
+	}
+	if err := removeAbsentCredentials(dst, CredentialRelPaths(provider), present); err != nil {
+		return classified(provider, "runtime", LaunchFailed, credentialMessage(err, "subscription auth state could not be projected"))
+	}
+	return nil
+}
+
+func removeAbsentCredentials(dst string, rels []string, present map[string]bool) error {
+	for _, rel := range rels {
+		if present[rel] {
+			continue
+		}
+		if err := removeConfinedCredential(dst, rel); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -409,6 +429,64 @@ func readCredentialFile(f *os.File) ([]byte, error) {
 		return nil, errCredentialEmpty
 	}
 	return body, nil
+}
+
+func removeConfinedCredential(root, rel string) error {
+	if err := requireRealDir(root); err != nil {
+		return err
+	}
+	if rel == "" || filepath.IsAbs(rel) {
+		return errCredentialPath
+	}
+	parts := strings.Split(rel, "/")
+	full := root
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return errCredentialPath
+		}
+		full = filepath.Join(full, part)
+		info, err := os.Lstat(full)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errCredentialSymlink
+		}
+		last := i == len(parts)-1
+		if !last {
+			if !info.IsDir() {
+				return errCredentialNotRegular
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			return errCredentialNotRegular
+		}
+		if err := os.Remove(full); err != nil {
+			return err
+		}
+	}
+	dir := filepath.Dir(filepath.Join(root, rel))
+	for dir != root && strings.HasPrefix(dir, root+string(os.PathSeparator)) {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil
+		}
+		if err := os.Remove(dir); err != nil {
+			return nil
+		}
+		dir = filepath.Dir(dir)
+	}
+	return nil
 }
 
 func writeConfinedFile(root, rel string, body []byte, cred *syscall.Credential) error {

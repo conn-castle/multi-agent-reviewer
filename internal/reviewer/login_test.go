@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -135,6 +136,116 @@ func TestExistingCodexReaderDoesNotUndoNewLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "new-synthetic")
+}
+
+func TestAntigravityAtomicLoginPublication(t *testing.T) {
+	for _, rel := range CredentialRelPaths(Antigravity) {
+		for _, failed := range []bool{false, true} {
+			t.Run(rel+map[bool]string{false: "/success", true: "/failure"}[failed], func(t *testing.T) {
+				shared := t.TempDir()
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(shared, rel)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				writeLoginTestFile(t, filepath.Join(shared, rel), "old-synthetic")
+				_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Antigravity)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(filepath.Join(auth, rel)); !os.IsNotExist(err) {
+					t.Fatal("login inherited shared credential")
+				}
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(auth, rel)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				candidate := filepath.Join(auth, "native.tmp")
+				writeLoginTestFile(t, candidate, "new-synthetic")
+				if err := os.Rename(candidate, filepath.Join(auth, rel)); err != nil {
+					t.Fatal(err)
+				}
+				writeLoginTestFile(t, filepath.Join(auth, "history.json"), "private")
+				assertLoginTestFile(t, filepath.Join(shared, rel), "old-synthetic")
+				if failed {
+					failure := errors.New("login failed")
+					if !errors.Is(complete(failure), failure) {
+						t.Fatal("lost failure")
+					}
+					assertLoginTestFile(t, filepath.Join(shared, rel), "old-synthetic")
+					return
+				}
+				if err := complete(nil); err != nil {
+					t.Fatal(err)
+				}
+				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).InvocationRuntime(Antigravity)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertLoginTestFile(t, filepath.Join(next, rel), "new-synthetic")
+				if err := check(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(shared, "history.json")); !os.IsNotExist(err) {
+					t.Fatal("private history published")
+				}
+			})
+		}
+	}
+}
+
+func TestAntigravityLoginReplacesAlternateCredentialLayout(t *testing.T) {
+	paths := CredentialRelPaths(Antigravity)
+	if len(paths) != 2 {
+		t.Fatalf("rel paths=%v", paths)
+	}
+	for _, oldRel := range paths {
+		for _, newRel := range paths {
+			if oldRel == newRel {
+				continue
+			}
+			t.Run(oldRel+"->"+newRel, func(t *testing.T) {
+				shared := t.TempDir()
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(shared, oldRel)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				writeLoginTestFile(t, filepath.Join(shared, oldRel), "old-synthetic")
+				_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Antigravity)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(auth, newRel)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				writeLoginTestFile(t, filepath.Join(auth, newRel), "new-synthetic")
+				if err := complete(nil); err != nil {
+					t.Fatal(err)
+				}
+				assertLoginTestFile(t, filepath.Join(shared, newRel), "new-synthetic")
+				if _, err := os.Lstat(filepath.Join(shared, oldRel)); !os.IsNotExist(err) {
+					t.Fatal("previous credential layout remained")
+				}
+				if strings.ContainsRune(oldRel, os.PathSeparator) {
+					if _, err := os.Lstat(filepath.Dir(filepath.Join(shared, oldRel))); !os.IsNotExist(err) {
+						t.Fatal("empty previous credential directory remained")
+					}
+				}
+				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).InvocationRuntime(Antigravity)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertLoginTestFile(t, filepath.Join(next, newRel), "new-synthetic")
+				appData := next
+				if nested := filepath.Join(next, "antigravity-cli"); isDir(nested) {
+					appData = nested
+				}
+				assertLoginTestFile(t, filepath.Join(appData, antigravityOAuthTokenName), "new-synthetic")
+				if newRel == antigravityOAuthTokenName && appData != next {
+					t.Fatal("review still preferred the previous nested credential layout")
+				}
+				if err := check(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
 }
 
 func writeLoginTestFile(t *testing.T, path, body string) {
