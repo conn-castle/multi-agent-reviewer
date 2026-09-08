@@ -637,6 +637,9 @@ export class ReviewerStack extends cdk.Stack {
           ],
           actions: ["logs:CreateLogStream", "logs:PutLogEvents"],
           resources: [authTimingLogs.logGroupArn],
+          conditions: {
+            StringEquals: { "aws:SourceAccount": this.account },
+          },
         }),
       ],
     });

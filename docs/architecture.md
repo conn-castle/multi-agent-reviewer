@@ -867,7 +867,10 @@ instant of browser approval; their approval-to-native-exit interval includes use
 Interactive Codex and Antigravity login instead use fresh private candidate
 credentials: Codex can delete old credentials during login, and Antigravity
 replaces its credential file atomically. Only successful login publishes the
-credential-only candidate to EFS. Failed reconnects preserve existing credentials.
+credential-only candidate to EFS as a replacement set: supported destination
+paths that the candidate did not write are removed so a reconnect cannot leave
+a previous Antigravity layout in place. Failed reconnects preserve existing
+credentials.
 Claude setup-token completion is recognized from the complete native success
 screen before stopping its interactive process and saving the token to SSM.
 Claude's authorization code is submitted using terminal bracketed paste followed
@@ -885,8 +888,8 @@ tasks cannot be reconnected even if their receipt already confirms success.
 - Codex persists `$CODEX_HOME/auth.json`. Official Codex CI/CD auth keeps the
   refreshed file; `--ephemeral` drops session files, not credentials.
 - Grok persists `auth.json` at `GROK_AUTH_PATH`; `GROK_HOME` remains private.
-- Antigravity persists `antigravity-oauth-token` (and the nested
-  `antigravity-cli/` path when that is where the native file appears).
+- Antigravity persists `antigravity-oauth-token` or the nested
+  `antigravity-cli/` path, whichever the successful login wrote, never both.
 - Claude hosted login stores an encrypted SSM setup-token and injects
   `CLAUDE_CODE_OAUTH_TOKEN`. Local review links only `.credentials.json` into
   its private Claude config directory.

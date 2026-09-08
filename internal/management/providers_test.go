@@ -127,3 +127,26 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 		t.Fatal("GitHub failure hidden or page unusable")
 	}
 }
+
+func TestGitHubReadinessUsesIndependentDeadline(t *testing.T) {
+	f, _ := connectionFixture(t)
+	var remaining time.Duration
+	f.h.Readiness = func(ctx context.Context) (InstallationStatus, error) {
+		if err := ctx.Err(); err != nil {
+			t.Errorf("GitHub readiness received a spent context: %v", err)
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("GitHub readiness inherited no deadline")
+		}
+		remaining = time.Until(deadline)
+		return InstallationStatus{Total: 1, Repositories: []Repository{{Name: "acme/widget"}}}, nil
+	}
+	cookie := f.login(t)
+	if w := f.request("GET", "/", nil, cookie); w.Code != 200 {
+		t.Fatalf("home=%d", w.Code)
+	}
+	if remaining < 7*time.Second || remaining > 8*time.Second {
+		t.Fatalf("GitHub deadline remaining=%s, want ~8s independent of the 12s provider checks", remaining)
+	}
+}

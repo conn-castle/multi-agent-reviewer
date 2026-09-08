@@ -16,8 +16,8 @@ type InstallationStatus struct {
 }
 
 func (h Handler) readiness(ctx context.Context, p *page) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
+	providerCtx, providerCancel := context.WithTimeout(ctx, 12*time.Second)
+	defer providerCancel()
 	type result struct {
 		index int
 		view  connectionView
@@ -27,9 +27,9 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		go func(i int, provider string) {
 			v := connectionView{Provider: provider, Name: providerNames[provider], State: "Connection unavailable"}
 			if c := h.Connections.forProvider(provider); c != nil {
-				r, err := c.current(ctx)
+				r, err := c.current(providerCtx)
 				if err == nil {
-					v, err = c.status(ctx, r, h.now())
+					v, err = c.status(providerCtx, r, h.now())
 				}
 				if err != nil {
 					v = connectionView{Provider: provider, Name: providerNames[provider], State: "Status unavailable", Message: "Open connection status to retry."}
@@ -52,8 +52,10 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		p.Ready = false
 		return
 	}
+	githubCtx, githubCancel := context.WithTimeout(ctx, 8*time.Second)
+	defer githubCancel()
 	var err error
-	p.Installation, err = h.Readiness(ctx)
+	p.Installation, err = h.Readiness(githubCtx)
 	if err != nil {
 		p.GitHubMessage = "GitHub access needs attention: " + err.Error()
 		p.Ready = false

@@ -139,6 +139,9 @@ test("auth timing preserves only scoped lifecycle metadata, never auth payloads"
     "events.amazonaws.com",
     "delivery.logs.amazonaws.com",
   ]);
+  expect(statement.Condition).toEqual({
+    StringEquals: { "aws:SourceAccount": "333344445555" },
+  });
 });
 
 test("release templates need no development account or local Docker assets", () => {
