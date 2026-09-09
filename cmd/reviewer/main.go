@@ -19,10 +19,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
-	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -484,19 +484,13 @@ func hostedSettings(ctx context.Context, clients hosted.Clients, outputs hosted.
 	if outputs.SettingsTable == "" {
 		return nil, fmt.Errorf("update this installation before configuring a hosted review")
 	}
-	status, err := githubonboarding.InstallationCheck(clients.SSM, outputs.GitHubAppID, outputs.GitHubInstallationID)(ctx)
+	owner, name, err := prepare.ParseRepository(repository)
 	if err != nil {
 		return nil, err
 	}
-	var id int64
-	for _, repo := range status.Repositories {
-		if strings.EqualFold(repo.Name, repository) {
-			id = repo.ID
-			break
-		}
-	}
-	if id == 0 {
-		return nil, fmt.Errorf("repository is not accessible to the installed GitHub App")
+	id, err := githubRepositoryID(ctx, owner, name, githubcli.Client{}.Get)
+	if err != nil {
+		return nil, err
 	}
 	doc, err := (reviewsettings.DynamoStore{API: clients.Dynamo, Table: outputs.SettingsTable}).Load(ctx)
 	if err != nil {
@@ -504,6 +498,28 @@ func hostedSettings(ctx context.Context, clients hosted.Clients, outputs hosted.
 	}
 	snapshot, err := doc.Resolve(id)
 	return &snapshot, err
+}
+
+func githubRepositoryID(ctx context.Context, owner, name string, get func(context.Context, string) (int, []byte, error)) (int64, error) {
+	status, body, err := get(ctx, "repos/"+owner+"/"+name)
+	if status == 404 {
+		return 0, fmt.Errorf("repository is not accessible")
+	}
+	if err != nil || status != 200 {
+		return 0, fmt.Errorf("GitHub repository identity could not be read")
+	}
+	var payload struct {
+		ID       int64  `json:"id"`
+		FullName string `json:"full_name"`
+	}
+	if json.Unmarshal(body, &payload) != nil || payload.ID < 1 {
+		return 0, fmt.Errorf("GitHub repository identity could not be read")
+	}
+	gotOwner, gotName, parseErr := prepare.ParseRepository(payload.FullName)
+	if parseErr != nil || !strings.EqualFold(gotOwner, owner) || !strings.EqualFold(gotName, name) {
+		return 0, fmt.Errorf("GitHub repository identity could not be read")
+	}
+	return payload.ID, nil
 }
 
 func runHostedAuth(args []string) int {

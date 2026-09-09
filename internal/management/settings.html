@@ -16,7 +16,25 @@
     </form>
     <p class="muted">{{if .Settings.Repository.ID}}Changes here affect <strong>{{.Settings.Repository.Name}}</strong> only. Uncheck “Use installation defaults” on a row to customize it. Inherited rows follow future default changes.{{else}}Set the starting configuration for every repository. Repository overrides stay unchanged.{{end}}</p>
     {{if .Settings.RepositoryError}}<p class="settings-notice warning" role="status">{{.Settings.RepositoryError}}</p>{{end}}
+    {{if .Settings.ListIncomplete}}<p class="settings-notice warning" role="status">The GitHub repository list is incomplete. Reload this page to retry. Repository overrides that are not listed yet cannot be edited or removed until the full list loads.</p>{{end}}
   </section>
+  {{if and (not .Settings.Repository.ID) .Settings.Inaccessible}}
+  <section class="card" aria-labelledby="inaccessible-heading">
+    <h2 id="inaccessible-heading">Stored overrides without GitHub access</h2>
+    <p class="muted">These repositories still have saved overrides, but they are not in the App's current repository list. They count toward the configuration size limit. Removing an override does not change GitHub access.</p>
+    {{range .Settings.Inaccessible}}
+    <div class="row">
+      <div><strong>{{.Name}}</strong><p class="muted">Repository ID {{.ID}}</p></div>
+      <form method="post" action="/settings">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="revision" value="{{$.Settings.Revision}}">
+        <input type="hidden" name="remove_inaccessible" value="{{.ID}}">
+        <button class="danger" type="submit">Remove stored override</button>
+      </form>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
 
   {{if .Settings.Saved}}<div class="settings-notice success" role="status"><strong>Settings saved.</strong> New reviews will use this configuration. Running reviews are unchanged.</div>{{end}}
   {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}<p>Your entries are still shown below. <a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a> to discard them.</p></div>{{end}}

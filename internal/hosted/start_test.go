@@ -44,6 +44,13 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{"claude"}}); err == nil {
 		t.Fatal("explicit selection bypassed settings")
 	}
+	input, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{"codex", " grok"}})
+	if err != nil || len(input.Providers) != 2 || input.Providers[1].Provider != "grok" {
+		t.Fatal("spaced provider list rejected", err, input.Providers)
+	}
+	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{" claude"}}); err == nil {
+		t.Fatal("trimmed disabled reviewer accepted")
+	}
 	for p, v := range snapshot.Settings.Reviewers {
 		v.Enabled = false
 		snapshot.Settings.Reviewers[p] = v

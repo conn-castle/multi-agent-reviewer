@@ -251,6 +251,9 @@ attempt. Do not run CLI and browser provider logins simultaneously.
 The workspace checks current GitHub installation permissions and repository access.
 Use **Manage repositories** to change the App's repository selection in GitHub.
 If GitHub is unavailable, the workspace remains usable but does not report setup complete.
+If the repository list cannot be loaded completely, the workspace still reports GitHub
+access and asks you to reload; settings will not treat an incomplete list as proof
+that a repository is unauthorized.
 
 Once all four sign-ins complete and GitHub has at least one authorized repository,
 the workspace shows **Setup complete · Try your first review**. Open a pull request
@@ -277,7 +280,10 @@ Repository rows use installation defaults until **Use installation defaults** is
 unchecked. An override replaces the whole row. Checking inheritance again removes
 that override, including any pinned model choice. Overrides follow GitHub's numeric
 repository ID across renames, not another repository later created with its name.
-Only repositories currently accessible to the installed App can be edited.
+Only repositories currently accessible to the installed App can be edited. Stored
+overrides for repositories the App can no longer access remain until an
+administrator removes them from installation defaults; they still count toward
+the configuration size limit.
 
 Model IDs and reasoning values are native provider inputs. Saving validates syntax,
 not subscription entitlement or model availability; providers check those during a
@@ -289,7 +295,9 @@ secrets or an expiry. Concurrent saves fail with a reload instruction instead of
 overwriting another administrator's changes. Each admitted review snapshots its
 effective settings into the workflow and immutable S3 run manifest. Later edits do
 not change running reviews. The operator `hosted-start` command uses the same stored
-settings; `--providers` may narrow but cannot re-enable disabled reviewers. Local
+settings; `--providers` may narrow but cannot re-enable disabled reviewers.
+`hosted-start` resolves the repository's numeric identity through operator `gh`
+authentication and does not decrypt the GitHub App private key. Local
 development commands and credential-free `mar verify` fixtures keep their defaults.
 
 This configuration does not change review triggers, draft behavior, timeouts,

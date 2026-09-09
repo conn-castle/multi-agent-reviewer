@@ -886,8 +886,8 @@ export class ReviewerStack extends cdk.Stack {
 
     const outputs = {
       settingsTable: authTable.tableName,
-      githubAppId: props.githubAppId,
-      githubInstallationId: props.githubInstallationId,
+      githubAppId: githubIdString(props.githubAppId),
+      githubInstallationId: githubIdString(props.githubInstallationId),
       stateMachineArn: reviewMachine.stateMachineArn,
       fixtureStateMachineArn: fixtureMachine.stateMachineArn,
       clusterName: cluster.clusterName,

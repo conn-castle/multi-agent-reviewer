@@ -177,6 +177,14 @@ func ValidateStandaloneManifest(got Manifest) error {
 	return nil
 }
 
+func validateResolvedSettings(req Request, resolved resolvedPR) error {
+	return validateSettings(Manifest{
+		Settings:          req.Settings,
+		Repository:        RepositoryIdentity{ID: resolved.RepositoryID},
+		SelectedProviders: req.Providers,
+	})
+}
+
 func validateSettings(m Manifest) error {
 	if m.Settings == nil {
 		return nil

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -31,12 +32,14 @@ type settingsView struct {
 	Revision        int64
 	Repository      Repository
 	Repositories    []Repository
+	Inaccessible    []Repository
 	Rows            []settingsRow
 	Error           string
 	Saved           bool
 	EnabledCount    int
 	HasFieldErrors  bool
 	RepositoryError string
+	ListIncomplete  bool
 }
 
 func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, session Record) {
@@ -51,8 +54,13 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	}
 	v := settingsView{Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
 	id := r.URL.Query().Get("repository")
+	removeID := ""
 	if r.Method == "POST" {
 		id = r.PostForm.Get("repository")
+		removeID = strings.TrimSpace(r.PostForm.Get("remove_inaccessible"))
+		if removeID != "" {
+			id = ""
+		}
 	}
 	loadRepositories := func() error {
 		if h.Readiness == nil {
@@ -61,6 +69,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		installation, err := h.Readiness(r.Context())
 		if err == nil {
 			v.Repositories = installation.Repositories
+			v.ListIncomplete = installation.Incomplete
 		}
 		return err
 	}
@@ -70,9 +79,10 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	}
 	// GitHub's current installation metadata is authoritative, not form names.
 	// Saving installation defaults needs no repository-specific GitHub authority.
-	if r.Method == "GET" || id != "" {
+	listOK := false
+	if r.Method == "GET" || id != "" || removeID != "" {
 		if err := loadRepositories(); err != nil {
-			if id != "" {
+			if id != "" || removeID != "" {
 				message := "GitHub repository access could not be verified. Retry shortly to load these settings."
 				if r.Method == "POST" {
 					message = "GitHub repository access could not be verified. No settings were changed. Retry shortly."
@@ -81,6 +91,48 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				return
 			}
 			listUnavailable(err)
+		} else {
+			listOK = true
+		}
+	}
+	if listOK && !v.ListIncomplete {
+		accessible := map[string]struct{}{}
+		for _, repo := range v.Repositories {
+			if repo.ID > 0 {
+				accessible[strconv.FormatInt(repo.ID, 10)] = struct{}{}
+			}
+		}
+		for storedID, override := range doc.Repositories {
+			if _, ok := accessible[storedID]; ok {
+				continue
+			}
+			n, parseErr := strconv.ParseInt(storedID, 10, 64)
+			if parseErr != nil || n <= 0 {
+				continue
+			}
+			v.Inaccessible = append(v.Inaccessible, Repository{ID: n, Name: override.Name})
+		}
+		sort.Slice(v.Inaccessible, func(i, j int) bool {
+			if v.Inaccessible[i].Name != v.Inaccessible[j].Name {
+				return v.Inaccessible[i].Name < v.Inaccessible[j].Name
+			}
+			return v.Inaccessible[i].ID < v.Inaccessible[j].ID
+		})
+	}
+	if removeID != "" {
+		for _, repo := range v.Repositories {
+			if repo.ID > 0 && strconv.FormatInt(repo.ID, 10) == removeID {
+				failure(w, 403, "This repository is accessible to the installed GitHub App. Edit it from the repository list.")
+				return
+			}
+		}
+		if v.ListIncomplete {
+			failure(w, 503, "GitHub repository list is incomplete. No settings were changed. Retry shortly.")
+			return
+		}
+		if _, ok := doc.Repositories[removeID]; !ok {
+			failure(w, 403, "No stored override exists for that repository.")
+			return
 		}
 	}
 	if id != "" {
@@ -91,6 +143,14 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 		}
 		if v.Repository.ID == 0 {
+			if v.ListIncomplete {
+				message := "GitHub repository list is incomplete. Retry shortly to load these settings."
+				if r.Method == "POST" {
+					message = "GitHub repository list is incomplete. No settings were changed. Retry shortly."
+				}
+				failure(w, 503, message)
+				return
+			}
 			failure(w, 403, "This repository is not accessible to the installed GitHub App. Refresh the repository list.")
 			return
 		}
@@ -120,76 +180,98 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			failure(w, 400, "Invalid settings revision. Reload the page.")
 			return
 		}
-		updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
-		for i := range v.Rows {
-			row := &v.Rows[i]
-			row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
-			if row.Inherited {
-				row.Model, row.Reasoning, row.Enabled = row.DefaultModel, row.DefaultReasoning, row.DefaultEnabled
-				continue
-			}
-			row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
-			row.Model = strings.TrimSpace(r.PostForm.Get(row.ID + "_model"))
-			row.Reasoning = strings.TrimSpace(r.PostForm.Get(row.ID + "_reasoning"))
-			selection := reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}
-			if validationErr := selection.Validate(); validationErr != nil {
-				row.Error = validationErr.Error()
-				var fieldError *reviewsettings.SelectionError
-				if errors.As(validationErr, &fieldError) {
-					row.InvalidField = fieldError.Field
-				}
-				v.HasFieldErrors = true
-				v.Error = "Settings were not saved. Check the highlighted rows below."
-			}
-			if row.Synthesis {
-				if v.Repository.ID > 0 {
-					updated.Synthesis = &selection
-				} else {
-					doc.Defaults.Synthesis = selection
-				}
-			} else {
-				value := reviewsettings.Reviewer{Enabled: row.Enabled, Selection: selection}
-				if v.Repository.ID > 0 {
-					updated.Reviewers[row.ID] = value
-				} else {
-					doc.Defaults.Reviewers[row.ID] = value
-				}
-			}
-		}
-		if v.Error == "" && revision != doc.Revision {
-			v.Error = reviewsettings.ErrConflict.Error()
-			status = 409
-		}
-		if v.Error == "" {
-			if v.Repository.ID > 0 {
-				if len(updated.Reviewers) == 0 && updated.Synthesis == nil {
-					delete(doc.Repositories, id)
-				} else {
-					doc.Repositories[id] = updated
-				}
-			}
-			err = h.Settings.Save(r.Context(), doc, revision)
-			if errors.Is(err, reviewsettings.ErrConflict) {
-				v.Error = err.Error()
+		if removeID != "" {
+			if revision != doc.Revision {
+				v.Error = reviewsettings.ErrConflict.Error()
 				status = 409
-			} else if err != nil {
-				slog.Error("review settings save failed", "error", err.Error())
-				v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
-				status = http.StatusServiceUnavailable
 			} else {
-				slog.Info("review settings saved", "actor_id", session.User.ID, "repository_id", v.Repository.ID, "revision", revision+1)
-				location := "/settings?saved=1"
-				if id != "" {
-					location += "&repository=" + id
+				delete(doc.Repositories, removeID)
+				err = h.Settings.Save(r.Context(), doc, revision)
+				if errors.Is(err, reviewsettings.ErrConflict) {
+					v.Error = err.Error()
+					status = 409
+				} else if err != nil {
+					slog.Error("review settings save failed", "error", err.Error())
+					v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
+					status = http.StatusServiceUnavailable
+				} else {
+					slog.Info("review settings inaccessible override removed", "actor_id", session.User.ID, "repository_id", removeID, "revision", revision+1)
+					http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
+					return
 				}
-				http.Redirect(w, r, location, http.StatusSeeOther)
-				return
+			}
+		} else {
+			updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
+			for i := range v.Rows {
+				row := &v.Rows[i]
+				row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
+				if row.Inherited {
+					row.Model, row.Reasoning, row.Enabled = row.DefaultModel, row.DefaultReasoning, row.DefaultEnabled
+					continue
+				}
+				row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
+				row.Model = strings.TrimSpace(r.PostForm.Get(row.ID + "_model"))
+				row.Reasoning = strings.TrimSpace(r.PostForm.Get(row.ID + "_reasoning"))
+				selection := reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}
+				if validationErr := selection.Validate(); validationErr != nil {
+					row.Error = validationErr.Error()
+					var fieldError *reviewsettings.SelectionError
+					if errors.As(validationErr, &fieldError) {
+						row.InvalidField = fieldError.Field
+					}
+					v.HasFieldErrors = true
+					v.Error = "Settings were not saved. Check the highlighted rows below."
+				}
+				if row.Synthesis {
+					if v.Repository.ID > 0 {
+						updated.Synthesis = &selection
+					} else {
+						doc.Defaults.Synthesis = selection
+					}
+				} else {
+					value := reviewsettings.Reviewer{Enabled: row.Enabled, Selection: selection}
+					if v.Repository.ID > 0 {
+						updated.Reviewers[row.ID] = value
+					} else {
+						doc.Defaults.Reviewers[row.ID] = value
+					}
+				}
+			}
+			if v.Error == "" && revision != doc.Revision {
+				v.Error = reviewsettings.ErrConflict.Error()
+				status = 409
+			}
+			if v.Error == "" {
+				if v.Repository.ID > 0 {
+					if len(updated.Reviewers) == 0 && updated.Synthesis == nil {
+						delete(doc.Repositories, id)
+					} else {
+						doc.Repositories[id] = updated
+					}
+				}
+				err = h.Settings.Save(r.Context(), doc, revision)
+				if errors.Is(err, reviewsettings.ErrConflict) {
+					v.Error = err.Error()
+					status = 409
+				} else if err != nil {
+					slog.Error("review settings save failed", "error", err.Error())
+					v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
+					status = http.StatusServiceUnavailable
+				} else {
+					slog.Info("review settings saved", "actor_id", session.User.ID, "repository_id", v.Repository.ID, "revision", revision+1)
+					location := "/settings?saved=1"
+					if id != "" {
+						location += "&repository=" + id
+					}
+					http.Redirect(w, r, location, http.StatusSeeOther)
+					return
+				}
 			}
 		}
 		if status == 200 {
 			status = 400
 		}
-		if id == "" {
+		if id == "" && removeID == "" {
 			if err := loadRepositories(); err != nil {
 				listUnavailable(err)
 			}

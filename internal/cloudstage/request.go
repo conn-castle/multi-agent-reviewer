@@ -188,11 +188,6 @@ func validatePrepare(req PrepareRequest) error {
 		if err := req.Settings.Validate(); err != nil {
 			return err
 		}
-		for _, p := range req.Providers {
-			if !req.Settings.Settings.Reviewers[p.Provider].Enabled {
-				return fmt.Errorf("selected reviewer is disabled")
-			}
-		}
 	}
 	if !artifacts.ValidID(req.RunID) {
 		return fmt.Errorf("run id is invalid")
@@ -209,7 +204,18 @@ func validatePrepare(req PrepareRequest) error {
 	if !artifacts.ValidBucket(req.Bucket) {
 		return fmt.Errorf("S3 bucket name is invalid")
 	}
-	return validateProviderWork(req.Providers)
+	if err := validateProviderWork(req.Providers); err != nil {
+		return err
+	}
+	if req.Settings == nil {
+		return nil
+	}
+	for _, p := range req.Providers {
+		if !req.Settings.Settings.Reviewers[p.Provider].Enabled {
+			return fmt.Errorf("selected reviewer %s is disabled", p.Provider)
+		}
+	}
+	return nil
 }
 
 func validateReview(req ReviewRequest) error {

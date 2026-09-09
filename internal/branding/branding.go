@@ -4,10 +4,13 @@ package branding
 import (
 	"bytes"
 	"embed"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 )
+
+var errMissingMarker = errors.New("brand asset is missing a required marker")
 
 //go:embed assets/*
 var assets embed.FS
@@ -41,18 +44,34 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "Brand asset unavailable", http.StatusInternalServerError)
 		return true
 	}
-	if r.URL.Path == "/assets/logo-dark.svg" {
-		data = bytes.ReplaceAll(data, []byte("#485159"), []byte("#c3cbd0"))
-		data = bytes.ReplaceAll(data, []byte("#353e46"), []byte("#e1e7ea"))
-	}
-	if r.URL.Path == "/favicon.svg" {
-		// Derive adaptive colors from the canonical mark rather than maintaining
-		// another copy of its geometry. SVG favicons have their own color scheme.
-		data = []byte(strings.Replace(string(data), "<defs>", `<style>@media(prefers-color-scheme:dark){.tone-stroke{stroke:#c3cbd0}.tone-stroke[stroke="#353e46"]{stroke:#e1e7ea}}</style><defs>`, 1))
+	data, err = applyPathTransform(r.URL.Path, data)
+	if err != nil {
+		http.Error(w, "Brand asset unavailable", http.StatusInternalServerError)
+		return true
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 	return true
+}
+
+func applyPathTransform(path string, data []byte) ([]byte, error) {
+	switch path {
+	case "/assets/logo-dark.svg":
+		if !bytes.Contains(data, []byte("#485159")) || !bytes.Contains(data, []byte("#353e46")) {
+			return nil, errMissingMarker
+		}
+		data = bytes.ReplaceAll(data, []byte("#485159"), []byte("#c3cbd0"))
+		return bytes.ReplaceAll(data, []byte("#353e46"), []byte("#e1e7ea")), nil
+	case "/favicon.svg":
+		// Derive adaptive colors from the canonical mark rather than maintaining
+		// another copy of its geometry. SVG favicons have their own color scheme.
+		if !bytes.Contains(data, []byte("<defs>")) {
+			return nil, errMissingMarker
+		}
+		return []byte(strings.Replace(string(data), "<defs>", `<style>@media(prefers-color-scheme:dark){.tone-stroke{stroke:#c3cbd0}.tone-stroke[stroke="#353e46"]{stroke:#e1e7ea}}</style><defs>`, 1)), nil
+	default:
+		return data, nil
+	}
 }

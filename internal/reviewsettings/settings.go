@@ -131,7 +131,7 @@ func (d Document) Validate() error {
 		}
 		for p, r := range o.Reviewers {
 			if !Known(p) {
-				return errors.New("unknown reviewer")
+				return fmt.Errorf("unknown reviewer %s", p)
 			}
 			if err := r.Selection.Validate(); err != nil {
 				return fmt.Errorf("%s: %w", p, err)
@@ -139,7 +139,7 @@ func (d Document) Validate() error {
 		}
 		if o.Synthesis != nil {
 			if err := o.Synthesis.Validate(); err != nil {
-				return err
+				return fmt.Errorf("synthesis: %w", err)
 			}
 		}
 	}

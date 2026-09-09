@@ -128,6 +128,9 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	req.Owner = resolved.Owner
 	req.Name = resolved.Name
+	if err := validateResolvedSettings(req, resolved); err != nil {
+		return Result{}, err
+	}
 	if deps.ClaimHead != nil {
 		if err := deps.ClaimHead(ctx, resolved.RepositoryID, req.PullNumber, resolved.HeadCommit); err != nil {
 			return Result{}, err

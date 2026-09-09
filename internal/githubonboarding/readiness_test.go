@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestCurrentInstallationReadiness(t *testing.T) {
@@ -113,4 +114,57 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckInstallationBoundsIncompleteRepositoryLists(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	serveApp := func(w http.ResponseWriter, r *http.Request, repos http.HandlerFunc) {
+		switch r.URL.Path {
+		case "/app/installations/2":
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions(), "suspended_at": nil})
+		case "/app/installations/2/access_tokens":
+			w.WriteHeader(201)
+			json.NewEncoder(w).Encode(map[string]string{"token": "synthetic-installation-token"})
+		case "/installation/repositories":
+			repos(w, r)
+		default:
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}
+	t.Run("page cap", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveApp(w, r, func(w http.ResponseWriter, r *http.Request) {
+				page := 1
+				fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
+				json.NewEncoder(w).Encode(map[string]any{"total_count": 11, "repositories": []map[string]any{{"id": page, "full_name": fmt.Sprintf("acme/repo%d", page)}}})
+			})
+		}))
+		defer server.Close()
+		out, err := (Client{APIURL: server.URL, HTTP: server.Client()}).CheckInstallation(context.Background(), 1, 2, private)
+		if err != nil || !out.Incomplete || out.Total != 11 || len(out.Repositories) != 10 || out.Repositories[9].ID != 10 {
+			t.Fatalf("page cap: %+v err=%v", out, err)
+		}
+	})
+	t.Run("deadline after first page", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveApp(w, r, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page") == "2" {
+					time.Sleep(time.Second)
+				}
+				json.NewEncoder(w).Encode(map[string]any{"total_count": 2, "repositories": []map[string]any{{"id": 42, "full_name": "acme/widget"}}})
+			})
+		}))
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancel()
+		out, err := (Client{APIURL: server.URL, HTTP: server.Client()}).CheckInstallation(ctx, 1, 2, private)
+		if err != nil || !out.Incomplete || len(out.Repositories) != 1 || out.Repositories[0].ID != 42 {
+			t.Fatalf("deadline: %+v err=%v", out, err)
+		}
+	})
 }

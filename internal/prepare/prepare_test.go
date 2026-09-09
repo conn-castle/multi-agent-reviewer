@@ -218,6 +218,32 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 	}
 }
 
+func TestPrepareRejectsMismatchedSettingsBeforeClaim(t *testing.T) {
+	_, base, head := localRepo(t)
+	work := t.TempDir()
+	snapshot, err := reviewsettings.Empty().Resolve(99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := false
+	_, err = Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work, Settings: &snapshot}, Deps{
+		Run: githubStub(t, base, head),
+		ClaimHead: func(context.Context, int64, int, string) error {
+			claimed = true
+			return nil
+		},
+	})
+	if claimed {
+		t.Fatal("mismatched settings claimed the head")
+	}
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("claimed=%v err=%v", claimed, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "checkout")); !os.IsNotExist(err) {
+		t.Fatal("invalid settings cloned the head")
+	}
+}
+
 func TestPrepareClaimsCurrentResolvedHeadBeforeClone(t *testing.T) {
 	_, base, head := localRepo(t)
 	work := t.TempDir()

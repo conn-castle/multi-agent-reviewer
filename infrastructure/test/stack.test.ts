@@ -261,6 +261,25 @@ test("release GitHub ID parameters remain CloudFormation references in runtime e
   }
 });
 
+test("release HostedOutputs serializes GitHub IDs as CloudFormation references", () => {
+  const { reviewer } = releaseStacks(new cdk.App());
+  const template = Template.fromStack(reviewer);
+  const params = template.findResources("AWS::SSM::Parameter");
+  const hosted = Object.values(params).find((resource) => {
+    const name = (resource.Properties as { Name?: string }).Name;
+    return name === "/multi-agent-reviewer/hosted/outputs";
+  });
+  if (!hosted) {
+    throw new Error("missing HostedOutputs parameter");
+  }
+  const serialized = JSON.stringify(
+    (hosted.Properties as { Value?: unknown }).Value,
+  );
+  expect(serialized).toContain('"Ref":"GitHubAppId"');
+  expect(serialized).toContain('"Ref":"GitHubInstallationId"');
+  expect(serialized).not.toContain("${Token[");
+});
+
 test("release ECS and Lambda images pull by parameterized digest, never by tag", () => {
   const { reviewer } = releaseStacks(new cdk.App());
   const template = Template.fromStack(reviewer);
@@ -1067,6 +1086,8 @@ test("HostedOutputs JSON keys match the starter contract", () => {
   expect(parsed.claudeSetupTokenParameter).toBe(
     "/multi-agent-reviewer/claude/setup-token",
   );
+  expect(parsed.githubAppId).toBe("4697897");
+  expect(parsed.githubInstallationId).toBe("156094796");
   const auth = parsed.auth as Record<string, Record<string, unknown>>;
   expect(Object.keys(auth).sort()).toEqual([
     "antigravity",

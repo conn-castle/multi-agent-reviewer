@@ -112,15 +112,18 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		if len(opts.Providers) == 0 {
 			opts.Providers = allowed
 		}
-		for _, p := range opts.Providers {
-			if !slices.Contains(allowed, p) {
-				return ExecutionInput{}, fmt.Errorf("%s is disabled in repository settings", p)
-			}
-		}
 	}
 	providers, err := reviewer.SelectIDs(opts.Providers)
 	if err != nil {
 		return ExecutionInput{}, err
+	}
+	if opts.Settings != nil {
+		allowed := opts.Settings.Settings.Enabled()
+		for _, p := range providers {
+			if !slices.Contains(allowed, p) {
+				return ExecutionInput{}, fmt.Errorf("%s is disabled in repository settings", p)
+			}
+		}
 	}
 	if opts.ExpectFinalizerFailure && !slices.Contains(providers, reviewer.Grok) {
 		return ExecutionInput{}, fmt.Errorf("finalizer-failure fixture requires grok in the selected providers")

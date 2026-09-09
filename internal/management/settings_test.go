@@ -162,3 +162,66 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 		t.Fatal("reset left a pinned override")
 	}
 }
+
+func TestInaccessibleOverrideCleanup(t *testing.T) {
+	f := newFixture(t)
+	d := reviewsettings.Empty()
+	d.Repositories["99"] = reviewsettings.Override{Name: "acme/retired", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "retired-model", Reasoning: "low"}}}}
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"grok": {Enabled: true, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high"}}}}
+	store := &settingsMemory{doc: d}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, Total: 1}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings", nil, cookie)
+	if page.Code != 200 || !strings.Contains(page.Body.String(), "acme/retired") || !strings.Contains(page.Body.String(), `name="remove_inaccessible" value="99"`) {
+		t.Fatal("inaccessible override was hidden", page.Body.String())
+	}
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "remove_inaccessible": {"42"}}
+	if got := f.request("POST", "/settings", form, cookie); got.Code != 403 || store.saves != 0 || store.doc.Repositories["42"].Name != "acme/widget" {
+		t.Fatal("accessible override was removed as inaccessible", got.Code, store.saves)
+	}
+	form.Set("remove_inaccessible", "99")
+	if got := f.request("POST", "/settings", form, cookie); got.Code != 303 || store.saves != 1 {
+		t.Fatal("inaccessible override was not removed", got.Code, store.saves)
+	}
+	if _, ok := store.doc.Repositories["99"]; ok || store.doc.Repositories["42"].Name != "acme/widget" {
+		t.Fatal("cleanup removed the wrong override", store.doc.Repositories)
+	}
+	form.Set("revision", "1")
+	form.Set("remove_inaccessible", "99")
+	if got := f.request("POST", "/settings", form, cookie); got.Code != 403 || store.saves != 1 {
+		t.Fatal("missing stored override was treated as removable", got.Code)
+	}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{}, errors.New("GitHub unavailable")
+	}
+	form.Set("remove_inaccessible", "42")
+	if got := f.request("POST", "/settings", form, cookie); got.Code != 503 || store.saves != 1 {
+		t.Fatal("cleanup bypassed GitHub outage", got.Code, store.saves)
+	}
+}
+
+func TestIncompleteRepositoryListDoesNotAuthorizeOrphanCleanup(t *testing.T) {
+	f := newFixture(t)
+	d := reviewsettings.Empty()
+	d.Repositories["99"] = reviewsettings.Override{Name: "acme/retired", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "retired-model", Reasoning: "low"}}}}
+	store := &settingsMemory{doc: d}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, Total: 2, Incomplete: true}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings", nil, cookie)
+	if page.Code != 200 || strings.Contains(page.Body.String(), `name="remove_inaccessible"`) || !strings.Contains(page.Body.String(), "repository list is incomplete") {
+		t.Fatal("incomplete list treated stored overrides as inaccessible", page.Body.String())
+	}
+	if got := f.request("GET", "/settings?repository=99", nil, cookie); got.Code != 503 {
+		t.Fatal("missing page treated as unauthorized", got.Code)
+	}
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "remove_inaccessible": {"99"}}
+	if got := f.request("POST", "/settings", form, cookie); got.Code != 503 || store.saves != 0 {
+		t.Fatal("incomplete list allowed orphan cleanup", got.Code, store.saves)
+	}
+}

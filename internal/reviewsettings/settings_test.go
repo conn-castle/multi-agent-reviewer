@@ -3,6 +3,7 @@ package reviewsettings
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -54,6 +55,16 @@ func TestInvalidConfigurationFailsClosed(t *testing.T) {
 		if _, err := d.Resolve(42); err == nil {
 			t.Fatal("invalid settings accepted")
 		}
+	}
+	d := Empty()
+	d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"unknown": {}}}
+	if _, err := d.Resolve(42); err == nil || !strings.Contains(err.Error(), "unknown reviewer unknown") {
+		t.Fatal(err)
+	}
+	d = Empty()
+	d.Repositories["42"] = Override{Name: "acme/widget", Synthesis: &Selection{Model: "--unsafe", Reasoning: "low"}}
+	if _, err := d.Resolve(42); err == nil || !strings.Contains(err.Error(), "synthesis:") {
+		t.Fatal(err)
 	}
 }
 
