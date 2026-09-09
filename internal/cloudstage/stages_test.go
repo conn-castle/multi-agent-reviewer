@@ -148,8 +148,13 @@ func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
 	put(store, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", body)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Normalize(context.Background(), raw, Host{Store: store})
-	if err != nil || out.Status != StatusNoop || len(store.objects) != 1 {
+	if err != nil || out.Status != StatusNoop {
 		t.Fatalf("outcome=%+v err=%v objects=%d", out, err, len(store.objects))
+	}
+	for key := range store.objects {
+		if !strings.Contains(key, "/timing/") && !strings.Contains(key, "/providers/") {
+			t.Fatalf("skipped normalization wrote a result: %s", key)
+		}
 	}
 }
 
@@ -157,8 +162,13 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	store := &memStore{objects: map[string][]byte{}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Normalize(context.Background(), raw, Host{Store: store})
-	if err == nil || out.Status != StatusFinalizerFailed || len(store.objects) != 0 {
+	if err == nil || out.Status != StatusFinalizerFailed {
 		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	for key := range store.objects {
+		if !strings.Contains(key, "/timing/") {
+			t.Fatalf("missing input produced a result: %s", key)
+		}
 	}
 }
 

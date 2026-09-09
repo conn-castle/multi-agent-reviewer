@@ -1,7 +1,7 @@
 package normalize
 
 import (
-	"fmt"
+	"encoding/json"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -9,9 +9,27 @@ import (
 
 // ProviderSource is one labeled native review or an unavailable attempt.
 type ProviderSource struct {
+	Model          string
+	Attempt        string
 	Provider       string
 	Classification string
 	Body           []byte
+}
+
+func (s ProviderSource) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct{ Provider, Model, Attempt, Classification, Body string }{s.Provider, s.Model, s.Attempt, s.Classification, string(s.Body)})
+}
+func (s *ProviderSource) UnmarshalJSON(raw []byte) error {
+	var v struct{ Provider, Model, Attempt, Classification, Body string }
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	s.Provider = v.Provider
+	s.Model = v.Model
+	s.Attempt = v.Attempt
+	s.Classification = v.Classification
+	s.Body = []byte(v.Body)
+	return nil
 }
 
 // ComposeModelInput builds the labeled aggregate normalizer input. Native
@@ -23,15 +41,6 @@ func ComposeModelInput(providers []ProviderSource, diff []byte) ([]byte, error) 
 	if int64(len(diff)) > DiffLimitBytes {
 		return nil, classified(reviewer.InvalidRequest, "diff", "reviewed diff exceeds the size limit")
 	}
-	var b strings.Builder
-	b.WriteString("# Multi-agent review input\n\n")
-	b.WriteString("The following native provider reviews and the exact reviewed diff are the only sources for this normalization. Preserve the source labels when reading them. Unavailable reviews include their terminal classification and have no body.\n\n")
-	b.WriteString("## Reviewed diff\n\n")
-	b.Write(diff)
-	if len(diff) == 0 || diff[len(diff)-1] != '\n' {
-		b.WriteByte('\n')
-	}
-	b.WriteString("\n## Provider reviews\n")
 	seen := map[string]struct{}{}
 	for _, item := range providers {
 		if _, err := reviewer.SelectIDs([]string{item.Provider}); err != nil {
@@ -44,28 +53,23 @@ func ComposeModelInput(providers []ProviderSource, diff []byte) ([]byte, error) 
 		if int64(len(item.Body)) > NativeBodyLimitBytes {
 			return nil, classified(reviewer.InvalidRequest, "input", "native review exceeds the size limit")
 		}
-		fmt.Fprintf(&b, "\n### %s\n\n", providerHeading(item.Provider))
 		if len(item.Body) > 0 {
-			b.WriteString("Status: available\n\n")
-			b.Write(item.Body)
-			if item.Body[len(item.Body)-1] != '\n' {
-				b.WriteByte('\n')
-			}
 			continue
 		}
 		class := strings.TrimSpace(item.Classification)
 		if class == "" || class == string(reviewer.Success) {
 			return nil, classified(reviewer.InvalidRequest, "input", "unavailable provider review is missing a terminal classification")
 		}
-		b.WriteString("Status: unavailable\n")
-		fmt.Fprintf(&b, "Classification: %s\n\n", class)
-		b.WriteString("No native review body is available.\n")
 	}
-	composed := []byte(b.String())
-	if int64(len(composed)) > ModelInputLimitBytes {
-		return nil, classified(reviewer.InvalidRequest, "input", "composed model input exceeds the size limit")
+	raw, err := json.Marshal(struct {
+		Version string           `json:"version"`
+		Sources []ProviderSource `json:"sources"`
+		Diff    string           `json:"diff"`
+	}{"normalization-sources.v1", providers, string(diff)})
+	if len(raw) > ModelInputLimitBytes {
+		return nil, classified(reviewer.InvalidRequest, "input", "encoded model input exceeds size limit")
 	}
-	return composed, nil
+	return raw, err
 }
 
 func providerHeading(provider string) string {

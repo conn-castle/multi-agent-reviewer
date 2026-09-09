@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 var Providers = []string{"codex", "claude", "antigravity", "grok"}
@@ -74,6 +75,33 @@ func (s Selection) Validate() error {
 		return &SelectionError{Field: "reasoning", Message: "reasoning must be a provider effort value (1–32 lowercase letters, digits, underscores or hyphens)"}
 	}
 	return nil
+}
+
+// ValidateForProvider checks a submitted selection without invalidating stored
+// histories or making one bad provider disable the whole installation on load.
+func (s Selection) ValidateForProvider(provider string) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	if provider == "antigravity" {
+		if level := AntigravityModelEffort(s.Model); level != "" && s.Reasoning != level {
+			return &SelectionError{Field: "reasoning", Message: fmt.Sprintf("this Antigravity model fixes reasoning to %s; use matching reasoning or choose the model variant ending in -%s", level, s.Reasoning)}
+		}
+	}
+	return nil
+}
+
+// AntigravityModelEffort returns the effort fixed by a Gemini model variant.
+// Other native models retain their independently configured effort.
+func AntigravityModelEffort(model string) string {
+	if strings.HasPrefix(model, "gemini-") {
+		for _, level := range []string{"low", "medium", "high"} {
+			if strings.HasSuffix(model, "-"+level) {
+				return level
+			}
+		}
+	}
+	return ""
 }
 
 func Known(provider string) bool {

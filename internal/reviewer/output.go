@@ -189,37 +189,6 @@ func isAuthenticationBody(body []byte) bool {
 	return false
 }
 
-func promoteAcceptedOutput(provider, src, dest string) (OutputMeta, error) {
-	file, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output is missing")
-		}
-		return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output could not be read")
-	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		_ = file.Close()
-		return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output is not a regular file")
-	}
-	if info.Size() > OutputLimitBytes {
-		_ = file.Close()
-		_ = os.Remove(src)
-		return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output exceeds the size limit")
-	}
-	body := make([]byte, info.Size())
-	n, err := io.ReadFull(file, body)
-	_ = file.Close()
-	_ = os.Remove(src)
-	if err != nil || int64(n) != info.Size() {
-		zero(body)
-		return OutputMeta{}, classified(provider, "output", InvalidOutput, "native output could not be read")
-	}
-	meta, err := writeAcceptedOutput(provider, dest, body)
-	zero(body)
-	return meta, err
-}
-
 func bytesTrimSpace(body []byte) []byte {
 	return bytes.TrimSpace(body)
 }

@@ -1,0 +1,129 @@
+package normalize
+
+import (
+	"bytes"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/bluekeyes/go-gitdiff/gitdiff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+)
+
+// A correction requires one unique exact quoted code line on the SAME file
+// and side. Never choose a nearby line or borrow a duplicate's location.
+func resolveFinding(f *SourceFinding, diff []byte, m Membership) {
+	f.Resolved = nil
+	if f.Path == "" {
+		f.Placement = "general finding; no source path was supplied."
+		return
+	}
+	path := f.Path
+	for _, root := range []string{"/work/checkout/", "/checkout/"} {
+		if strings.HasPrefix(path, root) {
+			path = strings.TrimPrefix(path, root)
+			break
+		}
+	}
+	if artifacts.ValidRelativePath(path) != nil || len(path) > MaxPathBytes || f.Line < 0 || f.Line > MaxLine || (f.Side != "" && f.Side != SideLeft && f.Side != SideRight) {
+		f.Placement = "native location could not be safely resolved to the reviewed repository; original comment retained."
+		return
+	}
+	located := *f
+	located.Path = path
+	if located.Quote != "" && !strings.Contains(located.Text, located.Quote) {
+		located.Quote = ""
+	}
+	resolveLocatedFinding(&located, diff, m)
+	f.Resolved, f.Placement = located.Resolved, located.Placement
+	if path != f.Path && f.Resolved != nil {
+		f.Placement += "; known container checkout root mapped to repository path"
+	}
+}
+
+func resolveLocatedFinding(f *SourceFinding, diff []byte, m Membership) {
+	if f.Side == "" && f.Path != "" {
+		// No side in native prose: require a unique quote on one side,
+		// rather than guessing RIGHT merely to obtain an inline comment.
+		left, right := *f, *f
+		left.Side, right.Side = SideLeft, SideRight
+		left.Line, right.Line = 0, 0
+		resolveLocatedFinding(&left, diff, m)
+		resolveLocatedFinding(&right, diff, m)
+		f.Placement = "native finding omitted diff side; no unique quoted-code anchor in reviewed diff."
+		if left.Resolved != nil && right.Resolved == nil {
+			f.Resolved, f.Placement = left.Resolved, left.Placement
+		}
+		if right.Resolved != nil && left.Resolved == nil {
+			f.Resolved, f.Placement = right.Resolved, right.Placement
+		}
+		return
+	}
+	if m.Contains(f.Path, f.Side, f.Line) {
+		f.Resolved = &InlineComment{Path: f.Path, Line: f.Line, Side: f.Side}
+		f.Placement = "original source location is in reviewed diff"
+		return
+	}
+	f.Placement = "general finding; no source location was supplied."
+	if f.Path == "" {
+		return
+	}
+	f.Placement = fmt.Sprintf("original location `%s:%d` (%s) is outside the postable reviewed diff; no verified correction.", f.Path, f.Line, f.Side)
+	if f.Quote == "" || strings.Contains(f.Quote, "\n") {
+		return
+	}
+	files, _, err := gitdiff.Parse(bytes.NewReader(stripBinaryPayloads(diff)))
+	if err != nil {
+		return
+	}
+	var matches []InlineComment
+	for _, file := range files {
+		if file == nil || (file.NewName != f.Path && file.OldName != f.Path) {
+			continue
+		}
+		for _, frag := range file.TextFragments {
+			old, newLine := frag.OldPosition, frag.NewPosition
+			for _, line := range frag.Lines {
+				if sourceQuoteMatches(line.Line, f.Quote) {
+					candidate := InlineComment{Path: githubChangedPath(file), Side: f.Side}
+					if f.Side == SideRight && line.Op != gitdiff.OpDelete {
+						candidate.Line = int(newLine)
+					}
+					if f.Side == SideLeft && line.Op == gitdiff.OpDelete {
+						candidate.Line = int(old)
+					}
+					if m.Contains(candidate.Path, candidate.Side, candidate.Line) {
+						matches = append(matches, candidate)
+					}
+				}
+				if line.Op != gitdiff.OpAdd {
+					old++
+				}
+				if line.Op != gitdiff.OpDelete {
+					newLine++
+				}
+			}
+		}
+	}
+	if len(matches) == 1 {
+		f.Resolved = &matches[0]
+		f.Placement = "unique quoted code matched reviewed diff"
+	}
+}
+
+var symbolQuote = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{2,}$`)
+
+func sourceQuoteMatches(line, quote string) bool {
+	if strings.TrimSpace(line) == strings.TrimSpace(quote) {
+		return true
+	}
+	if !symbolQuote.MatchString(quote) {
+		return false
+	}
+	// A quoted function name is evidence only at an actual call/definition,
+	// not a mention in a comment or an arbitrary nearby changed line.
+	if strings.HasPrefix(strings.TrimSpace(line), "//") {
+		return false
+	}
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(quote) + `\s*\(`).MatchString(line)
+}

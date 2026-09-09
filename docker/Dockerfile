@@ -54,6 +54,7 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.82.1_linux_amd64
 
 FROM runtime-base AS codex
+ENV MAR_NATIVE_VERSION=codex-0.153.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
 ADD --checksum=sha256:856f408ea61b44a381b7d6fb7c82365dfcef649ae2a340fc01282cf63c30cd8a \
@@ -72,6 +73,7 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
+ENV MAR_NATIVE_VERSION=claude-2.1.259
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
 ADD --checksum=sha256:f7dd62ae415378018cd21dd950eb3bac174ab085830304d3b8b098146bfd47b6 \
@@ -81,6 +83,7 @@ ADD --checksum=sha256:f7dd62ae415378018cd21dd950eb3bac174ab085830304d3b8b098146b
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
+ENV MAR_NATIVE_VERSION=antigravity-1.1.25-6680093607723008
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 ADD --checksum=sha256:45ab4a99884de17af76565a4ff8d9762d6e960067bd008fde9b050ec8fc9e421 \
@@ -95,6 +98,7 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/antigravity
 
 FROM runtime-base AS grok
+ENV MAR_NATIVE_VERSION=grok-1.0.5
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true

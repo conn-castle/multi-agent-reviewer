@@ -21,6 +21,24 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+func TestDockerNormalizerRejectsInvalidAttemptIdentity(t *testing.T) {
+	d := &dockerNormalizer{
+		runID:   "bad",
+		attempt: "normalize0000001",
+		run: func(context.Context, containerrun.NormalizeJob) ([]int, error) {
+			t.Fatal("container must not start with invalid evidence prefix")
+			return nil, nil
+		},
+	}
+	err := d.Normalize(context.Background(), normalize.Request{})
+	if reviewer.Classify(err) != reviewer.InvalidRequest {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "invalid attempt identity") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestRunRequiresCodexAuthWhenCodexIsNotSelected(t *testing.T) {
 	root := t.TempDir()
 	makeAuth(t, root, reviewer.Grok)
@@ -171,7 +189,7 @@ func TestNormalizationClassifiesAuthFailureOnLaterCall(t *testing.T) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
 		calls = append(calls, job.Operation)
-		if job.Operation == string(normalize.OpDraft) || job.Operation == "" {
+		if job.Operation == string(normalize.OpExtract) {
 			return writeApprovedNormalized(context.Background(), job)
 		}
 		status := []byte(`{"classification":"authentication_required","phase":"auth","message":"need login"}`)
@@ -203,18 +221,13 @@ func TestOffDiffFindingIsRoutedToOverallBody(t *testing.T) {
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
-		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("Specific finding."), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-		var body []byte
-		switch job.Operation {
-		case string(normalize.OpDisposition):
-			body = []byte(`{"outcome":"general","target_id":null,"added_content":"Specific finding.","rationale":"The line is not in the reviewed diff."}`)
-		case string(normalize.OpReconcile):
-			body = []byte(`{"overall_markdown":"Looks good.","event":"COMMENT"}`)
-		default:
-			body = []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"Specific finding.","path":"README","line":99,"side":"RIGHT"}]}`)
+		if job.Operation == string(normalize.OpExtract) {
+			body, _ := json.Marshal(map[string]any{"segments": []normalize.SourceSegment{{Text: "Specific finding.", Kind: "finding", Path: "README", Line: 99, Side: normalize.SideRight}}})
+			return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0600)
 		}
-		return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
+		return writeApprovedNormalized(context.Background(), job)
 	})
 	result, err := Run(context.Background(), Options{
 		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
@@ -338,19 +351,17 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	normPrefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
 	instructionKey := normPrefix + "instruction"
 	schemaKey := normPrefix + "output-schema"
-	draftOut := normPrefix + "draft-output"
 	callLog := normPrefix + "call-log"
 	normOut := normPrefix + "normalized-output"
 	normMan := normPrefix + "manifest.json"
 	instructionAt := strings.Index(joined, instructionKey)
 	schemaAt := strings.Index(joined, schemaKey)
-	draftAt := strings.Index(joined, draftOut)
 	logAt := strings.Index(joined, callLog)
 	normOutAt := strings.Index(joined, normOut)
 	normManAt := strings.Index(joined, normMan)
 	modelInputKey := normPrefix + "model-input"
 	modelInputAt := strings.Index(joined, modelInputKey)
-	if nativeAt < 0 || reviewManifestAt <= nativeAt || instructionAt <= reviewManifestAt || schemaAt <= instructionAt || modelInputAt <= schemaAt || draftAt <= modelInputAt || logAt <= draftAt || normOutAt <= logAt || normManAt <= normOutAt {
+	if nativeAt < 0 || reviewManifestAt <= nativeAt || instructionAt <= reviewManifestAt || schemaAt <= instructionAt || modelInputAt <= schemaAt || logAt <= modelInputAt || normOutAt <= logAt || normManAt <= normOutAt {
 		t.Fatalf("upload order=%v", ordered.keys)
 	}
 	if string(inner.objects[instructionKey]) != normalize.Instruction {
@@ -372,7 +383,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	if manifest.Input == nil || manifest.Input.Diff.Path != "diff.patch" || len(manifest.Input.Providers) != 1 || manifest.Input.Providers[0].NativeOutput == nil {
 		t.Fatalf("input linkage=%+v", manifest.Input)
 	}
-	if manifest.NormalizedOutput == nil || manifest.RawModelOutputSHA256 == "" || manifest.DraftOutput == nil || manifest.CallLog == nil {
+	if manifest.NormalizedOutput == nil || manifest.RawModelOutputSHA256 == "" || manifest.DraftOutput != nil || manifest.CallLog == nil {
 		t.Fatalf("output identity=%+v", manifest)
 	}
 	if manifest.Instruction == nil || manifest.Instruction.Path != "instruction" || manifest.Instruction.Version != normalize.InstructionVersion || manifest.Instruction.SHA256 == "" {
@@ -386,7 +397,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 func validateStoredNormalizationManifest(t *testing.T, raw []byte) {
 	t.Helper()
 	compiler := jsonschema.NewCompiler()
-	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v5.schema.json"))
+	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v6.schema.json"))
 	if err := validateJSON(schema, raw); err != nil {
 		t.Fatalf("stored normalization manifest: %v\n%s", err, raw)
 	}
@@ -524,7 +535,7 @@ func TestNormalizerInputIsMaterializedFromS3NotProviderMemory(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if job.Operation == string(normalize.OpDraft) || job.Operation == "" {
+		if job.Operation == string(normalize.OpExtract) {
 			sawInput = string(input)
 		}
 		if job.InputDir == filepath.Join(filepath.Dir(job.OutputDir), "output") {
@@ -546,8 +557,8 @@ func TestNormalizerInputIsMaterializedFromS3NotProviderMemory(t *testing.T) {
 	if !strings.Contains(sawInput, "useful review") {
 		t.Fatalf("native missing from composed input=%q", sawInput)
 	}
-	if !strings.Contains(sawInput, "diff --git") {
-		t.Fatalf("diff missing from composed input=%q", sawInput)
+	if strings.Contains(sawInput, "diff --git") {
+		t.Fatal("text extraction unnecessarily repeats the full diff")
 	}
 }
 

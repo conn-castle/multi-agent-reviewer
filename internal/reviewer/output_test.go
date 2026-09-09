@@ -132,16 +132,12 @@ func TestValidateRequestRejectsNonSHACommits(t *testing.T) {
 	}
 }
 
-func TestPromoteAcceptedOutputDoesNotLeaveUnvalidatedDestination(t *testing.T) {
+func TestWriteOutputDoesNotLeaveUnvalidatedDestination(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	src := filepath.Join(dir, "last-message")
 	dest := filepath.Join(dir, "native-output")
 	secret := "token sk-ant-api03-" + strings.Repeat("A", 24)
-	if err := os.WriteFile(src, []byte(secret), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if Classify(errorOf(promoteAcceptedOutput(Codex, src, dest))) != CredentialDetected {
+	if Classify(errorOf((Config{}).writeOutput(Codex, dest, []byte(secret)))) != CredentialDetected {
 		t.Fatal("credential must be detected before copy")
 	}
 	if _, err := os.Stat(dest); !os.IsNotExist(err) {

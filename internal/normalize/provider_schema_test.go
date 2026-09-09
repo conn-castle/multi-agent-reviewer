@@ -2,8 +2,6 @@ package normalize
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -11,12 +9,8 @@ import (
 // valid general-purpose JSON Schema. Inactive fields must be required/nullable.
 // https://developers.openai.com/api/docs/guides/structured-outputs#all-fields-must-be-required
 func TestModelSchemasRequireEveryPropertyForStructuredOutputs(t *testing.T) {
-	for _, name := range []string{DraftSchemaFileName, DispositionSchemaFileName, ReconcileSchemaFileName} {
+	for name, raw := range map[string][]byte{"extraction": []byte(extractionSchema), "grouping": []byte(groupingSchema)} {
 		t.Run(name, func(t *testing.T) {
-			raw, err := os.ReadFile(filepath.Join("..", "..", "schemas", name))
-			if err != nil {
-				t.Fatal(err)
-			}
 			var schema map[string]any
 			if err := json.Unmarshal(raw, &schema); err != nil {
 				t.Fatal(err)

@@ -13,9 +13,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
-func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
+func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	ctx, cancel := withStageTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	host = host.defaults()
@@ -38,10 +39,21 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/preparation/timing")
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, trace.Finish())
+		if retErr != nil {
+			outcome.Status = StatusFinalizerFailed
+		}
+	}()
 	workDir, err := createPrepareWorkDir(WorkRoot)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	phase := telemetry.Start(ctx, "prepare_snapshot")
 	prepared, err := host.Prepare(ctx, prepare.Request{
 		Settings:   req.Settings,
 		Owner:      owner,
@@ -60,6 +72,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		writeReportingHead(ctx, store, req.Bucket, req.RunID, head)
 		return nil
 	}})
+	phase(err)
 	if errors.Is(err, errDuplicateHead) {
 		if err := writePreparationResult(ctx, store, req, true); err != nil {
 			return Outcome{Status: StatusFinalizerFailed}, err
@@ -69,7 +82,10 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	if err := stage.UploadRun(ctx, store, req.Bucket, prepared, workDir); err != nil {
+	phase = telemetry.Start(ctx, "upload_snapshot")
+	err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	phase(err)
+	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	if err := writePreparationResult(ctx, store, req, false); err != nil {

@@ -33,6 +33,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 		return err
 	}
 	runtime := inv.projectedRuntime
+	diagnosticPath := filepath.Join(runtime.Work, "native-debug.log")
 	// Native CLI reads $HOME/.gemini/{antigravity-cli,config}. The workspace
 	// auth dir uses that same layout under .agy. In containers, 1.1.25 uses
 	// file-backed antigravity-oauth-token instead of Secret Service.
@@ -48,6 +49,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	// --mode plan has no effect while slash-command expansion is disabled.
 	// Disposable containers plus mutation detection cover residual writes.
 	args := []string{
+		"--log-file", diagnosticPath,
 		"--print", reviewInstruction(req),
 		"--output-format", "stream-json",
 		"--disable-slash-commands",
@@ -70,7 +72,8 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 			{Name: "NO_COLOR", Value: "1"},
 			{Name: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
 		}, gitSafeEnv(req.CheckoutPath)...),
-		Credential: r.Credential,
+		Credential:      r.Credential,
+		DiagnosticFiles: []string{diagnosticPath},
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "print", result, runErr); err != nil {
@@ -82,7 +85,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) erro
 	if err != nil {
 		return inv.finish(err)
 	}
-	_, err = writeAcceptedOutput(provider, req.OutputPath, body)
+	_, err = r.Config.writeOutput(provider, req.OutputPath, body)
 	return inv.finish(err)
 }
 

@@ -21,7 +21,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	root := repoRoot(t)
 	compiler := jsonschema.NewCompiler()
 	runSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "run-manifest.v1.schema.json"))
-	attemptSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "provider-attempt-manifest.v1.schema.json"))
+	attemptSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "provider-attempt-manifest.v2.schema.json"))
 
 	runRaw, err := json.Marshal(prepare.Manifest{
 		SchemaVersion:     "run-manifest.v1",
@@ -172,7 +172,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 			t.Fatalf("valid relative path %q: %v", path, err)
 		}
 	}
-	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v5.schema.json"))
+	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v6.schema.json"))
 	reviewRaw, err := json.Marshal(normalize.Review{
 		OverallMarkdown: "Looks good.",
 		Event:           normalize.EventApprove,

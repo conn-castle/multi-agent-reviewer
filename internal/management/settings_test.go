@@ -5,11 +5,81 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
+
+func TestAntigravityVariantEditingDerivesEffortAndPreservesOtherModels(t *testing.T) {
+	for _, tc := range []struct{ model, effort, wantModel, wantEffort string }{
+		{"Gemini 3.8 Flash (High)", "low", "gemini-3.8-flash-high", "high"},
+		{"Gemini 3.8 Flash (Medium)", "", "gemini-3.8-flash-medium", "medium"},
+		{"gemini-3.8-flash-low", "forged", "gemini-3.8-flash-low", "low"},
+		{"Gemini 3.1 Pro (High)", "low", "gemini-3.1-pro-high", "high"},
+		{"claude-opus-4-6-thinking", "medium", "claude-opus-4-6-thinking", "medium"},
+	} {
+		for _, repo := range []string{"", "42"} {
+			t.Run(tc.model+"/"+repo, func(t *testing.T) {
+				f := newFixture(t)
+				store := &settingsMemory{doc: reviewsettings.Empty()}
+				f.h.Settings = store
+				f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+					return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+				}
+				cookie := f.login(t)
+				page := f.request("GET", "/settings?repository="+repo, nil, cookie)
+				if !strings.Contains(page.Body.String(), `value="Gemini 3.8 Flash (Low)"`) || !strings.Contains(page.Body.String(), `id="antigravity_effort_field" hidden`) {
+					t.Fatal("fixed variant not shown as one friendly selection")
+				}
+				form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {repo}}
+				for p, v := range store.doc.Defaults.Reviewers {
+					form.Set(p+"_model", v.Model)
+					form.Set(p+"_reasoning", v.Reasoning)
+					form.Set(p+"_enabled", "on")
+					if repo != "" {
+						form.Set(p+"_inherit", "on")
+					}
+				}
+				form.Set("synthesis_model", "gpt-5.6-luna")
+				form.Set("synthesis_reasoning", "low")
+				if repo != "" {
+					form.Set("synthesis_inherit", "on")
+				}
+				form.Del("antigravity_inherit")
+				form.Set("antigravity_model", tc.model)
+				form.Set("antigravity_reasoning", tc.effort)
+				response := f.request("POST", "/settings", form, cookie)
+				if response.Code != 303 {
+					t.Fatal(response.Code, response.Body.String())
+				}
+				id, _ := strconv.ParseInt(repo, 10, 64)
+				if id == 0 {
+					id = 42
+				}
+				snapshot, err := store.doc.Resolve(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := snapshot.Settings.Reviewers["antigravity"]
+				if got.Model != tc.wantModel || got.Reasoning != tc.wantEffort {
+					t.Fatalf("stored %+v", got)
+				}
+				if repo != "" && store.doc.Defaults.Reviewers["antigravity"].Model != "gemini-3.8-flash-low" {
+					t.Fatal("override changed defaults")
+				}
+				if snapshot.Settings.Reviewers["codex"] != reviewsettings.Defaults().Reviewers["codex"] {
+					t.Fatal("unrelated provider changed")
+				}
+				page = f.request("GET", "/settings?repository="+repo, nil, cookie)
+				if tc.wantModel == "claude-opus-4-6-thinking" && strings.Contains(page.Body.String(), `id="antigravity_effort_field" hidden`) {
+					t.Fatal("independent effort hidden")
+				}
+			})
+		}
+	}
+}
 
 type settingsMemory struct {
 	doc   reviewsettings.Document

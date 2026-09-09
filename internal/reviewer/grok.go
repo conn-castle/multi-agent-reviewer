@@ -1,7 +1,9 @@
 package reviewer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 )
@@ -25,6 +27,7 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		return err
 	}
 	runtime := inv.projectedRuntime
+	diagnosticPath := filepath.Join(runtime.Work, "native-debug.log")
 	// Grok's internal Linux sandbox requires namespace privileges intentionally
 	// absent from the provider container. The hardened container is the sandbox:
 	// it has a read-only root, dropped capabilities, explicit mounts, and a
@@ -32,8 +35,9 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	spec := ProcessSpec{
 		Path: binary,
 		Args: []string{
+			"--debug-file", diagnosticPath,
 			"--single", reviewInstruction(req),
-			"--output-format", "json",
+			"--output-format", "streaming-json",
 			"--model", req.Model,
 			"--reasoning-effort", req.Reasoning,
 			"--permission-mode", "bypassPermissions",
@@ -48,20 +52,56 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			{Name: "GROK_DISABLE_AUTOUPDATER", Value: "true"},
 			{Name: "GROK_MEMORY", Value: "0"},
 		}, gitSafeEnv(req.CheckoutPath)...),
-		Credential: r.Credential,
+		Credential:      r.Credential,
+		DiagnosticFiles: []string{diagnosticPath},
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "single", result, runErr); err != nil {
 		result.zero()
 		return inv.finish(err)
 	}
-	body, err := extractGrokResult(result.Stdout)
+	body, err := extractGrokStream(result.Stdout)
 	result.zero()
 	if err != nil {
 		return inv.finish(err)
 	}
-	_, err = writeAcceptedOutput(provider, req.OutputPath, body)
+	_, err = r.Config.writeOutput(provider, req.OutputPath, body)
 	return inv.finish(err)
+}
+
+func extractGrokStream(stdout []byte) ([]byte, error) {
+	var final []byte
+	var text strings.Builder
+	for _, line := range bytes.Split(stdout, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var event map[string]json.RawMessage
+		if json.Unmarshal(line, &event) != nil {
+			return nil, classified(Grok, "extract", InvalidOutput, "invalid native stream event")
+		}
+		if len(event["stopReason"]) > 0 {
+			if final != nil {
+				return nil, classified(Grok, "extract", InvalidOutput, "multiple native terminal events")
+			}
+			final = line
+		}
+		if jsonRawString(event["type"]) == "text" {
+			text.WriteString(jsonRawString(event["data"]))
+		}
+	}
+	if final == nil {
+		return nil, classified(Grok, "extract", InvalidOutput, "native terminal event missing; consult execution evidence")
+	}
+	var payload map[string]any
+	if json.Unmarshal(final, &payload) != nil {
+		return nil, classified(Grok, "extract", InvalidOutput, "invalid native terminal event")
+	}
+	if jsonString(payload["text"]) == "" {
+		payload["text"] = text.String()
+	}
+	raw, _ := json.Marshal(payload)
+	return extractGrokResult(raw)
 }
 
 func extractGrokResult(stdout []byte) ([]byte, error) {

@@ -96,6 +96,9 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 	}
 	var classified *reviewer.Error
 	if errors.As(runErr, &classified) {
+		if class == reviewer.CredentialDetected && classified.DiscardedSHA256 != "" {
+			manifest.DiscardedNativeOutput = &DiscardedObject{SHA256: classified.DiscardedSHA256, Reason: string(class)}
+		}
 		manifest.NativeExitCode = classified.ExitCode
 		manifest.NativeSignal = classified.Signal
 	}

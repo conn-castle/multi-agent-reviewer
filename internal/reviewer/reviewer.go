@@ -51,13 +51,28 @@ type Config struct {
 	ClaudeOAuthToken string
 	// Credential, when set, is the unprivileged identity for the native child.
 	Credential *syscall.Credential
+	Evidence   *EvidenceConfig
 }
 
 func (c Config) runner() Runner {
+	if c.Evidence != nil {
+		return evidenceRunner{cfg: c}
+	}
 	if c.Runner != nil {
 		return c.Runner
 	}
 	return NativeRunner{}
+}
+
+type evidenceRunner struct{ cfg Config }
+
+func (r evidenceRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+	spec.Evidence = r.cfg.Evidence
+	base := r.cfg.Runner
+	if base == nil {
+		base = NativeRunner{}
+	}
+	return base.Run(ctx, spec)
 }
 
 // ProcessRunner returns the configured process runner, defaulting to NativeRunner.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -302,6 +303,9 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	outputDir := filepath.Join(base, "output")
 	attempt := ProviderAttempt{Provider: provider, AttemptID: attemptID}
 	selection := containerrun.Defaults[provider]
+	if prepared.Manifest.Settings != nil {
+		selection = prepared.Manifest.Settings.Settings.Reviewers[provider].Selection
+	}
 	manifest := stage.NewProviderManifest(agg.RunID, provider, attemptID, selection.Model, selection.Reasoning, prepared.ManifestSHA256, prepared.ManifestSize, started)
 
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
@@ -353,7 +357,18 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		job.SecretFile = secret
 	}
 
+	prefix, err := artifacts.AttemptPrefix(agg.RunID, provider, attemptID)
+	if err != nil {
+		return failedAttempt(provider, attemptID, started, env.Now(), reviewer.InvalidRequest, "invalid attempt identity")
+	}
+	finishEvidence := stage.MirrorEvidence(env.Store, opts.Bucket, prefix+"/evidence/native", filepath.Join(outputDir, "evidence"))
 	_, runErr := env.RunContainer(ctx, job)
+	manifest.ExecutionEvidence = reviewer.LocalEvidenceReference(filepath.Join(outputDir, "evidence"), strings.TrimPrefix(prefix, artifacts.RunPrefix(agg.RunID)+"/")+"/evidence/native/index.json")
+	if evidenceErr := finishEvidence(); evidenceErr != nil {
+		manifest.ExecutionEvidence.Complete = false
+		manifest.ExecutionEvidence.Gap = "local evidence mirror failed"
+		runErr = errors.Join(runErr, reviewerClass(provider, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+	}
 	outputPath := filepath.Join(outputDir, "native-output")
 	inspected, inspectErr := reviewer.InspectNativeFile(provider, outputPath)
 	if runErr != nil {

@@ -65,7 +65,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 		return reviewer.CombineRunAuthCheck(err, checkAuth())
 	}
 	result.Zero()
-	return reviewer.CombineRunAuthCheck(copyRawOutput(lastMessage, req.OutputPath), checkAuth())
+	return reviewer.CombineRunAuthCheck(copyRawOutput(lastMessage, req.OutputPath, n.Config.CheckOutput), checkAuth())
 }
 
 func (n CodexNormalizer) runner() reviewer.Runner {
@@ -110,7 +110,7 @@ func readBoundedFile(path string, limit int, label string) ([]byte, error) {
 	return body, nil
 }
 
-func copyRawOutput(src, dest string) error {
+func copyRawOutput(src, dest string, checks ...func([]byte) error) error {
 	file, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -135,6 +135,12 @@ func copyRawOutput(src, dest string) error {
 	if err != nil || int64(n) != info.Size() {
 		zero(body)
 		return classified(reviewer.InvalidOutput, "output", "normalized output could not be read")
+	}
+	for _, check := range checks {
+		if err := check(body); err != nil {
+			zero(body)
+			return err
+		}
 	}
 	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {

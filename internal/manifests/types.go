@@ -1,8 +1,10 @@
 package manifests
 
+import "github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+
 const (
-	ProviderAttemptSchema          = "provider-attempt-manifest.v1"
-	NormalizationAttemptSchema     = "normalization-attempt-manifest.v5"
+	ProviderAttemptSchema          = "provider-attempt-manifest.v2"
+	NormalizationAttemptSchema     = "normalization-attempt-manifest.v6"
 	RunManifestSchema              = "run-manifest.v1"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
@@ -10,24 +12,25 @@ const (
 
 // ProviderAttempt is the provider-attempt completion marker.
 type ProviderAttempt struct {
-	SchemaVersion         string           `json:"schema_version"`
-	RunID                 string           `json:"run_id"`
-	ProviderAttemptID     string           `json:"provider_attempt_id"`
-	Provider              string           `json:"provider"`
-	Input                 InputIdentity    `json:"input"`
-	Model                 string           `json:"model"`
-	Reasoning             string           `json:"reasoning"`
-	Outcome               string           `json:"outcome"`
-	Classification        string           `json:"classification"`
-	StartedAt             string           `json:"started_at"`
-	CompletedAt           string           `json:"completed_at"`
-	ElapsedMS             int64            `json:"elapsed_ms"`
-	NativeExitCode        *int             `json:"native_exit_code,omitempty"`
-	NativeSignal          string           `json:"native_signal,omitempty"`
-	ContainerExitCode     *int             `json:"container_exit_code,omitempty"`
-	CheckoutIntegrity     string           `json:"checkout_integrity,omitempty"`
-	NativeOutput          *RetainedObject  `json:"native_output,omitempty"`
-	DiscardedNativeOutput *DiscardedObject `json:"discarded_native_output,omitempty"`
+	ExecutionEvidence     *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
+	SchemaVersion         string                      `json:"schema_version"`
+	RunID                 string                      `json:"run_id"`
+	ProviderAttemptID     string                      `json:"provider_attempt_id"`
+	Provider              string                      `json:"provider"`
+	Input                 InputIdentity               `json:"input"`
+	Model                 string                      `json:"model"`
+	Reasoning             string                      `json:"reasoning"`
+	Outcome               string                      `json:"outcome"`
+	Classification        string                      `json:"classification"`
+	StartedAt             string                      `json:"started_at"`
+	CompletedAt           string                      `json:"completed_at"`
+	ElapsedMS             int64                       `json:"elapsed_ms"`
+	NativeExitCode        *int                        `json:"native_exit_code,omitempty"`
+	NativeSignal          string                      `json:"native_signal,omitempty"`
+	ContainerExitCode     *int                        `json:"container_exit_code,omitempty"`
+	CheckoutIntegrity     string                      `json:"checkout_integrity,omitempty"`
+	NativeOutput          *RetainedObject             `json:"native_output,omitempty"`
+	DiscardedNativeOutput *DiscardedObject            `json:"discarded_native_output,omitempty"`
 }
 
 // InputIdentity binds the attempt to the exact run manifest consumed from S3.

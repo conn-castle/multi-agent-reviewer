@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
@@ -38,7 +39,8 @@ func main() {
 	objects, parameters := s3.NewFromConfig(cfg), ssm.NewFromConfig(cfg)
 	bucket := os.Getenv("MAR_BUCKET")
 	reporter := reviewstatus.Reporter{
-		SFN: sfn.NewFromConfig(cfg), ExecutionPrefix: os.Getenv("MAR_EXECUTION_PREFIX"), Bucket: bucket,
+		Evidence: &artifacts.S3{Client: objects},
+		SFN:      sfn.NewFromConfig(cfg), ExecutionPrefix: os.Getenv("MAR_EXECUTION_PREFIX"), Bucket: bucket,
 		Read: func(ctx context.Context, key string) ([]byte, error) {
 			out, err := objects.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 			if err != nil {

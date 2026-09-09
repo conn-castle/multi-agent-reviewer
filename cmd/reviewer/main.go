@@ -286,7 +286,13 @@ func runReview(args []string) int {
 		Model:        *model,
 		Reasoning:    *reasoning,
 	}
-	adapter, err := reviewer.Lookup(*provider, reviewer.Config{})
+	cfg := reviewer.Config{}
+	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, Operation: "review"})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	adapter, err := reviewer.Lookup(*provider, cfg)
 	statusPath := statusPathFor(*output)
 	if err != nil {
 		writeStatus(statusPath, "review", err)
@@ -331,7 +337,11 @@ func runNormalize(args []string) int {
 		Operation:  normalize.Operation(*operation),
 	}
 	statusPath := statusPathFor(*output)
-	err := normalize.NewCodex(reviewer.Config{}).Normalize(ctx, req)
+	cfg := reviewer.Config{}
+	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: reviewer.Codex, Model: *model, Reasoning: *reasoning, Operation: *operation})
+	if err == nil {
+		err = normalize.NewCodex(cfg).Normalize(ctx, req)
+	}
 	writeStatus(statusPath, "normalize", err)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -355,6 +365,7 @@ func writeStatus(path, phase string, err error) {
 	if err != nil {
 		var classified *reviewer.Error
 		if errors.As(err, &classified) {
+			status.DiscardedSHA256 = classified.DiscardedSHA256
 			status.Phase = classified.Phase
 			status.Message = classified.Message
 			status.ExitCode = classified.ExitCode
@@ -372,11 +383,12 @@ func writeStatus(path, phase string, err error) {
 }
 
 type reviewStatus struct {
-	Classification reviewer.Classification `json:"classification"`
-	Phase          string                  `json:"phase,omitempty"`
-	Message        string                  `json:"message,omitempty"`
-	ExitCode       *int                    `json:"exit_code,omitempty"`
-	Signal         string                  `json:"signal,omitempty"`
+	DiscardedSHA256 string                  `json:"discarded_sha256,omitempty"`
+	Classification  reviewer.Classification `json:"classification"`
+	Phase           string                  `json:"phase,omitempty"`
+	Message         string                  `json:"message,omitempty"`
+	ExitCode        *int                    `json:"exit_code,omitempty"`
+	Signal          string                  `json:"signal,omitempty"`
 }
 
 func runCloudStage(args []string) int {

@@ -195,118 +195,64 @@ later normalization stage.
 
 ### Normalizer
 
-The normalizer synthesizes one canonical GitHub review from every committed
-provider outcome. It waits until the provider Map finishes, then consumes
-successful native bodies plus explicit failed-attempt metadata. It does not
-invent an additional findings schema. Fine-grained source attribution and
-intentional deduplication remain backlog work; source labels are preserved in
-the composed model input and the retained raw history.
+Native reviewers keep their vendor-owned behavior and prose. MAR never asks
+them to emit its findings schema. Structured extraction happens afterward.
 
-The normalizer must preserve the relationship between the synthesized review
-and every provider attempt. In Milestone 1, traceability is at the artifact
-level: the immutable native outputs, composed model input, and normalized
-output are linked through their manifests. Per-comment source spans are not
-part of the initial schema. Raw and normalized artifacts remain separate.
+The shared hosted/local pipeline extracts each available source independently
+(with at most two concurrent calls in isolated native runtimes), then makes one
+duplicate-selection and verdict call. The existing Synthesis model/effort
+settings control these calls. Extraction does not repeatedly receive the diff.
 
-The published model-produced contract is deliberately small:
+Extraction returns exact source segments. The host reconstructs findings from
+the retained source, assigns IDs, records provider/model/attempt and byte spans,
+and rejects rewrites, uncovered bytes, or uncertain segmentation. Non-finding
+segments need explicit reasons. Extraction keeps each complete native comment
+together, including supporting examples and suggested fixes. Byte coverage is not proof of semantic
+completeness: the model can still misclassify prose, so all decisions and source
+text remain inspectable.
 
-- one Markdown body for the overall review and PR-wide feedback;
-- one review event: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`; and
-- zero or more inline comments, each with Markdown body, file path, line, and
-  diff side, only for lines that appear in a supplied diff hunk.
+The combining model returns a complete disjoint partition of finding IDs,
+one original representative per group, a selection rationale, and the overall
+`APPROVE`, `REQUEST_CHANGES`, or `COMMENT` judgment. It cannot provide
+replacement finding wording or dismiss findings. Ambiguous overlaps stay
+separate. The host validates every ID before accepting the result. Approval
+does not remove optional findings.
 
-Normalizer instructions classify the synthesized review as `REQUEST_CHANGES` if
-any available review identifies a substantive correction required before merge.
-`APPROVE` is used when remaining items are only nits, style preferences,
-questions, or optional suggestions. `COMMENT` is reserved for combined evidence
-that cannot support a responsible decision.
+Rendering preserves the representative's original comment, labels the primary
+provider/model, and lists other providers that found the same issue. General
+comments receive the same attribution. The immutable reviewed diff determines
+postable locations. A unique exact quoted code line or quoted function call
+can establish a correction on the same file/side; the original location and
+a visible correction note remain. Unverified or unchanged locations stay
+general with a placement explanation. Known container checkout prefixes
+(`/work/checkout/` and `/checkout/`) are removed only for verified location
+lookup; original metadata remains in the inventory. Invalid location metadata
+does not discard an otherwise valid source comment. No per-outside-finding model calls occur.
 
-Trusted hosts run one shared pipeline for local Docker and hosted Codex
-execution. Native children remain single-call adapters. The host parses the
-verified git diff with an established parser and treats a malformed or
-unavailable diff as a verification failure, not as outside-diff evidence. Diff
-membership is sufficient: the pipeline does not read file contents or claim to
-distinguish absent files from existing non-inline locations. Binary, mode-only,
-and no-hunk changes contribute no commentable lines. Renames use GitHub's
-changed path. LEFT membership is deletion lines only; RIGHT membership is
-additions and context.
+One GitHub review contains the complete result. MAR's conservative limits
+(65,535 UTF-8 bytes for the overall body, independently for each inline body,
+and 100 inline comments) are local guardrails, not claimed GitHub API limits.
+Overflow fails explicitly with retained evidence; there is no truncation or
+continuation publisher.
 
-Initial synthesis produces a draft of general feedback and line-specific
-findings. Code keeps findings whose locations appear in a supplied hunk. Each
-non-inline finding, including a well-formed location that does not exist, receives
-exactly one closed outcome from a separate normalizer call:
+The published JSON stays `normalized-review.v3`. New attempts use
+`normalization-attempt-manifest.v6` and `normalization-instruction.v6`;
+the released v5 attempt/instruction pair remains readable without rewriting
+old artifacts or fabricating missing telemetry. The new pipeline has no draft,
+disposition, or reconciliation step. Legacy schemas are retained for history.
 
-- reference an existing valid inline finding and append any distinct useful
-  information; leave its body unchanged when it already covers the issue;
-- drop the finding from publication; or
-- add it to the general block of the overall review body.
+Exact safe inputs, instructions, schemas, outputs, call timings, source
+provenance, and grouping decisions are retained in the call log. Native
+execution streams are captured separately while each process runs; see
+[review evidence](review-evidence.md) for security, completeness, and timing
+boundaries and the [instruction inventory](agent-instructions.md).
 
-There is no fourth outcome for inventing or independently re-anchoring a
-location. References cannot target other unresolved findings. An empty valid
-inline set makes `reference` invalid. After every outcome is applied, a
-required reconciliation call may update only the summary and event. Code
-retains inline comments and explicitly general-routed content so
-reconciliation cannot erase them. The reconciliation response contains the
-summary only; code appends the separately retained general additions.
-Dropping a finding does not by itself turn
-`REQUEST_CHANGES` into `APPROVE`.
-
-The normalizer host applies the same credential-detection rule as the provider
-host at every new model-output boundary. A detected credential makes the
-normalization attempt terminally failed; that body is never persisted,
-previewed, or published. Safe draft output and an ordered log of each call's
-safe input/output, exact instruction and schema, decision, and rationale are
-retained and linked from the attempt manifest on success or failure. Partial
-progress is committed on deadline or failure; a hard kill may still prevent
-committing the manifest.
-The call log is bounded at 32 MiB. Before starting another model call, the host
-reserves room for its bounded response and decision metadata, including JSON
-encoding expansion. Insufficient room fails before invoking that call, keeping
-all previously completed safe responses.
-The finalizer verifies artifact integrity and the stored JSON contract before
-publication. It publishes the resolved inline/general review; it does not make
-disposition judgments. Milestone 1 discards credential-rejected bodies instead
-of redacting or quarantining them.
-
-This published contract is `normalized-review.v3` with draft instruction
-`normalization-instruction.v5` and attempt manifest
-`normalization-attempt-manifest.v5`. Immutable artifacts produced under
-previous schemas remain as written. Replaying them requires the matching old
-binary; the current finalizer does not rewrite or accept old normalized
-output.
-
-#### Normalizer execution boundary
-
-Normalization runs outside the provider runners. A normalizer needs the labeled
-composed model input, mechanical diff metadata, and the output schema. It does
-not need the repository checkout, provider runner's credentials and tools, or
-GitHub write authority. Each native body is bounded at 1 MiB, the reviewed
-diff at 8 MiB, and the complete composed model input at 13 MiB. Exceeding a
-bound fails explicitly.
-
-Keeping normalization out of the provider runners also avoids giving every
-provider environment the chosen normalizer's runtime and credentials. It keeps
-the shared output contract in one place and allows normalization to be retried
-without repeating a successful native review.
-
-Milestone 1 uses Codex as the normalizer because it is the lower-cost available
-subscription choice. The Codex adapter runs non-interactively with its native
-output-schema mechanism, no repository checkout, and the smallest execution
-permissions needed to read its input and write its result.
-
-The normalizer host retains a tiny provider-neutral boundary: one request with
-composed input, schema, and output paths plus model, reasoning, and operation
-selection. `InstructionFor` and `SchemaFileFor` choose the draft, disposition,
-or reconcile instruction and schema. Each native call writes one result; the
-trusted host retains the safe draft, the ordered call log, and the final
-output on the attempt. Codex is the only Milestone 1 implementation. Adding
-Claude, Antigravity, or Grok later requires another adapter behind that
-boundary, not changes to orchestration or artifact contracts. Model catalogs,
-authentication management, health checks, and other
-provider capabilities do not belong on this interface. If every selected
-provider has a committed failed manifest, normalization skips Codex and does
-not create a normalization attempt. If any selected provider completion
-manifest is missing, normalization exits nonzero without committing an attempt.
+The Codex normalizer has no reviewed checkout, other-provider credentials,
+database secret, or GitHub write authority. Native source bodies are bounded
+at 1 MiB, the diff at 8 MiB, the encoded aggregate input at 13 MiB, and the
+retained call log at 32 MiB. Exceeding a limit fails explicitly. If every
+provider fails, normalization is skipped; a missing completion manifest is
+an explicit handoff failure.
 
 ### Finalizer and publisher
 

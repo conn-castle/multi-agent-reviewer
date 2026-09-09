@@ -59,7 +59,7 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 		OutputPath: output,
 		Model:      "gpt-5.6-luna",
 		Reasoning:  "low",
-		Operation:  OpDraft,
+		Operation:  OpExtract,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -79,16 +79,13 @@ func TestCodexNormalizeCommandUsesSchemaAndNoRepository(t *testing.T) {
 	if !strings.Contains(args, "--output-schema\n"+schema) {
 		t.Fatalf("missing output schema: %s", args)
 	}
-	if !strings.Contains(args, "LEFT") && !strings.Contains(string(runner.spec.Stdin), "LEFT") {
-		t.Fatal("missing LEFT/RIGHT guidance")
-	}
-	if !bytes.HasPrefix(runner.spec.Stdin, []byte(Instruction)) {
+	if !bytes.HasPrefix(runner.spec.Stdin, []byte(extractionInstruction)) {
 		t.Fatal("Codex prompt did not use the retained instruction bytes")
 	}
 	if !strings.Contains(string(runner.spec.Stdin), "native review body") {
 		t.Fatal("native review was not provided on stdin")
 	}
-	if !strings.Contains(string(runner.spec.Stdin), "### Codex") {
+	if !strings.Contains(string(runner.spec.Stdin), "codex") {
 		t.Fatal("provider source label was not provided on stdin")
 	}
 	if !strings.Contains(string(runner.spec.Stdin), "diff --git") {
@@ -123,7 +120,7 @@ func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
 		OutputPath: filepath.Join(root, "out.json"),
 		Model:      "gpt-5.6-luna",
 		Reasoning:  "low",
-		Operation:  OpDraft,
+		Operation:  OpExtract,
 	}
 	auth := filepath.Join(root, "auth")
 	if err := os.Mkdir(auth, 0o700); err != nil {
@@ -167,7 +164,7 @@ func TestNormalizeStartsFreshOnSequentialInvocations(t *testing.T) {
 		OutputPath: filepath.Join(root, "out.json"),
 		Model:      "gpt-5.6-luna",
 		Reasoning:  "low",
-		Operation:  OpDraft,
+		Operation:  OpExtract,
 	}
 	first := &recordingNormalizeRunner{body: []byte(`{"overall_markdown":"ok","event":"APPROVE","inline_comments":[]}`), writeHistory: true}
 	cfg := reviewer.Config{Binary: "/bin/true", AuthSource: auth, Runtime: runtime, Runner: first}

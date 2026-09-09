@@ -84,8 +84,22 @@ func DecodeNormalizationAttempt(data []byte) (NormalizationAttempt, error) {
 }
 
 func validateProviderAttempt(m ProviderAttempt) error {
-	if m.SchemaVersion != ProviderAttemptSchema {
+	if m.SchemaVersion != ProviderAttemptSchema && m.SchemaVersion != "provider-attempt-manifest.v1" {
 		return fmt.Errorf("provider attempt schema is invalid")
+	}
+	if e := m.ExecutionEvidence; e != nil {
+		if m.SchemaVersion == "provider-attempt-manifest.v1" || e.Path != strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "manifest.json")+"evidence/native/index.json" {
+			return fmt.Errorf("provider evidence identity is invalid")
+		}
+		if e.SizeBytes < 0 || (e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1)) {
+			return fmt.Errorf("provider evidence digest is invalid")
+		}
+		if e.Complete && (e.SHA256 == "" || e.Gap != "") {
+			return fmt.Errorf("provider evidence completeness is invalid")
+		}
+		if !e.Complete && e.Gap == "" {
+			return fmt.Errorf("provider evidence gap is missing")
+		}
 	}
 	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) {
 		return fmt.Errorf("provider attempt identity is invalid")
@@ -134,8 +148,17 @@ func validateProviderAttempt(m ProviderAttempt) error {
 }
 
 func validateNormalizationAttempt(m NormalizationAttempt) error {
-	if m.SchemaVersion != NormalizationAttemptSchema {
+	if m.SchemaVersion != NormalizationAttemptSchema && m.SchemaVersion != "normalization-attempt-manifest.v5" {
 		return fmt.Errorf("normalization attempt schema is invalid")
+	}
+	if m.Instruction != nil {
+		want := normalize.InstructionVersion
+		if m.SchemaVersion == "normalization-attempt-manifest.v5" {
+			want = "normalization-instruction.v5"
+		}
+		if m.Instruction.Version != want {
+			return fmt.Errorf("normalization instruction version does not match attempt schema")
+		}
 	}
 	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.NormalizationAttemptID) {
 		return fmt.Errorf("normalization attempt identity is invalid")
@@ -150,7 +173,7 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		return err
 	}
 	if m.Outcome == "success" {
-		if m.Input == nil || m.NormalizedOutput == nil || m.ModelInput == nil || m.DraftOutput == nil || m.CallLog == nil || m.DiscardedNormalizedOutput != nil {
+		if m.Input == nil || m.NormalizedOutput == nil || m.ModelInput == nil || (m.DraftOutput == nil && m.SchemaVersion == "normalization-attempt-manifest.v5") || m.CallLog == nil || m.DiscardedNormalizedOutput != nil {
 			return fmt.Errorf("successful normalization attempt is missing output")
 		}
 		if m.RawModelOutputSHA256 == "" {
@@ -159,8 +182,10 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		if err := validateRetained(m.NormalizedOutput, "normalized-output"); err != nil {
 			return err
 		}
-		if err := validateRetained(m.DraftOutput, "draft-output"); err != nil {
-			return err
+		if m.DraftOutput != nil {
+			if err := validateRetained(m.DraftOutput, "draft-output"); err != nil {
+				return err
+			}
 		}
 		if err := validateRetained(m.CallLog, "call-log"); err != nil {
 			return err
@@ -280,7 +305,8 @@ func validateRetained(obj *RetainedObject, path string) error {
 }
 
 func validateVersioned(obj *VersionedObject, path, version string) error {
-	if obj == nil || obj.Path != path || obj.Version != version || obj.SizeBytes < 1 || !artifacts.ValidSHA256(obj.SHA256) {
+	legacy := obj != nil && path == "instruction" && version == normalize.InstructionVersion && obj.Version == "normalization-instruction.v5"
+	if obj == nil || obj.Path != path || (!legacy && obj.Version != version) || obj.SizeBytes < 1 || !artifacts.ValidSHA256(obj.SHA256) {
 		return fmt.Errorf("normalization %s identity is invalid", path)
 	}
 	return nil

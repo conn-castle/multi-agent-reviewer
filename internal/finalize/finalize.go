@@ -8,6 +8,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // DefaultTimeout bounds one finalization attempt, including S3 verification,
@@ -59,7 +60,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	if !publicationReserveOK() {
 		return Result{}, fail("render", "publication marker reserve is insufficient")
 	}
+	phase := telemetry.Start(ctx, "verify_artifacts")
 	verified, err := verify(ctx, req, deps.Store)
+	phase(err)
 	if err != nil {
 		return Result{}, err
 	}
@@ -82,7 +85,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 			return Result{}, err
 		}
 		result.Rendered = &rendered
+		phase = telemetry.Start(ctx, "database_publication_lookup")
 		existing, err := deps.DB.ExistingPublication(ctx, req.RunID)
+		phase(err)
 		if err != nil {
 			return Result{}, err
 		}
@@ -93,7 +98,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 			publication = existing
 			result.Reused = true
 		} else {
+			phase = telemetry.Start(ctx, "github_marker_lookup")
 			found, err := deps.Publisher.FindMarker(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, MarkerLine(req.RunID))
+			phase(err)
 			if err != nil {
 				return Result{}, err
 			}
@@ -104,7 +111,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 				publication = found
 				result.Reused = true
 			} else {
+				phase = telemetry.Start(ctx, "github_publication")
 				created, err := deps.Publisher.Create(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, rendered)
+				phase(err)
 				if err != nil {
 					return Result{}, err
 				}
@@ -126,7 +135,10 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := deps.DB.Record(ctx, rec); err != nil {
+	phase = telemetry.Start(ctx, "database_history_write")
+	err = deps.DB.Record(ctx, rec)
+	phase(err)
+	if err != nil {
 		return Result{}, fail("database", err.Error())
 	}
 	return result, nil

@@ -1,6 +1,7 @@
 package reviewer
 
 import (
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,11 @@ import (
 )
 
 func validateRequest(provider string, req ReviewRequest) error {
+	if provider == Antigravity {
+		if err := (reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning}).ValidateForProvider(provider); err != nil {
+			return classified(provider, "settings", InvalidRequest, err.Error())
+		}
+	}
 	switch {
 	case req.CheckoutPath == "":
 		return classified(provider, "request", InvalidRequest, "checkout path is required")
@@ -95,7 +101,7 @@ func validCommitID(value string) bool {
 func reviewInstruction(req ReviewRequest) string {
 	return "Review git range " + req.BaseCommit + "..." + req.HeadCommit +
 		" in this repository. Read the pull-request context at " + req.ContextPath +
-		". Use the repository and that context only. Make no file changes and do not publish a review. Return concrete review findings."
+		". Use the repository and that context only. Make no file changes and do not publish a review."
 }
 
 func extraReadDirs(contextPath string) []string {

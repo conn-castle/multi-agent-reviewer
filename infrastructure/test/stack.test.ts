@@ -701,8 +701,17 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
   expect(policies).toContain("states:GetExecutionHistory");
   expect(policies).toContain("/manifest.json");
   expect(policies).toContain("/head.json");
+  const reportingWrites = Object.entries(
+    template.findResources("AWS::IAM::Policy"),
+  )
+    .filter(([id]) => id.startsWith("ReviewStatus"))
+    .flatMap(([, resource]) => resource.Properties.PolicyDocument.Statement)
+    .filter((statement) => actionsOf(statement).includes("s3:PutObject"));
+  expect(reportingWrites).toHaveLength(1);
+  expect(JSON.stringify(reportingWrites[0].Resource)).toContain(
+    "runs/*/status/*",
+  );
   for (const forbidden of [
-    "s3:PutObject",
     "native-output",
     "normalized-output",
     "ecs:",
@@ -943,7 +952,9 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(secretNames).toEqual([]);
     }
     if (isFixtureFinalize) {
-      expect(puts).toBe("");
+      expect(puts).toContain("runs/*/finalization/timing/*");
+      expect(puts).not.toContain("providers/");
+      expect(puts).not.toContain("normalization/");
       expect(reads).toContain("runs/");
       expect(secretNames).toEqual(["MAR_DATABASE_SECRET"]);
     }

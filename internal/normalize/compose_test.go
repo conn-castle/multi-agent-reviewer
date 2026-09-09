@@ -2,6 +2,7 @@ package normalize
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -17,18 +18,21 @@ func TestComposeModelInputLabelsProvidersAndUnavailableReviews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(got)
-	if !strings.Contains(text, "### Codex") || !strings.Contains(text, "codex native") {
-		t.Fatalf("missing available review: %s", text)
+	var payload struct {
+		Sources []ProviderSource `json:"sources"`
+		Diff    string           `json:"diff"`
 	}
-	if !strings.Contains(text, "### Claude") || !strings.Contains(text, "Classification: native_failed") {
-		t.Fatalf("missing unavailable review: %s", text)
+	if err := json.Unmarshal(got, &payload); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(text, "No native review body is available.") {
-		t.Fatal("unavailable review omitted the terminal classification statement")
+	if len(payload.Sources) != 2 || payload.Sources[0].Provider != "codex" || string(payload.Sources[0].Body) != "codex native\n" {
+		t.Fatal("available source lost")
 	}
-	if !bytes.Contains(got, diff) {
-		t.Fatal("reviewed diff was omitted")
+	if payload.Sources[1].Provider != "claude" || payload.Sources[1].Classification != "native_failed" || len(payload.Sources[1].Body) != 0 {
+		t.Fatal("unavailable provider lost")
+	}
+	if payload.Diff != string(diff) {
+		t.Fatal("reviewed diff changed")
 	}
 }
 

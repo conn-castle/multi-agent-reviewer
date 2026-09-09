@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,15 +14,51 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 const runID = "testrun000000001"
 const normID = "testnorm00000001"
 const executionARN = "arn:aws:states:us-east-1:123456789012:execution:review:test"
+
+type evidenceStore struct {
+	artifacts.Store
+	objects map[string][]byte
+	fail    bool
+}
+
+func (s *evidenceStore) PutImmutable(_ context.Context, _, key string, r io.Reader, _ int64, _, _ string) error {
+	if s.fail {
+		return errors.New("backend secret payload")
+	}
+	b, err := io.ReadAll(r)
+	s.objects[key] = b
+	return err
+}
+func TestReporterRetainsOnlySafeControlAndCheckTiming(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	s := &evidenceStore{objects: map[string][]byte{}}
+	h.r.Evidence = s
+	h.execution.history = []types.HistoryEvent{{Id: 1, Type: types.HistoryEventTypeExecutionStarted, ExecutionStartedEventDetails: &types.ExecutionStartedEventDetails{Input: aws.String("secret input")}}}
+	h.report(t)
+	var all strings.Builder
+	for _, b := range s.objects {
+		all.Write(b)
+	}
+	if strings.Contains(all.String(), "secret input") || !strings.Contains(all.String(), "workflow-timing.v1") || !strings.Contains(all.String(), "github_check_update") {
+		t.Fatal("unsafe or absent retained telemetry")
+	}
+	s.fail = true
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unsafe or missing retention error: %v", err)
+	}
+}
 
 type executionStub struct {
 	description sfn.DescribeExecutionOutput
@@ -171,6 +208,35 @@ func (h *harness) report(t *testing.T) Check {
 		t.Fatalf("check details must link to reviewed PR: %q", h.checks[0].DetailsURL)
 	}
 	return h.checks[0]
+}
+
+func TestIncompleteEvidenceNoteFollowsProviderStatus(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "success")
+	h.provider(1, "success")
+	p := h.input.Providers[0]
+	path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
+	var m manifests.ProviderAttempt
+	if err := json.Unmarshal(h.objects[path], &m); err != nil {
+		t.Fatal(err)
+	}
+	m.ExecutionEvidence = &reviewer.EvidenceReference{
+		Path:     strings.TrimSuffix(path, "manifest.json") + "evidence/native/index.json",
+		Complete: false,
+		Gap:      "capture incomplete",
+	}
+	h.put(path, m)
+	h.normalized("success")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
+	c := h.report(t)
+	status := "**" + p.Provider + ":**"
+	note := "**" + p.Provider + " diagnostics:**"
+	i, j := strings.Index(c.Output.Summary, status), strings.Index(c.Output.Summary, note)
+	if i < 0 || j < 0 || j < i {
+		t.Fatalf("diagnostics note must follow provider status:\n%s", c.Output.Summary)
+	}
 }
 
 func TestProgressThenPartialCompletionUpdatesOnePinnedCheck(t *testing.T) {

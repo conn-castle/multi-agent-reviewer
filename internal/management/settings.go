@@ -19,13 +19,15 @@ var settingsScript []byte
 var settingsHTML string
 
 type settingsRow struct {
-	ID, Name                       string
-	Inherited, Enabled, Synthesis  bool
-	Model, Reasoning               string
-	DefaultModel, DefaultReasoning string
-	DefaultEnabled                 bool
-	Error                          string
-	InvalidField                   string
+	ID, Name                          string
+	Inherited, Enabled, Synthesis     bool
+	Model, Reasoning                  string
+	DefaultModel, DefaultReasoning    string
+	DefaultEnabled                    bool
+	Error                             string
+	InvalidField                      string
+	ModelDisplay, DefaultModelDisplay string
+	FixedReasoning                    string
 }
 
 type settingsView struct {
@@ -212,8 +214,14 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
 				row.Model = strings.TrimSpace(r.PostForm.Get(row.ID + "_model"))
 				row.Reasoning = strings.TrimSpace(r.PostForm.Get(row.ID + "_reasoning"))
+				if row.ID == "antigravity" {
+					row.Model = antigravityModelID(row.Model)
+					if fixed := reviewsettings.AntigravityModelEffort(row.Model); fixed != "" {
+						row.Reasoning = fixed
+					}
+				}
 				selection := reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}
-				if validationErr := selection.Validate(); validationErr != nil {
+				if validationErr := selection.ValidateForProvider(row.ID); validationErr != nil {
 					row.Error = validationErr.Error()
 					var fieldError *reviewsettings.SelectionError
 					if errors.As(validationErr, &fieldError) {
@@ -278,10 +286,42 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		}
 	}
 	title := "Review settings"
-	for _, row := range v.Rows {
+	for i := range v.Rows {
+		row := &v.Rows[i]
+		row.ModelDisplay, row.DefaultModelDisplay = row.Model, row.DefaultModel
+		if row.ID == "antigravity" {
+			row.ModelDisplay, row.DefaultModelDisplay = antigravityModelLabel(row.Model), antigravityModelLabel(row.DefaultModel)
+			row.FixedReasoning = reviewsettings.AntigravityModelEffort(row.Model)
+		}
 		if !row.Synthesis && row.Enabled {
 			v.EnabledCount++
 		}
 	}
 	render(w, status, page{Title: title, User: session.User, Owner: c.Owner, CSRF: session.CSRF, Settings: &v})
+}
+
+func antigravityModelID(value string) string {
+	if strings.HasPrefix(value, "Gemini ") {
+		for _, level := range []string{"Low", "Medium", "High"} {
+			if strings.HasSuffix(value, " ("+level+")") {
+				name := strings.TrimSuffix(value, " ("+level+")")
+				return strings.ToLower(strings.ReplaceAll(name, " ", "-") + "-" + level)
+			}
+		}
+	}
+	return value
+}
+
+func antigravityModelLabel(model string) string {
+	level := reviewsettings.AntigravityModelEffort(model)
+	if level == "" {
+		return model
+	}
+	parts := strings.Split(strings.TrimSuffix(model, "-"+level), "-")
+	for i, part := range parts {
+		if part != "" {
+			parts[i] = strings.ToUpper(part[:1]) + part[1:]
+		}
+	}
+	return strings.Join(parts, " ") + " (" + strings.ToUpper(level[:1]) + level[1:] + ")"
 }
