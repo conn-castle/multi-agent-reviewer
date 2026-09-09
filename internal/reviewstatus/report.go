@@ -185,21 +185,23 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 			return err
 		}
 		class := missingOutcome(states[provider.Provider], finished)
+		incomplete := false
 		if raw != nil {
 			m, err := manifests.DecodeProviderAttempt(raw)
 			if err != nil || m.RunID != req.RunID || m.Provider != provider.Provider || m.ProviderAttemptID != provider.ProviderAttemptID {
 				class = "invalid_manifest"
 			} else {
 				class = m.Classification
-				if m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete {
-					fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", provider.Provider)
-				}
+				incomplete = m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete
 				if m.Outcome == "success" {
 					successes++
 				}
 			}
 		}
 		add(provider.Provider, class)
+		if incomplete {
+			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", provider.Provider)
+		}
 	}
 	normRaw, err := read(manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
 	if err != nil {

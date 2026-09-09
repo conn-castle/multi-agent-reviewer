@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 const runID = "testrun000000001"
@@ -207,6 +208,35 @@ func (h *harness) report(t *testing.T) Check {
 		t.Fatalf("check details must link to reviewed PR: %q", h.checks[0].DetailsURL)
 	}
 	return h.checks[0]
+}
+
+func TestIncompleteEvidenceNoteFollowsProviderStatus(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "success")
+	h.provider(1, "success")
+	p := h.input.Providers[0]
+	path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
+	var m manifests.ProviderAttempt
+	if err := json.Unmarshal(h.objects[path], &m); err != nil {
+		t.Fatal(err)
+	}
+	m.ExecutionEvidence = &reviewer.EvidenceReference{
+		Path:     strings.TrimSuffix(path, "manifest.json") + "evidence/native/index.json",
+		Complete: false,
+		Gap:      "capture incomplete",
+	}
+	h.put(path, m)
+	h.normalized("success")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
+	c := h.report(t)
+	status := "**" + p.Provider + ":**"
+	note := "**" + p.Provider + " diagnostics:**"
+	i, j := strings.Index(c.Output.Summary, status), strings.Index(c.Output.Summary, note)
+	if i < 0 || j < 0 || j < i {
+		t.Fatalf("diagnostics note must follow provider status:\n%s", c.Output.Summary)
+	}
 }
 
 func TestProgressThenPartialCompletionUpdatesOnePinnedCheck(t *testing.T) {

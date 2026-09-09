@@ -122,3 +122,47 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 		t.Fatalf("valid optional failure metadata rejected: %v", err)
 	}
 }
+
+func TestDecodeProviderAttemptRejectsNegativeUnverifiedEvidenceSize(t *testing.T) {
+	base := ProviderAttempt{
+		SchemaVersion:     ProviderAttemptSchema,
+		RunID:             "abcdefghijklmnop",
+		Provider:          reviewer.Codex,
+		ProviderAttemptID: "codexattempt0001",
+		Input: InputIdentity{
+			RunManifestPath:      "run-manifest.json",
+			RunManifestSHA256:    strings.Repeat("a", 64),
+			RunManifestSizeBytes: 1,
+		},
+		Model:          "gpt-5.6-luna",
+		Reasoning:      "low",
+		Outcome:        "failed",
+		Classification: string(reviewer.InvalidOutput),
+		StartedAt:      "2026-09-04T04:00:00Z",
+		CompletedAt:    "2026-09-04T04:01:00Z",
+		ElapsedMS:      1000,
+		ExecutionEvidence: &reviewer.EvidenceReference{
+			Path:     strings.TrimSuffix(ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), "manifest.json") + "evidence/native/index.json",
+			Complete: false,
+			Gap:      "capture incomplete",
+		},
+	}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeProviderAttempt(append(raw, '\n')); err != nil {
+		t.Fatalf("incomplete evidence without a digest rejected: %v", err)
+	}
+	negative := base
+	ev := *base.ExecutionEvidence
+	ev.SizeBytes = -1
+	negative.ExecutionEvidence = &ev
+	raw, err = json.Marshal(negative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeProviderAttempt(append(raw, '\n')); err == nil {
+		t.Fatal("negative unverified evidence size was accepted")
+	}
+}

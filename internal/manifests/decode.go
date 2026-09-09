@@ -91,7 +91,7 @@ func validateProviderAttempt(m ProviderAttempt) error {
 		if m.SchemaVersion == "provider-attempt-manifest.v1" || e.Path != strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "manifest.json")+"evidence/native/index.json" {
 			return fmt.Errorf("provider evidence identity is invalid")
 		}
-		if e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1) {
+		if e.SizeBytes < 0 || (e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1)) {
 			return fmt.Errorf("provider evidence digest is invalid")
 		}
 		if e.Complete && (e.SHA256 == "" || e.Gap != "") {
