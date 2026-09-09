@@ -70,6 +70,9 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 }
 
 func extractGrokStream(stdout []byte) ([]byte, error) {
+	if len(bytes.TrimSpace(stdout)) == 0 {
+		return nil, classified(Grok, "extract", InvalidOutput, "native output is empty; consult execution evidence")
+	}
 	var final []byte
 	var text strings.Builder
 	for _, line := range bytes.Split(stdout, []byte("\n")) {

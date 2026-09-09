@@ -48,19 +48,20 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 		cmd.Stdin = nil
 	}
 	cmd.WaitDelay = 4 * time.Second
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+	runErr := cmd.Run()
+	if runErr != nil || stdout.overflow || stderr.overflow {
 		exitCode := -1
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
 		return stdout.buf.Bytes(), &CommandError{
-			Name:     name,
-			ExitCode: exitCode,
-			Stdout:   append([]byte(nil), stdout.buf.Bytes()...),
-			Stderr:   append([]byte(nil), stderr.buf.Bytes()...),
+			Name:           name,
+			ExitCode:       exitCode,
+			Stdout:         append([]byte(nil), stdout.buf.Bytes()...),
+			Stderr:         append([]byte(nil), stderr.buf.Bytes()...),
+			Cause:          ctx.Err(),
+			StdoutOverflow: stdout.overflow,
+			StderrOverflow: stderr.overflow,
 		}
 	}
 	if stdout.overflow {
@@ -126,11 +127,16 @@ func Env() []string {
 // CommandError is a secret-safe subprocess failure. Callers may inspect Stdout
 // and Stderr for HTTP status tokens only.
 type CommandError struct {
-	Name     string
-	ExitCode int
-	Stdout   []byte
-	Stderr   []byte
+	Cause          error
+	StdoutOverflow bool
+	StderrOverflow bool
+	Name           string
+	ExitCode       int
+	Stdout         []byte
+	Stderr         []byte
 }
+
+func (e *CommandError) Unwrap() error { return e.Cause }
 
 func (e *CommandError) Error() string {
 	if e == nil {

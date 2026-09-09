@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -140,10 +141,16 @@ func classifyProviderBody(provider string, body []byte) (Classification, string,
 		return AuthenticationRequired, "subscription authentication is required", true
 	}
 	if provider == Claude && isClaudeUsageLimitBody(body) {
-		return UsageLimit, "native output is a subscription usage-limit notice", true
+		message := "native output is a subscription usage-limit notice"
+		if reset := usageReset.Find(body); len(reset) > 0 {
+			message += "; vendor reports " + string(reset)
+		}
+		return UsageLimit, message, true
 	}
 	return "", "", false
 }
+
+var usageReset = regexp.MustCompile(`(?i)resets [0-9]{1,2}(?::[0-9]{2})?(?:am|pm)?(?: \(UTC\))?`)
 
 // isClaudeUsageLimitBody recognizes Claude returning a short usage-limit
 // notice inside a nominally successful result envelope. A real review may

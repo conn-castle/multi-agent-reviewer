@@ -154,7 +154,7 @@ func NewCodex(cfg reviewer.Config) Normalizer {
 func InstructionFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return extractionInstruction, "source-extraction.v1", nil
+		return extractionInstruction, "source-extraction.v2", nil
 	case OpGroup:
 		return groupingInstruction, "duplicate-selection.v1", nil
 	default:
@@ -166,7 +166,7 @@ func InstructionFor(op Operation) (string, string, error) {
 func SchemaFileFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return "source-extraction.v1.schema.json", "source-extraction.v1", nil
+		return "source-extraction.v2.schema.json", "source-extraction.v2", nil
 	case OpGroup:
 		return "duplicate-selection.v1.schema.json", "duplicate-selection.v1", nil
 	default:

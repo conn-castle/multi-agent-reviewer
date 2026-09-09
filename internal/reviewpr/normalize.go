@@ -213,6 +213,7 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 	}
 	finishEvidence := stage.MirrorEvidence(d.store, d.bucket, fmt.Sprintf("%s/evidence/call-%02d", prefix, call), filepath.Join(job.OutputDir, "evidence"))
 	_, err = d.run(ctx, job)
+	containerFailed := err != nil
 	if req.Evidence != nil {
 		*req.Evidence = *reviewer.LocalEvidenceReference(filepath.Join(job.OutputDir, "evidence"), fmt.Sprintf("%s/evidence/call-%02d/index.json", prefix, call))
 	}
@@ -221,7 +222,7 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 			req.Evidence.Complete = false
 			req.Evidence.Gap = "local evidence mirror failed"
 		}
-		err = errors.Join(err, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+		err = reviewer.WithSecondary(err, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
 	}
 	if err == nil {
 		return nil
@@ -230,8 +231,10 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 	if class == reviewer.TimedOut || class == reviewer.Cancelled {
 		return err
 	}
-	if statusErr := readStatus(job.OutputDir, reviewer.Codex); statusErr != nil {
-		return statusErr
+	if containerFailed {
+		if statusErr := readStatus(job.OutputDir, reviewer.Codex); statusErr != nil {
+			return reviewer.WithSecondary(statusErr, err)
+		}
 	}
 	return err
 }

@@ -1,0 +1,62 @@
+## Overview
+
+This review covers git range [`6b95114`...`111751b`](file:///work/checkout) (PR #23). The PR shifts normalization from a rewrite-based pipeline to faithful consolidation—preserving vendor-native reviewer prose and behavior across providers (Codex, Claude, Antigravity, Grok), extracting exact source-preserving byte segments, grouping duplicates into disjoint partitions, and selecting original representative comments with multi-provider attribution. In addition, it introduces execution evidence capture, orchestration telemetry, Antigravity Gemini variant effort derivation, and updated manifests ([`provider-attempt-manifest.v2`](file:///work/checkout/schemas/provider-attempt-manifest.v2.schema.json) and [`normalization-attempt-manifest.v6`](file:///work/checkout/schemas/normalization-attempt-manifest.v6.schema.json)).
+
+The subsequent commits ([`d9225bd`](file:///work/checkout) and [`111751b`](file:///work/checkout)) effectively addressed initial feedback:
+- Replaced raw stdin payload with size and SHA-256 in [`process.go`](file:///work/checkout/internal/reviewer/process.go#L134-L141) to prevent capture buffer overflow on large normalization inputs.
+- Validated attempt prefix identities early in [`runProvider`](file:///work/checkout/internal/reviewpr/run.go#L360-L363) and [`Normalize`](file:///work/checkout/internal/reviewpr/normalize.go#L210-L213) with classified [`InvalidRequest`](file:///work/checkout/internal/reviewer/classified.go#L12).
+- Distinguished empty Claude streams from missing terminal events in [`extractClaudeStream`](file:///work/checkout/internal/reviewer/claude.go#L95-L100).
+- Rejected negative evidence sizes regardless of digest presence in [`validateProviderAttempt`](file:///work/checkout/internal/manifests/decode.go#L94).
+- Corrected check summary reporting order in [`Report`](file:///work/checkout/internal/reviewstatus/report.go#L198-L204).
+
+The implementation is well-tested and robust. Below is an architectural summary and minor observations for future cleanup.
+
+---
+
+## Key Architecture & Implementation Assessment
+
+### 1. Faithful Consolidation & Extraction Pipeline
+- **Exact Byte-Span Accounting:** [`sourceFindings`](file:///work/checkout/internal/normalize/findings.go#L62-L91) verifies that extracted segments match the original native output byte-for-byte with full contiguous coverage (`offset == len(source.Body)`). Models cannot rewrite, summarize, or invent finding text during extraction.
+- **Disjoint Duplicate Partitioning:** [`validateGroups`](file:///work/checkout/internal/normalize/findings.go#L93-L122) strictly enforces that every extracted finding ID is partitioned into exactly one group, each group specifies an existing member as its representative, and no finding is dropped or invented.
+- **Attribution & Rendering:** [`renderGroups`](file:///work/checkout/internal/normalize/findings.go#L281-L327) preserves the representative finding's exact text, labels the primary provider/model, lists other providers that identified the same issue ("Also found by..."), and includes unavailable provider notices.
+- **Conservative Location Resolution:** [`resolveFinding`](file:///work/checkout/internal/normalize/location.go#L15-L42) safely verifies inline diff anchors using git diff fragments and unique code quotes via [`sourceQuoteMatches`](file:///work/checkout/internal/normalize/location.go#L116-L129). Findings that cannot be unambiguously anchored to the reviewed diff fall back to general findings in the overall review with clear placement explanations rather than being discarded.
+
+### 2. Execution Evidence & Security Boundary
+- **Isolated Evidence Capture:** [`startEvidence`](file:///work/checkout/internal/reviewer/evidence.go#L102-L140) and [`followFiles`](file:///work/checkout/internal/reviewer/evidence.go#L150-L224) stream stdout, stderr, invocation metadata, and scoped diagnostic files into immutable chunked files without exposing host cloud credentials inside container runtimes.
+- **Secret Redaction:** [`redactEvidence`](file:///work/checkout/internal/reviewer/evidence.go#L288-L302) strips known invocation credentials, JWT/bearer patterns, and PEM private keys across record boundaries before staging evidence.
+- **Local Mirroring:** [`MirrorEvidence`](file:///work/checkout/internal/stage/evidence.go#L24-L75) safely mirrors immutable chunks to S3 while containers run, screening diagnostics with [`SafeDiagnostic`](file:///work/checkout/internal/reviewer/evidence.go#L306-L310) and enforcing mutation rejection.
+
+### 3. Settings & Compatibility
+- **Antigravity Model/Effort Coupling:** [`ValidateForProvider`](file:///work/checkout/internal/reviewsettings/settings.go#L80-L92) and [`AntigravityModelEffort`](file:///work/checkout/internal/reviewsettings/settings.go#L94-L105) ensure fixed Gemini variants (e.g. `gemini-3.8-flash-low` with low reasoning) are validated on save and launch without invalidating stored historical settings.
+- **Backward Compatibility:** [`validateVersioned`](file:///work/checkout/internal/manifests/decode.go#L307-L313) and [`validateProviderAttempt`](file:///work/checkout/internal/manifests/decode.go#L86-L103) retain full readability for historical `normalization-attempt-manifest.v5` and `provider-attempt-manifest.v1` artifacts.
+
+---
+
+## Findings & Recommendations
+
+### Code Quality & Operational Observations
+
+1. **Status File Omission on Evidence Config Failure in CLI Runner**
+   - **Location:** [`main.go:L289-L296`](file:///work/checkout/cmd/reviewer/main.go#L289-L296)
+   - **Details:** In `runReview`, `statusPath` is initialized at line 296 *after* `cfg.ConfigureEvidence` is called at line 290. If `ConfigureEvidence` returns an error, the function exits with `return 1` without invoking `writeStatus`. In contrast, [`runNormalize`](file:///work/checkout/cmd/reviewer/main.go#L339-L346) computes `statusPath` before `ConfigureEvidence` and routes errors through `writeStatus`.
+   - **Recommendation:** Compute `statusPath := statusPathFor(*output)` prior to `ConfigureEvidence` in `runReview` so failures write `status.json`.
+
+2. **Repeated I/O During Evidence Mirroring**
+   - **Location:** [`evidence.go:L42-L62`](file:///work/checkout/internal/stage/evidence.go#L42-L62)
+   - **Details:** [`MirrorEvidence`](file:///work/checkout/internal/stage/evidence.go#L24-L75) scans the evidence directory once per second. Each tick opens, reads (up to 8 MiB), and hashes every file, including those already present in `seen`. For long-running review jobs with multiple chunks, this causes quadratic read/hash overhead across the job lifecycle.
+   - **Recommendation:** Cache file modification times and sizes alongside digests in `seen`; skip re-reading files when both metadata values are unchanged, and re-hash only when modification time or size changes to preserve mutation detection.
+
+3. **Redundant Manifest Field Assignment**
+   - **Location:** [`normalize.go:L313-L321`](file:///work/checkout/internal/stage/normalize.go#L313-L321)
+   - **Details:** [`CommitNormalization`](file:///work/checkout/internal/stage/normalize.go#L306) assigns `manifest.RawModelOutputSHA256` at lines 313-315 based on `req.Inspected.SHA256`. Lines 317-321 immediately evaluate `req.DraftRaw` and `req.Inspected` again, overwriting or repeating the assignment.
+   - **Recommendation:** Remove lines 313-315.
+
+4. **Per-Line Regular Expression Compilation**
+   - **Location:** [`location.go:L128`](file:///work/checkout/internal/normalize/location.go#L128)
+   - **Details:** In [`sourceQuoteMatches`](file:///work/checkout/internal/normalize/location.go#L116-L129), `regexp.MustCompile` is called on every non-comment line of every diff fragment when `quote` matches [`symbolQuote`](file:///work/checkout/internal/normalize/location.go#L114).
+   - **Recommendation:** Compile the call-site pattern once per finding before scanning diff fragments, or cache compiled regexes.
+
+5. **Schema Pattern Tightening**
+   - **Location:** [`provider-attempt-manifest.v2.schema.json:L155`](file:///work/checkout/schemas/provider-attempt-manifest.v2.schema.json#L155)
+   - **Details:** The `execution_evidence.path` pattern matches `[a-z0-9]+` for the attempt identifier segment, whereas attempt identifiers elsewhere in the schema require `^[a-z0-9]{16}$`.
+   - **Recommendation:** Tighten the pattern to `[a-z0-9]{16}` to match attempt ID constraints.

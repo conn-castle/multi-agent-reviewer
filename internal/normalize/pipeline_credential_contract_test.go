@@ -25,7 +25,7 @@ func (n *credentialContractNormalizer) Normalize(_ context.Context, req Request)
 }
 
 func TestPipelineDiscardsEscapedCredentialsBeforeRetainingOrContinuing(t *testing.T) {
-	const extracted = `{"segments":[{"text":"Safe finding.","kind":"finding","reason":"","path":"","line":0,"side":"","quote":""}]}`
+	const extracted = `{"segments":[{"start_line":1,"start_anchor":"","kind":"finding","reason":"","path":"","line":0,"side":"","quote":""}]}`
 	escaped := `\u0073k-ant-api03-` + strings.Repeat("A", 24)
 	for _, responses := range [][]string{
 		{`{"unexpected":"` + escaped + `"}`},

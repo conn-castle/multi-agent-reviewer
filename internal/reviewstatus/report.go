@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
@@ -44,7 +45,26 @@ type Event struct {
 
 // Report always reloads current execution state, including for delayed events.
 // The deployed function has reserved concurrency one to serialize Check upserts.
-func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
+func (r Reporter) Report(ctx context.Context, event Event) error {
+	_, err := r.ReportResult(ctx, event)
+	return err
+}
+
+// Result is the same artifact-derived health projection sent to GitHub, not a
+// second persisted status. Unknown remains explicit when reporting cannot finish.
+type Result struct {
+	RunID      string `json:"run_id,omitempty"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion,omitempty"`
+}
+
+func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
+	result := Result{Status: "unknown"}
+	err := r.report(ctx, event, &result)
+	return result, err
+}
+
+func (r Reporter) report(ctx context.Context, event Event, result *Result) (retErr error) {
 	arn := event.ExecutionARN
 	if arn == "" {
 		arn = event.Detail.ExecutionARN
@@ -55,7 +75,7 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 	}
 	execution, err := r.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 	if err != nil {
-		return fmt.Errorf("review execution could not be read")
+		return artifacts.ServiceFailure("StepFunctions", "DescribeExecution", arn, err)
 	}
 	req, err := cloudstage.DecodePrepare([]byte(aws.ToString(execution.Input)))
 	if err != nil || req.Bucket != r.Bucket {
@@ -95,7 +115,7 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 	for {
 		page, err := r.SFN.GetExecutionHistory(ctx, &sfn.GetExecutionHistoryInput{ExecutionArn: aws.String(arn), NextToken: next, MaxResults: 1000, IncludeExecutionData: aws.Bool(false)})
 		if err != nil {
-			return fmt.Errorf("review execution history could not be read")
+			return artifacts.ServiceFailure("StepFunctions", "GetExecutionHistory", arn, err)
 		}
 		history = append(history, page.Events...)
 		next = page.NextToken
@@ -151,6 +171,11 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 	}
 	var summary strings.Builder
 	fmt.Fprintf(&summary, "Run `%s` · PR #%d\n\n", req.RunID, req.PullNumber)
+	fmt.Fprintf(&summary, "[Other reviewed commits and their Checks](https://github.com/%s/pull/%d/commits) · each commit may have a separate run.\n\n", req.Repository, req.PullNumber)
+	if execution.StartDate != nil {
+		check.StartedAt = execution.StartDate.UTC().Format(time.RFC3339)
+		fmt.Fprintf(&summary, "Workflow admitted: %s. This clock includes preparation and task startup. Each admitted run finishes against its own reviewed commit, even after updates or merge.\n\n", check.StartedAt)
+	}
 	if check.Head == "" {
 		check.Head, err = github.Head(ctx, req.Repository, req.PullNumber)
 		if err != nil {
@@ -186,12 +211,14 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 		}
 		class := missingOutcome(states[provider.Provider], finished)
 		incomplete := false
+		detail := ""
 		if raw != nil {
 			m, err := manifests.DecodeProviderAttempt(raw)
 			if err != nil || m.RunID != req.RunID || m.Provider != provider.Provider || m.ProviderAttemptID != provider.ProviderAttemptID {
 				class = "invalid_manifest"
 			} else {
 				class = m.Classification
+				detail = m.Failure
 				incomplete = m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete
 				if m.Outcome == "success" {
 					successes++
@@ -199,6 +226,9 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 			}
 		}
 		add(provider.Provider, class)
+		if detail != "" {
+			fmt.Fprintf(&summary, "  Diagnostic: %s\n", detail)
+		}
 		if incomplete {
 			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", provider.Provider)
 		}
@@ -215,6 +245,9 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 		} else {
 			normSuccess = m.Outcome == "success"
 			add("Normalization", m.Classification)
+			if m.Failure != "" {
+				fmt.Fprintf(&summary, "  Diagnostic: %s\n", m.Failure)
+			}
 		}
 	} else if successes > 0 || !finished {
 		add("Normalization", missingOutcome(states["Normalize"], finished))
@@ -253,6 +286,7 @@ func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 	}
 	summary.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
 	check.Output.Summary = summary.String()
+	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
 	if retentionErr != nil {
 		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the reporting error for this run.\n"
 	}

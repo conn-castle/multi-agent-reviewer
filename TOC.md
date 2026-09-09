@@ -11,6 +11,9 @@ prescribing architecture or future structure.
 - [`docs/architecture.md`](docs/architecture.md) — Logical system structure,
   boundaries, and deferred decisions
 - [`docs/review-evidence.md`](docs/review-evidence.md) — Retention, redaction, completeness, and latency interpretation
+- [`docs/review-hardening-incident-2026-09-09.md`](docs/review-hardening-incident-2026-09-09.md) — PR 23 incident evidence, unresolved failures, and hardening planning handoff
+- [`docs/review-hardening-solutions-2026-09-09.md`](docs/review-hardening-solutions-2026-09-09.md) — Per-issue hardening proposals, acceptance criteria, and resolved publication policy
+- [`docs/review-hardening-implementation-2026-09-09.md`](docs/review-hardening-implementation-2026-09-09.md) — Implemented dispositions, verification and remaining live qualification gates
 - [`docs/agent-instructions.md`](docs/agent-instructions.md) — Product and development-agent instruction-file inventory
 - [`docs/container-stages.md`](docs/container-stages.md) — Container invocation,
   credentials, permissions, and stage handoffs

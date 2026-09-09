@@ -105,6 +105,7 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 	manifest.CompletedAt = completed.Format(time.RFC3339)
 	manifest.ElapsedMS = elapsedMS(req.Started, completed)
 	manifest.Classification = string(class)
+	manifest.Failure = reviewer.FailureMessage(runErr)
 	manifest.Outcome = outcomeOf(class)
 	if manifest.CheckoutIntegrity == "" {
 		manifest.CheckoutIntegrity = "unknown"

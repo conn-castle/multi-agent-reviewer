@@ -214,8 +214,12 @@ func TestFinalizePublishesOnceAndRetryReusesMarker(t *testing.T) {
 			return fail("database", "database transaction could not commit")
 		},
 	}
-	if _, err := Run(context.Background(), fx.request(true), deps); err == nil {
+	first, err := Run(context.Background(), fx.request(true), deps)
+	if err == nil {
 		t.Fatal("expected crash after GitHub create")
+	}
+	if first.Publication == nil || !first.Created {
+		t.Fatal("lost already-committed publication fact")
 	}
 	if pub.Creates != 1 || len(db.Runs) != 0 {
 		t.Fatalf("creates=%d runs=%d", pub.Creates, len(db.Runs))

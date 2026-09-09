@@ -17,6 +17,7 @@
     "elapsed_ms"
   ],
   "properties": {
+    "failure": {"type": "string", "maxLength": 2048},
     "schema_version": {
       "const": "normalization-attempt-manifest.v6"
     },

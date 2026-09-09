@@ -175,7 +175,7 @@ func TestGetVerifiedAcceptsExactObject(t *testing.T) {
 func TestHeadBucketHidesAWSDetails(t *testing.T) {
 	store := &S3{Client: &memoryS3{t: t, headErr: errors.New("AccessDenied: AKIAIOSFODNN7EXAMPLE")}}
 	err := store.HeadBucket(context.Background(), "mar-dev-bucket")
-	if err == nil || !strings.Contains(err.Error(), `S3 bucket "mar-dev-bucket" is not accessible`) {
+	if err == nil || !strings.Contains(err.Error(), "S3 HeadBucket mar-dev-bucket failed") {
 		t.Fatalf("err=%v", err)
 	}
 	if strings.Contains(err.Error(), "AKIA") || strings.Contains(err.Error(), "AccessDenied") {

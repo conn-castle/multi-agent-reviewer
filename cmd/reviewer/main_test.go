@@ -188,3 +188,22 @@ func TestWriteStatusUsesSuppliedPhaseForUnclassifiedErrors(t *testing.T) {
 		t.Fatalf("unexpected status=%+v", status)
 	}
 }
+
+func TestStatusWriteFailureIsVisibleWithoutLeakingPrimaryError(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = previous; r.Close(); w.Close() }()
+	writeStatus(filepath.Join(t.TempDir(), "missing", "status.json"), "review", errors.New("private raw payload"))
+	w.Close()
+	body, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "status could not be written") || strings.Contains(string(body), "private raw payload") {
+		t.Fatalf("unsafe or missing status failure: %s", body)
+	}
+}

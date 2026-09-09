@@ -151,6 +151,24 @@ func newHarness(t *testing.T) *harness {
 }
 
 func (h *harness) put(path string, value any) { h.objects[path], _ = json.Marshal(value) }
+
+func TestTerminalResultCannotConfuseOrchestrationWithReviewSuccess(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.provider(0, "success")
+	h.provider(1, "usage_limit")
+	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RunID != runID || result.Status != "completed" || result.Conclusion != "action_required" {
+		t.Fatalf("false workflow success: %+v", result)
+	}
+	if len(h.checks) != 1 || result.Conclusion != h.checks[0].Conclusion {
+		t.Fatal("workflow projection diverged from Check")
+	}
+}
 func (h *harness) prepared() {
 	arts := []prepare.Artifact{}
 	for _, p := range []string{"checkout.tar.gz", "diff.patch", "context/README.md"} {

@@ -1,0 +1,55 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { inspectRun } from './review-diagnostics.mjs';
+
+function fixture() {
+  mkdirSync('.agent-layer/tmp', {recursive:true});
+  const root=mkdtempSync('.agent-layer/tmp/diagnostics-test-');
+  writeFileSync(join(root,'run-manifest.json'),JSON.stringify({run_id:'abcdefghijklmnop',head_commit:'a'.repeat(40)}));
+  const dir=join(root,'providers/grok/review/abcdefghijklmnop/evidence/native');
+  mkdirSync(dir,{recursive:true});
+  return {root,dir};
+}
+
+test('reports verified capture without printing native content',()=>{
+  const {root,dir}=fixture(), body=Buffer.from('private native text, not report content\n');
+  writeFileSync(join(dir,'000001-stdout'),body);
+  writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',complete:true,native_outcome:'success',exit_code:0,chunks:[{key:'native/000001-stdout',bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}]}));
+  const report=inspectRun(root);
+  assert.equal(report.captures[0].integrity,'verified');
+  assert.equal(report.gaps.length,0);
+  assert.ok(!JSON.stringify(report).includes('private native text'));
+});
+
+test('corrupt chunks never report verified integrity',()=>{
+  const {root,dir}=fixture();
+  writeFileSync(join(dir,'000001-stdout'),'wrong');
+  writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',complete:true,chunks:[{key:'native/000001-stdout',bytes:5,sha256:'0'.repeat(64)}]}));
+  const report=inspectRun(root);
+  assert.equal(report.captures[0].integrity,'not_verified');
+  assert.ok(report.gaps.some(g=>g.reason==='Evidence size/hash mismatch'));
+});
+
+test('partial captures and symlinks are explicit gaps',()=>{
+  const {root,dir}=fixture();
+  writeFileSync(join(dir,'000001-stdout'),'partial');
+  symlinkSync('/dev/null',join(dir,'000002-stderr'));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason.startsWith('terminal evidence index missing')));
+  assert.ok(report.gaps.some(g=>g.reason==='symlink refused'));
+});
+
+test('latency envelope does not add parallel work and exposes process timing',()=>{
+  const {root,dir}=fixture();
+  const start='2026-09-09T10:00:00Z',end='2026-09-09T10:00:20Z';
+  for(const [i,time] of [start,end].entries()) writeFileSync(join(root,`000${i}.json`),JSON.stringify({version:'stage-timing.v1',name:'stage',time}));
+  writeFileSync(join(root,'call-log'),JSON.stringify([{completed:'2026-09-09T10:00:10Z'},{completed:'2026-09-09T10:00:15Z'}]));
+  writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',complete:true,native_started:start,native_finished:end,native_elapsed_ms:20000,chunks:[]}));
+  const report=inspectRun(root);
+  assert.equal(report.latency.observed_elapsed_ms,20000);
+  assert.equal(report.latency.after_last_model_call_ms,5000);
+  assert.equal(report.captures[0].native_elapsed_ms,20000);
+});

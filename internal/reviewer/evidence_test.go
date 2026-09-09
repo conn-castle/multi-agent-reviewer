@@ -181,17 +181,24 @@ func TestEvidenceInvocationRecordsStdinDigestNotPayload(t *testing.T) {
 	}
 	index := readEvidenceIndex(t, dir)
 	var invocation strings.Builder
+	var retainedInput strings.Builder
 	for _, chunk := range index.Chunks {
 		raw, readErr := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
-		if strings.Contains(string(raw), strings.Repeat("n", 32)) {
-			t.Fatal("raw stdin copied into evidence")
-		}
 		if chunk.Stream == "invocation" {
+			if strings.Contains(string(raw), strings.Repeat("n", 32)) {
+				t.Fatal("large stdin embedded in invocation JSON")
+			}
 			invocation.Write(raw)
 		}
+		if chunk.Stream == "stdin" {
+			retainedInput.Write(raw)
+		}
+	}
+	if retainedInput.String() != string(stdin) {
+		t.Fatal("safe stdin was not retained separately")
 	}
 	var meta struct {
 		Stdin       string `json:"stdin"`

@@ -124,8 +124,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 				result.Created = true
 			}
 			if deps.AfterGitHub != nil {
+				result.Publication = publication
 				if err := deps.AfterGitHub(); err != nil {
-					return Result{}, err
+					return result, err
 				}
 			}
 		}
@@ -133,13 +134,13 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	rec, err := buildRecord(req, verified, publication, deps.Now())
 	if err != nil {
-		return Result{}, err
+		return result, err
 	}
 	phase = telemetry.Start(ctx, "database_history_write")
 	err = deps.DB.Record(ctx, rec)
 	phase(err)
 	if err != nil {
-		return Result{}, fail("database", err.Error())
+		return result, fail("database", err.Error())
 	}
 	return result, nil
 }

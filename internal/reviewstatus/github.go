@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 )
 
 const CheckName = "Multi-Agent Review"
@@ -23,6 +25,7 @@ type GitHub struct {
 }
 
 type Check struct {
+	StartedAt  string `json:"started_at,omitempty"`
 	Name       string `json:"name"`
 	Head       string `json:"head_sha,omitempty"`
 	RunID      string `json:"external_id"`
@@ -68,11 +71,12 @@ func (g GitHub) request(ctx context.Context, method, path string, body, result a
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("GitHub reporting transport failed")
+		return githubcli.HTTPFailure(method, req.URL.Path, 0, nil, nil, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		return fmt.Errorf("GitHub reporting %s %s failed: HTTP %d; check App permissions, installation access, and API rate limits", method, req.URL.Path, resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return githubcli.HTTPFailure(method, req.URL.Path, resp.StatusCode, resp.Header, body, nil)
 	}
 	if result != nil {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(result); err != nil {

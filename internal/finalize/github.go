@@ -47,7 +47,7 @@ func (p *GitHubPublisher) Identity(ctx context.Context) (string, error) {
 	}
 	login, err := p.Client.ViewerLogin(ctx)
 	if err != nil {
-		return "", fail("github", "GitHub publisher identity could not be verified")
+		return "", fmt.Errorf("GitHub publisher identity could not be verified: %w", err)
 	}
 	p.login = login
 	return login, nil
@@ -168,9 +168,9 @@ func (p *GitHubPublisher) listReviews(ctx context.Context, owner, repo string, p
 	status, body, err := p.Client.SlurpPages(ctx, path)
 	if err != nil {
 		if status == 401 || status == 403 {
-			return nil, fail("github", "GitHub authentication is required")
+			return nil, fmt.Errorf("GitHub authentication is required: %w", err)
 		}
-		return nil, fail("github", "GitHub review listing failed")
+		return nil, fmt.Errorf("GitHub review listing failed: %w", err)
 	}
 	if len(body) > maxReviewListBytes {
 		return nil, fail("github", "GitHub review listing exceeded the capture limit")
@@ -229,14 +229,13 @@ func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull i
 func (p *GitHubPublisher) postReview(ctx context.Context, path string, payload []byte) (*createdReview, error) {
 	status, body, err := p.Client.Post(ctx, path, payload)
 	if err != nil {
-		diag := githubcli.ParseDiagnostic(status, body)
 		if status == 401 {
-			return nil, fail("github", "GitHub authentication is required")
+			return nil, fmt.Errorf("GitHub authentication is required: %w", err)
 		}
 		if status == 403 || status == 422 {
-			return nil, fail("github", diag.Error())
+			return nil, fmt.Errorf("GitHub review rejected: %w", err)
 		}
-		return nil, fail("github", "GitHub review creation failed")
+		return nil, fmt.Errorf("GitHub review creation failed: %w", err)
 	}
 	return parseCreatedReview(body)
 }

@@ -19,9 +19,15 @@ func resolveFinding(f *SourceFinding, diff []byte, m Membership) {
 		return
 	}
 	path := f.Path
+	prefixReason := ""
+	if strings.HasPrefix(path, "./") {
+		prefixReason = "; leading ./ mapped to repository path"
+	}
+	path = strings.TrimPrefix(path, "./")
 	for _, root := range []string{"/work/checkout/", "/checkout/"} {
 		if strings.HasPrefix(path, root) {
 			path = strings.TrimPrefix(path, root)
+			prefixReason = "; known container checkout root mapped to repository path"
 			break
 		}
 	}
@@ -37,7 +43,7 @@ func resolveFinding(f *SourceFinding, diff []byte, m Membership) {
 	resolveLocatedFinding(&located, diff, m)
 	f.Resolved, f.Placement = located.Resolved, located.Placement
 	if path != f.Path && f.Resolved != nil {
-		f.Placement += "; known container checkout root mapped to repository path"
+		f.Placement += prefixReason
 	}
 }
 
@@ -59,16 +65,20 @@ func resolveLocatedFinding(f *SourceFinding, diff []byte, m Membership) {
 		}
 		return
 	}
-	if m.Contains(f.Path, f.Side, f.Line) {
+	originalPostable := m.Contains(f.Path, f.Side, f.Line)
+	if originalPostable {
 		f.Resolved = &InlineComment{Path: f.Path, Line: f.Line, Side: f.Side}
 		f.Placement = "original source location is in reviewed diff"
-		return
 	}
-	f.Placement = "general finding; no source location was supplied."
+	if !originalPostable {
+		f.Placement = "general finding; no source location was supplied."
+	}
 	if f.Path == "" {
 		return
 	}
-	f.Placement = fmt.Sprintf("original location `%s:%d` (%s) is outside the postable reviewed diff; no verified correction.", f.Path, f.Line, f.Side)
+	if !originalPostable {
+		f.Placement = fmt.Sprintf("original location `%s:%d` (%s) is outside the postable reviewed diff; no verified correction.", f.Path, f.Line, f.Side)
+	}
 	if f.Quote == "" || strings.Contains(f.Quote, "\n") {
 		return
 	}
@@ -77,6 +87,10 @@ func resolveLocatedFinding(f *SourceFinding, diff []byte, m Membership) {
 		return
 	}
 	var matches []InlineComment
+	var callPattern *regexp.Regexp
+	if symbolQuote.MatchString(f.Quote) {
+		callPattern = regexp.MustCompile(`\b` + regexp.QuoteMeta(f.Quote) + `\s*\(`)
+	}
 	for _, file := range files {
 		if file == nil || (file.NewName != f.Path && file.OldName != f.Path) {
 			continue
@@ -84,7 +98,9 @@ func resolveLocatedFinding(f *SourceFinding, diff []byte, m Membership) {
 		for _, frag := range file.TextFragments {
 			old, newLine := frag.OldPosition, frag.NewPosition
 			for _, line := range frag.Lines {
-				if sourceQuoteMatches(line.Line, f.Quote) {
+				// Only an exact code-line quote can override an already-postable
+				// native anchor. A function-name heuristic is weaker evidence.
+				if quoteMatches(line.Line, f.Quote, callPattern, !originalPostable) {
 					candidate := InlineComment{Path: githubChangedPath(file), Side: f.Side}
 					if f.Side == SideRight && line.Op != gitdiff.OpDelete {
 						candidate.Line = int(newLine)
@@ -114,16 +130,26 @@ func resolveLocatedFinding(f *SourceFinding, diff []byte, m Membership) {
 var symbolQuote = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{2,}$`)
 
 func sourceQuoteMatches(line, quote string) bool {
+	var pattern *regexp.Regexp
+	if symbolQuote.MatchString(quote) {
+		pattern = regexp.MustCompile(`\b` + regexp.QuoteMeta(quote) + `\s*\(`)
+	}
+	return quoteMatches(line, quote, pattern, true)
+}
+
+func quoteMatches(line, quote string, pattern *regexp.Regexp, allowSymbol bool) bool {
 	if strings.TrimSpace(line) == strings.TrimSpace(quote) {
 		return true
 	}
-	if !symbolQuote.MatchString(quote) {
+	if !allowSymbol || pattern == nil || quote == "New" || quote == "Error" {
 		return false
 	}
 	// A quoted function name is evidence only at an actual call/definition,
 	// not a mention in a comment or an arbitrary nearby changed line.
-	if strings.HasPrefix(strings.TrimSpace(line), "//") {
-		return false
+	for _, prefix := range []string{"//", "#", "--", "/*", "*"} {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			return false
+		}
 	}
-	return regexp.MustCompile(`\b` + regexp.QuoteMeta(quote) + `\s*\(`).MatchString(line)
+	return pattern.MatchString(line)
 }

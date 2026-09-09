@@ -79,13 +79,19 @@ type AuthRequest struct {
 }
 
 type Outcome struct {
-	Status         string `json:"status"`
-	Classification string `json:"classification,omitempty"`
-	Provider       string `json:"provider,omitempty"`
-	Phase          string `json:"phase,omitempty"`
-	Message        string `json:"message,omitempty"`
-	ExitCode       *int   `json:"exit_code,omitempty"`
-	Signal         string `json:"signal,omitempty"`
+	RunID                 string `json:"run_id,omitempty"`
+	Stage                 string `json:"stage,omitempty"`
+	CommittedStatus       string `json:"committed_status,omitempty"`
+	DiagnosticsIncomplete bool   `json:"diagnostics_incomplete,omitempty"`
+	Publication           string `json:"publication,omitempty"`
+	History               string `json:"history,omitempty"`
+	Status                string `json:"status"`
+	Classification        string `json:"classification,omitempty"`
+	Provider              string `json:"provider,omitempty"`
+	Phase                 string `json:"phase,omitempty"`
+	Message               string `json:"message,omitempty"`
+	ExitCode              *int   `json:"exit_code,omitempty"`
+	Signal                string `json:"signal,omitempty"`
 }
 
 // withFailureDetail retains only the adapter's secret-safe diagnosis, never

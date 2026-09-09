@@ -363,11 +363,12 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	}
 	finishEvidence := stage.MirrorEvidence(env.Store, opts.Bucket, prefix+"/evidence/native", filepath.Join(outputDir, "evidence"))
 	_, runErr := env.RunContainer(ctx, job)
+	containerFailed := runErr != nil
 	manifest.ExecutionEvidence = reviewer.LocalEvidenceReference(filepath.Join(outputDir, "evidence"), strings.TrimPrefix(prefix, artifacts.RunPrefix(agg.RunID)+"/")+"/evidence/native/index.json")
 	if evidenceErr := finishEvidence(); evidenceErr != nil {
 		manifest.ExecutionEvidence.Complete = false
 		manifest.ExecutionEvidence.Gap = "local evidence mirror failed"
-		runErr = errors.Join(runErr, reviewerClass(provider, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+		runErr = reviewer.WithSecondary(runErr, reviewerClass(provider, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
 	}
 	outputPath := filepath.Join(outputDir, "native-output")
 	inspected, inspectErr := reviewer.InspectNativeFile(provider, outputPath)
@@ -386,10 +387,12 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		if class == reviewer.TimedOut || class == reviewer.Cancelled {
 			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, reviewerClass(provider, class, "docker-wait", runErr.Error()))
 		}
-		if statusErr := readStatus(outputDir, provider); statusErr != nil {
-			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, statusErr)
+		if containerFailed {
+			if statusErr := readStatus(outputDir, provider); statusErr != nil {
+				return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, reviewer.WithSecondary(statusErr, runErr))
+			}
 		}
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, reviewerClass(provider, reviewer.Classify(runErr), "docker-wait", "provider container failed"))
+		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, runErr)
 	}
 	if inspectErr != nil {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, inspectErr)

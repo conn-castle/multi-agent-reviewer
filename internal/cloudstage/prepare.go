@@ -17,6 +17,7 @@ import (
 )
 
 func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
+	defer describeStage("prepare", raw, &outcome, &retErr)
 	ctx, cancel := withStageTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	host = host.defaults()
@@ -43,12 +44,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	defer func() {
-		retErr = errors.Join(retErr, trace.Finish())
-		if retErr != nil {
-			outcome.Status = StatusFinalizerFailed
-		}
-	}()
+	defer finishStageTrace(&outcome, &retErr, trace)
 	workDir, err := createPrepareWorkDir(WorkRoot)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err

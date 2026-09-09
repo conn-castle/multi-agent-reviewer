@@ -606,7 +606,7 @@ func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) (
 		if err := json.Unmarshal(input, &source); err != nil {
 			return nil, err
 		}
-		body, _ = json.Marshal(map[string]any{"segments": []normalize.SourceSegment{{Text: source.Source, Kind: "context", Reason: "Fixture review has no concrete finding."}}})
+		body, _ = json.Marshal(map[string]any{"segments": []normalize.SourceSelection{{StartLine: 1, Kind: "context", Reason: "Fixture review has no concrete finding."}}})
 	} else {
 		var p struct {
 			Findings []normalize.SourceFinding `json:"findings"`

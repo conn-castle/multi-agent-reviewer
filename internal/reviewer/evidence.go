@@ -42,33 +42,48 @@ type EvidenceReference struct {
 }
 
 type EvidenceChunk struct {
-	Sequence  int       `json:"sequence"`
-	Stream    string    `json:"stream"`
-	Key       string    `json:"key"`
-	Bytes     int       `json:"bytes"`
-	SHA256    string    `json:"sha256"`
-	Time      time.Time `json:"time"`
-	ElapsedMS int64     `json:"elapsed_ms"`
-	Redacted  bool      `json:"redacted"`
+	UploadMS    int64     `json:"upload_ms"`
+	CommittedAt time.Time `json:"committed_at"`
+	Sequence    int       `json:"sequence"`
+	Stream      string    `json:"stream"`
+	Key         string    `json:"key"`
+	Bytes       int       `json:"bytes"`
+	SHA256      string    `json:"sha256"`
+	Time        time.Time `json:"time"`
+	ElapsedMS   int64     `json:"elapsed_ms"`
+	Redacted    bool      `json:"redacted"`
 }
 
 type EvidenceIndex struct {
-	NativeVersion string          `json:"native_version,omitempty"`
-	Unavailable   []string        `json:"unavailable"`
-	Outcome       string          `json:"native_outcome"`
-	Version       string          `json:"version"`
-	Provider      string          `json:"provider"`
-	Model         string          `json:"requested_model"`
-	Reasoning     string          `json:"requested_reasoning"`
-	Operation     string          `json:"operation"`
-	Started       time.Time       `json:"started"`
-	Finished      time.Time       `json:"finished"`
-	ElapsedMS     int64           `json:"elapsed_ms"`
-	ExitCode      int             `json:"exit_code"`
-	Signal        string          `json:"signal,omitempty"`
-	Complete      bool            `json:"complete"`
-	Gap           string          `json:"gap,omitempty"`
-	Chunks        []EvidenceChunk `json:"chunks"`
+	FirstOutput     *time.Time      `json:"first_output_observed,omitempty"`
+	LastOutput      *time.Time      `json:"last_output_observed,omitempty"`
+	NativeStarted   *time.Time      `json:"native_started,omitempty"`
+	NativeFinished  *time.Time      `json:"native_finished,omitempty"`
+	NativeElapsedMS *int64          `json:"native_elapsed_ms,omitempty"`
+	CaptureFinished time.Time       `json:"capture_finished"`
+	Gaps            []EvidenceGap   `json:"gaps,omitempty"`
+	NativeVersion   string          `json:"native_version,omitempty"`
+	Unavailable     []string        `json:"unavailable"`
+	Outcome         string          `json:"native_outcome"`
+	Version         string          `json:"version"`
+	Provider        string          `json:"provider"`
+	Model           string          `json:"requested_model"`
+	Reasoning       string          `json:"requested_reasoning"`
+	Operation       string          `json:"operation"`
+	Started         time.Time       `json:"started"`
+	Finished        time.Time       `json:"finished"`
+	ElapsedMS       int64           `json:"elapsed_ms"`
+	ExitCode        int             `json:"exit_code"`
+	Signal          string          `json:"signal,omitempty"`
+	Complete        bool            `json:"complete"`
+	Gap             string          `json:"gap,omitempty"`
+	Chunks          []EvidenceChunk `json:"chunks"`
+}
+
+type EvidenceGap struct {
+	Reason string `json:"reason"`
+	Stream string `json:"stream,omitempty"`
+	Offset int64  `json:"offset_bytes,omitempty"`
 }
 
 // A record is held until a newline, so unbounded credential forms cannot
@@ -80,9 +95,11 @@ type evidenceStream struct {
 	name     string
 	pending  []byte
 	block    bool
+	jsonPEM  map[string]bool
 	discard  bool
 	safe     []byte
 	redacted bool
+	offset   int64
 }
 
 type evidenceCapture struct {
@@ -95,9 +112,21 @@ type evidenceCapture struct {
 	done          chan struct{}
 	err           error
 	storageFailed bool
+	sequence      int
+	pendingBytes  int
+	uploads       chan evidenceUpload
+	uploadDone    chan struct{}
+	uploadCtx     context.Context
+	uploadCancel  context.CancelFunc
+}
+
+type evidenceUpload struct {
+	chunk EvidenceChunk
+	body  []byte
 }
 
 const evidenceChunkBytes = 64 << 10
+const evidenceStagingBytes = 64 << 20
 
 func startEvidence(cfg *EvidenceConfig) *evidenceCapture {
 	if cfg == nil {
@@ -105,6 +134,9 @@ func startEvidence(cfg *EvidenceConfig) *evidenceCapture {
 	}
 	now := time.Now()
 	c := &evidenceCapture{cfg: *cfg, started: now, stop: make(chan struct{}), done: make(chan struct{})}
+	c.uploadCtx, c.uploadCancel = context.WithCancel(context.Background())
+	c.uploads, c.uploadDone = make(chan evidenceUpload, 1024), make(chan struct{})
+	go c.upload()
 	c.index = EvidenceIndex{Version: "execution-evidence.v1", Provider: cfg.Provider, Model: cfg.Model, Reasoning: cfg.Reasoning, Operation: cfg.Operation, Started: now.UTC(), Chunks: []EvidenceChunk{}}
 	c.index.NativeVersion = os.Getenv("MAR_NATIVE_VERSION")
 	c.index.Unavailable = []string{"unemitted provider internals", "unflushed output after abrupt host loss"}
@@ -227,22 +259,38 @@ func (s *evidenceStream) Write(p []byte) (int, error) {
 	s.c.mu.Lock()
 	defer s.c.mu.Unlock()
 	n := len(p)
-	for _, b := range p {
+	if n > 0 && (s.name == "stdout" || s.name == "stderr") {
+		now := time.Now().UTC()
+		if s.c.index.FirstOutput == nil {
+			s.c.index.FirstOutput = &now
+		}
+		s.c.index.LastOutput = &now
+	}
+	for len(p) > 0 {
+		next := bytes.IndexByte(p, '\n')
+		complete := next >= 0
+		if !complete {
+			next = len(p) - 1
+		}
+		part := p[:next+1]
+		p = p[next+1:]
+		s.offset += int64(len(part))
 		if s.discard {
-			if b == '\n' {
+			if complete {
 				s.discard = false
 			}
 			continue
 		}
-		s.pending = append(s.pending, b)
-		if b == '\n' {
-			s.flush()
-		}
-		if len(s.pending) > 4<<20 {
+		if len(s.pending)+len(part) > 4<<20 {
 			zero(s.pending)
 			s.pending = nil
-			s.discard = true
-			s.c.gap("native record exceeds safe redaction buffer")
+			s.discard = !complete
+			s.c.streamGap("native record exceeds safe redaction buffer", s)
+			continue
+		}
+		s.pending = append(s.pending, part...)
+		if complete {
+			s.flush()
 		}
 	}
 	return n, nil
@@ -264,7 +312,19 @@ func (s *evidenceStream) flush() {
 		return
 	}
 	pemRedacted := false
-	if at := bytes.Index(raw, []byte("-----BEGIN ")); at >= 0 && bytes.Contains(raw[at:], []byte("PRIVATE KEY-----")) {
+	if json.Valid(raw) {
+		var parsed any
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if decoder.Decode(&parsed) == nil && s.redactJSONPEM(&parsed, "") {
+			raw, _ = json.Marshal(parsed)
+			raw = append(raw, '\n')
+			pemRedacted = true
+		}
+	}
+	// Complete JSON records delimit escaped strings. A PEM-looking source literal
+	// inside one event must not consume subsequent unrelated JSON events.
+	if at := bytes.Index(raw, []byte("-----BEGIN ")); !json.Valid(raw) && at >= 0 && bytes.Contains(raw[at:], []byte("PRIVATE KEY-----")) {
 		pemRedacted = true
 		s.block = !bytes.Contains(raw[at:], []byte("-----END "))
 		raw = append(append([]byte{}, raw[:at]...), []byte("[REDACTED PRIVATE KEY]\n")...)
@@ -285,11 +345,55 @@ func (s *evidenceStream) commit() {
 	s.redacted = false
 }
 
+// Track PEM continuation in the same JSON value across streamed records. A
+// literal marker must not swallow unrelated events; only base64/END continuation
+// is withheld. Paths keep transport metadata independent of text deltas.
+func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
+	changed := false
+	switch v := (*value).(type) {
+	case string:
+		if s.jsonPEM[path] {
+			trimmed := strings.TrimSpace(v)
+			if strings.Contains(v, "-----END ") || pemContinuation.MatchString(trimmed) {
+				*value = "[REDACTED PRIVATE KEY]"
+				if strings.Contains(v, "-----END ") {
+					delete(s.jsonPEM, path)
+				}
+				return true
+			}
+			delete(s.jsonPEM, path)
+		}
+		if at := strings.Index(v, "-----BEGIN "); at >= 0 && strings.Contains(v[at:], "PRIVATE KEY-----") && !strings.Contains(v[at:], "-----END ") {
+			if s.jsonPEM == nil {
+				s.jsonPEM = map[string]bool{}
+			}
+			s.jsonPEM[path] = true
+		}
+	case map[string]any:
+		for k, item := range v {
+			key, _ := json.Marshal(k)
+			if s.redactJSONPEM(&item, path+"/"+string(key)) {
+				v[k] = item
+				changed = true
+			}
+		}
+	case []any:
+		for i := range v {
+			if s.redactJSONPEM(&v[i], fmt.Sprintf("%s/%d", path, i)) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+var pemContinuation = regexp.MustCompile(`^[A-Za-z0-9+/=\r\n]+$`)
+
 func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 	var parsed any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	if decoder.Decode(&parsed) == nil {
+	if decoder.Decode(&parsed) == nil && decoder.Decode(new(any)) == io.EOF {
 		changed := redactJSONValue(&parsed, secrets)
 		if changed {
 			safe, err := json.Marshal(parsed)
@@ -297,6 +401,7 @@ func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 				return append(safe, '\n'), true
 			}
 		}
+		return append([]byte(nil), raw...), false
 	}
 	return redactEvidenceText(raw, secrets)
 }
@@ -304,6 +409,16 @@ func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 // SafeDiagnostic rechecks already-redacted data at a container handoff. It is
 // not a claim that arbitrary unknown or encoded credentials are detectable.
 func SafeDiagnostic(body []byte) bool {
+	if !json.Valid(body) {
+		for _, line := range bytes.Split(body, []byte("\n")) {
+			safe, changed := redactEvidence(line, nil)
+			zero(safe)
+			if changed {
+				return false
+			}
+		}
+		return true
+	}
 	safe, changed := redactEvidence(body, nil)
 	zero(safe)
 	return !changed
@@ -522,10 +637,44 @@ func collectCredentialValues(value any, out *[]string) {
 }
 
 func (c *evidenceCapture) gap(message string) {
+	if len(c.index.Gaps) < 64 {
+		c.index.Gaps = append(c.index.Gaps, EvidenceGap{Reason: message})
+	}
 	if c.err == nil {
 		c.err = errors.New(message)
 		c.index.Gap = message
 	}
+}
+
+func (c *evidenceCapture) streamGap(message string, s *evidenceStream) {
+	c.gap(message)
+	if n := len(c.index.Gaps); n > 0 {
+		c.index.Gaps[n-1].Stream = s.name
+		c.index.Gaps[n-1].Offset = s.offset
+	}
+}
+
+// Input is retained separately from the invocation JSON so a large prompt does
+// not become one oversized escaped record. Only sanitized bytes enter chunks.
+func (c *evidenceCapture) input(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(raw) > TransportLimitBytes {
+		c.gap("invocation stdin exceeds safe capture limit")
+		return
+	}
+	safe, changed := redactEvidence(raw, c.cfg.Secrets)
+	defer zero(safe)
+	if len(safe) > TransportLimitBytes {
+		c.gap("sanitized invocation stdin exceeds safe capture limit")
+		return
+	}
+	// Keep the sanitized input as one bounded object: splitting JSON or a
+	// redaction placeholder would make the trusted handoff recheck ambiguous.
+	c.put("stdin", safe, changed)
 }
 
 func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
@@ -534,18 +683,58 @@ func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
 	}
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
-	key := fmt.Sprintf("%s/%06d-%s", strings.TrimSuffix(c.cfg.Prefix, "/"), len(c.index.Chunks)+1, stream)
-	if err := c.write(key, body, hash); err != nil {
+	c.sequence++
+	key := fmt.Sprintf("%s/%06d-%s", strings.TrimSuffix(c.cfg.Prefix, "/"), c.sequence, stream)
+	chunk := EvidenceChunk{Sequence: c.sequence, Stream: stream, Key: key, Bytes: len(body), SHA256: hash, Time: time.Now().UTC(), ElapsedMS: time.Since(c.started).Milliseconds(), Redacted: redacted}
+	copyBody := append([]byte(nil), body...)
+	if len(body) > evidenceStagingBytes-c.pendingBytes {
+		zero(copyBody)
 		c.storageFailed = true
-		c.gap("execution evidence storage failed")
+		c.gap("bounded evidence upload staging exhausted")
 		return
 	}
-	c.index.Chunks = append(c.index.Chunks, EvidenceChunk{Sequence: len(c.index.Chunks) + 1, Stream: stream, Key: key, Bytes: len(body), SHA256: hash, Time: time.Now().UTC(), ElapsedMS: time.Since(c.started).Milliseconds(), Redacted: redacted})
+	select {
+	case c.uploads <- evidenceUpload{chunk, copyBody}:
+		c.pendingBytes += len(body)
+	default:
+		zero(copyBody)
+		c.storageFailed = true
+		c.gap("bounded evidence upload queue exhausted")
+	}
+}
+
+func (c *evidenceCapture) upload() {
+	defer close(c.uploadDone)
+	failed := false
+	for item := range c.uploads {
+		if !failed {
+			started := time.Now()
+			err := c.write(item.chunk.Key, item.body, item.chunk.SHA256)
+			c.mu.Lock()
+			if err != nil {
+				failed, c.storageFailed = true, true
+				c.gap("execution evidence storage failed")
+			} else {
+				item.chunk.UploadMS = time.Since(started).Milliseconds()
+				item.chunk.CommittedAt = time.Now().UTC()
+				c.index.Chunks = append(c.index.Chunks, item.chunk)
+			}
+			c.mu.Unlock()
+		}
+		zero(item.body)
+		c.mu.Lock()
+		c.pendingBytes -= len(item.body)
+		c.mu.Unlock()
+	}
 }
 
 func (c *evidenceCapture) write(key string, body []byte, hash string) error {
+	return c.writeContext(c.uploadCtx, key, body, hash)
+}
+
+func (c *evidenceCapture) writeContext(parent context.Context, key string, body []byte, hash string) error {
 	if c.cfg.Store != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
 		return c.cfg.Store.PutImmutable(ctx, c.cfg.Bucket, key, bytes.NewReader(body), int64(len(body)), hash, "application/octet-stream")
 	}
@@ -572,26 +761,40 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	if c == nil {
 		return nil
 	}
+	nativeFinished := time.Now()
 	close(c.stop)
 	<-c.done
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for _, s := range c.streams {
 		s.flush()
 		s.commit()
 		if s.block {
-			c.gap("unterminated private-key block withheld")
+			c.streamGap("unterminated private-key block withheld", s)
 		}
 	}
-	c.index.Finished = time.Now().UTC()
-	c.index.ElapsedMS = time.Since(c.started).Milliseconds()
+	c.mu.Unlock()
+	close(c.uploads)
+	drain := time.AfterFunc(30*time.Second, c.uploadCancel)
+	<-c.uploadDone
+	drain.Stop()
+	defer c.uploadCancel()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.index.Finished = nativeFinished.UTC()
+	c.index.ElapsedMS = nativeFinished.Sub(c.started).Milliseconds()
+	c.index.CaptureFinished = time.Now().UTC()
+	if !result.StartedAt.IsZero() && !result.ExitedAt.IsZero() {
+		start, end := result.StartedAt.UTC(), result.ExitedAt.UTC()
+		elapsed := end.Sub(start).Milliseconds()
+		c.index.NativeStarted, c.index.NativeFinished, c.index.NativeElapsedMS = &start, &end, &elapsed
+	}
 	c.index.ExitCode = result.ExitCode
 	c.index.Signal = result.Signal
 	c.index.Complete = c.err == nil
 	c.index.Outcome = string(Classify(runErr))
 	body, _ := json.MarshalIndent(c.index, "", "  ")
 	sum := sha256.Sum256(body)
-	err := c.write(strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body, hex.EncodeToString(sum[:]))
+	err := c.writeContext(context.Background(), strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body, hex.EncodeToString(sum[:]))
 	if err != nil {
 		c.gap("execution evidence index storage failed")
 	}

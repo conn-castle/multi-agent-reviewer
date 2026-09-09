@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -16,7 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-var evidenceName = regexp.MustCompile(`^(?:[0-9]{6}-(?:stdout|stderr|invocation|diagnostic-[0-9]+)|index\.json)$`)
+var evidenceName = regexp.MustCompile(`^(?:[0-9]{6}-(?:stdout|stderr|stdin|invocation|diagnostic-[0-9]+)|index\.json)$`)
 
 // MirrorEvidence copies atomically published safe local chunks from an isolated
 // container while it runs. No cloud credential enters that container. The
@@ -27,7 +28,7 @@ func MirrorEvidence(store artifacts.Store, bucket, prefix, dir string) func() er
 	var result error
 	var once sync.Once
 	seen := map[string]string{}
-	scan := func() error {
+	scan := func(final bool) error {
 		entries, err := os.ReadDir(dir)
 		if os.IsNotExist(err) {
 			return nil
@@ -39,18 +40,27 @@ func MirrorEvidence(store artifacts.Store, bucket, prefix, dir string) func() er
 			if !evidenceName.MatchString(entry.Name()) {
 				continue
 			}
+			// Published chunks are immutable. Poll only new identities; re-read
+			// every byte at completion, never trusting size/mtime as integrity.
+			if _, ok := seen[entry.Name()]; ok && !final {
+				continue
+			}
 			f, err := os.OpenFile(filepath.Join(dir, entry.Name()), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				return errors.New("local evidence file could not be opened")
 			}
 			info, err := f.Stat()
-			if err != nil || !info.Mode().IsRegular() || info.Size() > 8<<20 {
+			limit := int64(8 << 20)
+			if strings.HasSuffix(entry.Name(), "-stdin") {
+				limit = reviewer.TransportLimitBytes
+			}
+			if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
 				f.Close()
 				return errors.New("local evidence file is invalid")
 			}
-			body, err := io.ReadAll(io.LimitReader(f, 8<<20+1))
+			body, err := io.ReadAll(io.LimitReader(f, limit+1))
 			f.Close()
-			if err != nil || len(body) > 8<<20 {
+			if err != nil || int64(len(body)) > limit {
 				return errors.New("local evidence exceeds mirror limit")
 			}
 			size, sum := artifacts.HashBytes(body)
@@ -81,12 +91,12 @@ func MirrorEvidence(store artifacts.Store, bucket, prefix, dir string) func() er
 			select {
 			case <-stop:
 				if result == nil {
-					result = scan()
+					result = scan(true)
 				}
 				return
 			case <-ticker.C:
 				if result == nil {
-					result = scan()
+					result = scan(false)
 				}
 			}
 		}

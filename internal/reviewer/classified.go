@@ -27,6 +27,7 @@ type Classification string
 // Error is a secret-safe classified failure. Error() contains only provider,
 // phase, classification, and a short safe message.
 type Error struct {
+	Cause           error
 	DiscardedSHA256 string
 	Provider        string
 	Classification  Classification
@@ -34,6 +35,41 @@ type Error struct {
 	Message         string
 	ExitCode        *int
 	Signal          string
+}
+
+func (e *Error) Unwrap() error { return e.Cause }
+
+// FailureMessage is suitable for a private manifest and a rendered diagnostic.
+// Only MAR's classified, credential-screened messages are retained, not arbitrary
+// subprocess/SDK errors. The original chain remains available to its caller.
+func FailureMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var detail *Error
+	if errors.As(err, &detail) {
+		message := detail.Error()
+		if len(message) <= 2048 && SafeDiagnostic([]byte(message)) && !ContainsCredential([]byte(message)) {
+			return message
+		}
+	}
+	return "execution failed; inspect correlated stage diagnostics"
+}
+
+// WithSecondary fixes the primary classification before joining a diagnostic
+// failure. A diagnostic timeout must not replace a native failure, or vice versa.
+func WithSecondary(primary, secondary error) error {
+	if primary == nil {
+		return secondary
+	}
+	if secondary == nil {
+		return primary
+	}
+	var typed *Error
+	if !errors.As(primary, &typed) {
+		primary = &Error{Classification: Classify(primary), Phase: "execution", Message: "primary execution failed", Cause: primary}
+	}
+	return errors.Join(primary, secondary)
 }
 
 func (e *Error) Error() string {
@@ -109,7 +145,7 @@ func classifyRunError(provider, phase string, err error) error {
 		if classifiedErr.Phase == "" {
 			classifiedErr.Phase = phase
 		}
-		return classifiedErr
+		return err
 	}
 	class := NativeFailed
 	message := "native process failed"

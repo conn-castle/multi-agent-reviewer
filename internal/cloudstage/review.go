@@ -2,7 +2,6 @@ package cloudstage
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,7 @@ import (
 )
 
 func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
+	defer describeStage("review", raw, &outcome, &retErr)
 	host = host.defaults()
 	req, err := DecodeReview(raw)
 	if err != nil {
@@ -38,12 +38,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return uncommittedReview(req, host, reviewer.LaunchFailed, "timing identity could not be created")
 	}
-	defer func() {
-		retErr = errors.Join(retErr, trace.Finish())
-		if retErr != nil {
-			outcome.Status = StatusFinalizerFailed
-		}
-	}()
+	defer finishStageTrace(&outcome, &retErr, trace)
 	inputDir := filepath.Join(WorkRoot, "input")
 	checkoutDir := filepath.Join(WorkRoot, "checkout")
 	outputDir := filepath.Join(WorkRoot, "output")

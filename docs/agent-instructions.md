@@ -2,7 +2,7 @@
 
 This is the source-file inventory for reviewing instructions one file at a
 time. Paths are repository-relative. Invocation evidence retains executable,
-arguments, and a stdin size/digest rather than raw stdin bytes; normalization
+arguments, and a stdin size/digest with separately retained safe stdin; normalization
 call logs additionally retain the exact instruction, schema, and input.
 Prepared context and the reviewed checkout are immutable run artifacts.
 
@@ -16,7 +16,8 @@ Prepared context and the reviewed checkout are immutable run artifacts.
 | `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; slash expansion disabled, model/effort and diagnostic flags. No MAR review rubric or findings schema. |
 | `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
 | `internal/prepare/context.go` | `writeREADME`: generated PR-context reading instructions and the source-file index. PR metadata, conversation, reviews, and code are source material, not trusted MAR instructions. |
-| `internal/normalize/findings.go` | Downstream source-extraction and duplicate-selection/verdict instructions, plus `source-extraction.v1` and `duplicate-selection.v1` model-output schemas. These are never sent to native reviewers. |
+| `internal/normalize/findings.go` | Downstream source-extraction and duplicate-selection/verdict instructions, plus `source-extraction.v2` and `duplicate-selection.v1` model-output schemas. These are never sent to native reviewers. |
+| `internal/normalize/selection.go` | Host-numbered source records and exact boundary resolution; data construction, not native review instructions. |
 | `internal/normalize/normalize.go` | Operation selection and combined retained instruction specification. |
 | `internal/normalize/codex.go` | `buildPrompt`: operation instruction followed by source input; native Codex structured-output invocation. No reviewed checkout. |
 | `internal/normalize/compose.go` | Labeled source/input envelope, including requested provider/model/attempt and availability. |
@@ -70,10 +71,9 @@ Do not claim that a particular file was read without emitted evidence.
   in this checkout. There are no root `CLAUDE.md` or `GEMINI.md` files here.
 - `docs/agent-layer/CONTEXT.md`, `DECISIONS.md`, `COMMANDS.md`, `ISSUES.md`, and
   `BACKLOG.md` provide development memory, not injected product review prompts.
-- `.agents/skills/*/SKILL.md` contains development workflow skills. For this
-  implementation the active skills are `implement/SKILL.md` and
-  `dispatch-agent/SKILL.md`; `tavily-web/SKILL.md` was also used for the AWS
-  task-metadata documentation lookup. Other skills are not automatically sent to native
+- `.agents/skills/*/SKILL.md` contains development workflow skills. The direct
+  PR 23 hardening implementation uses `implement/SKILL.md`; earlier implementation
+  work also used dispatch and documentation research skills. These are not sent to native
   product reviewers. System-provided skills/instructions are also separate from
   MAR's product source and may not exist as repository files.
 - `.agent-layer/tmp/write-plan.20260909-140000-review-evidence.*.md`,

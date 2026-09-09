@@ -1346,7 +1346,8 @@ function reviewDefinition(
     error: "finalizer_failed",
   });
   const succeeded = new sfn.Succeed(scope, `${id}Succeeded`, {
-    outputs: '{% "succeeded" %}',
+    outputs:
+      '{% {"orchestration": "completed", "run_id": $states.input.run_id, "review_result": $exists($states.input.review_result) ? $states.input.review_result : {"status": "unknown", "reason": "report unavailable; inspect retained artifacts"}} %}',
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
   const reportFailure = reportThen(
@@ -1361,6 +1362,8 @@ function reviewDefinition(
     `${id}ReportComplete`,
     opts.reporting,
     succeeded,
+    false,
+    true,
   );
   const reportNormalized = reportThen(
     scope,
@@ -1421,8 +1424,18 @@ function reviewDefinition(
       error: "invalid_preparation_result",
     }),
   );
-  prepare.addCatch(reportFailure, preserve);
-  prepared.addCatch(reportFailure, preserve);
+  const preparationFailed = new sfn.Fail(scope, `${id}PreparationFailed`, {
+    error: "prepare_failed",
+  });
+  const reportPreparationFailure = reportThen(
+    scope,
+    `${id}ReportPreparationFailure`,
+    opts.reporting,
+    preparationFailed,
+    true,
+  );
+  prepare.addCatch(reportPreparationFailure, preserve);
+  prepared.addCatch(reportPreparationFailure, preserve);
   return prepare.next(prepared).next(decision);
 }
 
@@ -1492,6 +1505,7 @@ function reportThen(
   fn: lambda.IFunction | undefined,
   next: sfn.IChainable,
   failed = false,
+  retainResult = false,
 ): sfn.IChainable {
   if (!fn) return next;
   const report = new sfn.CustomState(scope, id, {
@@ -1506,7 +1520,9 @@ function reportThen(
           failed,
         },
       },
-      Output: "{% $states.input %}",
+      Output: retainResult
+        ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
+        : "{% $states.input %}",
       TimeoutSeconds: 100,
       Retry: [
         {

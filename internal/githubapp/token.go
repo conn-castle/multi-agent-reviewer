@@ -18,6 +18,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"time"
 )
 
@@ -130,7 +132,7 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, permiss
 	}
 	response, err := configuredClient.Do(req)
 	if err != nil || response == nil {
-		return "", mintFailure(ErrMintTransport)
+		return "", errors.Join(mintFailure(ErrMintTransport), githubcli.HTTPFailure("POST", req.URL.Path, 0, nil, nil, err))
 	}
 	defer response.Body.Close()
 	limited := io.LimitReader(response.Body, maxResponseBytes+1)
@@ -139,7 +141,7 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, permiss
 		return "", mintFailure(ErrMintTransport)
 	}
 	if response.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("%w: %w: HTTP %d", ErrMintFailed, ErrMintStatus, response.StatusCode)
+		return "", errors.Join(mintFailure(ErrMintStatus), githubcli.HTTPFailure("POST", req.URL.Path, response.StatusCode, response.Header, data, nil))
 	}
 	var tokenResponse installationTokenResponse
 	if json.Unmarshal(data, &tokenResponse) != nil || !validResponse(tokenResponse, c.Config.Owner, repository, now, permissions) {

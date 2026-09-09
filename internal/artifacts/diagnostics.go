@@ -1,0 +1,74 @@
+package artifacts
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"strings"
+
+	"github.com/aws/smithy-go"
+)
+
+// Store errors expose service codes and request identities, never service error
+// messages (which can echo credentials or payloads). Log at the boundary so a
+// later stage wrapper or the failing evidence store cannot erase the diagnosis.
+func storageFailure(operation, key string, err error) error {
+	return ServiceFailure("S3", operation, key, err)
+}
+
+// ServiceFailure exposes only allowlisted SDK metadata at a trusted boundary.
+// It is also used by reporting, whose reads do not pass through the S3 Store.
+func ServiceFailure(service, operation, key string, err error) error {
+	code, request, transport := "unavailable", "unavailable", "service"
+	status := 0
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		code = safeServiceToken(api.ErrorCode())
+	}
+	var id interface{ ServiceRequestID() string }
+	if errors.As(err, &id) {
+		request = safeServiceToken(id.ServiceRequestID())
+	}
+	var httpStatus interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpStatus) {
+		status = httpStatus.HTTPStatusCode()
+	}
+	if errors.Is(err, context.Canceled) {
+		transport = "cancelled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		transport = "timeout"
+	}
+	var dns *net.DNSError
+	var network net.Error
+	if errors.As(err, &dns) {
+		transport = "dns"
+	} else if errors.As(err, &network) && network.Timeout() {
+		transport = "timeout"
+	}
+	var causes []string
+	for cause := err; cause != nil && len(causes) < 8; cause = errors.Unwrap(cause) {
+		causes = append(causes, fmt.Sprintf("%T", cause))
+	}
+	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
+	log.Print(message)
+	return &storageError{message: message, cause: err}
+}
+
+type storageError struct {
+	message string
+	cause   error
+}
+
+func (e *storageError) Error() string { return e.message }
+func (e *storageError) Unwrap() error { return e.cause }
+func safeServiceToken(s string) string {
+	if len(s) == 0 || len(s) > 128 || strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-:/+", r))
+	}) >= 0 {
+		return "unavailable"
+	}
+	return s
+}

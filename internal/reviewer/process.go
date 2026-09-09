@@ -50,10 +50,12 @@ type EnvAssignment struct {
 // ProcessResult is transport-only. Callers must not embed Stdout/Stderr in
 // errors, logs, or manifests.
 type ProcessResult struct {
-	ExitCode int
-	Signal   string
-	Stdout   []byte
-	Stderr   []byte
+	StartedAt time.Time
+	ExitedAt  time.Time
+	ExitCode  int
+	Signal    string
+	Stdout    []byte
+	Stderr    []byte
 }
 
 func (r ProcessResult) zero() {
@@ -95,7 +97,7 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
 	capture := startEvidence(spec.Evidence)
-	defer func() { returnedErr = errors.Join(returnedErr, capture.finish(returned, returnedErr)) }()
+	defer func() { returnedErr = WithSecondary(returnedErr, capture.finish(returned, returnedErr)) }()
 	if ctx == nil {
 		return ProcessResult{}, classified("", "process", LaunchFailed, "nil context")
 	}
@@ -139,6 +141,7 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 		}{spec.Path, spec.Args, len(spec.Stdin), sha256Hex(spec.Stdin)})
 		_, _ = invocation.Write(append(metadata, '\n'))
 		zero(metadata)
+		capture.input(spec.Stdin)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if spec.Credential != nil {
@@ -151,10 +154,12 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	if err := cmd.Start(); err != nil {
 		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
 	}
+	startedAt := time.Now()
 	finishFiles := capture.followFiles(spec.DiagnosticFiles)
 	waitErr := cmd.Wait()
+	exitedAt := time.Now()
 	finishFiles()
-	result := ProcessResult{Stdout: stdout.bytes(), Stderr: stderr.bytes()}
+	result := ProcessResult{Stdout: stdout.bytes(), Stderr: stderr.bytes(), StartedAt: startedAt, ExitedAt: exitedAt}
 	if cmd.ProcessState != nil {
 		result.ExitCode, result.Signal = processOutcome(cmd.ProcessState)
 	}

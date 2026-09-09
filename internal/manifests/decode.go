@@ -84,6 +84,9 @@ func DecodeNormalizationAttempt(data []byte) (NormalizationAttempt, error) {
 }
 
 func validateProviderAttempt(m ProviderAttempt) error {
+	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
+		return fmt.Errorf("unsafe provider failure detail")
+	}
 	if m.SchemaVersion != ProviderAttemptSchema && m.SchemaVersion != "provider-attempt-manifest.v1" {
 		return fmt.Errorf("provider attempt schema is invalid")
 	}
@@ -148,6 +151,9 @@ func validateProviderAttempt(m ProviderAttempt) error {
 }
 
 func validateNormalizationAttempt(m NormalizationAttempt) error {
+	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
+		return fmt.Errorf("unsafe normalization failure detail")
+	}
 	if m.SchemaVersion != NormalizationAttemptSchema && m.SchemaVersion != "normalization-attempt-manifest.v5" {
 		return fmt.Errorf("normalization attempt schema is invalid")
 	}

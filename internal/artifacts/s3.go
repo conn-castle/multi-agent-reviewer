@@ -55,10 +55,7 @@ func (s *S3) HeadBucket(ctx context.Context, bucket string) error {
 	}
 	_, err := s.Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)})
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("S3 bucket %q is not accessible", bucket)
+		return storageFailure("HeadBucket", bucket, err)
 	}
 	return nil
 }
@@ -87,8 +84,9 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 		o.Retryer = putRetryer
 	})
 	if err != nil {
+		diagnostic := storageFailure("PutObject", key, err)
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return diagnostic
 		}
 		if isPreconditionFailure(err) {
 			return fmt.Errorf("S3 object %s already exists: %w", key, ErrAlreadyExists)
@@ -97,7 +95,7 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "ConditionalRequestConflict" {
 			return fmt.Errorf("S3 object %s: %w", key, ErrConditionalConflict)
 		}
-		return fmt.Errorf("S3 upload of %s failed", key)
+		return diagnostic
 	}
 	return nil
 }
@@ -114,10 +112,7 @@ func (s *S3) GetVerified(ctx context.Context, bucket, key string, dest io.Writer
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("S3 object %s is missing or unreadable", key)
+		return storageFailure("GetObject", key, err)
 	}
 	defer func() { _ = out.Body.Close() }()
 	hasher := sha256.New()
@@ -146,10 +141,7 @@ func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, m
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return 0, "", ctx.Err()
-		}
-		return 0, "", fmt.Errorf("S3 object %s is missing or unreadable", key)
+		return 0, "", storageFailure("GetObject", key, err)
 	}
 	defer func() { _ = out.Body.Close() }()
 	var buf bytes.Buffer

@@ -33,9 +33,6 @@ func (c Client) runner() Runner {
 func (c Client) invoke(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
 	out, err := c.runner()(ctx, "gh", args, RunOpts{Env: Env(), Stdin: stdin})
 	if err != nil {
-		if ctx.Err() != nil {
-			return out, ctx.Err()
-		}
 		return out, err
 	}
 	return out, nil
@@ -52,15 +49,17 @@ func (c Client) Get(ctx context.Context, path string) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	out, err := c.invoke(ctx, apiArgs(path), nil)
+	out, err := c.invoke(ctx, apiArgs("--include", path), nil)
 	if err != nil {
 		status := StatusFromError(err, out)
 		if status == 0 {
 			status = 1
 		}
-		return status, out, fmt.Errorf("GitHub request for %s failed", path)
+		body, _ := responseBody(out)
+		return status, body, requestFailure("GET", path, err, out)
 	}
-	return 200, out, nil
+	body, _ := responseBody(out)
+	return 200, body, nil
 }
 
 // Slurp paginates a GitHub collection into one JSON document.
@@ -79,15 +78,17 @@ func (c Client) slurp(ctx context.Context, path string, options []string) (int, 
 		return 0, nil, err
 	}
 	args := append([]string{}, options...)
-	args = append(args, "--paginate", "--slurp", path)
+	args = append(args, "--include", "--paginate", "--slurp", path)
 	out, err := c.invoke(ctx, apiArgs(args...), nil)
 	if err != nil {
 		status := StatusFromError(err, out)
 		if status == 0 {
 			status = 1
 		}
-		return status, out, fmt.Errorf("GitHub collection for %s failed", path)
+		body, _ := responseBody(out)
+		return status, body, requestFailure("GET/paginate", path, err, out)
 	}
+	out, _ = responseBody(out)
 	var pages []json.RawMessage
 	if json.Unmarshal(bytes.TrimSpace(out), &pages) != nil {
 		return 200, nil, fmt.Errorf("GitHub collection for %s was not a complete JSON document", path)
@@ -104,15 +105,17 @@ func (c Client) Post(ctx context.Context, path string, payload []byte) (int, []b
 	if len(payload) == 0 {
 		return 0, nil, fmt.Errorf("GitHub request for %s failed", path)
 	}
-	out, err := c.invoke(ctx, apiArgs("--method", "POST", "--input", "-", path), payload)
+	out, err := c.invoke(ctx, apiArgs("--include", "--method", "POST", "--input", "-", path), payload)
 	if err != nil {
 		status := StatusFromError(err, out)
 		if status == 0 {
 			status = 1
 		}
-		return status, out, fmt.Errorf("GitHub request for %s failed", path)
+		body, _ := responseBody(out)
+		return status, body, requestFailure("POST", path, err, out)
 	}
-	return 201, out, nil
+	body, _ := responseBody(out)
+	return 201, body, nil
 }
 
 // Delete removes a GitHub REST resource.
@@ -121,15 +124,17 @@ func (c Client) Delete(ctx context.Context, path string) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	out, err := c.invoke(ctx, apiArgs("--method", "DELETE", path), nil)
+	out, err := c.invoke(ctx, apiArgs("--include", "--method", "DELETE", path), nil)
 	if err != nil {
 		status := StatusFromError(err, out)
 		if status == 0 {
 			status = 1
 		}
-		return status, out, fmt.Errorf("GitHub request for %s failed", path)
+		body, _ := responseBody(out)
+		return status, body, requestFailure("DELETE", path, err, out)
 	}
-	return 204, out, nil
+	body, _ := responseBody(out)
+	return 204, body, nil
 }
 
 // GraphQL sends a JSON GraphQL document on stdin. HTTP 200 envelopes that
@@ -140,19 +145,14 @@ func (c Client) GraphQL(ctx context.Context, payload []byte) ([]byte, error) {
 	}
 	out, err := c.invoke(ctx, apiArgs("graphql", "--input", "-"), payload)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return out, ctxErr
+		failure := requestFailure("POST/GraphQL", "graphql", err, out).(*RequestError)
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && graphqlEnvelopeError(out) != nil {
+			failure.Diagnostic = ParseGraphQLDiagnostic(out)
 		}
+		return out, failure
 	}
 	if gqlErr := graphqlEnvelopeError(out); gqlErr != nil {
 		return out, gqlErr
-	}
-	if err != nil {
-		status := StatusFromError(err, out)
-		if status == 401 || status == 403 {
-			return out, fmt.Errorf("GitHub authentication is required")
-		}
-		return out, fmt.Errorf("GitHub GraphQL request failed")
 	}
 	if len(bytes.TrimSpace(out)) == 0 || !json.Valid(bytes.TrimSpace(out)) {
 		return out, fmt.Errorf("GitHub GraphQL response was not valid JSON")
@@ -177,9 +177,9 @@ func (c Client) ViewerLogin(ctx context.Context) (string, error) {
 	if err != nil {
 		status := StatusFromError(err, body)
 		if status == 401 || status == 403 {
-			return "", fmt.Errorf("GitHub authentication is required")
+			return "", fmt.Errorf("GitHub authentication is required: %w", requestFailure("POST/viewer", "graphql", err, body))
 		}
-		return "", fmt.Errorf("GitHub authenticated actor identity request failed")
+		return "", requestFailure("POST/viewer", "graphql", err, body)
 	}
 	var result struct {
 		Data struct {
@@ -227,6 +227,11 @@ func SafeAPIPath(path string) (string, error) {
 
 // StatusFromError extracts an HTTP status from a secret-safe command failure.
 func StatusFromError(err error, out []byte) int {
+	if _, headers := responseBody(out); headers != nil {
+		if status, e := strconv.Atoi(headers.Get("X-Mar-HTTP-Status")); e == nil {
+			return status
+		}
+	}
 	var ce *CommandError
 	blob := append([]byte{}, out...)
 	if errors.As(err, &ce) {
@@ -238,6 +243,14 @@ func StatusFromError(err error, out []byte) int {
 
 func statusFromOutput(out []byte) int {
 	text := string(out)
+	if strings.HasPrefix(text, "HTTP/") {
+		fields := strings.Fields(strings.SplitN(text, "\n", 2)[0])
+		if len(fields) >= 2 {
+			if status, err := strconv.Atoi(fields[1]); err == nil && status >= 100 && status <= 599 {
+				return status
+			}
+		}
+	}
 	for _, prefix := range []string{"(HTTP ", "HTTP "} {
 		if i := strings.Index(text, prefix); i >= 0 {
 			j := i + len(prefix)
