@@ -7,12 +7,15 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 func isAcceptableStatusClassification(class reviewer.Classification) bool {
 	switch class {
 	case reviewer.InvalidRequest,
+		reviewer.CredentialDetected,
+		reviewer.UsageLimit,
 		reviewer.AuthenticationRequired,
 		reviewer.LaunchFailed,
 		reviewer.NativeFailed,
@@ -51,17 +54,21 @@ func readStatus(outputDir, provider string) error {
 		return reviewerClass(provider, reviewer.InvalidOutput, "status", "status file could not be read")
 	}
 	var status struct {
-		Classification reviewer.Classification `json:"classification"`
-		Phase          string                  `json:"phase"`
-		Message        string                  `json:"message"`
-		ExitCode       *int                    `json:"exit_code"`
-		Signal         string                  `json:"signal"`
+		DiscardedSHA256 string                  `json:"discarded_sha256"`
+		Classification  reviewer.Classification `json:"classification"`
+		Phase           string                  `json:"phase"`
+		Message         string                  `json:"message"`
+		ExitCode        *int                    `json:"exit_code"`
+		Signal          string                  `json:"signal"`
 	}
 	if err := json.Unmarshal(data, &status); err != nil {
 		return reviewerClass(provider, reviewer.InvalidOutput, "status", "status file could not be parsed")
 	}
 	if !isAcceptableStatusClassification(status.Classification) {
 		return reviewerClass(provider, reviewer.InvalidOutput, "status", "status file contains unrecognized classification")
+	}
+	if status.Classification == reviewer.CredentialDetected && !artifacts.ValidSHA256(status.DiscardedSHA256) {
+		return reviewerClass(provider, reviewer.InvalidOutput, "status", "credential rejection has no valid discarded digest")
 	}
 	if status.ExitCode != nil && (*status.ExitCode < 0 || *status.ExitCode > 255) {
 		return reviewerClass(provider, reviewer.InvalidOutput, "status", "status file contains invalid exit code")
@@ -80,11 +87,12 @@ func readStatus(outputDir, provider string) error {
 		message = string(status.Classification)
 	}
 	return &reviewer.Error{
-		Provider:       provider,
-		Classification: status.Classification,
-		Phase:          phase,
-		Message:        message,
-		ExitCode:       status.ExitCode,
-		Signal:         status.Signal,
+		DiscardedSHA256: status.DiscardedSHA256,
+		Provider:        provider,
+		Classification:  status.Classification,
+		Phase:           phase,
+		Message:         message,
+		ExitCode:        status.ExitCode,
+		Signal:          status.Signal,
 	}
 }

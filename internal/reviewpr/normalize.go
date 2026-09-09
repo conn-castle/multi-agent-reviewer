@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -100,6 +101,9 @@ func startNormalization(ctx context.Context, opts Options, env Env, agg Result, 
 		}, stage.NewNormalizationManifest(agg.RunID, attemptID, containerrun.Defaults[reviewer.Codex].Model, containerrun.Defaults[reviewer.Codex].Reasoning, nil, started), started, normalize.PipelineResult{}, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "input", err.Error()))
 	}
 	selection := containerrun.Defaults[reviewer.Codex]
+	if runLoaded.Manifest.Settings != nil {
+		selection = runLoaded.Manifest.Settings.Settings.Synthesis
+	}
 	work := stage.NormalizationWork{
 		RunID:                  agg.RunID,
 		Bucket:                 opts.Bucket,
@@ -134,6 +138,7 @@ func executeNormalization(ctx context.Context, env Env, repoRoot, runDir string,
 	}
 
 	adapter := dockerNormalizer{
+		store: env.Store, bucket: work.Bucket, attempt: work.NormalizationAttemptID,
 		run:   env.RunNormalize,
 		runID: work.RunID,
 		auth:  containerrun.AuthPath(repoRoot, reviewer.Codex),
@@ -177,17 +182,19 @@ func executeNormalization(ctx context.Context, env Env, repoRoot, runDir string,
 }
 
 type dockerNormalizer struct {
-	run   func(context.Context, containerrun.NormalizeJob) ([]int, error)
-	runID string
-	auth  string
-	call  int
+	store           artifacts.Store
+	bucket, attempt string
+	run             func(context.Context, containerrun.NormalizeJob) ([]int, error)
+	runID           string
+	auth            string
+	call            atomic.Int64
 }
 
 func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
-	d.call++
+	call := d.call.Add(1)
 	job := containerrun.NormalizeJob{
 		Provider:   reviewer.Codex,
-		Name:       containerrun.ContainerName("norm", d.runID, fmt.Sprintf("c%02d", d.call)),
+		Name:       containerrun.ContainerName("norm", d.runID, fmt.Sprintf("c%02d", call)),
 		Image:      containerrun.ImageName(reviewer.Codex),
 		Auth:       d.auth,
 		InputDir:   filepath.Dir(req.InputPath),
@@ -200,7 +207,19 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 		Model:      req.Model,
 		Reasoning:  req.Reasoning,
 	}
+	prefix, _ := artifacts.NormalizationPrefix(d.runID, d.attempt)
+	finishEvidence := stage.MirrorEvidence(d.store, d.bucket, fmt.Sprintf("%s/evidence/call-%02d", prefix, call), filepath.Join(job.OutputDir, "evidence"))
 	_, err := d.run(ctx, job)
+	if req.Evidence != nil {
+		*req.Evidence = *reviewer.LocalEvidenceReference(filepath.Join(job.OutputDir, "evidence"), fmt.Sprintf("%s/evidence/call-%02d/index.json", prefix, call))
+	}
+	if evidenceErr := finishEvidence(); evidenceErr != nil {
+		if req.Evidence != nil {
+			req.Evidence.Complete = false
+			req.Evidence.Gap = "local evidence mirror failed"
+		}
+		err = errors.Join(err, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+	}
 	if err == nil {
 		return nil
 	}

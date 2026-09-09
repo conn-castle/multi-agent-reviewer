@@ -188,6 +188,8 @@ func ComposeSources(loaded []LoadedProviderAttempt) []normalize.ProviderSource {
 	out := make([]normalize.ProviderSource, 0, len(loaded))
 	for _, item := range loaded {
 		out = append(out, normalize.ProviderSource{
+			Model:          item.Manifest.Model,
+			Attempt:        item.Manifest.ProviderAttemptID,
 			Provider:       item.Provider,
 			Classification: item.Manifest.Classification,
 			Body:           item.NativeBody,
@@ -308,6 +310,9 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	manifest := req.Manifest
 	runErr := req.RunErr
 	class := reviewer.Classify(runErr)
+	if req.Inspected != nil && req.Inspected.SHA256 != "" {
+		manifest.RawModelOutputSHA256 = req.Inspected.SHA256
+	}
 	attempt := NormalizationResult{AttemptID: work.NormalizationAttemptID}
 	if req.DraftRaw != nil && req.DraftRaw.SHA256 != "" {
 		manifest.RawModelOutputSHA256 = req.DraftRaw.SHA256
@@ -358,6 +363,9 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	}
 	var classifiedErr *reviewer.Error
 	if errors.As(runErr, &classifiedErr) {
+		if class == reviewer.CredentialDetected && classifiedErr.DiscardedSHA256 != "" {
+			manifest.DiscardedNormalizedOutput = &DiscardedObject{SHA256: classifiedErr.DiscardedSHA256, Reason: string(class)}
+		}
 		if classifiedErr.Provider == "" {
 			classifiedErr.Provider = manifests.ScopeAggregate
 		}

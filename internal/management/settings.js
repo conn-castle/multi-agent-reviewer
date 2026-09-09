@@ -3,6 +3,18 @@
 const form = document.getElementById("review-settings-form");
 const fieldsValue = (fields) => [...fields.querySelectorAll("input")].map(input => input.type === "checkbox" ? input.checked : input.value);
 
+const syncAntigravityVariant = () => {
+  const model = document.getElementById("antigravity_model").value.trim();
+  const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(/^gemini-.+-(low|medium|high)$/);
+  const effort = document.getElementById("antigravity_reasoning");
+  const fixed = match ? match[1].toLowerCase() : "";
+  document.getElementById("antigravity_effort_field").hidden = !!fixed;
+  effort.readOnly = !!fixed;
+  effort.required = !fixed;
+  if (fixed) effort.value = fixed;
+};
+syncAntigravityVariant();
+
 for (const checkbox of document.querySelectorAll("[data-inherit]")) {
   const fields = document.getElementById(checkbox.dataset.inherit);
   const source = document.getElementById(checkbox.dataset.source);
@@ -22,6 +34,7 @@ for (const checkbox of document.querySelectorAll("[data-inherit]")) {
     }
     fields.disabled = checkbox.checked;
     source.textContent = checkbox.checked ? "Installation default" : "Repository override";
+    syncAntigravityVariant();
   };
   checkbox.addEventListener("change", update);
   fields.disabled = checkbox.checked;
@@ -33,6 +46,7 @@ const saveLabel = saveButton.textContent;
 let submitting = false;
 const changed = () => form.dataset.unsaved === "true" || JSON.stringify(fieldsValue(form)) !== initial;
 const updateSummary = () => {
+  syncAntigravityVariant();
   const count = [...form.querySelectorAll("[data-reviewer-enabled]")].filter(input => input.checked).length;
   document.getElementById("reviewer-summary").textContent = `${count} of 4 enabled`;
   document.getElementById("reviews-paused").hidden = count !== 0;

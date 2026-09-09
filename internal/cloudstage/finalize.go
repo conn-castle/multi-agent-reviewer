@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -14,9 +15,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
-func Finalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
+func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	host = host.defaults()
 	req, err := DecodeFinalize(raw)
 	if err != nil {
@@ -29,6 +31,16 @@ func Finalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err != nil {
 		return finalizerFailed(req, host, err)
 	}
+	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/finalization/timing")
+	if err != nil {
+		return finalizerFailed(req, host, err)
+	}
+	defer func() {
+		retErr = errors.Join(retErr, trace.Finish())
+		if retErr != nil {
+			outcome.Status = StatusFinalizerFailed
+		}
+	}()
 	finalReq, err := RequestFromExactKeys(ctx, store, req)
 	if err != nil {
 		return finalizerFailed(req, host, err)
@@ -41,7 +53,9 @@ func Finalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		}
 		dbURL = secretURL
 	}
+	phase := telemetry.Start(ctx, "database_connect_resume")
 	db, err := postgres.OpenWithResume(ctx, dbURL)
+	phase(err)
 	if err != nil {
 		return finalizerFailed(req, host, err)
 	}

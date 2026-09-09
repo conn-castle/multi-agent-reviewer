@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -28,14 +29,16 @@ type Runner interface {
 // ProcessSpec is the native process boundary. Child environments start empty
 // plus a short common/provider allowlist and explicit assignments.
 type ProcessSpec struct {
-	Path       string
-	Args       []string
-	Dir        string
-	ExtraEnv   []EnvAssignment
-	ExtraAllow []string
-	Limit      int
-	Stdin      []byte
-	Credential *syscall.Credential
+	Path            string
+	Args            []string
+	Dir             string
+	ExtraEnv        []EnvAssignment
+	ExtraAllow      []string
+	Limit           int
+	Stdin           []byte
+	Credential      *syscall.Credential
+	Evidence        *EvidenceConfig
+	DiagnosticFiles []string
 }
 
 // EnvAssignment is an explicit child environment value. Values are never logged.
@@ -90,7 +93,9 @@ var commonAllow = []string{
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
+	capture := startEvidence(spec.Evidence)
+	defer func() { returnedErr = errors.Join(returnedErr, capture.finish(returned, returnedErr)) }()
 	if ctx == nil {
 		return ProcessResult{}, classified("", "process", LaunchFailed, "nil context")
 	}
@@ -120,6 +125,20 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, e
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	if capture != nil {
+		capture.mu.Lock()
+		cmd.Stdout = io.MultiWriter(stdout, capture.stream("stdout"))
+		cmd.Stderr = io.MultiWriter(stderr, capture.stream("stderr"))
+		invocation := capture.stream("invocation")
+		capture.mu.Unlock()
+		metadata, _ := json.Marshal(struct {
+			Executable string   `json:"executable"`
+			Args       []string `json:"args"`
+			Stdin      string   `json:"stdin"`
+		}{spec.Path, spec.Args, string(spec.Stdin)})
+		_, _ = invocation.Write(append(metadata, '\n'))
+		zero(metadata)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if spec.Credential != nil {
 		cred := *spec.Credential
@@ -131,18 +150,18 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, e
 	if err := cmd.Start(); err != nil {
 		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
 	}
+	finishFiles := capture.followFiles(spec.DiagnosticFiles)
 	waitErr := cmd.Wait()
+	finishFiles()
 	result := ProcessResult{Stdout: stdout.bytes(), Stderr: stderr.bytes()}
 	if cmd.ProcessState != nil {
 		result.ExitCode, result.Signal = processOutcome(cmd.ProcessState)
 	}
 	if ctx.Err() != nil {
-		result.zero()
-		return ProcessResult{}, ctx.Err()
+		return result, ctx.Err()
 	}
 	if stdout.overflow || stderr.overflow {
-		result.zero()
-		return ProcessResult{}, classified("", "process", InvalidOutput, "native transport output exceeded the capture limit")
+		return result, classified("", "process", InvalidOutput, "native transport output exceeded the parsing limit; consult execution evidence")
 	}
 	if waitErr == nil {
 		return result, nil

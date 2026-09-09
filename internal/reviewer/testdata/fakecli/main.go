@@ -95,7 +95,7 @@ func writeBody(body string) {
 			os.Exit(2)
 		}
 		_ = os.WriteFile(path, []byte(body+"\n"), 0o600)
-	case contains(args, "--output-format") && contains(args, "stream-json"):
+	case contains(args, "--output-format") && contains(args, "stream-json") && !contains(args, "--safe-mode"):
 		fmt.Println(`{"event":"init"}`)
 		encoded, _ := json.Marshal(map[string]any{"event": "result", "result": map[string]string{"status": "SUCCESS", "response": body}})
 		fmt.Println(string(encoded))
@@ -121,7 +121,7 @@ func writeCredential() {
 	case contains(args, "review") && contains(args, "exec"):
 		path := flagValue(args, "--output-last-message")
 		_ = os.WriteFile(path, []byte("token "+secret+"\n"), 0o600)
-	case contains(args, "stream-json"):
+	case contains(args, "stream-json") && !contains(args, "--safe-mode"):
 		fmt.Println(`{"event":"result","result":{"status":"SUCCESS","response":"token ` + secret + `"}}`)
 	case contains(args, "--single"):
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"stopReason": "end_turn", "text": "token " + secret})

@@ -27,12 +27,13 @@ type Classification string
 // Error is a secret-safe classified failure. Error() contains only provider,
 // phase, classification, and a short safe message.
 type Error struct {
-	Provider       string
-	Classification Classification
-	Phase          string
-	Message        string
-	ExitCode       *int
-	Signal         string
+	DiscardedSHA256 string
+	Provider        string
+	Classification  Classification
+	Phase           string
+	Message         string
+	ExitCode        *int
+	Signal          string
 }
 
 func (e *Error) Error() string {

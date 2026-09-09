@@ -368,6 +368,7 @@ export class ReviewerStack extends cdk.Stack {
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
       s3ReadPatterns: ["runs/*"],
+      s3WritePrefix: "runs/*/finalization/timing/",
       databaseSecret: aurora.secret,
     });
     const fixtureFinalizeTask = trustedStage(this, "FixtureFinalizeTask", {
@@ -378,6 +379,7 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: finalizerSg,
       bucket,
       s3ReadPatterns: ["runs/*"],
+      s3WritePrefix: "runs/*/finalization/timing/",
       databaseSecret: aurora.secret,
     });
 
@@ -446,6 +448,7 @@ export class ReviewerStack extends cdk.Stack {
       repository.repositoryUriForDigest(props.imageDigests["review-status"]),
     );
     githubKey.grantRead(reporting);
+    grantCreateOnly(bucket, reporting.role!, "runs/*/status/");
     grantReadOnly(bucket, reporting.role!, [
       "runs/*/head.json",
       "runs/*/preparation.json",

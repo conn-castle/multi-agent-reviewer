@@ -29,6 +29,18 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 	if _, err := DecodeNormalizationAttempt(append(raw, '\n')); err != nil {
 		t.Fatalf("valid failed attempt rejected: %v", err)
 	}
+	legacy := base
+	legacy.SchemaVersion = "normalization-attempt-manifest.v5"
+	legacy.Instruction = &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v5"}
+	legacyRaw, _ := json.Marshal(legacy)
+	if _, err := DecodeNormalizationAttempt(legacyRaw); err != nil {
+		t.Fatalf("released v5 history became unreadable: %v", err)
+	}
+	legacy.SchemaVersion = "normalization-attempt-manifest.v4"
+	legacyRaw, _ = json.Marshal(legacy)
+	if _, err := DecodeNormalizationAttempt(legacyRaw); err == nil {
+		t.Fatal("unsupported history silently accepted")
+	}
 
 	linked := LinkedObject{Path: "diff.patch", SizeBytes: 4, SHA256: validSHA}
 	cases := []struct {
@@ -88,7 +100,7 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 		CompletedAt:            "2026-09-04T04:01:00Z",
 		ElapsedMS:              1000,
 		RawModelOutputSHA256:   validSHA,
-		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v5"},
+		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: validSHA, Version: "normalization-instruction.v6"},
 		OutputSchema:           &VersionedObject{Path: "output-schema", SizeBytes: 4, SHA256: validSHA, Version: "normalized-review.v3"},
 		ModelInput:             &RetainedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
 		Input: &NormalizationInput{

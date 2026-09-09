@@ -559,12 +559,31 @@ func writeNormalizeSchema(t *testing.T, root string) {
 }
 
 func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
-	body := []byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`)
-	switch job.Operation {
-	case string(normalize.OpDisposition):
-		body = []byte(`{"outcome":"drop","target_id":null,"added_content":null,"rationale":"Not on the reviewed diff and not a PR-wide defect."}`)
-	case string(normalize.OpReconcile):
-		body = []byte(`{"overall_markdown":"Looks good.","event":"APPROVE"}`)
+	input, err := os.ReadFile(filepath.Join(job.InputDir, job.InputFile))
+	if err != nil {
+		return nil, err
+	}
+	var body []byte
+	if job.Operation == string(normalize.OpExtract) {
+		var source struct {
+			Source string `json:"source"`
+		}
+		if err := json.Unmarshal(input, &source); err != nil {
+			return nil, err
+		}
+		body, _ = json.Marshal(map[string]any{"segments": []normalize.SourceSegment{{Text: source.Source, Kind: "context", Reason: "Fixture review has no concrete finding."}}})
+	} else {
+		var p struct {
+			Findings []normalize.SourceFinding `json:"findings"`
+		}
+		if err := json.Unmarshal(input, &p); err != nil {
+			return nil, err
+		}
+		g := normalize.Grouping{Groups: []normalize.FindingGroup{}, Event: normalize.EventApprove, OverallMarkdown: "Looks good."}
+		for _, f := range p.Findings {
+			g.Groups = append(g.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct finding."})
+		}
+		body, _ = json.Marshal(g)
 	}
 	return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
 }

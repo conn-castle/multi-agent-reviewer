@@ -5,15 +5,18 @@ package reviewstatus
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type Executions interface {
@@ -22,6 +25,7 @@ type Executions interface {
 }
 
 type Reporter struct {
+	Evidence        artifacts.Store
 	SFN             Executions
 	ExecutionPrefix string
 	Bucket          string
@@ -40,7 +44,7 @@ type Event struct {
 
 // Report always reloads current execution state, including for delayed events.
 // The deployed function has reserved concurrency one to serialize Check upserts.
-func (r Reporter) Report(ctx context.Context, event Event) error {
+func (r Reporter) Report(ctx context.Context, event Event) (retErr error) {
 	arn := event.ExecutionARN
 	if arn == "" {
 		arn = event.Detail.ExecutionARN
@@ -56,6 +60,15 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 	req, err := cloudstage.DecodePrepare([]byte(aws.ToString(execution.Input)))
 	if err != nil || req.Bucket != r.Bucket {
 		return fmt.Errorf("review execution input is invalid")
+	}
+	if r.Evidence != nil {
+		var trace *telemetry.Trace
+		ctx, trace, err = telemetry.With(ctx, r.Evidence, r.Bucket, "runs/"+req.RunID+"/status/timing")
+		if err != nil {
+			defer func(e error) { retErr = errors.Join(retErr, e) }(err)
+		} else {
+			defer func() { retErr = errors.Join(retErr, trace.Finish()) }()
+		}
 	}
 	owner, name, _ := prepare.ParseRepository(req.Repository) // DecodePrepare validated it.
 	req.Repository = owner + "/" + name
@@ -91,6 +104,11 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 		}
 	}
 	states := taskStates(history)
+	var retentionErr error
+	if r.Evidence != nil {
+		retentionErr = retainControlHistory(ctx, r.Evidence, r.Bucket, req.RunID, history)
+	}
+	defer func() { retErr = errors.Join(retErr, retentionErr) }()
 	terminal := execution.Status != types.ExecutionStatusRunning || event.Failed
 	finished := terminal || states["Finalize"] == "success"
 	check := Check{Name: CheckName, RunID: req.RunID, Status: "in_progress", Output: Output{Title: "Review in progress"}}
@@ -173,6 +191,9 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 				class = "invalid_manifest"
 			} else {
 				class = m.Classification
+				if m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete {
+					fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", provider.Provider)
+				}
 				if m.Outcome == "success" {
 					successes++
 				}
@@ -230,7 +251,12 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 	}
 	summary.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
 	check.Output.Summary = summary.String()
+	if retentionErr != nil {
+		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the reporting error for this run.\n"
+	}
+	phase := telemetry.Start(ctx, "github_check_update")
 	checkErr := github.Upsert(ctx, req.Repository, check)
+	phase(checkErr)
 	// Acknowledgment is persistent, not a live-running indicator. Do not react
 	// to a run that failed before producing a prepared review snapshot.
 	var reactionErr error

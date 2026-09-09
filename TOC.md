@@ -10,6 +10,8 @@ prescribing architecture or future structure.
 - [`docs/installation.md`](docs/installation.md) — Packaged CLI installation, AWS prerequisites, and verification
 - [`docs/architecture.md`](docs/architecture.md) — Logical system structure,
   boundaries, and deferred decisions
+- [`docs/review-evidence.md`](docs/review-evidence.md) — Retention, redaction, completeness, and latency interpretation
+- [`docs/agent-instructions.md`](docs/agent-instructions.md) — Product and development-agent instruction-file inventory
 - [`docs/container-stages.md`](docs/container-stages.md) — Container invocation,
   credentials, permissions, and stage handoffs
 - [`TOC.md`](TOC.md) — This repository map
@@ -27,7 +29,7 @@ prescribing architecture or future structure.
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
 - [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
-  adapter, diff membership, per-finding disposition pipeline, and JSON
+  adapter, source-preserving extraction, duplicate selection, diff placement, and JSON
   contract validation
 - [`internal/prepare/`](internal/prepare/) — trusted GitHub PR snapshot
   preparation, checkout sanitization, and archive packing

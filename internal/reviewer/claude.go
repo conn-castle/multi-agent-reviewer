@@ -1,7 +1,10 @@
 package reviewer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"path/filepath"
 	"strings"
 )
 
@@ -24,9 +27,11 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		return err
 	}
 	runtime := inv.projectedRuntime
+	diagnosticPath := filepath.Join(runtime.Work, "native-debug.log")
 	args := []string{
 		"--print", "/review\n\n" + reviewInstruction(req),
-		"--output-format", "json",
+		"--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text",
+		"--debug-file", diagnosticPath,
 		"--dangerously-skip-permissions",
 		"--permission-prompts", "none",
 		"--no-session-persistence",
@@ -47,24 +52,47 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		extra = append(extra, EnvAssignment{Name: "CLAUDE_CODE_OAUTH_TOKEN", Value: r.ClaudeOAuthToken})
 	}
 	spec := ProcessSpec{
-		Path:       binary,
-		Args:       args,
-		Dir:        req.CheckoutPath,
-		ExtraEnv:   extra,
-		Credential: r.Credential,
+		Path:            binary,
+		Args:            args,
+		Dir:             req.CheckoutPath,
+		ExtraEnv:        extra,
+		Credential:      r.Credential,
+		DiagnosticFiles: []string{diagnosticPath},
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "print-review", result, runErr); err != nil {
 		result.zero()
 		return inv.finish(err)
 	}
-	body, err := extractClaudeResult(result.Stdout)
+	body, err := extractClaudeStream(result.Stdout)
 	result.zero()
 	if err != nil {
 		return inv.finish(err)
 	}
-	_, err = writeAcceptedOutput(provider, req.OutputPath, body)
+	_, err = r.Config.writeOutput(provider, req.OutputPath, body)
 	return inv.finish(err)
+}
+
+func extractClaudeStream(stdout []byte) ([]byte, error) {
+	var terminal []byte
+	for _, line := range bytes.Split(stdout, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var envelope struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(line, &envelope) != nil {
+			return nil, classified(Claude, "extract", InvalidOutput, "invalid native stream event")
+		}
+		if envelope.Type == "result" {
+			if terminal != nil {
+				return nil, classified(Claude, "extract", InvalidOutput, "multiple native result events")
+			}
+			terminal = line
+		}
+	}
+	return extractClaudeResult(terminal)
 }
 
 func extractClaudeResult(stdout []byte) ([]byte, error) {

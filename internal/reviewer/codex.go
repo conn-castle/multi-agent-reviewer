@@ -1,8 +1,11 @@
 package reviewer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -60,9 +63,55 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		result.zero()
 		return inv.finish(err)
 	}
+	// Assistant messages may contain findings absent from the last-message
+	// file. Preserve them as source text; downstream extraction distinguishes
+	// findings from progress prose. Tool output stays in private evidence.
+	inspected, readErr := InspectNativeFile(provider, nativePath)
+	if readErr != nil {
+		result.zero()
+		if inspected.CredentialDetected {
+			return inv.finish(&Error{Provider: provider, Phase: "output", Classification: CredentialDetected, Message: inspected.Message, DiscardedSHA256: inspected.Meta.SHA256})
+		}
+		return inv.finish(readErr)
+	}
+	final := inspected.Body
+	if err := os.Remove(nativePath); err != nil {
+		result.zero()
+		zero(final)
+		return inv.finish(classified(provider, "output", InvalidOutput, "native temporary output could not be removed"))
+	}
+	body := codexReviewTranscript(result.Stdout, final)
 	result.zero()
-	_, err = promoteAcceptedOutput(provider, nativePath, req.OutputPath)
+	zero(final)
+	_, err = r.Config.writeOutput(provider, req.OutputPath, body)
+	zero(body)
 	return inv.finish(err)
+}
+
+func codexReviewTranscript(events, final []byte) []byte {
+	var bodies []string
+	seen := map[string]bool{}
+	for _, line := range bytes.Split(events, []byte("\n")) {
+		var event struct {
+			Type string `json:"type"`
+			Item struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(line, &event) != nil || event.Type != "item.completed" || event.Item.Type != "agent_message" {
+			continue
+		}
+		text := event.Item.Text
+		if strings.TrimSpace(text) != "" && !seen[text] {
+			bodies = append(bodies, text)
+			seen[text] = true
+		}
+	}
+	if !seen[string(final)] && !seen[strings.TrimSuffix(string(final), "\n")] {
+		bodies = append(bodies, string(final))
+	}
+	return []byte(strings.Join(bodies, "\n\n"))
 }
 
 // QuoteTOML returns a double-quoted TOML string.

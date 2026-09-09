@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
@@ -22,6 +24,40 @@ import (
 const runID = "testrun000000001"
 const normID = "testnorm00000001"
 const executionARN = "arn:aws:states:us-east-1:123456789012:execution:review:test"
+
+type evidenceStore struct {
+	artifacts.Store
+	objects map[string][]byte
+	fail    bool
+}
+
+func (s *evidenceStore) PutImmutable(_ context.Context, _, key string, r io.Reader, _ int64, _, _ string) error {
+	if s.fail {
+		return errors.New("backend secret payload")
+	}
+	b, err := io.ReadAll(r)
+	s.objects[key] = b
+	return err
+}
+func TestReporterRetainsOnlySafeControlAndCheckTiming(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	s := &evidenceStore{objects: map[string][]byte{}}
+	h.r.Evidence = s
+	h.execution.history = []types.HistoryEvent{{Id: 1, Type: types.HistoryEventTypeExecutionStarted, ExecutionStartedEventDetails: &types.ExecutionStartedEventDetails{Input: aws.String("secret input")}}}
+	h.report(t)
+	var all strings.Builder
+	for _, b := range s.objects {
+		all.Write(b)
+	}
+	if strings.Contains(all.String(), "secret input") || !strings.Contains(all.String(), "workflow-timing.v1") || !strings.Contains(all.String(), "github_check_update") {
+		t.Fatal("unsafe or absent retained telemetry")
+	}
+	s.fail = true
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unsafe or missing retention error: %v", err)
+	}
+}
 
 type executionStub struct {
 	description sfn.DescribeExecutionOutput

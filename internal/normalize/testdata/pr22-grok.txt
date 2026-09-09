@@ -1,0 +1,71 @@
+I'll start by reading the pull-request context and inspecting the specified git range, then review the diffs against that context only.I'll load the PR metadata, conversation, and the mechanical diff so the review is grounded in that range.The PR adds review settings plus branding. Next I’ll inspect the core packages, the diff, and how those settings are applied.I’ll keep going through the apply path—webhook, prepare, hosted start, and reviewer—because that’s where settings actually take effect.The range adds real review-settings plumbing (schema, DynamoDB, snapshot into prepare/run manifests, webhook admission). The problems below are in how that configuration is resolved and how the management UI reports readiness.
+
+## Findings
+
+### 1. `hosted-start` now pulls the GitHub App private key onto the operator workstation
+
+`reviewer hosted-start` always calls `hostedSettings`, which reuses `githubonboarding.InstallationCheck` solely to map `--repo owner/name` to a numeric repository ID:
+
+```483:507:cmd/reviewer/main.go
+func hostedSettings(ctx context.Context, clients hosted.Clients, outputs hosted.Outputs, repository string) (*reviewsettings.Snapshot, error) {
+	if outputs.SettingsTable == "" {
+		return nil, fmt.Errorf("update this installation before configuring a hosted review")
+	}
+	status, err := githubonboarding.InstallationCheck(clients.SSM, outputs.GitHubAppID, outputs.GitHubInstallationID)(ctx)
+	// ...
+	for _, repo := range status.Repositories {
+		if strings.EqualFold(repo.Name, repository) {
+			id = repo.ID
+			break
+		}
+	}
+```
+
+`InstallationCheck` decrypts `/multi-agent-reviewer/github-app/private-key`, builds an App JWT, and mints an installation token:
+
+```15:25:internal/githubonboarding/readiness.go
+		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/github-app/private-key"), WithDecryption: aws.Bool(true)})
+		if err != nil || out == nil || out.Parameter == nil {
+			return management.InstallationStatus{}, errors.New("GitHub App credentials are unavailable; reconnect the App")
+		}
+		return (Client{}).CheckInstallation(ctx, appID, installationID, aws.ToString(out.Parameter.Value))
+```
+
+Before this change, `hosted-start` only needed hosted outputs + Step Functions. The App private key stayed in SSM and in-cloud tasks. This path now copies that key into a local CLI process on every start.
+
+It also inherits `CheckInstallation`’s 8-second deadline and full repository pagination. A large installation, a slow GitHub, or a GitHub outage fails `hosted-start` even when the operator already passed a valid `owner/name`. Webhook admission does not have this problem: it uses `event.Repository.ID` from the signed payload.
+
+Resolve the ID without the App key (explicit `--repository-id`, a single `GET /repos/{owner}/{repo}`, or a management-side lookup). Keep `InstallationCheck` on the in-AWS management path.
+
+### 2. “Setup complete” still requires all four connections after settings-aware copy
+
+The workspace copy now tells operators to connect only configured reviewers (plus Codex for synthesis):
+
+```32:36:internal/management/page.html
+<section class="card"><h2>Review settings</h2><p>Choose reviewers, models, and reasoning effort. Set installation defaults or customize a repository.</p><a class="button" href="/settings">Configure reviews</a></section>
+{{if .HasConnections}}<section class="card"><h2>{{if .Ready}}Setup complete · Try your first review{{else}}Review connections{{end}}</h2><p>Connect the accounts used by your configured reviewers. Codex also combines the findings into one review.</p>
+```
+
+`Ready` still ANDs every provider in `connectionProviders` (`codex`, `claude`, `antigravity`, `grok`) and never reads `Handler.Settings`:
+
+```44:50:internal/management/readiness.go
+	p.Ready = true
+	p.Providers = make([]connectionView, len(connectionProviders))
+	for range connectionProviders {
+		r := <-results
+		p.Providers[r.index] = r.view
+		p.Ready = p.Ready && r.view.Connected
+	}
+```
+
+Docs disagree with themselves: “Connect the accounts enabled in your review settings, plus Codex” vs “Once all four sign-ins complete … the workspace shows **Setup complete**” (`docs/installation.md`).
+
+Disabling Grok (or any reviewer) still blocks “Setup complete” until that unused account is connected. Load effective settings on the home page and require connections for enabled reviewers plus Codex synthesis.
+
+### 3. Uninstalled-repo overrides are stuck and can fail-closed for the whole installation
+
+Overrides are keyed by GitHub repository ID and stored in one DynamoDB document. Saving a repository scope is rejected unless that ID is in the live installation list (403). Installation-default saves never prune `doc.Repositories`. There is no delete/prune control.
+
+After a repo is removed from the App, its override remains, cannot be edited, and still counts toward the 350 KiB `Document.Validate` cap. `Load` validates the whole document, and webhook admission 503s every delivery when load/validate fails. One bloated or corrupted override record can stall all reviews, not just that repository.
+
+Add an explicit remove for overrides (including IDs no longer in the installation), and fail validation/admission per repository when possible instead of rejecting the entire settings document.

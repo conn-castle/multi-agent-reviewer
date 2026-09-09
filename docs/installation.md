@@ -276,6 +276,14 @@ settings. Each reviewer row controls enablement, native model ID, and reasoning
 effort. **Final review · Codex** separately controls the model and reasoning used to
 combine findings; disabling the Codex reviewer does not disable synthesis.
 
+Antigravity Gemini variants are a single model selection, displayed as, for
+example, **Gemini 3.8 Flash (High)**. MAR stores the native ID
+`gemini-3.8-flash-high` and derives the matching effort automatically; there is
+no separate effort choice for these variants. Native IDs are also accepted.
+Suggestions are not an exhaustive catalog. Other Antigravity models retain
+their independent effort field. The native adapter still sends the matching
+`--model` and `--effort` flags.
+
 Repository rows use installation defaults until **Use installation defaults** is
 unchecked. An override replaces the whole row. Checking inheritance again removes
 that override, including any pinned model choice. Overrides follow GitHub's numeric
