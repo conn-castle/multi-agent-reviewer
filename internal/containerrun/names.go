@@ -5,21 +5,20 @@ import (
 	"path/filepath"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // Selection is one confirmed native model/reasoning pair.
-type Selection struct {
-	Model     string
-	Reasoning string
-}
+type Selection = reviewsettings.Selection
 
 // Defaults are the four confirmed local selections.
-var Defaults = map[string]Selection{
-	reviewer.Codex:       {Model: "gpt-5.6-luna", Reasoning: "low"},
-	reviewer.Claude:      {Model: "sonnet", Reasoning: "low"},
-	reviewer.Antigravity: {Model: "gemini-3.8-flash-low", Reasoning: "low"},
-	reviewer.Grok:        {Model: "grok-4.6", Reasoning: "low"},
-}
+var Defaults = func() map[string]Selection {
+	selections := map[string]Selection{}
+	for p, r := range reviewsettings.Defaults().Reviewers {
+		selections[p] = r.Selection
+	}
+	return selections
+}()
 
 // AuthDir is the gitignored host auth directory for a provider.
 func AuthDir(provider string) string {

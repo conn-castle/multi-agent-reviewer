@@ -1,11 +1,13 @@
 package cloudstage
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestFailureDetailKeepsSafeDiagnosisOnly(t *testing.T) {
@@ -32,6 +34,41 @@ func TestDecodePrepareRejectsUnknownFieldsAndInvalidIDs(t *testing.T) {
 	}
 	if req.RunID != "abcdefghijklmnop" || req.Providers[0].Provider != "codex" {
 		t.Fatalf("%+v", req)
+	}
+}
+
+func TestDecodePrepareRejectsDisabledAndUnknownReviewers(t *testing.T) {
+	snapshot := func() reviewsettings.Snapshot {
+		t.Helper()
+		s, err := reviewsettings.Empty().Resolve(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	encode := func(providers []ProviderWork, settings *reviewsettings.Snapshot) []byte {
+		t.Helper()
+		raw, err := json.Marshal(PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", NormalizationAttemptID: "aggregatenorm000", Providers: providers, Settings: settings})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	s := snapshot()
+	if _, err := DecodePrepare(encode([]ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, &s)); err != nil {
+		t.Fatal(err)
+	}
+	disabled := snapshot()
+	value := disabled.Settings.Reviewers["codex"]
+	value.Enabled = false
+	disabled.Settings.Reviewers["codex"] = value
+	_, err := DecodePrepare(encode([]ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, &disabled))
+	if err == nil || err.Error() != "selected reviewer codex is disabled" {
+		t.Fatalf("disabled reviewer: %v", err)
+	}
+	_, err = DecodePrepare(encode([]ProviderWork{{Provider: "unknown", ProviderAttemptID: "codexattempt0001"}}, &s))
+	if err == nil || !strings.Contains(err.Error(), `unknown provider "unknown"`) {
+		t.Fatalf("unknown provider: %v", err)
 	}
 }
 

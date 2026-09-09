@@ -76,6 +76,22 @@ func TestLoadOutputsInvalidJSONOrMissingFields(t *testing.T) {
 	}
 }
 
+func TestLoadOutputsAcceptsNumericOrStringGitHubIDs(t *testing.T) {
+	for _, val := range []string{
+		`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":4697897,"githubInstallationId":156094796}`,
+		`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":"4697897","githubInstallationId":"156094796"}`,
+	} {
+		outputs, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(val)})
+		if err != nil || outputs.GitHubAppID != 4697897 || outputs.GitHubInstallationID != 156094796 {
+			t.Fatalf("%s: %+v %v", val, outputs, err)
+		}
+	}
+	_, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":"not-a-number"}`)})
+	if err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("invalid github id accepted: %v", err)
+	}
+}
+
 func TestLoadClientsWrapsConfigurationError(t *testing.T) {
 	t.Setenv("AWS_PROFILE", "nonexistent-profile-12345")
 	t.Setenv("AWS_CONFIG_FILE", "/dev/null")

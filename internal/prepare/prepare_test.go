@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestParseRepository(t *testing.T) {
@@ -214,6 +215,32 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 	diff, err := os.ReadFile(filepath.Join(work, "diff.patch"))
 	if err != nil || !strings.Contains(string(diff), "README") {
 		t.Fatalf("diff=%s err=%v", diff, err)
+	}
+}
+
+func TestPrepareRejectsMismatchedSettingsBeforeClaim(t *testing.T) {
+	_, base, head := localRepo(t)
+	work := t.TempDir()
+	snapshot, err := reviewsettings.Empty().Resolve(99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := false
+	_, err = Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work, Settings: &snapshot}, Deps{
+		Run: githubStub(t, base, head),
+		ClaimHead: func(context.Context, int64, int, string) error {
+			claimed = true
+			return nil
+		},
+	})
+	if claimed {
+		t.Fatal("mismatched settings claimed the head")
+	}
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("claimed=%v err=%v", claimed, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "checkout")); !os.IsNotExist(err) {
+		t.Fatal("invalid settings cloned the head")
 	}
 }
 
@@ -646,10 +673,36 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	}
 	req := Request{RunID: "abcdefghijklmnop", PullNumber: 3, Providers: []string{"codex", "grok"}}
 	resolved := &resolvedPR{Owner: "acme", Name: "widget", RepositoryID: 9, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBase: strings.Repeat("a", 40)}
+	snapshot, err := reviewsettings.Empty().Resolve(9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Settings.Synthesis = reviewsettings.Selection{Model: "separate-synthesis", Reasoning: "high"}
+	req.Settings = &snapshot
 	first, raw1, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), work)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var decoded Manifest
+	if err := json.Unmarshal(raw1, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Settings == nil || decoded.Settings.RepositoryID != 9 || decoded.Settings.Settings.Synthesis.Model != "separate-synthesis" {
+		t.Fatal("settings missing from serialized run manifest")
+	}
+	bad := decoded
+	bad.Repository.ID = 10
+	if err := validateSettings(bad); err == nil {
+		t.Fatal("settings identity mismatch accepted")
+	}
+	disabled := snapshot.Settings.Reviewers["codex"]
+	disabled.Enabled = false
+	snapshot.Settings.Reviewers["codex"] = disabled
+	if _, _, err := buildManifest(req, resolved, time.Now(), work); err == nil {
+		t.Fatal("disabled provider accepted by preparation")
+	}
+	disabled.Enabled = true
+	snapshot.Settings.Reviewers["codex"] = disabled
 	second, raw2, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), work)
 	if err != nil {
 		t.Fatal(err)

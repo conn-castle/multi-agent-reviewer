@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -115,6 +116,23 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	}
 	if code := runCloudStage([]string{"unknown-stage"}); code != 2 {
 		t.Fatalf("unknown command exit=%d", code)
+	}
+}
+
+func TestGitHubRepositoryIDUsesCanonicalIdentity(t *testing.T) {
+	id, err := githubRepositoryID(context.Background(), "acme", "widget", func(_ context.Context, path string) (int, []byte, error) {
+		if path != "repos/acme/widget" {
+			t.Fatalf("path=%s", path)
+		}
+		return 200, []byte(`{"id":42,"full_name":"Acme/Widget"}`), nil
+	})
+	if err != nil || id != 42 {
+		t.Fatalf("id=%d err=%v", id, err)
+	}
+	if _, err := githubRepositoryID(context.Background(), "acme", "widget", func(context.Context, string) (int, []byte, error) {
+		return 404, nil, errors.New("missing")
+	}); err == nil || !strings.Contains(err.Error(), "not accessible") {
+		t.Fatalf("missing repo: %v", err)
 	}
 }
 

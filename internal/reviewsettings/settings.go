@@ -1,0 +1,179 @@
+// Package reviewsettings defines administrator-owned review settings.
+// It deliberately does not define review triggers, timeouts or scheduling.
+package reviewsettings
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+)
+
+var Providers = []string{"codex", "claude", "antigravity", "grok"}
+
+type Selection struct {
+	Model     string `json:"model"`
+	Reasoning string `json:"reasoning"`
+}
+
+type Reviewer struct {
+	Enabled bool `json:"enabled"`
+	Selection
+}
+
+type Settings struct {
+	Reviewers map[string]Reviewer `json:"reviewers"`
+	Synthesis Selection           `json:"synthesis"`
+}
+
+// Override replaces complete reviewer rows; omitted rows remain inherited.
+type Override struct {
+	Name      string              `json:"name"`
+	Reviewers map[string]Reviewer `json:"reviewers,omitempty"`
+	Synthesis *Selection          `json:"synthesis,omitempty"`
+}
+
+type Document struct {
+	Revision     int64               `json:"revision"`
+	Defaults     Settings            `json:"defaults"`
+	Repositories map[string]Override `json:"repositories"`
+}
+
+type Snapshot struct {
+	Revision     int64    `json:"revision"`
+	RepositoryID int64    `json:"repository_id"`
+	Settings     Settings `json:"settings"`
+}
+
+func Defaults() Settings {
+	return Settings{Reviewers: map[string]Reviewer{
+		"codex":       {true, Selection{"gpt-5.6-luna", "low"}},
+		"claude":      {true, Selection{"sonnet", "low"}},
+		"antigravity": {true, Selection{"gemini-3.8-flash-low", "low"}},
+		"grok":        {true, Selection{"grok-4.6", "low"}},
+	}, Synthesis: Selection{"gpt-5.6-luna", "low"}}
+}
+
+func Empty() Document { return Document{Defaults: Defaults(), Repositories: map[string]Override{}} }
+
+// Models are native provider identifiers, not shell fragments or API endpoints.
+// Syntax checks cannot prove a subscription is entitled to a particular model.
+var modelID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$`)
+var effort = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+type SelectionError struct{ Field, Message string }
+
+func (e *SelectionError) Error() string { return e.Message }
+
+func (s Selection) Validate() error {
+	if !modelID.MatchString(s.Model) {
+		return &SelectionError{Field: "model", Message: "model must be a provider model ID (1–128 characters, no spaces)"}
+	}
+	if !effort.MatchString(s.Reasoning) {
+		return &SelectionError{Field: "reasoning", Message: "reasoning must be a provider effort value (1–32 lowercase letters, digits, underscores or hyphens)"}
+	}
+	return nil
+}
+
+func Known(provider string) bool {
+	for _, p := range Providers {
+		if p == provider {
+			return true
+		}
+	}
+	return false
+}
+
+func (s Settings) Validate() error {
+	if len(s.Reviewers) != len(Providers) {
+		return errors.New("settings must include all four reviewer configurations")
+	}
+	for _, p := range Providers {
+		r, ok := s.Reviewers[p]
+		if !ok {
+			return fmt.Errorf("missing %s settings", p)
+		}
+		if err := r.Selection.Validate(); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	if err := s.Synthesis.Validate(); err != nil {
+		return fmt.Errorf("synthesis: %w", err)
+	}
+	return nil
+}
+
+func (s Settings) Enabled() []string {
+	result := []string{}
+	for _, p := range Providers {
+		if s.Reviewers[p].Enabled {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
+func (d Document) Validate() error {
+	if d.Revision < 0 {
+		return errors.New("invalid configuration revision")
+	}
+	if err := d.Defaults.Validate(); err != nil {
+		return err
+	}
+	for id, o := range d.Repositories {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
+			return errors.New("invalid repository identity")
+		}
+		if o.Name == "" || len(o.Name) > 256 {
+			return errors.New("invalid repository name")
+		}
+		for p, r := range o.Reviewers {
+			if !Known(p) {
+				return fmt.Errorf("unknown reviewer %s", p)
+			}
+			if err := r.Selection.Validate(); err != nil {
+				return fmt.Errorf("%s: %w", p, err)
+			}
+		}
+		if o.Synthesis != nil {
+			if err := o.Synthesis.Validate(); err != nil {
+				return fmt.Errorf("synthesis: %w", err)
+			}
+		}
+	}
+	raw, err := json.Marshal(d)
+	if err != nil || len(raw) > 350*1024 {
+		return errors.New("configuration exceeds storage limit; remove unused repository overrides")
+	}
+	return nil
+}
+
+func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
+	if repositoryID <= 0 {
+		return Snapshot{}, errors.New("repository identity is required")
+	}
+	if err := d.Validate(); err != nil {
+		return Snapshot{}, err
+	}
+	s := Settings{Reviewers: map[string]Reviewer{}, Synthesis: d.Defaults.Synthesis}
+	for p, r := range d.Defaults.Reviewers {
+		s.Reviewers[p] = r
+	}
+	o := d.Repositories[strconv.FormatInt(repositoryID, 10)]
+	for p, r := range o.Reviewers {
+		s.Reviewers[p] = r
+	}
+	if o.Synthesis != nil {
+		s.Synthesis = *o.Synthesis
+	}
+	return Snapshot{d.Revision, repositoryID, s}, nil
+}
+
+func (s Snapshot) Validate() error {
+	if s.Revision < 0 || s.RepositoryID <= 0 {
+		return errors.New("invalid settings snapshot identity")
+	}
+	return s.Settings.Validate()
+}

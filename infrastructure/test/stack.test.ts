@@ -261,6 +261,25 @@ test("release GitHub ID parameters remain CloudFormation references in runtime e
   }
 });
 
+test("release HostedOutputs serializes GitHub IDs as CloudFormation references", () => {
+  const { reviewer } = releaseStacks(new cdk.App());
+  const template = Template.fromStack(reviewer);
+  const params = template.findResources("AWS::SSM::Parameter");
+  const hosted = Object.values(params).find((resource) => {
+    const name = (resource.Properties as { Name?: string }).Name;
+    return name === "/multi-agent-reviewer/hosted/outputs";
+  });
+  if (!hosted) {
+    throw new Error("missing HostedOutputs parameter");
+  }
+  const serialized = JSON.stringify(
+    (hosted.Properties as { Value?: unknown }).Value,
+  );
+  expect(serialized).toContain('"Ref":"GitHubAppId"');
+  expect(serialized).toContain('"Ref":"GitHubInstallationId"');
+  expect(serialized).not.toContain("${Token[");
+});
+
 test("release ECS and Lambda images pull by parameterized digest, never by tag", () => {
   const { reviewer } = releaseStacks(new cdk.App());
   const template = Template.fromStack(reviewer);
@@ -1058,12 +1077,17 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "claudeSetupTokenParameter",
     "clusterName",
     "fixtureStateMachineArn",
+    "githubAppId",
+    "githubInstallationId",
+    "settingsTable",
     "stateMachineArn",
   ]);
   expect(parsed.authHandoffPrefix).toBe("/multi-agent-reviewer/auth-handoff");
   expect(parsed.claudeSetupTokenParameter).toBe(
     "/multi-agent-reviewer/claude/setup-token",
   );
+  expect(parsed.githubAppId).toBe("4697897");
+  expect(parsed.githubInstallationId).toBe("156094796");
   const auth = parsed.auth as Record<string, Record<string, unknown>>;
   expect(Object.keys(auth).sort()).toEqual([
     "antigravity",
@@ -1247,11 +1271,16 @@ test("workflow controls fixture mode and leaves deadline headroom", () => {
       if (name.includes("Prepare")) {
         expect(request).toContain('"run_id": $states.input.run_id');
         expect(request).toContain('"providers": $states.input.providers');
+        expect(request).toContain(
+          '"settings": $exists($states.input.settings) ? $states.input.settings : null',
+        );
+        expect(request).not.toContain("$string($states.input.settings)");
         expect(request).not.toBe("{% $string($states.input) %}");
         expect(request).not.toContain("fixture");
         expect(request).not.toContain("skip_github");
         expect(state.TimeoutSeconds).toBe(15 * 60);
       } else if (name.includes("Normalize") || name.includes("Finalize")) {
+        expect(request).not.toContain("$states.input.settings");
         expect(request).toContain(`"fixture": ${fixtureMachine}`);
         expect(request).toContain(`"skip_github": ${fixtureMachine}`);
         expect(request).not.toContain("$states.input.fixture");

@@ -76,7 +76,10 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host) (Outcome, 
 	if err != nil {
 		return uncommittedReview(req, host, stage.ClassificationArtifactTransfer, "run manifest could not be verified")
 	}
-	selection := selectionFor(req.Provider)
+	selection, err := runSelection(loaded.Manifest, req.Provider)
+	if err != nil {
+		return uncommittedReview(req, host, reviewer.LaunchFailed, err.Error())
+	}
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selection.Model, selection.Reasoning, loaded.SHA256, loaded.Size, started)
 	manifest.CheckoutIntegrity = "clean"
 	if req.ProductOutcome == "native_failed" {

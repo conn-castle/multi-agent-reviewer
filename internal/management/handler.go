@@ -13,16 +13,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 //go:embed page.html
 var pageHTML string
-var pageTemplate = template.Must(template.New("management").Parse(pageHTML))
+var pageTemplate = template.Must(template.New("management").Parse(pageHTML + settingsHTML + branding.Templates))
 
 const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
+	Settings    reviewsettings.Store
 	Connections *Connections
 	Readiness   func(context.Context) (InstallationStatus, error)
 	Store       Store
@@ -33,6 +37,7 @@ type Handler struct {
 }
 
 type page struct {
+	Settings             *settingsView
 	Title, Message, CSRF string
 	User, Owner          User
 	Grants               []Record
@@ -97,11 +102,19 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	// Browsers enforce form-action on the POST's redirect chain too. Permit
 	// only our trusted OAuth origin in addition to this application's origin.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+	if branding.ServeHTTP(w, r) {
+		return
+	}
 	if r.Method == "GET" && r.URL.Path == "/assets/connection.js" {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		_, _ = w.Write(connectionScript)
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/assets/settings.js" {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = w.Write(settingsScript)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/github/") {
@@ -155,6 +168,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			render(w, 200, page{Title: "Your review workspace"})
 			return
 		}
+		if r.URL.Path == "/settings" && r.Method == "GET" {
+			render(w, 200, page{Title: "Sign in to configure reviews"})
+			return
+		}
 		failure(w, 401, "Sign in before accessing this page.")
 		return
 	}
@@ -167,6 +184,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/settings":
+		h.settings(w, r, c, s)
 	case strings.HasPrefix(r.URL.Path, "/connections/") && providerNames[strings.TrimPrefix(r.URL.Path, "/connections/")] != "":
 		h.connection(w, r, c, s)
 	case r.URL.Path == "/" && r.Method == "GET":

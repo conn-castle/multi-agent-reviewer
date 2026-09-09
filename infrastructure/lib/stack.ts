@@ -736,6 +736,18 @@ export class ReviewerStack extends cdk.Stack {
       encryption: dynamodb.TableEncryption.AWS_MANAGED,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+    webhook.addEnvironment("MAR_AUTH_TABLE", authTable.tableName);
+    webhook.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem"],
+        resources: [authTable.tableArn],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:LeadingKeys": ["review-settings"],
+          },
+        },
+      }),
+    );
     const management = new lambda.DockerImageFunction(this, "Management", {
       code: lambda.DockerImageCode.fromEcr(repository, {
         tagOrDigest: props.imageDigests.management,
@@ -873,6 +885,9 @@ export class ReviewerStack extends cdk.Stack {
     new cdk.CfnOutput(this, "ManagementUrl", { value: managementURL.url });
 
     const outputs = {
+      settingsTable: authTable.tableName,
+      githubAppId: githubIdString(props.githubAppId),
+      githubInstallationId: githubIdString(props.githubInstallationId),
       stateMachineArn: reviewMachine.stateMachineArn,
       fixtureStateMachineArn: fixtureMachine.stateMachineArn,
       clusterName: cluster.clusterName,
@@ -1591,6 +1606,7 @@ function ecsTask(
 
 function prepareRequest(): string {
   return `{% $string({
+    "settings": $exists($states.input.settings) ? $states.input.settings : null,
     "run_id": $states.input.run_id,
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,

@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const OutputsParameter = "/multi-agent-reviewer/hosted/outputs"
@@ -22,6 +25,9 @@ type AuthTask struct {
 }
 
 type Outputs struct {
+	SettingsTable             string              `json:"settingsTable"`
+	GitHubAppID               int64               `json:"githubAppId"`
+	GitHubInstallationID      int64               `json:"githubInstallationId"`
 	StateMachineArn           string              `json:"stateMachineArn"`
 	FixtureStateMachineArn    string              `json:"fixtureStateMachineArn"`
 	ClusterName               string              `json:"clusterName"`
@@ -32,9 +38,10 @@ type Outputs struct {
 }
 
 type Clients struct {
-	SSM SSMAPI
-	SFN SFNAPI
-	ECS ECSAPI
+	Dynamo reviewsettings.DynamoAPI
+	SSM    SSMAPI
+	SFN    SFNAPI
+	ECS    ECSAPI
 }
 
 type SSMAPI interface {
@@ -65,9 +72,10 @@ func LoadClients(ctx context.Context) (Clients, error) {
 		return Clients{}, fmt.Errorf("AWS region is not configured")
 	}
 	return Clients{
-		SSM: ssm.NewFromConfig(cfg),
-		SFN: sfn.NewFromConfig(cfg),
-		ECS: ecs.NewFromConfig(cfg),
+		Dynamo: dynamodb.NewFromConfig(cfg),
+		SSM:    ssm.NewFromConfig(cfg),
+		SFN:    sfn.NewFromConfig(cfg),
+		ECS:    ecs.NewFromConfig(cfg),
 	}, nil
 }
 
@@ -76,9 +84,59 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 	if err != nil || out.Parameter == nil || out.Parameter.Value == nil {
 		return Outputs{}, fmt.Errorf("hosted operational configuration could not be read")
 	}
-	var outputs Outputs
-	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &outputs) != nil || outputs.StateMachineArn == "" || outputs.FixtureStateMachineArn == "" || outputs.Bucket == "" {
+	var decoded struct {
+		SettingsTable             string              `json:"settingsTable"`
+		GitHubAppID               json.RawMessage     `json:"githubAppId"`
+		GitHubInstallationID      json.RawMessage     `json:"githubInstallationId"`
+		StateMachineArn           string              `json:"stateMachineArn"`
+		FixtureStateMachineArn    string              `json:"fixtureStateMachineArn"`
+		ClusterName               string              `json:"clusterName"`
+		Bucket                    string              `json:"bucket"`
+		ClaudeSetupTokenParameter string              `json:"claudeSetupTokenParameter"`
+		AuthHandoffPrefix         string              `json:"authHandoffPrefix"`
+		Auth                      map[string]AuthTask `json:"auth"`
+	}
+	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.StateMachineArn == "" || decoded.FixtureStateMachineArn == "" || decoded.Bucket == "" {
 		return Outputs{}, fmt.Errorf("hosted operational configuration is invalid")
 	}
-	return outputs, nil
+	appID, appErr := parseGitHubID(decoded.GitHubAppID)
+	installationID, installationErr := parseGitHubID(decoded.GitHubInstallationID)
+	if appErr != nil || installationErr != nil {
+		return Outputs{}, fmt.Errorf("hosted operational configuration is invalid")
+	}
+	return Outputs{
+		SettingsTable:             decoded.SettingsTable,
+		GitHubAppID:               appID,
+		GitHubInstallationID:      installationID,
+		StateMachineArn:           decoded.StateMachineArn,
+		FixtureStateMachineArn:    decoded.FixtureStateMachineArn,
+		ClusterName:               decoded.ClusterName,
+		Bucket:                    decoded.Bucket,
+		ClaudeSetupTokenParameter: decoded.ClaudeSetupTokenParameter,
+		AuthHandoffPrefix:         decoded.AuthHandoffPrefix,
+		Auth:                      decoded.Auth,
+	}, nil
+}
+
+func parseGitHubID(raw json.RawMessage) (int64, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	var n int64
+	if json.Unmarshal(raw, &n) == nil {
+		return n, nil
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return 0, fmt.Errorf("invalid")
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }

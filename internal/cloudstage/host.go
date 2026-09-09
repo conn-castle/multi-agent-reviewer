@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 )
 
 type Host struct {
+	Schemas func() (normalize.OperationSchemas, error)
 	Store   artifacts.Store
 	Now     func() time.Time
 	Prepare func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
@@ -25,6 +27,9 @@ type Host struct {
 }
 
 func (h Host) defaults() Host {
+	if h.Schemas == nil {
+		h.Schemas = loadNormalizationSchemas
+	}
 	if h.Now == nil {
 		h.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -93,6 +98,19 @@ func selectionFor(provider string) containerrun.Selection {
 		return sel
 	}
 	return containerrun.Defaults[reviewer.Codex]
+}
+
+func runSelection(manifest prepare.Manifest, provider string) (containerrun.Selection, error) {
+	if !slices.Contains(manifest.SelectedProviders, provider) {
+		return containerrun.Selection{}, fmt.Errorf("reviewer is not selected for this run")
+	}
+	if manifest.Settings == nil {
+		return selectionFor(provider), nil
+	}
+	if !manifest.Settings.Settings.Reviewers[provider].Enabled {
+		return containerrun.Selection{}, fmt.Errorf("reviewer is disabled in run settings")
+	}
+	return manifest.Settings.Settings.Reviewers[provider].Selection, nil
 }
 
 func writeGHToken(token string) error {

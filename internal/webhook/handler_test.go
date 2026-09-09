@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type fakeStarter struct {
@@ -27,12 +28,77 @@ func (f *fakeStarter) StartExecution(_ context.Context, in *sfn.StartExecutionIn
 }
 
 func signedRequest(action string) events.LambdaFunctionURLRequest {
-	body := `{"action":"` + action + `","number":79,"installation":{"id":123},"repository":{"full_name":"acme/widget"},"pull_request":{"state":"open","draft":true,"head":{"sha":"stale-payload-head"}}}`
+	body := `{"action":"` + action + `","number":79,"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"pull_request":{"state":"open","draft":true,"head":{"sha":"stale-payload-head"}}}`
 	sig := hmac.New(sha256.New, []byte("synthetic-secret"))
 	sig.Write([]byte(body))
 	return events.LambdaFunctionURLRequest{Body: body, Headers: map[string]string{
 		"x-github-event": "pull_request", "x-github-delivery": "delivery-1", "x-hub-signature-256": "sha256=" + hex.EncodeToString(sig.Sum(nil)),
 	}, RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST"}}}
+}
+
+type settingsStore struct {
+	doc reviewsettings.Document
+	err error
+}
+
+func (s settingsStore) Load(context.Context) (reviewsettings.Document, error) { return s.doc, s.err }
+func (s settingsStore) Save(context.Context, reviewsettings.Document, int64) error {
+	return errors.New("webhook must not save settings")
+}
+
+func TestConfiguredAdmissionAndDisabledRepositories(t *testing.T) {
+	for _, tc := range []string{"override", "all-disabled", "unavailable", "invalid"} {
+		t.Run(tc, func(t *testing.T) {
+			d := reviewsettings.Empty()
+			d.Revision = 3
+			d.Repositories["42"] = reviewsettings.Override{Name: "old-name/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: false, Selection: reviewsettings.Selection{Model: "custom-claude", Reasoning: "high"}}}, Synthesis: &reviewsettings.Selection{Model: "custom-synthesis", Reasoning: "medium"}}
+			var storageErr error
+			switch tc {
+			case "all-disabled":
+				delete(d.Repositories, "42")
+				for p, v := range d.Defaults.Reviewers {
+					v.Enabled = false
+					d.Defaults.Reviewers[p] = v
+				}
+			case "unavailable":
+				storageErr = errors.New("outage")
+			case "invalid":
+				d.Defaults.Synthesis.Model = ""
+			}
+			starter := &fakeStarter{}
+			h := testHandler(starter)
+			h.Settings = settingsStore{d, storageErr}
+			out, err := h.Handle(context.Background(), signedRequest("synchronize"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc != "override" {
+				want := 503
+				if tc == "all-disabled" {
+					want = 200
+				}
+				if out.StatusCode != want || len(starter.calls) != 0 {
+					t.Fatal(out, len(starter.calls))
+				}
+				return
+			}
+			if out.StatusCode != 202 || len(starter.calls) != 1 {
+				t.Fatal(out)
+			}
+			var input hosted.ExecutionInput
+			if err := json.Unmarshal([]byte(*starter.calls[0].Input), &input); err != nil {
+				t.Fatal(err)
+			}
+			if len(input.Providers) != 3 || input.Settings == nil || input.Settings.RepositoryID != 42 || input.Settings.Revision != 3 || input.Settings.Settings.Synthesis.Model != "custom-synthesis" {
+				t.Fatal(input)
+			}
+			for _, p := range input.Providers {
+				if p.Provider == "claude" {
+					t.Fatal("disabled reviewer launched")
+				}
+			}
+		})
+	}
 }
 func testHandler(f *fakeStarter) Handler {
 	return Handler{SFN: f, Secret: func(context.Context) ([]byte, error) { return []byte("synthetic-secret"), nil }, InstallationID: 123, Machine: "arn:review", Bucket: "mar-dev-bucket"}

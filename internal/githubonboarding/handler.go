@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 )
 
 const Prefix = "/multi-agent-reviewer/github-app/onboarding/"
@@ -25,7 +26,7 @@ const Prefix = "/multi-agent-reviewer/github-app/onboarding/"
 var statePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
 
-var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}}</title><style>body{font:16px system-ui;max-width:44rem;margin:4rem auto;padding:0 1rem;line-height:1.5}button,a.button{display:inline-block;background:#24292f;color:white;border:0;border-radius:.4rem;padding:.7rem 1rem;text-decoration:none;font:inherit;cursor:pointer}code{word-break:break-all}</style></head><body><main><h1>{{.Title}}</h1><p>{{.Message}}</p>{{if .Action}}<p>GitHub will ask you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials are delivered directly to this installation; you will not download or copy them.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><button type="submit">Create GitHub App</button></form>{{end}}{{if .InstallURL}}<p><a class="button" href="{{.InstallURL}}">Install the App and choose repositories</a></p><p>You may close this page after installation. The installer will detect and verify it automatically.</p>{{end}}</main></body></html>`))
+var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · Multi-Agent Reviewer</title>{{template "brand-head"}}<style>body{font:16px system-ui;max-width:44rem;margin:4rem auto;padding:0 1rem;line-height:1.5}button,a.button{display:inline-block;background:#24292f;color:white;border:0;border-radius:.4rem;padding:.7rem 1rem;text-decoration:none;font:inherit;cursor:pointer}code{word-break:break-all}header{display:flex;align-items:center;gap:12px;margin-bottom:2rem}header img{width:44px;height:44px}.branding{border-top:1px solid #d0d7de;margin-top:2rem;padding-top:1rem}</style></head><body><header><img src="/assets/logo.svg" alt="" width="44" height="44"><strong>Multi-Agent Reviewer</strong></header><main><h1>{{.Title}}</h1><p>{{.Message}}</p>{{if .Action}}<p>GitHub will ask you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials are delivered directly to this installation; you will not download or copy them.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><button type="submit">Create GitHub App</button></form>{{end}}{{if .InstallURL}}<p><a class="button" href="{{.InstallURL}}">Install the App and choose repositories</a></p><p>You may close this page after installation. The installer will detect and verify it automatically.</p>{{end}}{{if .LogoSettingsURL}}<section class="branding"><h2>Set the App logo</h2><p><a href="/assets/github-app-logo.png" download="multi-agent-reviewer.png">Download the approved logo</a>, then open <a href="{{.LogoSettingsURL}}" target="_blank" rel="noopener noreferrer">this App’s settings</a>. Under Display information, upload the PNG and choose Set new avatar. Use <code>#ffffff</code> for the badge background.</p><p>GitHub requires this upload after App creation; it is not part of the manifest.</p></section>{{end}}</main></body></html>` + branding.Templates))
 
 type Parameters interface {
 	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
@@ -72,6 +73,9 @@ type Handler struct {
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if branding.ServeHTTP(w, r) {
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -112,7 +116,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if slugPattern.MatchString(slug) {
-				h.render(w, http.StatusOK, page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new"})
+				logoSettingsURL := "https://github.com/settings/apps/" + url.PathEscape(slug)
+				if req.OwnerType == "Organization" {
+					logoSettingsURL = "https://github.com/organizations/" + url.PathEscape(req.Owner) + "/settings/apps/" + url.PathEscape(slug)
+				}
+				h.render(w, http.StatusOK, page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: logoSettingsURL})
 			} else {
 				w.Header().Set("Refresh", "3")
 				h.render(w, http.StatusOK, page{Title: "Securing App credentials", Message: "The installer is storing and verifying the credentials GitHub returned. This page will continue automatically."})
@@ -205,7 +213,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 	http.Redirect(w, r, "/github/setup?state="+url.QueryEscape(req.State), http.StatusSeeOther)
 }
 
-type page struct{ Title, Message, Owner, State, Manifest, Action, InstallURL string }
+type page struct{ Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string }
 
 func (h Handler) render(w http.ResponseWriter, status int, p page) {
 	w.WriteHeader(status)

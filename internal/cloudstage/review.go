@@ -27,7 +27,6 @@ func Review(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		return uncommittedReview(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
 	started := host.Now()
-	selection := selectionFor(req.Provider)
 	inputDir := filepath.Join(WorkRoot, "input")
 	checkoutDir := filepath.Join(WorkRoot, "checkout")
 	outputDir := filepath.Join(WorkRoot, "output")
@@ -43,6 +42,10 @@ func Review(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	}
 	if err := HandOffReadableTree(inputDir); err != nil {
 		return commitReview(ctx, host, store, req, started, nil, err, nil)
+	}
+	selection, err := runSelection(loaded.Manifest, req.Provider)
+	if err != nil {
+		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "settings", err.Error()), nil)
 	}
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selection.Model, selection.Reasoning, loaded.SHA256, loaded.Size, started)
 	if err := stage.ExtractAndVerifyCheckout(ctx, req.Provider, filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir, loaded.Manifest.HeadCommit); err != nil {

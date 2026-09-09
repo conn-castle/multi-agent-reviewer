@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -43,6 +44,25 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 	if err := validateJSON(runSchema, runRaw); err != nil {
 		t.Fatalf("run manifest: %v", err)
+	}
+	var configured prepare.Manifest
+	if err := json.Unmarshal(runRaw, &configured); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := reviewsettings.Empty().Resolve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := snapshot.Settings.Reviewers["claude"]
+	v.Model = "sonnet[1m]"
+	snapshot.Settings.Reviewers["claude"] = v
+	configured.Settings = &snapshot
+	configuredRaw, err := json.Marshal(configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateJSON(runSchema, configuredRaw); err != nil {
+		t.Fatal("settings-bearing manifest rejected", err)
 	}
 
 	for _, badPath := range []string{"..", ".", "../secret", "a/../b", "a/./b", "dir/.."} {

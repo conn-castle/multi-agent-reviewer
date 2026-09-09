@@ -12,7 +12,57 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
+
+func TestSettingsBoundProviderSelection(t *testing.T) {
+	snapshot, err := reviewsettings.Empty().Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := snapshot.Settings.Reviewers["claude"]
+	v.Enabled = false
+	snapshot.Settings.Reviewers["claude"] = v
+	for _, providers := range [][]string{nil, {}, {"codex"}} {
+		input, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: providers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 3
+		if len(providers) > 0 {
+			want = 1
+		}
+		if len(input.Providers) != want {
+			t.Fatal(input.Providers)
+		}
+		for _, p := range input.Providers {
+			if p.Provider == "claude" {
+				t.Fatal("disabled reviewer selected")
+			}
+		}
+	}
+	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{"claude"}}); err == nil {
+		t.Fatal("explicit selection bypassed settings")
+	}
+	input, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{"codex", " grok"}})
+	if err != nil || len(input.Providers) != 2 || input.Providers[1].Provider != "grok" {
+		t.Fatal("spaced provider list rejected", err, input.Providers)
+	}
+	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{" claude"}}); err == nil {
+		t.Fatal("trimmed disabled reviewer accepted")
+	}
+	for p, v := range snapshot.Settings.Reviewers {
+		v.Enabled = false
+		snapshot.Settings.Reviewers[p] = v
+	}
+	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot}); err == nil {
+		t.Fatal("all-disabled started")
+	}
+	api := &fakeSFN{}
+	if _, err := Start(context.Background(), StartOptions{}, Clients{SFN: api}, Outputs{SettingsTable: "configured"}); err == nil || api.started != 0 {
+		t.Fatal("missing snapshot accepted")
+	}
+}
 
 type fakeSFN struct {
 	running        int

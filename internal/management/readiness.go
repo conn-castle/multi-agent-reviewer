@@ -7,12 +7,14 @@ import (
 )
 
 type Repository struct {
+	ID   int64  `json:"id"`
 	Name string `json:"full_name"`
 }
 type InstallationStatus struct {
 	Repositories []Repository
 	Total        int
 	SettingsURL  string
+	Incomplete   bool
 }
 
 func (h Handler) readiness(ctx context.Context, p *page) {
@@ -64,6 +66,10 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	if p.Installation.Total < 1 {
 		p.GitHubMessage = "Choose at least one repository for the GitHub App."
 		p.Ready = false
+		return
+	}
+	if p.Installation.Incomplete {
+		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories loaded; reload to finish the list", len(p.Installation.Repositories))
 		return
 	}
 	p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized", p.Installation.Total)

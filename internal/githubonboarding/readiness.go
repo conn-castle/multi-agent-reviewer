@@ -62,20 +62,38 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	if token.Token == "" {
 		return status, errors.New("GitHub returned no repository access")
 	}
-	var repos struct {
-		Total        int                     `json:"total_count"`
-		Repositories []management.Repository `json:"repositories"`
-	}
-	if err = a.request(ctx, "GET", "/installation/repositories?per_page=100", token.Token, nil, &repos, http.StatusOK); err != nil {
-		return status, err
-	}
-	for _, repo := range repos.Repositories {
-		parts := strings.Split(repo.Name, "/")
-		if len(parts) != 2 || !validOwner(parts[0]) || parts[1] == "" || strings.ContainsAny(parts[1], "?#\\ ") {
-			return status, errors.New("GitHub returned invalid repository metadata")
+	const maxRepositoryPages = 10
+	for pageNumber := 1; ; pageNumber++ {
+		var repos struct {
+			Total        int                     `json:"total_count"`
+			Repositories []management.Repository `json:"repositories"`
+		}
+		if err = a.request(ctx, "GET", fmt.Sprintf("/installation/repositories?per_page=100&page=%d", pageNumber), token.Token, nil, &repos, http.StatusOK); err != nil {
+			if len(status.Repositories) > 0 && ctx.Err() != nil {
+				status.Incomplete = true
+				break
+			}
+			return status, err
+		}
+		for _, repo := range repos.Repositories {
+			parts := strings.Split(repo.Name, "/")
+			if repo.ID <= 0 || len(parts) != 2 || !validOwner(parts[0]) || parts[1] == "" || strings.ContainsAny(parts[1], "?#\\ ") {
+				return status, errors.New("GitHub returned invalid repository metadata")
+			}
+		}
+		status.Repositories = append(status.Repositories, repos.Repositories...)
+		status.Total = repos.Total
+		if len(status.Repositories) >= repos.Total {
+			break
+		}
+		if len(repos.Repositories) == 0 {
+			return status, errors.New("GitHub repository list changed; refresh and retry")
+		}
+		if pageNumber >= maxRepositoryPages {
+			status.Incomplete = true
+			break
 		}
 	}
-	status.Repositories, status.Total = repos.Repositories, repos.Total
 	status.SettingsURL = fmt.Sprintf("https://github.com/settings/installations/%d", installationID)
 	if current.Account.Type == "Organization" && validOwner(current.Account.Login) {
 		status.SettingsURL = fmt.Sprintf("https://github.com/organizations/%s/settings/installations/%d", current.Account.Login, installationID)
