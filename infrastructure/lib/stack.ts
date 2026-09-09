@@ -785,12 +785,15 @@ export class ReviewerStack extends cdk.Stack {
     management.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["ssm:GetParameter"],
-        resources: ["request", "complete", "ready", "failed"].map((name) =>
-          this.formatArn({
-            service: "ssm",
-            resource: "parameter",
-            resourceName: `multi-agent-reviewer/github-app/onboarding/*/${name}`,
-          }),
+        // Callback recovery reads the saved conversion result before retrying
+        // GitHub's one-time manifest code, including on the initial setup page.
+        resources: ["request", "result", "complete", "ready", "failed"].map(
+          (name) =>
+            this.formatArn({
+              service: "ssm",
+              resource: "parameter",
+              resourceName: `multi-agent-reviewer/github-app/onboarding/*/${name}`,
+            }),
         ),
       }),
     );
