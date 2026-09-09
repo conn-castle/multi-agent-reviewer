@@ -1098,8 +1098,9 @@ GitHub user access/refresh tokens are not retained after identity verification.
 Normal `mar install` or resumable `mar github connect` creates the review App
 through GitHub's official Manifest flow. The existing management Function URL
 hosts an unguessable, expiring setup route and one-time conversion callback. It
-can read only the request/completion markers and write only the temporary
-credential result; it cannot read that temporary result. The
+can read the scoped request/completion markers and temporary credential result,
+and write the result and completion marker. Reading the saved result lets setup
+and callback retries recover without exchanging GitHub's one-time code again. The
 AWS-authorized CLI copies the PEM, OAuth client secret, and webhook secret directly
 to SSM SecureString, validates the App and installation, and updates only the two
 CloudFormation GitHub ID parameters while preserving every other parameter.

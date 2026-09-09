@@ -515,7 +515,13 @@ test("management is limited to sign-in, repository checks and provider connectio
       JSON.stringify(s.Resource).includes("github-app/private-key"),
   );
   expect(privateKeyGets).toHaveLength(1);
-  expect(JSON.stringify(onboardingGets)).not.toContain("*/result");
+  // Initial setup and callback recovery must both read the conversion result;
+  // a missing parameter is normal, but an IAM denial makes setup unavailable.
+  for (const marker of ["request", "result", "complete", "ready", "failed"])
+    expect(JSON.stringify(onboardingGets)).toContain(
+      `github-app/onboarding/*/${marker}`,
+    );
+  expect(JSON.stringify(onboardingGets)).not.toContain('onboarding/*"');
   const onboardingPuts = statements.filter((s) =>
     actionsOf(s).includes("ssm:PutParameter"),
   );

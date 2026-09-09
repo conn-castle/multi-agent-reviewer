@@ -278,6 +278,19 @@ must explicitly account for retained resources and requires separate authorizati
 
 ## Producing a release (maintainers)
 
+Release version selection is delegated to the agent. Choose an appropriate,
+unused Semantic Version based on the changes, existing releases, and product
+maturity, including a prerelease suffix when appropriate. Do not ask the user to
+choose or approve version numbers, or surface routine version-number decisions
+in progress updates. Record the selected version in the release artifacts and
+release notes for traceability.
+
+Choosing a version does not authorize pushing a tag or publishing a release;
+those actions still require applicable release authorization. A merge alone does
+not publish a release, and local installer-candidate testing does not require a
+published release. If publication authorization is missing, ask about the action,
+not the version number.
+
 The release workflow runs when an authorized version tag is pushed. It builds and
 publishes the eight private GHCR images, pins their digests, synthesizes both templates
 from TypeScript CDK, and cross-compiles four Go binaries. It creates a **draft** GitHub
