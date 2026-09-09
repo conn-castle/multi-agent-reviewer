@@ -133,7 +133,7 @@ func requestFailure(operation, path string, err error, out []byte) error {
 			e.Transport = "command_failed"
 		}
 	}
-	if status >= 100 {
+	if status >= 100 && e.Transport != "output_limit" {
 		e.Transport = "http"
 	}
 	var dns *net.DNSError

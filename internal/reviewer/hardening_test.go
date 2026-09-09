@@ -183,6 +183,36 @@ func TestSafeDiagnosticIsIdempotentAcrossJSONLRecords(t *testing.T) {
 	}
 }
 
+func TestJSONCredentialKeysRedactNonStringValues(t *testing.T) {
+	for _, raw := range []string{`{"client_secret":{"value":"super-secret"}}`, `{"access_token":1234567890}`} {
+		if SafeDiagnostic([]byte(raw)) {
+			t.Fatalf("accepted unsafe credential shape: %s", raw)
+		}
+		safe, changed := redactEvidence([]byte(raw), nil)
+		if !changed || strings.Contains(string(safe), "super-secret") || strings.Contains(string(safe), "1234567890") {
+			t.Fatalf("retained credential: %s", safe)
+		}
+		if !SafeDiagnostic(safe) {
+			t.Fatalf("rejected sanitized record: %s", safe)
+		}
+	}
+}
+
+func TestLateEvidenceWriteAfterFinishDoesNotPanic(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	if _, err := w.Write([]byte("first\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("late after close\n")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestJSONPEMLiteralDoesNotConsumeNextEvent(t *testing.T) {
 	var ref EvidenceReference
 	c := startEvidence(&EvidenceConfig{Directory: t.TempDir(), Prefix: "native", Provider: Codex, Result: &ref})

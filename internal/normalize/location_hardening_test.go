@@ -30,9 +30,17 @@ func TestLocationCorrectsPostableAnchorOnlyWithExactCode(t *testing.T) {
 }
 
 func TestWeakCommentAndGenericSymbolsDoNotInventAnchors(t *testing.T) {
-	for _, tc := range []struct{ line, quote string }{{"// processWidget()", "processWidget"}, {"# processWidget()", "processWidget"}, {"-- processWidget()", "processWidget"}, {"/* processWidget() */", "processWidget"}, {"return New()", "New"}, {"return err.Error()", "Error"}, {"object.processWidget()", "processWidget()"}} {
+	for _, tc := range []struct{ line, quote string }{{"// processWidget()", "processWidget"}, {"# processWidget()", "processWidget"}, {"-- processWidget()", "processWidget"}, {"* processWidget()", "processWidget"}, {"/* processWidget() */", "processWidget"}, {"return New()", "New"}, {"return err.Error()", "Error"}, {"object.processWidget()", "processWidget()"}} {
 		if sourceQuoteMatches(tc.line, tc.quote) {
 			t.Fatalf("weak quote %q matched %q", tc.quote, tc.line)
+		}
+	}
+}
+
+func TestSymbolQuotesMatchCodeThatStartsWithStarOrDecrement(t *testing.T) {
+	for _, tc := range []struct{ line, quote string }{{"*out = processWidget()", "processWidget"}, {"--counter; processWidget()", "processWidget"}} {
+		if !sourceQuoteMatches(tc.line, tc.quote) {
+			t.Fatalf("code quote %q missed %q", tc.quote, tc.line)
 		}
 	}
 }

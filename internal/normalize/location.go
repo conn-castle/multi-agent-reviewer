@@ -146,10 +146,23 @@ func quoteMatches(line, quote string, pattern *regexp.Regexp, allowSymbol bool) 
 	}
 	// A quoted function name is evidence only at an actual call/definition,
 	// not a mention in a comment or an arbitrary nearby changed line.
-	for _, prefix := range []string{"//", "#", "--", "/*", "*"} {
-		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
-			return false
-		}
+	if commentLine(line) {
+		return false
 	}
 	return pattern.MatchString(line)
+}
+
+func commentLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case strings.HasPrefix(trimmed, "//"), strings.HasPrefix(trimmed, "#"), strings.HasPrefix(trimmed, "/*"):
+		return true
+	case strings.HasPrefix(trimmed, "--"):
+		rest := trimmed[2:]
+		return rest == "" || rest[0] == ' ' || rest[0] == '\t'
+	case strings.HasPrefix(trimmed, "*"):
+		rest := trimmed[1:]
+		return rest == "" || rest[0] == ' ' || rest[0] == '\t'
+	}
+	return false
 }

@@ -128,8 +128,9 @@ node scripts/review-diagnostics.mjs .agent-layer/tmp/<downloaded-run-directory>
 This read-only report inventories attempts, native outcomes, capture integrity,
 per-call timings and trusted stage/task timings without printing native text or
 prompts. It verifies referenced artifact sizes/hashes and reports missing indexes,
-unrecognized terminal indexes, corrupt chunks and refused symlinks. Traversal stops
-after 128 directory levels or 100000 entries and records that bound as a gap.
+unrecognized terminal indexes, missing complete `execution_evidence` indexes,
+corrupt chunks and refused symlinks. Traversal stops after 128 directory levels
+or 100000 entries and records that bound as a gap.
 Exit 1 means evidence gaps, not a successful clean report; exit 2 means the
 directory could not be inspected. Private output and scratch artifacts should not
 be attached to public issues indiscriminately.

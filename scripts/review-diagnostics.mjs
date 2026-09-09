@@ -28,6 +28,20 @@ export function inspectRun(directory) {
     if (body.length!==size || digest(body)!==hash) throw Error('Evidence size/hash mismatch');
     return body;
   }
+  function referencedIndex(ref, source) {
+    if (!ref || typeof ref !== 'object' || typeof ref.path !== 'string' || !ref.path) return;
+    if (ref.complete !== true && !(Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string')) return;
+    try {
+      const file = join(root, ref.path);
+      if (Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string' && /^[a-f0-9]{64}$/.test(ref.sha256)) {
+        checked(file, ref.size_bytes, ref.sha256);
+      } else {
+        read(file, 32*1024*1024);
+      }
+    } catch (error) {
+      report.gaps.push({path:source, reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity'].includes(error.message) ? error.message : 'referenced evidence index missing'});
+    }
+  }
   const maxTraversalDepth = 128, maxTraversalEntries = 100000;
   let traversalEntries = 0, traversalStopped = false;
   function visit(dir, depth) {
@@ -61,6 +75,7 @@ export function inspectRun(directory) {
           for(const key of ['native_output','normalized_output','call_log','model_input','instruction','output_schema']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
+          referencedIndex(obj.execution_evidence, path);
         } else if(entry.name==='index.json' && obj.version!=='execution-evidence.v1') {
           if(hasChunks) report.gaps.push({path,reason:'unrecognized terminal evidence index'});
         } else if(entry.name==='index.json') {
@@ -75,7 +90,10 @@ export function inspectRun(directory) {
           capture.integrity='verified';
           if(!capture.complete) report.gaps.push({path,reason:identity(obj.gap) ?? 'capture incomplete',details: (obj.gaps ?? []).map(g=>({reason:identity(g.reason),stream:identity(g.stream),offset:number(g.offset_bytes)}))});
         } else if(entry.name==='call-log' && Array.isArray(obj)) {
-          for(const c of obj) report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),queue_ms:number(c.queue_ms),validation_failure:typeof c.validation_failure==='string'});
+          for(const c of obj) {
+            report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),queue_ms:number(c.queue_ms),validation_failure:typeof c.validation_failure==='string'});
+            referencedIndex(c.execution_evidence, path);
+          }
         } else if(obj.version==='stage-timing.v1') {
           report.stages.push({path,name:identity(obj.name),phase:identity(obj.phase),time:timestamp(obj.time),duration_ms:number(obj.duration_ms),outcome:identity(obj.outcome)});
         } else if(entry.name==='task.json') {

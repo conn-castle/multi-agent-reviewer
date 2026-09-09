@@ -53,6 +53,30 @@ test('unrecognized terminal evidence index is an explicit gap',()=>{
   }
 });
 
+test('complete execution_evidence without a downloaded index is a gap',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
+    schema_version:'provider-attempt-manifest.v2',
+    provider:'grok',
+    provider_attempt_id:'abcdefghijklmnop',
+    execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:2,sha256:'0'.repeat(64)}
+  }));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing' || g.reason==='Evidence is not a bounded regular file' || g.reason==='Evidence size/hash mismatch'));
+});
+
+test('call-log execution_evidence without a downloaded index is a gap',()=>{
+  const {root}=fixture();
+  writeFileSync(join(root,'call-log'),JSON.stringify([{
+    call_id:'extract-0-call-01',
+    execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/call-01/index.json',complete:true}
+  }]));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing' || g.reason==='Evidence is not a bounded regular file'));
+});
+
 test('deep evidence trees stop with an explicit traversal gap',()=>{
   const {root}=fixture();
   let nested=root;

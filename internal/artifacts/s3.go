@@ -84,18 +84,14 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 		o.Retryer = putRetryer
 	})
 	if err != nil {
-		diagnostic := storageFailure("PutObject", key, err)
-		if ctx.Err() != nil {
-			return diagnostic
-		}
-		if isPreconditionFailure(err) {
+		if ctx.Err() == nil && isPreconditionFailure(err) {
 			return fmt.Errorf("S3 object %s already exists: %w", key, ErrAlreadyExists)
 		}
 		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "ConditionalRequestConflict" {
+		if ctx.Err() == nil && errors.As(err, &apiErr) && apiErr.ErrorCode() == "ConditionalRequestConflict" {
 			return fmt.Errorf("S3 object %s: %w", key, ErrConditionalConflict)
 		}
-		return diagnostic
+		return storageFailure("PutObject", key, err)
 	}
 	return nil
 }

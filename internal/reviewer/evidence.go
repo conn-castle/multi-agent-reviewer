@@ -112,6 +112,7 @@ type evidenceCapture struct {
 	done          chan struct{}
 	err           error
 	storageFailed bool
+	closed        bool
 	sequence      int
 	pendingBytes  int
 	uploads       chan evidenceUpload
@@ -394,14 +395,11 @@ func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if decoder.Decode(&parsed) == nil && decoder.Decode(new(any)) == io.EOF {
-		changed := redactJSONValue(&parsed, secrets)
-		if changed {
-			safe, err := json.Marshal(parsed)
-			if err == nil {
+		if redactJSONValue(&parsed, secrets) {
+			if safe, err := json.Marshal(parsed); err == nil {
 				return append(safe, '\n'), true
 			}
 		}
-		return append([]byte(nil), raw...), false
 	}
 	return redactEvidenceText(raw, secrets)
 }
@@ -535,7 +533,10 @@ func redactJSONValue(value *any, secrets []string) bool {
 		for k, item := range v {
 			normalized := strings.ToLower(strings.ReplaceAll(k, "_", ""))
 			if normalized == "accesstoken" || normalized == "refreshtoken" || normalized == "idtoken" || normalized == "clientsecret" {
-				if value, ok := item.(string); ok && value != "" && value != "[REDACTED]" {
+				if value, ok := item.(string); ok && (value == "" || value == "[REDACTED]") {
+					continue
+				}
+				if item != nil {
 					v[k] = "[REDACTED]"
 					changed = true
 					continue
@@ -679,7 +680,10 @@ func (c *evidenceCapture) input(raw []byte) {
 }
 
 func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
-	if c.storageFailed || len(body) == 0 {
+	if c.storageFailed || c.closed || len(body) == 0 {
+		if c.closed && len(body) > 0 && !c.storageFailed {
+			c.gap("execution evidence arrived after capture closed")
+		}
 		return
 	}
 	sum := sha256.Sum256(body)
@@ -773,6 +777,7 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 			c.streamGap("unterminated private-key block withheld", s)
 		}
 	}
+	c.closed = true
 	c.mu.Unlock()
 	close(c.uploads)
 	drain := time.AfterFunc(30*time.Second, c.uploadCancel)
