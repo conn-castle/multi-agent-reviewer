@@ -235,23 +235,24 @@ func printInstallNextSteps(out io.Writer, opts Options, outputs map[string]strin
 }
 
 func applicationStorageParameters(existing *cfntypes.Stack, assets map[string]string) ([]cfntypes.Parameter, error) {
-	if existing != nil {
-		// Recheck AFTER assets update, before copying images or constructing the
-		// application plan. Adding a bucket and changing an output is not a
-		// CloudFormation replacement, but must not redirect an existing app.
-		stack := &cfntypes.Stack{Outputs: []cfntypes.Output{
-			{OutputKey: aws.String("Bucket"), OutputValue: aws.String(assets["Bucket"])},
-			{OutputKey: aws.String("RepositoryName"), OutputValue: aws.String(assets["RepositoryName"])},
-		}}
-		if err := checkAssetBindings(stack, existing); err != nil {
-			return nil, err
-		}
-		return nil, nil // updateParameters uses the prior storage values.
-	}
-	return []cfntypes.Parameter{
+	params := []cfntypes.Parameter{
 		{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String(assets["Bucket"])},
 		{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])},
-	}, nil
+	}
+	if existing == nil {
+		return params, nil
+	}
+	// Recheck AFTER assets update, before copying images or constructing the
+	// application plan. Adding a bucket and changing an output is not a
+	// CloudFormation replacement, but must not redirect an existing app.
+	stack := &cfntypes.Stack{Outputs: []cfntypes.Output{
+		{OutputKey: aws.String("Bucket"), OutputValue: aws.String(assets["Bucket"])},
+		{OutputKey: aws.String("RepositoryName"), OutputValue: aws.String(assets["RepositoryName"])},
+	}}
+	if err := checkAssetBindings(stack, existing); err != nil {
+		return nil, err
+	}
+	return params, nil
 }
 
 func checkAssetBindings(assets, application *cfntypes.Stack) error {

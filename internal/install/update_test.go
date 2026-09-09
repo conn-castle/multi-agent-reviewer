@@ -221,8 +221,15 @@ func TestExistingApplicationCannotBeRedirectedToNewStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	parameters, err := applicationStorageParameters(app, map[string]string{"Bucket": "original", "RepositoryName": "images"})
-	if err != nil || len(parameters) != 0 {
-		t.Fatal("update must keep prior storage parameters")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, p := range parameters {
+		got[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
+	}
+	if got["ArtifactsBucket"] != "original" || got["ImageRepositoryName"] != "images" {
+		t.Fatal("matching storage parameters must remain available for create or update")
 	}
 	if _, err = applicationStorageParameters(app, map[string]string{"Bucket": "newly-added-bucket", "RepositoryName": "images"}); err == nil {
 		t.Fatal("post-assets output redirected app")
@@ -233,6 +240,33 @@ func TestExistingApplicationCannotBeRedirectedToNewStorage(t *testing.T) {
 	}
 	if err := checkAssetBindings(nil, app); err == nil {
 		t.Fatal("missing assets accepted")
+	}
+}
+
+func TestUpdateKeepsGitHubConfigWhenStorageParametersAreExplicit(t *testing.T) {
+	previous := []types.Parameter{
+		{ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("123")},
+		{ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("456")},
+		{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("original")},
+		{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String("images")},
+	}
+	storage, err := applicationStorageParameters(&types.Stack{Parameters: previous}, map[string]string{"Bucket": "original", "RepositoryName": "images"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := updateParameters(previous, append(storage, types.Parameter{ParameterKey: aws.String("ClaudeDigest"), ParameterValue: aws.String("new-digest")}))
+	values := map[string]types.Parameter{}
+	for _, p := range got {
+		values[aws.ToString(p.ParameterKey)] = p
+	}
+	if !aws.ToBool(values["GitHubAppId"].UsePreviousValue) || !aws.ToBool(values["GitHubInstallationId"].UsePreviousValue) {
+		t.Fatal("configuration was reset")
+	}
+	if aws.ToString(values["ArtifactsBucket"].ParameterValue) != "original" || aws.ToString(values["ImageRepositoryName"].ParameterValue) != "images" || aws.ToBool(values["ArtifactsBucket"].UsePreviousValue) {
+		t.Fatal("validated storage parameters were not submitted")
+	}
+	if aws.ToString(values["ClaudeDigest"].ParameterValue) != "new-digest" {
+		t.Fatal("release image not updated")
 	}
 }
 
@@ -262,7 +296,15 @@ func TestRolledBackReleaseRemainsUsableWithoutAnotherUpdate(t *testing.T) {
 	}
 }
 
+func useFastStackPoll(t *testing.T) {
+	t.Helper()
+	original := stackPollInterval
+	stackPollInterval = time.Millisecond
+	t.Cleanup(func() { stackPollInterval = original })
+}
+
 func TestUpdateWaitsThroughStaleRollbackAndAsynchronousTransitions(t *testing.T) {
+	useFastStackPoll(t)
 	for _, rollback := range []bool{false, true} {
 		f := newUpdateCloud()
 		f.stack.StackStatus = types.StackStatusUpdateRollbackComplete
@@ -287,6 +329,24 @@ func TestUpdateWaitsThroughStaleRollbackAndAsynchronousTransitions(t *testing.T)
 		if (err != nil) != rollback || len(f.afterExecute) != 0 {
 			t.Fatalf("incorrect async result rollback=%v remaining=%d err=%v", rollback, len(f.afterExecute), err)
 		}
+	}
+}
+
+func TestUpdateRefusesReplacedStackDuringWait(t *testing.T) {
+	useFastStackPoll(t)
+	f := newUpdateCloud()
+	initial := *f.stack
+	running := initial
+	running.StackStatus = types.StackStatusUpdateInProgress
+	running.LastUpdatedTime = aws.Time(time.Unix(200, 0))
+	running.ChangeSetId = aws.String("plan-identity")
+	replacement := running
+	replacement.StackId = aws.String("other-stack")
+	replacement.StackStatus = types.StackStatusUpdateComplete
+	replacement.Tags = updateTags(initial.Tags, "new")
+	f.afterExecute = []types.Stack{initial, running, replacement}
+	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || !strings.Contains(err.Error(), "replaced") {
+		t.Fatalf("replaced stack accepted: %v", err)
 	}
 }
 

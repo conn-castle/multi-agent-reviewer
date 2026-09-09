@@ -64,6 +64,8 @@ export function releaseStacks(app: cdk.App): {
     githubPrivateKeyParameterName:
       "/multi-agent-reviewer/github-app/private-key",
   });
+  // Installer updates resubmit every previously deployed parameter name.
+  // Removing a CfnParameter below makes CloudFormation reject the change set.
   for (const name of ["ArtifactsBucket", "ImageRepositoryName"]) {
     strings.set(
       name,

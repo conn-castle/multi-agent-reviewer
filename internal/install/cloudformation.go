@@ -14,6 +14,8 @@ import (
 	"github.com/aws/smithy-go"
 )
 
+var stackPollInterval = 10 * time.Second
+
 type cloudFormationAPI interface {
 	DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
 	CreateStack(context.Context, *cloudformation.CreateStackInput, ...func(*cloudformation.Options)) (*cloudformation.CreateStackOutput, error)
@@ -60,13 +62,20 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 		return nil, err
 	}
 	initial := stack
+	identity := ""
+	if stack != nil {
+		identity = aws.ToString(stack.StackId)
+	}
 	startedUpdate := false
 	if stack == nil {
 		input.Tags = []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String(bundleID)}}
 		fmt.Fprintln(out, "Creating", aws.ToString(input.StackName))
-		_, err = api.CreateStack(ctx, input)
-		if err != nil {
-			return nil, fmt.Errorf("create stack %s: %w", aws.ToString(input.StackName), err)
+		created, createErr := api.CreateStack(ctx, input)
+		if createErr != nil {
+			return nil, fmt.Errorf("create stack %s: %w", aws.ToString(input.StackName), createErr)
+		}
+		if created != nil {
+			identity = aws.ToString(created.StackId)
 		}
 	} else if err = checkStack(stack, bundleID); err != nil {
 		return nil, err
@@ -80,7 +89,11 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 	}
 	previous := types.StackStatus("")
 	for {
-		stack, err = findStack(ctx, api, aws.ToString(input.StackName))
+		lookup := aws.ToString(input.StackName)
+		if identity != "" {
+			lookup = identity
+		}
+		stack, err = findStack(ctx, api, lookup)
 		if err != nil {
 			return nil, err
 		}
@@ -92,6 +105,11 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 			previous = stack.StackStatus
 		}
 		err = checkStack(stack, bundleID)
+		if identity != "" && aws.ToString(stack.StackId) != identity {
+			err = fmt.Errorf("stack %s was replaced during deployment; refusing to report its outputs", aws.ToString(input.StackName))
+		} else if identity == "" {
+			identity = aws.ToString(stack.StackId)
+		}
 		staleObservation := startedUpdate && initial != nil && stack.StackStatus == initial.StackStatus && aws.ToTime(stack.LastUpdatedTime).Equal(aws.ToTime(initial.LastUpdatedTime)) && aws.ToString(stack.ChangeSetId) == aws.ToString(initial.ChangeSetId) && releaseID(stack) == releaseID(initial)
 		if err == nil && updating(stack) {
 			err = checkPendingUpdate(ctx, api, stack, bundleID)
@@ -125,7 +143,7 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("local wait interrupted; AWS deployment continues: %w", ctx.Err())
-		case <-time.After(10 * time.Second):
+		case <-time.After(stackPollInterval):
 		}
 	}
 }

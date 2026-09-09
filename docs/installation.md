@@ -120,7 +120,10 @@ RDS, EFS, DynamoDB, Secrets Manager, SSM, and workflow identities. Function URL
 configuration changes are refused too; a conditional URL change is allowed only
 when its sole property dependency is the ARN of a Lambda function that AWS confirms
 will not be replaced. Storage references are checked again after the assets update
-and retained with `UsePreviousValue`, never redirected to a newly added bucket.
+and submitted as the same explicit bucket and repository values, never redirected
+to a newly added bucket. Other existing parameters are retained with
+`UsePreviousValue`. A stack whose physical identity changes during deployment is
+refused; the installer does not report a replacement stack's outputs.
 Changes requiring such a migration fail explicitly; deleting the installation is
 not an update workaround. This is not a general database/schema migration engine
 or a promise that arbitrary older releases can be installed over newer ones.
