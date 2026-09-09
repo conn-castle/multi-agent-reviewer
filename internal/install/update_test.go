@@ -1,0 +1,393 @@
+package install
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+)
+
+type updateCloud struct {
+	fakeCFN
+	plan                     *cloudformation.CreateChangeSetInput
+	pages                    [][]types.Change
+	executions               int
+	createErr, executeErr    error
+	rollback, stale, pending bool
+	planStatus               types.ChangeSetStatus
+	executionStatus          types.ExecutionStatus
+	reason                   string
+	deletes                  int
+	afterExecute             []types.Stack
+}
+
+func (f *updateCloud) DescribeStacks(ctx context.Context, in *cloudformation.DescribeStacksInput, opts ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
+	if f.executions > 0 && len(f.afterExecute) > 0 {
+		next := f.afterExecute[0]
+		f.afterExecute = f.afterExecute[1:]
+		f.stack = &next
+	}
+	return f.fakeCFN.DescribeStacks(ctx, in, opts...)
+}
+
+func (f *updateCloud) DeleteChangeSet(_ context.Context, in *cloudformation.DeleteChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.DeleteChangeSetOutput, error) {
+	if aws.ToString(in.ChangeSetName) != "plan-identity" || f.executions != 0 {
+		return nil, errors.New("wrong plan deletion")
+	}
+	f.deletes++
+	f.planStatus = ""
+	f.executionStatus = ""
+	f.createErr = nil
+	return &cloudformation.DeleteChangeSetOutput{}, nil
+}
+
+func newUpdateCloud() *updateCloud {
+	return &updateCloud{fakeCFN: fakeCFN{stack: &types.Stack{
+		StackName: aws.String("MultiAgentReviewer"), StackId: aws.String("stack-identity"),
+		StackStatus: types.StackStatusUpdateComplete, LastUpdatedTime: aws.Time(time.Unix(100, 0)),
+		Tags:       []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("old")}, {Key: aws.String("customer"), Value: aws.String("retained")}},
+		Parameters: []types.Parameter{{ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("123")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("456")}, {ParameterKey: aws.String("ClaudeDigest"), ParameterValue: aws.String("old-digest")}},
+		Outputs:    []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://unchanged.example")}},
+	}}, pages: [][]types.Change{{resourceChange("Task", "AWS::ECS::TaskDefinition", types.ChangeActionModify, types.ReplacementTrue)}}}
+}
+
+func resourceChange(id, kind string, action types.ChangeAction, replacement types.Replacement) types.Change {
+	return types.Change{ResourceChange: &types.ResourceChange{LogicalResourceId: aws.String(id), ResourceType: aws.String(kind), Action: action, Replacement: replacement}}
+}
+
+func (f *updateCloud) CreateChangeSet(_ context.Context, in *cloudformation.CreateChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.CreateChangeSetOutput, error) {
+	f.plan = in
+	return &cloudformation.CreateChangeSetOutput{Id: aws.String("plan-identity")}, f.createErr
+}
+
+func (f *updateCloud) DescribeChangeSet(_ context.Context, in *cloudformation.DescribeChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.DescribeChangeSetOutput, error) {
+	page := 0
+	if in.NextToken != nil {
+		page = 1
+	}
+	result := &cloudformation.DescribeChangeSetOutput{ChangeSetId: aws.String("plan-identity"), StackId: f.stack.StackId, Tags: f.plan.Tags, Status: types.ChangeSetStatusCreateComplete, ExecutionStatus: types.ExecutionStatusAvailable, Changes: f.pages[page]}
+	if page == 0 && len(f.pages) > 1 {
+		result.NextToken = aws.String("next")
+	}
+	if f.pending {
+		result.Status = types.ChangeSetStatusCreateInProgress
+	}
+	if f.planStatus != "" {
+		result.Status = f.planStatus
+		result.StatusReason = aws.String(f.reason)
+	}
+	if f.executionStatus != "" {
+		result.ExecutionStatus = f.executionStatus
+	}
+	if f.stale {
+		f.stack.LastUpdatedTime = aws.Time(time.Unix(200, 0))
+	}
+	return result, nil
+}
+
+func (f *updateCloud) ExecuteChangeSet(_ context.Context, in *cloudformation.ExecuteChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.ExecuteChangeSetOutput, error) {
+	f.executions++
+	if aws.ToBool(in.DisableRollback) || aws.ToString(in.ClientRequestToken) == "" || aws.ToString(in.ChangeSetName) != "plan-identity" {
+		return nil, errors.New("unsafe execute request")
+	}
+	if f.rollback {
+		f.stack.StackStatus = types.StackStatusUpdateRollbackComplete
+		return &cloudformation.ExecuteChangeSetOutput{}, nil
+	}
+	if f.executeErr != nil {
+		return nil, f.executeErr
+	}
+	f.stack.Tags = f.plan.Tags
+	f.stack.StackStatus = types.StackStatusUpdateComplete
+	return &cloudformation.ExecuteChangeSetOutput{}, nil
+}
+
+func updateInput() *cloudformation.CreateStackInput {
+	return &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer"), TemplateBody: aws.String(`{"Resources":{}}`), Parameters: []types.Parameter{{ParameterKey: aws.String("ClaudeDigest"), ParameterValue: aws.String("new-digest")}}, Capabilities: []types.Capability{types.CapabilityCapabilityIam}}
+}
+
+func TestUpdatePreservesConfigurationAndRepeatsWithoutMutation(t *testing.T) {
+	f := newUpdateCloud()
+	var log bytes.Buffer
+	outputs, err := ensureStack(context.Background(), f, updateInput(), "new", &log)
+	if err != nil || outputs["ManagementUrl"] != "https://unchanged.example" {
+		t.Fatalf("update: %v %v", outputs, err)
+	}
+	if f.executions != 1 || f.creates != 0 || releaseID(f.stack) != "new" {
+		t.Fatal("update recreated stack or did not advance release")
+	}
+	if f.plan.ChangeSetType != types.ChangeSetTypeUpdate {
+		t.Fatal("not an UPDATE change set")
+	}
+	for _, p := range f.plan.Parameters {
+		switch aws.ToString(p.ParameterKey) {
+		case "GitHubAppId", "GitHubInstallationId":
+			if !aws.ToBool(p.UsePreviousValue) || p.ParameterValue != nil {
+				t.Fatal("configuration was reset or copied instead of preserved")
+			}
+		case "ClaudeDigest":
+			if aws.ToString(p.ParameterValue) != "new-digest" {
+				t.Fatal("release image not updated")
+			}
+		}
+	}
+	if len(f.plan.Parameters) != 3 || len(f.plan.Tags) != 3 || aws.ToString(f.plan.Tags[2].Value) != "retained" {
+		t.Fatal("existing parameters/tags lost")
+	}
+	if _, err = ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil || f.executions != 1 {
+		t.Fatalf("repeat: %v", err)
+	}
+}
+
+func TestUpdateRejectsUnsafePlansIncludingLaterPages(t *testing.T) {
+	for _, bad := range []types.Change{
+		resourceChange("History", "AWS::RDS::DBCluster", types.ChangeActionRemove, types.ReplacementFalse),
+		resourceChange("Credentials", "AWS::EFS::FileSystem", types.ChangeActionModify, types.ReplacementTrue),
+		resourceChange("Access", "AWS::DynamoDB::Table", types.ChangeActionModify, types.ReplacementConditional),
+		resourceChange("OAuth", "AWS::SSM::Parameter", types.ChangeActionModify, ""),
+		resourceChange("URL", "AWS::Lambda::Url", types.ChangeActionModify, types.ReplacementTrue),
+		resourceChange("Workflow", "AWS::StepFunctions::StateMachine", types.ChangeActionModify, types.ReplacementConditional),
+		resourceChange("Unknown", "AWS::ECS::TaskDefinition", types.ChangeActionDynamic, ""),
+		resourceChange("Nested", "AWS::CloudFormation::Stack", types.ChangeActionAdd, ""),
+		{},
+	} {
+		f := newUpdateCloud()
+		f.pages = append(f.pages, []types.Change{bad})
+		if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.executions != 0 || releaseID(f.stack) != "old" {
+			t.Fatalf("unsafe update executed: %+v, err=%v", bad, err)
+		}
+	}
+}
+
+func TestUpdateRollbackAndUncertainStartAreNotSuccess(t *testing.T) {
+	for _, scenario := range []string{"rollback", "execute error", "stale"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newUpdateCloud()
+			switch scenario {
+			case "rollback":
+				f.rollback = true
+			case "execute error":
+				f.executeErr = errors.New("lost response")
+			case "stale":
+				f.stale = true
+			}
+			if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || releaseID(f.stack) != "old" {
+				t.Fatalf("failed update reported success: %v", err)
+			}
+		})
+	}
+}
+
+func TestInterruptedUpdatePlanCanBeResumed(t *testing.T) {
+	f := newUpdateCloud()
+	f.pending = true
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ensureStack(ctx, f, updateInput(), "new", io.Discard); !errors.Is(err, context.Canceled) || f.executions != 0 {
+		t.Fatalf("interrupted plan: %v", err)
+	}
+	firstName := aws.ToString(f.plan.ChangeSetName)
+	f.pending = false
+	f.createErr = &types.AlreadyExistsException{}
+	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil || aws.ToString(f.plan.ChangeSetName) != firstName || f.executions != 1 {
+		t.Fatalf("resume: %v", err)
+	}
+}
+
+func TestActiveUpdateMustBelongToRequestedRelease(t *testing.T) {
+	f := newUpdateCloud()
+	f.stack.StackStatus = types.StackStatusUpdateInProgress
+	f.stack.ChangeSetId = aws.String("plan-identity")
+	f.plan = &cloudformation.CreateChangeSetInput{Tags: updateTags(f.stack.Tags, "new")}
+	if err := checkPendingUpdate(context.Background(), f, f.stack, "other"); err == nil {
+		t.Fatal("conflicting update accepted")
+	}
+	if err := checkPendingUpdate(context.Background(), f, f.stack, "new"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExistingApplicationCannotBeRedirectedToNewStorage(t *testing.T) {
+	app := &types.Stack{Parameters: []types.Parameter{{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("original")}, {ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String("images")}}}
+	assets := &types.Stack{Outputs: []types.Output{{OutputKey: aws.String("Bucket"), OutputValue: aws.String("original")}, {OutputKey: aws.String("RepositoryName"), OutputValue: aws.String("images")}}}
+	if err := checkAssetBindings(assets, app); err != nil {
+		t.Fatal(err)
+	}
+	parameters, err := applicationStorageParameters(app, map[string]string{"Bucket": "original", "RepositoryName": "images"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, p := range parameters {
+		got[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
+	}
+	if got["ArtifactsBucket"] != "original" || got["ImageRepositoryName"] != "images" {
+		t.Fatal("matching storage parameters must remain available for create or update")
+	}
+	if _, err = applicationStorageParameters(app, map[string]string{"Bucket": "newly-added-bucket", "RepositoryName": "images"}); err == nil {
+		t.Fatal("post-assets output redirected app")
+	}
+	assets.Outputs[0].OutputValue = aws.String("replacement")
+	if err := checkAssetBindings(assets, app); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatal("replacement storage accepted")
+	}
+	if err := checkAssetBindings(nil, app); err == nil {
+		t.Fatal("missing assets accepted")
+	}
+}
+
+func TestUpdateKeepsGitHubConfigWhenStorageParametersAreExplicit(t *testing.T) {
+	previous := []types.Parameter{
+		{ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("123")},
+		{ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("456")},
+		{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("original")},
+		{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String("images")},
+	}
+	storage, err := applicationStorageParameters(&types.Stack{Parameters: previous}, map[string]string{"Bucket": "original", "RepositoryName": "images"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := updateParameters(previous, append(storage, types.Parameter{ParameterKey: aws.String("ClaudeDigest"), ParameterValue: aws.String("new-digest")}))
+	values := map[string]types.Parameter{}
+	for _, p := range got {
+		values[aws.ToString(p.ParameterKey)] = p
+	}
+	if !aws.ToBool(values["GitHubAppId"].UsePreviousValue) || !aws.ToBool(values["GitHubInstallationId"].UsePreviousValue) {
+		t.Fatal("configuration was reset")
+	}
+	if aws.ToString(values["ArtifactsBucket"].ParameterValue) != "original" || aws.ToString(values["ImageRepositoryName"].ParameterValue) != "images" || aws.ToBool(values["ArtifactsBucket"].UsePreviousValue) {
+		t.Fatal("validated storage parameters were not submitted")
+	}
+	if aws.ToString(values["ClaudeDigest"].ParameterValue) != "new-digest" {
+		t.Fatal("release image not updated")
+	}
+}
+
+func TestFailedPlanIsClearedAndNextInvocationCanRetry(t *testing.T) {
+	for _, reason := range []string{"transient validation failure", "The submitted information didn't contain changes."} {
+		f := newUpdateCloud()
+		f.planStatus = types.ChangeSetStatusFailed
+		f.executionStatus = types.ExecutionStatusUnavailable
+		f.reason = reason
+		if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.executions != 0 || f.deletes != 1 {
+			t.Fatalf("failed/empty plan wasn't safely cleared: %v", err)
+		}
+		if releaseID(f.stack) != "old" {
+			t.Fatal("empty plan falsely advanced release")
+		}
+		if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil || f.executions != 1 {
+			t.Fatalf("retry blocked: %v", err)
+		}
+	}
+}
+
+func TestRolledBackReleaseRemainsUsableWithoutAnotherUpdate(t *testing.T) {
+	f := newUpdateCloud()
+	f.stack.StackStatus = types.StackStatusUpdateRollbackComplete
+	if _, err := ensureStack(context.Background(), f, updateInput(), "old", io.Discard); err != nil || f.executions != 0 {
+		t.Fatalf("healthy rolled-back release rejected: %v", err)
+	}
+}
+
+func useFastStackPoll(t *testing.T) {
+	t.Helper()
+	original := stackPollInterval
+	stackPollInterval = time.Millisecond
+	t.Cleanup(func() { stackPollInterval = original })
+}
+
+func TestUpdateWaitsThroughStaleRollbackAndAsynchronousTransitions(t *testing.T) {
+	useFastStackPoll(t)
+	for _, rollback := range []bool{false, true} {
+		f := newUpdateCloud()
+		f.stack.StackStatus = types.StackStatusUpdateRollbackComplete
+		initial := *f.stack
+		running := initial
+		running.StackStatus = types.StackStatusUpdateInProgress
+		running.LastUpdatedTime = aws.Time(time.Unix(200, 0))
+		running.ChangeSetId = aws.String("plan-identity")
+		finished := running
+		finished.StackStatus = types.StackStatusUpdateComplete
+		finished.Tags = updateTags(initial.Tags, "new")
+		f.afterExecute = []types.Stack{initial, running}
+		if rollback {
+			rolling := running
+			rolling.StackStatus = types.StackStatusUpdateRollbackInProgress
+			f.afterExecute = append(f.afterExecute, rolling)
+			finished.StackStatus = types.StackStatusUpdateRollbackComplete
+			finished.Tags = initial.Tags
+		}
+		f.afterExecute = append(f.afterExecute, finished)
+		_, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard)
+		if (err != nil) != rollback || len(f.afterExecute) != 0 {
+			t.Fatalf("incorrect async result rollback=%v remaining=%d err=%v", rollback, len(f.afterExecute), err)
+		}
+	}
+}
+
+func TestUpdateRefusesReplacedStackDuringWait(t *testing.T) {
+	useFastStackPoll(t)
+	f := newUpdateCloud()
+	initial := *f.stack
+	running := initial
+	running.StackStatus = types.StackStatusUpdateInProgress
+	running.LastUpdatedTime = aws.Time(time.Unix(200, 0))
+	running.ChangeSetId = aws.String("plan-identity")
+	replacement := running
+	replacement.StackId = aws.String("other-stack")
+	replacement.StackStatus = types.StackStatusUpdateComplete
+	replacement.Tags = updateTags(initial.Tags, "new")
+	f.afterExecute = []types.Stack{initial, running, replacement}
+	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || !strings.Contains(err.Error(), "replaced") {
+		t.Fatalf("replaced stack accepted: %v", err)
+	}
+}
+
+func TestAlreadyExecutingPlanResumesWithoutExecutingTwice(t *testing.T) {
+	f := newUpdateCloud()
+	f.executionStatus = types.ExecutionStatusExecuteInProgress
+	if err := updateStack(context.Background(), f, f.stack, updateInput(), "new", io.Discard); err != nil || f.executions != 0 {
+		t.Fatalf("active plan retry: %v", err)
+	}
+}
+
+func TestFunctionURLAllowsOnlyProvenStableFunctionDependency(t *testing.T) {
+	function := resourceChange("Function", "AWS::Lambda::Function", types.ChangeActionModify, types.ReplacementFalse)
+	function.ResourceChange.PhysicalResourceId = aws.String("stable-function")
+	url := resourceChange("URL", "AWS::Lambda::Url", types.ChangeActionModify, types.ReplacementConditional)
+	url.ResourceChange.Details = []types.ResourceChangeDetail{{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String("TargetFunctionArn"), RequiresRecreation: types.RequiresRecreationAlways}, Evaluation: types.EvaluationTypeDynamic, ChangeSource: types.ChangeSourceResourceAttribute, CausingEntity: aws.String("Function.Arn")}}
+	if err := safeChanges([]types.Change{url, function}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	function.ResourceChange.Replacement = types.ReplacementTrue
+	if err := safeChanges([]types.Change{url, function}, io.Discard); err == nil {
+		t.Fatal("replaced function allowed to change URL")
+	}
+	function.ResourceChange.Replacement = types.ReplacementFalse
+	url.ResourceChange.Replacement = types.ReplacementFalse
+	url.ResourceChange.Details[0].Target.Name = aws.String("AuthType")
+	if err := safeChanges([]types.Change{url, function}, io.Discard); err == nil {
+		t.Fatal("in-place URL configuration change allowed")
+	}
+}
+
+func TestUpdateNextStepsDoNotRequestReconnectingConfiguredGitHub(t *testing.T) {
+	f := newUpdateCloud()
+	var out bytes.Buffer
+	printInstallNextSteps(&out, Options{Account: "123456789012", Region: "us-east-1"}, map[string]string{"ManagementUrl": "https://unchanged.example"}, f.stack)
+	if strings.Contains(out.String(), "Connect GitHub") || !strings.Contains(out.String(), "mar verify") {
+		t.Fatal("misleading update instructions")
+	}
+	out.Reset()
+	printInstallNextSteps(&out, Options{}, map[string]string{}, nil)
+	if !strings.Contains(out.String(), "Connect GitHub") {
+		t.Fatal("new installation lost onboarding guidance")
+	}
+}
