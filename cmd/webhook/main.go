@@ -10,8 +10,10 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
 )
 
@@ -26,6 +28,7 @@ func main() {
 	}
 	parameters := ssm.NewFromConfig(cfg)
 	handler := webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: os.Getenv("MAR_STATE_MACHINE_ARN"), Bucket: os.Getenv("MAR_BUCKET"), InstallationID: installation,
+		Settings: reviewsettings.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")},
 		Secret: func(ctx context.Context) ([]byte, error) {
 			out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(os.Getenv("MAR_WEBHOOK_SECRET_PARAMETER")), WithDecryption: aws.Bool(true)})
 			if err != nil {

@@ -21,9 +21,11 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type StartOptions struct {
+	Settings               *reviewsettings.Snapshot
 	Repository             string
 	PullNumber             int
 	Providers              []string
@@ -34,6 +36,7 @@ type StartOptions struct {
 }
 
 type ExecutionInput struct {
+	Settings               *reviewsettings.Snapshot  `json:"settings,omitempty"`
 	RunID                  string                    `json:"run_id"`
 	Repository             string                    `json:"repository"`
 	PullNumber             int                       `json:"pull_number"`
@@ -43,6 +46,9 @@ type ExecutionInput struct {
 }
 
 func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (string, error) {
+	if !opts.Fixture && outputs.SettingsTable != "" && opts.Settings == nil {
+		return "", fmt.Errorf("resolve repository settings before starting a hosted review")
+	}
 	if opts.Bucket == "" {
 		opts.Bucket = outputs.Bucket
 	}
@@ -92,6 +98,26 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 }
 
 func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
+	if opts.Settings != nil {
+		if err := opts.Settings.Validate(); err != nil {
+			return ExecutionInput{}, err
+		}
+		if opts.Fixture {
+			return ExecutionInput{}, fmt.Errorf("fixture execution cannot use live review settings")
+		}
+		allowed := opts.Settings.Settings.Enabled()
+		if len(allowed) == 0 {
+			return ExecutionInput{}, fmt.Errorf("all reviewers are disabled for this repository")
+		}
+		if len(opts.Providers) == 0 {
+			opts.Providers = allowed
+		}
+		for _, p := range opts.Providers {
+			if !slices.Contains(allowed, p) {
+				return ExecutionInput{}, fmt.Errorf("%s is disabled in repository settings", p)
+			}
+		}
+	}
 	providers, err := reviewer.SelectIDs(opts.Providers)
 	if err != nil {
 		return ExecutionInput{}, err
@@ -123,6 +149,7 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		work = append(work, item)
 	}
 	return ExecutionInput{
+		Settings:               opts.Settings,
 		RunID:                  runID,
 		Repository:             opts.Repository,
 		PullNumber:             opts.PullNumber,

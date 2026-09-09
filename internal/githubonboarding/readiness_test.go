@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -21,8 +22,9 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 	for _, test := range []struct {
 		name                                       string
 		suspended, badPermissions, empty, rejected bool
+		paginated                                  bool
 	}{
-		{name: "ready"}, {name: "suspended", suspended: true}, {name: "permissions", badPermissions: true}, {name: "no repositories", empty: true}, {name: "GitHub unavailable", rejected: true},
+		{name: "ready"}, {name: "suspended", suspended: true}, {name: "permissions", badPermissions: true}, {name: "no repositories", empty: true}, {name: "GitHub unavailable", rejected: true}, {name: "second page repository", paginated: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			minted := false
@@ -62,7 +64,22 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 					if test.empty {
 						total = 0
 					}
-					json.NewEncoder(w).Encode(map[string]any{"total_count": total, "repositories": []map[string]string{{"full_name": "acme/widget"}}})
+					repos := []map[string]any{}
+					if total > 0 {
+						repos = append(repos, map[string]any{"id": 42, "full_name": "acme/widget"})
+					}
+					if test.paginated {
+						total = 101
+						repos = nil
+						start, end := 1, 100
+						if r.URL.Query().Get("page") == "2" {
+							start, end = 101, 101
+						}
+						for id := start; id <= end; id++ {
+							repos = append(repos, map[string]any{"id": id, "full_name": fmt.Sprintf("acme/repo%d", id)})
+						}
+					}
+					json.NewEncoder(w).Encode(map[string]any{"total_count": total, "repositories": repos})
 				default:
 					t.Errorf("unexpected endpoint %s", r.URL.Path)
 					w.WriteHeader(404)
@@ -85,7 +102,13 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 				}
 				return
 			}
-			if out.Total != 1 || out.Repositories[0].Name != "acme/widget" || out.SettingsURL != "https://github.com/organizations/acme/settings/installations/2" {
+			if test.paginated {
+				if out.Total != 101 || len(out.Repositories) != 101 || out.Repositories[100].ID != 101 {
+					t.Fatal("repository pagination lost identity", out)
+				}
+				return
+			}
+			if out.Total != 1 || out.Repositories[0].ID != 42 || out.Repositories[0].Name != "acme/widget" || out.SettingsURL != "https://github.com/organizations/acme/settings/installations/2" {
 				t.Fatal("repository guidance incorrect")
 			}
 		})

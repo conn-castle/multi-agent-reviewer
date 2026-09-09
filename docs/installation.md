@@ -214,8 +214,8 @@ the current deployment URL; the application reads that URL from current outputs.
 
 ## Connect reviewer accounts
 
-The signed-in workspace lists Codex, Claude, Antigravity, and Grok. Connect all four
-accounts; every automatic review uses all four and Codex also combines the findings.
+The signed-in workspace lists Codex, Claude, Antigravity, and Grok. Connect the
+accounts enabled in your review settings, plus Codex to combine the findings.
 Choose **Connect** for an account. Preparing its private login task can take a few minutes.
 
 - **Codex and Grok:** open the displayed approval link, enter the displayed one-time
@@ -264,6 +264,36 @@ an already claimed commit: push a new commit to test again. For a subscription l
 wait for the provider allowance to reset. Missing checks require webhook investigation.
 Operator CLI authentication remains available for recovery; do not use CLI and browser
 login simultaneously for the same provider.
+
+## Configure reviews
+
+In the signed-in workspace, choose **Configure reviews**. Installation defaults
+apply to every authorized repository. Select a repository to view its effective
+settings. Each reviewer row controls enablement, native model ID, and reasoning
+effort. **Final review · Codex** separately controls the model and reasoning used to
+combine findings; disabling the Codex reviewer does not disable synthesis.
+
+Repository rows use installation defaults until **Use installation defaults** is
+unchecked. An override replaces the whole row. Checking inheritance again removes
+that override, including any pinned model choice. Overrides follow GitHub's numeric
+repository ID across renames, not another repository later created with its name.
+Only repositories currently accessible to the installed App can be edited.
+
+Model IDs and reasoning values are native provider inputs. Saving validates syntax,
+not subscription entitlement or model availability; providers check those during a
+native run. All four reviewers initially remain enabled with the existing development
+defaults. Disabling all reviewers prevents new workflows for that repository.
+
+Settings are one versioned record in the existing management DynamoDB table, without
+secrets or an expiry. Concurrent saves fail with a reload instruction instead of
+overwriting another administrator's changes. Each admitted review snapshots its
+effective settings into the workflow and immutable S3 run manifest. Later edits do
+not change running reviews. The operator `hosted-start` command uses the same stored
+settings; `--providers` may narrow but cannot re-enable disabled reviewers. Local
+development commands and credential-free `mar verify` fixtures keep their defaults.
+
+This configuration does not change review triggers, draft behavior, timeouts,
+same-head deduplication, or cancellation. Saving settings does not rerun a commit.
 
 <a id="connect-codex-in-the-browser"></a>
 

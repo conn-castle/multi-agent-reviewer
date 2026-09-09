@@ -1,5 +1,7 @@
 # Multi-Agent Reviewer
 
+<a href="docs/branding.md"><img src="internal/branding/assets/logo.svg" width="112" height="112" alt="Multi-Agent Reviewer logo"></a>
+
 > Cloud-based pull request review by the agents you already pay for.
 
 Multi-Agent Reviewer runs independent reviews from OpenAI, Anthropic, Google,
@@ -73,7 +75,7 @@ receives and stores the matching SSM webhook secret automatically and subscribes
 only to **Pull request** events. No secret appears in source, command arguments,
 files, or logs.
 
-Opening, reopening, updating, or marking an open PR ready starts all four agents,
+Opening, reopening, updating, or marking an open PR ready starts enabled agents,
 including for drafts. Preparation reviews the current head, not the webhook's
 possibly stale head. A permanent S3 claim prevents a second run from reviewing
 the same PR head. New commits do not cancel existing reviews. Failed delivery
@@ -159,7 +161,9 @@ Local development uses the lowest-cost requested native selections by default:
 These defaults apply to local reviews and other model-assisted development
 stages. The local normalizer uses Codex with `gpt-5.6-luna` and `low` reasoning.
 Targeted compatibility or quality tests may override a selection explicitly;
-production model policy is a separate concern.
+hosted installations start with the same defaults and expose
+[review settings](docs/installation.md#configure-reviews) for installation defaults,
+repository overrides, and a separate Codex synthesis selection.
 
 ## Review a GitHub pull request
 

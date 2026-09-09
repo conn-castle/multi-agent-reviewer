@@ -17,6 +17,32 @@
     "artifacts"
   ],
   "properties": {
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision", "repository_id", "settings"],
+      "properties": {
+        "revision": {"type": "integer", "minimum": 0},
+        "repository_id": {"type": "integer", "minimum": 1},
+        "settings": {
+          "type": "object", "additionalProperties": false,
+          "required": ["reviewers", "synthesis"],
+          "properties": {
+            "synthesis": {"$ref": "#/$defs/selection"},
+            "reviewers": {
+              "type": "object", "additionalProperties": false,
+              "required": ["codex", "claude", "antigravity", "grok"],
+              "properties": {
+                "codex": {"$ref": "#/$defs/reviewer"},
+                "claude": {"$ref": "#/$defs/reviewer"},
+                "antigravity": {"$ref": "#/$defs/reviewer"},
+                "grok": {"$ref": "#/$defs/reviewer"}
+              }
+            }
+          }
+        }
+      }
+    },
     "schema_version": {
       "const": "run-manifest.v1"
     },
@@ -85,6 +111,18 @@
     }
   },
   "$defs": {
+    "model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
+    "reasoning": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
+    "selection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["model", "reasoning"],
+      "properties": {"model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}}
+    },
+    "reviewer": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "model", "reasoning"],
+      "properties": {"enabled": {"type": "boolean"}, "model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}}
+    },
     "artifact": {
       "type": "object",
       "additionalProperties": false,

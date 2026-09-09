@@ -8,9 +8,11 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const OutputsParameter = "/multi-agent-reviewer/hosted/outputs"
@@ -22,6 +24,9 @@ type AuthTask struct {
 }
 
 type Outputs struct {
+	SettingsTable             string              `json:"settingsTable"`
+	GitHubAppID               int64               `json:"githubAppId"`
+	GitHubInstallationID      int64               `json:"githubInstallationId"`
 	StateMachineArn           string              `json:"stateMachineArn"`
 	FixtureStateMachineArn    string              `json:"fixtureStateMachineArn"`
 	ClusterName               string              `json:"clusterName"`
@@ -32,9 +37,10 @@ type Outputs struct {
 }
 
 type Clients struct {
-	SSM SSMAPI
-	SFN SFNAPI
-	ECS ECSAPI
+	Dynamo reviewsettings.DynamoAPI
+	SSM    SSMAPI
+	SFN    SFNAPI
+	ECS    ECSAPI
 }
 
 type SSMAPI interface {
@@ -65,9 +71,10 @@ func LoadClients(ctx context.Context) (Clients, error) {
 		return Clients{}, fmt.Errorf("AWS region is not configured")
 	}
 	return Clients{
-		SSM: ssm.NewFromConfig(cfg),
-		SFN: sfn.NewFromConfig(cfg),
-		ECS: ecs.NewFromConfig(cfg),
+		Dynamo: dynamodb.NewFromConfig(cfg),
+		SSM:    ssm.NewFromConfig(cfg),
+		SFN:    sfn.NewFromConfig(cfg),
+		ECS:    ecs.NewFromConfig(cfg),
 	}, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const (
@@ -26,12 +27,13 @@ type ProviderWork struct {
 }
 
 type PrepareRequest struct {
-	RunID                  string         `json:"run_id"`
-	Repository             string         `json:"repository"`
-	PullNumber             int            `json:"pull_number"`
-	Bucket                 string         `json:"bucket"`
-	NormalizationAttemptID string         `json:"normalization_attempt_id"`
-	Providers              []ProviderWork `json:"providers"`
+	Settings               *reviewsettings.Snapshot `json:"settings,omitempty"`
+	RunID                  string                   `json:"run_id"`
+	Repository             string                   `json:"repository"`
+	PullNumber             int                      `json:"pull_number"`
+	Bucket                 string                   `json:"bucket"`
+	NormalizationAttemptID string                   `json:"normalization_attempt_id"`
+	Providers              []ProviderWork           `json:"providers"`
 }
 
 type ReviewRequest struct {
@@ -182,6 +184,16 @@ func DecodeAuth(raw []byte) (AuthRequest, error) {
 }
 
 func validatePrepare(req PrepareRequest) error {
+	if req.Settings != nil {
+		if err := req.Settings.Validate(); err != nil {
+			return err
+		}
+		for _, p := range req.Providers {
+			if !req.Settings.Settings.Reviewers[p.Provider].Enabled {
+				return fmt.Errorf("selected reviewer is disabled")
+			}
+		}
+	}
 	if !artifacts.ValidID(req.RunID) {
 		return fmt.Errorf("run id is invalid")
 	}

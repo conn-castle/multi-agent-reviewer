@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 var requiredInputObjects = []string{
@@ -36,16 +37,17 @@ type RepositoryIdentity struct {
 
 // Manifest is the run completion marker. It is not self-listed.
 type Manifest struct {
-	SchemaVersion     string             `json:"schema_version"`
-	RunID             string             `json:"run_id"`
-	Repository        RepositoryIdentity `json:"repository"`
-	PullRequest       int                `json:"pull_request"`
-	BaseCommit        string             `json:"base_commit"`
-	HeadCommit        string             `json:"head_commit"`
-	MergeBaseCommit   string             `json:"merge_base_commit"`
-	SelectedProviders []string           `json:"selected_providers"`
-	PreparedAt        string             `json:"prepared_at"`
-	Artifacts         []Artifact         `json:"artifacts"`
+	Settings          *reviewsettings.Snapshot `json:"settings,omitempty"`
+	SchemaVersion     string                   `json:"schema_version"`
+	RunID             string                   `json:"run_id"`
+	Repository        RepositoryIdentity       `json:"repository"`
+	PullRequest       int                      `json:"pull_request"`
+	BaseCommit        string                   `json:"base_commit"`
+	HeadCommit        string                   `json:"head_commit"`
+	MergeBaseCommit   string                   `json:"merge_base_commit"`
+	SelectedProviders []string                 `json:"selected_providers"`
+	PreparedAt        string                   `json:"prepared_at"`
+	Artifacts         []Artifact               `json:"artifacts"`
 }
 
 func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDir string) (Manifest, []byte, error) {
@@ -69,6 +71,7 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	}
 	sort.Slice(artifactsList, func(i, j int) bool { return artifactsList[i].Path < artifactsList[j].Path })
 	manifest := Manifest{
+		Settings:          req.Settings,
 		SchemaVersion:     RunManifestSchema,
 		RunID:             req.RunID,
 		Repository:        RepositoryIdentity{Owner: resolved.Owner, Name: resolved.Name, ID: resolved.RepositoryID},
@@ -79,6 +82,9 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 		SelectedProviders: append([]string(nil), req.Providers...),
 		PreparedAt:        observed.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
+	}
+	if err := validateSettings(manifest); err != nil {
+		return Manifest{}, nil, err
 	}
 	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -120,6 +126,9 @@ func listInputFiles(workDir string) ([]string, error) {
 
 // ValidateStandaloneManifest checks schema, identity, required objects, and unique paths.
 func ValidateStandaloneManifest(got Manifest) error {
+	if err := validateSettings(got); err != nil {
+		return err
+	}
 	if got.SchemaVersion != RunManifestSchema {
 		return fmt.Errorf("run manifest schema is invalid")
 	}
@@ -164,6 +173,24 @@ func ValidateStandaloneManifest(got Manifest) error {
 	}
 	if len(got.Artifacts) == 0 {
 		return fmt.Errorf("prepared input does not list any artifacts")
+	}
+	return nil
+}
+
+func validateSettings(m Manifest) error {
+	if m.Settings == nil {
+		return nil
+	}
+	if err := m.Settings.Validate(); err != nil {
+		return fmt.Errorf("run settings: %w", err)
+	}
+	if m.Settings.RepositoryID != m.Repository.ID {
+		return fmt.Errorf("run settings repository does not match prepared repository")
+	}
+	for _, provider := range m.SelectedProviders {
+		if !m.Settings.Settings.Reviewers[provider].Enabled {
+			return fmt.Errorf("run settings disable selected reviewer %s", provider)
+		}
 	}
 	return nil
 }

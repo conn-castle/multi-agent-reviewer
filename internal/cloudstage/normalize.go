@@ -52,7 +52,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, started, nil, nil, err)
 	}
-	schemas, err := loadNormalizationSchemas()
+	schemas, err := host.Schemas()
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, started, nil, nil, err)
 	}
@@ -61,6 +61,9 @@ func Normalize(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		return commitNormalize(ctx, host, store, req, started, nil, nil, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "input", err.Error()))
 	}
 	selection := containerrun.Defaults[reviewer.Codex]
+	if runLoaded.Manifest.Settings != nil {
+		selection = runLoaded.Manifest.Settings.Settings.Synthesis
+	}
 	work := stage.NormalizationWork{
 		RunID:                  req.RunID,
 		Bucket:                 req.Bucket,

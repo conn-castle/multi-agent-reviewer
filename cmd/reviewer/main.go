@@ -19,11 +19,13 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func main() {
@@ -423,7 +425,7 @@ func runHostedStart(args []string) int {
 	repo := fs.String("repo", "", "GitHub repository as owner/name")
 	pr := fs.Int("pr", 0, "pull request number")
 	bucket := fs.String("bucket", "", "artifact bucket (defaults to the deployed bucket)")
-	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
+	providers := fs.String("providers", "", "comma-separated providers to run (default: reviewers enabled for this repository)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -449,7 +451,13 @@ func runHostedStart(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	settings, err := hostedSettings(ctx, clients, outputs, *repo)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	arn, err := hosted.Start(ctx, hosted.StartOptions{
+		Settings:   settings,
 		Repository: *repo,
 		PullNumber: *pr,
 		Providers:  selected,
@@ -470,6 +478,32 @@ func runHostedStart(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func hostedSettings(ctx context.Context, clients hosted.Clients, outputs hosted.Outputs, repository string) (*reviewsettings.Snapshot, error) {
+	if outputs.SettingsTable == "" {
+		return nil, fmt.Errorf("update this installation before configuring a hosted review")
+	}
+	status, err := githubonboarding.InstallationCheck(clients.SSM, outputs.GitHubAppID, outputs.GitHubInstallationID)(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var id int64
+	for _, repo := range status.Repositories {
+		if strings.EqualFold(repo.Name, repository) {
+			id = repo.ID
+			break
+		}
+	}
+	if id == 0 {
+		return nil, fmt.Errorf("repository is not accessible to the installed GitHub App")
+	}
+	doc, err := (reviewsettings.DynamoStore{API: clients.Dynamo, Table: outputs.SettingsTable}).Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := doc.Resolve(id)
+	return &snapshot, err
 }
 
 func runHostedAuth(args []string) int {

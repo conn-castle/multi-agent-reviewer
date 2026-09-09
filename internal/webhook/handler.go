@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type Starter interface {
@@ -28,6 +29,7 @@ type Starter interface {
 }
 
 type Handler struct {
+	Settings        reviewsettings.Store
 	Secret          func(context.Context) ([]byte, error)
 	SFN             Starter
 	Machine, Bucket string
@@ -87,6 +89,7 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 			ID int64 `json:"id"`
 		} `json:"installation"`
 		Repository struct {
+			ID       int64  `json:"id"`
 			FullName string `json:"full_name"`
 		} `json:"repository"`
 		PullRequest struct {
@@ -107,7 +110,7 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	if event.PullRequest.State == "closed" {
 		return reply(200, "closed pull request ignored")
 	}
-	if event.PullRequest.State != "open" || event.Number <= 0 {
+	if event.PullRequest.State != "open" || event.Number <= 0 || event.Repository.ID <= 0 {
 		return reply(400, "invalid pull request")
 	}
 	if _, _, err := prepare.ParseRepository(event.Repository.FullName); err != nil {
@@ -121,7 +124,24 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 		slog.ErrorContext(ctx, "GitHub webhook is missing required workflow configuration")
 		return reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
 	}
-	input, err := hosted.NewExecutionInput(hosted.StartOptions{Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket})
+	var settings *reviewsettings.Snapshot
+	if h.Settings != nil {
+		document, loadErr := h.Settings.Load(ctx)
+		if loadErr != nil {
+			slog.ErrorContext(ctx, "review settings unavailable", "code", safeErrorCode(loadErr))
+			return reply(503, "review settings unavailable; redeliver after resolving configuration")
+		}
+		resolved, resolveErr := document.Resolve(event.Repository.ID)
+		if resolveErr != nil {
+			slog.ErrorContext(ctx, "review settings invalid", "code", safeErrorCode(resolveErr))
+			return reply(503, "review settings invalid; redeliver after resolving configuration")
+		}
+		if len(resolved.Settings.Enabled()) == 0 {
+			return reply(200, "all reviewers disabled for repository")
+		}
+		settings = &resolved
+	}
+	input, err := hosted.NewExecutionInput(hosted.StartOptions{Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket, Settings: settings})
 	if err != nil {
 		return reply(500, "review input could not be created")
 	}

@@ -1,0 +1,57 @@
+{{define "review-settings"}}
+<div class="settings-page">
+  <p class="back-link"><a href="/">← Back to workspace</a></p>
+  <section class="card settings-scope" aria-labelledby="scope-heading">
+    <h2 id="scope-heading">{{if .Settings.Repository.ID}}{{.Settings.Repository.Name}}{{else}}Installation defaults{{end}}</h2>
+    <form method="get" action="/settings" id="settings-scope-form">
+      <label for="repository">Installation or repository</label>
+      <div class="scope-controls">
+        <select id="repository" name="repository">
+          <option value="">Installation defaults</option>
+          {{range .Settings.Repositories}}<option value="{{.ID}}" {{if eq .ID $.Settings.Repository.ID}}selected{{end}}>{{.Name}}</option>{{end}}
+        </select>
+        <button class="secondary">View settings</button>
+      </div>
+      <small id="scope-switch-help" class="muted" hidden>Choosing a different scope opens its saved settings.</small>
+    </form>
+    <p class="muted">{{if .Settings.Repository.ID}}Changes here affect <strong>{{.Settings.Repository.Name}}</strong> only. Uncheck “Use installation defaults” on a row to customize it. Inherited rows follow future default changes.{{else}}Set the starting configuration for every repository. Repository overrides stay unchanged.{{end}}</p>
+    {{if .Settings.RepositoryError}}<p class="settings-notice warning" role="status">{{.Settings.RepositoryError}}</p>{{end}}
+  </section>
+
+  {{if .Settings.Saved}}<div class="settings-notice success" role="status"><strong>Settings saved.</strong> New reviews will use this configuration. Running reviews are unchanged.</div>{{end}}
+  {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}<p>Your entries are still shown below. <a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a> to discard them.</p></div>{{end}}
+
+  <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if .Settings.Error}}true{{else}}false{{end}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="revision" value="{{.Settings.Revision}}">
+    <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
+    <div class="settings-section-heading"><h2>Reviewers</h2><span id="reviewer-summary" class="badge" role="status">{{.Settings.EnabledCount}} of 4 enabled</span></div>
+    <p class="muted">Enabled reviewers work independently. Connect each enabled provider, plus Codex to combine their findings.</p>
+    <div id="reviews-paused" class="settings-notice warning" role="status" {{if .Settings.EnabledCount}}hidden{{end}}>No reviewers are enabled. {{if .Settings.Repository.ID}}Saving prevents new reviews for this repository.{{else}}Saving prevents new reviews where all reviewer rows inherit these defaults. Repository overrides may still enable reviewers.{{end}} Reviews already running are not canceled.</div>
+    {{range .Settings.Rows}}
+    {{if .Synthesis}}<div class="settings-section-heading synthesis-heading"><h2>Combine the findings</h2><span class="badge">Uses Codex</span></div><p class="muted">One final review combines the findings. This model choice is independent of the Codex reviewer above.</p>{{end}}
+    <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading">
+      <div class="reviewer-heading"><h3 id="{{.ID}}_heading">{{.Name}}</h3>{{if $.Settings.Repository.ID}}<span class="badge inheritance-badge" id="{{.ID}}_source">{{if .Inherited}}Installation default{{else}}Repository override{{end}}</span>{{end}}</div>
+      {{if $.Settings.Repository.ID}}
+      <label class="checkbox-label inheritance-control"><input type="checkbox" name="{{.ID}}_inherit" data-inherit="{{.ID}}_fields" data-source="{{.ID}}_source" {{if .Inherited}}checked{{end}}> Use installation defaults</label>
+      {{end}}
+      <fieldset id="{{.ID}}_fields" {{if .Error}}aria-describedby="{{.ID}}_error"{{end}}>
+        <legend class="sr-only">{{.Name}} configuration</legend>
+        {{if not .Synthesis}}<label class="checkbox-label enabled-control"><input type="checkbox" name="{{.ID}}_enabled" data-reviewer-enabled data-default="{{.DefaultEnabled}}" {{if .Enabled}}checked{{end}}> Reviewer enabled</label>{{end}}
+        <div class="model-fields">
+          <div><label for="{{.ID}}_model">Model</label><input id="{{.ID}}_model" name="{{.ID}}_model" value="{{.Model}}" data-default="{{.DefaultModel}}" maxlength="128" required spellcheck="false" autocomplete="off" {{if eq .InvalidField "model"}}aria-invalid="true" aria-describedby="{{.ID}}_error"{{end}}></div>
+          <div><label for="{{.ID}}_reasoning">Reasoning effort</label><input id="{{.ID}}_reasoning" name="{{.ID}}_reasoning" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" required spellcheck="false" autocomplete="off" list="effort-suggestions" aria-describedby="{{.ID}}_effort_help{{if eq .InvalidField "reasoning"}} {{.ID}}_error{{end}}" {{if eq .InvalidField "reasoning"}}aria-invalid="true"{{end}}><small class="input-help" id="{{.ID}}_effort_help">Native effort, e.g. low, medium, high.</small></div>
+        </div>
+      </fieldset>
+      {{if .Error}}<p class="field-error" id="{{.ID}}_error">{{.Error}}</p>{{end}}
+    </section>
+    {{end}}
+    <datalist id="effort-suggestions"><option value="low"></option><option value="medium"></option><option value="high"></option></datalist>
+    <details class="settings-help"><summary>About models and reasoning</summary><p>Use the model ID and reasoning effort accepted by that provider’s native tool. Saving checks format only. Availability, account access, and supported model/effort combinations are checked when a review runs.</p><p>Models can differ in quality, speed, and subscription usage. No model call is made when you save settings.</p></details>
+    <div class="settings-save-bar" data-dirty="{{if .Settings.Error}}true{{else}}false{{end}}">
+      <div><strong id="settings-dirty" role="status">{{if .Settings.Error}}Not saved{{else}}No unsaved changes{{end}}</strong><small>Applies to new reviews only</small></div>
+      <div class="actions"><a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}" id="settings-discard">Discard changes</a><button type="submit">Save {{if .Settings.Repository.ID}}repository settings{{else}}installation defaults{{end}}</button></div>
+    </div>
+  </form>
+</div>
+{{end}}

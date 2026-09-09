@@ -87,8 +87,10 @@ Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
 requests, not on fixture review or `fixture-prepare`. Unknown fields remain
 rejected. Use the same run ID, bucket, and selected attempts across stages.
 Downstream requests may carry `repository` and `pull_number`, but these do not
-override verified S3 identity. Native models and reasoning use the documented
-low-cost local development defaults. Fixture normalize Canonicalizes a
+override verified S3 identity. Hosted native models and reasoning use the settings
+snapshot in the verified run manifest; synthesis has its own Codex selection.
+Legacy runs without a snapshot and credential-free fixtures use the documented
+low-cost development defaults. Fixture normalize canonicalizes a
 synthetic `normalized-review.v3` document instead of invoking a model.
 
 Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review

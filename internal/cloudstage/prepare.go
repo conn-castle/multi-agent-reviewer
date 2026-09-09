@@ -43,6 +43,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	prepared, err := host.Prepare(ctx, prepare.Request{
+		Settings:   req.Settings,
 		Owner:      owner,
 		Name:       name,
 		PullNumber: req.PullNumber,

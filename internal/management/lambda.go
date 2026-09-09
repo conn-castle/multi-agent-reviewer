@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
 )
@@ -67,6 +68,10 @@ func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLR
 		w := &response{header: make(http.Header)}
 		h.ServeHTTP(w, r)
 		out := events.LambdaFunctionURLResponse{StatusCode: w.status, Body: w.body.String(), Headers: map[string]string{}, Cookies: w.header.Values("Set-Cookie")}
+		if !utf8.Valid(w.body.Bytes()) {
+			out.Body = base64.StdEncoding.EncodeToString(w.body.Bytes())
+			out.IsBase64Encoded = true
+		}
 		if out.StatusCode == 0 {
 			out.StatusCode = 200
 		}

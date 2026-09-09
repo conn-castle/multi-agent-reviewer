@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // Request is one trusted GitHub preparation.
 type Request struct {
+	Settings   *reviewsettings.Snapshot
 	Owner      string
 	Name       string
 	PullNumber int

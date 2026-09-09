@@ -7,6 +7,7 @@ import (
 )
 
 type Repository struct {
+	ID   int64  `json:"id"`
 	Name string `json:"full_name"`
 }
 type InstallationStatus struct {
