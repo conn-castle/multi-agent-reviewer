@@ -1,6 +1,6 @@
 // Read-only, offline operator report from a downloaded runs/<run-id> S3 tree.
 // Never prints native text, prompts, invocation arguments or credential material.
-import { readFileSync, readdirSync, lstatSync, realpathSync } from 'node:fs';
+import { readFileSync, opendirSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, relative, dirname, basename, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -51,13 +51,21 @@ export function inspectRun(directory) {
       traversalStopped = true;
       return;
     }
-    const entries=readdirSync(dir, { withFileTypes:true });
-    traversalEntries += entries.length;
-    if(traversalEntries > maxTraversalEntries) {
-      report.gaps.push({path:relative(root,dir),reason:'evidence traversal entry limit reached'});
-      traversalStopped = true;
-      return;
-    }
+    const entries=[];
+    const handle=opendirSync(dir);
+    try {
+      for(;;) {
+        const entry=handle.readSync();
+        if(entry===null) break;
+        if(traversalEntries>=maxTraversalEntries) {
+          report.gaps.push({path:relative(root,dir),reason:'evidence traversal entry limit reached'});
+          traversalStopped=true;
+          return;
+        }
+        traversalEntries++;
+        entries.push(entry);
+      }
+    } finally { handle.closeSync(); }
     const hasChunks=entries.some(e=>/^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+)$/.test(e.name));
     if(hasChunks && !entries.some(e=>e.name==='index.json')) report.gaps.push({path:relative(root,dir),reason:'terminal evidence index missing; retained chunks may be partial'});
     for (const entry of entries) {
