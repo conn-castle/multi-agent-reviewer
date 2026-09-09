@@ -30,7 +30,9 @@ failure still prevents falsely reporting a fully successful review attempt.
 Safe completed records flush at a five-second timer or size threshold. Local
 mirroring adds up to its one-second polling interval. A partial record is held
 until its credential boundaries can be checked; records over 4 MiB fail closed
-with a capture gap. Abrupt task/host loss can lose bytes since the last successful
+with a capture gap. The invocation record stores executable, arguments, stdin
+size, and stdin digest instead of raw stdin, so large normalization prompts
+cannot create that gap. Abrupt task/host loss can lose bytes since the last successful
 flush. Already committed chunks survive without a terminal index. Parsing has
 a separate 32 MiB transport limit: parser overflow does not truncate evidence.
 

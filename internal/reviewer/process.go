@@ -132,10 +132,11 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 		invocation := capture.stream("invocation")
 		capture.mu.Unlock()
 		metadata, _ := json.Marshal(struct {
-			Executable string   `json:"executable"`
-			Args       []string `json:"args"`
-			Stdin      string   `json:"stdin"`
-		}{spec.Path, spec.Args, string(spec.Stdin)})
+			Executable  string   `json:"executable"`
+			Args        []string `json:"args"`
+			StdinBytes  int      `json:"stdin_bytes"`
+			StdinSHA256 string   `json:"stdin_sha256"`
+		}{spec.Path, spec.Args, len(spec.Stdin), sha256Hex(spec.Stdin)})
 		_, _ = invocation.Write(append(metadata, '\n'))
 		zero(metadata)
 	}

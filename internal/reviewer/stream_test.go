@@ -38,6 +38,15 @@ func TestClaudeStreamRetainsOriginalTerminalSemantics(t *testing.T) {
 	}
 }
 
+func TestClaudeStreamDistinguishesEmptyFromMissingTerminal(t *testing.T) {
+	if _, err := extractClaudeStream(nil); err == nil || !strings.Contains(err.Error(), "native output is empty") {
+		t.Fatalf("empty stream err=%v", err)
+	}
+	if _, err := extractClaudeStream([]byte("{\"type\":\"assistant\",\"message\":{}}\n")); err == nil || !strings.Contains(err.Error(), "native terminal event missing") || !strings.Contains(err.Error(), "execution evidence") {
+		t.Fatalf("missing terminal err=%v", err)
+	}
+}
+
 func TestCodexFindingsBeforeLastMessageRemainAvailable(t *testing.T) {
 	events := []byte("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Important earlier finding.\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"text\":\"not a finding\"}}\n")
 	body := codexReviewTranscript(events, []byte("Review finished."))

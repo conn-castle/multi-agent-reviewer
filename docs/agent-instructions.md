@@ -1,10 +1,10 @@
 # Agent instruction inventory
 
 This is the source-file inventory for reviewing instructions one file at a
-time. Paths are repository-relative. Exact invocation arguments/stdin are
-retained safely with execution evidence; normalization call logs additionally
-retain the exact instruction and output schema. Prepared context and the
-reviewed checkout are immutable run artifacts.
+time. Paths are repository-relative. Invocation evidence retains executable,
+arguments, and a stdin size/digest rather than raw stdin bytes; normalization
+call logs additionally retain the exact instruction, schema, and input.
+Prepared context and the reviewed checkout are immutable run artifacts.
 
 ## Product instructions and native entrypoints
 

@@ -357,7 +357,10 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		job.SecretFile = secret
 	}
 
-	prefix, _ := artifacts.AttemptPrefix(agg.RunID, provider, attemptID)
+	prefix, err := artifacts.AttemptPrefix(agg.RunID, provider, attemptID)
+	if err != nil {
+		return failedAttempt(provider, attemptID, started, env.Now(), reviewer.InvalidRequest, "invalid attempt identity")
+	}
 	finishEvidence := stage.MirrorEvidence(env.Store, opts.Bucket, prefix+"/evidence/native", filepath.Join(outputDir, "evidence"))
 	_, runErr := env.RunContainer(ctx, job)
 	manifest.ExecutionEvidence = reviewer.LocalEvidenceReference(filepath.Join(outputDir, "evidence"), strings.TrimPrefix(prefix, artifacts.RunPrefix(agg.RunID)+"/")+"/evidence/native/index.json")

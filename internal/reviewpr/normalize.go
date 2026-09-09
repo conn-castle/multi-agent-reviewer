@@ -207,9 +207,12 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 		Model:      req.Model,
 		Reasoning:  req.Reasoning,
 	}
-	prefix, _ := artifacts.NormalizationPrefix(d.runID, d.attempt)
+	prefix, err := artifacts.NormalizationPrefix(d.runID, d.attempt)
+	if err != nil {
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "evidence", "invalid attempt identity")
+	}
 	finishEvidence := stage.MirrorEvidence(d.store, d.bucket, fmt.Sprintf("%s/evidence/call-%02d", prefix, call), filepath.Join(job.OutputDir, "evidence"))
-	_, err := d.run(ctx, job)
+	_, err = d.run(ctx, job)
 	if req.Evidence != nil {
 		*req.Evidence = *reviewer.LocalEvidenceReference(filepath.Join(job.OutputDir, "evidence"), fmt.Sprintf("%s/evidence/call-%02d/index.json", prefix, call))
 	}

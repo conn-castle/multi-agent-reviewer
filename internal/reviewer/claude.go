@@ -92,6 +92,12 @@ func extractClaudeStream(stdout []byte) ([]byte, error) {
 			terminal = line
 		}
 	}
+	if terminal == nil {
+		if len(bytes.TrimSpace(stdout)) == 0 {
+			return nil, classified(Claude, "extract", InvalidOutput, "native output is empty")
+		}
+		return nil, classified(Claude, "extract", InvalidOutput, "native terminal event missing; consult execution evidence")
+	}
 	return extractClaudeResult(terminal)
 }
 

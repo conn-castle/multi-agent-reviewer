@@ -157,6 +157,55 @@ func TestUnsafeOversizeRecordDoesNotEraseSafeSurroundings(t *testing.T) {
 	}
 }
 
+func TestEvidenceInvocationRecordsStdinDigestNotPayload(t *testing.T) {
+	dir := t.TempDir()
+	stdin := []byte(strings.Repeat("n", 4<<20))
+	ref := &EvidenceReference{}
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{
+		Path:  "/bin/sh",
+		Args:  []string{"-c", "cat >/dev/null"},
+		Stdin: stdin,
+		Evidence: &EvidenceConfig{
+			Result:    ref,
+			Directory: dir,
+			Prefix:    "native",
+			Provider:  Codex,
+		},
+	})
+	defer result.Zero()
+	if err != nil {
+		t.Fatalf("large stdin failed the process: %v", err)
+	}
+	if !ref.Complete {
+		t.Fatalf("evidence incomplete: %+v", ref)
+	}
+	index := readEvidenceIndex(t, dir)
+	var invocation strings.Builder
+	for _, chunk := range index.Chunks {
+		raw, readErr := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.Contains(string(raw), strings.Repeat("n", 32)) {
+			t.Fatal("raw stdin copied into evidence")
+		}
+		if chunk.Stream == "invocation" {
+			invocation.Write(raw)
+		}
+	}
+	var meta struct {
+		Stdin       string `json:"stdin"`
+		StdinBytes  int    `json:"stdin_bytes"`
+		StdinSHA256 string `json:"stdin_sha256"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(invocation.String())), &meta); err != nil {
+		t.Fatalf("invocation=%q err=%v", invocation.String(), err)
+	}
+	if meta.Stdin != "" || meta.StdinBytes != len(stdin) || meta.StdinSHA256 != sha256Hex(stdin) {
+		t.Fatalf("invocation metadata=%+v", meta)
+	}
+}
+
 func TestPublicationCredentialScreenDoesNotRejectSecurityFindings(t *testing.T) {
 	cfg := Config{Evidence: &EvidenceConfig{Secrets: []string{"synthetic-private-token"}}}
 	for _, body := range []string{"The raw Authorization header logs Bearer tokens in cleartext.", "Remove access_token = placeholder from the example."} {

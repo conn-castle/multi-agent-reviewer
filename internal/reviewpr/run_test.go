@@ -122,6 +122,41 @@ func (testPublisher) Create(_ context.Context, _, _ string, _ int, review finali
 	}, nil
 }
 
+func TestRunProviderRejectsInvalidAttemptPrefix(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	work := t.TempDir()
+	prepared, err := writePrepared(t, prepare.Request{
+		Owner:      "acme",
+		Name:       "widget",
+		PullNumber: 3,
+		Providers:  []string{reviewer.Codex},
+		RunID:      "abcdefghijklmnop",
+		WorkDir:    work,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemoryStore()
+	if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
+		t.Fatal(err)
+	}
+	attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
+		Store: store,
+		Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
+		RunContainer: func(context.Context, containerrun.Job) ([]int, error) {
+			t.Fatal("container must not start with invalid evidence prefix")
+			return nil, nil
+		},
+	}, Result{RunID: "bad", RunDir: t.TempDir()}, prepared, reviewer.Codex, "codexattempt0001")
+	if reviewer.Classify(attempt.Err) != reviewer.InvalidRequest {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(attempt.Err), attempt.Err)
+	}
+	if attempt.Err == nil || !strings.Contains(attempt.Err.Error(), "invalid attempt identity") {
+		t.Fatalf("err=%v", attempt.Err)
+	}
+}
+
 func TestRunRejectsInvalidInjectedID(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root)

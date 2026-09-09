@@ -21,6 +21,24 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+func TestDockerNormalizerRejectsInvalidAttemptIdentity(t *testing.T) {
+	d := &dockerNormalizer{
+		runID:   "bad",
+		attempt: "normalize0000001",
+		run: func(context.Context, containerrun.NormalizeJob) ([]int, error) {
+			t.Fatal("container must not start with invalid evidence prefix")
+			return nil, nil
+		},
+	}
+	err := d.Normalize(context.Background(), normalize.Request{})
+	if reviewer.Classify(err) != reviewer.InvalidRequest {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "invalid attempt identity") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestRunRequiresCodexAuthWhenCodexIsNotSelected(t *testing.T) {
 	root := t.TempDir()
 	makeAuth(t, root, reviewer.Grok)
