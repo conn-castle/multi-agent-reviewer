@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -54,8 +55,10 @@ func TestCreateReportsStringArrayDiagnostics(t *testing.T) {
 	gh := newPublicationGitHub(t)
 	gh.failKind = "string-422"
 	_, err = gh.publisher().Create(context.Background(), "acme", "widget", 3, rendered)
-	if err == nil || !strings.Contains(err.Error(), "Line could not be resolved") {
-		t.Fatalf("err=%v", err)
+	var fe *Error
+	var request *githubcli.RequestError
+	if err == nil || !errors.As(err, &fe) || fe.Phase != "github" || !errors.As(err, &request) || !strings.Contains(err.Error(), "Line could not be resolved") {
+		t.Fatalf("lost github phase or HTTP cause: %v", err)
 	}
 	if strings.Contains(err.Error(), "ghp_") {
 		t.Fatalf("leaked secret: %v", err)

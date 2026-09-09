@@ -39,6 +39,15 @@ func TestSourceSelectionRejectsAmbiguityGapsAndReordering(t *testing.T) {
 	}
 }
 
+func TestSourceSelectionRejectsOverlappingAnchors(t *testing.T) {
+	_, err := selectedFindings(ProviderSource{Provider: "grok", Body: []byte("aaa\n")}, []SourceSelection{
+		{StartLine: 1, StartAnchor: "aa", Kind: "finding"},
+	})
+	if err == nil {
+		t.Fatal("accepted overlapping boundary anchor")
+	}
+}
+
 type selectionContractRunner struct{ output string }
 
 func (r selectionContractRunner) Normalize(_ context.Context, req Request) error {

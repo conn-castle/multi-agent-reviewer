@@ -125,6 +125,30 @@ func TestPipelinePreservesEveryOriginalFindingAndAttributesGeneralComments(t *te
 		if call.Started.IsZero() || call.Completed.Before(call.Started) || call.ElapsedMS < 0 || call.Input == "" || call.Instruction == "" {
 			t.Fatal("missing call timing or input evidence")
 		}
+		if call.Operation == string(OpExtract) && call.QueueMS == nil {
+			t.Fatal("lost extract queue measurement")
+		}
+		if call.Operation != string(OpExtract) && call.QueueMS != nil {
+			t.Fatal("unmeasured queue time")
+		}
+	}
+}
+
+func TestCallLogEmitsMeasuredZeroQueueTime(t *testing.T) {
+	zero := int64(0)
+	raw, err := encodeCallLog([]CallRecord{{CallID: "extract-0-call-01", QueueMS: &zero, Started: time.Unix(0, 0).UTC(), Completed: time.Unix(0, 0).UTC()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"queue_ms": 0`) {
+		t.Fatalf("omitted measured zero: %s", raw)
+	}
+	raw, err = encodeCallLog([]CallRecord{{CallID: "group-call-01", Started: time.Unix(0, 0).UTC(), Completed: time.Unix(0, 0).UTC()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "queue_ms") {
+		t.Fatalf("emitted unmeasured queue: %s", raw)
 	}
 }
 

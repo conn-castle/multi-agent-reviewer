@@ -57,10 +57,13 @@ func selectedFindings(source ProviderSource, selections []SourceSelection) ([]So
 		line := lines[s.StartLine-1].Text
 		at := 0
 		if s.StartAnchor != "" {
-			if len(s.StartAnchor) > 1024 || strings.ContainsAny(s.StartAnchor, "\r\n") || strings.Count(line, s.StartAnchor) != 1 {
+			if len(s.StartAnchor) > 1024 || strings.ContainsAny(s.StartAnchor, "\r\n") {
 				return invalid("boundary anchor must match exactly once within its source line")
 			}
 			at = strings.Index(line, s.StartAnchor)
+			if at < 0 || strings.Contains(line[at+1:], s.StartAnchor) {
+				return invalid("boundary anchor must match exactly once within its source line")
+			}
 		}
 		boundaries[i] = starts[s.StartLine-1] + at
 		if (i == 0 && boundaries[i] != 0) || (i > 0 && boundaries[i] <= boundaries[i-1]) {

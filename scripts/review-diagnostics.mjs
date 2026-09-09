@@ -28,13 +28,29 @@ export function inspectRun(directory) {
     if (body.length!==size || digest(body)!==hash) throw Error('Evidence size/hash mismatch');
     return body;
   }
-  function visit(dir) {
+  const maxTraversalDepth = 128, maxTraversalEntries = 100000;
+  let traversalEntries = 0, traversalStopped = false;
+  function visit(dir, depth) {
+    if(traversalStopped) return;
+    if(depth > maxTraversalDepth) {
+      report.gaps.push({path:relative(root,dir),reason:'evidence traversal depth limit reached'});
+      traversalStopped = true;
+      return;
+    }
     const entries=readdirSync(dir, { withFileTypes:true });
-    if(entries.some(e=>/^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+)$/.test(e.name)) && !entries.some(e=>e.name==='index.json')) report.gaps.push({path:relative(root,dir),reason:'terminal evidence index missing; retained chunks may be partial'});
+    traversalEntries += entries.length;
+    if(traversalEntries > maxTraversalEntries) {
+      report.gaps.push({path:relative(root,dir),reason:'evidence traversal entry limit reached'});
+      traversalStopped = true;
+      return;
+    }
+    const hasChunks=entries.some(e=>/^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+)$/.test(e.name));
+    if(hasChunks && !entries.some(e=>e.name==='index.json')) report.gaps.push({path:relative(root,dir),reason:'terminal evidence index missing; retained chunks may be partial'});
     for (const entry of entries) {
+      if(traversalStopped) return;
       const file=join(dir,entry.name), path=relative(root,file);
       if(entry.isSymbolicLink()) { report.gaps.push({path,reason:'symlink refused'});continue; }
-      if(entry.isDirectory()) {visit(file);continue;}
+      if(entry.isDirectory()) {visit(file, depth + 1);continue;}
       if(!['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d{4}\.json$/.test(entry.name)) continue;
       try {
         const obj=JSON.parse(read(file,32*1024*1024));
@@ -45,7 +61,9 @@ export function inspectRun(directory) {
           for(const key of ['native_output','normalized_output','call_log','model_input','instruction','output_schema']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
-        } else if(entry.name==='index.json' && obj.version==='execution-evidence.v1') {
+        } else if(entry.name==='index.json' && obj.version!=='execution-evidence.v1') {
+          if(hasChunks) report.gaps.push({path,reason:'unrecognized terminal evidence index'});
+        } else if(entry.name==='index.json') {
           const capture={path,complete:obj.complete===true,native_outcome:identity(obj.native_outcome),exit_code:Number.isInteger(obj.exit_code)?obj.exit_code:undefined,started:timestamp(obj.started),completed:timestamp(obj.finished),elapsed_ms:number(obj.elapsed_ms),native_started:timestamp(obj.native_started),native_finished:timestamp(obj.native_finished),native_elapsed_ms:number(obj.native_elapsed_ms),first_output:timestamp(obj.first_output_observed),last_output:timestamp(obj.last_output_observed),capture_finished:timestamp(obj.capture_finished),native_version:identity(obj.native_version),chunks:obj.chunks?.length ?? 0,uploads:[],integrity:'not_verified'};
           report.captures.push(capture);
           for(const chunk of obj.chunks ?? []) {
@@ -66,7 +84,7 @@ export function inspectRun(directory) {
       } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity'].includes(error.message) ? error.message : 'evidence missing or invalid'});}
     }
   }
-  visit(root);
+  visit(root, 0);
   if(!report.head) report.gaps.push({path:'run-manifest.json',reason:'No verified preparation snapshot in downloaded evidence'});
   report.stages.sort((a,b)=>(a.time??'').localeCompare(b.time??''));
   report.calls.sort((a,b)=>(a.started??'').localeCompare(b.started??''));

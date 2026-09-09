@@ -67,7 +67,8 @@ index write has its own bounded context even after upload-drain cancellation.
 Provider v2 and normalization v6 manifests may include a bounded credential-screened
 `failure` detail. Older manifests without it remain readable. Native execution and
 host output validation are separate facts: extraction call logs retain queue time
-and validation failures separately from native call classification.
+(including a measured 0ms) and validation failures separately from native call
+classification.
 
 ## What timings mean
 
@@ -127,9 +128,11 @@ node scripts/review-diagnostics.mjs .agent-layer/tmp/<downloaded-run-directory>
 This read-only report inventories attempts, native outcomes, capture integrity,
 per-call timings and trusted stage/task timings without printing native text or
 prompts. It verifies referenced artifact sizes/hashes and reports missing indexes,
-corrupt chunks and refused symlinks. Exit 1 means evidence gaps, not a successful
-clean report; exit 2 means the directory could not be inspected. Private output
-and scratch artifacts should not be attached to public issues indiscriminately.
+unrecognized terminal indexes, corrupt chunks and refused symlinks. Traversal stops
+after 128 directory levels or 100000 entries and records that bound as a gap.
+Exit 1 means evidence gaps, not a successful clean report; exit 2 means the
+directory could not be inspected. Private output and scratch artifacts should not
+be attached to public issues indiscriminately.
 
 GitHub errors retain safe request/status/rate-limit metadata through preparation,
 publication, Check reporting and token minting. S3 failures log operation, service

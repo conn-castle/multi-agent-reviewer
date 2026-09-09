@@ -193,7 +193,7 @@ func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (Pipeline
 				}
 			}
 			if len(items[i].result.Log) > 0 {
-				items[i].result.Log[0].QueueMS = queueMS
+				items[i].result.Log[0].QueueMS = &queueMS
 				if err != nil {
 					items[i].result.Log[0].ValidationFailure = reviewer.FailureMessage(err)
 				}

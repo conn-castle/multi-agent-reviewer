@@ -647,8 +647,9 @@ func (c *evidenceCapture) gap(message string) {
 }
 
 func (c *evidenceCapture) streamGap(message string, s *evidenceStream) {
+	before := len(c.index.Gaps)
 	c.gap(message)
-	if n := len(c.index.Gaps); n > 0 {
+	if n := len(c.index.Gaps); n > before {
 		c.index.Gaps[n-1].Stream = s.name
 		c.index.Gaps[n-1].Offset = s.offset
 	}

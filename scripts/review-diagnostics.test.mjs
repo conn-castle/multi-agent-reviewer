@@ -42,6 +42,27 @@ test('partial captures and symlinks are explicit gaps',()=>{
   assert.ok(report.gaps.some(g=>g.reason==='symlink refused'));
 });
 
+test('unrecognized terminal evidence index is an explicit gap',()=>{
+  for (const index of [{version:'execution-evidence.v0',complete:true,chunks:[]}, {complete:true,chunks:[]}]) {
+    const {root,dir}=fixture();
+    writeFileSync(join(dir,'000001-stdout'),'partial');
+    writeFileSync(join(dir,'index.json'),JSON.stringify(index));
+    const report=inspectRun(root);
+    assert.equal(report.captures.length,0);
+    assert.ok(report.gaps.some(g=>g.reason==='unrecognized terminal evidence index'));
+  }
+});
+
+test('deep evidence trees stop with an explicit traversal gap',()=>{
+  const {root}=fixture();
+  let nested=root;
+  for(let i=0;i<129;i++) { nested=join(nested,'n'); mkdirSync(nested); }
+  writeFileSync(join(nested,'000001-stdout'),'partial');
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='evidence traversal depth limit reached'));
+  assert.equal(report.captures.length,0);
+});
+
 test('latency envelope does not add parallel work and exposes process timing',()=>{
   const {root,dir}=fixture();
   const start='2026-09-09T10:00:00Z',end='2026-09-09T10:00:20Z';

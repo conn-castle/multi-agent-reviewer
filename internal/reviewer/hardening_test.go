@@ -69,6 +69,28 @@ func TestEvidenceStorageDoesNotHoldNativePipeMutex(t *testing.T) {
 	}
 }
 
+func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c.mu.Lock()
+	for i := 0; i < 64; i++ {
+		c.gap("earlier gap")
+	}
+	c.index.Gaps[63].Stream = "stderr"
+	c.index.Gaps[63].Offset = 99
+	stdout := c.stream("stdout").(*evidenceStream)
+	stdout.offset = 123
+	c.streamGap("later overflow", stdout)
+	c.mu.Unlock()
+	if err := c.finish(ProcessResult{}, nil); err == nil {
+		t.Fatal("expected retained gap failure")
+	}
+	got := c.index.Gaps[63]
+	if got.Reason != "earlier gap" || got.Stream != "stderr" || got.Offset != 99 || len(c.index.Gaps) != 64 {
+		t.Fatalf("overwrote capped gap: %+v n=%d", got, len(c.index.Gaps))
+	}
+}
+
 func TestEvidenceQueueExhaustionIsBoundedAndExplicit(t *testing.T) {
 	store := &blockedEvidenceStore{started: make(chan struct{}), release: make(chan struct{})}
 	c := startEvidence(&EvidenceConfig{Store: store, Bucket: "test", Prefix: "native"})

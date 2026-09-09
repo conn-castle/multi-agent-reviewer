@@ -151,10 +151,10 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	cmd.WaitDelay = waitHangDelay
 	attachProcessGroupCancel(cmd)
 
+	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
 		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
 	}
-	startedAt := time.Now()
 	finishFiles := capture.followFiles(spec.DiagnosticFiles)
 	waitErr := cmd.Wait()
 	exitedAt := time.Now()

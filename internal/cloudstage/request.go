@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -104,9 +105,14 @@ func withFailureDetail(out Outcome, err error) Outcome {
 	if errors.As(err, &classified) {
 		out.Phase, out.Message = classified.Phase, classified.Message
 		out.ExitCode, out.Signal = classified.ExitCode, classified.Signal
-	} else {
-		out.Message = "stage failed"
+		return out
 	}
+	var finalizer *finalize.Error
+	if errors.As(err, &finalizer) {
+		out.Phase, out.Message = finalizer.Phase, finalizer.Message
+		return out
+	}
+	out.Message = "stage failed"
 	return out
 }
 

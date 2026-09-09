@@ -3,6 +3,7 @@ package githubcli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -54,18 +55,23 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
+		cause := runErr
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if cause == nil {
+				cause = ctxErr
+			} else if !errors.Is(cause, ctxErr) {
+				cause = errors.Join(cause, ctxErr)
+			}
+		}
 		return stdout.buf.Bytes(), &CommandError{
 			Name:           name,
 			ExitCode:       exitCode,
 			Stdout:         append([]byte(nil), stdout.buf.Bytes()...),
 			Stderr:         append([]byte(nil), stderr.buf.Bytes()...),
-			Cause:          ctx.Err(),
+			Cause:          cause,
 			StdoutOverflow: stdout.overflow,
 			StderrOverflow: stderr.overflow,
 		}
-	}
-	if stdout.overflow {
-		return nil, fmt.Errorf("%s output exceeded the capture limit", name)
 	}
 	return stdout.buf.Bytes(), nil
 }
