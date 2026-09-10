@@ -26,6 +26,8 @@ type RequestError struct {
 	Cause              error
 }
 
+func (e *RequestError) AuthoredFailure() {}
+
 func (e *RequestError) Error() string {
 	known := func(value string) string {
 		if value == "" {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 )
 
 // Closed termination classifications recorded in safe manifests.
@@ -18,6 +20,7 @@ const (
 	CredentialDetected     Classification = "credential_detected"
 	TimedOut               Classification = "timed_out"
 	Cancelled              Classification = "cancelled"
+	ArtifactTransfer       Classification = "artifact_transfer_failed"
 )
 
 // Classification is a closed failure/success label. It never includes native
@@ -39,6 +42,15 @@ type Error struct {
 
 func (e *Error) Unwrap() error { return e.Cause }
 
+// AuthoredFailure marks a MAR-constructed error whose Error() text is written
+// from allowlisted fields rather than copied from a subprocess or SDK.
+type AuthoredFailure interface {
+	error
+	AuthoredFailure()
+}
+
+func (e *Error) AuthoredFailure() {}
+
 // FailureMessage is suitable for a private manifest and a rendered diagnostic.
 // Only MAR's classified, credential-screened messages are retained, not arbitrary
 // subprocess/SDK errors. The original chain remains available to its caller.
@@ -46,12 +58,15 @@ func FailureMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	var detail *Error
-	if errors.As(err, &detail) {
-		message := detail.Error()
-		if len(message) <= 2048 && SafeDiagnostic([]byte(message)) && !ContainsCredential([]byte(message)) {
-			return message
-		}
+	var message string
+	var authored AuthoredFailure
+	if errors.As(err, &authored) {
+		message = authored.Error()
+	} else if msg, ok := artifacts.ServiceMessage(err); ok {
+		message = msg
+	}
+	if message != "" && len(message) <= 2048 && SafeDiagnostic([]byte(message)) && !ContainsCredential([]byte(message)) {
+		return message
 	}
 	return "execution failed; inspect correlated stage diagnostics"
 }

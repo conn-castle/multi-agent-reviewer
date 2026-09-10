@@ -50,7 +50,7 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 	}
 	cmd.WaitDelay = 4 * time.Second
 	runErr := cmd.Run()
-	if runErr != nil || stdout.overflow || stderr.overflow {
+	if runErr != nil || stdout.overflow {
 		exitCode := -1
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()

@@ -339,8 +339,12 @@ func TestFinalizeRejectsMarkerOnDifferentCommitWithoutDuplicate(t *testing.T) {
 	pub := &FakePublisher{Login: "publisher"}
 	pub.AddReview(rendered.Body, "publisher", "COMMENTED", strings.Repeat("c", 40), 42, false)
 	db := NewMemoryDB()
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub}); err == nil {
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub})
+	if err == nil {
 		t.Fatal("marker on a different commit was accepted")
+	}
+	if result.Publication != nil || result.Reused {
+		t.Fatalf("rejected marker reported as published: %+v", result)
 	}
 	if pub.Creates != 0 {
 		t.Fatalf("created a duplicate review: %d", pub.Creates)
@@ -358,8 +362,12 @@ func TestFinalizeRejectsExistingPublicationOnDifferentCommit(t *testing.T) {
 	row.GitHubReviewCommit = strings.Repeat("c", 40)
 	db.Runs[fx.runID] = row
 	pub := &FakePublisher{Login: "publisher"}
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub}); err == nil {
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub})
+	if err == nil {
 		t.Fatal("stored publication against another commit was accepted")
+	}
+	if result.Publication != nil || result.Reused {
+		t.Fatalf("rejected reuse reported as published: %+v", result)
 	}
 	if pub.Creates != 0 {
 		t.Fatalf("creates=%d", pub.Creates)

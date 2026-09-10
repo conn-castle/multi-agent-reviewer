@@ -11,7 +11,8 @@ const privateKeyLabel = `(?:(?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY|PG
 
 // Traditional encrypted PEM and armored keys can have Key: Value headers
 // before their payload. Require payload, not merely a quoted BEGIN marker.
-const privateKeyPayload = `-----BEGIN ` + privateKeyLabel + `-----[ \t]*` + pemNewline + `(?:(?:[A-Za-z0-9-]+:[^\r\n\\]*|[ \t]*)` + pemNewline + `)*[ \t]*[A-Za-z0-9+/]{16,}`
+// Single-line PEMs (env/JSON) may use spaces or omit the newline after BEGIN.
+const privateKeyPayload = `-----BEGIN ` + privateKeyLabel + `-----[ \t]*(?:` + pemNewline + `)?(?:(?:[A-Za-z0-9-]+:[^\r\n\\]*|[ \t]*)(?:` + pemNewline + `|[ \t]+))*[ \t]*[A-Za-z0-9+/]{16,}`
 
 var credentialPatterns = []*regexp.Regexp{
 	// A header is syntax, not key material: security reviews quote it. Require

@@ -74,6 +74,8 @@ func (e *ExitError) Error() string {
 	return fmt.Sprintf("provider container exited with code %d", e.Code)
 }
 
+func (e *ExitError) AuthoredFailure() {}
+
 func dockerCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = dockerClientEnv()

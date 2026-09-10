@@ -1,6 +1,7 @@
 package reviewer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -100,25 +101,43 @@ func readEvidenceIndex(t *testing.T, dir string) EvidenceIndex {
 	return index
 }
 
-func TestPEMContinuationAfterCommitIsMarkedRedacted(t *testing.T) {
+func TestPEMContinuationDoesNotMarkLaterUnrelatedChunkRedacted(t *testing.T) {
 	dir := t.TempDir()
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout").(*evidenceStream)
 	_, _ = w.Write([]byte("-----BEGIN PRIVATE KEY-----\n"))
 	c.mu.Lock()
-	w.commit() // Deterministically exercise a timer boundary, without waiting.
+	w.commit()
 	c.mu.Unlock()
 	_, _ = w.Write([]byte("QUJDREVGR0hJSktMTU5PUA==\n"))
 	c.mu.Lock()
-	w.commit() // An empty commit must not forget that bytes were withheld.
+	w.commit()
 	c.mu.Unlock()
 	_, _ = w.Write([]byte("-----END PRIVATE KEY-----\nnext finding\n"))
 	if err := c.finish(ProcessResult{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	index := readEvidenceIndex(t, dir)
-	if len(index.Chunks) != 2 || !index.Chunks[1].Redacted {
-		t.Fatal("continuation omission not recorded")
+	var all strings.Builder
+	sawUnrelated := false
+	for _, chunk := range index.Chunks {
+		raw, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		all.Write(raw)
+		if strings.Contains(string(raw), "next finding") {
+			sawUnrelated = true
+			if chunk.Redacted {
+				t.Fatal("unrelated chunk inherited withheld PEM redaction")
+			}
+		}
+	}
+	if strings.Contains(all.String(), "QUJDREVGR0hJSktMTU5PUA") || !sawUnrelated {
+		t.Fatal("continuation leaked or unrelated finding lost")
+	}
+	if len(index.Chunks) == 0 || !index.Chunks[0].Redacted {
+		t.Fatal("opening PEM chunk was not marked redacted")
 	}
 }
 
@@ -148,11 +167,15 @@ func TestEvidenceRedactsSplitKnownTokensAndPEM(t *testing.T) {
 	}
 }
 
-func TestEvidenceStorageFailureFailsProcess(t *testing.T) {
-	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}, Evidence: &EvidenceConfig{Prefix: "native"}})
+func TestEvidenceStorageFailureKeepsNativeSuccess(t *testing.T) {
+	var ref EvidenceReference
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}, Evidence: &EvidenceConfig{Prefix: "native", Result: &ref}})
 	defer result.Zero()
-	if err == nil || !strings.Contains(err.Error(), "evidence") {
-		t.Fatalf("missing capture failure: %v", err)
+	if err != nil || !bytes.Equal(result.Stdout, []byte("done\n")) {
+		t.Fatalf("capture failure discarded native success: %v stdout=%q", err, result.Stdout)
+	}
+	if ref.Complete || ref.Gap == "" {
+		t.Fatalf("missing destination reported complete: %+v", ref)
 	}
 }
 

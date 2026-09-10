@@ -10,6 +10,26 @@ import (
 	"testing"
 )
 
+func TestSingleLinePEMIsDetected(t *testing.T) {
+	payload := strings.Repeat("A", 64)
+	for _, body := range []string{
+		"-----BEGIN RSA PRIVATE KEY-----" + payload,
+		"-----BEGIN RSA PRIVATE KEY----- " + payload,
+		"-----BEGIN PRIVATE KEY-----" + payload + "-----END PRIVATE KEY-----",
+		`{"key":"-----BEGIN EC PRIVATE KEY----- ` + payload + `"}`,
+	} {
+		if !ContainsCredential([]byte(body)) {
+			t.Errorf("single-line PEM admitted: %q", body[:40])
+		}
+		if SafeDiagnostic([]byte(body)) {
+			t.Errorf("single-line PEM passed diagnostic backstop: %q", body[:40])
+		}
+		if err := (Config{}).CheckOutput([]byte(body)); Classify(err) != CredentialDetected {
+			t.Errorf("single-line PEM admitted by publication screen: %q", body[:40])
+		}
+	}
+}
+
 func TestPEMHeadersAndMultilineHostRecheck(t *testing.T) {
 	for _, kind := range []string{"RSA PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK"} {
 		body := pem.EncodeToMemory(&pem.Block{Type: kind, Headers: map[string]string{"Proc-Type": "4,ENCRYPTED", "DEK-Info": "AES-256-CBC,0123456789ABCDEF"}, Bytes: []byte(strings.Repeat("synthetic key material", 8))})

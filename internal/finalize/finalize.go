@@ -92,11 +92,11 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 			return Result{}, err
 		}
 		if existing != nil {
-			result.Publication = existing
 			if err := requirePublication(existing, verified.Run.HeadCommit, login); err != nil {
 				return result, err
 			}
 			publication = existing
+			result.Publication = existing
 			result.Reused = true
 		} else {
 			phase = telemetry.Start(ctx, "github_marker_lookup")
@@ -106,11 +106,11 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 				return Result{}, err
 			}
 			if found != nil {
-				result.Publication = found
 				if err := requirePublication(found, verified.Run.HeadCommit, login); err != nil {
 					return result, err
 				}
 				publication = found
+				result.Publication = found
 				result.Reused = true
 			} else {
 				phase = telemetry.Start(ctx, "github_publication")

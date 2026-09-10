@@ -42,11 +42,16 @@ func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
 	}
 	previous := *out
 	*out = withFailureDetail(*out, *runErr)
-	if previous.DiagnosticsIncomplete && previous.Message != "" {
-		out.Message, out.Phase, out.ExitCode, out.Signal = previous.Message, previous.Phase, previous.ExitCode, previous.Signal
+	if previous.DiagnosticsIncomplete {
+		if previous.Classification != "" {
+			out.Classification = previous.Classification
+		}
+		if previous.Message != "" {
+			out.Message, out.Phase, out.ExitCode, out.Signal = previous.Message, previous.Phase, previous.ExitCode, previous.Signal
+		}
 	}
 	var request *githubcli.RequestError
-	if errors.As(*runErr, &request) {
+	if !previous.DiagnosticsIncomplete && errors.As(*runErr, &request) {
 		out.Message = request.Error()
 	}
 	body, _ := json.Marshal(struct {

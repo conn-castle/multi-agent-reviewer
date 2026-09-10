@@ -79,9 +79,11 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now})
 	if err != nil {
 		out, failed := finalizerFailed(req, host, err)
-		if result.Publication != nil {
-			out.Publication = "published"
-			out.History = "not_recorded"
+		if result.Reused || result.Created {
+			if result.Publication != nil {
+				out.Publication = "published"
+				out.History = "not_recorded"
+			}
 		}
 		return out, failed
 	}

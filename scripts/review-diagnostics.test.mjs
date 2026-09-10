@@ -67,6 +67,19 @@ test('complete execution_evidence without a downloaded index is a gap',()=>{
   assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing' || g.reason==='Evidence is not a bounded regular file' || g.reason==='Evidence size/hash mismatch'));
 });
 
+test('provider manifest without execution_evidence is a declared gap',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
+    schema_version:'provider-attempt-manifest.v2',
+    provider:'grok',
+    provider_attempt_id:'abcdefghijklmnop'
+  }));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing'));
+});
+
 test('incomplete execution_evidence without an index is a declared gap',()=>{
   const {root}=fixture();
   const attempt=join(root,'providers/grok/review/abcdefghijklmnop');

@@ -101,7 +101,8 @@ export function inspectRun(directory) {
           for(const key of ['native_output','normalized_output','call_log','model_input','instruction','output_schema']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
-          referencedIndex(obj.execution_evidence, path);
+          if(!obj.execution_evidence) report.gaps.push({path, reason:'referenced evidence index missing'});
+          else referencedIndex(obj.execution_evidence, path);
         } else if(entry.name==='index.json' && obj.version!=='execution-evidence.v1') {
           if(hasChunks) report.gaps.push({path,reason:'unrecognized terminal evidence index'});
         } else if(entry.name==='index.json') {

@@ -172,9 +172,22 @@ func commentLine(line string) bool {
 func preprocessorLine(trimmed string) bool {
 	rest := strings.TrimLeft(trimmed[1:], " \t")
 	for _, directive := range []string{"define", "include", "ifdef", "ifndef", "if", "elif", "else", "endif", "pragma", "error", "warning", "undef", "line", "using", "import"} {
-		if strings.HasPrefix(rest, directive) {
-			return true
+		if rest != directive && !strings.HasPrefix(rest, directive) {
+			continue
 		}
+		if len(rest) > len(directive) {
+			next := rest[len(directive)]
+			if next == '_' || next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z' || next >= '0' && next <= '9' {
+				continue
+			}
+		}
+		switch directive {
+		case "error", "warning", "if", "else", "import", "line":
+			if strings.Contains(rest[len(directive):], "(") {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

@@ -54,4 +54,7 @@ func TestSymbolQuotesMatchPreprocessorDirectives(t *testing.T) {
 	if sourceQuoteMatches("# processWidget()", "processWidget") {
 		t.Fatal("hash comment was treated as code")
 	}
+	if sourceQuoteMatches("# error handling around processWidget() is wrong", "processWidget") {
+		t.Fatal("hash comment starting with a directive word was treated as code")
+	}
 }

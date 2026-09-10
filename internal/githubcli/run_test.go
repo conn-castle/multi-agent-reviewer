@@ -56,9 +56,19 @@ func TestRunCancelledCommandUnwrapsContext(t *testing.T) {
 }
 
 func TestRunOutputOverflowIsCommandError(t *testing.T) {
-	_, err := Run(context.Background(), "sh", []string{"-c", "head -c 70000 /dev/zero >&2"}, RunOpts{})
+	_, err := Run(context.Background(), "sh", []string{"-c", "head -c 70000 /dev/zero >&2; exit 1"}, RunOpts{})
 	var ce *CommandError
-	if !errors.As(err, &ce) || !ce.StderrOverflow {
+	if !errors.As(err, &ce) || !ce.StderrOverflow || ce.ExitCode != 1 {
 		t.Fatalf("lost overflow: %v", err)
+	}
+}
+
+func TestRunStderrOverflowOnSuccessDoesNotFail(t *testing.T) {
+	out, err := Run(context.Background(), "sh", []string{"-c", "printf ok; head -c 70000 /dev/zero >&2"}, RunOpts{})
+	if err != nil {
+		t.Fatalf("stderr truncation invalidated success: %v", err)
+	}
+	if !bytes.Equal(out, []byte("ok")) {
+		t.Fatalf("stdout=%q", out)
 	}
 }

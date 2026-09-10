@@ -174,6 +174,10 @@ func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (Pipeline
 				items[i].err = classified(reviewer.CredentialDetected, "extract", "source finding withheld for credential safety")
 				return
 			}
+			if numberedSourceExceedsLimit(source.Provider, source.Body) {
+				items[i].err = classified(reviewer.InvalidOutput, "extract", "numbered source exceeds model input limit")
+				return
+			}
 			input, err := findingModelInput(map[string]any{"provider": source.Provider, "lines": sourceLineTexts(source.Body)})
 			if err != nil {
 				items[i].err = err
@@ -263,6 +267,32 @@ func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (Pipeline
 // Model input is JSON, not HTML. Keep source punctuation readable rather than
 // asking the extractor to reproduce needless Unicode escapes such as \u0026.
 // JSON quoting and exact source validation still apply unchanged.
+func numberedSourceExceedsLimit(provider string, body []byte) bool {
+	n := 32 + len(provider)
+	remaining := body
+	for len(remaining) > 0 {
+		idx := bytes.IndexByte(remaining, '\n')
+		var line []byte
+		if idx < 0 {
+			line = remaining
+			remaining = nil
+		} else {
+			line = remaining[:idx+1]
+			remaining = remaining[idx+1:]
+		}
+		n += 3 + len(line)
+		for _, b := range line {
+			if b == '\\' || b == '"' || b == '\n' || b == '\r' || b == '\t' {
+				n++
+			}
+		}
+		if n > ModelInputLimitBytes {
+			return true
+		}
+	}
+	return false
+}
+
 func findingModelInput(value any) ([]byte, error) {
 	var b bytes.Buffer
 	encoder := json.NewEncoder(&b)

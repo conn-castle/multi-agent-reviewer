@@ -104,6 +104,10 @@ func TestClaudeUsageLimitRetainsNonUTCResetTimezone(t *testing.T) {
 	if !ok || class != UsageLimit || !strings.Contains(message, "resets 3am (America/New_York)") {
 		t.Fatalf("lost timezone: class=%s ok=%v message=%q", class, ok, message)
 	}
+	class, message, ok = classifyProviderBody(Claude, []byte("You've hit your session limit · resets 9:00am PST"))
+	if !ok || class != UsageLimit || !strings.Contains(message, "resets 9:00am PST") {
+		t.Fatalf("lost unparenthesized timezone: class=%s ok=%v message=%q", class, ok, message)
+	}
 }
 
 func TestValidateRequestRejectsNonSHACommits(t *testing.T) {

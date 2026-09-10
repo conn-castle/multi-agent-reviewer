@@ -55,6 +55,13 @@ func (r selectionContractRunner) Normalize(_ context.Context, req Request) error
 	return os.WriteFile(req.OutputPath, []byte(r.output), 0600)
 }
 
+func TestNumberedExtractionInputRejectsBeforeMarshal(t *testing.T) {
+	body := bytes.Repeat([]byte("x\n"), 3<<20)
+	if !numberedSourceExceedsLimit("grok", body) {
+		t.Fatal("expanded short lines were not bounded before JSON marshaling")
+	}
+}
+
 func TestNumberedExtractionInputStaysWithinModelLimit(t *testing.T) {
 	body := bytes.Repeat([]byte("x\n"), 512*1024)
 	input, err := findingModelInput(map[string]any{"provider": "grok", "lines": sourceLineTexts(body)})

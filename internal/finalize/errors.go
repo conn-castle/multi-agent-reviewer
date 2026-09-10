@@ -9,6 +9,8 @@ type Error struct {
 
 func (e *Error) Unwrap() error { return e.Cause }
 
+func (e *Error) AuthoredFailure() {}
+
 func (e *Error) Error() string {
 	if e == nil {
 		return "finalizer failed"

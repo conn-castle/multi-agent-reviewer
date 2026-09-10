@@ -222,7 +222,9 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 			req.Evidence.Complete = false
 			req.Evidence.Gap = "local evidence mirror failed"
 		}
-		err = reviewer.WithSecondary(err, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+		if containerFailed {
+			err = reviewer.WithSecondary(err, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+		}
 	}
 	if err == nil {
 		return nil
@@ -236,7 +238,7 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 			return reviewer.WithSecondary(statusErr, err)
 		}
 	}
-	return err
+	return classifyRunFailure(reviewer.Codex, err)
 }
 
 func finishLocalNormalization(env Env, work stage.NormalizationWork, manifest stage.NormalizationManifest, started time.Time, piped normalize.PipelineResult, runErr error) NormalizationAttempt {

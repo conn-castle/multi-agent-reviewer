@@ -74,7 +74,7 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
 	c.mu.Lock()
 	for i := 0; i < 64; i++ {
-		c.gap("earlier gap")
+		c.gap("earlier gap " + strings.Repeat("x", i+1))
 	}
 	c.index.Gaps[63].Stream = "stderr"
 	c.index.Gaps[63].Offset = 99
@@ -86,8 +86,30 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 		t.Fatal("expected retained gap failure")
 	}
 	got := c.index.Gaps[63]
-	if got.Reason != "earlier gap" || got.Stream != "stderr" || got.Offset != 99 || len(c.index.Gaps) != 64 {
+	if got.Reason != "earlier gap "+strings.Repeat("x", 64) || got.Stream != "stderr" || got.Offset != 99 || len(c.index.Gaps) != 64 {
 		t.Fatalf("overwrote capped gap: %+v n=%d", got, len(c.index.Gaps))
+	}
+}
+
+func TestGapDeduplicatesIdenticalMessages(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c.mu.Lock()
+	for i := 0; i < 8; i++ {
+		c.gap("native diagnostic file could not be read safely")
+	}
+	stdout := c.stream("stdout").(*evidenceStream)
+	stdout.offset = 10
+	c.streamGap("native record exceeds safe redaction buffer", stdout)
+	stdout.offset = 99
+	c.streamGap("native record exceeds safe redaction buffer", stdout)
+	c.gap("distinct later gap")
+	c.mu.Unlock()
+	if err := c.finish(ProcessResult{}, nil); err == nil {
+		t.Fatal("expected gap failure")
+	}
+	if len(c.index.Gaps) != 3 || c.index.Gaps[0].Reason != "native diagnostic file could not be read safely" || c.index.Gaps[1].Offset != 10 || c.index.Gaps[2].Reason != "distinct later gap" {
+		t.Fatalf("gaps=%+v", c.index.Gaps)
 	}
 }
 
@@ -142,6 +164,36 @@ func TestCancelledUploadDrainStillWritesTerminalIndex(t *testing.T) {
 	}
 	if ref.SHA256 == "" || ref.Complete {
 		t.Fatalf("missing incomplete index identity: %+v", ref)
+	}
+}
+
+func TestPrivateKeySplitAcrossJSONPathsIsWithheld(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	for _, event := range []map[string]string{
+		{"a": "-----BEGIN PRIVATE KEY-----\n"},
+		{"b": "the"},
+		{"c": "QUJDREVGR0hJSktMTU5PUA=="},
+		{"d": "-----END PRIVATE KEY-----"},
+		{"e": "safe next event"},
+	} {
+		body, _ := json.Marshal(event)
+		w.Write(append(body, '\n'))
+	}
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, chunk := range c.index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Write(body)
+	}
+	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(output.String(), `"the"`) || !strings.Contains(output.String(), "safe next event") {
+		t.Fatalf("split-path secret leaked or unrelated event lost: %s", output.String())
 	}
 }
 
@@ -315,6 +367,53 @@ func TestLateEvidenceWriteAfterFinishDoesNotPanic(t *testing.T) {
 	}
 	if _, err := w.Write([]byte("late after close\n")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestShortJSONPEMDeltasAreWithheld(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\nAB", "CDEF", "QUJDREVGR0hJSktMTU5PUA==", "-----END PRIVATE KEY-----", "safe next event"} {
+		body, _ := json.Marshal(map[string]string{"text": value})
+		w.Write(append(body, '\n'))
+	}
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, chunk := range c.index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Write(body)
+	}
+	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || strings.Contains(output.String(), "CDEF") || !strings.Contains(output.String(), "safe next event") {
+		t.Fatalf("short PEM deltas leaked: %s", output.String())
+	}
+}
+
+func TestJSONPEMWithProseBeforeMarkerStillWithholdsPayload(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	first, _ := json.Marshal(map[string]string{"text": "note: -----BEGIN PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END PRIVATE KEY-----"})
+	w.Write(append(first, '\n'))
+	w.Write([]byte("{\"text\":\"safe next event\"}\n"))
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, chunk := range c.index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Write(body)
+	}
+	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(output.String(), "safe next event") {
+		t.Fatalf("prose-prefixed PEM leaked: %s", output.String())
 	}
 }
 

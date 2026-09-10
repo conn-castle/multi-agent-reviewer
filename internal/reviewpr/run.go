@@ -371,7 +371,9 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	if evidenceErr := finishEvidence(); evidenceErr != nil {
 		manifest.ExecutionEvidence.Complete = false
 		manifest.ExecutionEvidence.Gap = "local evidence mirror failed"
-		runErr = reviewer.WithSecondary(runErr, reviewerClass(provider, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+		if containerFailed {
+			runErr = reviewer.WithSecondary(runErr, reviewerClass(provider, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+		}
 	}
 	outputPath := filepath.Join(outputDir, "native-output")
 	inspected, inspectErr := reviewer.InspectNativeFile(provider, outputPath)
@@ -395,7 +397,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 				return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, reviewer.WithSecondary(statusErr, runErr))
 			}
 		}
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, runErr)
+		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, classifyRunFailure(provider, runErr))
 	}
 	if inspectErr != nil {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, inspectErr)

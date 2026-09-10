@@ -260,6 +260,9 @@ func (s *evidenceStream) Write(p []byte) (int, error) {
 	s.c.mu.Lock()
 	defer s.c.mu.Unlock()
 	n := len(p)
+	if s.c.closed {
+		return n, nil
+	}
 	if n > 0 && (s.name == "stdout" || s.name == "stderr") {
 		now := time.Now().UTC()
 		if s.c.index.FirstOutput == nil {
@@ -307,7 +310,6 @@ func (s *evidenceStream) flush() {
 	// Match literal and JSON-escaped newlines in PEM data. Do not retain any
 	// bytes of a key block, including the private payload on subsequent lines.
 	if s.block {
-		s.redacted = true
 		if bytes.Contains(raw, []byte("-----END ")) {
 			s.block = false
 		}
@@ -342,7 +344,8 @@ func (s *evidenceStream) flush() {
 
 func (s *evidenceStream) commit() {
 	if len(s.safe) == 0 {
-		return // Preserve omitted-byte metadata until there is a chunk to publish.
+		s.redacted = false
+		return
 	}
 	s.c.put(s.name, s.safe, s.redacted)
 	zero(s.safe)
@@ -357,19 +360,23 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 	changed := false
 	switch v := (*value).(type) {
 	case string:
-		if s.jsonPEM[path] {
+		if s.jsonPEM == nil {
+			s.jsonPEM = map[string]bool{}
+		}
+		if len(s.jsonPEM) > 0 {
 			trimmed := strings.TrimSpace(v)
 			if trimmed == "" {
 				return false // Empty deltas do not terminate a streamed key.
 			}
-			if strings.Contains(v, "-----END ") || pemContinuation.MatchString(trimmed) || pemHeader.MatchString(trimmed) {
+			if strings.Contains(v, "-----END ") || pemContinuation.MatchString(trimmed) || pemShortPayload.MatchString(trimmed) || pemHeader.MatchString(trimmed) {
 				*value = "[REDACTED PRIVATE KEY]"
 				if strings.Contains(v, "-----END ") {
-					delete(s.jsonPEM, path)
+					clear(s.jsonPEM)
+				} else {
+					s.jsonPEM[path] = true
 				}
 				return true
 			}
-			delete(s.jsonPEM, path)
 		}
 		if at := privateKeyBegin.FindStringIndex(v); at != nil {
 			before := strings.TrimSpace(v[:at[0]])
@@ -381,13 +388,11 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 			} else {
 				header = after
 			}
-			start := before == "" && (after == "" || complete || pemContinuation.MatchString(after) || pemHeader.MatchString(header))
-			if start || complete {
+			hasPayload := complete || pemContinuation.MatchString(after) || pemShortPayload.MatchString(after) || pemBase64Line.MatchString(after) || pemHeader.MatchString(header)
+			start := hasPayload || (before == "" && after == "")
+			if start {
 				*value = v[:at[0]] + "[REDACTED PRIVATE KEY]"
 				if !complete {
-					if s.jsonPEM == nil {
-						s.jsonPEM = map[string]bool{}
-					}
 					s.jsonPEM[path] = true
 				} else {
 					delete(s.jsonPEM, path)
@@ -414,6 +419,8 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 }
 
 var pemContinuation = regexp.MustCompile(`^[A-Za-z0-9+/=\r\n]{16,}$`)
+var pemShortPayload = regexp.MustCompile(`^[A-Za-z0-9+/=]{4,}$`)
+var pemBase64Line = regexp.MustCompile(`^[A-Za-z0-9+/=]+$`)
 var pemHeader = regexp.MustCompile(`^[A-Za-z0-9-]+:[^\r\n]*$`)
 var privateKeyBegin = regexp.MustCompile(`-----BEGIN ` + privateKeyLabel + `-----`)
 
@@ -668,21 +675,29 @@ func collectCredentialValues(value any, out *[]string) {
 }
 
 func (c *evidenceCapture) gap(message string) {
-	if len(c.index.Gaps) < 64 {
-		c.index.Gaps = append(c.index.Gaps, EvidenceGap{Reason: message})
-	}
-	if c.err == nil {
-		c.err = errors.New(message)
-		c.index.Gap = message
-	}
+	c.addGap(EvidenceGap{Reason: message})
 }
 
 func (c *evidenceCapture) streamGap(message string, s *evidenceStream) {
-	before := len(c.index.Gaps)
-	c.gap(message)
-	if n := len(c.index.Gaps); n > before {
-		c.index.Gaps[n-1].Stream = s.name
-		c.index.Gaps[n-1].Offset = s.offset
+	c.addGap(EvidenceGap{Reason: message, Stream: s.name, Offset: s.offset})
+}
+
+func (c *evidenceCapture) addGap(g EvidenceGap) {
+	for _, existing := range c.index.Gaps {
+		if existing.Reason == g.Reason && existing.Stream == g.Stream {
+			if c.err == nil {
+				c.err = errors.New(g.Reason)
+				c.index.Gap = g.Reason
+			}
+			return
+		}
+	}
+	if len(c.index.Gaps) < 64 {
+		c.index.Gaps = append(c.index.Gaps, g)
+	}
+	if c.err == nil {
+		c.err = errors.New(g.Reason)
+		c.index.Gap = g.Reason
 	}
 }
 
@@ -779,9 +794,20 @@ func (c *evidenceCapture) write(key string, body []byte, hash string) error {
 	return c.writeContext(c.uploadCtx, key, body, hash)
 }
 
+func evidencePutTimeout(size int) time.Duration {
+	timeout := 10 * time.Second
+	if size > 0 {
+		timeout += time.Duration(size/(1<<20)) * time.Second
+	}
+	if timeout > 45*time.Second {
+		return 45 * time.Second
+	}
+	return timeout
+}
+
 func (c *evidenceCapture) writeContext(parent context.Context, key string, body []byte, hash string) error {
 	if c.cfg.Store != nil {
-		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+		ctx, cancel := context.WithTimeout(parent, evidencePutTimeout(len(body)))
 		defer cancel()
 		return c.cfg.Store.PutImmutable(ctx, c.cfg.Bucket, key, bytes.NewReader(body), int64(len(body)), hash, "application/octet-stream")
 	}
@@ -822,7 +848,7 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	c.closed = true
 	c.mu.Unlock()
 	close(c.uploads)
-	drain := time.AfterFunc(30*time.Second, c.uploadCancel)
+	drain := time.AfterFunc(45*time.Second, c.uploadCancel)
 	<-c.uploadDone
 	drain.Stop()
 	defer c.uploadCancel()
@@ -854,7 +880,11 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 		}
 	}
 	if c.err != nil {
-		return classified(c.cfg.Provider, "evidence", InvalidOutput, c.index.Gap)
+		class := InvalidOutput
+		if c.storageFailed {
+			class = ArtifactTransfer
+		}
+		return classified(c.cfg.Provider, "evidence", class, c.index.Gap)
 	}
 	return nil
 }

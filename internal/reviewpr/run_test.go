@@ -157,6 +157,84 @@ func TestRunProviderRejectsInvalidAttemptPrefix(t *testing.T) {
 	}
 }
 
+func TestRunProviderKeepsNativeOutputWhenEvidenceMirrorFails(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	work := t.TempDir()
+	prepared, err := writePrepared(t, prepare.Request{
+		Owner:      "acme",
+		Name:       "widget",
+		PullNumber: 3,
+		Providers:  []string{reviewer.Codex},
+		RunID:      "abcdefghijklmnop",
+		WorkDir:    work,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemoryStore()
+	store.failContains = "/evidence/"
+	if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
+		t.Fatal(err)
+	}
+	attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
+		Store: store,
+		Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
+		RunContainer: func(_ context.Context, job containerrun.Job) ([]int, error) {
+			if err := os.MkdirAll(filepath.Join(job.OutputDir, "evidence"), 0o700); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(job.OutputDir, "evidence", "index.json"), []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`), 0o600); err != nil {
+				return nil, err
+			}
+			return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+		},
+	}, Result{RunID: "abcdefghijklmnop", RunDir: t.TempDir()}, prepared, reviewer.Codex, "codexattempt0001")
+	if reviewer.Classify(attempt.Err) != reviewer.Success || attempt.Manifest.NativeOutput == nil {
+		t.Fatalf("evidence mirror discarded native success: class=%s err=%v native=%+v", reviewer.Classify(attempt.Err), attempt.Err, attempt.Manifest.NativeOutput)
+	}
+	if attempt.Manifest.ExecutionEvidence == nil || attempt.Manifest.ExecutionEvidence.Complete {
+		t.Fatalf("missing incomplete evidence: %+v", attempt.Manifest.ExecutionEvidence)
+	}
+}
+
+func TestRunProviderClassifiesContainerExitWithoutStatus(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	work := t.TempDir()
+	prepared, err := writePrepared(t, prepare.Request{
+		Owner:      "acme",
+		Name:       "widget",
+		PullNumber: 3,
+		Providers:  []string{reviewer.Codex},
+		RunID:      "abcdefghijklmnop",
+		WorkDir:    work,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemoryStore()
+	if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
+		t.Fatal(err)
+	}
+	attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
+		Store: store,
+		Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
+		RunContainer: func(context.Context, containerrun.Job) ([]int, error) {
+			return nil, &containerrun.ExitError{Code: 2}
+		},
+	}, Result{RunID: "abcdefghijklmnop", RunDir: t.TempDir()}, prepared, reviewer.Codex, "codexattempt0001")
+	if reviewer.Classify(attempt.Err) != reviewer.NativeFailed {
+		t.Fatalf("class=%s err=%v", reviewer.Classify(attempt.Err), attempt.Err)
+	}
+	if attempt.Manifest.Failure == "" || strings.Contains(attempt.Manifest.Failure, "inspect correlated") || !strings.Contains(attempt.Manifest.Failure, "exited with code 2") {
+		t.Fatalf("failure=%q err=%v", attempt.Manifest.Failure, attempt.Err)
+	}
+	if attempt.Manifest.ContainerExitCode == nil || *attempt.Manifest.ContainerExitCode != 2 {
+		t.Fatalf("container exit=%v", attempt.Manifest.ContainerExitCode)
+	}
+}
+
 func TestRunRejectsInvalidInjectedID(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root)
@@ -738,9 +816,10 @@ func initGit(t *testing.T, dir string) string {
 }
 
 type memoryStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	failKey string
+	mu           sync.Mutex
+	objects      map[string][]byte
+	failKey      string
+	failContains string
 }
 
 func newMemoryStore() *memoryStore {
@@ -750,7 +829,7 @@ func newMemoryStore() *memoryStore {
 func (m *memoryStore) HeadBucket(context.Context, string) error { return nil }
 
 func (m *memoryStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha256hex, _ string) error {
-	if key == m.failKey {
+	if key == m.failKey || (m.failContains != "" && strings.Contains(key, m.failContains)) {
 		return fmt.Errorf("S3 upload of %s failed", key)
 	}
 	data, err := io.ReadAll(body)

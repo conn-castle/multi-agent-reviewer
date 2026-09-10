@@ -97,7 +97,13 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
 	capture := startEvidence(spec.Evidence)
-	defer func() { returnedErr = WithSecondary(returnedErr, capture.finish(returned, returnedErr)) }()
+	defer func() {
+		evidenceErr := capture.finish(returned, returnedErr)
+		if returnedErr == nil {
+			return
+		}
+		returnedErr = WithSecondary(returnedErr, evidenceErr)
+	}()
 	if ctx == nil {
 		return ProcessResult{}, classified("", "process", LaunchFailed, "nil context")
 	}

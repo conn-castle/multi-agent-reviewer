@@ -49,6 +49,15 @@ func TestLocalSetupTokenUsesHostedCredentialContract(t *testing.T) {
 	if _, err := LoadClaudeSetupToken(path); err == nil {
 		t.Fatal("arbitrary credentials accepted")
 	}
+	if err := os.WriteFile(path, []byte(token+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadClaudeSetupToken(path); err == nil {
+		t.Fatal("group/other-readable setup-token accepted")
+	}
 }
 
 func TestCredentialReadSupportsContainerRootMount(t *testing.T) {
