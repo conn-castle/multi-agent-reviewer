@@ -112,6 +112,10 @@ func withFailureDetail(out Outcome, err error) Outcome {
 		out.Phase, out.Message = finalizer.Phase, finalizer.Message
 		return out
 	}
+	if message, ok := artifacts.ServiceMessage(err); ok {
+		out.Message = message
+		return out
+	}
 	out.Message = "stage failed"
 	return out
 }

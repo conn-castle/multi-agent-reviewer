@@ -150,7 +150,7 @@ func classifyProviderBody(provider string, body []byte) (Classification, string,
 	return "", "", false
 }
 
-var usageReset = regexp.MustCompile(`(?i)resets [0-9]{1,2}(?::[0-9]{2})?(?:am|pm)?(?: \(UTC\))?`)
+var usageReset = regexp.MustCompile(`(?i)resets [0-9]{1,2}(?::[0-9]{2})?(?:am|pm)?(?: \([A-Za-z0-9_/+-]{1,32}\))?`)
 
 // isClaudeUsageLimitBody recognizes Claude returning a short usage-limit
 // notice inside a nominally successful result envelope. A real review may

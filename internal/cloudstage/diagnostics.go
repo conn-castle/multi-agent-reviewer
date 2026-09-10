@@ -40,7 +40,11 @@ func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
 	if out.Status == StatusFinalizerFailed && stage != "finalize" {
 		out.Status = stage + "_failed"
 	}
+	previous := *out
 	*out = withFailureDetail(*out, *runErr)
+	if previous.DiagnosticsIncomplete && previous.Message != "" {
+		out.Message, out.Phase, out.ExitCode, out.Signal = previous.Message, previous.Phase, previous.ExitCode, previous.Signal
+	}
 	var request *githubcli.RequestError
 	if errors.As(*runErr, &request) {
 		out.Message = request.Error()

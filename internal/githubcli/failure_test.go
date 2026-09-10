@@ -65,6 +65,18 @@ func TestOverflowKeepsOutputLimitWhenHTTPStatusIsPresent(t *testing.T) {
 	}
 }
 
+func TestOverflowKeepsOutputLimitWhenDeadlineIsJoined(t *testing.T) {
+	raw := []byte("HTTP/2.0 200 OK\r\nX-Github-Request-Id: ABCD:1234\r\n\r\n{\"ok\":true}")
+	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return raw, &CommandError{Name: "gh", StdoutOverflow: true, Stdout: raw, Cause: context.DeadlineExceeded}
+	}}
+	_, _, err := c.Get(context.Background(), "repos/acme/repo/pulls/1")
+	var request *RequestError
+	if !errors.As(err, &request) || request.Transport != "output_limit" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost truncation under deadline: %v", err)
+	}
+}
+
 func TestDeleteStripsIncludedSuccessHeaders(t *testing.T) {
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
 		return []byte("HTTP/2.0 204 No Content\r\nX-Github-Request-Id: safe\r\n\r\n"), nil

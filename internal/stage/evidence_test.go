@@ -1,6 +1,7 @@
 package stage
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -51,6 +52,34 @@ func TestMirrorFinalVerificationDetectsSameMetadataMutation(t *testing.T) {
 	if err := finish(); err == nil || !strings.Contains(err.Error(), "changed after publication") {
 		t.Fatalf("accepted mutation: %v", err)
 	}
+}
+
+func TestMirrorStdinUsesSizeScaledUploadDeadline(t *testing.T) {
+	dir := t.TempDir()
+	body := bytes.Repeat([]byte("x"), 2<<20)
+	if err := os.WriteFile(filepath.Join(dir, "000001-stdin"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &deadlineStore{}
+	if err := MirrorEvidence(store, "bucket", "evidence", dir)(); err != nil {
+		t.Fatal(err)
+	}
+	if store.timeout < 6*time.Second || store.timeout > 8*time.Second {
+		t.Fatalf("stdin timeout=%s", store.timeout)
+	}
+}
+
+type deadlineStore struct {
+	artifacts.Store
+	timeout time.Duration
+}
+
+func (s *deadlineStore) PutImmutable(ctx context.Context, _ string, _ string, _ io.Reader, _ int64, _ string, _ string) error {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		s.timeout = time.Until(deadline)
+	}
+	return nil
 }
 
 func TestMirrorEvidenceRejectsUnsafeFilesAndStorageFailure(t *testing.T) {

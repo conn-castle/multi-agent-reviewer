@@ -371,11 +371,29 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 			}
 			delete(s.jsonPEM, path)
 		}
-		if at := privateKeyBegin.FindStringIndex(v); at != nil && !strings.Contains(v[at[0]:], "-----END ") {
-			if s.jsonPEM == nil {
-				s.jsonPEM = map[string]bool{}
+		if at := privateKeyBegin.FindStringIndex(v); at != nil {
+			before := strings.TrimSpace(v[:at[0]])
+			after := strings.TrimSpace(v[at[1]:])
+			complete := strings.Contains(v[at[0]:], "-----END ")
+			header := ""
+			if i := strings.IndexAny(after, "\r\n"); i >= 0 {
+				header = after[:i]
+			} else {
+				header = after
 			}
-			s.jsonPEM[path] = true
+			start := before == "" && (after == "" || complete || pemContinuation.MatchString(after) || pemHeader.MatchString(header))
+			if start || complete {
+				*value = v[:at[0]] + "[REDACTED PRIVATE KEY]"
+				if !complete {
+					if s.jsonPEM == nil {
+						s.jsonPEM = map[string]bool{}
+					}
+					s.jsonPEM[path] = true
+				} else {
+					delete(s.jsonPEM, path)
+				}
+				return true
+			}
 		}
 	case map[string]any:
 		for k, item := range v {
@@ -395,7 +413,7 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 	return changed
 }
 
-var pemContinuation = regexp.MustCompile(`^[A-Za-z0-9+/=\r\n]+$`)
+var pemContinuation = regexp.MustCompile(`^[A-Za-z0-9+/=\r\n]{16,}$`)
 var pemHeader = regexp.MustCompile(`^[A-Za-z0-9-]+:[^\r\n]*$`)
 var privateKeyBegin = regexp.MustCompile(`-----BEGIN ` + privateKeyLabel + `-----`)
 
@@ -708,9 +726,6 @@ func (c *evidenceCapture) input(raw []byte) {
 
 func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
 	if c.storageFailed || c.closed || len(body) == 0 {
-		if c.closed && len(body) > 0 && !c.storageFailed {
-			c.gap("execution evidence arrived after capture closed")
-		}
 		return
 	}
 	sum := sha256.Sum256(body)

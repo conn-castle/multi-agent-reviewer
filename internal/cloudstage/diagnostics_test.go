@@ -9,6 +9,24 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
+func TestPostCommitTelemetryFailureKeepsCommittedNativeMessage(t *testing.T) {
+	_, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := 2
+	var primary error
+	out := Outcome{Status: StatusRecorded, Classification: "native_failed", Phase: "review", Message: "native failed", ExitCode: &code, Signal: "SIGTERM"}
+	finishStageTrace(&out, &primary, trace)
+	describeStage("review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
+	if out.Message != "native failed" || out.Phase != "review" || out.ExitCode == nil || *out.ExitCode != 2 || out.Signal != "SIGTERM" {
+		t.Fatalf("replaced committed diagnosis: %+v", out)
+	}
+	if out.CommittedStatus != StatusRecorded || !out.DiagnosticsIncomplete || out.Status != "review_failed" {
+		t.Fatalf("lost committed telemetry flags: %+v", out)
+	}
+}
+
 func TestPostCommitTimingFailurePreservesCommittedFactAndPrimaryCause(t *testing.T) {
 	_, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("storage unavailable")}, "bucket", "runs/abcdefghijklmnop/review/timing")
 	if err != nil {

@@ -39,6 +39,15 @@ func sourceLines(body []byte) []sourceLine {
 	return lines
 }
 
+func sourceLineTexts(body []byte) []string {
+	lines := sourceLines(body)
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = line.Text
+	}
+	return out
+}
+
 func selectedFindings(source ProviderSource, selections []SourceSelection) ([]SourceFinding, error) {
 	lines := sourceLines(source.Body)
 	starts := make([]int, len(lines))

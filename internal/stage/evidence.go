@@ -19,6 +19,17 @@ import (
 
 var evidenceName = regexp.MustCompile(`^(?:[0-9]{6}-(?:stdout|stderr|stdin|invocation|diagnostic-[0-9]+)|index\.json)$`)
 
+func mirrorPutTimeout(size int64) time.Duration {
+	timeout := 5 * time.Second
+	if size > 0 {
+		timeout += time.Duration(size/(1<<20)) * time.Second
+	}
+	if timeout > 45*time.Second {
+		return 45 * time.Second
+	}
+	return timeout
+}
+
 // MirrorEvidence copies atomically published safe local chunks from an isolated
 // container while it runs. No cloud credential enters that container. The
 // host rechecks credential safety and refuses symlinks or mutable chunk names.
@@ -73,7 +84,7 @@ func MirrorEvidence(store artifacts.Store, bucket, prefix, dir string) func() er
 			if !reviewer.SafeDiagnostic(body) {
 				return errors.New("unsafe local execution evidence withheld")
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), mirrorPutTimeout(info.Size()))
 			err = store.PutImmutable(ctx, bucket, prefix+"/"+entry.Name(), bytes.NewReader(body), size, sum, "application/octet-stream")
 			cancel()
 			if err != nil {

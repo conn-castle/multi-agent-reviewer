@@ -143,21 +143,24 @@ func (c Client) GraphQL(ctx context.Context, payload []byte) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("GitHub GraphQL request failed")
 	}
-	out, err := c.invoke(ctx, apiArgs("graphql", "--input", "-"), payload)
+	out, err := c.invoke(ctx, apiArgs("--include", "graphql", "--input", "-"), payload)
+	body, _ := responseBody(out)
 	if err != nil {
 		failure := requestFailure("POST/GraphQL", "graphql", err, out).(*RequestError)
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && graphqlEnvelopeError(out) != nil {
-			failure.Diagnostic = ParseGraphQLDiagnostic(out)
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && graphqlEnvelopeError(body) != nil {
+			failure.Diagnostic = ParseGraphQLDiagnostic(body)
 		}
-		return out, failure
+		return body, failure
 	}
-	if gqlErr := graphqlEnvelopeError(out); gqlErr != nil {
-		return out, gqlErr
+	if gqlErr := graphqlEnvelopeError(body); gqlErr != nil {
+		failure := requestFailure("POST/GraphQL", "graphql", gqlErr, out).(*RequestError)
+		failure.Diagnostic = ParseGraphQLDiagnostic(body)
+		return body, failure
 	}
-	if len(bytes.TrimSpace(out)) == 0 || !json.Valid(bytes.TrimSpace(out)) {
-		return out, fmt.Errorf("GitHub GraphQL response was not valid JSON")
+	if len(bytes.TrimSpace(body)) == 0 || !json.Valid(bytes.TrimSpace(body)) {
+		return body, fmt.Errorf("GitHub GraphQL response was not valid JSON")
 	}
-	return out, nil
+	return body, nil
 }
 
 func graphqlEnvelopeError(body []byte) error {
@@ -173,13 +176,14 @@ func graphqlEnvelopeError(body []byte) error {
 // ViewerLogin returns the authenticated GitHub actor login. GraphQL's viewer
 // supports both user credentials and GitHub App installation tokens.
 func (c Client) ViewerLogin(ctx context.Context) (string, error) {
-	body, err := c.invoke(ctx, apiArgs("graphql", "-f", "query=query { viewer { login } }"), nil)
+	out, err := c.invoke(ctx, apiArgs("--include", "graphql", "-f", "query=query { viewer { login } }"), nil)
+	body, _ := responseBody(out)
 	if err != nil {
-		status := StatusFromError(err, body)
+		status := StatusFromError(err, out)
 		if status == 401 || status == 403 {
-			return "", fmt.Errorf("GitHub authentication is required: %w", requestFailure("POST/viewer", "graphql", err, body))
+			return "", fmt.Errorf("GitHub authentication is required: %w", requestFailure("POST/viewer", "graphql", err, out))
 		}
-		return "", requestFailure("POST/viewer", "graphql", err, body)
+		return "", requestFailure("POST/viewer", "graphql", err, out)
 	}
 	var result struct {
 		Data struct {

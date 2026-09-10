@@ -53,18 +53,17 @@ func (n *findingTestNormalizer) Normalize(_ context.Context, req Request) error 
 	if req.Operation == OpExtract {
 		time.Sleep(20 * time.Millisecond)
 		var p struct {
-			Lines []sourceLine `json:"lines"`
+			Lines []string `json:"lines"`
 		}
 		if err := json.Unmarshal(input, &p); err != nil {
 			return err
 		}
 		segments := []SourceSelection{}
-		for _, line := range p.Lines {
-			text := line.Text
+		for i, text := range p.Lines {
 			if text == "" {
 				continue
 			}
-			segment := SourceSelection{StartLine: line.Number, Kind: "finding"}
+			segment := SourceSelection{StartLine: i + 1, Kind: "finding"}
 			if strings.Contains(text, "widget") {
 				segment.Path = "README"
 				segment.Line = 99

@@ -28,7 +28,10 @@ references distinguish native outcome from capture completeness. A capture
 failure still prevents falsely reporting a fully successful review attempt.
 
 Safe completed records flush at a five-second timer or size threshold. Local
-mirroring adds up to its one-second polling interval. A partial record is held
+mirroring adds up to its one-second polling interval. Stdin objects may reach
+the 32 MiB transport limit; the host mirror scales that object's S3 upload
+deadline with size (5s plus 1s per MiB, capped at 45s) so a large prompt does
+not time out an otherwise successful capture. A partial record is held
 until its credential boundaries can be checked; records over 4 MiB fail closed
 with a capture gap. The invocation record stores executable, arguments, stdin
 size, and stdin digest instead of embedding raw stdin in JSON. Safe stdin is
@@ -128,7 +131,8 @@ node scripts/review-diagnostics.mjs .agent-layer/tmp/<downloaded-run-directory>
 This read-only report inventories attempts, native outcomes, capture integrity,
 per-call timings and trusted stage/task timings without printing native text or
 prompts. It verifies referenced artifact sizes/hashes and reports missing indexes,
-unrecognized terminal indexes, missing complete `execution_evidence` indexes,
+unrecognized terminal indexes, missing or incomplete `execution_evidence` indexes
+(including a declared capture gap when the terminal index was unavailable),
 corrupt chunks and refused symlinks. Traversal stops after 128 directory levels
 or 100000 entries and records that bound as a gap.
 Exit 1 means evidence gaps, not a successful clean report; exit 2 means the
@@ -136,7 +140,7 @@ directory could not be inspected. Private output and scratch artifacts should no
 be attached to public issues indiscriminately.
 
 GitHub errors retain safe request/status/rate-limit metadata through preparation,
-publication, Check reporting and token minting. S3 failures log operation, service
+publication, Check reporting, GraphQL identity, and token minting. S3 failures log operation, service
 code, HTTP status and request ID at the storage boundary without service-message
 payloads. Trusted stage failure logs include stage/run identity and distinguish
 committed work from later diagnostic failure. When S3 is unavailable, those bounded

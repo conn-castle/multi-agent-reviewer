@@ -99,6 +99,13 @@ func TestWriteAcceptedOutputRejectsEmptyNonUTF8OversizedAndCredentials(t *testin
 	}
 }
 
+func TestClaudeUsageLimitRetainsNonUTCResetTimezone(t *testing.T) {
+	class, message, ok := classifyProviderBody(Claude, []byte("You've hit your session limit · resets 3am (America/New_York)"))
+	if !ok || class != UsageLimit || !strings.Contains(message, "resets 3am (America/New_York)") {
+		t.Fatalf("lost timezone: class=%s ok=%v message=%q", class, ok, message)
+	}
+}
+
 func TestValidateRequestRejectsNonSHACommits(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

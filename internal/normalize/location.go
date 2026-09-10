@@ -155,14 +155,26 @@ func quoteMatches(line, quote string, pattern *regexp.Regexp, allowSymbol bool) 
 func commentLine(line string) bool {
 	trimmed := strings.TrimSpace(line)
 	switch {
-	case strings.HasPrefix(trimmed, "//"), strings.HasPrefix(trimmed, "#"), strings.HasPrefix(trimmed, "/*"):
+	case strings.HasPrefix(trimmed, "//"), strings.HasPrefix(trimmed, "/*"):
 		return true
+	case strings.HasPrefix(trimmed, "#"):
+		return !preprocessorLine(trimmed)
 	case strings.HasPrefix(trimmed, "--"):
 		rest := trimmed[2:]
 		return rest == "" || rest[0] == ' ' || rest[0] == '\t'
 	case strings.HasPrefix(trimmed, "*"):
 		rest := trimmed[1:]
 		return rest == "" || rest[0] == ' ' || rest[0] == '\t'
+	}
+	return false
+}
+
+func preprocessorLine(trimmed string) bool {
+	rest := strings.TrimLeft(trimmed[1:], " \t")
+	for _, directive := range []string{"define", "include", "ifdef", "ifndef", "if", "elif", "else", "endif", "pragma", "error", "warning", "undef", "line", "using", "import"} {
+		if strings.HasPrefix(rest, directive) {
+			return true
+		}
 	}
 	return false
 }

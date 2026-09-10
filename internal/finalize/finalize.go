@@ -92,8 +92,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 			return Result{}, err
 		}
 		if existing != nil {
+			result.Publication = existing
 			if err := requirePublication(existing, verified.Run.HeadCommit, login); err != nil {
-				return Result{}, err
+				return result, err
 			}
 			publication = existing
 			result.Reused = true
@@ -105,8 +106,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 				return Result{}, err
 			}
 			if found != nil {
+				result.Publication = found
 				if err := requirePublication(found, verified.Run.HeadCommit, login); err != nil {
-					return Result{}, err
+					return result, err
 				}
 				publication = found
 				result.Reused = true
@@ -117,11 +119,12 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 				if err != nil {
 					return Result{}, err
 				}
+				result.Publication = created
+				result.Created = true
 				if err := requirePublication(created, verified.Run.HeadCommit, login); err != nil {
-					return Result{}, err
+					return result, err
 				}
 				publication = created
-				result.Created = true
 			}
 			if deps.AfterGitHub != nil {
 				result.Publication = publication

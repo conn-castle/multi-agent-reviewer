@@ -29,8 +29,18 @@ export function inspectRun(directory) {
     return body;
   }
   function referencedIndex(ref, source) {
-    if (!ref || typeof ref !== 'object' || typeof ref.path !== 'string' || !ref.path) return;
-    if (ref.complete !== true && !(Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string')) return;
+    if (!ref || typeof ref !== 'object') return;
+    if (typeof ref.path !== 'string' || !ref.path) {
+      report.gaps.push({path:source, reason:'referenced evidence index missing'});
+      return;
+    }
+    if (ref.complete !== true) {
+      report.gaps.push({path:source, reason:identity(ref.gap) ?? 'capture incomplete'});
+      if (!(Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string' && /^[a-f0-9]{64}$/.test(ref.sha256))) {
+        report.gaps.push({path:source, reason:'referenced evidence index missing'});
+        return;
+      }
+    }
     try {
       // Hosted normalizer references retain the complete S3 key; provider
       // manifests use run-relative paths. Strip only the canonical run prefix.

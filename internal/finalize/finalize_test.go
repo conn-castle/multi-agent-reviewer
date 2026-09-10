@@ -202,6 +202,18 @@ func TestGetBytesRejectsOversizedIdentitiesBeforeDownload(t *testing.T) {
 	}
 }
 
+func TestCreateThenRequirePublicationFailureKeepsPublication(t *testing.T) {
+	fx := newFixture(t)
+	pub := &FakePublisher{Login: "publisher", CreateCommit: strings.Repeat("c", 40)}
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
+	if err == nil {
+		t.Fatal("expected publication identity failure")
+	}
+	if result.Publication == nil || !result.Created || pub.Creates != 1 {
+		t.Fatalf("lost posted review: %+v creates=%d err=%v", result, pub.Creates, err)
+	}
+}
+
 func TestFinalizePublishesOnceAndRetryReusesMarker(t *testing.T) {
 	fx := newFixture(t)
 	db := NewMemoryDB()

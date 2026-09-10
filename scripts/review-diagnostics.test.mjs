@@ -67,6 +67,22 @@ test('complete execution_evidence without a downloaded index is a gap',()=>{
   assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing' || g.reason==='Evidence is not a bounded regular file' || g.reason==='Evidence size/hash mismatch'));
 });
 
+test('incomplete execution_evidence without an index is a declared gap',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
+    schema_version:'provider-attempt-manifest.v2',
+    provider:'grok',
+    provider_attempt_id:'abcdefghijklmnop',
+    execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:false,gap:'capture incomplete'}
+  }));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='capture incomplete'));
+  assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing'));
+  assert.equal(report.captures.length,0);
+});
+
 test('call-log execution_evidence without a downloaded index is a gap',()=>{
   const {root}=fixture();
   writeFileSync(join(root,'call-log'),JSON.stringify([{

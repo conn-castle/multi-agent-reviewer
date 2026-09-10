@@ -1,6 +1,7 @@
 package normalize
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -52,6 +53,23 @@ type selectionContractRunner struct{ output string }
 
 func (r selectionContractRunner) Normalize(_ context.Context, req Request) error {
 	return os.WriteFile(req.OutputPath, []byte(r.output), 0600)
+}
+
+func TestNumberedExtractionInputStaysWithinModelLimit(t *testing.T) {
+	body := bytes.Repeat([]byte("x\n"), 512*1024)
+	input, err := findingModelInput(map[string]any{"provider": "grok", "lines": sourceLineTexts(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(input) > ModelInputLimitBytes {
+		t.Fatalf("compact lines exceeded model input: %d", len(input))
+	}
+	var parsed struct {
+		Lines []string `json:"lines"`
+	}
+	if json.Unmarshal(input, &parsed) != nil || len(parsed.Lines) != len(body)/2 {
+		t.Fatalf("lost line array: n=%d", len(parsed.Lines))
+	}
 }
 
 func TestPipelineRejectsOldCopiedBodyContract(t *testing.T) {

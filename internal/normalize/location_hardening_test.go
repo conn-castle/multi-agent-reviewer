@@ -44,3 +44,14 @@ func TestSymbolQuotesMatchCodeThatStartsWithStarOrDecrement(t *testing.T) {
 		}
 	}
 }
+
+func TestSymbolQuotesMatchPreprocessorDirectives(t *testing.T) {
+	for _, tc := range []struct{ line, quote string }{{"#define processWidget(", "processWidget"}, {"#include processWidget()", "processWidget"}} {
+		if !sourceQuoteMatches(tc.line, tc.quote) {
+			t.Fatalf("preprocessor quote %q missed %q", tc.quote, tc.line)
+		}
+	}
+	if sourceQuoteMatches("# processWidget()", "processWidget") {
+		t.Fatal("hash comment was treated as code")
+	}
+}

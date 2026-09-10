@@ -106,8 +106,20 @@ func TestViewerLoginUsesAuthenticatedGraphQLActor(t *testing.T) {
 	if err != nil || login != "review-app[bot]" {
 		t.Fatalf("login=%q err=%v", login, err)
 	}
-	if !containsArg(gotArgs, "graphql") || !containsArg(gotArgs, "query=query { viewer { login } }") {
+	if !containsArg(gotArgs, "--include") || !containsArg(gotArgs, "graphql") || !containsArg(gotArgs, "query=query { viewer { login } }") {
 		t.Fatalf("args=%v", gotArgs)
+	}
+}
+
+func TestViewerLoginKeepsIncludedRequestIDOnForbidden(t *testing.T) {
+	raw := []byte("HTTP/2.0 403 Forbidden\r\nX-Github-Request-Id: gql-123\r\n\r\n{\"message\":\"Resource not accessible by integration\"}")
+	client := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return raw, &CommandError{Name: "gh", ExitCode: 1}
+	}}
+	_, err := client.ViewerLogin(context.Background())
+	var request *RequestError
+	if !errors.As(err, &request) || request.RequestID != "gql-123" || request.Transport != "http" {
+		t.Fatalf("lost GraphQL identity headers: %v", err)
 	}
 }
 
@@ -148,8 +160,26 @@ func TestGraphQLTreatsHTTP200ErrorsAsFailure(t *testing.T) {
 		return []byte(`{"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Could not add pull request review thread","path":["addPullRequestReviewThread"]}]}`), nil
 	}}
 	_, err := client.GraphQL(context.Background(), []byte(`{"query":"mutation { addPullRequestReviewThread }"}`))
-	if err == nil || !strings.Contains(err.Error(), "Could not add pull request review thread") {
+	var request *RequestError
+	if err == nil || !errors.As(err, &request) || !strings.Contains(err.Error(), "Could not add pull request review thread") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestGraphQLIncludeHeadersSurviveOnForbidden(t *testing.T) {
+	var gotArgs []string
+	raw := []byte("HTTP/2.0 403 Forbidden\r\nX-Github-Request-Id: gql-456\r\n\r\n{\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Resource not accessible by integration\"}]}")
+	client := Client{Run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return raw, &CommandError{Name: "gh", ExitCode: 1}
+	}}
+	_, err := client.GraphQL(context.Background(), []byte(`{"query":"query { viewer { login } }"}`))
+	var request *RequestError
+	if !containsArg(gotArgs, "--include") || !errors.As(err, &request) || request.RequestID != "gql-456" || request.Transport != "http" {
+		t.Fatalf("lost GraphQL headers: %v args=%v", err, gotArgs)
+	}
+	if !strings.Contains(err.Error(), "Resource not accessible") {
+		t.Fatalf("lost envelope: %v", err)
 	}
 }
 

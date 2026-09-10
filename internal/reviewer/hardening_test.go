@@ -198,6 +198,111 @@ func TestJSONCredentialKeysRedactNonStringValues(t *testing.T) {
 	}
 }
 
+func TestEncryptedPrivateKeyJSONIsWithheld(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	complete, _ := json.Marshal(map[string]string{"text": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END ENCRYPTED PRIVATE KEY-----"})
+	w.Write(append(complete, '\n'))
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, filepath.Base(c.index.Chunks[0].Key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(string(body), "[REDACTED PRIVATE KEY]") {
+		t.Fatalf("encrypted key retained: %s", body)
+	}
+}
+
+func TestEncryptedPrivateKeySplitAcrossJSONEventsIsWithheld(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	for _, value := range []string{"-----BEGIN ENCRYPTED PRIVATE KEY-----\n", "QUJDREVGR0hJSktMTU5PUA==\n", "-----END ENCRYPTED PRIVATE KEY-----", "safe next event"} {
+		body, _ := json.Marshal(map[string]string{"text": value})
+		w.Write(append(body, '\n'))
+	}
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, chunk := range c.index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Write(body)
+	}
+	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || strings.Contains(output.String(), "BEGIN ENCRYPTED") || !strings.Contains(output.String(), "safe next event") {
+		t.Fatal("split encrypted key leaked or unrelated event lost")
+	}
+}
+
+func TestJSONPEMContinuationDoesNotRedactOrdinaryWords(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\n", "the", "safe next event"} {
+		body, _ := json.Marshal(map[string]string{"text": value})
+		w.Write(append(body, '\n'))
+	}
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, chunk := range c.index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Write(body)
+	}
+	if strings.Contains(output.String(), "BEGIN PRIVATE KEY") || !strings.Contains(output.String(), `"the"`) || !strings.Contains(output.String(), "safe next event") {
+		t.Fatalf("over-redacted ordinary text: %s", output.String())
+	}
+}
+
+func TestLateEvidenceDuringFinishDrainDoesNotFailCapture(t *testing.T) {
+	store := &blockedEvidenceStore{started: make(chan struct{}), release: make(chan struct{})}
+	var ref EvidenceReference
+	c := startEvidence(&EvidenceConfig{Store: store, Bucket: "test", Prefix: "native", Result: &ref})
+	w := c.stream("stdout")
+	if _, err := w.Write([]byte(strings.Repeat("x", 64<<10) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-store.started:
+	case <-time.After(time.Second):
+		t.Fatal("uploader did not start")
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.finish(ProcessResult{}, nil) }()
+	closed := false
+	for i := 0; i < 50; i++ {
+		c.mu.Lock()
+		closed = c.closed
+		c.mu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !closed {
+		close(store.release)
+		t.Fatal("finish did not close capture")
+	}
+	if _, err := w.Write([]byte("late during drain\n")); err != nil {
+		close(store.release)
+		t.Fatal(err)
+	}
+	close(store.release)
+	if err := <-done; err != nil || !ref.Complete {
+		t.Fatalf("late drain write failed capture: %v complete=%v", err, ref.Complete)
+	}
+}
+
 func TestLateEvidenceWriteAfterFinishDoesNotPanic(t *testing.T) {
 	dir := t.TempDir()
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
