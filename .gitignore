@@ -1,5 +1,5 @@
 # >>> agent-layer
-# Template hash: f2b8d1ab471461f7537c9223e68b1020cf3e7da1570d37ab556734890be19edc
+# Template hash: b4df258527153a85c15cca6b934e0647876b26afc6588feda76d2823aa98ab8d
 # Managed by Agent Layer. To customize, edit .agent-layer/gitignore.block
 # and re-run `al sync` to apply changes.
 
@@ -16,7 +16,6 @@
 
 # Agent Layer-generated client configs + artifacts
 # These may contain resolved secrets from .agent-layer/.env — keep gitignored.
-/.agent-layer/.env
 /.agent/
 /.agents/
 /.mcp.json
@@ -34,10 +33,6 @@
 /.claude/
 /.claude-config/
 /.vscode/mcp.json
-
-# Python helper caches are never source artifacts.
-__pycache__/
-*.pyc
 # Optional: keep uncommented to ignore VS Code settings.
 /.vscode/settings.json
 # <<< agent-layer
