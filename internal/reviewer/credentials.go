@@ -6,8 +6,18 @@ import (
 
 // High-confidence credential forms. Matches are never included in errors or
 // manifests; a detection discards the body.
+const pemNewline = `(?:\r?\n|\\r\\n|\\n)`
+const privateKeyLabel = `(?:(?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)`
+
+// Traditional encrypted PEM and armored keys can have Key: Value headers
+// before their payload. Require payload, not merely a quoted BEGIN marker.
+const privateKeyPayload = `-----BEGIN ` + privateKeyLabel + `-----[ \t]*` + pemNewline + `(?:(?:[A-Za-z0-9-]+:[^\r\n\\]*|[ \t]*)` + pemNewline + `)*[ \t]*[A-Za-z0-9+/]{16,}`
+
 var credentialPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----`),
+	// A header is syntax, not key material: security reviews quote it. Require
+	// a following base64 payload, including truncated or JSON-escaped PEM.
+	// Keep this distinct from the conservative diagnostic-stream redactor.
+	regexp.MustCompile(privateKeyPayload),
 	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
 	regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b`),
 	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),

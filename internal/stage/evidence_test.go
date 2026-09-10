@@ -54,13 +54,16 @@ func TestMirrorFinalVerificationDetectsSameMetadataMutation(t *testing.T) {
 }
 
 func TestMirrorEvidenceRejectsUnsafeFilesAndStorageFailure(t *testing.T) {
-	for _, kind := range []string{"secret", "symlink", "storage"} {
+	for _, kind := range []string{"secret", "pem", "symlink", "storage"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "000001-stdout")
 			body := "safe native output\n"
 			if kind == "secret" {
 				body = "ghp_" + strings.Repeat("x", 36)
+			}
+			if kind == "pem" {
+				body = "-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("A", 64) + "\n-----END PRIVATE KEY-----\n"
 			}
 			if kind == "symlink" {
 				if err := os.Symlink("/dev/null", path); err != nil {

@@ -382,11 +382,16 @@ func readConfinedCredential(root, rel string) ([]byte, error) {
 		return nil, err
 	}
 	defer parent.Close()
-	dir, err := parent.OpenRoot(filepath.Base(root))
-	if err != nil {
-		return nil, err
+	dir := parent
+	// A Docker file mount may live directly under /. OpenRoot requires a
+	// relative name, so opening "/" a second time would reject a valid mount.
+	if filepath.Clean(root) != string(os.PathSeparator) {
+		dir, err = parent.OpenRoot(filepath.Base(root))
+		if err != nil {
+			return nil, err
+		}
+		defer dir.Close()
 	}
-	defer dir.Close()
 	f, err := dir.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err

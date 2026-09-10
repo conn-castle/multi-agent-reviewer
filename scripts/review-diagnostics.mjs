@@ -32,7 +32,15 @@ export function inspectRun(directory) {
     if (!ref || typeof ref !== 'object' || typeof ref.path !== 'string' || !ref.path) return;
     if (ref.complete !== true && !(Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string')) return;
     try {
-      const file = join(root, ref.path);
+      // Hosted normalizer references retain the complete S3 key; provider
+      // manifests use run-relative paths. Strip only the canonical run prefix.
+      let path = ref.path;
+      if(path.startsWith('runs/')) {
+        const manifest=JSON.parse(read(join(root,'run-manifest.json'),32*1024*1024));
+        if(typeof manifest.run_id!=='string' || !/^[a-z0-9]{16}$/.test(manifest.run_id) || !path.startsWith('runs/'+manifest.run_id+'/')) throw Error('Evidence path escapes run');
+        path=path.slice(('runs/'+manifest.run_id+'/').length);
+      }
+      const file = join(root, path);
       if (Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string' && /^[a-f0-9]{64}$/.test(ref.sha256)) {
         checked(file, ref.size_bytes, ref.sha256);
       } else {

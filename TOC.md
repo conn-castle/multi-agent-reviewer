@@ -11,6 +11,7 @@ prescribing architecture or future structure.
 - [`docs/architecture.md`](docs/architecture.md) — Logical system structure,
   boundaries, and deferred decisions
 - [`docs/review-evidence.md`](docs/review-evidence.md) — Retention, redaction, completeness, and latency interpretation
+- [`docs/review-qualification.md`](docs/review-qualification.md) — Local integration, native and end-to-end readiness gates independent of releases
 - [`docs/review-hardening-incident-2026-09-09.md`](docs/review-hardening-incident-2026-09-09.md) — PR 23 incident evidence, unresolved failures, and hardening planning handoff
 - [`docs/review-hardening-solutions-2026-09-09.md`](docs/review-hardening-solutions-2026-09-09.md) — Per-issue hardening proposals, acceptance criteria, and resolved publication policy
 - [`docs/review-hardening-implementation-2026-09-09.md`](docs/review-hardening-implementation-2026-09-09.md) — Implemented dispositions, verification and remaining live qualification gates
@@ -61,6 +62,8 @@ prescribing architecture or future structure.
 - [`internal/manifests/`](internal/manifests/) — shared attempt-manifest types
   and strict decode/validation
 - [`compose.yaml`](compose.yaml) — local PostgreSQL service
+- [`compose.qualification.yaml`](compose.qualification.yaml) — isolated test-only PostgreSQL and S3 emulator
+- [`scripts/qualify.mjs`](scripts/qualify.mjs) — candidate qualification commands and retained result reports
 - [`internal/containerrun/`](internal/containerrun/) — local provider and
   normalizer container execution, auth projection, image names, and model
   selections

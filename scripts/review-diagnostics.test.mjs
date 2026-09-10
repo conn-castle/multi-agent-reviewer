@@ -77,6 +77,18 @@ test('call-log execution_evidence without a downloaded index is a gap',()=>{
   assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing' || g.reason==='Evidence is not a bounded regular file'));
 });
 
+test('hosted call evidence uses a full S3 key for this run, not a local path',()=>{
+  const {root,dir}=fixture();
+  const body=Buffer.from(JSON.stringify({version:'execution-evidence.v1',complete:true,chunks:[]}));
+  writeFileSync(join(dir,'index.json'),body);
+  const ref={path:'runs/abcdefghijklmnop/providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')};
+  writeFileSync(join(root,'call-log'),JSON.stringify([{call_id:'extract-0-call-01',execution_evidence:ref}]));
+  assert.deepEqual(inspectRun(root).gaps,[]);
+  ref.path=ref.path.replace('runs/abcdefghijklmnop/','runs/otherreview00001/');
+  writeFileSync(join(root,'call-log'),JSON.stringify([{execution_evidence:ref}]));
+  assert.ok(inspectRun(root).gaps.length>0,'must not borrow another run identity');
+});
+
 test('deep evidence trees stop with an explicit traversal gap',()=>{
   const {root}=fixture();
   let nested=root;

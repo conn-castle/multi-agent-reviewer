@@ -288,6 +288,15 @@ func runReview(args []string) int {
 	}
 	cfg := reviewer.Config{}
 	statusPath := statusPathFor(*output)
+	if *provider == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "" {
+		token, err := reviewer.LoadClaudeSetupToken(os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE"))
+		if err != nil {
+			writeStatus(statusPath, "review", err)
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		cfg.ClaudeOAuthToken = token
+	}
 	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, Operation: "review"})
 	if err != nil {
 		writeStatus(statusPath, "review", err)

@@ -1,0 +1,41 @@
+name: Tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  local-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Local integration and regression tests (no cloud credentials)
+        run: node scripts/qualify.mjs local
+      - name: Infrastructure contracts
+        run: |
+          npm ci --prefix infrastructure
+          npm run lint --prefix infrastructure
+          npm run build --prefix infrastructure
+          npm test --prefix infrastructure -- --runInBand
+      - name: Retain qualification reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: local-qualification
+          include-hidden-files: true
+          if-no-files-found: error
+          path: |
+            .agent-layer/tmp/qualification-*/report.json
+            .agent-layer/tmp/qualification-*/*.log

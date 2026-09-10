@@ -307,6 +307,7 @@ func (s *evidenceStream) flush() {
 	// Match literal and JSON-escaped newlines in PEM data. Do not retain any
 	// bytes of a key block, including the private payload on subsequent lines.
 	if s.block {
+		s.redacted = true
 		if bytes.Contains(raw, []byte("-----END ")) {
 			s.block = false
 		}
@@ -325,10 +326,10 @@ func (s *evidenceStream) flush() {
 	}
 	// Complete JSON records delimit escaped strings. A PEM-looking source literal
 	// inside one event must not consume subsequent unrelated JSON events.
-	if at := bytes.Index(raw, []byte("-----BEGIN ")); !json.Valid(raw) && at >= 0 && bytes.Contains(raw[at:], []byte("PRIVATE KEY-----")) {
+	if at := privateKeyBegin.FindIndex(raw); !json.Valid(raw) && at != nil {
 		pemRedacted = true
-		s.block = !bytes.Contains(raw[at:], []byte("-----END "))
-		raw = append(append([]byte{}, raw[:at]...), []byte("[REDACTED PRIVATE KEY]\n")...)
+		s.block = !bytes.Contains(raw[at[0]:], []byte("-----END "))
+		raw = append(append([]byte{}, raw[:at[0]]...), []byte("[REDACTED PRIVATE KEY]\n")...)
 	}
 	safe, changed := redactEvidence(raw, s.c.cfg.Secrets)
 	s.safe = append(s.safe, safe...)
@@ -340,6 +341,9 @@ func (s *evidenceStream) flush() {
 }
 
 func (s *evidenceStream) commit() {
+	if len(s.safe) == 0 {
+		return // Preserve omitted-byte metadata until there is a chunk to publish.
+	}
 	s.c.put(s.name, s.safe, s.redacted)
 	zero(s.safe)
 	s.safe = nil
@@ -355,7 +359,10 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 	case string:
 		if s.jsonPEM[path] {
 			trimmed := strings.TrimSpace(v)
-			if strings.Contains(v, "-----END ") || pemContinuation.MatchString(trimmed) {
+			if trimmed == "" {
+				return false // Empty deltas do not terminate a streamed key.
+			}
+			if strings.Contains(v, "-----END ") || pemContinuation.MatchString(trimmed) || pemHeader.MatchString(trimmed) {
 				*value = "[REDACTED PRIVATE KEY]"
 				if strings.Contains(v, "-----END ") {
 					delete(s.jsonPEM, path)
@@ -364,7 +371,7 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 			}
 			delete(s.jsonPEM, path)
 		}
-		if at := strings.Index(v, "-----BEGIN "); at >= 0 && strings.Contains(v[at:], "PRIVATE KEY-----") && !strings.Contains(v[at:], "-----END ") {
+		if at := privateKeyBegin.FindStringIndex(v); at != nil && !strings.Contains(v[at[0]:], "-----END ") {
 			if s.jsonPEM == nil {
 				s.jsonPEM = map[string]bool{}
 			}
@@ -389,6 +396,8 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 }
 
 var pemContinuation = regexp.MustCompile(`^[A-Za-z0-9+/=\r\n]+$`)
+var pemHeader = regexp.MustCompile(`^[A-Za-z0-9-]+:[^\r\n]*$`)
+var privateKeyBegin = regexp.MustCompile(`-----BEGIN ` + privateKeyLabel + `-----`)
 
 func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 	var parsed any
@@ -407,6 +416,11 @@ func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 // SafeDiagnostic rechecks already-redacted data at a container handoff. It is
 // not a claim that arbitrary unknown or encoded credentials are detectable.
 func SafeDiagnostic(body []byte) bool {
+	safe, changed := redactEvidence(body, nil)
+	zero(safe)
+	if changed {
+		return false
+	}
 	if !json.Valid(body) {
 		for _, line := range bytes.Split(body, []byte("\n")) {
 			safe, changed := redactEvidence(line, nil)
@@ -417,9 +431,7 @@ func SafeDiagnostic(body []byte) bool {
 		}
 		return true
 	}
-	safe, changed := redactEvidence(body, nil)
-	zero(safe)
-	return !changed
+	return true
 }
 
 // LocalEvidenceReference reads only the host-owned terminal index. A missing
@@ -513,7 +525,7 @@ func (c Config) writeOutput(provider, path string, body []byte) (OutputMeta, err
 	return writeAcceptedOutput(provider, path, body)
 }
 
-var evidencePEM = regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----.*?(?:-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|$)`)
+var evidencePEM = regexp.MustCompile(`(?s)` + privateKeyPayload + `.*?(?:-----END ` + privateKeyLabel + `-----|$)`)
 var diagnosticSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`),
 	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`),
@@ -669,6 +681,21 @@ func (c *evidenceCapture) input(raw []byte) {
 		return
 	}
 	safe, changed := redactEvidence(raw, c.cfg.Secrets)
+	// Prompts mix instructions with embedded JSON/JSONL. A whole-document text
+	// pass cannot see escaped credential fields inside those records. Apply the
+	// same record interpretation used by SafeDiagnostic before publishing. Keep
+	// the whole-document pass first so multiline PEM payloads remain protected.
+	if !json.Valid(safe) {
+		var records []byte
+		for _, line := range bytes.SplitAfter(safe, []byte("\n")) {
+			redacted, recordChanged := redactEvidence(line, c.cfg.Secrets)
+			records = append(records, redacted...)
+			changed = changed || recordChanged
+			zero(redacted)
+		}
+		zero(safe)
+		safe = records
+	}
 	defer zero(safe)
 	if len(safe) > TransportLimitBytes {
 		c.gap("sanitized invocation stdin exceeds safe capture limit")

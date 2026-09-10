@@ -325,7 +325,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		if _, err := os.Stat(auth); err != nil {
 			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
 		}
-	} else if !reviewer.HasRequiredCredentials(provider, auth) {
+	} else if !(provider == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "") && !reviewer.HasRequiredCredentials(provider, auth) {
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
 	}
 	job := containerrun.Job{
@@ -341,6 +341,9 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		Head:       prepared.HeadCommit,
 		Model:      selection.Model,
 		Reasoning:  selection.Reasoning,
+	}
+	if provider == reviewer.Claude {
+		job.ClaudeSetupTokenFile = os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE")
 	}
 	if provider == reviewer.Antigravity {
 		secret, cleanup, secretErr := env.ProjectSecret(ctx, opts.RepoRoot)

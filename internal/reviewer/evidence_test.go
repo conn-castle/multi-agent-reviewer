@@ -100,6 +100,28 @@ func readEvidenceIndex(t *testing.T, dir string) EvidenceIndex {
 	return index
 }
 
+func TestPEMContinuationAfterCommitIsMarkedRedacted(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout").(*evidenceStream)
+	_, _ = w.Write([]byte("-----BEGIN PRIVATE KEY-----\n"))
+	c.mu.Lock()
+	w.commit() // Deterministically exercise a timer boundary, without waiting.
+	c.mu.Unlock()
+	_, _ = w.Write([]byte("QUJDREVGR0hJSktMTU5PUA==\n"))
+	c.mu.Lock()
+	w.commit() // An empty commit must not forget that bytes were withheld.
+	c.mu.Unlock()
+	_, _ = w.Write([]byte("-----END PRIVATE KEY-----\nnext finding\n"))
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	index := readEvidenceIndex(t, dir)
+	if len(index.Chunks) != 2 || !index.Chunks[1].Redacted {
+		t.Fatal("continuation omission not recorded")
+	}
+}
+
 func TestEvidenceRedactsSplitKnownTokensAndPEM(t *testing.T) {
 	dir := t.TempDir()
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"synthetic-private-token"}})
@@ -220,7 +242,7 @@ func TestPublicationCredentialScreenDoesNotRejectSecurityFindings(t *testing.T) 
 			t.Fatalf("ordinary finding rejected: %v", err)
 		}
 	}
-	for _, body := range []string{`synthetic-private-token`, `{"body":"synthetic-\u0070rivate-token"}`, `{"body":"-----BEGIN PRIVATE KEY-----"}`} {
+	for _, body := range []string{`synthetic-private-token`, `{"body":"synthetic-\u0070rivate-token"}`, `{"body":"-----BEGIN PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA=="}`} {
 		if err := cfg.CheckOutput([]byte(body)); Classify(err) != CredentialDetected {
 			t.Fatalf("credential accepted: %v", err)
 		}

@@ -1,0 +1,141 @@
+# Review qualification
+
+A successful infrastructure fixture is **not** evidence that MAR produces a
+complete, useful, correctly published review. A shipping PR must not be the
+first test of native review, extraction, or GitHub publication.
+
+## Gates
+
+| Gate | Actual boundaries exercised | Deliberate substitutions / limits |
+| --- | --- | --- |
+| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; PostgreSQL migrations, finalization transactions and retry/readback; offline diagnostics | External model responses are recorded for deterministic replay; S3 is LocalStack, not AWS; service finalization substitutes GitHub only. These tests do not prove model judgment. |
+| Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex normalization adapter and subprocess, extraction/grouping, real GitHub publisher protocol handling, PostgreSQL history and publication recovery | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
+| Native corpus | Real native Codex normalization with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI. |
+| Native containers | Current provider images, all four actual tools, configured models/efforts, credential projection, local git fixture, output admission and retained results | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality. |
+| Native end-to-end | Actual git/gh preparation, four provider containers, containerized native normalization, S3 handoffs, finalization, PostgreSQL, GitHub publication and readback | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate. |
+| Hosted integration | Candidate image digests, IAM, EFS credentials, Fargate, Step Functions, Lambda/Checks and Aurora | Optional deployment compatibility check. LocalStack cannot prove AWS IAM, scheduling, encryption-at-rest or failure behavior. No release tag is needed to deploy a candidate to dev. |
+
+Required automated tests must be hermetic: no real GitHub repository, provider
+subscription, AWS account or operator approval. Use local services and controlled
+external protocol responses while exercising production components. Native and
+hosted checks are separate, optional compatibility checks, not prerequisites for
+running or completing the automated suite. A local pass does not prove deployed
+compatibility or model quality. Missing credentials, a skipped optional suite,
+failed provider, missing evidence or wrong model is **not a pass** for that check.
+Do not switch models, weaken assertions or keep retrying until a model produces
+a passing answer. Investigate each failure and retain it.
+
+## Commands
+
+From the repository root:
+
+```bash
+node scripts/qualify.mjs local
+```
+
+This starts test-only PostgreSQL and LocalStack containers on loopback ports
+15433 and 14566, then runs the full Go suite with PostgreSQL/service integration
+enabled and race detection, vet and Node diagnostics/qualification tests. It does not use cloud credentials.
+The ordinary PR/push Tests workflow runs this command, independently of releases.
+Existing unit tests remain valuable for failure injection; they are not replaced.
+The connected test covers success, malformed native output, credential payloads,
+malformed normalization, GitHub validation rejection, and interruption after
+GitHub accepts a review but before database persistence. Recovery uses retained
+artifacts and must not duplicate publication. No GitHub repository is needed.
+
+Optional native corpus qualification consumes provider usage:
+
+```bash
+export MAR_QUALIFICATION_MODEL=gpt-5.6-luna
+export MAR_QUALIFICATION_REASONING=xhigh
+export MAR_QUALIFICATION_AUTH="$PWD/.mar-auth/codex"
+node scripts/qualify.mjs native-corpus
+```
+
+Use the candidate's actual synthesis selection and canonical local auth
+directory. If only the initial workspace auth store exists, explicitly select
+that directory instead. The script does not log or import credentials.
+
+Container and end-to-end qualification take an administrator settings
+`Snapshot` JSON file: `revision`, `repository_id`, and `settings` containing
+the four enabled reviewer selections and the independent synthesis selection.
+The file contains configuration, not credentials.
+
+```bash
+export MAR_QUALIFICATION_SETTINGS="$PWD/.agent-layer/tmp/qualification-settings.json"
+export MAR_CLAUDE_SETUP_TOKEN_FILE="$PWD/.agent-layer/tmp/private-qualification-credentials/claude-setup-token"
+node scripts/qualify.mjs native-containers
+```
+
+The Claude file must be a private regular file containing the same setup-token
+credential type used by hosted MAR. The operator can provision a local copy
+from the canonical SSM parameter without logging its value. SSM remains the
+source of truth; tests do not refresh or write it. The file is mounted read-only,
+its value is never a Docker command-line argument, and Claude's private state
+is not copied back. Do not use the legacy refresh-token file as a substitute:
+native atomic replacement of its symlink is a different, unsupported local
+authentication path, and does not qualify the hosted setup.
+
+Only for an explicitly requested live publication check, designate a **private** repository named
+`example-integration-tests` and a test PR containing the checked-in
+`fixtures/base` → `fixtures/head` change. The snapshot must identify that
+repository. Use a draft test PR to avoid automatically requesting an unrelated
+hosted review. The configured publisher must be allowed to review that PR;
+GitHub does not allow an author to approve/request changes on their own PR.
+
+```bash
+export MAR_QUALIFICATION_REPOSITORY=your-org/example-integration-tests
+export MAR_QUALIFICATION_PR=1
+node scripts/qualify.mjs native-e2e
+```
+
+This writes a real review. It must not target the MAR shipping PR. It verifies
+configured selections, all retained provider outputs, synthesis completion,
+known fixture findings, pinned commit, PostgreSQL publication identity, and
+exact GitHub body/comment readback. GitHub interaction uses the existing
+credential handling; never place tokens in the settings file.
+
+Each invocation retains logs, durations and a candidate-content hash under
+`.agent-layer/tmp/qualification-*/`. Native runs also retain their own
+artifacts. The script rejects candidate changes during a run. Do not delete
+evidence automatically or describe results from an older candidate as current.
+The script does not automatically clean up containers or test data.
+
+## PR24 regression provenance
+
+- The first Grok response discussed PEM syntax and was rejected because a
+  standalone private-key header counted as a credential. Header-only examples
+  now survive both provider admission and trusted-host revalidation. Payloads,
+  including encrypted PEM, and known invocation credentials remain protected;
+  credential-shaped synthetic tokens are not globally exempted.
+- The subsequent Claude response was truncated by conservative diagnostic
+  redaction. Its complete original text is unavailable; no reconstruction is
+  claimed. Real-process JSONL tests cover preserving marker discussions while
+  withholding encrypted key payloads. Empty JSON deltas must not clear
+  continuation protection.
+- `internal/normalize/testdata/pr24-grok.txt` is retained native output from
+  run `ebibxv6jpggnabqh`. Manual inventory: six numbered defects; positive
+  overview, fixed-issue recap, merge bar and publication disclaimer are context.
+  The extract/group JSON files are captured successful native normalization
+  responses used for host integration replay, not evidence of model accuracy.
+  The separate live corpus gate applies the same independent six-defect oracle.
+- Hosted call-log evidence uses full S3 keys. The diagnostic reader must strip
+  only the matching run prefix, reject cross-run references, and validate the
+  actual index. Both real downloaded PR24 runs exposed the previous false
+  missing-index reports.
+- Connected local replay exposed a second evidence handoff defect: mixed
+  instruction/JSON prompts were sanitized as one text document but rechecked
+  as individual JSON records by the host. Embedded escaped credential fields
+  caused the host to reject the captured normalization prompt. Input capture
+  now applies both interpretations before persistence; the independent host
+  safety check remains unchanged. Native review wording is not modified.
+- The first new local container run completed Claude's model call but failed
+  its post-run auth check: the legacy credential-file path had been atomically
+  replaced. Local setup-token support now matches the hosted auth contract,
+  instead of weakening the shared-credential invariant or copying a stale
+  snapshot back. The legacy refresh-token path is not claimed to be fixed.
+
+The repeated merge-bar extraction error is a model-quality regression case,
+not a proven deterministic parser defect. A passing live sample is not a
+guarantee against recurrence. No model-specific native review instructions or
+summary-heading deletion heuristics are added to conceal this limitation.

@@ -149,7 +149,7 @@ func TestPrivateKeySplitAcrossJSONEventsIsWithheld(t *testing.T) {
 	dir := t.TempDir()
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
-	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\n", "QUJDREVGR0hJSktMTU5PUA==\n", "-----END PRIVATE KEY-----", "safe next event"} {
+	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\n", "", "\n", "QUJDREVGR0hJSktMTU5PUA==\n", "-----END PRIVATE KEY-----", "safe next event"} {
 		body, _ := json.Marshal(map[string]string{"text": value})
 		for _, b := range append(body, '\n') {
 			w.Write([]byte{b})
