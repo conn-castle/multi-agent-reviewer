@@ -53,17 +53,17 @@ func (n *findingTestNormalizer) Normalize(_ context.Context, req Request) error 
 	if req.Operation == OpExtract {
 		time.Sleep(20 * time.Millisecond)
 		var p struct {
-			Source string `json:"source"`
+			Lines []string `json:"lines"`
 		}
 		if err := json.Unmarshal(input, &p); err != nil {
 			return err
 		}
-		segments := []SourceSegment{}
-		for _, text := range strings.SplitAfter(p.Source, "\n") {
+		segments := []SourceSelection{}
+		for i, text := range p.Lines {
 			if text == "" {
 				continue
 			}
-			segment := SourceSegment{Text: text, Kind: "finding"}
+			segment := SourceSelection{StartLine: i + 1, Kind: "finding"}
 			if strings.Contains(text, "widget") {
 				segment.Path = "README"
 				segment.Line = 99
@@ -124,6 +124,30 @@ func TestPipelinePreservesEveryOriginalFindingAndAttributesGeneralComments(t *te
 		if call.Started.IsZero() || call.Completed.Before(call.Started) || call.ElapsedMS < 0 || call.Input == "" || call.Instruction == "" {
 			t.Fatal("missing call timing or input evidence")
 		}
+		if call.Operation == string(OpExtract) && call.QueueMS == nil {
+			t.Fatal("lost extract queue measurement")
+		}
+		if call.Operation != string(OpExtract) && call.QueueMS != nil {
+			t.Fatal("unmeasured queue time")
+		}
+	}
+}
+
+func TestCallLogEmitsMeasuredZeroQueueTime(t *testing.T) {
+	zero := int64(0)
+	raw, err := encodeCallLog([]CallRecord{{CallID: "extract-0-call-01", QueueMS: &zero, Started: time.Unix(0, 0).UTC(), Completed: time.Unix(0, 0).UTC()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"queue_ms": 0`) {
+		t.Fatalf("omitted measured zero: %s", raw)
+	}
+	raw, err = encodeCallLog([]CallRecord{{CallID: "group-call-01", Started: time.Unix(0, 0).UTC(), Completed: time.Unix(0, 0).UTC()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "queue_ms") {
+		t.Fatalf("emitted unmeasured queue: %s", raw)
 	}
 }
 

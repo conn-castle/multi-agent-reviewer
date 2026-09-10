@@ -93,9 +93,10 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 		}
 		if existing != nil {
 			if err := requirePublication(existing, verified.Run.HeadCommit, login); err != nil {
-				return Result{}, err
+				return result, err
 			}
 			publication = existing
+			result.Publication = existing
 			result.Reused = true
 		} else {
 			phase = telemetry.Start(ctx, "github_marker_lookup")
@@ -106,9 +107,10 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 			}
 			if found != nil {
 				if err := requirePublication(found, verified.Run.HeadCommit, login); err != nil {
-					return Result{}, err
+					return result, err
 				}
 				publication = found
+				result.Publication = found
 				result.Reused = true
 			} else {
 				phase = telemetry.Start(ctx, "github_publication")
@@ -117,15 +119,17 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 				if err != nil {
 					return Result{}, err
 				}
+				result.Publication = created
+				result.Created = true
 				if err := requirePublication(created, verified.Run.HeadCommit, login); err != nil {
-					return Result{}, err
+					return result, err
 				}
 				publication = created
-				result.Created = true
 			}
 			if deps.AfterGitHub != nil {
+				result.Publication = publication
 				if err := deps.AfterGitHub(); err != nil {
-					return Result{}, err
+					return result, err
 				}
 			}
 		}
@@ -133,13 +137,13 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	rec, err := buildRecord(req, verified, publication, deps.Now())
 	if err != nil {
-		return Result{}, err
+		return result, err
 	}
 	phase = telemetry.Start(ctx, "database_history_write")
 	err = deps.DB.Record(ctx, rec)
 	phase(err)
 	if err != nil {
-		return Result{}, fail("database", err.Error())
+		return result, fail("database", err.Error())
 	}
 	return result, nil
 }

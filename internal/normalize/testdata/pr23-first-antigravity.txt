@@ -1,0 +1,151 @@
+## Pull Request Review: PR #23
+
+**Commit Range:** `6b95114a0a04ea501a72dadf0f2457b77da02ad9...ce1694f112ff9eec76d566105d3a960bdf6f92b9`  
+**Title:** *Support faithful review consolidation and native reviewer behavior preservation*  
+**PR Context:** [README.md](file:///work/input/context/README.md)
+
+---
+
+### Executive Summary
+
+This pull request introduces **faithful review consolidation** and **native reviewer preservation**, replacing the previous model-rewriting normalizer pipeline (`draft` / `disposition` / `reconcile`) with a structured two-stage pipeline:
+1. **`extract`**: Partitions native prose into exact byte-preserving segments (`finding`, `context`, or `uncertain`) with zero hallucinated or rewritten text.
+2. **`group`**: Partitions extracted finding IDs into disjoint duplicate sets, selects an original representative comment per group with multi-provider attribution (`Also found by...`), and determines the overall review verdict (`APPROVE`, `REQUEST_CHANGES`, `COMMENT`).
+
+The PR also establishes comprehensive execution and telemetry evidence capture (`execution-evidence.v1`, `workflow-timing.v1`, `task-timing.v1`), adds `normalization-attempt-manifest.v6` and `provider-attempt-manifest.v2`, and unifies Antigravity Gemini model/effort settings with conflict validation.
+
+Overall, this is a well-designed, rigorous architectural upgrade with fail-closed security guarantees and backward compatibility for existing manifests (`v5`/`v1`). Below are detailed findings, observations, and recommendations.
+
+---
+
+### Key Strengths & Architectural Highlights
+
+1. **Source-Preserving Extraction Contract ([`sourceFindings`](file:///work/checkout/internal/normalize/findings.go#L62-L91)):**
+   - The extractor is constrained to return byte segments whose concatenation exactly equals the raw native source body (`bytes.Equal([]byte(s.Text), source.Body[offset:offset+len(s.Text)])`).
+   - If any text is missing, reordered, rewritten, or classified as `uncertain`, normalization fails closed with `InvalidOutput`.
+2. **Disjoint Partition Validation ([`validateGroups`](file:///work/checkout/internal/normalize/findings.go#L93-L122)):**
+   - Validates that every extracted finding ID belongs to exactly one group, that representatives are actual group members, and that the model cannot create, drop, or duplicate finding IDs.
+3. **Fail-Closed Credential Screening & Redaction ([`internal/reviewer/evidence.go`](file:///work/checkout/internal/reviewer/evidence.go)):**
+   - Separates diagnostic stream redaction (which masks secrets while preserving execution context) from publishable output screening ([`publicationCredential`](file:///work/checkout/internal/reviewer/evidence.go#L359-L393)), ensuring detected secrets withhold findings entirely rather than silently altering them.
+4. **Backward Compatibility Preservation ([`internal/manifests/decode.go`](file:///work/checkout/internal/manifests/decode.go#L86-L103), [`L155-L188`](file:///work/checkout/internal/manifests/decode.go#L155-L188)):**
+   - `provider-attempt-manifest.v1` and `normalization-attempt-manifest.v5` remain fully decodable and validated, allowing legacy run replay without inventing synthetic telemetry.
+
+---
+
+### Findings & Constructive Feedback
+
+#### 1. Inverted Summary Bullet Order for Incomplete Provider Evidence
+- **File & Lines:** [`internal/reviewstatus/report.go:L193-L203`](file:///work/checkout/internal/reviewstatus/report.go#L193-L203)
+- **Observation:** When an attempt contains incomplete execution evidence (`m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete`), the diagnostics bullet is printed directly to `summary` *before* `add(provider.Provider, class)` is called:
+  ```go
+  if m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete {
+      fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", provider.Provider)
+  }
+  if m.Outcome == "success" {
+      successes++
+  }
+  ...
+  add(provider.Provider, class)
+  ```
+- **Impact:** In the generated GitHub Check markdown summary, the warning bullet appears *above* the provider’s primary status line:
+  ```markdown
+  - **codex diagnostics:** incomplete capture; inspect the private evidence index for this attempt.
+  - **codex:** Success
+  ```
+- **Recommendation:** Call `add(provider.Provider, class)` first, and then emit the diagnostics detail line so that status information follows a consistent top-down hierarchy.
+
+---
+
+#### 2. Per-Line Regex Compilation & Comment Filtering in `sourceQuoteMatches`
+- **File & Lines:** [`internal/normalize/location.go:L116-L129`](file:///work/checkout/internal/normalize/location.go#L116-L129)
+- **Observation:**
+  1. `regexp.MustCompile(\b + regexp.QuoteMeta(quote) + \s*\()` is called inside `sourceQuoteMatches` on every candidate diff line of every fragment:
+     ```go
+     func sourceQuoteMatches(line, quote string) bool {
+         if strings.TrimSpace(line) == strings.TrimSpace(quote) {
+             return true
+         }
+         if !symbolQuote.MatchString(quote) {
+             return false
+         }
+         if strings.HasPrefix(strings.TrimSpace(line), "//") {
+             return false
+         }
+         return regexp.MustCompile(`\b` + regexp.QuoteMeta(quote) + `\s*\(`).MatchString(line)
+     }
+     ```
+  2. Comment filtering only checks `//` prefixes. In languages such as Python, Shell, Ruby, and YAML (`#`), or SQL (`--`), comments with function call mentions will still match.
+  3. `symbolQuote` matches identifiers `^[A-Za-z_][A-Za-z0-9_]{2,}$`. If a native reviewer quotes `funcName()` with parentheses, or a method call `obj.Method()`, it will neither match `symbolQuote` nor match `strings.TrimSpace(line) == strings.TrimSpace(quote)` (unless the entire line is just that call).
+- **Recommendation:**
+  - Pre-compile the pattern once per finding before iterating diff fragments.
+  - Consider stripping trailing `()` from `quote` before symbol checks to recognize quotes formatted as `funcName()`.
+  - Expand comment prefix filtering to include `#` and `--`.
+
+---
+
+#### 3. Strict JSON Stream Parsing in Claude and Grok vs. Antigravity
+- **File & Lines:**
+  - [`internal/reviewer/claude.go:L85-L87`](file:///work/checkout/internal/reviewer/claude.go#L85-L87)
+  - [`internal/reviewer/grok.go:L80-L82`](file:///work/checkout/internal/reviewer/grok.go#L80-L82)
+  - [`internal/reviewer/antigravity.go:L124-L126`](file:///work/checkout/internal/reviewer/antigravity.go#L124-L126)
+- **Observation:**
+  In [`extractClaudeStream`](file:///work/checkout/internal/reviewer/claude.go#L76-L96) and [`extractGrokStream`](file:///work/checkout/internal/reviewer/grok.go#L72-L95), any non-empty line on `stdout` that fails `json.Unmarshal` triggers an immediate `InvalidOutput: invalid native stream event` failure.
+  In contrast, [`extractAntigravityResult`](file:///work/checkout/internal/reviewer/antigravity.go#L115-L162) explicitly skips lines that do not begin with `{`:
+  ```go
+  if !utf8.Valid(line) || line[0] != '{' {
+      continue
+  }
+  ```
+- **Impact:** If the underlying CLI runtime (such as Node.js for Claude) outputs an unexpected startup notice, warning banner, or deprecation message to `stdout`, Claude and Grok runs will fail closed.
+- **Recommendation:** Align Claude and Grok stream extraction with Antigravity’s parser by ignoring leading lines that are not JSON objects, while still requiring valid terminal events.
+
+---
+
+#### 4. Byte-by-Byte Loop in `evidenceStream.Write`
+- **File & Lines:** [`internal/reviewer/evidence.go:L230-L248`](file:///work/checkout/internal/reviewer/evidence.go#L230-L248)
+- **Observation:**
+  ```go
+  for _, b := range p {
+      if s.discard {
+          if b == '\n' {
+              s.discard = false
+          }
+          continue
+      }
+      s.pending = append(s.pending, b)
+      if b == '\n' {
+          s.flush()
+      }
+      if len(s.pending) > 4<<20 {
+          ...
+      }
+  }
+  ```
+  `Write` iterates single bytes over `p` under `s.c.mu.Lock()`.
+- **Impact:** During high-volume stream outputs, appending one byte at a time increases slice reallocation and lock duration.
+- **Recommendation:** Chunking slices using `bytes.IndexByte(p, '\n')` would allow appending whole line slices directly to `s.pending` and calling `s.flush()` without per-byte looping.
+
+---
+
+#### 5. Relative Path Stripping for Location Normalization
+- **File & Lines:** [`internal/normalize/location.go:L21-L31`](file:///work/checkout/internal/normalize/location.go#L21-L31)
+- **Observation:**
+  [`resolveFinding`](file:///work/checkout/internal/normalize/location.go#L15-L42) strips `/work/checkout/` and `/checkout/`, and then validates the path with [`artifacts.ValidRelativePath(path)`](file:///work/checkout/internal/artifacts/path.go#L17-L38). Because [`ValidRelativePath`](file:///work/checkout/internal/artifacts/path.go#L17) requires `path.Clean(value) == value`, any paths prefixed with `./` (e.g. `./internal/normalize/findings.go`) or git-diff prefixes (`a/`, `b/`) fail validation and fallback to general placement.
+- **Recommendation:** Adding `path = strings.TrimPrefix(path, "./")` prior to `ValidRelativePath` will allow reviewer findings referencing `./<file>` to be resolved inline.
+
+---
+
+### Verification Assessment
+
+The codebase was validated through structural inspection of all 77 files, schemas, and test suites:
+- Go test suites cover critical invariants:
+  - [`internal/normalize/golden_test.go`](file:///work/checkout/internal/normalize/golden_test.go): PR22 historical data deduplication and general attribution.
+  - [`internal/normalize/pipeline_test.go`](file:///work/checkout/internal/normalize/pipeline_test.go): exact source preservation, disjoint group validation, and verbatim punctuation.
+  - [`internal/reviewer/evidence_test.go`](file:///work/checkout/internal/reviewer/evidence_test.go): stream splitting, PEM block redaction, token masking, and buffer overflow fail-closed behavior.
+  - [`internal/manifests/decode_test.go`](file:///work/checkout/internal/manifests/decode_test.go): schema backward compatibility across v1/v2 and v5/v6.
+  - [`internal/management/settings_test.go`](file:///work/checkout/internal/management/settings_test.go): Antigravity model/effort selection and validation.
+- CloudFormation / CDK assertions in [`infrastructure/test/stack.test.ts`](file:///work/checkout/infrastructure/test/stack.test.ts) confirm proper IAM scoping (`runs/*/finalization/timing/` and `runs/*/status/`).
+
+### Conclusion
+
+The PR delivers clean, robust architecture that fulfills the requirement of faithful consolidation without model-rewritten findings. The implementation preserves vendor-native behavior, maintains strong audit trails, and upholds security boundaries. The findings noted above are minor polish items and recommendations for future maintenance.

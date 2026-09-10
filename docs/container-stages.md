@@ -57,7 +57,12 @@ credentials from the old workspace directory on first use. They do not mount
 developer homes or copy credentials back to them. Antigravity may also receive the host's
 already-authorized Secret Service token as a read-only `/antigravity-secret`
 file. Hosted Claude uses a subscription setup token supplied through
-`CLAUDE_CODE_OAUTH_TOKEN`. Local Claude links only `.credentials.json`.
+`CLAUDE_CODE_OAUTH_TOKEN`. Local Claude can use the same setup-token contract
+through `MAR_CLAUDE_SETUP_TOKEN_FILE`: a private regular file mounted read-only,
+loaded before native execution and excluded from command arguments and evidence.
+Native qualification requires this path. The legacy local `.credentials.json`
+link remains supported only with its existing fail-closed replacement check;
+it does not qualify hosted authentication and can fail on native atomic writes.
 `cloud-stage auth` and `hosted-auth` run native
 login; they also use a fresh home and persist only credentials. Fixture tasks
 do not mount EFS or receive provider secrets.

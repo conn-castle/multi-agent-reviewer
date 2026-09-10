@@ -30,7 +30,7 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 		}
 		return "", want
 	}})
-	if !called || !errors.Is(err, want) || out.Status != StatusFinalizerFailed {
+	if !called || !errors.Is(err, want) || out.Status != "prepare_failed" || out.Stage != "prepare" {
 		t.Fatalf("outcome=%+v err=%v called=%v", out, err, called)
 	}
 }
@@ -162,7 +162,7 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	store := &memStore{objects: map[string][]byte{}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Normalize(context.Background(), raw, Host{Store: store})
-	if err == nil || out.Status != StatusFinalizerFailed {
+	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	for key := range store.objects {

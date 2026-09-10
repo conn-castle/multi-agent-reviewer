@@ -287,13 +287,23 @@ func runReview(args []string) int {
 		Reasoning:    *reasoning,
 	}
 	cfg := reviewer.Config{}
+	statusPath := statusPathFor(*output)
+	if *provider == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "" {
+		token, err := reviewer.LoadClaudeSetupToken(os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE"))
+		if err != nil {
+			writeStatus(statusPath, "review", err)
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		cfg.ClaudeOAuthToken = token
+	}
 	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, Operation: "review"})
 	if err != nil {
+		writeStatus(statusPath, "review", err)
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	adapter, err := reviewer.Lookup(*provider, cfg)
-	statusPath := statusPathFor(*output)
 	if err != nil {
 		writeStatus(statusPath, "review", err)
 		fmt.Fprintln(os.Stderr, err)
@@ -377,9 +387,12 @@ func writeStatus(path, phase string, err error) {
 	}
 	data, marshalErr := json.MarshalIndent(status, "", "  ")
 	if marshalErr != nil {
+		fmt.Fprintln(os.Stderr, "reviewer status could not be encoded; primary classification="+string(status.Classification))
 		return
 	}
-	_ = os.WriteFile(path, append(data, '\n'), 0o600)
+	if writeErr := os.WriteFile(path, append(data, '\n'), 0o600); writeErr != nil {
+		fmt.Fprintln(os.Stderr, "reviewer status could not be written; check output-directory permissions and capacity; primary classification="+string(status.Classification))
+	}
 }
 
 type reviewStatus struct {

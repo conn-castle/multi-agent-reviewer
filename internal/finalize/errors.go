@@ -2,9 +2,14 @@ package finalize
 
 // Error is a secret-safe finalizer/infrastructure failure.
 type Error struct {
+	Cause   error
 	Phase   string
 	Message string
 }
+
+func (e *Error) Unwrap() error { return e.Cause }
+
+func (e *Error) AuthoredFailure() {}
 
 func (e *Error) Error() string {
 	if e == nil {
@@ -18,9 +23,17 @@ func (e *Error) Error() string {
 	if message == "" {
 		message = "finalizer failed"
 	}
-	return "finalizer " + phase + ": " + message
+	text := "finalizer " + phase + ": " + message
+	if e.Cause != nil {
+		return text + ": " + e.Cause.Error()
+	}
+	return text
 }
 
 func fail(phase, message string) error {
 	return &Error{Phase: phase, Message: message}
+}
+
+func failCause(phase, message string, err error) error {
+	return &Error{Cause: err, Phase: phase, Message: message}
 }

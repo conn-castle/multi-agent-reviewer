@@ -728,9 +728,13 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
   );
   const states = live.States as Record<string, Record<string, unknown>>;
   const checkReporting = (all: Record<string, Record<string, unknown>>) => {
-    for (const state of Object.values(all)) {
+    for (const [name, state] of Object.entries(all)) {
       if (state.Resource !== "arn:aws:states:::lambda:invoke") continue;
-      expect(state.Output).toBe("{% $states.input %}");
+      expect(state.Output).toBe(
+        name.endsWith("ReportComplete")
+          ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
+          : "{% $states.input %}",
+      );
       const catches = state.Catch as Array<Record<string, unknown>>;
       expect(catches).toEqual(
         expect.arrayContaining([
@@ -745,6 +749,15 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
     }
   };
   checkReporting(states);
+  expect(Object.values(states)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ Type: "Fail", Error: "prepare_failed" }),
+      expect.objectContaining({
+        Type: "Succeed",
+        Output: expect.stringContaining('"orchestration": "completed"'),
+      }),
+    ]),
+  );
   const map = Object.values(states).find((state) => state.Type === "Map")!;
   const branches = (
     map.ItemProcessor as { States: Record<string, Record<string, unknown>> }

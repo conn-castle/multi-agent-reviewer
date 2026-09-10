@@ -203,9 +203,10 @@ The shared hosted/local pipeline extracts each available source independently
 duplicate-selection and verdict call. The existing Synthesis model/effort
 settings control these calls. Extraction does not repeatedly receive the diff.
 
-Extraction returns exact source segments. The host reconstructs findings from
-the retained source, assigns IDs, records provider/model/attempt and byte spans,
-and rejects rewrites, uncovered bytes, or uncertain segmentation. Non-finding
+Extraction returns source-line starts and optional unique exact within-line anchors,
+not model-authored copies of comment bodies. The host slices findings from the
+retained source, assigns IDs, records provider/model/attempt and byte spans,
+and rejects ambiguous boundaries, uncovered bytes, or uncertain segmentation. Non-finding
 segments need explicit reasons. Extraction keeps each complete native comment
 together, including supporting examples and suggested fixes. Byte coverage is not proof of semantic
 completeness: the model can still misclassify prose, so all decisions and source
@@ -381,6 +382,12 @@ finalizer records them successfully. They do not fail sibling providers. A
 missing selected provider completion manifest, or a finalizer that exhausts
 its retries, is an infrastructure failure and fails the workflow as
 `finalizer_failed`.
+
+Preparation failure is separately labeled `prepare_failed`. The success output
+identifies orchestration completion, not a successful review; inspect the retained
+attempts and Check for the review outcome. An admitted run continues and publishes
+otherwise-valid findings against its pinned head even after PR updates or merge.
+There is no stale-run cancellation or current-head publication gate.
 
 All provider attempt IDs and one normalization attempt ID are minted before
 the state machine starts. Provider and normalizer task states do not use

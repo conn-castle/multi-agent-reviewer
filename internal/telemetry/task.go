@@ -20,12 +20,18 @@ import (
 type taskTiming struct {
 	Version       string `json:"version"`
 	TaskARN       string
+	Family        string
+	Revision      string
 	PullStartedAt *time.Time
 	PullStoppedAt *time.Time
 	Containers    []struct {
-		CreatedAt  *time.Time
-		StartedAt  *time.Time
-		FinishedAt *time.Time
+		Image       string
+		ImageID     string
+		KnownStatus string
+		ExitCode    *int
+		CreatedAt   *time.Time
+		StartedAt   *time.Time
+		FinishedAt  *time.Time
 	}
 }
 
@@ -38,16 +44,24 @@ func (t *Trace) captureTask(ctx context.Context) error {
 	if err != nil || u.Scheme != "http" || u.Host != "169.254.170.2" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("task timing metadata endpoint is invalid")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
 	defer client.CloseIdleConnections()
-	body, err := readTaskTiming(ctx, client, strings.TrimSuffix(endpoint, "/")+"/task")
+	return t.captureTaskTiming(ctx, client, strings.TrimSuffix(endpoint, "/")+"/task")
+}
+
+func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endpoint string) error {
+	readCtx, stopRead := context.WithTimeout(ctx, 3*time.Second)
+	body, err := readTaskTiming(readCtx, client, endpoint)
+	stopRead()
 	if err != nil {
 		return errors.New("task timing metadata could not be read")
 	}
+	// Local metadata and the remote S3 write have independent bounded budgets.
+	// Credential discovery/TLS must not spend the metadata request's remainder.
+	writeCtx, stopWrite := context.WithTimeout(ctx, 5*time.Second)
+	defer stopWrite()
 	size, sum := artifacts.HashBytes(body)
-	if err := t.store.PutImmutable(ctx, t.bucket, t.prefix+"/task.json", bytes.NewReader(body), size, sum, "application/json"); err != nil {
+	if err := t.store.PutImmutable(writeCtx, t.bucket, t.prefix+"/task.json", bytes.NewReader(body), size, sum, "application/json"); err != nil {
 		return errors.New("task timing metadata could not be retained")
 	}
 	return nil

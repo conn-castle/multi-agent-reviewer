@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -79,13 +80,19 @@ type AuthRequest struct {
 }
 
 type Outcome struct {
-	Status         string `json:"status"`
-	Classification string `json:"classification,omitempty"`
-	Provider       string `json:"provider,omitempty"`
-	Phase          string `json:"phase,omitempty"`
-	Message        string `json:"message,omitempty"`
-	ExitCode       *int   `json:"exit_code,omitempty"`
-	Signal         string `json:"signal,omitempty"`
+	RunID                 string `json:"run_id,omitempty"`
+	Stage                 string `json:"stage,omitempty"`
+	CommittedStatus       string `json:"committed_status,omitempty"`
+	DiagnosticsIncomplete bool   `json:"diagnostics_incomplete,omitempty"`
+	Publication           string `json:"publication,omitempty"`
+	History               string `json:"history,omitempty"`
+	Status                string `json:"status"`
+	Classification        string `json:"classification,omitempty"`
+	Provider              string `json:"provider,omitempty"`
+	Phase                 string `json:"phase,omitempty"`
+	Message               string `json:"message,omitempty"`
+	ExitCode              *int   `json:"exit_code,omitempty"`
+	Signal                string `json:"signal,omitempty"`
 }
 
 // withFailureDetail retains only the adapter's secret-safe diagnosis, never
@@ -98,9 +105,18 @@ func withFailureDetail(out Outcome, err error) Outcome {
 	if errors.As(err, &classified) {
 		out.Phase, out.Message = classified.Phase, classified.Message
 		out.ExitCode, out.Signal = classified.ExitCode, classified.Signal
-	} else {
-		out.Message = "stage failed"
+		return out
 	}
+	var finalizer *finalize.Error
+	if errors.As(err, &finalizer) {
+		out.Phase, out.Message = finalizer.Phase, finalizer.Message
+		return out
+	}
+	if message, ok := artifacts.ServiceMessage(err); ok {
+		out.Message = message
+		return out
+	}
+	out.Message = "stage failed"
 	return out
 }
 

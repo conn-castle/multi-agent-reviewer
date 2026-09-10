@@ -1,11 +1,14 @@
 package cloudstage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -18,6 +21,15 @@ func TestFailureDetailKeepsSafeDiagnosisOnly(t *testing.T) {
 	out = withFailureDetail(Outcome{Status: StatusRecorded}, errors.New("secret credential value"))
 	if strings.Contains(string(EncodeOutcome(out)), "secret credential") {
 		t.Fatal("unclassified error was exposed")
+	}
+	out = withFailureDetail(Outcome{Status: StatusFinalizerFailed}, &finalize.Error{Phase: "github", Message: "GitHub review rejected"})
+	if out.Phase != "github" || out.Message != "GitHub review rejected" {
+		t.Fatalf("lost finalizer phase: %+v", out)
+	}
+	service := artifacts.ServiceFailure("S3", "PutObject", "runs/abcdefghijklmnop/head.json", context.DeadlineExceeded)
+	out = withFailureDetail(Outcome{Status: StatusRecorded}, service)
+	if message, ok := artifacts.ServiceMessage(service); !ok || out.Message != message {
+		t.Fatalf("lost service diagnosis: %+v", out)
 	}
 }
 

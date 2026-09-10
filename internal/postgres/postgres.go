@@ -329,7 +329,7 @@ SELECT github_review_id, github_review_url, github_review_commit, publisher_logi
 		if err == pgx.ErrNoRows {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("review run could not be read")
+		return nil, databaseError("review run could not be read", err)
 	}
 	return &pub, nil
 }
@@ -338,7 +338,7 @@ SELECT github_review_id, github_review_url, github_review_commit, publisher_logi
 func (db *DB) Record(ctx context.Context, rec Record) error {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("database transaction could not start")
+		return databaseError("database transaction could not start", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := insertOrVerifyRun(ctx, tx, rec.Run); err != nil {
@@ -353,7 +353,7 @@ func (db *DB) Record(ctx context.Context, rec Record) error {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("database transaction could not commit")
+		return databaseError("database transaction could not commit", err)
 	}
 	return nil
 }
@@ -385,7 +385,7 @@ SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
 		&got.RunManifestPath, &got.RunManifestSize, &got.RunManifestSHA256,
 	)
 	if err != nil {
-		return fmt.Errorf("review run could not be read")
+		return databaseError("review run could not be read", err)
 	}
 	if !sameRun(got, run) {
 		return fmt.Errorf("review run %s already exists with a different identity", run.RunID)
@@ -429,7 +429,7 @@ SELECT run_id, scope, stage, attempt_id, outcome, classification, model, reasoni
 		&retainedPath, &got.RetainedSize, &retainedSHA, &discardedSHA, &discardedReason,
 	)
 	if err != nil {
-		return fmt.Errorf("stage attempt could not be read")
+		return databaseError("stage attempt could not be read", err)
 	}
 	got.RetainedPath = deref(retainedPath)
 	got.RetainedSHA256 = deref(retainedSHA)
@@ -503,7 +503,7 @@ SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
 		&normID, &normOutcome, &normClass, &row.GitHubReviewID, &url, &commit, &login, &finalized,
 	)
 	if err != nil {
-		return RunRow{}, fmt.Errorf("review run could not be read")
+		return RunRow{}, databaseError("review run could not be read", err)
 	}
 	row.NormalizationAttemptID = deref(normID)
 	row.NormalizationOutcome = deref(normOutcome)
@@ -592,6 +592,12 @@ func deref(value *string) string {
 }
 
 func databaseError(action string, err error) error {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s: %w", action, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w", action, context.DeadlineExceeded)
+	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return fmt.Errorf("%s", action)

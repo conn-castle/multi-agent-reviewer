@@ -48,7 +48,7 @@ func main() {
 				if errors.As(err, &api) && api.ErrorCode() == "NoSuchKey" {
 					return nil, nil
 				}
-				return nil, fmt.Errorf("reporting artifact %s could not be read; check S3 access and connectivity", key)
+				return nil, artifacts.ServiceFailure("S3", "GetObject", key, err)
 			}
 			defer out.Body.Close()
 			raw, err := io.ReadAll(io.LimitReader(out.Body, (1<<20)+1))
@@ -71,12 +71,13 @@ func main() {
 			return reviewstatus.GitHub{Token: token, AppID: appID}, err
 		},
 	}
-	lambda.Start(func(ctx context.Context, event reviewstatus.Event) error {
+	lambda.Start(func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
 		var err error
+		var result reviewstatus.Result
 		for attempt := 1; attempt <= 3; attempt++ {
-			err = reporter.Report(ctx, event)
+			result, err = reporter.ReportResult(ctx, event)
 			if err == nil {
-				return nil
+				return result, nil
 			}
 			log.Printf("ERROR review_status_update_failed execution=%s event_execution=%s attempt=%d error=%v", event.ExecutionARN, event.Detail.ExecutionARN, attempt, err)
 			if attempt < 3 {
@@ -84,11 +85,11 @@ func main() {
 				select {
 				case <-ctx.Done():
 					timer.Stop()
-					return fmt.Errorf("GitHub reporting deadline exceeded")
+					return result, fmt.Errorf("GitHub reporting deadline exceeded")
 				case <-timer.C:
 				}
 			}
 		}
-		return err
+		return result, err
 	})
 }

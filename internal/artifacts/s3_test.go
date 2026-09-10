@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"strings"
 	"testing"
@@ -90,12 +91,16 @@ func TestPutImmutableCollisionIsExplicit(t *testing.T) {
 	_, hexSum := HashBytes(body)
 	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/diff.patch": body}}
 	store := &S3{Client: fake}
+	logs := captureLogs(t)
 	err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain")
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("err=%v", err)
 	}
 	if strings.Contains(err.Error(), "PreconditionFailed") || strings.Contains(err.Error(), "AKIA") {
 		t.Fatalf("leaked AWS detail: %v", err)
+	}
+	if strings.Contains(logs(), "failed:") {
+		t.Fatalf("logged normal collision: %s", logs())
 	}
 }
 
@@ -107,10 +112,22 @@ func (conflictClient) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3
 func TestConditionalConflictHasSecretSafeTypedError(t *testing.T) {
 	body := []byte("claim")
 	size, sum := HashBytes(body)
+	logs := captureLogs(t)
 	err := (&S3{Client: conflictClient{}}).PutImmutable(context.Background(), "mar-dev-bucket", "review-heads/42/79/head.json", bytes.NewReader(body), size, sum, "application/json")
 	if !errors.Is(err, ErrConditionalConflict) || strings.Contains(err.Error(), "sensitive-detail") {
 		t.Fatalf("err=%v", err)
 	}
+	if strings.Contains(logs(), "failed:") {
+		t.Fatalf("logged normal conflict: %s", logs())
+	}
+}
+
+func captureLogs(t *testing.T) func() string {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return buf.String
 }
 
 func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
@@ -175,7 +192,7 @@ func TestGetVerifiedAcceptsExactObject(t *testing.T) {
 func TestHeadBucketHidesAWSDetails(t *testing.T) {
 	store := &S3{Client: &memoryS3{t: t, headErr: errors.New("AccessDenied: AKIAIOSFODNN7EXAMPLE")}}
 	err := store.HeadBucket(context.Background(), "mar-dev-bucket")
-	if err == nil || !strings.Contains(err.Error(), `S3 bucket "mar-dev-bucket" is not accessible`) {
+	if err == nil || !strings.Contains(err.Error(), "S3 HeadBucket mar-dev-bucket failed") {
 		t.Fatalf("err=%v", err)
 	}
 	if strings.Contains(err.Error(), "AKIA") || strings.Contains(err.Error(), "AccessDenied") {

@@ -25,6 +25,8 @@ type PipelineWork struct {
 
 // CallRecord is one retained model call in attempt history.
 type CallRecord struct {
+	QueueMS            *int64                      `json:"queue_ms,omitempty"`
+	ValidationFailure  string                      `json:"validation_failure,omitempty"`
 	ExecutionEvidence  *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
 	Started            time.Time                   `json:"started"`
 	Completed          time.Time                   `json:"completed"`
@@ -155,7 +157,10 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 		return inspected, CanonicalResult{}, err
 	}
 	if runErr != nil {
-		return inspected, CanonicalResult{}, runErr
+		var classifiedErr *reviewer.Error
+		if !errors.As(runErr, &classifiedErr) || classifiedErr.Phase != "evidence" || inspected.Body == nil {
+			return inspected, CanonicalResult{}, runErr
+		}
 	}
 	if inspectErr != nil {
 		return inspected, CanonicalResult{}, inspectErr

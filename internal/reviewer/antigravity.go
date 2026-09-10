@@ -153,6 +153,9 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		body = []byte(text)
 	}
 	if results == 0 {
+		if len(bytes.TrimSpace(stdout)) == 0 {
+			return nil, classified(Antigravity, "extract", InvalidOutput, "native output is empty; consult execution evidence")
+		}
 		return nil, classified(Antigravity, "extract", InvalidOutput, "missing result event")
 	}
 	if results != 1 {

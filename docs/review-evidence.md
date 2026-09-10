@@ -28,11 +28,16 @@ references distinguish native outcome from capture completeness. A capture
 failure still prevents falsely reporting a fully successful review attempt.
 
 Safe completed records flush at a five-second timer or size threshold. Local
-mirroring adds up to its one-second polling interval. A partial record is held
+mirroring adds up to its one-second polling interval. Stdin objects may reach
+the 32 MiB transport limit; the host mirror scales that object's S3 upload
+deadline with size (5s plus 1s per MiB, capped at 45s) so a large prompt does
+not time out an otherwise successful capture. A partial record is held
 until its credential boundaries can be checked; records over 4 MiB fail closed
 with a capture gap. The invocation record stores executable, arguments, stdin
-size, and stdin digest instead of raw stdin, so large normalization prompts
-cannot create that gap. Abrupt task/host loss can lose bytes since the last successful
+size, and stdin digest instead of embedding raw stdin in JSON. Safe stdin is
+retained separately as one bounded `stdin` object (up to the transport limit),
+with integrity and redaction status in the index, so large normalization prompts
+do not create oversized escaped invocation records. Abrupt task/host loss can lose bytes since the last successful
 flush. Already committed chunks survive without a terminal index. Parsing has
 a separate 32 MiB transport limit: parser overflow does not truncate evidence.
 
@@ -50,6 +55,24 @@ unsafe output and records its digest/classification, rather than silently
 rewriting a finding. Secret-bearing raw text is never put into GitHub comments.
 No new expiration or deletion policy is introduced.
 
+Evidence uploads run outside the native pipe mutex through a bounded staging queue
+(64 MiB of pending sanitized content, at most 1,024 chunks), so multi-megabyte debug
+log bursts do not immediately exhaust a handful of network requests.
+Queue exhaustion, upload failure and a bounded final drain timeout remain explicit
+capture failures; they do not change the original native failure classification.
+The index includes bounded gap records with stream/byte position when known.
+Local mirroring polls new chunks and rechecks every retained chunk at completion;
+unchanged size/mtime is never accepted as proof of unchanged content. Complete JSON
+records isolate PEM-looking source literals from subsequent unrelated events, while
+PEM base64 continuations in the same streamed JSON value remain withheld. A terminal
+index write has its own bounded context even after upload-drain cancellation.
+
+Provider v2 and normalization v6 manifests may include a bounded credential-screened
+`failure` detail. Older manifests without it remain readable. Native execution and
+host output validation are separate facts: extraction call logs retain queue time
+(including a measured 0ms) and validation failures separately from native call
+classification.
+
 ## What timings mean
 
 Each normalization call retains exact safe instruction/schema/input/output,
@@ -58,6 +81,12 @@ input also retains host-assigned source IDs/spans, original wording, requested
 provider/model/attempt, original and resolved locations, and placement reasons.
 The grouping output retains all duplicate members and representative-selection
 rationales. Partial successful call records remain when a sibling call fails.
+
+The source-extraction v2 contract returns ordered starts in host-numbered source
+lines, optionally using a unique exact within-line anchor. It never returns comment
+bodies. The host slices original source bytes, including punctuation/newlines,
+and rejects ambiguous boundaries or uncertain segmentation. No partial-source
+publication or automatic model retry is introduced.
 
 Trusted stage timing events cover preparation queries/git work and upload,
 review input download/checkout verification/native work, normalization downloads,
@@ -90,6 +119,42 @@ separate measurement. Absent measurements are unknown, never zero.
 Authentication keeps its existing scoped lifecycle timing. Review diagnostics
 do not collect browser/device approval codes, credential stores, unrelated
 native sessions, or environment dumps.
+
+## First-failure operator report
+
+For an already downloaded `runs/<run-id>/` artifact tree:
+
+```bash
+node scripts/review-diagnostics.mjs .agent-layer/tmp/<downloaded-run-directory>
+```
+
+This read-only report inventories attempts, native outcomes, capture integrity,
+per-call timings and trusted stage/task timings without printing native text or
+prompts. It verifies referenced artifact sizes/hashes and reports missing indexes,
+unrecognized terminal indexes, missing or incomplete `execution_evidence` indexes
+(including a declared capture gap when the terminal index was unavailable),
+corrupt chunks and refused symlinks. Traversal stops after 128 directory levels
+or 100000 entries and records that bound as a gap.
+Exit 1 means evidence gaps, not a successful clean report; exit 2 means the
+directory could not be inspected. Private output and scratch artifacts should not
+be attached to public issues indiscriminately.
+
+GitHub errors retain safe request/status/rate-limit metadata through preparation,
+publication, Check reporting, GraphQL identity, and token minting. S3 failures log operation, service
+code, HTTP status and request ID at the storage boundary without service-message
+payloads. Trusted stage failure logs include stage/run identity and distinguish
+committed work from later diagnostic failure. When S3 is unavailable, those bounded
+CloudWatch messages remain the fallback; the offline report cannot recover missing
+CloudWatch logs or bytes never flushed. Use the recorded run/task identity to find
+the fallback, not another paid review.
+
+Checks show workflow admission time and link other PR commits/Checks. Admitted runs
+finish and attempt otherwise-valid publication against their original head even
+after updates or merge. GitHub rejection is an explicit failure, not a silent skip.
+Workflow success output separates orchestration completion from the artifact-derived
+Check status/conclusion. If terminal reporting is unavailable (including the fixture
+workflow without a reporter), review status is explicitly unknown and points to retained
+artifacts; successful orchestration never proves publication by itself.
 
 ## Known configuration failure
 

@@ -239,7 +239,7 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 			finalizeProvider(runDir, checkout, fixture, started, &result, printer)
 			return result
 		}
-	} else if !reviewer.HasRequiredCredentials(provider, auth) {
+	} else if !(provider == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "") && !reviewer.HasRequiredCredentials(provider, auth) {
 		result.Err = reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "subscription auth source is absent")
 		finalizeProvider(runDir, checkout, fixture, started, &result, printer)
 		return result
@@ -259,6 +259,9 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 		Head:       fixture.HeadCommit,
 		Model:      selection.Model,
 		Reasoning:  selection.Reasoning,
+	}
+	if provider == reviewer.Claude {
+		job.ClaudeSetupTokenFile = os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE")
 	}
 	if provider == reviewer.Antigravity {
 		secretFile, cleanup, secretErr := containerrun.ProjectAntigravitySecret(ctx, repoRoot)

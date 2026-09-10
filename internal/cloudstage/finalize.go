@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -19,10 +18,14 @@ import (
 )
 
 func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
+	defer describeStage("finalize", raw, &outcome, &retErr)
 	host = host.defaults()
 	req, err := DecodeFinalize(raw)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}, err
+	}
+	if req.SkipGitHub {
+		defer func() { outcome.Publication = "skipped_fixture" }()
 	}
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, finalize.DefaultTimeout)
@@ -35,12 +38,7 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if err != nil {
 		return finalizerFailed(req, host, err)
 	}
-	defer func() {
-		retErr = errors.Join(retErr, trace.Finish())
-		if retErr != nil {
-			outcome.Status = StatusFinalizerFailed
-		}
-	}()
+	defer finishStageTrace(&outcome, &retErr, trace)
 	finalReq, err := RequestFromExactKeys(ctx, store, req)
 	if err != nil {
 		return finalizerFailed(req, host, err)
@@ -80,9 +78,21 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	}
 	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now})
 	if err != nil {
-		return finalizerFailed(req, host, err)
+		out, failed := finalizerFailed(req, host, err)
+		if result.Reused || result.Created {
+			if result.Publication != nil {
+				out.Publication = "published"
+				out.History = "not_recorded"
+			}
+		}
+		return out, failed
 	}
 	out := Outcome{Status: StatusRecorded, Classification: result.Classification}
+	out.History = "recorded"
+	out.Publication = "not_published"
+	if result.Publication != nil {
+		out.Publication = "published"
+	}
 	return out, nil
 }
 

@@ -1,0 +1,180 @@
+I'll start by reading the pull-request context and inspecting the specified git range, then review from the repository and that context only.The PR is large, so I’ll pull conversation context, architecture notes, and the actual diff next and focus the review on behavior and regressions.I’ll inspect the core pipeline, native reviewer adapters, and schema changes first, then look for concrete bugs rather than style nits.I have a few likely defects; next I’ll pin exact line numbers so the findings stay specific.# Review: faithful review consolidation (`6b95114`...`ce1694f`)
+
+PR 23 replaces the draft/disposition/reconcile pipeline with source-preserving extract + group, keeps native reviewer invocation mostly untouched, and adds execution evidence plus stage timing. The direction matches the north-star constraint: native tools keep their own behavior; MAR consolidates afterward.
+
+The host-side accounting is careful in the places it tests: exact byte coverage, disjoint grouping, attribution rendering, and known checkout-root mapping. The defects below are in how **new evidence/timing completeness is coupled to product success**, and in **location correction that never runs when a native line happens to be postable**.
+
+I did not publish this review.
+
+## Findings
+
+### 1. Timing capture can fail a stage before any review work, and can reclassify a committed success as `finalizer_failed`
+
+`telemetry.With()` is called **before** prepare/review/normalize/finalize do their real work. On Fargate it reads the ECS metadata endpoint and writes `task.json`. Any failure there (slow metadata, unexpected URL, S3 put failure) returns `LaunchFailed` / `finalizer_failed` and **skips the stage entirely** — including never launching the native reviewer:
+
+```32:52:internal/telemetry/task.go
+func (t *Trace) captureTask(ctx context.Context) error {
+	endpoint := os.Getenv("ECS_CONTAINER_METADATA_URI_V4")
+	// ...
+	if err != nil || u.Scheme != "http" || u.Host != "169.254.170.2" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("task timing metadata endpoint is invalid")
+	}
+	// 3s timeout, then PutImmutable of task.json
+```
+
+```37:40:internal/cloudstage/review.go
+	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
+	if err != nil {
+		return uncommittedReview(req, host, reviewer.LaunchFailed, "timing identity could not be created")
+	}
+```
+
+The same `With()` gate exists in prepare, normalize, and finalize.
+
+After the stage **does** succeed, every one of those functions does:
+
+```41:46:internal/cloudstage/review.go
+	defer func() {
+		retErr = errors.Join(retErr, trace.Finish())
+		if retErr != nil {
+			outcome.Status = StatusFinalizerFailed
+		}
+	}()
+```
+
+`Trace.Finish()` returns any earlier timing-upload error. So a provider that already wrote a successful attempt manifest, or a finalizer that already published the GitHub review, can still be reported as `finalizer_failed` because a later `000N.json` timing object failed.
+
+That contradicts the evidence doc: absent measurements should be unknown, not fatal. It also turns optional telemetry into an infrastructure failure mode for the whole run.
+
+**Fix:** treat task metadata and timing uploads as best-effort. Record a gap. Do not fail `With()`, and do not flip a committed `recorded` outcome to `finalizer_failed` in the defer.
+
+---
+
+### 2. Evidence completeness is a hard failure of a successful native process, including missing debug logs and oversized invocation stdin
+
+`NativeRunner.Run` joins the process error with `capture.finish()`. Any capture gap becomes `invalid_output` and the adapter discards stdout **without extracting the native review**:
+
+```96:98:internal/reviewer/process.go
+func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
+	capture := startEvidence(spec.Evidence)
+	defer func() { returnedErr = errors.Join(returnedErr, capture.finish(returned, returnedErr)) }()
+```
+
+```605:607:internal/reviewer/evidence.go
+	if c.err != nil {
+		return classified(c.cfg.Provider, "evidence", InvalidOutput, c.index.Gap)
+	}
+```
+
+Two concrete ways a good native run is thrown away:
+
+**Missing diagnostic file.** Claude, Grok, and Antigravity always register a debug/log path. If the CLI succeeds without creating that file, the final follow scan records a gap and fails the attempt:
+
+```172:176:internal/reviewer/evidence.go
+			if os.IsNotExist(err) {
+				if final && !file.seen {
+					c.mu.Lock()
+					c.gap("native diagnostic file was not emitted")
+```
+
+`--debug-file` is not a guarantee the vendor writes a file on a quiet success.
+
+**Invocation record includes full stdin as one JSON line.** The normalizer puts the entire prompt on stdin. Capture then JSON-encodes that stdin into a single `invocation` line. Records over 4 MiB fail closed:
+
+```134:139:internal/reviewer/process.go
+		metadata, _ := json.Marshal(struct {
+			Executable string   `json:"args"`
+			Args       []string `json:"args"`
+			Stdin      string   `json:"stdin"`
+		}{spec.Path, spec.Args, string(spec.Stdin)})
+		_, _ = invocation.Write(append(metadata, '\n'))
+```
+
+```241:246:internal/reviewer/evidence.go
+		if len(s.pending) > 4<<20 {
+			zero(s.pending)
+			s.pending = nil
+			s.discard = true
+			s.c.gap("native record exceeds safe redaction buffer")
+		}
+```
+
+Grouping stdin is instruction plus every extracted finding. Four 1 MiB native bodies (the documented native-body limit) plus JSON escaping of that stdin **are inside the allowed product limits** and will trip this. The Codex call can succeed; capture then fails; the combined review is dropped.
+
+The comment that “a capture failure still prevents falsely reporting a fully successful review attempt” is a reasonable integrity goal. Binding that to “discard the native body and fail the provider/normalizer” is too strong. Distinguish native outcome from capture completeness in the attempt result, which the v2 manifest already has fields to express.
+
+---
+
+### 3. Evidence S3 writes run synchronously on the stdout `Write` path
+
+`evidenceStream.Write` holds `c.mu` and, once 64 KiB is buffered, calls `put` → `Store.PutImmutable` with a 10s timeout:
+
+```226:228:internal/reviewer/evidence.go
+func (s *evidenceStream) Write(p []byte) (int, error) {
+	s.c.mu.Lock()
+	defer s.c.mu.Unlock()
+```
+
+```531:550:internal/reviewer/evidence.go
+func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
+	// ...
+	if err := c.write(key, body, hash); err != nil {
+```
+
+Hosted review/normalize attach this writer via `io.MultiWriter` on the child stdout/stderr. A chatty native JSONL stream will block the CLI on S3 latency, and the same mutex also blocks the 5s flush timer. That can turn a slow artifact store into a native timeout, which is then classified as a reviewer failure.
+
+Flush evidence off the process pipes (bounded queue / background uploader). Never do `PutImmutable` while the child is blocked in `Write`.
+
+---
+
+### 4. Quote-based location correction never runs if the native line is already in the diff
+
+Architecture (and `location.go`’s own comment) say a unique quoted line or function call can correct a location on the same file/side. The implementation returns as soon as the native `(path, side, line)` is a postable hunk line, **without consulting `quote`**:
+
+```62:66:internal/normalize/location.go
+	if m.Contains(f.Path, f.Side, f.Line) {
+		f.Resolved = &InlineComment{Path: f.Path, Line: f.Line, Side: f.Side}
+		f.Placement = "original source location is in reviewed diff"
+		return
+	}
+```
+
+Native reviewers routinely emit a nearby but wrong line that still sits inside the hunk. The tests only cover line 98, which is outside the one-line hunk, so quote matching is exercised only for out-of-diff locations.
+
+If `quote` uniquely matches another postable line on the same file/side, that should win (with the existing correction note). If it matches multiple lines, keep the native line or fall back to general — do not skip the quote entirely.
+
+---
+
+### 5. One provider’s extraction failure aborts the combined review
+
+Extracts run concurrently, then the first error in source order fails `RunPipeline` before grouping:
+
+```209:212:internal/normalize/findings.go
+	result.LogBytes, _ = encodeCallLog(result.Log)
+	if firstErr != nil {
+		return result, firstErr
+	}
+```
+
+`kind: "uncertain"` is also a hard extract error. Sibling providers that already produced exact source-backed findings are dropped; no GitHub review is published. Native bodies remain in S3, but the product promise is one combined review.
+
+Failing closed on *that provider’s* segments is right. Failing the whole consolidation because Grok’s prose would not segment is not. Group and publish the successful extracts; record the failed source as unavailable, the same way an empty native body is already handled in `renderGroups`.
+
+Also, `encodeCallLog`’s error is ignored on that merge line (`_`), so a merged log that exceeds 32 MiB is not reported until a later grouping `reserveCall`, if grouping is reached at all.
+
+---
+
+## What looks solid
+
+- Native adapters still use vendor review entrypoints and the short target/context instruction; no findings schema is sent to reviewers.
+- `sourceFindings` requires exact byte concatenation; grouping cannot invent, drop, or rewrite IDs; published bodies are the representative’s original text plus attribution.
+- v5/v1 manifests stay readable; v6 success no longer requires `draft-output`.
+- Antigravity model/effort conflict is rejected at the adapter and, for new saves, at settings validation. The settings UI locking Gemini effort to the variant is intentional (covered by tests), even though `docs/review-evidence.md` still says MAR never silently changes either setting.
+- Checkout-root mapping (`/work/checkout/`, `/checkout/`) preserves original metadata and only publishes a repository path.
+
+## Residual risk (not scored as defects)
+
+- `sourceQuoteMatches` treats any 3+ character identifier as a function-call anchor (`\bName\s*\(`). Unique-but-wrong `New(` / `Error(` matches can still relocate a comment; uniqueness is the only guard.
+- Leftover draft/disposition constants and `CommitNormalization`’s draft upload path are dead for the new pipeline; they do not appear to execute.
+
+The extract/group design is the right product shape. I would not merge until findings 1–3 are decoupled so telemetry/evidence cannot destroy a successful native or published result.

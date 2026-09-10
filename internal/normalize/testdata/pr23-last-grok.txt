@@ -1,0 +1,130 @@
+I'll start by reading the PR context and inspecting the specified git range, without making any file changes.I'll load the PR metadata, the mechanical diff, and any local review guidance next.Existing reviews and conversation are next so I can focus on new issues instead of repeating them.I'll pull remaining review comments and start reading the core changed files.I’ll read the new pipeline, evidence capture, and adapter code next to look for remaining defects.The extract/group pipeline and evidence capture are a coherent replacement for draft/disposition/reconcile, and the follow-up commits fixed the earlier stdin-overflow and prefix-identity issues. Several new failure paths still misclassify or discard otherwise successful work.
+
+## Timeout and cancellation become `invalid_output` when capture is incomplete
+
+`NativeRunner.Run` returns the raw context error on deadline/cancel, then joins it with `capture.finish`. `Classify` / `classifyRunError` walk `errors.Join` and take the first `*reviewer.Error`. A capture gap is always that `*Error` (`invalid_output`), so it wins over `context.DeadlineExceeded` / `Canceled`.
+
+```96:98:internal/reviewer/process.go
+func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
+	capture := startEvidence(spec.Evidence)
+	defer func() { returnedErr = errors.Join(returnedErr, capture.finish(returned, returnedErr)) }()
+```
+
+```161:163:internal/reviewer/process.go
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+```
+
+```78:93:internal/reviewer/classified.go
+func Classify(err error) Classification {
+	if err == nil {
+		return Success
+	}
+	var classified *Error
+	if errors.As(err, &classified) && classified.Classification != "" {
+		return classified.Classification
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return TimedOut
+	case errors.Is(err, context.Canceled):
+		return Cancelled
+```
+
+Claude, Grok, and Antigravity always pass `DiagnosticFiles`. If the process is killed before that log exists, `followFiles` records a gap:
+
+```172:176:internal/reviewer/evidence.go
+			if os.IsNotExist(err) {
+				if final && !file.seen {
+					c.mu.Lock()
+					c.gap("native diagnostic file was not emitted")
+					c.mu.Unlock()
+```
+
+`finish` still writes `index.Outcome` from the original timeout, then returns `invalid_output`. The attempt manifest and GitHub Check therefore report a parser/capture failure instead of a timeout, which is the opposite of the documented split between native outcome and capture completeness. `TestEvidenceCancellationRetainsPartialAndDiagnosticOutput` writes the debug file before sleeping, so it never exercises this path.
+
+Classify the native/context error first; keep capture completeness on `ExecutionEvidence` (and `index.Complete` / `Gap`) rather than letting a gap replace `timed_out` / `cancelled`.
+
+## Local evidence recheck rejects already-redacted token fields and discards a successful native result
+
+In-container capture redacts JSON keys such as `access_token` to `[REDACTED]` and writes that chunk. The trusted local mirror then runs `SafeDiagnostic` on the already-redacted bytes:
+
+```63:65:internal/stage/evidence.go
+			if !reviewer.SafeDiagnostic(body) {
+				return errors.New("unsafe local execution evidence withheld")
+			}
+```
+
+```288:301:internal/reviewer/evidence.go
+	if decoder.Decode(&parsed) == nil {
+		changed := redactJSONValue(&parsed, secrets)
+		if changed {
+			safe, err := json.Marshal(parsed)
+			if err == nil {
+				return append(safe, '\n'), true
+			}
+		}
+	}
+	return redactEvidenceText(raw, secrets)
+```
+
+`redactJSONValue` leaves `"access_token":"[REDACTED]"` alone (`value != "[REDACTED]"`). `redactEvidence` therefore falls through to `redactEvidenceText`, and this pattern matches the redacted field:
+
+```407:407:internal/reviewer/evidence.go
+	regexp.MustCompile(`(?i)["']?(?:access_token|refresh_token|id_token|client_secret)["']?\s*[:=]\s*["']?[^\s,"'}]+`),
+```
+
+`SafeDiagnostic` returns false, the mirror fails, and `runProvider` treats that as a container failure: it deletes `native-output` and then `readStatus` on a successful `status.json`. `success` is not an acceptable *failure* classification, so the attempt is stored as `invalid_output` / “status file contains unrecognized classification”.
+
+Any native JSONL/debug event with those field names (OAuth traces, API payloads) can fail a local review after the CLI succeeded. Hosted tasks skip `MirrorEvidence`, so this is local-docker specific. Treat `[REDACTED]` as already safe, or compare against the in-container index instead of re-running diagnostic regexes as a hard failure.
+
+## Stage timing failures rewrite a committed success into `finalizer_failed`
+
+`telemetry.With` reads ECS metadata and uploads `task.json` before the native review starts. A metadata hiccup aborts the stage as `LaunchFailed` (“timing identity could not be created”) without running the reviewer:
+
+```37:46:internal/cloudstage/review.go
+	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
+	if err != nil {
+		return uncommittedReview(req, host, reviewer.LaunchFailed, "timing identity could not be created")
+	}
+	defer func() {
+		retErr = errors.Join(retErr, trace.Finish())
+		if retErr != nil {
+			outcome.Status = StatusFinalizerFailed
+		}
+	}()
+```
+
+After `commitReview` has already uploaded a successful attempt, `trace.Finish()` still records a final event under the same mutex/S3 path. If that put fails, the named return is flipped to `finalizer_failed`. Step Functions then sees a failed branch, even though immutable provider artifacts are already in S3; a retry cannot overwrite them and the successful native output is never normalized.
+
+The same `errors.Join` + status overwrite is in `cloudstage/normalize.go`, `prepare.go`, and `finalize.go`. Timing is auxiliary. Keep `StatusRecorded` when the stage artifacts committed, and retain timing errors separately (as the status reporter already does when `With` fails).
+
+## Evidence capture holds the mutex across S3 uploads and can stall the native process
+
+`evidenceStream.Write` holds `c.mu` for the whole write. A 64KiB flush calls `put` → `write`, which does `PutImmutable` with a 10s timeout while still holding that lock. The 5s commit ticker does the same.
+
+On hosted review/normalize, `EvidenceConfig.Store` is the task’s S3 client, and child stdout/stderr go through `io.MultiWriter` into this stream. A slow or throttled put blocks the native CLI’s stdout. Verbose stream-json (Claude `--verbose` / `--include-partial-messages`, Grok streaming-json) makes this easy to hit and can turn into the timeout/misclassification path above.
+
+Flush/upload outside the lock (or onto a bounded queue). Keep the lock for sequence numbers and gap state only.
+
+## `review` does not write `status.json` when evidence setup fails
+
+```289:294:cmd/reviewer/main.go
+	cfg := reviewer.Config{}
+	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, Operation: "review"})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+```
+
+`runNormalize` computes `statusPath` first and always calls `writeStatus`. The host recovers classification from `status.json`; without it, a credential-registry read failure looks like a generic container crash. Align `runReview` with `runNormalize`.
+
+## Grok and Antigravity still collapse empty stdout into “missing terminal”
+
+Claude now distinguishes empty output from a stream with no `type=result`. Grok always reports “native terminal event missing” when `final == nil`, including for empty stdout. Antigravity’s `results == 0` path is the same. Empty vs missing-terminal is the useful split when looking at execution evidence.
+
+---
+
+The grouping host checks (exact byte coverage, disjoint IDs, original representative text, conservative location correction) match the architecture, and v5/v1 history decode looks right. I would not merge until timeout classification and the local `SafeDiagnostic` false positive are fixed; those can fail or misreport successful native runs.

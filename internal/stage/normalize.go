@@ -310,9 +310,6 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	manifest := req.Manifest
 	runErr := req.RunErr
 	class := reviewer.Classify(runErr)
-	if req.Inspected != nil && req.Inspected.SHA256 != "" {
-		manifest.RawModelOutputSHA256 = req.Inspected.SHA256
-	}
 	attempt := NormalizationResult{AttemptID: work.NormalizationAttemptID}
 	if req.DraftRaw != nil && req.DraftRaw.SHA256 != "" {
 		manifest.RawModelOutputSHA256 = req.DraftRaw.SHA256
@@ -380,6 +377,7 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 	manifest.CompletedAt = completed.Format(time.RFC3339)
 	manifest.ElapsedMS = elapsedMS(req.Started, completed)
 	manifest.Classification = string(class)
+	manifest.Failure = reviewer.FailureMessage(runErr)
 	manifest.Outcome = outcomeOf(class)
 	raw, err := EncodeNormalization(manifest)
 	if err != nil {

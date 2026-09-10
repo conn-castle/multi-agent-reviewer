@@ -21,21 +21,22 @@ import (
 
 // Job is one provider container invocation.
 type Job struct {
-	Provider   string
-	Name       string
-	Image      string
-	Auth       string
-	SecretFile string
-	Checkout   string
-	ContextDir string
-	ContextRel string
-	InputDir   string
-	OutputDir  string
-	OutputFile string
-	Base       string
-	Head       string
-	Model      string
-	Reasoning  string
+	ClaudeSetupTokenFile string
+	Provider             string
+	Name                 string
+	Image                string
+	Auth                 string
+	SecretFile           string
+	Checkout             string
+	ContextDir           string
+	ContextRel           string
+	InputDir             string
+	OutputDir            string
+	OutputFile           string
+	Base                 string
+	Head                 string
+	Model                string
+	Reasoning            string
 }
 
 // NormalizeJob is one isolated normalizer container invocation.
@@ -73,6 +74,8 @@ func (e *ExitError) Error() string {
 	return fmt.Sprintf("provider container exited with code %d", e.Code)
 }
 
+func (e *ExitError) AuthoredFailure() {}
+
 func dockerCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = dockerClientEnv()
@@ -107,6 +110,13 @@ func BuildImages(ctx context.Context, repoRoot string, providers []string) error
 
 // Run starts and waits for one provider container.
 func Run(ctx context.Context, job Job) ([]int, error) {
+	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
+		info, err := os.Lstat(job.ClaudeSetupTokenFile)
+		if err != nil || !filepath.IsAbs(job.ClaudeSetupTokenFile) || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || strings.ContainsAny(job.ClaudeSetupTokenFile, ":\n\r") {
+			return nil, reviewerClass(reviewer.AuthenticationRequired, job.Provider, "auth-source", "Claude setup-token file must be a private regular file")
+		}
+		return runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
+	}
 	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
@@ -417,10 +427,14 @@ func hardenedRunPrefix(name string) []string {
 
 // RunArgs is the docker run argument list for one job.
 func RunArgs(job Job) []string {
-	args := append(hardenedRunPrefix(job.Name),
-		"-v", job.Auth+":/auth",
-		"-v", job.Checkout+":/checkout:ro",
-	)
+	args := append(hardenedRunPrefix(job.Name), "-v", job.Checkout+":/checkout:ro")
+	auth := "/auth"
+	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
+		auth = "/runtime"
+		args = append(args, "-v", job.ClaudeSetupTokenFile+":/claude-setup-token:ro", "-e", "MAR_CLAUDE_SETUP_TOKEN_FILE=/claude-setup-token")
+	} else {
+		args = append(args, "-v", job.Auth+":/auth")
+	}
 	contextPath := "/context/" + job.ContextRel
 	if job.InputDir != "" {
 		args = append(args, "-v", job.InputDir+":/input:ro")
@@ -433,7 +447,7 @@ func RunArgs(job Job) []string {
 		args = append(args, "-v", job.SecretFile+":/antigravity-secret:ro")
 	}
 	args = append(args,
-		"-e", "REVIEWER_AUTH_SOURCE=/auth",
+		"-e", "REVIEWER_AUTH_SOURCE="+auth,
 		"-e", "REVIEWER_RUNTIME=/runtime",
 		"-e", "HOME=/runtime/home",
 	)

@@ -202,6 +202,18 @@ func TestGetBytesRejectsOversizedIdentitiesBeforeDownload(t *testing.T) {
 	}
 }
 
+func TestCreateThenRequirePublicationFailureKeepsPublication(t *testing.T) {
+	fx := newFixture(t)
+	pub := &FakePublisher{Login: "publisher", CreateCommit: strings.Repeat("c", 40)}
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
+	if err == nil {
+		t.Fatal("expected publication identity failure")
+	}
+	if result.Publication == nil || !result.Created || pub.Creates != 1 {
+		t.Fatalf("lost posted review: %+v creates=%d err=%v", result, pub.Creates, err)
+	}
+}
+
 func TestFinalizePublishesOnceAndRetryReusesMarker(t *testing.T) {
 	fx := newFixture(t)
 	db := NewMemoryDB()
@@ -214,8 +226,12 @@ func TestFinalizePublishesOnceAndRetryReusesMarker(t *testing.T) {
 			return fail("database", "database transaction could not commit")
 		},
 	}
-	if _, err := Run(context.Background(), fx.request(true), deps); err == nil {
+	first, err := Run(context.Background(), fx.request(true), deps)
+	if err == nil {
 		t.Fatal("expected crash after GitHub create")
+	}
+	if first.Publication == nil || !first.Created {
+		t.Fatal("lost already-committed publication fact")
 	}
 	if pub.Creates != 1 || len(db.Runs) != 0 {
 		t.Fatalf("creates=%d runs=%d", pub.Creates, len(db.Runs))
@@ -323,8 +339,12 @@ func TestFinalizeRejectsMarkerOnDifferentCommitWithoutDuplicate(t *testing.T) {
 	pub := &FakePublisher{Login: "publisher"}
 	pub.AddReview(rendered.Body, "publisher", "COMMENTED", strings.Repeat("c", 40), 42, false)
 	db := NewMemoryDB()
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub}); err == nil {
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub})
+	if err == nil {
 		t.Fatal("marker on a different commit was accepted")
+	}
+	if result.Publication != nil || result.Reused {
+		t.Fatalf("rejected marker reported as published: %+v", result)
 	}
 	if pub.Creates != 0 {
 		t.Fatalf("created a duplicate review: %d", pub.Creates)
@@ -342,8 +362,12 @@ func TestFinalizeRejectsExistingPublicationOnDifferentCommit(t *testing.T) {
 	row.GitHubReviewCommit = strings.Repeat("c", 40)
 	db.Runs[fx.runID] = row
 	pub := &FakePublisher{Login: "publisher"}
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub}); err == nil {
+	result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub})
+	if err == nil {
 		t.Fatal("stored publication against another commit was accepted")
+	}
+	if result.Publication != nil || result.Reused {
+		t.Fatalf("rejected reuse reported as published: %+v", result)
 	}
 	if pub.Creates != 0 {
 		t.Fatalf("creates=%d", pub.Creates)

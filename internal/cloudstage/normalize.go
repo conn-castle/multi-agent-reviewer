@@ -3,7 +3,6 @@ package cloudstage
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -17,6 +16,7 @@ import (
 )
 
 func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
+	defer describeStage("normalize", raw, &outcome, &retErr)
 	host = host.defaults()
 	req, err := DecodeNormalize(raw)
 	if err != nil {
@@ -35,12 +35,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	if err != nil {
 		return uncommittedNormalize(req, host, reviewer.LaunchFailed, "timing identity could not be created")
 	}
-	defer func() {
-		retErr = errors.Join(retErr, trace.Finish())
-		if retErr != nil {
-			outcome.Status = StatusFinalizerFailed
-		}
-	}()
+	defer finishStageTrace(&outcome, &retErr, trace)
 	selected := make([]stage.ProviderAttemptIdentity, 0, len(req.Providers))
 	for _, item := range req.Providers {
 		selected = append(selected, stage.ProviderAttemptIdentity{Provider: item.Provider, AttemptID: item.ProviderAttemptID})

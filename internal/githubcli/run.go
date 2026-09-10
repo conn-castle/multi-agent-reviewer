@@ -3,6 +3,7 @@ package githubcli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,23 +49,29 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 		cmd.Stdin = nil
 	}
 	cmd.WaitDelay = 4 * time.Second
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+	runErr := cmd.Run()
+	if runErr != nil || stdout.overflow {
 		exitCode := -1
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
-		return stdout.buf.Bytes(), &CommandError{
-			Name:     name,
-			ExitCode: exitCode,
-			Stdout:   append([]byte(nil), stdout.buf.Bytes()...),
-			Stderr:   append([]byte(nil), stderr.buf.Bytes()...),
+		cause := runErr
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if cause == nil {
+				cause = ctxErr
+			} else if !errors.Is(cause, ctxErr) {
+				cause = errors.Join(cause, ctxErr)
+			}
 		}
-	}
-	if stdout.overflow {
-		return nil, fmt.Errorf("%s output exceeded the capture limit", name)
+		return stdout.buf.Bytes(), &CommandError{
+			Name:           name,
+			ExitCode:       exitCode,
+			Stdout:         append([]byte(nil), stdout.buf.Bytes()...),
+			Stderr:         append([]byte(nil), stderr.buf.Bytes()...),
+			Cause:          cause,
+			StdoutOverflow: stdout.overflow,
+			StderrOverflow: stderr.overflow,
+		}
 	}
 	return stdout.buf.Bytes(), nil
 }
@@ -126,11 +133,16 @@ func Env() []string {
 // CommandError is a secret-safe subprocess failure. Callers may inspect Stdout
 // and Stderr for HTTP status tokens only.
 type CommandError struct {
-	Name     string
-	ExitCode int
-	Stdout   []byte
-	Stderr   []byte
+	Cause          error
+	StdoutOverflow bool
+	StderrOverflow bool
+	Name           string
+	ExitCode       int
+	Stdout         []byte
+	Stderr         []byte
 }
+
+func (e *CommandError) Unwrap() error { return e.Cause }
 
 func (e *CommandError) Error() string {
 	if e == nil {

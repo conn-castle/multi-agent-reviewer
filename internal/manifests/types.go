@@ -12,6 +12,7 @@ const (
 
 // ProviderAttempt is the provider-attempt completion marker.
 type ProviderAttempt struct {
+	Failure               string                      `json:"failure,omitempty"`
 	ExecutionEvidence     *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
 	SchemaVersion         string                      `json:"schema_version"`
 	RunID                 string                      `json:"run_id"`
@@ -55,6 +56,7 @@ type DiscardedObject struct {
 
 // NormalizationAttempt is the run-scoped normalization-attempt completion marker.
 type NormalizationAttempt struct {
+	Failure                   string              `json:"failure,omitempty"`
 	SchemaVersion             string              `json:"schema_version"`
 	RunID                     string              `json:"run_id"`
 	NormalizationAttemptID    string              `json:"normalization_attempt_id"`

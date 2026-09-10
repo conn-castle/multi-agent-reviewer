@@ -1,0 +1,358 @@
+package reviewpr
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/jackc/pgx/v5"
+)
+
+// Connected hermetic pipeline: actual preparation/git, native adapters and
+// subprocess capture, S3 HTTP handoffs, normalization, GitHub publisher and SQL.
+// The external gh protocol and native executables are controlled fixtures.
+// Adapters run on the host; Docker isolation and vendor behavior are NOT proved.
+func TestHermeticReviewPipeline(t *testing.T) {
+	if os.Getenv("MAR_SERVICE_QUALIFICATION") != "1" {
+		t.Skip("run scripts/qualify.mjs local to enable local services")
+	}
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "MAR_CLAUDE_SETUP_TOKEN_FILE"} {
+		t.Setenv(key, "")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	dsn, endpoint := postgres.URLFromEnv(), os.Getenv("MAR_QUALIFICATION_S3_ENDPOINT")
+	for _, raw := range []string{dsn, endpoint} {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() != "127.0.0.1" {
+			t.Fatal("hermetic services must explicitly use 127.0.0.1")
+		}
+	}
+	client := s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(endpoint), UsePathStyle: true,
+		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}, nil
+		}),
+	})
+	store := &artifacts.S3{Client: client}
+	db, err := postgres.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	corpus := filepath.Join(repoRoot(t), "internal/normalize/testdata")
+	prose, err := os.ReadFile(filepath.Join(corpus, "pr24-grok.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"success", "malformed-provider", "credential-payload", "malformed-normalizer", "github-rejection", "after-publication-crash"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, err := os.MkdirTemp(filepath.Join(repoRoot(t), ".agent-layer/tmp"), "hermetic-review-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("retained evidence: %s", root)
+			setupRepo(t, root, reviewer.Grok)
+			origin := filepath.Join(root, "origin")
+			base := initGit(t, origin)
+			writeHermeticFile(t, filepath.Join(origin, "README"), []byte("changed\n"), 0600)
+			git := func(args ...string) string {
+				out, err := githubcli.Run(ctx, "git", args, githubcli.RunOpts{Dir: origin, Env: []string{
+					"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+					"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.test", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.test",
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			git("add", "README")
+			git("commit", "--no-gpg-sign", "-m", "fixture head")
+			head := git("rev-parse", "HEAD")
+			git("update-ref", "refs/pull/3/head", head)
+			id, err := artifacts.NewID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			bucket := "mar-hermetic-" + id
+			if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
+				t.Fatal(err)
+			}
+			hub := &hermeticGitHub{base: base, head: head, id: time.Now().UnixNano(), reject: scenario == "github-rejection", reviews: []map[string]any{}}
+			publisher := finalize.NewGitHubPublisher(hub.run)
+			body := prose
+			if scenario == "credential-payload" {
+				body = []byte("-----BEGIN PRIVATE KEY-----\nABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n-----END PRIVATE KEY-----")
+			}
+			event, _ := json.Marshal(map[string]any{"type": "text", "data": string(body)})
+			stream := append(event, []byte("\n{\"stopReason\":\"end_turn\"}\n")...)
+			if scenario == "malformed-provider" {
+				stream = []byte("{broken-native-json\n")
+			}
+			streamPath := filepath.Join(root, "grok-stream")
+			writeHermeticFile(t, streamPath, stream, 0600)
+			binary := filepath.Join(root, "grok-fixture")
+			writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nwhile [ \"$#\" -gt 0 ]; do\n if [ \"$1\" = --debug-file ]; then shift; printf '%s\\n' 'fixture native diagnostic' >\"$1\"; fi\n shift\ndone\nexec /bin/cat "+shellFixtureQuote(streamPath)+"\n"), 0700)
+			env := Env{Store: store, Region: "us-east-1", Database: db, Publisher: publisher, Printer: func(string) {},
+				GitHubAuth:  func(ctx context.Context) error { _, err := publisher.Identity(ctx); return err },
+				BuildImages: func(context.Context, string, []string) error { return nil },
+				Prepare: func(ctx context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+					return prepare.Prepare(ctx, req, prepare.Deps{Run: hub.run, RemoteURL: func(string, string) string { return origin }})
+				},
+				RunContainer: func(ctx context.Context, job containerrun.Job) ([]int, error) {
+					cfg := reviewer.Config{Binary: binary, AuthSource: job.Auth, Runtime: filepath.Join(job.OutputDir, "runtime")}
+					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: job.Provider, Model: job.Model, Reasoning: job.Reasoning, Operation: "review"}); err != nil {
+						return nil, err
+					}
+					return nil, (reviewer.GrokReviewer{Config: cfg}).Review(ctx, reviewer.ReviewRequest{CheckoutPath: job.Checkout, ContextPath: filepath.Join(job.InputDir, "context/README.md"), BaseCommit: job.Base, HeadCommit: job.Head, OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
+				},
+				RunNormalize: func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+					response, err := os.ReadFile(filepath.Join(corpus, "pr24-"+job.Operation+".json"))
+					if err != nil {
+						return nil, err
+					}
+					if scenario == "malformed-normalizer" {
+						response = []byte(`{"segments":`)
+					}
+					responsePath := filepath.Join(job.OutputDir, "fixture-response")
+					writeHermeticFile(t, responsePath, response, 0600)
+					binary := filepath.Join(job.OutputDir, "codex-fixture")
+					writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nwhile [ \"$#\" -gt 0 ]; do\n if [ \"$1\" = --output-last-message ]; then shift; dest=$1; fi\n shift\ndone\n/bin/cat >/dev/null\n/bin/cp "+shellFixtureQuote(responsePath)+" \"$dest\"\nprintf '%s\\n' '{\"type\":\"turn.completed\"}'\n"), 0700)
+					cfg := reviewer.Config{Binary: binary, AuthSource: job.Auth, Runtime: filepath.Join(job.OutputDir, "runtime")}
+					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: reviewer.Codex, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation}); err != nil {
+						return nil, err
+					}
+					return nil, normalize.NewCodex(cfg).Normalize(ctx, normalize.Request{Operation: normalize.Operation(job.Operation), InputPath: filepath.Join(job.InputDir, job.InputFile), SchemaPath: filepath.Join(job.SchemaDir, job.SchemaFile), OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
+				},
+			}
+			if scenario == "after-publication-crash" {
+				env.AfterGitHub = func() error { return errors.New("injected process loss after GitHub accepted review") }
+			}
+			result, runErr := Run(ctx, Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: bucket, Providers: []string{reviewer.Grok}, Timeout: time.Minute}, env)
+			if result.Prepared.HeadCommit != head || result.Prepared.MergeBase != base {
+				t.Fatalf("incorrect pinned checkout: %v", runErr)
+			}
+			if len(result.Attempts) != 1 {
+				t.Fatalf("missing terminal provider manifest: %v", runErr)
+			}
+			a := result.Attempts[0]
+			if a.Manifest.ExecutionEvidence == nil || !a.Manifest.ExecutionEvidence.Complete {
+				t.Fatalf("missing provider diagnostic evidence: %+v", a.Manifest.ExecutionEvidence)
+			}
+			ref := a.Manifest.ExecutionEvidence
+			indexKey, err := artifacts.RunKey(result.RunID, ref.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var indexBody bytes.Buffer
+			if err := store.GetVerified(ctx, bucket, indexKey, &indexBody, ref.SizeBytes, ref.SHA256); err != nil {
+				t.Fatal(err)
+			}
+			var index reviewer.EvidenceIndex
+			if err := json.Unmarshal(indexBody.Bytes(), &index); err != nil {
+				t.Fatal(err)
+			}
+			if !index.Complete || index.NativeStarted == nil || index.NativeFinished == nil || index.NativeElapsedMS == nil || len(index.Chunks) == 0 {
+				t.Fatal("missing retained timing or native evidence")
+			}
+			for _, chunk := range index.Chunks {
+				var body bytes.Buffer
+				key := strings.TrimSuffix(indexKey, "index.json") + filepath.Base(chunk.Key)
+				if err := store.GetVerified(ctx, bucket, key, &body, int64(chunk.Bytes), chunk.SHA256); err != nil {
+					t.Fatal(err)
+				}
+				if !reviewer.SafeDiagnostic(body.Bytes()) || bytes.Contains(body.Bytes(), []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")) {
+					t.Fatal("unsafe evidence reached S3")
+				}
+			}
+			providerFailed := scenario == "malformed-provider" || scenario == "credential-payload"
+			if providerFailed {
+				want := "invalid_output"
+				if scenario == "credential-payload" {
+					want = "credential_detected"
+				}
+				if a.Manifest.Classification != want || a.Manifest.NativeOutput != nil || result.Finalization == nil || result.Finalization.Outcome != "failed" || hub.posts != 0 {
+					t.Fatalf("unsafe/false-success provider outcome: class=%s failed=%v posts=%d err=%v", a.Manifest.Classification, result.Failed, hub.posts, runErr)
+				}
+			} else {
+				if a.Manifest.Outcome != "success" || a.Manifest.NativeOutput == nil {
+					t.Fatalf("provider failed: %v / %v", runErr, a.Err)
+				}
+				var retained bytes.Buffer
+				obj := a.Manifest.NativeOutput
+				prefix, err := artifacts.AttemptPrefix(result.RunID, a.Provider, a.AttemptID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key := prefix + "/" + obj.Path
+				if err := store.GetVerified(ctx, bucket, key, &retained, obj.SizeBytes, obj.SHA256); err != nil || !bytes.Equal(retained.Bytes(), prose) {
+					t.Fatalf("native prose not retained exactly: %v", err)
+				}
+			}
+			if scenario == "malformed-normalizer" {
+				if result.Finalization == nil || result.Finalization.Outcome != "failed" || result.Normalization == nil || result.Normalization.Manifest.Outcome != "failed" || hub.posts != 0 {
+					t.Fatalf("malformed normalization published or passed: %v", runErr)
+				}
+			}
+			if !providerFailed && scenario != "malformed-normalizer" && (result.Normalization == nil || result.Normalization.Err != nil) {
+				t.Fatalf("unexpected normalization failure: %+v", result.Normalization)
+			}
+			if scenario == "github-rejection" || scenario == "after-publication-crash" {
+				if !result.Failed || result.FinalizerErr == nil {
+					t.Fatal("publication failure was hidden")
+				}
+				hub.reject = false
+			}
+			if !providerFailed && scenario != "malformed-normalizer" {
+				req, err := requestFromRun(bucket, result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Retry from retained artifacts, with a fresh publisher (no identity cache).
+				recovered, err := finalize.Run(ctx, req, finalize.Deps{Store: store, DB: db, Publisher: finalize.NewGitHubPublisher(hub.run)})
+				if err != nil || recovered.Publication == nil {
+					t.Fatalf("publication recovery failed: %v", err)
+				}
+				wantPosts := 1
+				if scenario == "github-rejection" {
+					wantPosts = 2
+				}
+				if hub.posts != wantPosts || len(hub.reviews) != 1 {
+					t.Fatal("retry duplicated or lost the review")
+				}
+				if scenario == "success" && (runErr != nil || result.Failed) {
+					t.Fatalf("success failed: %v", runErr)
+				}
+				// Independent PR24 oracle: six distinct defects, exact wording and attribution,
+				// no duplicated merge bar; every finding is off this README-only diff.
+				if hub.request.CommitID != head || len(hub.request.Comments) != 0 || strings.Count(hub.request.Body, "Grok · grok-4.6 (primary)") != 6 || strings.Contains(hub.request.Body, "## Suggested merge bar") {
+					t.Fatal("publication lost identity, attribution or scope")
+				}
+				for i := 1; i <= 6; i++ {
+					if !strings.Contains(hub.request.Body, fmt.Sprintf("### %d.", i)) {
+						t.Fatalf("lost defect %d", i)
+					}
+				}
+				stored, err := db.ExistingPublication(ctx, result.RunID)
+				if err != nil || stored == nil || stored.ReviewID != hub.id {
+					t.Fatalf("publication history lost: %v", err)
+				}
+			}
+			var count int
+			if err := conn.QueryRow(ctx, "SELECT count(*) FROM stage_attempts WHERE run_id=$1", result.RunID).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			want := 2
+			if providerFailed {
+				want = 1
+			}
+			if count != want {
+				t.Fatalf("terminal history: got %d want %d", count, want)
+			}
+		})
+	}
+}
+
+func writeHermeticFile(t *testing.T, path string, body []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, body, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shellFixtureQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
+}
+
+// Strict external CLI fixture. Unexpected operations fail; none fall through
+// to real gh or a network endpoint. Git commands execute against local objects.
+type hermeticGitHub struct {
+	base, head string
+	id         int64
+	posts      int
+	reject     bool
+	request    finalize.ReviewRequest
+	reviews    []map[string]any
+}
+
+func (h *hermeticGitHub) run(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
+	if name == "git" {
+		opts.Env = append(opts.Env, "GIT_ALLOW_PROTOCOL=file")
+		return githubcli.Run(ctx, name, args, opts)
+	}
+	if name != "gh" {
+		return nil, fmt.Errorf("unexpected executable %s", name)
+	}
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "graphql") {
+		if strings.Contains(joined, "viewer") {
+			return []byte(`{"data":{"viewer":{"login":"qualification-bot"}}}`), nil
+		}
+		if !bytes.Contains(opts.Stdin, []byte("reviewThreads")) && !bytes.Contains(opts.Stdin, []byte("closingIssuesReferences")) {
+			return nil, errors.New("unexpected GraphQL query")
+		}
+		return []byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`), nil
+	}
+	path, _, _ := strings.Cut(args[len(args)-1], "?")
+	encode := func(v any) ([]byte, error) { return json.Marshal(v) }
+	switch path {
+	case "repos/acme/widget":
+		return []byte(`{"id":1,"full_name":"acme/widget","default_branch":"main"}`), nil
+	case "repos/acme/widget/pulls/3":
+		return encode(map[string]any{"number": 3, "commits": 1, "title": "fixture", "body": "", "base": map[string]string{"sha": h.base, "ref": "main"}, "head": map[string]string{"sha": h.head, "ref": "feature"}})
+	case "repos/acme/widget/pulls/3/commits":
+		return encode([][]map[string]string{{{"sha": h.head}}})
+	case "repos/acme/widget/pulls/3/reviews":
+		if !slices.Contains(args, "POST") {
+			return encode([][]map[string]any{h.reviews})
+		}
+		h.posts++
+		if h.reject {
+			return nil, &githubcli.CommandError{Name: "gh", Stderr: []byte(`HTTP 422 {"message":"Validation Failed","errors":[{"resource":"PullRequestReviewComment","field":"line","code":"invalid"}]}`)}
+		}
+		if err := json.Unmarshal(opts.Stdin, &h.request); err != nil {
+			return nil, err
+		}
+		if h.request.CommitID != h.head || h.request.Body == "" {
+			return nil, errors.New("invalid submitted review")
+		}
+		review := map[string]any{"id": h.id, "html_url": fmt.Sprintf("https://github.com/acme/widget/pull/3#pullrequestreview-%d", h.id), "commit_id": h.head, "user": map[string]string{"login": "qualification-bot"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-09-09T00:00:00Z", "body": h.request.Body}
+		h.reviews = append(h.reviews, review)
+		return encode(review)
+	case "repos/acme/widget/pulls/3/comments", "repos/acme/widget/issues/3/comments", "repos/acme/widget/issues/3/timeline":
+		return []byte(`[[]]`), nil
+	case "repos/acme/widget/branches/main/protection", "repos/acme/widget/rulesets":
+		return nil, &githubcli.CommandError{Name: "gh", Stderr: []byte("HTTP 404")}
+	case "repos/acme/widget/commits/" + h.head + "/check-runs":
+		return []byte(`[{"total_count":0,"check_runs":[]}]`), nil
+	case "repos/acme/widget/commits/" + h.head + "/status":
+		return []byte(`{"state":"success","statuses":[]}`), nil
+	case "repos/acme/widget/commits/" + h.head + "/statuses":
+		return []byte(`[[]]`), nil
+	default:
+		return nil, fmt.Errorf("unexpected GitHub request %s", path)
+	}
+}
