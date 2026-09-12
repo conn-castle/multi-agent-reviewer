@@ -144,6 +144,44 @@ test('orchestration manifest verifies launch evidence without inventing native e
   assert.ok(!report.gaps.some(g=>g.reason==='referenced evidence index missing'));
 });
 
+test('legacy orchestration-labelled manifests still require execution evidence',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
+    schema_version:'provider-attempt-manifest.v2',
+    provider:'grok',
+    provider_attempt_id:'abcdefghijklmnop',
+    recorded_by:'orchestration',
+    launch_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/launch/0.json',size_bytes:2,sha256:'0'.repeat(64)}
+  }));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing'));
+  assert.equal(report.launches.length,0);
+});
+
+test('invalid run-manifest is a gap not a crash',()=>{
+  const {root}=fixture();
+  writeFileSync(join(root,'run-manifest.json'),'{');
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed'}));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.length>0);
+  assert.ok(report.gaps.some(g=>g.reason==='provider attempt run identity invalid' || g.reason==='evidence missing or invalid' || g.reason==='No verified preparation snapshot in downloaded evidence'));
+});
+
+test('undefined run identities do not satisfy provider completion matching',()=>{
+  const {root}=fixture();
+  writeFileSync(join(root,'run-manifest.json'),JSON.stringify({head_commit:'a'.repeat(40)}));
+  const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';
+  mkdirSync(join(root,'providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures'),{recursive:true});
+  writeFileSync(join(root,rel),JSON.stringify({schema_version:'provider-reconciliation-failure.v1',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed'}));
+  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed'}));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='provider completion missing after reconciliation failure') || report.gaps.some(g=>g.reason==='reconciliation failure evidence identity invalid'));
+});
+
 test('orchestration manifest rejects launch evidence linked to another run',()=>{
   const {root}=fixture();
   const attempt=join(root,'providers/antigravity/review/abcdefghijklmnop');

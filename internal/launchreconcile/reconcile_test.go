@@ -177,6 +177,7 @@ func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.
 		}
 	}
 	delete(store.objects, key)
+	event.Error, event.Cause = "States.Timeout", ""
 	if _, err := (Reconciler{Store: store}).Handle(context.Background(), event); err == nil || len(store.objects) != 1 {
 		t.Fatalf("non-task failure synthesized an absent outcome: %v", err)
 	}
@@ -480,6 +481,71 @@ func TestReconcileRecordsAmazonECSUnknownFailuresWithoutTaskProof(t *testing.T) 
 	recorded, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
 	if err != nil || recorded.Status != "recorded" || recorded.ManifestSHA256 == "" {
 		t.Fatalf("exhausted failures were not committed: %+v %v", recorded, err)
+	}
+}
+
+func TestReconcileRetriesCapacityFailureWhenMixedWithDeterministicPullMiss(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "AmazonECS.Unknown"
+	event.Cause = `{"Failures":[{"reason":"CannotPullContainerError: image manifest unavailable"},{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{notFound: true}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("capacity failure after a not-found pull miss was not retried: %+v %v", got, err)
+	}
+}
+
+func TestReconcileRejectsFailuresPayloadUnderStatesTaskFailed(t *testing.T) {
+	store, event := fixture(t)
+	event.Cause = `{"Failures":[{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil {
+		t.Fatal("States.TaskFailed failures payload was accepted")
+	}
+	if len(store.objects) != 1 {
+		t.Fatalf("invalid TaskFailed cause wrote %d objects", len(store.objects)-1)
+	}
+}
+
+func TestReconcileRecordsAmazonECSExceptionFailuresWithoutTreatingThemAsBareAPIErrors(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "ECS.AmazonECSException"
+	event.Cause = `{"Failures":[{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" || got.EvidencePath == "" {
+		t.Fatalf("AmazonECSException failures were treated as a bare API error: %+v %v", got, err)
+	}
+}
+
+func TestReconcileAcceptsBothECSFailureJSONCasings(t *testing.T) {
+	for _, cause := range []string{
+		`{"failures":[{"arn":"arn:aws:ecs:us-east-1:123456789012:cluster/cluster","reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`,
+		`{"Failures":[{"Arn":"arn:aws:ecs:us-east-1:123456789012:cluster/cluster","Reason":"RESOURCE:MEMORY","Detail":"no capacity"}]}`,
+	} {
+		store, event := fixture(t)
+		event.Error = "AmazonECS.Unknown"
+		event.Cause = cause
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" {
+			t.Fatalf("failure casing was rejected: %+v %v cause=%s", got, err, cause)
+		}
+		raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+		if !strings.Contains(string(raw), `"reason": "RESOURCE:MEMORY"`) || strings.Contains(string(raw), `"task"`) {
+			t.Fatalf("retained failures were not canonical: %s", raw)
+		}
+	}
+}
+
+func TestReconcileRetriesAPILaunchErrorsWithoutInventingOutcome(t *testing.T) {
+	for _, name := range []string{"ECS.ServerException", "ECS.AmazonECSException"} {
+		store, event := fixture(t)
+		event.Error, event.Cause = name, "An error occurred (ServerException) when calling the RunTask operation"
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" || got.EvidencePath != "" || got.ManifestSHA256 != "" || len(store.objects) != 1 {
+			t.Fatalf("%s did not retry without evidence: %+v %v objects=%d", name, got, err, len(store.objects))
+		}
+		event.LaunchAttempt = maxLaunchTry
+		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || len(store.objects) != 1 {
+			t.Fatalf("exhausted %s synthesized an absent outcome: %v objects=%d", name, err, len(store.objects))
+		}
 	}
 }
 

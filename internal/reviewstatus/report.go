@@ -438,7 +438,7 @@ func stageName(name string) string {
 	}
 	for _, provider := range []string{"Codex", "Claude", "Grok", "Antigravity"} {
 		for _, suffix := range []string{"Review1", "Review2", "Review3", "Review"} {
-			if strings.HasSuffix(name, provider+suffix) {
+			if strings.HasSuffix(name, provider+suffix) || strings.HasSuffix(name, provider+"LaunchFixture"+suffix) {
 				return strings.ToLower(provider)
 			}
 		}

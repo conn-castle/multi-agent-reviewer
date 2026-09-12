@@ -310,6 +310,9 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 	// orchestration outcome for an absent completion marker.
 	cause, failures, err := authoritativeCause(event)
 	if err != nil {
+		if retryableLaunchAPIError(event.Error) && event.LaunchAttempt < maxLaunchTry {
+			return Result{Status: "retry", LaunchAttempt: event.LaunchAttempt + 1}, nil
+		}
 		return Result{}, failure("launch_evidence", "invalid_launch_cause", err)
 	}
 	now := r.now()
@@ -535,15 +538,22 @@ func launchErrorName(name string) bool {
 	}
 }
 
+// retryableLaunchAPIError is an ECS RunTask API failure that never yields
+// TaskFailedToStart or Failures proof. Remaining outer launches may retry it
+// without inventing a launch_failed outcome.
+func retryableLaunchAPIError(name string) bool {
+	return name == "ECS.ServerException" || name == "ECS.AmazonECSException"
+}
+
 func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
 	if !launchErrorName(e.Error) || len(e.Cause) == 0 || len(e.Cause) > maxCauseBytes {
 		return taskCause{}, nil, fmt.Errorf("terminal task failure evidence is invalid")
 	}
 	raw := []byte(e.Cause)
-	if failures, ok, err := parseECSFailures(raw); err != nil {
-		return taskCause{}, nil, err
-	} else if ok {
-		return taskCause{}, failures, nil
+	if e.Error != "States.TaskFailed" {
+		if failures, ok := parseECSFailures(raw); ok {
+			return taskCause{}, failures, nil
+		}
 	}
 	var cause taskCause
 	if err := json.Unmarshal(raw, &cause); err != nil {
@@ -563,36 +573,45 @@ func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
 	return cause, nil, nil
 }
 
-func parseECSFailures(raw []byte) ([]ecsFailure, bool, error) {
-	var wrapped struct {
-		Failures []ecsFailure `json:"Failures"`
-	}
-	if err := json.Unmarshal(raw, &wrapped); err == nil && len(wrapped.Failures) > 0 {
-		if err := validateFailures(wrapped.Failures); err != nil {
-			return nil, false, err
+func parseECSFailures(raw []byte) ([]ecsFailure, bool) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		for _, key := range []string{"Failures", "failures"} {
+			if item, ok := obj[key]; ok {
+				return decodeFailureList(item)
+			}
 		}
-		return wrapped.Failures, true, nil
 	}
-	var listed []ecsFailure
-	if err := json.Unmarshal(raw, &listed); err == nil && len(listed) > 0 {
-		if err := validateFailures(listed); err != nil {
-			return nil, false, err
-		}
-		return listed, true, nil
-	}
-	return nil, false, nil
+	return decodeFailureList(raw)
 }
 
-func validateFailures(failures []ecsFailure) error {
-	if len(failures) > 16 {
-		return fmt.Errorf("terminal task cause is malformed")
+func decodeFailureList(raw []byte) ([]ecsFailure, bool) {
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil || len(items) == 0 || len(items) > 16 {
+		return nil, false
 	}
-	for _, item := range failures {
-		if item.Reason == "" || !safe(item.Reason, 2048) || item.ARN != "" && !safe(item.ARN, 2048) || item.Detail != "" && !safe(item.Detail, 2048) {
-			return fmt.Errorf("terminal task cause is malformed")
+	out := make([]ecsFailure, 0, len(items))
+	for _, item := range items {
+		failure := ecsFailure{
+			ARN:    stringField(item, "arn", "Arn", "ARN"),
+			Reason: stringField(item, "reason", "Reason"),
+			Detail: stringField(item, "detail", "Detail"),
+		}
+		if failure.Reason == "" || !safe(failure.Reason, 2048) || failure.ARN != "" && !safe(failure.ARN, 2048) || failure.Detail != "" && !safe(failure.Detail, 2048) {
+			return nil, false
+		}
+		out = append(out, failure)
+	}
+	return out, true
+}
+
+func stringField(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := m[key].(string); ok {
+			return value
 		}
 	}
-	return nil
+	return ""
 }
 
 func causeReviewRequest(cause taskCause) (causeRequest, error) {
@@ -693,7 +712,7 @@ func retryDecision(cause taskCause, failures []ecsFailure, probe ecrProbe) (bool
 		for _, item := range failures {
 			if strings.HasPrefix(item.Reason, "RESOURCE:") || strings.Contains(item.Reason, "CannotPullContainerError") || strings.Contains(item.Detail, "CannotPullContainerError") {
 				if probe.Status == "not_found" && !strings.HasPrefix(item.Reason, "RESOURCE:") {
-					break
+					continue
 				}
 				return true, "pre-start placement or image pull failed and current image state does not prove deterministic absence"
 			}
