@@ -235,6 +235,22 @@ func TestNewExecutionInputFixtureOutcomes(t *testing.T) {
 	}
 }
 
+func TestLaunchFailedFixtureIsExplicitAndControlled(t *testing.T) {
+	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Fixture: true, Providers: []string{reviewer.Codex, reviewer.Antigravity}, LaunchFailedProvider: reviewer.Antigravity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.Providers[0].ProductOutcome != "success" || input.Providers[1].ProductOutcome != "launch_failed" {
+		t.Fatalf("unexpected fixture outcomes: %+v", input.Providers)
+	}
+	if _, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Fixture: true, Providers: []string{reviewer.Codex}, LaunchFailedProvider: reviewer.Antigravity}); err == nil {
+		t.Fatal("unselected launch-failed provider was accepted")
+	}
+	if _, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Fixture: true, Providers: []string{reviewer.Grok}, LaunchFailedProvider: reviewer.Grok, ExpectFinalizerFailure: true}); err == nil {
+		t.Fatal("conflicting failure fixtures were accepted")
+	}
+}
+
 func TestWaitResultProvedFinalizerFailure(t *testing.T) {
 	ok := WaitResult{Status: string(types.ExecutionStatusFailed), Error: "finalizer_failed"}
 	if !ok.ProvedFinalizerFailure() {

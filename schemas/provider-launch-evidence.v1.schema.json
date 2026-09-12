@@ -1,0 +1,378 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/provider-launch-evidence.v1.schema.json",
+  "title": "provider-launch-evidence.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "recorded_at",
+    "run_id",
+    "provider",
+    "provider_attempt_id",
+    "launch_attempt",
+    "execution_arn",
+    "error",
+    "original_request_id",
+    "expected_cluster",
+    "expected_task_definition",
+    "expected_execution_role",
+    "expected_image",
+    "ecr_probe",
+    "retryable",
+    "retry_reason"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "provider-launch-evidence.v1"
+    },
+    "recorded_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "provider": {
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "grok"
+      ]
+    },
+    "provider_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "launch_attempt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
+    },
+    "execution_arn": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "error": {
+      "enum": [
+        "States.TaskFailed",
+        "AmazonECS.Unknown",
+        "ECS.AmazonECSException"
+      ]
+    },
+    "original_request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "expected_cluster": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "expected_task_definition": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "expected_execution_role": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "expected_image": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_arn",
+        "task_definition_arn",
+        "cluster_arn",
+        "created_at",
+        "started_at",
+        "stopped_at",
+        "stop_code",
+        "stopped_reason",
+        "container_image",
+        "container_last_status",
+        "container_started_at",
+        "container_exit_code",
+        "container_reason"
+      ],
+      "properties": {
+        "task_arn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "task_definition_arn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "cluster_arn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "availability_zone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "launch_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "platform_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "pull_started_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "pull_stopped_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "execution_stopped_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "started_at": {
+          "const": "unavailable"
+        },
+        "stopping_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "stopped_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "stop_code": {
+          "const": "TaskFailedToStart"
+        },
+        "stopped_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "container_arn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "container_image": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "container_image_digest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "container_last_status": {
+          "enum": [
+            "STOPPED",
+            "PENDING"
+          ]
+        },
+        "container_started_at": {
+          "const": "unavailable"
+        },
+        "container_exit_code": {
+          "type": "null"
+        },
+        "container_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      }
+    },
+    "failures": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "arn": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          }
+        }
+      }
+    },
+    "ecr_probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "identity",
+        "latency_ms",
+        "status",
+        "request_id"
+      ],
+      "properties": {
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "latency_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "enum": [
+            "found",
+            "not_found",
+            "error"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "error_code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "http_status": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "found"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "digest"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "error"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "error_code"
+            ]
+          }
+        }
+      ]
+    },
+    "retryable": {
+      "type": "boolean"
+    },
+    "retry_reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    }
+  },
+  "allOf": [
+    {
+      "oneOf": [
+        {
+          "required": [
+            "task"
+          ],
+          "not": {
+            "required": [
+              "failures"
+            ]
+          }
+        },
+        {
+          "required": [
+            "failures"
+          ],
+          "not": {
+            "required": [
+              "task"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "States.TaskFailed"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "then": {
+        "required": [
+          "task"
+        ]
+      }
+    }
+  ]
+}

@@ -20,12 +20,19 @@ incomplete capture, not an empty successful run. Verify every referenced chunk's
 size/hash when reading; a completed local index alone does not prove its S3
 mirror finished.
 
-New provider-attempt v2 manifests bind the evidence index with its run-relative
-path, size/hash (when committed), and capture status. Released v1 manifests
-remain readable with evidence unavailable. Normalization v6 binds its call log;
+Current provider-attempt v3 manifests bind the evidence index with its
+run-relative path, size/hash (when committed), and capture status, and they
+record orchestration `launch_failed` attempts with a linked
+`provider-launch-evidence.v1` object. Released v1 and v2 manifests remain
+readable; v1 has evidence unavailable. Normalization v6 binds its call log;
 each call in that integrity-linked log binds its own execution index. These
 references distinguish native outcome from capture completeness. A capture
 failure still prevents falsely reporting a fully successful review attempt.
+
+Claude review indexes also retain `requested_review_intensity` separately from
+`requested_reasoning`. The run settings snapshot retains the configured
+`review_intensity`; older snapshots without it use medium. The native invocation
+records `/review <intensity>` and `--effort <reasoning>` independently.
 
 Safe completed records flush at a five-second timer or size threshold. Local
 mirroring adds up to its one-second polling interval. Stdin objects may reach
@@ -67,7 +74,7 @@ records isolate PEM-looking source literals from subsequent unrelated events, wh
 PEM base64 continuations in the same streamed JSON value remain withheld. A terminal
 index write has its own bounded context even after upload-drain cancellation.
 
-Provider v2 and normalization v6 manifests may include a bounded credential-screened
+Provider v2/v3 and normalization v6 manifests may include a bounded credential-screened
 `failure` detail. Older manifests without it remain readable. Native execution and
 host output validation are separate facts: extraction call logs retain queue time
 (including a measured 0ms) and validation failures separately from native call
@@ -129,8 +136,8 @@ node scripts/review-diagnostics.mjs .agent-layer/tmp/<downloaded-run-directory>
 ```
 
 This read-only report inventories attempts, native outcomes, capture integrity,
-per-call timings and trusted stage/task timings without printing native text or
-prompts. It verifies referenced artifact sizes/hashes and reports missing indexes,
+pre-start launch failures and ECR probe metadata, per-call timings and trusted
+stage/task timings without printing native text or prompts. It verifies referenced artifact sizes/hashes and reports missing indexes,
 unrecognized terminal indexes, missing or incomplete `execution_evidence` indexes
 (including a declared capture gap when the terminal index was unavailable),
 corrupt chunks and refused symlinks. Traversal stops after 128 directory levels
@@ -147,6 +154,24 @@ committed work from later diagnostic failure. When S3 is unavailable, those boun
 CloudWatch messages remain the fallback; the offline report cannot recover missing
 CloudWatch logs or bytes never flushed. Use the recorded run/task identity to find
 the fallback, not another paid review.
+
+Pre-start launch evidence is stored separately under the provider attempt's
+`evidence/launch/<attempt>.json` path. It retains only canonical run/provider,
+execution/task/task-definition/cluster/image identities, allowlisted lifecycle
+and stop fields, and bounded `DescribeImages` status, latency, digest, request ID
+or error metadata. It never retains task overrides, environment, registry
+tokens, image manifests, signed layer URLs, or arbitrary SDK payloads. A later
+successful ECR probe describes only probe time and does not prove the original
+pull succeeded.
+
+The language-neutral contracts are
+[`provider-launch-evidence.v1`](../schemas/provider-launch-evidence.v1.schema.json)
+and [`provider-reconciliation-failure.v1`](../schemas/provider-reconciliation-failure.v1.schema.json).
+Reconciliation errors are structured-logged and, when storage permits, retained at
+`evidence/reconciliation-failures/<attempt>-<correlation-id>.json`. The offline
+report exposes their phase, code and safe service/request metadata. An error with
+no subsequent completion manifest is an explicit gap; a recovered invocation stays
+visible without falsely reporting its provider completion as missing.
 
 Checks show workflow admission time and link other PR commits/Checks. Admitted runs
 finish and attempt otherwise-valid publication against their original head even

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { inspectRun } from './review-diagnostics.mjs';
@@ -14,12 +14,59 @@ function fixture() {
   return {root,dir};
 }
 
+test('retained reconciliation failures surface correlation and missing completion without private text',()=>{
+  const {root,dir}=fixture();
+  const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';
+  mkdirSync(join(root,'providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures'),{recursive:true});
+  const record={schema_version:'provider-reconciliation-failure.v1',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed',service:{service:'S3',operation:'PutObject',code:'AccessDenied',http_status:403,request_id:'s3-request',transport:'service',message:'private SDK text'},cause:'private Cause',Environment:{secret:'private token'}};
+  writeFileSync(join(root,rel),JSON.stringify(record));
+  let report=inspectRun(root);
+  assert.equal(report.reconciliations.length,1);
+  assert.equal(report.reconciliations[0].request,'s3-request');
+  assert.equal(report.reconciliations[0].correlation,'request-123');
+  assert.equal(report.reconciliations[0].service_code,'AccessDenied');
+  assert.equal(report.reconciliations[0].workflow_error,'ECS.AccessDeniedException');
+  assert.ok(report.gaps.some(g=>g.reason==='provider completion missing after reconciliation failure'));
+  assert.ok(!JSON.stringify(report).includes('private'));
+  // A later committed outcome preserves the diagnostic history without
+  // incorrectly labelling the recovered invocation as missing completion.
+  const index=Buffer.from(JSON.stringify({version:'execution-evidence.v1',complete:true,chunks:[]}));
+  writeFileSync(join(dir,'index.json'),index);
+  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed',execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:index.length,sha256:createHash('sha256').update(index).digest('hex')}}));
+  report=inspectRun(root);
+  assert.equal(report.reconciliations.length,1);
+  assert.equal(report.gaps.length,0);
+  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',run_id:'ponmlkjihgfedcba',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed',execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:index.length,sha256:createHash('sha256').update(index).digest('hex')}}));
+  report=inspectRun(root);
+  assert.equal(report.reconciliations.length,1);
+  assert.ok(report.gaps.some(g=>g.reason==='provider attempt run identity invalid'));
+  assert.ok(report.gaps.some(g=>g.reason==='provider completion missing after reconciliation failure'));
+  record.run_id='ponmlkjihgfedcba';
+  writeFileSync(join(root,rel),JSON.stringify(record));
+  report=inspectRun(root);
+  assert.equal(report.reconciliations.length,0);
+  assert.ok(report.gaps.some(g=>g.reason==='reconciliation failure evidence identity invalid'));
+});
+
+test('launch attempt bounds stay synchronized across artifact layers',()=>{
+  const launch=JSON.parse(readFileSync('schemas/provider-launch-evidence.v1.schema.json','utf8'));
+  const failure=JSON.parse(readFileSync('schemas/provider-reconciliation-failure.v1.schema.json','utf8'));
+  assert.equal(launch.properties.launch_attempt.maximum,2);
+  assert.equal(launch.properties.launch_attempt.minimum,0);
+  assert.equal(failure.properties.launch_attempt.maximum,2);
+  assert.equal(failure.properties.launch_attempt.minimum,0);
+  assert.equal(failure.properties.path.pattern.includes('[0-2]'),true);
+});
+
 test('reports verified capture without printing native content',()=>{
   const {root,dir}=fixture(), body=Buffer.from('private native text, not report content\n');
   writeFileSync(join(dir,'000001-stdout'),body);
-  writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',complete:true,native_outcome:'success',exit_code:0,chunks:[{key:'native/000001-stdout',bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}]}));
+  writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',requested_model:'opus',requested_reasoning:'high',requested_review_intensity:'low',complete:true,native_outcome:'success',exit_code:0,chunks:[{key:'native/000001-stdout',bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}]}));
   const report=inspectRun(root);
   assert.equal(report.captures[0].integrity,'verified');
+  assert.equal(report.captures[0].requested_model,'opus');
+  assert.equal(report.captures[0].requested_reasoning,'high');
+  assert.equal(report.captures[0].requested_review_intensity,'low');
   assert.equal(report.gaps.length,0);
   assert.ok(!JSON.stringify(report).includes('private native text'));
 });
@@ -78,6 +125,73 @@ test('provider manifest without execution_evidence is a declared gap',()=>{
   }));
   const report=inspectRun(root);
   assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing'));
+});
+
+test('orchestration manifest verifies launch evidence without inventing native evidence',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/antigravity/review/abcdefghijklmnop');
+  const evidence=join(attempt,'evidence/launch');
+  mkdirSync(evidence,{recursive:true});
+  const body=Buffer.from(JSON.stringify({schema_version:'provider-launch-evidence.v1',run_id:'abcdefghijklmnop',provider:'antigravity',provider_attempt_id:'abcdefghijklmnop',launch_attempt:2,recorded_at:'2026-09-12T04:00:00Z',error:'States.TaskFailed',expected_image:'repo@sha256:'+('a'.repeat(64)),task:{task_arn:'arn:task',stop_code:'TaskFailedToStart',stopped_at:'2026-09-12T03:46:42Z'},ecr_probe:{status:'found',request_id:'request-1',latency_ms:3}}));
+  writeFileSync(join(evidence,'2.json'),body);
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
+    schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider:'antigravity',provider_attempt_id:'abcdefghijklmnop',recorded_by:'orchestration',
+    launch_evidence:{path:'providers/antigravity/review/abcdefghijklmnop/evidence/launch/2.json',size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}
+  }));
+  const report=inspectRun(root);
+  assert.equal(report.launches.length,1);
+  assert.equal(report.launches[0].stop_code,'TaskFailedToStart');
+  assert.ok(!report.gaps.some(g=>g.reason==='referenced evidence index missing'));
+});
+
+test('legacy orchestration-labelled manifests still require execution evidence',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({
+    schema_version:'provider-attempt-manifest.v2',
+    provider:'grok',
+    provider_attempt_id:'abcdefghijklmnop',
+    recorded_by:'orchestration',
+    launch_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/launch/0.json',size_bytes:2,sha256:'0'.repeat(64)}
+  }));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='referenced evidence index missing'));
+  assert.equal(report.launches.length,0);
+});
+
+test('invalid run-manifest is a gap not a crash',()=>{
+  const {root}=fixture();
+  writeFileSync(join(root,'run-manifest.json'),'{');
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed'}));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.length>0);
+  assert.ok(report.gaps.some(g=>g.reason==='provider attempt run identity invalid' || g.reason==='evidence missing or invalid' || g.reason==='No verified preparation snapshot in downloaded evidence'));
+});
+
+test('undefined run identities do not satisfy provider completion matching',()=>{
+  const {root}=fixture();
+  writeFileSync(join(root,'run-manifest.json'),JSON.stringify({head_commit:'a'.repeat(40)}));
+  const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';
+  mkdirSync(join(root,'providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures'),{recursive:true});
+  writeFileSync(join(root,rel),JSON.stringify({schema_version:'provider-reconciliation-failure.v1',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed'}));
+  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed'}));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='provider completion missing after reconciliation failure') || report.gaps.some(g=>g.reason==='reconciliation failure evidence identity invalid'));
+});
+
+test('orchestration manifest rejects launch evidence linked to another run',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/antigravity/review/abcdefghijklmnop');
+  const evidence=join(attempt,'evidence/launch');
+  mkdirSync(evidence,{recursive:true});
+  const body=Buffer.from(JSON.stringify({schema_version:'provider-launch-evidence.v1',run_id:'wrongrunidentity0',provider:'antigravity',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0}));
+  writeFileSync(join(evidence,'0.json'),body);
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider:'antigravity',provider_attempt_id:'abcdefghijklmnop',recorded_by:'orchestration',launch_evidence:{path:'providers/antigravity/review/abcdefghijklmnop/evidence/launch/0.json',size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}}));
+  const report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='referenced launch evidence missing'));
 });
 
 test('incomplete execution_evidence without an index is a declared gap',()=>{

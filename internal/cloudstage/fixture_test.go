@@ -12,7 +12,18 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
+
+func TestFixtureReviewRejectsLaunchFailedProductOutcome(t *testing.T) {
+	out, err := Review(context.Background(), []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","fixture":true,"product_outcome":"launch_failed"}`), Host{})
+	if err == nil || out.Classification == string(reviewer.Success) {
+		t.Fatalf("launch_failed fixture was treated as container success: %+v %v", out, err)
+	}
+	if !strings.Contains(err.Error(), "must not reach the review container") {
+		t.Fatalf("wrong rejection: %v", err)
+	}
+}
 
 func TestFixtureCanonicalReviewUsesCurrentSchema(t *testing.T) {
 	got, err := fixtureCanonicalReview()

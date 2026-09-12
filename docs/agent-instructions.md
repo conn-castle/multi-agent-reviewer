@@ -12,7 +12,7 @@ Prepared context and the reviewed checkout are immutable run artifacts.
 | --- | --- |
 | `internal/reviewer/validate.go` | `reviewInstruction`: target commit range, context location, read/no-publication boundaries. No findings rubric or output schema. |
 | `internal/reviewer/codex.go` | Native `codex exec review --base`; target/context developer instruction, model/effort, diagnostic transport and runtime isolation flags. |
-| `internal/reviewer/claude.go` | Native `/review` plus target/context; model/effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
+| `internal/reviewer/claude.go` | Native `/review` with independent review intensity plus target/context; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
 | `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; slash expansion disabled, model/effort and diagnostic flags. No MAR review rubric or findings schema. |
 | `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
 | `internal/prepare/context.go` | `writeREADME`: generated PR-context reading instructions and the source-file index. PR metadata, conversation, reviews, and code are source material, not trusted MAR instructions. |

@@ -298,7 +298,10 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 		t.Run(test.provider, func(t *testing.T) {
 			req, root := testRequest(t)
 			req.Model = "provider-model"
-			req.Reasoning = "low"
+			req.Reasoning = "high"
+			if test.provider == Claude {
+				req.ReviewIntensity = "low"
+			}
 			auth := filepath.Join(root, "auth")
 			if err := os.Mkdir(auth, 0o700); err != nil {
 				t.Fatal(err)
@@ -354,6 +357,34 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 				t.Fatal("Antigravity must use the outer container sandbox")
 			}
 		})
+	}
+}
+
+func TestClaudeReasoningAndReviewIntensityAreIndependent(t *testing.T) {
+	for _, reasoning := range []string{"low", "high"} {
+		for _, intensity := range []string{"", "low", "medium", "high"} {
+			t.Run(reasoning+"/"+intensity, func(t *testing.T) {
+				req, root := testRequest(t)
+				req.Model, req.Reasoning, req.ReviewIntensity = "opus", reasoning, intensity
+				auth := filepath.Join(root, "auth")
+				if err := os.Mkdir(auth, 0700); err != nil {
+					t.Fatal(err)
+				}
+				runner := &captureRunner{stdout: []byte(`{"type":"result","subtype":"success","is_error":false,"result":"native review"}`)}
+				adapter := testAdapter(t, Claude, Config{Binary: "/bin/true", AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Runner: runner})
+				if err := adapter.Review(context.Background(), req); err != nil {
+					t.Fatal(err)
+				}
+				wantIntensity := intensity
+				if wantIntensity == "" {
+					wantIntensity = "medium"
+				}
+				wantPrompt := "/review " + wantIntensity + " " + req.BaseCommit + "..." + req.HeadCommit + " " + reviewInstruction(req)
+				if argValue(runner.spec.Args, "--print") != wantPrompt || argValue(runner.spec.Args, "--effort") != reasoning || argValue(runner.spec.Args, "--model") != "opus" {
+					t.Fatalf("coupled or incorrect controls: %v", runner.spec.Args)
+				}
+			})
+		}
 	}
 }
 

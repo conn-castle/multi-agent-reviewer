@@ -97,6 +97,21 @@ func TestDecodeReviewAndFinalizeValidateAttemptIdentity(t *testing.T) {
 	}
 }
 
+func TestReviewRequestProjectionDropsWorkflowReconciliationState(t *testing.T) {
+	enriched := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","fixture":false,"product_outcome":"","launch_attempt":1,"launch_failure":{"Error":"States.TaskFailed","Cause":"nested"},"reconciliation":{"status":"retry"}}`)
+	if _, err := DecodeReview(enriched); err == nil {
+		t.Fatal("strict review decoder unexpectedly accepted enriched workflow state")
+	}
+	projected := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","fixture":false,"product_outcome":""}`)
+	req, err := DecodeReview(projected)
+	if err != nil {
+		t.Fatalf("exact projected ReviewRequest was rejected: %v", err)
+	}
+	if req.RunID != "abcdefghijklmnop" || req.Provider != "codex" || req.ProviderAttemptID != "codexattempt0001" {
+		t.Fatalf("projection lost identity: %+v", req)
+	}
+}
+
 func TestFixtureAndAuthFieldsAreAccepted(t *testing.T) {
 	review, err := DecodeReview([]byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","fixture":true,"product_outcome":"success"}`))
 	if err != nil || review.ProductOutcome != "success" || !review.Fixture {

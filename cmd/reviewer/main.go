@@ -72,7 +72,7 @@ func usage() {
   reviewer cloud-stage prepare|review|normalize|finalize|auth|fixture-prepare
   reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>]
   reviewer hosted-auth --provider <provider>
-  reviewer hosted-fixture [--providers <provider,...>] [--expect-finalizer-failure]
+  reviewer hosted-fixture [--providers <provider,...>] [--expect-finalizer-failure] [--launch-failed-provider <provider>]
 `)
 }
 
@@ -265,6 +265,7 @@ func runReview(args []string) int {
 	output := fs.String("output", "", "exclusive native output path")
 	model := fs.String("model", "", "native model")
 	reasoning := fs.String("reasoning", "", "native reasoning")
+	reviewIntensity := fs.String("review-intensity", "", "Claude review intensity: low, medium (default), high; independent of reasoning")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -278,13 +279,14 @@ func runReview(args []string) int {
 	}
 
 	req := reviewer.ReviewRequest{
-		CheckoutPath: *checkout,
-		ContextPath:  *contextPath,
-		BaseCommit:   *base,
-		HeadCommit:   *head,
-		OutputPath:   *output,
-		Model:        *model,
-		Reasoning:    *reasoning,
+		CheckoutPath:    *checkout,
+		ContextPath:     *contextPath,
+		BaseCommit:      *base,
+		HeadCommit:      *head,
+		OutputPath:      *output,
+		Model:           *model,
+		Reasoning:       *reasoning,
+		ReviewIntensity: *reviewIntensity,
 	}
 	cfg := reviewer.Config{}
 	statusPath := statusPathFor(*output)
@@ -297,7 +299,7 @@ func runReview(args []string) int {
 		}
 		cfg.ClaudeOAuthToken = token
 	}
-	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, Operation: "review"})
+	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, ReviewIntensity: *reviewIntensity, Operation: "review"})
 	if err != nil {
 		writeStatus(statusPath, "review", err)
 		fmt.Fprintln(os.Stderr, err)
@@ -616,6 +618,7 @@ func runHostedFixture(args []string) int {
 	fs := flag.NewFlagSet("hosted-fixture", flag.ContinueOnError)
 	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
 	expectFinalizerFailure := fs.Bool("expect-finalizer-failure", false, "prove finalizer-failure aggregation")
+	launchFailedProvider := fs.String("launch-failed-provider", "", "exercise a true pre-start image-pull failure for one selected provider")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -647,6 +650,7 @@ func runHostedFixture(args []string) int {
 		Providers:              selected,
 		Fixture:                true,
 		ExpectFinalizerFailure: *expectFinalizerFailure,
+		LaunchFailedProvider:   *launchFailedProvider,
 		Stdout:                 os.Stdout,
 	}, clients, outputs)
 	if err != nil {

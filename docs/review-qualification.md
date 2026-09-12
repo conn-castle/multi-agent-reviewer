@@ -8,7 +8,7 @@ first test of native review, extraction, or GitHub publication.
 
 | Gate | Actual boundaries exercised | Deliberate substitutions / limits |
 | --- | --- | --- |
-| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; PostgreSQL migrations, finalization transactions and retry/readback; offline diagnostics | External model responses are recorded for deterministic replay; S3 is LocalStack, not AWS; service finalization substitutes GitHub only. These tests do not prove model judgment. |
+| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real stage loading and controlled normalization with an unchanged nonempty finding, PostgreSQL partial publication/exact-once recovery, and durable DynamoDB success-only coverage; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility. |
 | Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex normalization adapter and subprocess, extraction/grouping, real GitHub publisher protocol handling, PostgreSQL history and publication recovery | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
 | Native corpus | Real native Codex normalization with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI. |
 | Native containers | Current provider images, all four actual tools, configured models/efforts, credential projection, local git fixture, output admission and retained results | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality. |
@@ -38,6 +38,11 @@ This starts test-only PostgreSQL and LocalStack containers on loopback ports
 enabled and race detection, vet and Node diagnostics/qualification tests. It does not use cloud credentials.
 The ordinary PR/push Tests workflow runs this command, independently of releases.
 Existing unit tests remain valuable for failure injection; they are not replaced.
+The service suite begins one partial-review case with a genuinely absent
+provider completion manifest, runs the trusted pre-start reconciler through the
+real local S3 SDK/service boundary, then verifies three successful siblings are
+published once, the failed provider remains visible, and PostgreSQL recovery
+does not duplicate publication.
 The connected test covers success, malformed native output, credential payloads,
 malformed normalization, GitHub validation rejection, and interruption after
 GitHub accepts a review but before database persistence. Recovery uses retained

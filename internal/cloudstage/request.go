@@ -324,7 +324,7 @@ func validateProviderWork(providers []ProviderWork) error {
 
 func validProductOutcome(value string) error {
 	switch value {
-	case "", "success", "native_failed", "uncommitted":
+	case "", "success", "native_failed", "uncommitted", "launch_failed":
 		return nil
 	default:
 		return fmt.Errorf("product outcome is invalid")

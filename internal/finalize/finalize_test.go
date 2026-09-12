@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -136,6 +137,51 @@ func TestFinalizeRecordsFailureWithoutGitHub(t *testing.T) {
 	}
 	if result.Classification != string(reviewer.NativeFailed) {
 		t.Fatalf("classification=%q", result.Classification)
+	}
+}
+
+func TestVerifiedProviderAvailabilityIsVisibleExactlyOnce(t *testing.T) {
+	line := "Antigravity · gemini unavailable (launch_failed)."
+	review := normalize.Review{OverallMarkdown: "Summary.\n\n" + line, Event: normalize.EventComment}
+	providers := []manifests.ProviderAttempt{{Provider: reviewer.Antigravity, Model: "gemini", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
+	appendVerifiedProviderAvailability(&review, providers)
+	if strings.Count(review.OverallMarkdown, line) != 1 {
+		t.Fatalf("availability duplicated: %s", review.OverallMarkdown)
+	}
+	review.OverallMarkdown = "Summary."
+	appendVerifiedProviderAvailability(&review, providers)
+	if !strings.Contains(review.OverallMarkdown, line) {
+		t.Fatalf("verified failed provider omitted: %s", review.OverallMarkdown)
+	}
+}
+
+func TestVerifiedProviderAvailabilityPreservesNearLimitUTF8Finding(t *testing.T) {
+	original := "Original finding: " + strings.Repeat("界", (normalize.MaxOverallMarkdownBytes-len("Original finding: "))/len("界"))
+	review := normalize.Review{OverallMarkdown: original, Event: normalize.EventComment}
+	providers := []manifests.ProviderAttempt{{Provider: reviewer.Antigravity, Model: "gemini", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
+	appendVerifiedProviderAvailability(&review, providers)
+	if !strings.HasPrefix(review.OverallMarkdown, original) || review.OverallMarkdown[:len(original)] != original {
+		t.Fatal("availability annotation rewrote or dropped the original UTF-8 finding")
+	}
+	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	if err != nil {
+		t.Fatalf("publication reserve did not accommodate availability annotation: %v", err)
+	}
+	if !strings.Contains(rendered.Body, original) || !strings.Contains(rendered.Body, "Antigravity · gemini unavailable (launch_failed).") {
+		t.Fatal("rendered review lost the original finding or availability annotation")
+	}
+}
+
+func TestVerifiedProviderAvailabilityFailsAtGenuineRenderedLimitWithoutTruncation(t *testing.T) {
+	original := strings.Repeat("x", normalize.MaxOverallMarkdownBytes)
+	review := normalize.Review{OverallMarkdown: original, Event: normalize.EventComment}
+	providers := []manifests.ProviderAttempt{{Provider: reviewer.Grok, Model: strings.Repeat("m", normalize.PublicationReserveBytes+1), Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
+	appendVerifiedProviderAvailability(&review, providers)
+	if !strings.HasPrefix(review.OverallMarkdown, original) {
+		t.Fatal("availability annotation truncated the original finding")
+	}
+	if _, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review); err == nil || !strings.Contains(err.Error(), "exceeds the GitHub body limit") {
+		t.Fatalf("genuine total body overflow did not fail explicitly: %v", err)
 	}
 }
 
@@ -293,9 +339,40 @@ func TestMissingProviderManifestFailsFinalizer(t *testing.T) {
 	fx := newFixture(t)
 	req := fx.request(true)
 	delete(fx.store.objects, fx.key(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)))
-	if _, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil || !strings.Contains(err.Error(), "provider completion manifest is missing") {
+	if _, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil || !strings.Contains(err.Error(), "provider completion manifest could not be verified") {
 		t.Fatalf("err=%v", err)
 	}
+}
+
+func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		status     int
+	}{
+		{name: "missing", code: "NoSuchKey", status: 404},
+		{name: "denied", code: "AccessDenied", status: 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure("S3", "GetObject", fx.key(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)), finalizerServiceError{code: tc.code, status: tc.status})}
+			_, err := Run(context.Background(), fx.request(true), Deps{Store: store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
+			if err == nil || !strings.Contains(err.Error(), "code="+tc.code) || !strings.Contains(err.Error(), "request_id=request-789") {
+				t.Fatalf("diagnosis was erased: %v", err)
+			}
+		})
+	}
+	t.Run("corrupt", func(t *testing.T) {
+		fx := newFixture(t)
+		req := fx.request(true)
+		corrupt := []byte("not-json")
+		path := manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)
+		fx.store.objects[fx.key(path)] = corrupt
+		req.ProviderAttempts[0].Attempt.SizeBytes, req.ProviderAttempts[0].Attempt.SHA256 = artifacts.HashBytes(corrupt)
+		_, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
+		if err == nil || !strings.Contains(err.Error(), "manifest is not JSON") || strings.Contains(err.Error(), "missing") {
+			t.Fatalf("corruption was misdiagnosed: %v", err)
+		}
+	})
 }
 
 func TestCreateRejectsDifferentCommit(t *testing.T) {
@@ -705,6 +782,30 @@ func (c *countingStore) GetVerified(ctx context.Context, bucket, key string, des
 
 type memStore struct {
 	objects map[string][]byte
+}
+
+type finalizerServiceError struct {
+	code   string
+	status int
+}
+
+func (e finalizerServiceError) Error() string                 { return "redacted" }
+func (e finalizerServiceError) ErrorCode() string             { return e.code }
+func (e finalizerServiceError) ErrorMessage() string          { return "redacted" }
+func (e finalizerServiceError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
+func (e finalizerServiceError) HTTPStatusCode() int           { return e.status }
+func (e finalizerServiceError) ServiceRequestID() string      { return "request-789" }
+
+type providerReadFailureStore struct {
+	*memStore
+	err error
+}
+
+func (s *providerReadFailureStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha string) error {
+	if strings.Contains(key, "/providers/") && strings.HasSuffix(key, "/manifest.json") {
+		return s.err
+	}
+	return s.memStore.GetVerified(ctx, bucket, key, dest, size, sha)
 }
 
 func (m *memStore) HeadBucket(context.Context, string) error { return nil }

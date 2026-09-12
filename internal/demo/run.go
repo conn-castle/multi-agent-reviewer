@@ -246,19 +246,20 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 	}
 
 	job := containerrun.Job{
-		Provider:   provider,
-		Name:       name,
-		Image:      containerrun.ImageName(provider),
-		Auth:       auth,
-		Checkout:   checkout,
-		ContextDir: filepath.Dir(fixture.ContextPath),
-		ContextRel: filepath.Base(fixture.ContextPath),
-		OutputDir:  outputDir,
-		OutputFile: "native-output",
-		Base:       fixture.BaseCommit,
-		Head:       fixture.HeadCommit,
-		Model:      selection.Model,
-		Reasoning:  selection.Reasoning,
+		Provider:        provider,
+		Name:            name,
+		Image:           containerrun.ImageName(provider),
+		Auth:            auth,
+		Checkout:        checkout,
+		ContextDir:      filepath.Dir(fixture.ContextPath),
+		ContextRel:      filepath.Base(fixture.ContextPath),
+		OutputDir:       outputDir,
+		OutputFile:      "native-output",
+		Base:            fixture.BaseCommit,
+		Head:            fixture.HeadCommit,
+		Model:           selection.Model,
+		Reasoning:       selection.Reasoning,
+		ReviewIntensity: selection.ReviewIntensity,
 	}
 	if provider == reviewer.Claude {
 		job.ClaudeSetupTokenFile = os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE")

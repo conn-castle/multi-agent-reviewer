@@ -13,8 +13,18 @@ import (
 var Providers = []string{"codex", "claude", "antigravity", "grok"}
 
 type Selection struct {
-	Model     string `json:"model"`
-	Reasoning string `json:"reasoning"`
+	Model           string `json:"model"`
+	Reasoning       string `json:"reasoning"`
+	ReviewIntensity string `json:"review_intensity,omitempty"`
+}
+
+// EffectiveReviewIntensity is independent of model reasoning. Older settings
+// without the new field receive the review default, not their reasoning value.
+func (s Selection) EffectiveReviewIntensity() string {
+	if s.ReviewIntensity == "" {
+		return "medium"
+	}
+	return s.ReviewIntensity
 }
 
 type Reviewer struct {
@@ -50,11 +60,11 @@ type Snapshot struct {
 
 func Defaults() Settings {
 	return Settings{Reviewers: map[string]Reviewer{
-		"codex":       {true, Selection{"gpt-5.6-luna", "low"}},
-		"claude":      {true, Selection{"sonnet", "medium"}},
-		"antigravity": {true, Selection{"gemini-3.8-flash-low", "low"}},
-		"grok":        {true, Selection{"grok-4.6", "low"}},
-	}, Synthesis: Selection{"gpt-5.6-luna", "low"}}
+		"codex":       {true, Selection{Model: "gpt-5.6-luna", Reasoning: "low"}},
+		"claude":      {true, Selection{Model: "sonnet", Reasoning: "high", ReviewIntensity: "medium"}},
+		"antigravity": {true, Selection{Model: "gemini-3.8-flash-low", Reasoning: "low"}},
+		"grok":        {true, Selection{Model: "grok-4.6", Reasoning: "low"}},
+	}, Synthesis: Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}
 }
 
 func Empty() Document { return Document{Defaults: Defaults(), Repositories: map[string]Override{}} }
@@ -69,6 +79,11 @@ type SelectionError struct{ Field, Message string }
 func (e *SelectionError) Error() string { return e.Message }
 
 func (s Selection) Validate() error {
+	switch s.ReviewIntensity {
+	case "", "low", "medium", "high":
+	default:
+		return &SelectionError{Field: "review_intensity", Message: "Claude review intensity must be low, medium, or high"}
+	}
 	if !modelID.MatchString(s.Model) {
 		return &SelectionError{Field: "model", Message: "model must be a provider model ID (1–128 characters, no spaces)"}
 	}
@@ -83,6 +98,9 @@ func (s Selection) Validate() error {
 func (s Selection) ValidateForProvider(provider string) error {
 	if err := s.Validate(); err != nil {
 		return err
+	}
+	if provider != "claude" && s.ReviewIntensity != "" {
+		return &SelectionError{Field: "review_intensity", Message: "Review intensity is only supported for Claude"}
 	}
 	if provider == "claude" {
 		switch s.Reasoning {
@@ -133,12 +151,18 @@ func (s Settings) Validate() error {
 		if !ok {
 			return fmt.Errorf("missing %s settings", p)
 		}
+		if p != "claude" && r.ReviewIntensity != "" {
+			return errors.New("review intensity is only supported for Claude")
+		}
 		if err := r.Selection.Validate(); err != nil {
 			return fmt.Errorf("%s: %w", p, err)
 		}
 	}
 	if err := s.Synthesis.Validate(); err != nil {
 		return fmt.Errorf("synthesis: %w", err)
+	}
+	if s.Synthesis.ReviewIntensity != "" {
+		return errors.New("synthesis does not support review intensity")
 	}
 	return nil
 }
@@ -175,11 +199,17 @@ func (d Document) Validate() error {
 			if !Known(p) {
 				return fmt.Errorf("unknown reviewer %s", p)
 			}
+			if p != "claude" && r.ReviewIntensity != "" {
+				return errors.New("review intensity is only supported for Claude")
+			}
 			if err := r.Selection.Validate(); err != nil {
 				return fmt.Errorf("%s: %w", p, err)
 			}
 		}
 		if o.Synthesis != nil {
+			if o.Synthesis.ReviewIntensity != "" {
+				return errors.New("synthesis does not support review intensity")
+			}
 			if err := o.Synthesis.Validate(); err != nil {
 				return fmt.Errorf("synthesis: %w", err)
 			}

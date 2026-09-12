@@ -13,7 +13,7 @@ const number = value => Number.isFinite(value) && value >= 0 ? value : undefined
 export function inspectRun(directory) {
   const root = resolve(directory);
   if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) throw Error('Run root must be a real directory');
-  const report = { version: 'review-diagnostics.v1', run: basename(root), attempts: [], calls: [], captures: [], stages: [], tasks: [], gaps: [], limitations: ['Native text and prompts are not included.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.'] };
+  const report = { version: 'review-diagnostics.v1', run: basename(root), attempts: [], calls: [], captures: [], launches: [], reconciliations: [], stages: [], tasks: [], gaps: [], limitations: ['Native text and prompts are not included.', 'Unknown durations are not zero; parallel intervals must not be added.', 'A process exit of zero is not proof of a valid or published review.'] };
   function read(file, limit) {
     const p = resolve(file), rel = relative(root, p);
     if (rel.startsWith('..'+sep) || rel === '..' || !rel) throw Error('Evidence path escapes run');
@@ -28,6 +28,12 @@ export function inspectRun(directory) {
     if (body.length!==size || digest(body)!==hash) throw Error('Evidence size/hash mismatch');
     return body;
   }
+  function loadJSON(file) {
+    try { return JSON.parse(read(file,32*1024*1024)); }
+    catch { return undefined; }
+  }
+  const runDoc=loadJSON(join(root,'run-manifest.json'));
+  const runIdentity=identity(runDoc?.run_id);
   function referencedIndex(ref, source) {
     if (!ref || typeof ref !== 'object') return;
     if (typeof ref.path !== 'string' || !ref.path) {
@@ -46,9 +52,8 @@ export function inspectRun(directory) {
       // manifests use run-relative paths. Strip only the canonical run prefix.
       let path = ref.path;
       if(path.startsWith('runs/')) {
-        const manifest=JSON.parse(read(join(root,'run-manifest.json'),32*1024*1024));
-        if(typeof manifest.run_id!=='string' || !/^[a-z0-9]{16}$/.test(manifest.run_id) || !path.startsWith('runs/'+manifest.run_id+'/')) throw Error('Evidence path escapes run');
-        path=path.slice(('runs/'+manifest.run_id+'/').length);
+        if(typeof runDoc?.run_id!=='string' || !/^[a-z0-9]{16}$/.test(runDoc.run_id) || !path.startsWith('runs/'+runDoc.run_id+'/')) throw Error('Evidence path escapes run');
+        path=path.slice(('runs/'+runDoc.run_id+'/').length);
       }
       const file = join(root, path);
       if (Number.isInteger(ref.size_bytes) && ref.size_bytes > 0 && typeof ref.sha256 === 'string' && /^[a-f0-9]{64}$/.test(ref.sha256)) {
@@ -59,6 +64,24 @@ export function inspectRun(directory) {
     } catch (error) {
       report.gaps.push({path:source, reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity'].includes(error.message) ? error.message : 'referenced evidence index missing'});
     }
+  }
+  function referencedObject(ref, source, owner) {
+    if(!ref || typeof ref.path!=='string' || !Number.isInteger(ref.size_bytes) || ref.size_bytes<1 || typeof ref.sha256!=='string' || !/^[a-f0-9]{64}$/.test(ref.sha256)) {
+      report.gaps.push({path:source,reason:'referenced launch evidence missing'});
+      return;
+    }
+    const expected='providers/'+owner?.provider+'/review/'+owner?.provider_attempt_id+'/evidence/launch/';
+    if(!ref.path.startsWith(expected) || !/^[0-2]\.json$/.test(ref.path.slice(expected.length))) {
+      report.gaps.push({path:source,reason:'referenced launch evidence identity invalid'});
+      return;
+    }
+    try {
+      const body=checked(join(root,ref.path),ref.size_bytes,ref.sha256);
+      const evidence=JSON.parse(body);
+      const launch=Number(ref.path.slice(expected.length,-5));
+      if(evidence.schema_version!=='provider-launch-evidence.v1' || evidence.run_id!==owner.run_id || evidence.provider!==owner.provider || evidence.provider_attempt_id!==owner.provider_attempt_id || evidence.launch_attempt!==launch) throw Error('Launch evidence linkage mismatch');
+    }
+    catch(error) { report.gaps.push({path:source,reason:['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file'].includes(error.message)?error.message:'referenced launch evidence missing'}); }
   }
   const maxTraversalDepth = 128, maxTraversalEntries = 100000;
   let traversalEntries = 0, traversalStopped = false;
@@ -91,23 +114,41 @@ export function inspectRun(directory) {
       const file=join(dir,entry.name), path=relative(root,file);
       if(entry.isSymbolicLink()) { report.gaps.push({path,reason:'symlink refused'});continue; }
       if(entry.isDirectory()) {visit(file, depth + 1);continue;}
-      if(!['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d{4}\.json$/.test(entry.name)) continue;
+      const canonicalPath=path.split(sep).join('/');
+      const reconciliationFile=/^providers\/(codex|claude|antigravity|grok)\/review\/[a-z0-9]{16}\/evidence\/reconciliation-failures\/[^/]+\.json$/.test(canonicalPath);
+      if(!reconciliationFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
       try {
         const obj=JSON.parse(read(file,32*1024*1024));
-        if(entry.name==='run-manifest.json') {
+        if(reconciliationFile) {
+          const match=/^providers\/(codex|claude|antigravity|grok)\/review\/([a-z0-9]{16})\/evidence\/reconciliation-failures\/([0-2])-([a-zA-Z0-9-]{1,128})\.json$/.exec(canonicalPath);
+          if(!match || !runIdentity || obj.schema_version!=='provider-reconciliation-failure.v1' || obj.run_id!==runIdentity || obj.provider!==match[1] || obj.provider_attempt_id!==match[2] || obj.launch_attempt!==Number(match[3]) || obj.correlation_id!==match[4] || obj.path!==canonicalPath) {
+            report.gaps.push({path,reason:'reconciliation failure evidence identity invalid'});
+            continue;
+          }
+          report.reconciliations.push({path,provider:obj.provider,attempt:obj.provider_attempt_id,launch_attempt:obj.launch_attempt,recorded:timestamp(obj.recorded_at),execution:identity(obj.execution_arn),correlation:obj.correlation_id,workflow_error:identity(obj.workflow_error),phase:identity(obj.phase),code:identity(obj.code),service:identity(obj.service?.service),operation:identity(obj.service?.operation),service_code:identity(obj.service?.code),http_status:number(obj.service?.http_status),request:identity(obj.service?.request_id),transport:identity(obj.service?.transport)});
+        } else if(entry.name==='run-manifest.json') {
           report.run=identity(obj.run_id); report.head=identity(obj.head_commit); report.prepared=timestamp(obj.prepared_at);
         } else if(entry.name==='manifest.json' && obj.schema_version) {
-          report.attempts.push({path,schema:identity(obj.schema_version),provider:identity(obj.provider),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),outcome:identity(obj.outcome),classification:identity(obj.classification),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string'});
+          const providerAttempt=typeof obj.schema_version==='string' && obj.schema_version.startsWith('provider-attempt-manifest');
+          const runMatched=!providerAttempt || Boolean(runIdentity) && obj.run_id===runIdentity;
+          if(providerAttempt && !runMatched) report.gaps.push({path,reason:'provider attempt run identity invalid'});
+          report.attempts.push({path,schema:identity(obj.schema_version),provider:identity(obj.provider),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),outcome:identity(obj.outcome),classification:identity(obj.classification),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string',run:runMatched?identity(obj.run_id):undefined});
           for(const key of ['native_output','normalized_output','call_log','model_input','instruction','output_schema']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
-          if(!obj.execution_evidence) report.gaps.push({path, reason:'referenced evidence index missing'});
+          if(obj.schema_version==='provider-attempt-manifest.v3' && obj.recorded_by==='orchestration') referencedObject(obj.launch_evidence,path,obj);
+          else if(!obj.execution_evidence) report.gaps.push({path, reason:'referenced evidence index missing'});
           else referencedIndex(obj.execution_evidence, path);
+        } else if(obj.schema_version==='provider-launch-evidence.v1') {
+          report.launches.push({path,provider:identity(obj.provider),attempt:identity(obj.provider_attempt_id),launch_attempt:number(obj.launch_attempt),recorded:timestamp(obj.recorded_at),error:identity(obj.error),original_request:identity(obj.original_request_id),task:identity(obj.task?.task_arn),stop_code:identity(obj.task?.stop_code),stopped:timestamp(obj.task?.stopped_at),pull_started:timestamp(obj.task?.pull_started_at),pull_stopped:timestamp(obj.task?.pull_stopped_at),image:identity(obj.expected_image),probe_status:identity(obj.ecr_probe?.status),probe_request:identity(obj.ecr_probe?.request_id),probe_latency_ms:number(obj.ecr_probe?.latency_ms),retryable:obj.retryable===true,retry_reason:identity(obj.retry_reason)});
         } else if(entry.name==='index.json' && obj.version!=='execution-evidence.v1') {
           if(hasChunks) report.gaps.push({path,reason:'unrecognized terminal evidence index'});
         } else if(entry.name==='index.json') {
           const capture={path,complete:obj.complete===true,native_outcome:identity(obj.native_outcome),exit_code:Number.isInteger(obj.exit_code)?obj.exit_code:undefined,started:timestamp(obj.started),completed:timestamp(obj.finished),elapsed_ms:number(obj.elapsed_ms),native_started:timestamp(obj.native_started),native_finished:timestamp(obj.native_finished),native_elapsed_ms:number(obj.native_elapsed_ms),first_output:timestamp(obj.first_output_observed),last_output:timestamp(obj.last_output_observed),capture_finished:timestamp(obj.capture_finished),native_version:identity(obj.native_version),chunks:obj.chunks?.length ?? 0,uploads:[],integrity:'not_verified'};
           report.captures.push(capture);
+          capture.requested_model=identity(obj.requested_model);
+          capture.requested_reasoning=identity(obj.requested_reasoning);
+          capture.requested_review_intensity=identity(obj.requested_review_intensity);
           for(const chunk of obj.chunks ?? []) {
             const name=basename(chunk.key);
             if(!/^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+)$/.test(name)) throw Error('Invalid evidence chunk identity');
@@ -130,6 +171,10 @@ export function inspectRun(directory) {
     }
   }
   visit(root, 0);
+  for(const failure of report.reconciliations) {
+    const completed=Boolean(runIdentity) && report.attempts.some(attempt=>attempt.run===runIdentity && attempt.provider===failure.provider && attempt.attempt===failure.attempt && ['success','failed'].includes(attempt.outcome));
+    if(!completed) report.gaps.push({path:failure.path,reason:'provider completion missing after reconciliation failure'});
+  }
   if(!report.head) report.gaps.push({path:'run-manifest.json',reason:'No verified preparation snapshot in downloaded evidence'});
   report.stages.sort((a,b)=>(a.time??'').localeCompare(b.time??''));
   report.calls.sort((a,b)=>(a.started??'').localeCompare(b.started??''));

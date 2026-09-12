@@ -1,16 +1,17 @@
 package reviewer
 
 import (
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func validateRequest(provider string, req ReviewRequest) error {
-	if provider == Antigravity || provider == Claude {
-		if err := (reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning}).ValidateForProvider(provider); err != nil {
+	if provider == Antigravity || provider == Claude || req.ReviewIntensity != "" {
+		if err := (reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning, ReviewIntensity: req.ReviewIntensity}).ValidateForProvider(provider); err != nil {
 			return classified(provider, "settings", InvalidRequest, err.Error())
 		}
 	}

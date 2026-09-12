@@ -19,15 +19,16 @@ var settingsScript []byte
 var settingsHTML string
 
 type settingsRow struct {
-	ID, Name                          string
-	Inherited, Enabled, Synthesis     bool
-	Model, Reasoning                  string
-	DefaultModel, DefaultReasoning    string
-	DefaultEnabled                    bool
-	Error                             string
-	InvalidField                      string
-	ModelDisplay, DefaultModelDisplay string
-	FixedReasoning                    string
+	ID, Name                                string
+	Inherited, Enabled, Synthesis           bool
+	Model, Reasoning                        string
+	ReviewIntensity, DefaultReviewIntensity string
+	DefaultModel, DefaultReasoning          string
+	DefaultEnabled                          bool
+	Error                                   string
+	InvalidField                            string
+	ModelDisplay, DefaultModelDisplay       string
+	FixedReasoning                          string
 }
 
 type settingsView struct {
@@ -176,7 +177,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		_, overridden := override.Reviewers[p]
 		value := effective.Reviewers[p]
 		defaults := doc.Defaults.Reviewers[p]
-		v.Rows = append(v.Rows, settingsRow{ID: p, Name: providerNames[p], Inherited: v.Repository.ID > 0 && !overridden, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
+		v.Rows = append(v.Rows, settingsRow{ID: p, Name: providerNames[p], Inherited: v.Repository.ID > 0 && !overridden, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
 	}
 	v.Rows = append(v.Rows, settingsRow{ID: "synthesis", Name: "Final review · Codex", Synthesis: true, Inherited: v.Repository.ID > 0 && override.Synthesis == nil, Model: effective.Synthesis.Model, Reasoning: effective.Synthesis.Reasoning, DefaultModel: doc.Defaults.Synthesis.Model, DefaultReasoning: doc.Defaults.Synthesis.Reasoning})
 	status := http.StatusOK
@@ -231,6 +232,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
 				if row.Inherited {
 					row.Model, row.Reasoning, row.Enabled = row.DefaultModel, row.DefaultReasoning, row.DefaultEnabled
+					row.ReviewIntensity = row.DefaultReviewIntensity
 					continue
 				}
 				row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
@@ -243,7 +245,18 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					}
 				}
 				selection := reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}
-				if validationErr := selection.ValidateForProvider(row.ID); validationErr != nil {
+				if row.ID == "claude" {
+					// Preserve the saved intensity when an older open form omits it.
+					if r.PostForm.Has("claude_review_intensity") {
+						row.ReviewIntensity = strings.TrimSpace(r.PostForm.Get("claude_review_intensity"))
+					}
+					selection.ReviewIntensity = row.ReviewIntensity
+				}
+				validationErr := selection.ValidateForProvider(row.ID)
+				if row.ID == "claude" && row.ReviewIntensity == "" {
+					validationErr = &reviewsettings.SelectionError{Field: "review_intensity", Message: "Choose low, medium, or high review intensity"}
+				}
+				if validationErr != nil {
 					row.Error = validationErr.Error()
 					var fieldError *reviewsettings.SelectionError
 					if errors.As(validationErr, &fieldError) {

@@ -3,17 +3,21 @@ package manifests
 import "github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 
 const (
-	ProviderAttemptSchema          = "provider-attempt-manifest.v2"
+	ProviderAttemptSchema          = "provider-attempt-manifest.v3"
 	NormalizationAttemptSchema     = "normalization-attempt-manifest.v6"
+	LaunchEvidenceSchema           = "provider-launch-evidence.v1"
 	RunManifestSchema              = "run-manifest.v1"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
+	MaxLaunchAttempt               = 2
 )
 
 // ProviderAttempt is the provider-attempt completion marker.
 type ProviderAttempt struct {
 	Failure               string                      `json:"failure,omitempty"`
 	ExecutionEvidence     *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
+	RecordedBy            string                      `json:"recorded_by,omitempty"`
+	LaunchEvidence        *LinkedObject               `json:"launch_evidence,omitempty"`
 	SchemaVersion         string                      `json:"schema_version"`
 	RunID                 string                      `json:"run_id"`
 	ProviderAttemptID     string                      `json:"provider_attempt_id"`

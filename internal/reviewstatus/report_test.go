@@ -443,3 +443,23 @@ func TestInterleavedProviderLaunchFailureDoesNotHideSibling(t *testing.T) {
 		t.Fatalf("check = %+v", c)
 	}
 }
+
+func TestNumericLaunchAttemptStageNamesPopulateProviderState(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.history = []types.HistoryEvent{entered(1, "ReviewMachineCodexReview1"), ended(2, 1, types.HistoryEventTypeTaskStartFailed)}
+	c := h.report(t)
+	if !strings.Contains(c.Output.Summary, "**codex:** failed") {
+		t.Fatalf("numeric review attempt states were ignored: %+v", c)
+	}
+}
+
+func TestFixtureLaunchAttemptStageNamesPopulateProviderState(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.history = []types.HistoryEvent{entered(1, "CodexLaunchFixtureReview1"), ended(2, 1, types.HistoryEventTypeTaskStartFailed)}
+	c := h.report(t)
+	if !strings.Contains(c.Output.Summary, "**codex:** failed") {
+		t.Fatalf("fixture launch attempt states were ignored: %+v", c)
+	}
+}

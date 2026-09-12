@@ -33,6 +33,7 @@ type StartOptions struct {
 	Bucket                 string
 	Fixture                bool
 	ExpectFinalizerFailure bool
+	LaunchFailedProvider   string
 	Stdout                 io.Writer
 }
 
@@ -100,6 +101,9 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 }
 
 func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
+	if opts.ExpectFinalizerFailure && opts.LaunchFailedProvider != "" {
+		return ExecutionInput{}, fmt.Errorf("launch-failed and finalizer-failure fixtures are mutually exclusive")
+	}
 	if opts.Settings != nil {
 		if err := opts.Settings.Validate(); err != nil {
 			return ExecutionInput{}, err
@@ -130,6 +134,9 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 	if opts.ExpectFinalizerFailure && !slices.Contains(providers, reviewer.Grok) {
 		return ExecutionInput{}, fmt.Errorf("finalizer-failure fixture requires grok in the selected providers")
 	}
+	if opts.LaunchFailedProvider != "" && (!opts.Fixture || !slices.Contains(providers, opts.LaunchFailedProvider)) {
+		return ExecutionInput{}, fmt.Errorf("launch-failed fixture provider must be selected")
+	}
 	runID, err := artifacts.NewID()
 	if err != nil {
 		return ExecutionInput{}, err
@@ -149,7 +156,7 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 			ProviderAttemptID: providerAttempt,
 		}
 		if opts.Fixture {
-			item.ProductOutcome = fixtureOutcome(provider, opts.ExpectFinalizerFailure)
+			item.ProductOutcome = fixtureOutcome(provider, opts.ExpectFinalizerFailure, opts.LaunchFailedProvider)
 		}
 		work = append(work, item)
 	}
@@ -165,7 +172,10 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 	}, nil
 }
 
-func fixtureOutcome(provider string, expectFinalizerFailure bool) string {
+func fixtureOutcome(provider string, expectFinalizerFailure bool, launchFailedProvider string) string {
+	if provider == launchFailedProvider {
+		return "launch_failed"
+	}
 	if expectFinalizerFailure && provider == reviewer.Grok {
 		return "uncommitted"
 	}

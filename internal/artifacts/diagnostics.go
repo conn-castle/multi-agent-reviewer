@@ -54,12 +54,26 @@ func ServiceFailure(service, operation, key string, err error) error {
 	}
 	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
 	log.Print(message)
-	return &storageError{message: message, cause: err}
+	return &storageError{message: message, cause: err, diagnostic: ServiceDiagnostic{
+		Service: service, Operation: operation, Code: code, HTTPStatus: status,
+		RequestID: request, Transport: transport,
+	}}
+}
+
+// ServiceDiagnostic is the allowlisted portion of an SDK/service failure.
+type ServiceDiagnostic struct {
+	Service    string `json:"service"`
+	Operation  string `json:"operation"`
+	Code       string `json:"code"`
+	HTTPStatus int    `json:"http_status"`
+	RequestID  string `json:"request_id"`
+	Transport  string `json:"transport"`
 }
 
 type storageError struct {
-	message string
-	cause   error
+	message    string
+	cause      error
+	diagnostic ServiceDiagnostic
 }
 
 func (e *storageError) Error() string { return e.message }
@@ -73,6 +87,30 @@ func ServiceMessage(err error) (string, bool) {
 		return e.message, true
 	}
 	return "", false
+}
+
+// ServiceDetails returns safe structured SDK metadata without exposing the
+// underlying SDK error message or response payload.
+func ServiceDetails(err error) (ServiceDiagnostic, bool) {
+	var e *storageError
+	if errors.As(err, &e) && e != nil {
+		return e.diagnostic, true
+	}
+	return ServiceDiagnostic{}, false
+}
+
+// IsNotFound reports only an authoritative S3 not-found response. In
+// particular, AccessDenied is never treated as evidence that an object is absent.
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var api smithy.APIError
+	if errors.As(err, &api) && (api.ErrorCode() == "NoSuchKey" || api.ErrorCode() == "NotFound" || api.ErrorCode() == "NoSuchObject") {
+		return true
+	}
+	var httpStatus interface{ HTTPStatusCode() int }
+	return errors.As(err, &httpStatus) && httpStatus.HTTPStatusCode() == 404
 }
 func safeServiceToken(s string) string {
 	if len(s) == 0 || len(s) > 128 || strings.IndexFunc(s, func(r rune) bool {

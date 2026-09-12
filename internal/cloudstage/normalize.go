@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -44,7 +45,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, selected)
 	phase(err)
 	if err != nil {
-		return uncommittedNormalize(req, host, stage.ClassificationArtifactTransfer, "provider completion manifest is missing")
+		return uncommittedNormalize(req, host, stage.ClassificationArtifactTransfer, providerLoadDiagnostic(err))
 	}
 	if stage.AllProvidersFailed(loaded) {
 		out := Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}
@@ -145,6 +146,23 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalized output could not be written"))
 	}
 	return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, nil)
+}
+
+func providerLoadDiagnostic(err error) string {
+	if message, ok := artifacts.ServiceMessage(err); ok {
+		return message
+	}
+	for _, diagnosis := range []string{
+		"provider completion manifest is missing",
+		"provider completion manifest is corrupt",
+		"provider launch evidence could not be verified",
+		"provider launch evidence linkage is invalid",
+	} {
+		if strings.Contains(err.Error(), diagnosis) {
+			return diagnosis
+		}
+	}
+	return "provider completion manifest could not be verified"
 }
 
 type hostedNormalizer struct {

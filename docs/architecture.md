@@ -564,6 +564,27 @@ is a thin environment-specific translation of that one application workflow.
 The AWS translation is one Standard Step Functions workflow per review, plus a
 separate fixture machine that uses only trusted fixture stage tasks.
 
+Provider task failures are reconciled by a separate short-lived Lambda that
+reuses the review-status image but has its own role and handler mode. Step
+Functions supplies its terminal ECS failure cause to that trusted boundary.
+Pre-start proof is either an identity-matched `TaskFailedToStart` record with
+no task/container start or exit evidence, including `AmazonECS.Unknown` when
+that is the integration error name, or a validated ECS `RunTask` `Failures`
+list. Those can be retried, at most twice. Bare `ECS.ServerException` and
+`ECS.AmazonECSException` causes — plaintext or JSON API envelopes without task
+or Failures identity — also consume remaining outer launches and do not commit
+a `launch_failed` outcome. Oversized causes, JSON scalars, malformed object or
+array text, and a Failures or task document that fails pre-start or identity
+checks stay unreconciled. Each launch with proof is
+retained with allowlisted task metadata or failure reasons and an immediate ECR
+`DescribeImages` probe. If all three launches fail before start with proof, the
+reconciler immutably commits a `provider-attempt-manifest.v3` failure with
+`recorded_by: orchestration` and a separate `launch_evidence` reference.
+Started, malformed, denied, uncertain, or conflicting outcomes remain
+infrastructure failures. The provider Map waits for siblings, then prevents
+normalization when any branch is unreconciled. The Map item drops the raw ECS
+cause after the reconciler returns; retained evidence lives in S3.
+
 Artifact storage is the deliberate non-local dependency: development uses real
 Amazon S3 rather than a filesystem adapter or third-party S3 emulator. This
 keeps the storage implementation and its behavior the same in development and

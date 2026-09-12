@@ -1,0 +1,790 @@
+package launchreconcile
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ecr"
+	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+)
+
+type memoryStore struct {
+	objects map[string][]byte
+	getErr  map[string]error
+	putErr  error
+}
+
+func (s *memoryStore) HeadBucket(context.Context, string) error { return nil }
+func (s *memoryStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
+	if err := s.getErr[key]; err != nil {
+		return false, artifacts.ServiceFailure("S3", "ListObjectsV2", key, err)
+	}
+	_, ok := s.objects[key]
+	return ok, nil
+}
+func (s *memoryStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha, _ string) error {
+	if s.putErr != nil {
+		return s.putErr
+	}
+	if _, ok := s.objects[key]; ok {
+		return artifacts.ErrAlreadyExists
+	}
+	raw, err := io.ReadAll(body)
+	if err != nil || int64(len(raw)) != size {
+		return errors.New("bad body")
+	}
+	_, got := artifacts.HashBytes(raw)
+	if got != sha {
+		return errors.New("bad digest")
+	}
+	s.objects[key] = raw
+	return nil
+}
+func (s *memoryStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sha string) error {
+	raw, ok := s.objects[key]
+	if !ok {
+		return testAPIError{code: "NoSuchKey", status: 404}
+	}
+	gotSize, gotSHA := artifacts.HashBytes(raw)
+	if gotSize != size || gotSHA != sha {
+		return errors.New("identity mismatch")
+	}
+	_, err := dest.Write(raw)
+	return err
+}
+func (s *memoryStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
+	if err := s.getErr[key]; err != nil {
+		return 0, "", err
+	}
+	raw, ok := s.objects[key]
+	if !ok {
+		return 0, "", testAPIError{code: "NoSuchKey", status: 404}
+	}
+	if int64(len(raw)) > max {
+		return 0, "", errors.New("too large")
+	}
+	_, _ = dest.Write(raw)
+	size, sha := artifacts.HashBytes(raw)
+	return size, sha, nil
+}
+
+type testAPIError struct {
+	code   string
+	status int
+}
+
+func (e testAPIError) Error() string                 { return e.code }
+func (e testAPIError) ErrorCode() string             { return e.code }
+func (e testAPIError) ErrorMessage() string          { return "redacted" }
+func (e testAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
+func (e testAPIError) HTTPStatusCode() int           { return e.status }
+func (e testAPIError) ServiceRequestID() string      { return "request-123" }
+
+type fakeECR struct {
+	err       error
+	notFound  bool
+	nilOutput bool
+	mismatch  bool
+	bounded   *bool
+}
+
+func (f fakeECR) DescribeImages(ctx context.Context, in *ecr.DescribeImagesInput, optFns ...func(*ecr.Options)) (*ecr.DescribeImagesOutput, error) {
+	options := ecr.Options{}
+	for _, fn := range optFns {
+		fn(&options)
+	}
+	if f.bounded != nil {
+		_, hasDeadline := ctx.Deadline()
+		*f.bounded = hasDeadline && options.RetryMaxAttempts == probeAttempts
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.nilOutput {
+		return nil, nil
+	}
+	if f.notFound {
+		return &ecr.DescribeImagesOutput{}, nil
+	}
+	if f.mismatch {
+		return &ecr.DescribeImagesOutput{ImageDetails: []ecrtypes.ImageDetail{{ImageDigest: aws.String("sha256:" + strings.Repeat("e", 64))}}}, nil
+	}
+	return &ecr.DescribeImagesOutput{ImageDetails: []ecrtypes.ImageDetail{{ImageDigest: in.ImageIds[0].ImageDigest}}}, nil
+}
+
+func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.T) {
+	store, event := fixture(t)
+	runRaw := store.objects["runs/"+event.RunID+"/run-manifest.json"]
+	runSize, runSHA := artifacts.HashBytes(runRaw)
+	settings := reviewsettings.Defaults().Reviewers[event.Provider].Selection
+	exitCode := 1
+	manifest := manifests.ProviderAttempt{
+		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID,
+		Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID,
+		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: runSHA, RunManifestSizeBytes: runSize},
+		Model: settings.Model, Reasoning: settings.Reasoning,
+		Outcome: "failed", Classification: "native_failed", NativeExitCode: &exitCode,
+		StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000,
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifests.DecodeProviderAttempt(raw); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	store.objects[key] = raw
+	var cause map[string]any
+	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+		t.Fatal(err)
+	}
+	cause["StopCode"] = "EssentialContainerExited"
+	cause["StartedAt"] = "2026-09-12T03:46:00Z"
+	cause["Containers"].([]any)[0].(map[string]any)["ExitCode"] = exitCode
+	causeRaw, err := json.Marshal(cause)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Cause = string(causeRaw)
+	got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
+	_, wantSHA := artifacts.HashBytes(raw)
+	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != wantSHA || len(store.objects) != 2 || string(store.objects[key]) != string(raw) {
+		t.Fatalf("committed native outcome was replaced or rejected: result=%+v err=%v objects=%d", got, err, len(store.objects))
+	}
+	for _, name := range []string{"States.Timeout", "ECS.AmazonECSException"} {
+		event.Error, event.Cause = name, ""
+		got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
+		if err != nil || got.Status != "recorded" || got.ManifestSHA256 != wantSHA || len(store.objects) != 2 {
+			t.Fatalf("%s rejected canonical completion: %+v %v", name, got, err)
+		}
+	}
+	delete(store.objects, key)
+	event.Error, event.Cause = "States.Timeout", ""
+	if _, err := (Reconciler{Store: store}).Handle(context.Background(), event); err == nil || len(store.objects) != 1 {
+		t.Fatalf("non-task failure synthesized an absent outcome: %v", err)
+	}
+}
+
+func TestReconcileAbsentManifestRetriesThenCommitsFailedOutcome(t *testing.T) {
+	store, event := fixture(t)
+	r := Reconciler{Store: store, ECR: fakeECR{}, Now: func() time.Time { return time.Date(2026, 9, 12, 4, 0, 0, 0, time.UTC) }}
+	for attempt := 0; attempt < 3; attempt++ {
+		event.LaunchAttempt = attempt
+		got, err := r.Handle(context.Background(), event)
+		if err != nil {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+		want := "retry"
+		if attempt == 2 {
+			want = "recorded"
+		}
+		if got.Status != want {
+			t.Fatalf("attempt %d status=%q want %q", attempt, got.Status, want)
+		}
+		if attempt == 0 {
+			duplicate, duplicateErr := r.Handle(context.Background(), event)
+			if duplicateErr != nil || duplicate.Status != "retry" || len(store.objects) != 2 {
+				t.Fatalf("lost-response retry was not idempotent: %+v %v objects=%d", duplicate, duplicateErr, len(store.objects))
+			}
+		}
+	}
+	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	m, err := manifests.DecodeProviderAttempt(store.objects[manifestKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.RecordedBy != "orchestration" || m.LaunchEvidence == nil || m.ExecutionEvidence != nil || m.NativeOutput != nil || m.Outcome != "failed" {
+		t.Fatalf("invalid orchestration manifest: %+v", m)
+	}
+	if len(store.objects) != 5 { // run manifest, three launch records, completion manifest
+		t.Fatalf("objects=%d want 5", len(store.objects))
+	}
+	for key, raw := range store.objects {
+		if strings.Contains(key, "/evidence/launch/") {
+			assertEvidenceSchema(t, "provider-launch-evidence.v1", raw)
+		}
+	}
+	before := len(store.objects)
+	got, err := r.Handle(context.Background(), event)
+	if err != nil || got.Status != "recorded" || len(store.objects) != before {
+		t.Fatalf("duplicate delivery was not idempotent: %+v %v objects=%d", got, err, len(store.objects))
+	}
+}
+
+func TestReconcileExistingOrchestrationManifestRequiresVerifiedEvidence(t *testing.T) {
+	store, event := fixture(t)
+	r := Reconciler{Store: store, ECR: fakeECR{}}
+	for attempt := 0; attempt <= maxLaunchTry; attempt++ {
+		event.LaunchAttempt = attempt
+		if _, err := r.Handle(context.Background(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delete(store.objects, "runs/"+event.RunID+"/providers/"+event.Provider+"/review/"+event.ProviderAttemptID+"/evidence/launch/2.json")
+	if _, err := r.Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "could not be verified") {
+		t.Fatalf("existing manifest bypassed launch evidence verification: %v", err)
+	}
+}
+
+func TestReconcileDoesNotInventOutcomesForDeniedCorruptOrStartedTasks(t *testing.T) {
+	t.Run("denied existence", func(t *testing.T) {
+		store, event := fixture(t)
+		key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+		store.getErr[key] = testAPIError{code: "AccessDenied", status: 403}
+		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "existence check") {
+			t.Fatalf("AccessDenied was hidden: %v", err)
+		}
+	})
+	t.Run("corrupt existing", func(t *testing.T) {
+		store, event := fixture(t)
+		key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+		store.objects[key] = []byte("not-json")
+		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "invalid") {
+			t.Fatalf("corrupt manifest was hidden: %v", err)
+		}
+	})
+	t.Run("native started", func(t *testing.T) {
+		store, event := fixture(t)
+		var cause map[string]any
+		_ = json.Unmarshal([]byte(event.Cause), &cause)
+		cause["StartedAt"] = "2026-09-12T03:46:12Z"
+		raw, _ := json.Marshal(cause)
+		event.Cause = string(raw)
+		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "does not prove") {
+			t.Fatalf("started task was reconciled: %v", err)
+		}
+		if len(store.objects) != 1 {
+			t.Fatalf("started task wrote %d objects", len(store.objects)-1)
+		}
+	})
+}
+
+func TestReconcileEvidenceIsSanitizedAndProbeFailureDoesNotReplaceCause(t *testing.T) {
+	store, event := fixture(t)
+	probeErr := testAPIError{code: "AccessDeniedException", status: 403}
+	r := Reconciler{Store: store, ECR: fakeECR{err: probeErr}}
+	got, err := r.Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("result=%+v err=%v", got, err)
+	}
+	raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	text := string(raw)
+	for _, forbidden := range []string{"registryToken", "signedLayerUrl", "secret-value", "Environment"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("evidence leaked %q: %s", forbidden, text)
+		}
+	}
+	if !strings.Contains(text, `"stop_code": "TaskFailedToStart"`) || !strings.Contains(text, `"error_code": "AccessDeniedException"`) {
+		t.Fatalf("primary cause or probe failure missing: %s", text)
+	}
+}
+
+func TestReconcileDoesNotRetryDeterministicallyAbsentImage(t *testing.T) {
+	store, event := fixture(t)
+	result, err := (Reconciler{Store: store, ECR: fakeECR{notFound: true}}).Handle(context.Background(), event)
+	if err != nil || result.Status != "recorded" {
+		t.Fatalf("deterministic absence was retried: %+v %v", result, err)
+	}
+	if len(store.objects) != 3 {
+		t.Fatalf("deterministic absence objects=%d want run/evidence/manifest", len(store.objects))
+	}
+}
+
+func TestReconcileProbeIsBoundedAndMalformedResponsesDoNotProveAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ecr  fakeECR
+	}{
+		{name: "nil", ecr: fakeECR{nilOutput: true}},
+		{name: "mismatched", ecr: fakeECR{mismatch: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, event := fixture(t)
+			bounded := false
+			tc.ecr.bounded = &bounded
+			result, err := (Reconciler{Store: store, ECR: tc.ecr}).Handle(context.Background(), event)
+			if err != nil || result.Status != "retry" || !bounded {
+				t.Fatalf("malformed probe became definitive or was unbounded: result=%+v err=%v bounded=%v", result, err, bounded)
+			}
+		})
+	}
+}
+
+func TestReconcileRawRequestRejectsUnknownFields(t *testing.T) {
+	store, event := fixture(t)
+	raw, _ := json.Marshal(event)
+	raw = append(raw[:len(raw)-1], []byte(`,"token":"secret-value"}`)...)
+	if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(context.Background(), raw); err == nil || strings.Contains(err.Error(), "secret-value") {
+		t.Fatalf("unknown field was accepted or leaked: %v", err)
+	}
+}
+
+func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, code string
+		mutate            func(*memoryStore, *Event)
+	}{
+		{name: "denied", phase: "provider_manifest_existence", code: "existence_check_failed", mutate: func(store *memoryStore, event *Event) {
+			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			store.getErr[key] = testAPIError{code: "AccessDenied", status: 403}
+		}},
+		{name: "corrupt", phase: "provider_manifest_validation", code: "invalid_existing_manifest", mutate: func(store *memoryStore, event *Event) {
+			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+			store.objects[key] = []byte("not-json")
+		}},
+		{name: "malformed", phase: "launch_evidence", code: "invalid_launch_cause", mutate: func(_ *memoryStore, event *Event) {
+			event.Cause = "{"
+		}},
+		{name: "unselected", phase: "canonical_run", code: "unselected_provider", mutate: func(_ *memoryStore, event *Event) {
+			event.Provider = "grok"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, event := fixture(t)
+			tc.mutate(store, &event)
+			raw, _ := json.Marshal(event)
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-1"})
+			logs := captureReconcileLogs(t)
+			_, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(ctx, raw)
+			if err == nil {
+				t.Fatal("failure unexpectedly succeeded")
+			}
+			diagnostic := retainedDiagnostic(t, store)
+			assertEvidenceSchema(t, "provider-reconciliation-failure.v1", []byte(diagnostic))
+			if !strings.Contains(diagnostic, `"workflow_error":"States.TaskFailed"`) {
+				t.Fatalf("original workflow error name missing: %s", diagnostic)
+			}
+			if !strings.Contains(diagnostic, `"phase":"`+tc.phase+`"`) || !strings.Contains(diagnostic, `"code":"`+tc.code+`"`) || !strings.Contains(diagnostic, `"correlation_id":"lambda-request-1"`) || !strings.Contains(diagnostic, event.ExecutionARN) {
+				t.Fatalf("retained diagnostic is incomplete: %s", diagnostic)
+			}
+			if tc.name == "denied" && (!strings.Contains(diagnostic, `"code":"AccessDenied"`) || !strings.Contains(diagnostic, `"request_id":"request-123"`)) {
+				t.Fatalf("service diagnosis missing: %s", diagnostic)
+			}
+			if !strings.Contains(logs(), `"event":"provider_reconciliation_failure"`) || strings.Contains(logs(), "secret-value") {
+				t.Fatalf("structured failure log missing or unsafe: %s", logs())
+			}
+		})
+	}
+}
+
+func TestHandleRawLogsDiagnosticPersistenceFailureAndReturnsOriginalError(t *testing.T) {
+	store, event := fixture(t)
+	logs := captureReconcileLogs(t)
+	store.putErr = artifacts.ServiceFailure("S3", "PutObject", "diagnostic-target", &smithy.GenericAPIError{Code: "AccessDenied", Message: "secret-value"})
+	raw, _ := json.Marshal(event)
+	_, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(context.Background(), raw)
+	if err == nil || !strings.Contains(err.Error(), "launch evidence could not be retained") || !strings.Contains(err.Error(), "code=AccessDenied") || strings.Contains(err.Error(), "secret-value") {
+		t.Fatalf("original persistence failure was replaced or unsafe: %v", err)
+	}
+	gotLogs := logs()
+	if !strings.Contains(gotLogs, `"event":"provider_reconciliation_failure"`) || !strings.Contains(gotLogs, `"event":"provider_reconciliation_diagnostic_persistence_failed"`) || !strings.Contains(gotLogs, `"original_phase":"launch_evidence_persistence"`) || !strings.Contains(gotLogs, event.ProviderAttemptID) || !strings.Contains(gotLogs, event.ExecutionARN) || strings.Contains(gotLogs, "secret-value") {
+		t.Fatalf("persistence fallback log is incomplete or unsafe: %s", gotLogs)
+	}
+}
+
+func assertEvidenceSchema(t *testing.T, name string, raw []byte) {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "..", "schemas", name+".schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, err := jsonschema.NewCompiler().Compile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.Validate(value); err != nil {
+		t.Fatalf("produced %s violates shared contract: %v", name, err)
+	}
+}
+
+func retainedDiagnostic(t *testing.T, store *memoryStore) string {
+	t.Helper()
+	for key, body := range store.objects {
+		if strings.Contains(key, "/evidence/reconciliation-failures/") {
+			return string(body)
+		}
+	}
+	t.Fatal("reconciliation failure diagnostic was not retained")
+	return ""
+}
+
+func captureReconcileLogs(t *testing.T) func() string {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return buf.String
+}
+
+func TestReconcileAcceptsStepFunctionsECSMillisecondTimestamps(t *testing.T) {
+	store, event := fixture(t)
+	var cause map[string]any
+	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+		t.Fatal(err)
+	}
+	cause["CreatedAt"] = int64(1789184759913)
+	cause["PullStartedAt"] = int64(1789184770370)
+	cause["PullStoppedAt"] = int64(1789184801158)
+	cause["StoppedAt"] = int64(1789184824142)
+	delete(cause["Containers"].([]any)[0].(map[string]any), "Reason")
+	raw, _ := json.Marshal(cause)
+	event.Cause = string(raw)
+	result, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || result.Status != "retry" {
+		t.Fatalf("millisecond cause rejected: %+v %v", result, err)
+	}
+	evidence := string(store.objects["runs/"+event.RunID+"/"+result.EvidencePath])
+	if !strings.Contains(evidence, "2026-09-12T03:45:59.913Z") || !strings.Contains(evidence, "2026-09-12T03:47:04.142Z") {
+		t.Fatalf("millisecond timestamps were misread: %s", evidence)
+	}
+	if !strings.Contains(evidence, `"container_reason": "unavailable"`) {
+		t.Fatalf("missing container reason was not explicit: %s", evidence)
+	}
+}
+
+func TestReconcileRecordsAmazonECSUnknownFailuresWithoutTaskProof(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "AmazonECS.Unknown"
+	event.Cause = `{"Failures":[{"arn":"arn:aws:ecs:us-east-1:123456789012:cluster/cluster","reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("capacity failure was not recorded for retry: %+v %v", got, err)
+	}
+	raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	assertEvidenceSchema(t, "provider-launch-evidence.v1", raw)
+	if !strings.Contains(string(raw), `"error": "AmazonECS.Unknown"`) || !strings.Contains(string(raw), `"reason": "RESOURCE:MEMORY"`) || strings.Contains(string(raw), `"task"`) {
+		t.Fatalf("failures evidence missing or claimed task-start proof: %s", raw)
+	}
+	event.LaunchAttempt = maxLaunchTry
+	recorded, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || recorded.Status != "recorded" || recorded.ManifestSHA256 == "" {
+		t.Fatalf("exhausted failures were not committed: %+v %v", recorded, err)
+	}
+}
+
+func TestReconcileRetriesCapacityFailureWhenMixedWithDeterministicPullMiss(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "AmazonECS.Unknown"
+	event.Cause = `{"Failures":[{"reason":"CannotPullContainerError: image manifest unavailable"},{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{notFound: true}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("capacity failure after a not-found pull miss was not retried: %+v %v", got, err)
+	}
+}
+
+func TestReconcileRejectsFailuresPayloadUnderStatesTaskFailed(t *testing.T) {
+	store, event := fixture(t)
+	event.Cause = `{"Failures":[{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil {
+		t.Fatal("States.TaskFailed failures payload was accepted")
+	}
+	if len(store.objects) != 1 {
+		t.Fatalf("invalid TaskFailed cause wrote %d objects", len(store.objects)-1)
+	}
+}
+
+func TestReconcileRecordsAmazonECSExceptionFailuresWithoutTreatingThemAsBareAPIErrors(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "ECS.AmazonECSException"
+	event.Cause = `{"Failures":[{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" || got.EvidencePath == "" {
+		t.Fatalf("AmazonECSException failures were treated as a bare API error: %+v %v", got, err)
+	}
+}
+
+func TestReconcileAcceptsBothECSFailureJSONCasings(t *testing.T) {
+	for _, cause := range []string{
+		`{"failures":[{"arn":"arn:aws:ecs:us-east-1:123456789012:cluster/cluster","reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`,
+		`{"Failures":[{"Arn":"arn:aws:ecs:us-east-1:123456789012:cluster/cluster","Reason":"RESOURCE:MEMORY","Detail":"no capacity"}]}`,
+	} {
+		store, event := fixture(t)
+		event.Error = "AmazonECS.Unknown"
+		event.Cause = cause
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" {
+			t.Fatalf("failure casing was rejected: %+v %v cause=%s", got, err, cause)
+		}
+		raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+		if !strings.Contains(string(raw), `"reason": "RESOURCE:MEMORY"`) || strings.Contains(string(raw), `"task"`) {
+			t.Fatalf("retained failures were not canonical: %s", raw)
+		}
+	}
+}
+
+func TestReconcileRetriesAPILaunchErrorsWithoutInventingOutcome(t *testing.T) {
+	for _, name := range []string{"ECS.ServerException", "ECS.AmazonECSException"} {
+		store, event := fixture(t)
+		event.Error, event.Cause = name, "An error occurred (ServerException) when calling the RunTask operation"
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" || got.EvidencePath != "" || got.ManifestSHA256 != "" || len(store.objects) != 1 {
+			t.Fatalf("%s did not retry without evidence: %+v %v objects=%d", name, got, err, len(store.objects))
+		}
+		event.LaunchAttempt = maxLaunchTry
+		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || len(store.objects) != 1 {
+			t.Fatalf("exhausted %s synthesized an absent outcome: %v objects=%d", name, err, len(store.objects))
+		}
+	}
+}
+
+func TestReconcileDoesNotRetryOversizedOrJSONScalarAPICauses(t *testing.T) {
+	oversized := strings.Repeat("x", maxCauseBytes+1)
+	for _, name := range []string{"ECS.ServerException", "ECS.AmazonECSException"} {
+		for _, cause := range []string{oversized, "null", `"message"`, "true", "1"} {
+			store, event := fixture(t)
+			event.Error, event.Cause = name, cause
+			got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+			if err == nil || got.Status == "retry" {
+				t.Fatalf("%s cause %q was retried: %+v %v", name, cause[:min(len(cause), 32)], got, err)
+			}
+			if len(store.objects) != 1 {
+				t.Fatalf("%s wrote %d objects", name, len(store.objects)-1)
+			}
+		}
+		store, event := fixture(t)
+		event.Error, event.Cause = name, strings.Repeat("x", maxCauseBytes)
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" {
+			t.Fatalf("max-sized bare %s was not retried: %+v %v", name, got, err)
+		}
+	}
+}
+
+func TestReconcileAPIErrorRetryClassification(t *testing.T) {
+	assertBareRetry := func(t *testing.T, errName, cause string) {
+		t.Helper()
+		store, event := fixture(t)
+		event.Error, event.Cause = errName, cause
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" || got.EvidencePath != "" || len(store.objects) != 1 {
+			t.Fatalf("%s: %+v %v objects=%d", errName, got, err, len(store.objects))
+		}
+	}
+	assertUnreconciled := func(t *testing.T, errName, cause string) {
+		t.Helper()
+		store, event := fixture(t)
+		event.Error, event.Cause = errName, cause
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err == nil || got.Status == "retry" {
+			t.Fatalf("%s was retried: %+v %v", errName, got, err)
+		}
+		if len(store.objects) != 1 {
+			t.Fatalf("%s wrote %d objects", errName, len(store.objects)-1)
+		}
+	}
+	for _, errName := range []string{"ECS.ServerException", "ECS.AmazonECSException"} {
+		t.Run("plaintext "+errName, func(t *testing.T) {
+			assertBareRetry(t, errName, "An error occurred (ServerException) when calling the RunTask operation")
+		})
+		t.Run("rate envelope "+errName, func(t *testing.T) {
+			assertBareRetry(t, errName, `{"Message":"Rate exceeded"}`)
+		})
+		t.Run("typed envelope "+errName, func(t *testing.T) {
+			assertBareRetry(t, errName, `{"__type":"ServerException","message":"Service unavailable"}`)
+		})
+		t.Run("malformed object "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{not-json`)
+		})
+		t.Run("malformed array "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `[broken`)
+		})
+		t.Run("json string "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `"message"`)
+		})
+		t.Run("json null "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, "null")
+		})
+		t.Run("json true "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, "true")
+		})
+		t.Run("json number "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, "1")
+		})
+		t.Run("task identity "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"TaskArn":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","StopCode":"TaskFailedToStart"}`)
+		})
+		t.Run("uppercase task identity "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"TASKARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","STOPCODE":"TaskFailedToStart","CONTAINERS":[]}`)
+		})
+		t.Run("mixed-case task identity "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","StopCODE":"EssentialContainerExited"}`)
+		})
+		t.Run("failures "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"Failures":[{"reason":""}]}`)
+		})
+		t.Run("uppercase failures "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"FAILURES":[{"REASON":"RESOURCE:MEMORY"}]}`)
+		})
+		t.Run("oversized "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, strings.Repeat("x", maxCauseBytes+1))
+		})
+	}
+}
+
+func TestReconcileDoesNotRetryStructuredAmazonECSExceptionThatFailsProof(t *testing.T) {
+	t.Run("started task", func(t *testing.T) {
+		store, event := fixture(t)
+		event.Error = "ECS.AmazonECSException"
+		var cause map[string]any
+		if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+			t.Fatal(err)
+		}
+		cause["StartedAt"] = "2026-09-12T03:46:12Z"
+		raw, err := json.Marshal(cause)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event.Cause = string(raw)
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err == nil || got.Status == "retry" || !strings.Contains(err.Error(), "does not prove") {
+			t.Fatalf("started AmazonECSException cause was retried: %+v %v", got, err)
+		}
+		if len(store.objects) != 1 {
+			t.Fatalf("started AmazonECSException wrote %d objects", len(store.objects)-1)
+		}
+	})
+	t.Run("wrong run", func(t *testing.T) {
+		store, event := fixture(t)
+		event.Error = "ECS.AmazonECSException"
+		var cause map[string]any
+		if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+			t.Fatal(err)
+		}
+		overrides := cause["Overrides"].(map[string]any)
+		containers := overrides["ContainerOverrides"].([]any)
+		environment := containers[0].(map[string]any)["Environment"].([]any)
+		environment[0].(map[string]any)["Value"] = strings.Replace(environment[0].(map[string]any)["Value"].(string), event.RunID, "wrongrunidentity0", 1)
+		raw, err := json.Marshal(cause)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event.Cause = string(raw)
+		got, handleErr := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if handleErr == nil || got.Status == "retry" || !strings.Contains(handleErr.Error(), "does not match") {
+			t.Fatalf("mis-bound AmazonECSException cause was retried: %+v %v", got, handleErr)
+		}
+	})
+}
+
+func TestReconcileRejectsMalformedFailuresWithoutFallingThroughToTask(t *testing.T) {
+	tooMany := make([]string, 17)
+	for i := range tooMany {
+		tooMany[i] = `{"reason":"RESOURCE:MEMORY"}`
+	}
+	for _, cause := range []string{
+		`{"Failures":[{"reason":""}]}`,
+		`{"Failures":[` + strings.Join(tooMany, ",") + `]}`,
+		`{"failures":[{"reason":"` + strings.Repeat("x", 2049) + `"}]}`,
+	} {
+		store, event := fixture(t)
+		event.Error = "AmazonECS.Unknown"
+		event.Cause = cause
+		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil {
+			t.Fatalf("malformed Failures were accepted: %s", cause)
+		}
+		if len(store.objects) != 1 {
+			t.Fatalf("malformed Failures wrote %d objects", len(store.objects)-1)
+		}
+	}
+	store, event := fixture(t)
+	event.Error = "ECS.AmazonECSException"
+	event.Cause = `{"Failures":[{"reason":""}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err == nil || got.Status == "retry" {
+		t.Fatalf("malformed AmazonECSException Failures were retried as a bare API error: %+v %v", got, err)
+	}
+}
+
+func TestReconcileAcceptsAmazonECSUnknownTaskFailedToStartCause(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "AmazonECS.Unknown"
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("TaskFailedToStart under AmazonECS.Unknown rejected: %+v %v", got, err)
+	}
+}
+
+func TestReconcileAcceptsPendingContainerAndZeroStartedAt(t *testing.T) {
+	store, event := fixture(t)
+	var cause map[string]any
+	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+		t.Fatal(err)
+	}
+	cause["StartedAt"] = 0
+	container := cause["Containers"].([]any)[0].(map[string]any)
+	container["LastStatus"] = "PENDING"
+	container["StartedAt"] = 0
+	raw, err := json.Marshal(cause)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Cause = string(raw)
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("pending pre-start cause rejected: %+v %v", got, err)
+	}
+	evidence := string(store.objects["runs/"+event.RunID+"/"+got.EvidencePath])
+	if !strings.Contains(evidence, `"container_last_status": "PENDING"`) || !strings.Contains(evidence, `"started_at": "unavailable"`) {
+		t.Fatalf("pending zero-timestamp cause was not retained: %s", evidence)
+	}
+}
+
+func TestReconcileRejectsCauseBoundToAnotherRun(t *testing.T) {
+	store, event := fixture(t)
+	var cause map[string]any
+	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+		t.Fatal(err)
+	}
+	overrides := cause["Overrides"].(map[string]any)
+	containers := overrides["ContainerOverrides"].([]any)
+	environment := containers[0].(map[string]any)["Environment"].([]any)
+	environment[0].(map[string]any)["Value"] = strings.Replace(environment[0].(map[string]any)["Value"].(string), event.RunID, "wrongrunidentity0", 1)
+	raw, _ := json.Marshal(cause)
+	event.Cause = string(raw)
+	if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("wrong-run cause was accepted: %v", err)
+	}
+}
+
+func fixture(t *testing.T) (*memoryStore, Event) {
+	t.Helper()
+	runID, attemptID := "abcdefghijklmnop", "antigravity00001"
+	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 1, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40), SelectedProviders: []string{"antigravity"}, PreparedAt: "2026-09-12T03:45:00Z", Artifacts: []prepare.Artifact{{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)}, {Path: "context/README.md", SizeBytes: 1, SHA256: strings.Repeat("b", 64)}, {Path: "diff.patch", SizeBytes: 1, SHA256: strings.Repeat("c", 64)}}, Settings: &reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: reviewsettings.Defaults()}}
+	raw, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memoryStore{objects: map[string][]byte{"runs/" + runID + "/run-manifest.json": raw}, getErr: map[string]error{}}
+	digest := "sha256:" + strings.Repeat("d", 64)
+	repoURI := "123456789012.dkr.ecr.us-east-1.amazonaws.com/mar-images"
+	task := "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id"
+	taskDef := "arn:aws:ecs:us-east-1:123456789012:task-definition/antigravity:29"
+	cluster := "arn:aws:ecs:us-east-1:123456789012:cluster/cluster"
+	reviewRequest, _ := json.Marshal(causeRequest{RunID: runID, Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Provider: "antigravity", ProviderAttemptID: attemptID})
+	cause, _ := json.Marshal(map[string]any{"AvailabilityZone": "us-east-1a", "ClusterArn": cluster, "CreatedAt": "2026-09-12T03:46:09Z", "ExecutionStoppedAt": "2026-09-12T03:46:42Z", "LaunchType": "FARGATE", "PlatformVersion": "1.4.0", "PullStartedAt": "2026-09-12T03:46:10Z", "PullStoppedAt": "2026-09-12T03:46:41Z", "StopCode": "TaskFailedToStart", "StoppedAt": "2026-09-12T03:46:42Z", "StoppedReason": "CannotPullContainerError: image manifest unavailable", "TaskArn": task, "TaskDefinitionArn": taskDef, "Containers": []map[string]any{{"ContainerArn": task + "/host", "Image": repoURI + "@" + digest, "LastStatus": "STOPPED", "Name": "host", "Reason": "CannotPullContainerError"}}, "Overrides": map[string]any{"ContainerOverrides": []map[string]any{{"Command": []string{}, "Environment": []map[string]string{{"Name": "MAR_CLOUD_REQUEST", "Value": string(reviewRequest)}}, "EnvironmentFiles": []any{}, "Name": "host", "ResourceRequirements": []any{}}}}})
+	return store, Event{RunID: runID, Bucket: "mar-dev-bucket", Provider: "antigravity", ProviderAttemptID: attemptID, ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run", Error: "States.TaskFailed", Cause: string(cause), ExpectedCluster: cluster, ExpectedTaskDefinition: taskDef, ExpectedExecutionRole: "arn:aws:iam::123456789012:role/task-execution", ExpectedImage: repoURI + "@" + digest, ImageRepository: "mar-images", ImageRepositoryURI: repoURI, ImageDigest: digest}
+}
+
+var _ smithy.APIError = testAPIError{}

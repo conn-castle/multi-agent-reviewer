@@ -149,14 +149,17 @@ PostgreSQL access stay in trusted host code.
 
 ### Local development models
 
-Local development uses the lowest-cost requested native selections by default:
+Local development uses these requested native selections by default:
 
 | Agent | Native CLI model identifier | Reasoning effort |
 |---|---|---|
 | Codex | `gpt-5.6-luna` | `low` |
-| Claude | `sonnet` | `medium` |
+| Claude | `sonnet` | `high` |
 | Grok | `grok-4.6` | `low` |
 | Antigravity | `gemini-3.8-flash-low` | `low` |
+
+Claude separately defaults to **medium review intensity**. Reasoning effort maps
+to `--effort`; review intensity maps to the native `/review` level.
 
 These defaults apply to local reviews and other model-assisted development
 stages. The local normalizer uses Codex with `gpt-5.6-luna` and `low` reasoning.

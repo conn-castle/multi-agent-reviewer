@@ -27,6 +27,7 @@ type EvidenceConfig struct {
 	Store                                 artifacts.Store
 	Bucket, Prefix, Directory             string
 	Provider, Model, Reasoning, Operation string
+	ReviewIntensity                       string
 	Secrets                               []string
 	Result                                *EvidenceReference
 }
@@ -69,6 +70,7 @@ type EvidenceIndex struct {
 	Provider        string          `json:"provider"`
 	Model           string          `json:"requested_model"`
 	Reasoning       string          `json:"requested_reasoning"`
+	ReviewIntensity string          `json:"requested_review_intensity,omitempty"`
 	Operation       string          `json:"operation"`
 	Started         time.Time       `json:"started"`
 	Finished        time.Time       `json:"finished"`
@@ -139,6 +141,12 @@ func startEvidence(cfg *EvidenceConfig) *evidenceCapture {
 	c.uploads, c.uploadDone = make(chan evidenceUpload, 1024), make(chan struct{})
 	go c.upload()
 	c.index = EvidenceIndex{Version: "execution-evidence.v1", Provider: cfg.Provider, Model: cfg.Model, Reasoning: cfg.Reasoning, Operation: cfg.Operation, Started: now.UTC(), Chunks: []EvidenceChunk{}}
+	if cfg.Provider == Claude && cfg.Operation == "review" {
+		c.index.ReviewIntensity = cfg.ReviewIntensity
+		if c.index.ReviewIntensity == "" {
+			c.index.ReviewIntensity = "medium"
+		}
+	}
 	c.index.NativeVersion = os.Getenv("MAR_NATIVE_VERSION")
 	c.index.Unavailable = []string{"unemitted provider internals", "unflushed output after abrupt host loss"}
 	switch cfg.Provider {

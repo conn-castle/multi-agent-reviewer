@@ -31,13 +31,14 @@ type Reviewer interface {
 
 // ReviewRequest is the exact product request contract.
 type ReviewRequest struct {
-	CheckoutPath string
-	ContextPath  string
-	BaseCommit   string
-	HeadCommit   string
-	OutputPath   string
-	Model        string
-	Reasoning    string
+	CheckoutPath    string
+	ContextPath     string
+	BaseCommit      string
+	HeadCommit      string
+	OutputPath      string
+	Model           string
+	Reasoning       string
+	ReviewIntensity string
 }
 
 // Config is per-invocation adapter configuration. Empty fields use container
