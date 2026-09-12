@@ -25,3 +25,23 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 		t.Fatal("scope violated publication envelope")
 	}
 }
+
+func TestFullAdmittedReviewDoesNotClaimIncrementalScope(t *testing.T) {
+	head := strings.Repeat("b", 40)
+	base := strings.Repeat("a", 40)
+	m := prepare.Manifest{
+		Admission:         &reviewprogress.Admission{},
+		SelectedProviders: []string{"codex", "claude"},
+		ReviewRanges: map[string]prepare.ReviewRange{
+			"codex":  {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
+			"claude": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
+		},
+	}
+	r, err := Render("abcdefghijklmnop", head, normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.Body, "codex: full") || strings.Contains(r.Body, "Earlier findings are not reassessed") {
+		t.Fatalf("full review mislabeled as incremental: %s", r.Body)
+	}
+}

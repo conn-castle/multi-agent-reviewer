@@ -73,7 +73,9 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		if a.Head != "" {
 			head = a.Head
 		}
-		writeReportingHead(ctx, store, req.Bucket, req.RunID, head)
+		if writeErr := writeReportingHead(ctx, store, req.Bucket, req.RunID, head); writeErr != nil {
+			return a, writeErr
+		}
 		return a, err
 	}})
 	phase(err)
@@ -107,7 +109,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	return out, nil
 }
 
-func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runID, head string) {
+func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runID, head string) error {
 	body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
 	size, sum := artifacts.HashBytes(body)
 	reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -123,6 +125,7 @@ func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runI
 	if err != nil {
 		log.Printf("ERROR review_status_head_write_failed run_id=%s error=%v", runID, err)
 	}
+	return err
 }
 
 func writePreparationResult(ctx context.Context, store artifacts.Store, req PrepareRequest, duplicate bool) error {

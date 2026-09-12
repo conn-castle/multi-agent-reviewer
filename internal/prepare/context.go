@@ -402,7 +402,7 @@ func writeREADME(contextDir string, req Request, resolved *resolvedPR, observed 
 			fmt.Fprintf(&b, "- %s review: %s, `%s...%s` (%s)\n", provider, r.Scope, r.BaseCommit, resolved.HeadCommit, r.Reason)
 		}
 	}
-	if req.Admission != nil {
+	if HasIncrementalRange(req.Providers, req.ReviewRanges) {
 		b.WriteString("\nIncremental ranges cover only changes since that provider's successful review. Earlier findings are not reassessed or resolved by a clean incremental review. The full PR diff and surrounding repository context remain available.\n")
 	}
 	fmt.Fprintf(&b, "- Head commit: `%s`\n", resolved.HeadCommit)

@@ -120,6 +120,9 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	if !strings.Contains(page.Body.String(), `id="claude_reasoning" name="claude_reasoning" value="medium"`) {
 		t.Fatal("new installation did not display Claude medium effort")
 	}
+	if strings.Contains(page.Body.String(), "recommends approval or changes") || !strings.Contains(page.Body.String(), "advisory COMMENT review") {
+		t.Fatal("synthesis copy still describes approval-or-change recommendations")
+	}
 	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}}
 	for p, v := range d.Defaults.Reviewers {
 		form.Set(p+"_model", v.Model)

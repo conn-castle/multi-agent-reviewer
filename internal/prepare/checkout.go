@@ -24,11 +24,7 @@ func materializeCheckout(ctx context.Context, deps Deps, hub githubCLI, req Requ
 		return fmt.Errorf("git checkout could not be initialized")
 	}
 	url := deps.RemoteURL(req.Owner, req.Name)
-	refspecs := []string{
-		"+" + resolved.HeadCommit + ":refs/mar/head",
-		"+" + resolved.BaseCommit + ":refs/mar/base",
-	}
-	if err := deps.gitFetch(ctx, dest, url, refspecs); err != nil {
+	if err := fetchReviewedCommits(ctx, deps, dest, url, req.PullNumber, resolved.HeadCommit, resolved.BaseCommit); err != nil {
 		return err
 	}
 	headType, err := deps.git(ctx, dest, "cat-file", "-t", "--end-of-options", resolved.HeadCommit)
@@ -62,6 +58,36 @@ func materializeCheckout(ctx context.Context, deps Deps, hub githubCLI, req Requ
 	}
 	_ = hub
 	return nil
+}
+
+func fetchReviewedCommits(ctx context.Context, deps Deps, dest, url string, pullNumber int, head, base string) error {
+	// Fork PR heads are often reachable only through the base repository's
+	// pull ref. Fetch that first so the pinned SHA can be named locally even
+	// when the remote refuses a raw SHA want.
+	_ = deps.gitFetch(ctx, dest, url, []string{fmt.Sprintf("+refs/pull/%d/head:refs/mar/pull-head", pullNumber)})
+	if err := fetchPinnedRef(ctx, deps, dest, url, "refs/mar/base", base); err != nil {
+		return err
+	}
+	return fetchPinnedRef(ctx, deps, dest, url, "refs/mar/head", head)
+}
+
+func fetchPinnedRef(ctx context.Context, deps Deps, dest, url, ref, sha string) error {
+	if err := deps.gitFetch(ctx, dest, url, []string{"+" + sha + ":" + ref}); err == nil {
+		return nil
+	}
+	if err := updateRefIfPresent(ctx, deps, dest, ref, sha); err != nil {
+		return fmt.Errorf("git fetch of the reviewed commits failed")
+	}
+	return nil
+}
+
+func updateRefIfPresent(ctx context.Context, deps Deps, dest, ref, sha string) error {
+	got, err := deps.git(ctx, dest, "cat-file", "-t", "--end-of-options", sha)
+	if err != nil || got != "commit" {
+		return fmt.Errorf("reviewed commit is not present")
+	}
+	_, err = deps.git(ctx, dest, "update-ref", "--", ref, sha)
+	return err
 }
 
 func rejectUnsupportedFeatures(ctx context.Context, deps Deps, dir, head, base string) error {

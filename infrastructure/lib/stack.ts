@@ -741,7 +741,11 @@ export class ReviewerStack extends cdk.Stack {
       );
       stage.definition.taskRole.addToPrincipalPolicy(
         new iam.PolicyStatement({
-          actions: ["dynamodb:GetItem", "dynamodb:PutItem"],
+          actions: [
+            "dynamodb:GetItem",
+            "dynamodb:PutItem",
+            "dynamodb:TransactWriteItems",
+          ],
           resources: [authTable.tableArn],
           conditions: {
             "ForAllValues:StringEquals": {

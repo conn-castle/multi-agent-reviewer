@@ -192,7 +192,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 				fmt.Fprintf(&summary, "- %s: %s review `%s...%s` (%s).\n", p, scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
 			}
 		}
-		if run.Admission != nil {
+		if prepare.HasIncrementalRange(run.SelectedProviders, run.ReviewRanges) {
 			summary.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved.\n\n")
 		}
 	}

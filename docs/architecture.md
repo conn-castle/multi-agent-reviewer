@@ -896,6 +896,9 @@ future automatic triggers; it does not rerun previous rejected executions.
 Admission retries reuse their original commits, coverage and outcome. This does
 not promise that all preparation artifacts can be recreated after partial
 immutable uploads. Admitted runs finish their pinned heads after newer pushes.
+Review-progress records do not set the table's `expires` attribute; they are
+retained until the table is removed so retries, duplicate-head suppression, and
+provider coverage checkpoints remain available.
 
 Each provider has its own successful coverage checkpoint. After normalization,
 publication and history succeed, successful providers advance their checkpoints;

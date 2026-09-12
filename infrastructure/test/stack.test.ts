@@ -915,7 +915,11 @@ test("only live prepare and finalize tasks can persist review progress", () => {
     }
     expect(grants).toHaveLength(1);
     expect(grants[0]).toMatchObject({
-      Action: ["dynamodb:GetItem", "dynamodb:PutItem"],
+      Action: [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:TransactWriteItems",
+      ],
       Condition: {
         "ForAllValues:StringEquals": {
           "dynamodb:LeadingKeys": ["review-progress"],

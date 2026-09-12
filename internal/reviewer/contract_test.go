@@ -315,7 +315,8 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 			}
 			prompt := argValue(runner.spec.Args, test.promptFlag)
 			if test.provider == Claude {
-				if want := "/review low " + req.BaseCommit + "..." + req.HeadCommit; prompt != want {
+				want := "/review low " + req.BaseCommit + "..." + req.HeadCommit + " " + reviewInstruction(req)
+				if prompt != want {
 					t.Fatalf("Claude native review target: got %q, want %q", prompt, want)
 				}
 			} else if !strings.Contains(prompt, req.ContextPath) || !strings.Contains(prompt, req.BaseCommit+"..."+req.HeadCommit) {

@@ -23,6 +23,16 @@ func (m Manifest) ReviewBase(provider string) string {
 	return m.BaseCommit
 }
 
+// HasIncrementalRange reports whether any selected provider is reviewing incrementally.
+func HasIncrementalRange(providers []string, ranges map[string]ReviewRange) bool {
+	for _, provider := range providers {
+		if ranges[provider].Scope == "incremental" {
+			return true
+		}
+	}
+	return false
+}
+
 func reviewRanges(ctx context.Context, d Deps, req Request, pr resolvedPR, dir string) (map[string]ReviewRange, error) {
 	if req.Admission == nil {
 		return nil, nil
