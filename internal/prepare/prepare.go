@@ -10,19 +10,22 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // Request is one trusted GitHub preparation.
 type Request struct {
-	Settings   *reviewsettings.Snapshot
-	Owner      string
-	Name       string
-	PullNumber int
-	Providers  []string
-	RunID      string
-	WorkDir    string
+	Admission    *reviewprogress.Admission
+	ReviewRanges map[string]ReviewRange
+	Settings     *reviewsettings.Snapshot
+	Owner        string
+	Name         string
+	PullNumber   int
+	Providers    []string
+	RunID        string
+	WorkDir      string
 }
 
 // Result is the local prepared snapshot plus its completion manifest.
@@ -44,12 +47,10 @@ type Result struct {
 
 // Deps are the injectable git/gh boundaries.
 type Deps struct {
+	Admit     func(context.Context, int64, int, string, string) (reviewprogress.Admission, error)
 	Run       Runner
 	Now       func() time.Time
 	RemoteURL func(owner, name string) string
-	// ClaimHead runs once after resolving the current head and before cloning.
-	// Hosted preparation uses it to atomically suppress duplicate reviews.
-	ClaimHead func(context.Context, int64, int, string) error
 }
 
 func (d Deps) defaults() Deps {
@@ -149,10 +150,16 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	if err := validateResolvedSettings(req, resolved); err != nil {
 		return Result{}, err
 	}
-	if deps.ClaimHead != nil {
-		if err := deps.ClaimHead(ctx, resolved.RepositoryID, req.PullNumber, resolved.HeadCommit); err != nil {
+	if deps.Admit != nil {
+		a, err := deps.Admit(ctx, resolved.RepositoryID, req.PullNumber, resolved.HeadCommit, resolved.BaseCommit)
+		if err != nil {
 			return Result{}, err
 		}
+		if !validCommit(a.Head) || !validCommit(a.Base) {
+			return Result{}, fmt.Errorf("admitted commits are invalid")
+		}
+		req.Admission = &a
+		resolved.HeadCommit, resolved.BaseCommit = a.Head, a.Base
 	}
 
 	checkout := filepath.Join(req.WorkDir, "checkout")
@@ -160,6 +167,10 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		return Result{}, fmt.Errorf("checkout directory could not be created")
 	}
 	if err := materializeCheckout(ctx, deps, hub, req, &resolved, checkout); err != nil {
+		return Result{}, err
+	}
+	req.ReviewRanges, err = reviewRanges(ctx, deps, req, resolved, checkout)
+	if err != nil {
 		return Result{}, err
 	}
 

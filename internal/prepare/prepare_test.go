@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -218,6 +219,83 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 	}
 }
 
+func TestPrepareFetchesUnadvertisedForkHeadThroughPullRef(t *testing.T) {
+	origin, base, head := localRepo(t)
+	if err := gitAt(origin, "update-ref", "refs/pull/7/head", head); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitAt(origin, "update-ref", "HEAD", base); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitAt(origin, "update-ref", "refs/heads/main", base); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range [][]string{
+		{"uploadpack.allowAnySHA1InWant", "false"},
+		{"uploadpack.allowReachableSHA1InWant", "false"},
+		{"uploadpack.allowTipSHA1InWant", "false"},
+		{"uploadpack.allowRefInWant", "true"},
+	} {
+		if err := gitAt(origin, append([]string{"config"}, cfg...)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gitAt(origin, "config", "--add", "transfer.hideRefs", "refs/pull"); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	result, err := Prepare(context.Background(), Request{
+		Owner: "acme", Name: "widget", PullNumber: 7, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
+	}, Deps{
+		Run:       githubStub(t, base, head),
+		Now:       func() time.Time { return time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC) },
+		RemoteURL: func(string, string) string { return "file://" + origin },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.HeadCommit != head {
+		t.Fatalf("head=%s", result.HeadCommit)
+	}
+	gotHead, err := gitOutput(result.CheckoutDir, "rev-parse", "HEAD")
+	if err != nil || gotHead != head {
+		t.Fatalf("checkout head=%s err=%v", gotHead, err)
+	}
+}
+
+func TestContextREADMEWarnsOnlyForIncrementalRanges(t *testing.T) {
+	dir := t.TempDir()
+	head := strings.Repeat("b", 40)
+	base := strings.Repeat("a", 40)
+	resolved := &resolvedPR{Owner: "acme", Name: "widget", BaseCommit: base, HeadCommit: head, MergeBase: base}
+	req := Request{
+		Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"},
+		Admission:    &reviewprogress.Admission{},
+		ReviewRanges: map[string]ReviewRange{"codex": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"}},
+	}
+	if err := writeREADME(dir, req, resolved, time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "codex review: full") || strings.Contains(string(body), "Earlier findings are not reassessed") {
+		t.Fatalf("full review context=%s", body)
+	}
+	req.ReviewRanges["codex"] = ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("c", 40), Reason: "changes since successful provider review"}
+	if err := writeREADME(dir, req, resolved, time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	body, err = os.ReadFile(filepath.Join(dir, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "Earlier findings are not reassessed") {
+		t.Fatalf("incremental review context=%s", body)
+	}
+}
+
 func TestPrepareRejectsMismatchedSettingsBeforeClaim(t *testing.T) {
 	_, base, head := localRepo(t)
 	work := t.TempDir()
@@ -228,9 +306,9 @@ func TestPrepareRejectsMismatchedSettingsBeforeClaim(t *testing.T) {
 	claimed := false
 	_, err = Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work, Settings: &snapshot}, Deps{
 		Run: githubStub(t, base, head),
-		ClaimHead: func(context.Context, int64, int, string) error {
+		Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) {
 			claimed = true
-			return nil
+			return reviewprogress.Admission{}, nil
 		},
 	})
 	if claimed {
@@ -251,12 +329,12 @@ func TestPrepareClaimsCurrentResolvedHeadBeforeClone(t *testing.T) {
 	duplicate := errors.New("already claimed")
 	_, err := Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 7, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work}, Deps{
 		Run: githubStub(t, base, head),
-		ClaimHead: func(_ context.Context, repoID int64, pr int, sha string) error {
+		Admit: func(_ context.Context, repoID int64, pr int, sha, _ string) (reviewprogress.Admission, error) {
 			claimed = true
 			if repoID <= 0 || pr != 7 || sha != head {
 				t.Fatalf("claim identity=%d/%d/%s", repoID, pr, sha)
 			}
-			return duplicate
+			return reviewprogress.Admission{}, duplicate
 		},
 	})
 	if !claimed || !errors.Is(err, duplicate) {

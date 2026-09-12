@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
 const runID = "testrun000000001"
@@ -167,6 +168,52 @@ func TestTerminalResultCannotConfuseOrchestrationWithReviewSuccess(t *testing.T)
 	}
 	if len(h.checks) != 1 || result.Conclusion != h.checks[0].Conclusion {
 		t.Fatal("workflow projection diverged from Check")
+	}
+}
+
+func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
+	base := strings.Repeat("c", 40)
+	for _, tc := range []struct {
+		name     string
+		ranges   map[string]prepare.ReviewRange
+		wantNote bool
+	}{
+		{
+			name: "full",
+			ranges: map[string]prepare.ReviewRange{
+				"codex":  {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
+				"claude": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
+			},
+		},
+		{
+			name: "mixed",
+			ranges: map[string]prepare.ReviewRange{
+				"codex":  {Scope: "incremental", BaseCommit: strings.Repeat("d", 40), Reason: "changes since successful provider review"},
+				"claude": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
+			},
+			wantNote: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			var run prepare.Manifest
+			if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
+				t.Fatal(err)
+			}
+			run.Admission = &reviewprogress.Admission{RunID: run.RunID, Ordinal: 1, Head: run.HeadCommit, Base: run.BaseCommit}
+			if tc.wantNote {
+				run.Admission.Coverage = map[string]reviewprogress.Coverage{
+					"codex": {Ordinal: 1, Head: strings.Repeat("d", 40), Base: run.BaseCommit, Fingerprint: reviewprogress.Fingerprint(nil, "codex")},
+				}
+			}
+			run.ReviewRanges = tc.ranges
+			h.put("run-manifest.json", run)
+			check := h.report(t)
+			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote {
+				t.Fatalf("summary=%s", check.Output.Summary)
+			}
+		})
 	}
 }
 func (h *harness) prepared() {

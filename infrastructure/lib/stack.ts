@@ -262,12 +262,6 @@ export class ReviewerStack extends cdk.Stack {
       bucket,
       s3WritePrefix: "runs/",
     });
-    prepareTask.definition.taskRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:PutObject", "s3:GetObject"],
-        resources: [bucket.arnForObjects("review-heads/*")],
-      }),
-    );
 
     const reviewTasks: Record<string, StageTask> = {};
     for (const provider of [
@@ -740,6 +734,27 @@ export class ReviewerStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
     webhook.addEnvironment("MAR_AUTH_TABLE", authTable.tableName);
+    for (const stage of [prepareTask, finalizeTask]) {
+      stage.definition.defaultContainer!.addEnvironment(
+        "MAR_REVIEW_PROGRESS_TABLE",
+        authTable.tableName,
+      );
+      stage.definition.taskRole.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: [
+            "dynamodb:GetItem",
+            "dynamodb:PutItem",
+            "dynamodb:TransactWriteItems",
+          ],
+          resources: [authTable.tableArn],
+          conditions: {
+            "ForAllValues:StringEquals": {
+              "dynamodb:LeadingKeys": ["review-progress"],
+            },
+          },
+        }),
+      );
+    }
     webhook.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["dynamodb:GetItem"],
@@ -1409,6 +1424,20 @@ function reviewDefinition(
   });
   decision.when(
     sfn.Condition.jsonata(
+      `{% $states.input.preparation.review_limit_reached = true %}`,
+    ),
+    reportThen(
+      scope,
+      `${id}ReportReviewLimit`,
+      opts.reporting,
+      new sfn.Succeed(scope, `${id}ReviewLimit`, {
+        queryLanguage: sfn.QueryLanguage.JSONATA,
+        outputs: '{% "review_limit_reached" %}',
+      }),
+    ),
+  );
+  decision.when(
+    sfn.Condition.jsonata(
       `{% $states.input.preparation.duplicate_head = false %}`,
     ),
     reportThen(scope, `${id}ReportPrepared`, opts.reporting, map),
@@ -1625,6 +1654,7 @@ function ecsTask(
 
 function prepareRequest(): string {
   return `{% $string({
+    "automatic": $exists($states.input.automatic) ? $states.input.automatic : false,
     "settings": $exists($states.input.settings) ? $states.input.settings : null,
     "run_id": $states.input.run_id,
     "repository": $states.input.repository,

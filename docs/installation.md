@@ -276,6 +276,10 @@ settings. Each reviewer row controls enablement, native model ID, and reasoning
 effort. **Final review · Codex** separately controls the model and reasoning used to
 combine findings; disabling the Codex reviewer does not disable synthesis.
 
+Claude starts with medium reasoning effort. Its existing **Reasoning effort** field
+controls the native effort setting; installation defaults and repository overrides
+can change it. Previously saved selections remain unchanged.
+
 Antigravity Gemini variants are a single model selection, displayed as, for
 example, **Gemini 3.8 Flash (High)**. MAR stores the native ID
 `gemini-3.8-flash-high` and derives the matching effort automatically; there is
@@ -308,8 +312,15 @@ settings; `--providers` may narrow but cannot re-enable disabled reviewers.
 authentication and does not decrypt the GitHub App private key. Local
 development commands and credential-free `mar verify` fixtures keep their defaults.
 
-This configuration does not change review triggers, draft behavior, timeouts,
-same-head deduplication, or cancellation. Saving settings does not rerun a commit.
+Automatic reviews allow one initial review and two follow-ups by default. Set
+the follow-up limit to zero to allow only the initial automatic review. Admitted
+attempts consume the allowance even when they fail. Each provider reviews from
+its own last successful head when that history and its settings still apply;
+otherwise it performs a full review. Explicit `hosted-start` requests bypass the
+limit and automatic same-head deduplication without consuming or resetting the
+allowance. Saving settings does not rerun a commit; raising the limit permits
+later automatic triggers. Draft behavior, timeouts and no cancellation on newer
+commits remain unchanged.
 
 <a id="connect-codex-in-the-browser"></a>
 

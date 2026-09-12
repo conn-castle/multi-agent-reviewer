@@ -16,7 +16,7 @@ services:
   s3:
     image: localstack/localstack:4.11.1
     environment:
-      SERVICES: s3
+      SERVICES: s3,dynamodb
       AWS_DEFAULT_REGION: us-east-1
     ports:
       - "127.0.0.1:14566:4566"

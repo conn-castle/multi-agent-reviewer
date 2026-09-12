@@ -9,21 +9,41 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
 type Host struct {
-	Schemas func() (normalize.OperationSchemas, error)
-	Store   artifacts.Store
-	Now     func() time.Time
-	Prepare func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
-	Lookup  func(string) (string, bool)
-	Mint    func(ctx context.Context, owner, repo string, publication bool) (string, error)
+	Progress reviewprogress.Store
+	Schemas  func() (normalize.OperationSchemas, error)
+	Store    artifacts.Store
+	Now      func() time.Time
+	Prepare  func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
+	Lookup   func(string) (string, bool)
+	Mint     func(ctx context.Context, owner, repo string, publication bool) (string, error)
+}
+
+func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {
+	if h.Progress != nil {
+		return h.Progress, nil
+	}
+	table, ok := h.Lookup("MAR_REVIEW_PROGRESS_TABLE")
+	if !ok || table == "" {
+		return nil, fmt.Errorf("MAR_REVIEW_PROGRESS_TABLE is not configured")
+	}
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return reviewprogress.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, nil
 }
 
 func (h Host) defaults() Host {

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
@@ -40,6 +41,12 @@ type failStore struct {
 	err error
 }
 
+type existingObjectStore struct{ memStore }
+
+func (s *existingObjectStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
+	return artifacts.ErrAlreadyExists
+}
+
 func (s *failStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
 	return s.err
 }
@@ -49,8 +56,11 @@ func TestWriteReportingHeadLogsUnderlyingError(t *testing.T) {
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	want := errors.New("AccessDenied")
-	writeReportingHead(context.Background(), &failStore{err: want}, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
+	err := writeReportingHead(context.Background(), &failStore{err: want}, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
 	got := logs.String()
+	if !errors.Is(err, want) {
+		t.Fatalf("err=%v", err)
+	}
 	if !strings.Contains(got, "ERROR review_status_head_write_failed") || !strings.Contains(got, "abcdefghijklmnop") || !strings.Contains(got, "AccessDenied") {
 		t.Fatalf("log=%q", got)
 	}
@@ -61,7 +71,9 @@ func TestWriteReportingHeadSuccessIsSilent(t *testing.T) {
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	store := &memStore{objects: map[string][]byte{}}
-	writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
+	if err := writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40)); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(logs.String(), "ERROR") {
 		t.Fatalf("log=%q", logs.String())
 	}
@@ -77,8 +89,10 @@ func TestWriteReportingHeadTreatsIdenticalObjectAsSuccess(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	head := strings.Repeat("a", 40)
 	body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
-	store := &claimStore{memStore: memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/head.json": body}}}
-	writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", head)
+	store := &existingObjectStore{memStore: memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/head.json": body}}}
+	if err := writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", head); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(logs.String(), "ERROR") {
 		t.Fatalf("log=%q", logs.String())
 	}

@@ -28,6 +28,7 @@ type ProviderWork struct {
 }
 
 type PrepareRequest struct {
+	Automatic              bool                     `json:"automatic"`
 	Settings               *reviewsettings.Snapshot `json:"settings,omitempty"`
 	RunID                  string                   `json:"run_id"`
 	Repository             string                   `json:"repository"`

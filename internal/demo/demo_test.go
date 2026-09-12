@@ -456,6 +456,7 @@ case "$cmd" in
     exit 0
     ;;
   wait)
+    : > "$(dirname "$0")/wait-ready"
     exec sleep 60
     ;;
   inspect)
@@ -488,13 +489,30 @@ esac
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	// Cancel after the fake container has launched, not during setup on a busy
+	// race-test worker. The assertion still requires captured process evidence.
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(filepath.Join(dir, "wait-ready")); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 
 	result, err := Run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
 		ShortTimeoutProvider: reviewer.Codex,
-		Timeout:              100 * time.Millisecond,
+		Timeout:              10 * time.Second,
 	})
 	if result.RunDir != "" {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })

@@ -200,7 +200,7 @@ them to emit its findings schema. Structured extraction happens afterward.
 
 The shared hosted/local pipeline extracts each available source independently
 (with at most two concurrent calls in isolated native runtimes), then makes one
-duplicate-selection and verdict call. The existing Synthesis model/effort
+duplicate-selection and summary call. The existing Synthesis model/effort
 settings control these calls. Extraction does not repeatedly receive the diff.
 
 Extraction returns source-line starts and optional unique exact within-line anchors,
@@ -213,11 +213,10 @@ completeness: the model can still misclassify prose, so all decisions and source
 text remain inspectable.
 
 The combining model returns a complete disjoint partition of finding IDs,
-one original representative per group, a selection rationale, and the overall
-`APPROVE`, `REQUEST_CHANGES`, or `COMMENT` judgment. It cannot provide
+one original representative per group, a selection rationale, and an advisory
+summary with event `COMMENT`. It cannot provide
 replacement finding wording or dismiss findings. Ambiguous overlaps stay
-separate. The host validates every ID before accepting the result. Approval
-does not remove optional findings.
+separate. The host validates every ID before accepting the result.
 
 Rendering preserves the representative's original comment, labels the primary
 provider/model, and lists other providers that found the same issue. General
@@ -284,10 +283,10 @@ stored result without interpreting or changing comment locations. Preview and
 publication use the same rendered inline/general contract. Publication is one
 REST create of the overall body, inline comments, and review event. Submitted
 reviews are recovered by publisher identity, exact-commit, and the run marker.
-The publisher submits the normalized `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
-event. GitHub repository permissions, rulesets, and branch protection
-determine its effect on mergeability; this product does not calculate
-mergeability or combine provider verdicts into repository policy.
+All reviews publish as `COMMENT`, including replay of older normalized verdicts.
+MAR supplies advisory findings without approving or requesting changes. Humans
+own the merge decision; a future approval job based on review discussions is
+tracked in the backlog.
 
 Comment-count limits are defensive ceilings, not target review sizes. An
 expired deadline fails explicitly; it never drops comments or submits an
@@ -299,9 +298,8 @@ validated, correlated, and retried consistently.
 
 The one published review is posted by one configured product identity under
 the heading `# Multi-agent review` with a run-scoped recovery marker. Native
-provider outputs remain independently retained. A local test pull request must
-be authored by a different identity when the publisher needs to submit
-`APPROVE`. This avoids four separate installations, credentials, and permission
+provider outputs remain independently retained. This avoids four separate
+installations, credentials, and permission
 models; provider diversity is preserved as raw history, not misrepresented as
 four independent GitHub approval identities.
 
@@ -885,25 +883,40 @@ without waiting for Fargate. GitHub delivery identity provides a deterministic
 execution name for redelivery suppression. It does not pin the payload's head:
 the preparer resolves the current head immediately before checkout preparation.
 
-Before cloning, preparation conditionally creates
-`review-heads/<repository-id>/<pr-number>/<head-sha>.json` in S3 using
-`If-None-Match: *`. Only the owning run may proceed. Concurrent triggers that
-resolve the same head finish as `duplicate_head`, before starting reviewers.
-The claim recognizes its original run if that run invokes preparation again;
-this is not a promise that the entire preparation stage is retryable after
-partial immutable uploads. Preparation does not automatically retry execution
-failures. Claims are permanent, including when preparation fails after claiming
-but before any agent starts; a new run cannot review that head again. This
-increment favors at-most-once review admission over automatic recovery of a
-failed preparation. The small, read-only preparation-result fetch has bounded
-retries. Distinct PRs or heads may proceed concurrently. Existing reviews are
-never cancelled when a newer head appears. Do not delete claims to bypass this
-guarantee.
+Before cloning, preparation atomically records admission in the existing
+management DynamoDB table under the `review-progress` partition. Conditional
+transactions update the per-PR counter and immutable run/head records together.
+The first automatic review is followed by at most two automatic follow-ups by
+default; installation defaults and repository overrides can change that limit,
+including zero. Admitted attempts count even if preparation or providers fail.
+Automatic triggers for an already admitted head finish as `duplicate_head`.
+Explicit `hosted-start` requests bypass head deduplication and the limit, neither
+consuming nor resetting the automatic allowance. Increasing the limit permits
+future automatic triggers; it does not rerun previous rejected executions.
+Admission retries reuse their original commits, coverage and outcome. This does
+not promise that all preparation artifacts can be recreated after partial
+immutable uploads. Admitted runs finish their pinned heads after newer pushes.
+Review-progress records do not set the table's `expires` attribute; they are
+retained until the table is removed so retries, duplicate-head suppression, and
+provider coverage checkpoints remain available.
+
+Each provider has its own successful coverage checkpoint. After normalization,
+publication and history succeed, successful providers advance their checkpoints;
+failed siblings retain prior coverage. An older admission finishing late cannot
+replace a newer checkpoint. The native review base is the provider's previous
+successful head only when it remains an ancestor and the PR base and provider
+model/reasoning match. Otherwise the provider performs a full review with a
+recorded reason. The complete checkout, GitHub context and full postable PR diff
+remain available. Manifests, published bodies and Checks identify each provider's
+range; a clean incremental review does not reassess or resolve earlier findings.
+Legacy runs do not acquire invented coverage.
 
 Preparation writes `runs/<run-id>/preparation.json`, which Step Functions reads
-to distinguish a prepared snapshot from a duplicate. Missing/invalid results
+to distinguish a prepared snapshot, duplicate or exhausted automatic allowance.
+The last case completes an actionable non-success Check without starting providers.
+Missing/invalid results
 and S3 failures fail the workflow; they are not interpreted as duplicates.
-Full native review history remains in S3/Aurora, independently of head claims.
+Full native review history remains in S3/Aurora, independently of admission state.
 There is no additional database, always-running listener, or authentication queue.
 
 A failure to authenticate a delivery or start its workflow returns an explicit

@@ -141,7 +141,7 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 		}
 		settings = &resolved
 	}
-	input, err := hosted.NewExecutionInput(hosted.StartOptions{Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket, Settings: settings})
+	input, err := hosted.NewExecutionInput(hosted.StartOptions{Automatic: true, Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket, Settings: settings})
 	if err != nil {
 		return reply(500, "review input could not be created")
 	}

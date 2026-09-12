@@ -1,9 +1,11 @@
 package finalize
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
 // ReviewRequest is the GitHub create-review payload and the preview body source.
@@ -28,7 +30,7 @@ func MarkerLine(runID string) string {
 }
 
 // Render builds the GitHub review request. Preview must use this same struct.
-func Render(runID, headCommit string, review normalize.Review) (ReviewRequest, error) {
+func Render(runID, headCommit string, review normalize.Review, manifests ...prepare.Manifest) (ReviewRequest, error) {
 	if normalize.ContainsMarkerSentinel(review) {
 		return ReviewRequest{}, fail("render", "normalized output contains the publication marker sentinel")
 	}
@@ -38,6 +40,20 @@ func Render(runID, headCommit string, review normalize.Review) (ReviewRequest, e
 	marker := MarkerLine(runID)
 	heading := "# Multi-agent review"
 	overall := strings.TrimRight(review.OverallMarkdown, "\n")
+	if len(manifests) > 0 && manifests[0].Admission != nil {
+		m := manifests[0]
+		var scope strings.Builder
+		for _, p := range m.SelectedProviders {
+			r := m.ReviewRanges[p]
+			fmt.Fprintf(&scope, "- %s: %s review `%s...%s` (%s).\n", p, r.Scope, r.BaseCommit, headCommit, r.Reason)
+		}
+		if prepare.HasIncrementalRange(m.SelectedProviders, m.ReviewRanges) {
+			scope.WriteString("\nIncremental reviews cover only those changes. Earlier findings are not reassessed or resolved by a clean incremental review.\n\n")
+		} else if scope.Len() > 0 {
+			scope.WriteString("\n")
+		}
+		overall = scope.String() + overall
+	}
 	body := heading + "\n\n" + overall + "\n\n" + marker
 	if len(body) > normalize.GitHubReviewBodyLimit {
 		return ReviewRequest{}, fail("render", "rendered review exceeds the GitHub body limit")
@@ -57,7 +73,8 @@ func Render(runID, headCommit string, review normalize.Review) (ReviewRequest, e
 	return ReviewRequest{
 		CommitID: headCommit,
 		Body:     body,
-		Event:    string(review.Event),
+		// Publication is advisory even when replaying older normalized verdicts.
+		Event:    string(normalize.EventComment),
 		Comments: comments,
 	}, nil
 }

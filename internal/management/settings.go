@@ -31,17 +31,19 @@ type settingsRow struct {
 }
 
 type settingsView struct {
-	Revision        int64
-	Repository      Repository
-	Repositories    []Repository
-	Inaccessible    []Repository
-	Rows            []settingsRow
-	Error           string
-	Saved           bool
-	EnabledCount    int
-	HasFieldErrors  bool
-	RepositoryError string
-	ListIncomplete  bool
+	Followups, DefaultFollowups string
+	FollowupsInherited          bool
+	Revision                    int64
+	Repository                  Repository
+	Repositories                []Repository
+	Inaccessible                []Repository
+	Rows                        []settingsRow
+	Error                       string
+	Saved                       bool
+	EnabledCount                int
+	HasFieldErrors              bool
+	RepositoryError             string
+	ListIncomplete              bool
 }
 
 func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, session Record) {
@@ -167,6 +169,9 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		effective = snapshot.Settings
 	}
 	override := doc.Repositories[id]
+	v.Followups = strconv.Itoa(effective.FollowupLimit())
+	v.DefaultFollowups = strconv.Itoa(doc.Defaults.FollowupLimit())
+	v.FollowupsInherited = v.Repository.ID > 0 && override.AutomaticFollowups == nil
 	for _, p := range reviewsettings.Providers {
 		_, overridden := override.Reviewers[p]
 		value := effective.Reviewers[p]
@@ -204,6 +209,23 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 		} else {
 			updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
+			v.FollowupsInherited = v.Repository.ID > 0 && r.PostForm.Get("followups_inherit") == "on"
+			if v.FollowupsInherited {
+				v.Followups = v.DefaultFollowups
+			} else if values, submitted := r.PostForm["automatic_followups"]; submitted {
+				v.Followups = strings.TrimSpace(values[0])
+				limit, parseErr := strconv.Atoi(v.Followups)
+				if parseErr != nil || limit < 0 {
+					v.Error = "Automatic follow-ups must be a non-negative whole number."
+				} else if v.Repository.ID > 0 {
+					updated.AutomaticFollowups = &limit
+				} else {
+					doc.Defaults.AutomaticFollowups = &limit
+				}
+			} else {
+				// Older open forms do not erase a saved follow-up override.
+				updated.AutomaticFollowups = override.AutomaticFollowups
+			}
 			for i := range v.Rows {
 				row := &v.Rows[i]
 				row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
@@ -251,7 +273,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 			if v.Error == "" {
 				if v.Repository.ID > 0 {
-					if len(updated.Reviewers) == 0 && updated.Synthesis == nil {
+					if len(updated.Reviewers) == 0 && updated.Synthesis == nil && updated.AutomaticFollowups == nil {
 						delete(doc.Repositories, id)
 					} else {
 						doc.Repositories[id] = updated

@@ -154,7 +154,7 @@ Local development uses the lowest-cost requested native selections by default:
 | Agent | Native CLI model identifier | Reasoning effort |
 |---|---|---|
 | Codex | `gpt-5.6-luna` | `low` |
-| Claude | `sonnet` | `low` |
+| Claude | `sonnet` | `medium` |
 | Grok | `grok-4.6` | `low` |
 | Antigravity | `gemini-3.8-flash-low` | `low` |
 

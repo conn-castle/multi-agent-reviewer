@@ -28,6 +28,9 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if input.Automatic {
+			t.Fatal("operator start consumed automatic admission")
+		}
 		want := 3
 		if len(providers) > 0 {
 			want = 1

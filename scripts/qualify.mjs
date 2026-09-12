@@ -21,7 +21,13 @@ function candidateHash() {
   const hash=createHash('sha256');
   for(const file of [...new Set(files.stdout.split('\0').filter(Boolean))].sort()) {
     if(!/^(cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
-    hash.update(file+'\0').update(readFileSync(join(root,file)));
+    hash.update(file+'\0');
+    try { hash.update('present\0').update(readFileSync(join(root,file))); }
+    catch(error) {
+      if(error.code!=='ENOENT') throw error;
+      // Unstaged tracked deletions remain in git ls-files --cached.
+      hash.update('deleted\0');
+    }
   }
   return hash.digest('hex');
 }
@@ -48,6 +54,7 @@ try {
     run('services','docker',['compose','-p','mar-qualification','-f','compose.qualification.yaml','up','-d','--wait']);
     run('go','go',['test','-race','./...','-count=1'],{
       MAR_SERVICE_QUALIFICATION:'1',MAR_QUALIFICATION_S3_ENDPOINT:'http://127.0.0.1:14566',
+      MAR_QUALIFICATION_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
       MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
     });

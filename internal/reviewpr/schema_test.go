@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -57,6 +58,10 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	v.Model = "sonnet[1m]"
 	snapshot.Settings.Reviewers["claude"] = v
 	configured.Settings = &snapshot
+	limit := 0
+	configured.Settings.Settings.AutomaticFollowups = &limit
+	configured.Admission = &reviewprogress.Admission{RunID: configured.RunID, Ordinal: 2, Head: configured.HeadCommit, Base: configured.BaseCommit, Coverage: map[string]reviewprogress.Coverage{"codex": {Ordinal: 1, Head: strings.Repeat("c", 40), Base: configured.BaseCommit, Fingerprint: reviewprogress.Fingerprint(&snapshot, "codex")}}}
+	configured.ReviewRanges = map[string]prepare.ReviewRange{"codex": {Scope: "incremental", BaseCommit: strings.Repeat("c", 40), Reason: "changes since successful provider review"}, "grok": {Scope: "full", BaseCommit: configured.BaseCommit, Reason: "no successful provider coverage"}}
 	configuredRaw, err := json.Marshal(configured)
 	if err != nil {
 		t.Fatal(err)
