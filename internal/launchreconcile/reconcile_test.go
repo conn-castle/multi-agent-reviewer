@@ -625,8 +625,17 @@ func TestReconcileAPIErrorRetryClassification(t *testing.T) {
 		t.Run("task identity "+errName, func(t *testing.T) {
 			assertUnreconciled(t, errName, `{"TaskArn":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","StopCode":"TaskFailedToStart"}`)
 		})
+		t.Run("uppercase task identity "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"TASKARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","STOPCODE":"TaskFailedToStart","CONTAINERS":[]}`)
+		})
+		t.Run("mixed-case task identity "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","StopCODE":"EssentialContainerExited"}`)
+		})
 		t.Run("failures "+errName, func(t *testing.T) {
 			assertUnreconciled(t, errName, `{"Failures":[{"reason":""}]}`)
+		})
+		t.Run("uppercase failures "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"FAILURES":[{"REASON":"RESOURCE:MEMORY"}]}`)
 		})
 		t.Run("oversized "+errName, func(t *testing.T) {
 			assertUnreconciled(t, errName, strings.Repeat("x", maxCauseBytes+1))

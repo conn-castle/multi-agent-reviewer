@@ -557,8 +557,9 @@ func retryableLaunchAPIError(e Event) bool {
 		if json.Unmarshal([]byte(trimmed), &obj) != nil {
 			return false
 		}
-		for _, key := range []string{"TaskArn", "taskArn", "StopCode", "stopCode", "ClusterArn", "clusterArn", "Containers", "containers", "Failures", "failures"} {
-			if _, ok := obj[key]; ok {
+		for key := range obj {
+			switch strings.ToLower(key) {
+			case "taskarn", "stopcode", "clusterarn", "containers", "failures":
 				return false
 			}
 		}
