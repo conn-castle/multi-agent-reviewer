@@ -538,19 +538,38 @@ func launchErrorName(name string) bool {
 	}
 }
 
-// retryableLaunchAPIError is a bare ECS RunTask API failure whose Cause is not
-// JSON and is within maxCauseBytes. Remaining outer launches may retry it
-// without inventing a launch_failed outcome. Oversized causes and JSON values,
-// including scalars, stay unreconciled.
+// retryableLaunchAPIError is a bare ECS RunTask API failure within
+// maxCauseBytes. Remaining outer launches may retry it without inventing a
+// launch_failed outcome. Plaintext and JSON API envelopes without task or
+// Failures identity retry. Oversized causes, JSON scalars, malformed object or
+// array text, and structured task/Failures documents stay unreconciled.
 func retryableLaunchAPIError(e Event) bool {
-	if e.Error != "ECS.ServerException" && e.Error != "ECS.AmazonECSException" {
-		return false
-	}
-	if len(e.Cause) > maxCauseBytes {
+	if e.Error != "ECS.ServerException" && e.Error != "ECS.AmazonECSException" || len(e.Cause) > maxCauseBytes {
 		return false
 	}
 	trimmed := strings.TrimSpace(e.Cause)
-	return trimmed == "" || !json.Valid([]byte(trimmed))
+	if trimmed == "" {
+		return true
+	}
+	switch trimmed[0] {
+	case '{':
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(trimmed), &obj) != nil {
+			return false
+		}
+		for _, key := range []string{"TaskArn", "taskArn", "StopCode", "stopCode", "ClusterArn", "clusterArn", "Containers", "containers", "Failures", "failures"} {
+			if _, ok := obj[key]; ok {
+				return false
+			}
+		}
+		return true
+	case '[', '"':
+		return false
+	case 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return !json.Valid([]byte(trimmed))
+	default:
+		return true
+	}
 }
 
 func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {

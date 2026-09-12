@@ -572,6 +572,68 @@ func TestReconcileDoesNotRetryOversizedOrJSONScalarAPICauses(t *testing.T) {
 	}
 }
 
+func TestReconcileAPIErrorRetryClassification(t *testing.T) {
+	assertBareRetry := func(t *testing.T, errName, cause string) {
+		t.Helper()
+		store, event := fixture(t)
+		event.Error, event.Cause = errName, cause
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" || got.EvidencePath != "" || len(store.objects) != 1 {
+			t.Fatalf("%s: %+v %v objects=%d", errName, got, err, len(store.objects))
+		}
+	}
+	assertUnreconciled := func(t *testing.T, errName, cause string) {
+		t.Helper()
+		store, event := fixture(t)
+		event.Error, event.Cause = errName, cause
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err == nil || got.Status == "retry" {
+			t.Fatalf("%s was retried: %+v %v", errName, got, err)
+		}
+		if len(store.objects) != 1 {
+			t.Fatalf("%s wrote %d objects", errName, len(store.objects)-1)
+		}
+	}
+	for _, errName := range []string{"ECS.ServerException", "ECS.AmazonECSException"} {
+		t.Run("plaintext "+errName, func(t *testing.T) {
+			assertBareRetry(t, errName, "An error occurred (ServerException) when calling the RunTask operation")
+		})
+		t.Run("rate envelope "+errName, func(t *testing.T) {
+			assertBareRetry(t, errName, `{"Message":"Rate exceeded"}`)
+		})
+		t.Run("typed envelope "+errName, func(t *testing.T) {
+			assertBareRetry(t, errName, `{"__type":"ServerException","message":"Service unavailable"}`)
+		})
+		t.Run("malformed object "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{not-json`)
+		})
+		t.Run("malformed array "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `[broken`)
+		})
+		t.Run("json string "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `"message"`)
+		})
+		t.Run("json null "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, "null")
+		})
+		t.Run("json true "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, "true")
+		})
+		t.Run("json number "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, "1")
+		})
+		t.Run("task identity "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"TaskArn":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id","StopCode":"TaskFailedToStart"}`)
+		})
+		t.Run("failures "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, `{"Failures":[{"reason":""}]}`)
+		})
+		t.Run("oversized "+errName, func(t *testing.T) {
+			assertUnreconciled(t, errName, strings.Repeat("x", maxCauseBytes+1))
+		})
+	}
+}
+
 func TestReconcileDoesNotRetryStructuredAmazonECSExceptionThatFailsProof(t *testing.T) {
 	t.Run("started task", func(t *testing.T) {
 		store, event := fixture(t)
