@@ -902,9 +902,14 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
       expect(payload.image_digest).toBeDefined();
       expect(payload.expected_execution_role).toBeDefined();
       expect(state.Output).toContain('"reconciliation"');
+      expect(state.Output).toContain("$sift");
+      expect(state.Output).not.toMatch(
+        /\$merge\(\[\$states\.input,\s*\{\s*"reconciliation"/,
+      );
       expect(JSON.stringify(state.Retry)).toContain("States.TaskFailed");
       expect(JSON.stringify(state.Catch)).toContain("$states.errorOutput");
       expect(JSON.stringify(state.Catch)).toContain("reconciliation_failure");
+      expect(JSON.stringify(state.Catch)).toContain("$sift");
     }
   }
 });
@@ -1509,16 +1514,23 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
         const retries =
           (state.Retry as Array<{ ErrorEquals?: string[] }>) ?? [];
         const errors = retries.flatMap((item) => item.ErrorEquals ?? []);
-        expect(errors).toContain("ECS.AmazonECSException");
-        expect(errors).toContain("ECS.ServerException");
-        expect(errors).toContain("AmazonECS.Unknown");
+        const catches = (state.Catch as Array<{ Output?: string }>) ?? [];
+        const isLaunchReconcile = catches.some((caught) =>
+          caught.Output?.includes("launch_failure"),
+        );
+        if (isLaunchReconcile) {
+          expect(state.Retry).toBeUndefined();
+        } else {
+          expect(errors).toContain("ECS.AmazonECSException");
+          expect(errors).toContain("ECS.ServerException");
+          expect(errors).toContain("AmazonECS.Unknown");
+        }
         const isFinalizer = name.includes("Finalize");
         if (isFinalizer) {
           expect(errors).toContain("States.TaskFailed");
         } else {
           expect(errors).not.toContain("States.TaskFailed");
         }
-        const catches = (state.Catch as Array<{ Output?: string }>) ?? [];
         for (const caught of catches) {
           if (caught.Output?.includes("launch_failure")) {
             expect(caught.Output).toContain("$states.errorOutput");

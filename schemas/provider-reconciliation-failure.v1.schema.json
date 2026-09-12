@@ -40,7 +40,9 @@
       "pattern": "^[a-z0-9]{16}$"
     },
     "launch_attempt": {
-      "type": "integer"
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
     },
     "execution_arn": {
       "type": "string",
@@ -53,7 +55,7 @@
     },
     "path": {
       "type": "string",
-      "pattern": "^providers/(codex|claude|antigravity|grok)/review/[a-z0-9]{16}/evidence/reconciliation-failures/-?[0-9]+-[a-zA-Z0-9-]{1,128}\\.json$"
+      "pattern": "^providers/(codex|claude|antigravity|grok)/review/[a-z0-9]{16}/evidence/reconciliation-failures/[0-2]-[a-zA-Z0-9-]{1,128}\\.json$"
     },
     "phase": {
       "type": "string",

@@ -352,6 +352,9 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 		{name: "malformed", phase: "launch_evidence", code: "invalid_launch_cause", mutate: func(_ *memoryStore, event *Event) {
 			event.Cause = "{"
 		}},
+		{name: "unselected", phase: "canonical_run", code: "unselected_provider", mutate: func(_ *memoryStore, event *Event) {
+			event.Provider = "grok"
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, event := fixture(t)
@@ -457,6 +460,60 @@ func TestReconcileAcceptsStepFunctionsECSMillisecondTimestamps(t *testing.T) {
 	}
 	if !strings.Contains(evidence, `"container_reason": "unavailable"`) {
 		t.Fatalf("missing container reason was not explicit: %s", evidence)
+	}
+}
+
+func TestReconcileRecordsAmazonECSUnknownFailuresWithoutTaskProof(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "AmazonECS.Unknown"
+	event.Cause = `{"Failures":[{"arn":"arn:aws:ecs:us-east-1:123456789012:cluster/cluster","reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("capacity failure was not recorded for retry: %+v %v", got, err)
+	}
+	raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	assertEvidenceSchema(t, "provider-launch-evidence.v1", raw)
+	if !strings.Contains(string(raw), `"error": "AmazonECS.Unknown"`) || !strings.Contains(string(raw), `"reason": "RESOURCE:MEMORY"`) || strings.Contains(string(raw), `"task"`) {
+		t.Fatalf("failures evidence missing or claimed task-start proof: %s", raw)
+	}
+	event.LaunchAttempt = maxLaunchTry
+	recorded, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || recorded.Status != "recorded" || recorded.ManifestSHA256 == "" {
+		t.Fatalf("exhausted failures were not committed: %+v %v", recorded, err)
+	}
+}
+
+func TestReconcileAcceptsAmazonECSUnknownTaskFailedToStartCause(t *testing.T) {
+	store, event := fixture(t)
+	event.Error = "AmazonECS.Unknown"
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("TaskFailedToStart under AmazonECS.Unknown rejected: %+v %v", got, err)
+	}
+}
+
+func TestReconcileAcceptsPendingContainerAndZeroStartedAt(t *testing.T) {
+	store, event := fixture(t)
+	var cause map[string]any
+	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+		t.Fatal(err)
+	}
+	cause["StartedAt"] = 0
+	container := cause["Containers"].([]any)[0].(map[string]any)
+	container["LastStatus"] = "PENDING"
+	container["StartedAt"] = 0
+	raw, err := json.Marshal(cause)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Cause = string(raw)
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "retry" {
+		t.Fatalf("pending pre-start cause rejected: %+v %v", got, err)
+	}
+	evidence := string(store.objects["runs/"+event.RunID+"/"+got.EvidencePath])
+	if !strings.Contains(evidence, `"container_last_status": "PENDING"`) || !strings.Contains(evidence, `"started_at": "unavailable"`) {
+		t.Fatalf("pending zero-timestamp cause was not retained: %s", evidence)
 	}
 }
 

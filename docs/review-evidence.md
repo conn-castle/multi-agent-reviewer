@@ -20,9 +20,11 @@ incomplete capture, not an empty successful run. Verify every referenced chunk's
 size/hash when reading; a completed local index alone does not prove its S3
 mirror finished.
 
-New provider-attempt v2 manifests bind the evidence index with its run-relative
-path, size/hash (when committed), and capture status. Released v1 manifests
-remain readable with evidence unavailable. Normalization v6 binds its call log;
+Current provider-attempt v3 manifests bind the evidence index with its
+run-relative path, size/hash (when committed), and capture status, and they
+record orchestration `launch_failed` attempts with a linked
+`provider-launch-evidence.v1` object. Released v1 and v2 manifests remain
+readable; v1 has evidence unavailable. Normalization v6 binds its call log;
 each call in that integrity-linked log binds its own execution index. These
 references distinguish native outcome from capture completeness. A capture
 failure still prevents falsely reporting a fully successful review attempt.
@@ -72,7 +74,7 @@ records isolate PEM-looking source literals from subsequent unrelated events, wh
 PEM base64 continuations in the same streamed JSON value remain withheld. A terminal
 index write has its own bounded context even after upload-drain cancellation.
 
-Provider v2 and normalization v6 manifests may include a bounded credential-screened
+Provider v2/v3 and normalization v6 manifests may include a bounded credential-screened
 `failure` detail. Older manifests without it remain readable. Native execution and
 host output validation are separate facts: extraction call logs retain queue time
 (including a measured 0ms) and validation failures separately from native call

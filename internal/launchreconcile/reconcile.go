@@ -28,9 +28,9 @@ import (
 )
 
 const (
-	evidenceSchema = "provider-launch-evidence.v1"
+	evidenceSchema = manifests.LaunchEvidenceSchema
 	maxCauseBytes  = 128 << 10
-	maxLaunchTry   = 2
+	maxLaunchTry   = manifests.MaxLaunchAttempt
 	probeTimeout   = 3 * time.Second
 	probeAttempts  = 2
 )
@@ -152,6 +152,9 @@ func (t *flexibleTime) UnmarshalJSON(raw []byte) error {
 	if err != nil {
 		return err
 	}
+	if seconds == 0 {
+		return nil
+	}
 	// Step Functions' optimized ECS integration serializes SDK timestamps as
 	// Unix milliseconds, while retained/unit fixtures commonly use RFC3339.
 	if seconds > 1e11 || seconds < -1e11 {
@@ -164,23 +167,30 @@ func (t *flexibleTime) UnmarshalJSON(raw []byte) error {
 }
 
 type launchEvidence struct {
-	SchemaVersion          string       `json:"schema_version"`
-	RecordedAt             string       `json:"recorded_at"`
-	RunID                  string       `json:"run_id"`
-	Provider               string       `json:"provider"`
-	ProviderAttemptID      string       `json:"provider_attempt_id"`
-	LaunchAttempt          int          `json:"launch_attempt"`
-	ExecutionARN           string       `json:"execution_arn"`
-	Error                  string       `json:"error"`
-	OriginalRequestID      string       `json:"original_request_id"`
-	ExpectedCluster        string       `json:"expected_cluster"`
-	ExpectedTaskDefinition string       `json:"expected_task_definition"`
-	ExpectedExecutionRole  string       `json:"expected_execution_role"`
-	ExpectedImage          string       `json:"expected_image"`
-	Task                   retainedTask `json:"task"`
-	ECRProbe               ecrProbe     `json:"ecr_probe"`
-	Retryable              bool         `json:"retryable"`
-	RetryReason            string       `json:"retry_reason"`
+	SchemaVersion          string        `json:"schema_version"`
+	RecordedAt             string        `json:"recorded_at"`
+	RunID                  string        `json:"run_id"`
+	Provider               string        `json:"provider"`
+	ProviderAttemptID      string        `json:"provider_attempt_id"`
+	LaunchAttempt          int           `json:"launch_attempt"`
+	ExecutionARN           string        `json:"execution_arn"`
+	Error                  string        `json:"error"`
+	OriginalRequestID      string        `json:"original_request_id"`
+	ExpectedCluster        string        `json:"expected_cluster"`
+	ExpectedTaskDefinition string        `json:"expected_task_definition"`
+	ExpectedExecutionRole  string        `json:"expected_execution_role"`
+	ExpectedImage          string        `json:"expected_image"`
+	Task                   *retainedTask `json:"task,omitempty"`
+	ECRProbe               ecrProbe      `json:"ecr_probe"`
+	Failures               []ecsFailure  `json:"failures,omitempty"`
+	Retryable              bool          `json:"retryable"`
+	RetryReason            string        `json:"retry_reason"`
+}
+
+type ecsFailure struct {
+	ARN    string `json:"arn,omitempty"`
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
 }
 
 type retainedTask struct {
@@ -276,7 +286,7 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 		return Result{}, failure("canonical_run", "run_manifest_read_failed", fmt.Errorf("canonical run manifest could not be verified: %w", err))
 	}
 	if !contains(loaded.Manifest.SelectedProviders, event.Provider) {
-		return Result{}, fmt.Errorf("provider is not selected by the canonical run manifest")
+		return Result{}, failure("canonical_run", "unselected_provider", fmt.Errorf("provider is not selected by the canonical run manifest"))
 	}
 	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
 	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, manifestKey); err != nil {
@@ -298,14 +308,14 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 	// A committed native outcome is canonical even when its process exited
 	// unsuccessfully. Pre-start proof is required only to retry or create an
 	// orchestration outcome for an absent completion marker.
-	cause, err := authoritativeCause(event)
+	cause, failures, err := authoritativeCause(event)
 	if err != nil {
 		return Result{}, failure("launch_evidence", "invalid_launch_cause", err)
 	}
 	now := r.now()
 	evidencePath := "providers/" + event.Provider + "/review/" + event.ProviderAttemptID + "/evidence/launch/" + strconv.Itoa(event.LaunchAttempt) + ".json"
 	evidenceKey, _ := artifacts.RunKey(event.RunID, evidencePath)
-	evidenceRaw, err := r.loadOrCreateEvidence(ctx, event, cause, now, evidenceKey)
+	evidenceRaw, err := r.loadOrCreateEvidence(ctx, event, cause, failures, now, evidenceKey)
 	if err != nil {
 		return Result{}, err
 	}
@@ -321,7 +331,10 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	started, stopped := cause.CreatedAt.Time, cause.StoppedAt.Time
+	started, stopped := now, now
+	if len(failures) == 0 {
+		started, stopped = cause.CreatedAt.Time, cause.StoppedAt.Time
+	}
 	manifest := manifests.ProviderAttempt{
 		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, ProviderAttemptID: event.ProviderAttemptID, Provider: event.Provider,
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: loaded.SHA256, RunManifestSizeBytes: loaded.Size},
@@ -368,7 +381,7 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 		LaunchAttempt: event.LaunchAttempt, ExecutionARN: safeExecution(event.ExecutionARN), CorrelationID: correlation,
 		Phase: phase, Code: code, Service: service,
 	}
-	if record.RunID != "" && record.Provider != "" && record.ProviderAttemptID != "" && correlation != "unavailable" {
+	if record.RunID != "" && record.Provider != "" && record.ProviderAttemptID != "" && correlation != "unavailable" && record.LaunchAttempt >= 0 && record.LaunchAttempt <= maxLaunchTry {
 		record.Path = "providers/" + record.Provider + "/review/" + record.ProviderAttemptID + "/evidence/reconciliation-failures/" + strconv.Itoa(record.LaunchAttempt) + "-" + correlation + ".json"
 	}
 	body, marshalErr := json.Marshal(record)
@@ -442,16 +455,16 @@ func safeCorrelation(value string) bool {
 	}) < 0
 }
 
-func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause taskCause, now time.Time, key string) ([]byte, error) {
+func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause taskCause, failures []ecsFailure, now time.Time, key string) ([]byte, error) {
 	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, key); err != nil {
 		return nil, failure("launch_evidence_existence", "existence_check_failed", fmt.Errorf("launch evidence existence check failed: %w", err))
 	} else if found {
-		if err := validateExistingEvidence(existing, event, cause); err != nil {
+		if err := validateExistingEvidence(existing, event, cause, failures); err != nil {
 			return nil, failure("launch_evidence_validation", "invalid_existing_evidence", err)
 		}
 		return existing, nil
 	}
-	evidence := makeEvidence(event, cause, r.probe(ctx, event, now), now)
+	evidence := makeEvidence(event, cause, failures, r.probe(ctx, event, now), now)
 	raw, err := json.MarshalIndent(evidence, "", "  ")
 	if err != nil {
 		return nil, failure("launch_evidence_encoding", "encoding_failed", fmt.Errorf("launch evidence could not be encoded"))
@@ -469,20 +482,32 @@ func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause
 	if readErr != nil || !found {
 		return nil, failure("launch_evidence_persistence", "conflict_verification_failed", fmt.Errorf("launch evidence conflict could not be verified"))
 	}
-	if err := validateExistingEvidence(existing, event, cause); err != nil {
+	if err := validateExistingEvidence(existing, event, cause, failures); err != nil {
 		return nil, failure("launch_evidence_validation", "conflicting_existing_evidence", err)
 	}
 	return existing, nil
 }
 
-func validateExistingEvidence(raw []byte, event Event, cause taskCause) error {
+func validateExistingEvidence(raw []byte, event Event, cause taskCause, failures []ecsFailure) error {
 	var evidence launchEvidence
 	if err := manifests.DecodeJSON(raw, &evidence); err != nil {
 		return fmt.Errorf("existing launch evidence is invalid")
 	}
+	retryable, retryReason := retryDecision(cause, failures, evidence.ECRProbe)
+	if evidence.SchemaVersion != evidenceSchema || evidence.RunID != event.RunID || evidence.Provider != event.Provider || evidence.ProviderAttemptID != event.ProviderAttemptID || evidence.LaunchAttempt != event.LaunchAttempt || evidence.ExecutionARN != event.ExecutionARN || evidence.Error != event.Error || evidence.OriginalRequestID != "unavailable" || evidence.ExpectedCluster != event.ExpectedCluster || evidence.ExpectedTaskDefinition != event.ExpectedTaskDefinition || evidence.ExpectedExecutionRole != event.ExpectedExecutionRole || evidence.ExpectedImage != event.ExpectedImage || evidence.Retryable != retryable || evidence.RetryReason != retryReason {
+		return fmt.Errorf("existing launch evidence conflicts with the terminal task")
+	}
+	if len(failures) > 0 {
+		if evidence.Task != nil || !sameFailures(evidence.Failures, failures) {
+			return fmt.Errorf("existing launch evidence conflicts with the terminal task")
+		}
+		return nil
+	}
+	if evidence.Task == nil || len(cause.Containers) != 1 {
+		return fmt.Errorf("existing launch evidence conflicts with the terminal task")
+	}
 	c := cause.Containers[0]
-	retryable, retryReason := retryDecision(cause, evidence.ECRProbe)
-	if evidence.SchemaVersion != evidenceSchema || evidence.RunID != event.RunID || evidence.Provider != event.Provider || evidence.ProviderAttemptID != event.ProviderAttemptID || evidence.LaunchAttempt != event.LaunchAttempt || evidence.ExecutionARN != event.ExecutionARN || evidence.Error != event.Error || evidence.OriginalRequestID != "unavailable" || evidence.ExpectedCluster != event.ExpectedCluster || evidence.ExpectedTaskDefinition != event.ExpectedTaskDefinition || evidence.ExpectedExecutionRole != event.ExpectedExecutionRole || evidence.ExpectedImage != event.ExpectedImage || evidence.Task.TaskARN != cause.TaskARN || evidence.Task.TaskDefinitionARN != cause.TaskDefinitionARN || evidence.Task.ClusterARN != cause.ClusterARN || evidence.Task.StopCode != cause.StopCode || evidence.Task.StoppedAt != stamp(cause.StoppedAt) || evidence.Task.ContainerImage != c.Image || evidence.Retryable != retryable || evidence.RetryReason != retryReason {
+	if evidence.Task.TaskARN != cause.TaskARN || evidence.Task.TaskDefinitionARN != cause.TaskDefinitionARN || evidence.Task.ClusterARN != cause.ClusterARN || evidence.Task.StopCode != cause.StopCode || evidence.Task.StoppedAt != stamp(cause.StoppedAt) || evidence.Task.ContainerImage != c.Image {
 		return fmt.Errorf("existing launch evidence conflicts with the terminal task")
 	}
 	return nil
@@ -501,26 +526,73 @@ func validateEvent(e Event) error {
 	return nil
 }
 
-func authoritativeCause(e Event) (taskCause, error) {
-	if e.Error != "States.TaskFailed" || len(e.Cause) == 0 || len(e.Cause) > maxCauseBytes {
-		return taskCause{}, fmt.Errorf("terminal task failure evidence is invalid")
+func launchErrorName(name string) bool {
+	switch name {
+	case "States.TaskFailed", "AmazonECS.Unknown", "ECS.AmazonECSException":
+		return true
+	default:
+		return false
+	}
+}
+
+func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
+	if !launchErrorName(e.Error) || len(e.Cause) == 0 || len(e.Cause) > maxCauseBytes {
+		return taskCause{}, nil, fmt.Errorf("terminal task failure evidence is invalid")
+	}
+	raw := []byte(e.Cause)
+	if failures, ok, err := parseECSFailures(raw); err != nil {
+		return taskCause{}, nil, err
+	} else if ok {
+		return taskCause{}, failures, nil
 	}
 	var cause taskCause
-	if err := json.Unmarshal([]byte(e.Cause), &cause); err != nil {
-		return taskCause{}, fmt.Errorf("terminal task cause is malformed")
+	if err := json.Unmarshal(raw, &cause); err != nil {
+		return taskCause{}, nil, fmt.Errorf("terminal task cause is malformed")
 	}
 	if cause.StopCode != "TaskFailedToStart" || cause.TaskARN == "" || cause.TaskDefinitionARN != e.ExpectedTaskDefinition || cause.ClusterARN != e.ExpectedCluster || cause.StoppedAt.IsZero() || cause.CreatedAt.IsZero() || !cause.StartedAt.IsZero() || len(cause.Containers) != 1 {
-		return taskCause{}, fmt.Errorf("terminal task cause does not prove a pre-start failure")
+		return taskCause{}, nil, fmt.Errorf("terminal task cause does not prove a pre-start failure")
 	}
 	c := cause.Containers[0]
-	if c.Name != "host" || c.Image != e.ExpectedImage || c.ExitCode != nil || !c.StartedAt.IsZero() || c.LastStatus != "STOPPED" || !safe(cause.TaskARN, 2048) || !safe(cause.StoppedReason, 2048) || c.Reason != "" && !safe(c.Reason, 2048) {
-		return taskCause{}, fmt.Errorf("terminal task cause does not prove a pre-start failure")
+	if c.Name != "host" || c.Image != e.ExpectedImage || c.ExitCode != nil || !c.StartedAt.IsZero() || (c.LastStatus != "STOPPED" && c.LastStatus != "PENDING") || !safe(cause.TaskARN, 2048) || !safe(cause.StoppedReason, 2048) || c.Reason != "" && !safe(c.Reason, 2048) {
+		return taskCause{}, nil, fmt.Errorf("terminal task cause does not prove a pre-start failure")
 	}
 	request, err := causeReviewRequest(cause)
 	if err != nil || request.RunID != e.RunID || request.Bucket != e.Bucket || request.Provider != e.Provider || request.ProviderAttemptID != e.ProviderAttemptID {
-		return taskCause{}, fmt.Errorf("terminal task cause does not match the provider attempt")
+		return taskCause{}, nil, fmt.Errorf("terminal task cause does not match the provider attempt")
 	}
-	return cause, nil
+	return cause, nil, nil
+}
+
+func parseECSFailures(raw []byte) ([]ecsFailure, bool, error) {
+	var wrapped struct {
+		Failures []ecsFailure `json:"Failures"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && len(wrapped.Failures) > 0 {
+		if err := validateFailures(wrapped.Failures); err != nil {
+			return nil, false, err
+		}
+		return wrapped.Failures, true, nil
+	}
+	var listed []ecsFailure
+	if err := json.Unmarshal(raw, &listed); err == nil && len(listed) > 0 {
+		if err := validateFailures(listed); err != nil {
+			return nil, false, err
+		}
+		return listed, true, nil
+	}
+	return nil, false, nil
+}
+
+func validateFailures(failures []ecsFailure) error {
+	if len(failures) > 16 {
+		return fmt.Errorf("terminal task cause is malformed")
+	}
+	for _, item := range failures {
+		if item.Reason == "" || !safe(item.Reason, 2048) || item.ARN != "" && !safe(item.ARN, 2048) || item.Detail != "" && !safe(item.Detail, 2048) {
+			return fmt.Errorf("terminal task cause is malformed")
+		}
+	}
+	return nil
 }
 
 func causeReviewRequest(cause taskCause) (causeRequest, error) {
@@ -604,19 +676,47 @@ func verifyLaunchReference(ctx context.Context, store artifacts.Store, bucket, r
 	return nil
 }
 
-func makeEvidence(e Event, cause taskCause, probe ecrProbe, now time.Time) launchEvidence {
+func makeEvidence(e Event, cause taskCause, failures []ecsFailure, probe ecrProbe, now time.Time) launchEvidence {
+	retryable, retryReason := retryDecision(cause, failures, probe)
+	evidence := launchEvidence{SchemaVersion: evidenceSchema, RecordedAt: now.Format(time.RFC3339Nano), RunID: e.RunID, Provider: e.Provider, ProviderAttemptID: e.ProviderAttemptID, LaunchAttempt: e.LaunchAttempt, ExecutionARN: e.ExecutionARN, Error: e.Error, OriginalRequestID: "unavailable", ExpectedCluster: e.ExpectedCluster, ExpectedTaskDefinition: e.ExpectedTaskDefinition, ExpectedExecutionRole: e.ExpectedExecutionRole, ExpectedImage: e.ExpectedImage, ECRProbe: probe, Retryable: retryable, RetryReason: retryReason}
+	if len(failures) > 0 {
+		evidence.Failures = failures
+		return evidence
+	}
 	c := cause.Containers[0]
-	retryable, retryReason := retryDecision(cause, probe)
-	return launchEvidence{SchemaVersion: evidenceSchema, RecordedAt: now.Format(time.RFC3339Nano), RunID: e.RunID, Provider: e.Provider, ProviderAttemptID: e.ProviderAttemptID, LaunchAttempt: e.LaunchAttempt, ExecutionARN: e.ExecutionARN, Error: e.Error, OriginalRequestID: "unavailable", ExpectedCluster: e.ExpectedCluster, ExpectedTaskDefinition: e.ExpectedTaskDefinition, ExpectedExecutionRole: e.ExpectedExecutionRole, ExpectedImage: e.ExpectedImage,
-		Task: retainedTask{TaskARN: cause.TaskARN, TaskDefinitionARN: cause.TaskDefinitionARN, ClusterARN: cause.ClusterARN, AvailabilityZone: safeOrUnavailable(cause.AvailabilityZone, 128), LaunchType: safeOrUnavailable(cause.LaunchType, 64), PlatformVersion: safeOrUnavailable(cause.PlatformVersion, 64), CreatedAt: stamp(cause.CreatedAt), PullStartedAt: stamp(cause.PullStartedAt), PullStoppedAt: stamp(cause.PullStoppedAt), ExecutionStoppedAt: stamp(cause.ExecutionStoppedAt), StartedAt: stampOrUnavailable(cause.StartedAt), StoppingAt: stamp(cause.StoppingAt), StoppedAt: stamp(cause.StoppedAt), StopCode: cause.StopCode, StoppedReason: safeOrUnavailable(cause.StoppedReason, 2048), ContainerARN: safeOrUnavailable(c.ContainerARN, 2048), ContainerImage: c.Image, ContainerImageDigest: safeOrUnavailable(c.ImageDigest, 128), ContainerLastStatus: c.LastStatus, ContainerStartedAt: stampOrUnavailable(c.StartedAt), ContainerExitCode: c.ExitCode, ContainerReason: diagnosticOrUnavailable(c.Reason, 2048)}, ECRProbe: probe, Retryable: retryable, RetryReason: retryReason}
+	evidence.Task = &retainedTask{TaskARN: cause.TaskARN, TaskDefinitionARN: cause.TaskDefinitionARN, ClusterARN: cause.ClusterARN, AvailabilityZone: safeOrUnavailable(cause.AvailabilityZone, 128), LaunchType: safeOrUnavailable(cause.LaunchType, 64), PlatformVersion: safeOrUnavailable(cause.PlatformVersion, 64), CreatedAt: stamp(cause.CreatedAt), PullStartedAt: stamp(cause.PullStartedAt), PullStoppedAt: stamp(cause.PullStoppedAt), ExecutionStoppedAt: stamp(cause.ExecutionStoppedAt), StartedAt: stampOrUnavailable(cause.StartedAt), StoppingAt: stamp(cause.StoppingAt), StoppedAt: stamp(cause.StoppedAt), StopCode: cause.StopCode, StoppedReason: safeOrUnavailable(cause.StoppedReason, 2048), ContainerARN: safeOrUnavailable(c.ContainerARN, 2048), ContainerImage: c.Image, ContainerImageDigest: safeOrUnavailable(c.ImageDigest, 128), ContainerLastStatus: c.LastStatus, ContainerStartedAt: stampOrUnavailable(c.StartedAt), ContainerExitCode: c.ExitCode, ContainerReason: diagnosticOrUnavailable(c.Reason, 2048)}
+	return evidence
 }
 
-func retryDecision(cause taskCause, probe ecrProbe) (bool, string) {
+func retryDecision(cause taskCause, failures []ecsFailure, probe ecrProbe) (bool, string) {
+	if len(failures) > 0 {
+		for _, item := range failures {
+			if strings.HasPrefix(item.Reason, "RESOURCE:") || strings.Contains(item.Reason, "CannotPullContainerError") || strings.Contains(item.Detail, "CannotPullContainerError") {
+				if probe.Status == "not_found" && !strings.HasPrefix(item.Reason, "RESOURCE:") {
+					break
+				}
+				return true, "pre-start placement or image pull failed and current image state does not prove deterministic absence"
+			}
+		}
+		return false, "pre-start API failure is not a transient capacity or image-pull candidate"
+	}
 	retryable := strings.Contains(cause.StoppedReason, "CannotPullContainerError") && probe.Status != "not_found"
 	if retryable {
 		return true, "pre-start image pull failed and current image state does not prove deterministic absence"
 	}
 	return false, "pre-start failure is not a transient image-pull candidate"
+}
+
+func sameFailures(got, want []ecsFailure) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i].ARN != want[i].ARN || got[i].Reason != want[i].Reason || got[i].Detail != want[i].Detail {
+			return false
+		}
+	}
+	return true
 }
 
 func readExisting(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, bool, error) {

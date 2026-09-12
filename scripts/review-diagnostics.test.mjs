@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { inspectRun } from './review-diagnostics.mjs';
@@ -32,15 +32,30 @@ test('retained reconciliation failures surface correlation and missing completio
   // incorrectly labelling the recovered invocation as missing completion.
   const index=Buffer.from(JSON.stringify({version:'execution-evidence.v1',complete:true,chunks:[]}));
   writeFileSync(join(dir,'index.json'),index);
-  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed',execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:index.length,sha256:createHash('sha256').update(index).digest('hex')}}));
+  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed',execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:index.length,sha256:createHash('sha256').update(index).digest('hex')}}));
   report=inspectRun(root);
   assert.equal(report.reconciliations.length,1);
   assert.equal(report.gaps.length,0);
+  writeFileSync(join(root,'providers/grok/review/abcdefghijklmnop/manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',run_id:'ponmlkjihgfedcba',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed',execution_evidence:{path:'providers/grok/review/abcdefghijklmnop/evidence/native/index.json',complete:true,size_bytes:index.length,sha256:createHash('sha256').update(index).digest('hex')}}));
+  report=inspectRun(root);
+  assert.equal(report.reconciliations.length,1);
+  assert.ok(report.gaps.some(g=>g.reason==='provider attempt run identity invalid'));
+  assert.ok(report.gaps.some(g=>g.reason==='provider completion missing after reconciliation failure'));
   record.run_id='ponmlkjihgfedcba';
   writeFileSync(join(root,rel),JSON.stringify(record));
   report=inspectRun(root);
   assert.equal(report.reconciliations.length,0);
   assert.ok(report.gaps.some(g=>g.reason==='reconciliation failure evidence identity invalid'));
+});
+
+test('launch attempt bounds stay synchronized across artifact layers',()=>{
+  const launch=JSON.parse(readFileSync('schemas/provider-launch-evidence.v1.schema.json','utf8'));
+  const failure=JSON.parse(readFileSync('schemas/provider-reconciliation-failure.v1.schema.json','utf8'));
+  assert.equal(launch.properties.launch_attempt.maximum,2);
+  assert.equal(launch.properties.launch_attempt.minimum,0);
+  assert.equal(failure.properties.launch_attempt.maximum,2);
+  assert.equal(failure.properties.launch_attempt.minimum,0);
+  assert.equal(failure.properties.path.pattern.includes('[0-2]'),true);
 });
 
 test('reports verified capture without printing native content',()=>{

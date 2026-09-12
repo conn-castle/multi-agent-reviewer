@@ -125,7 +125,11 @@ export function inspectRun(directory) {
         } else if(entry.name==='run-manifest.json') {
           report.run=identity(obj.run_id); report.head=identity(obj.head_commit); report.prepared=timestamp(obj.prepared_at);
         } else if(entry.name==='manifest.json' && obj.schema_version) {
-          report.attempts.push({path,schema:identity(obj.schema_version),provider:identity(obj.provider),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),outcome:identity(obj.outcome),classification:identity(obj.classification),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string'});
+          const run=JSON.parse(read(join(root,'run-manifest.json'),32*1024*1024)).run_id;
+          const providerAttempt=typeof obj.schema_version==='string' && obj.schema_version.startsWith('provider-attempt-manifest');
+          const runMatched=!providerAttempt || obj.run_id===run;
+          if(providerAttempt && !runMatched) report.gaps.push({path,reason:'provider attempt run identity invalid'});
+          report.attempts.push({path,schema:identity(obj.schema_version),provider:identity(obj.provider),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),outcome:identity(obj.outcome),classification:identity(obj.classification),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string',run:runMatched?identity(obj.run_id):undefined});
           for(const key of ['native_output','normalized_output','call_log','model_input','instruction','output_schema']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
@@ -164,8 +168,9 @@ export function inspectRun(directory) {
     }
   }
   visit(root, 0);
+  const runIdentity=(()=>{ try { return JSON.parse(read(join(root,'run-manifest.json'),32*1024*1024)).run_id; } catch { return undefined; } })();
   for(const failure of report.reconciliations) {
-    const completed=report.attempts.some(attempt=>attempt.provider===failure.provider && attempt.attempt===failure.attempt && ['success','failed'].includes(attempt.outcome));
+    const completed=report.attempts.some(attempt=>attempt.run===runIdentity && attempt.provider===failure.provider && attempt.attempt===failure.attempt && ['success','failed'].includes(attempt.outcome));
     if(!completed) report.gaps.push({path:failure.path,reason:'provider completion missing after reconciliation failure'});
   }
   if(!report.head) report.gaps.push({path:'run-manifest.json',reason:'No verified preparation snapshot in downloaded evidence'});

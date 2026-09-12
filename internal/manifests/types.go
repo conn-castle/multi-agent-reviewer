@@ -5,9 +5,11 @@ import "github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v3"
 	NormalizationAttemptSchema     = "normalization-attempt-manifest.v6"
+	LaunchEvidenceSchema           = "provider-launch-evidence.v1"
 	RunManifestSchema              = "run-manifest.v1"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
+	MaxLaunchAttempt               = 2
 )
 
 // ProviderAttempt is the provider-attempt completion marker.

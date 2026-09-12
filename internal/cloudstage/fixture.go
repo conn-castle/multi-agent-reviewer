@@ -63,6 +63,10 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (Outcome, error)
 }
 
 func fixtureReview(ctx context.Context, req ReviewRequest, host Host) (Outcome, error) {
+	if req.ProductOutcome == "launch_failed" {
+		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(reviewer.LaunchFailed)}
+		return out, fmt.Errorf("launch_failed fixture must not reach the review container")
+	}
 	if req.ProductOutcome == "uncommitted" {
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(stage.ClassificationArtifactTransfer)}
 		return out, fmt.Errorf("completion manifest was not committed")

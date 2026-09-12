@@ -1714,6 +1714,7 @@ function providerLaunchFlow(
       45 * 60,
       false,
       reviewRequest(opts.fixture),
+      false,
     );
     const reconcile = reconcileLaunch(
       scope,
@@ -1791,7 +1792,7 @@ function reconcileLaunch(
         },
       },
       Output:
-        '{% $merge([$states.input, {"reconciliation": $states.result.Payload}]) %}',
+        '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation": $states.result.Payload}]) %}',
       TimeoutSeconds: 35,
       Retry: [
         {
@@ -1813,7 +1814,7 @@ function reconcileLaunch(
     sfn.QueryLanguage.JSONATA;
   reconcile.addCatch(unreconciledNext, {
     outputs:
-      '{% $merge([$states.input, {"reconciliation_failure": $states.errorOutput, "reconciliation": {"status": "unreconciled", "failure": $states.errorOutput}}]) %}',
+      '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation_failure": $states.errorOutput, "reconciliation": {"status": "unreconciled", "failure": $states.errorOutput}}]) %}',
   });
   return reconcile;
 }
