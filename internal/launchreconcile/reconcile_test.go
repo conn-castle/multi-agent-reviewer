@@ -549,6 +549,29 @@ func TestReconcileRetriesAPILaunchErrorsWithoutInventingOutcome(t *testing.T) {
 	}
 }
 
+func TestReconcileDoesNotRetryOversizedOrJSONScalarAPICauses(t *testing.T) {
+	oversized := strings.Repeat("x", maxCauseBytes+1)
+	for _, name := range []string{"ECS.ServerException", "ECS.AmazonECSException"} {
+		for _, cause := range []string{oversized, "null", `"message"`, "true", "1"} {
+			store, event := fixture(t)
+			event.Error, event.Cause = name, cause
+			got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+			if err == nil || got.Status == "retry" {
+				t.Fatalf("%s cause %q was retried: %+v %v", name, cause[:min(len(cause), 32)], got, err)
+			}
+			if len(store.objects) != 1 {
+				t.Fatalf("%s wrote %d objects", name, len(store.objects)-1)
+			}
+		}
+		store, event := fixture(t)
+		event.Error, event.Cause = name, strings.Repeat("x", maxCauseBytes)
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" {
+			t.Fatalf("max-sized bare %s was not retried: %+v %v", name, got, err)
+		}
+	}
+}
+
 func TestReconcileDoesNotRetryStructuredAmazonECSExceptionThatFailsProof(t *testing.T) {
 	t.Run("started task", func(t *testing.T) {
 		store, event := fixture(t)

@@ -539,15 +539,18 @@ func launchErrorName(name string) bool {
 }
 
 // retryableLaunchAPIError is a bare ECS RunTask API failure whose Cause is not
-// Failures or task JSON. Remaining outer launches may retry it without inventing
-// a launch_failed outcome. Structured JSON that fails pre-start or identity
-// checks stays unreconciled.
+// JSON and is within maxCauseBytes. Remaining outer launches may retry it
+// without inventing a launch_failed outcome. Oversized causes and JSON values,
+// including scalars, stay unreconciled.
 func retryableLaunchAPIError(e Event) bool {
 	if e.Error != "ECS.ServerException" && e.Error != "ECS.AmazonECSException" {
 		return false
 	}
+	if len(e.Cause) > maxCauseBytes {
+		return false
+	}
 	trimmed := strings.TrimSpace(e.Cause)
-	return trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[')
+	return trimmed == "" || !json.Valid([]byte(trimmed))
 }
 
 func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
