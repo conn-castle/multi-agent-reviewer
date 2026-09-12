@@ -25,6 +25,7 @@ import (
 )
 
 type StartOptions struct {
+	Automatic              bool
 	Settings               *reviewsettings.Snapshot
 	Repository             string
 	PullNumber             int
@@ -36,6 +37,7 @@ type StartOptions struct {
 }
 
 type ExecutionInput struct {
+	Automatic              bool                      `json:"automatic"`
 	Settings               *reviewsettings.Snapshot  `json:"settings,omitempty"`
 	RunID                  string                    `json:"run_id"`
 	Repository             string                    `json:"repository"`
@@ -152,6 +154,7 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		work = append(work, item)
 	}
 	return ExecutionInput{
+		Automatic:              opts.Automatic,
 		Settings:               opts.Settings,
 		RunID:                  runID,
 		Repository:             opts.Repository,

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -37,17 +38,19 @@ type RepositoryIdentity struct {
 
 // Manifest is the run completion marker. It is not self-listed.
 type Manifest struct {
-	Settings          *reviewsettings.Snapshot `json:"settings,omitempty"`
-	SchemaVersion     string                   `json:"schema_version"`
-	RunID             string                   `json:"run_id"`
-	Repository        RepositoryIdentity       `json:"repository"`
-	PullRequest       int                      `json:"pull_request"`
-	BaseCommit        string                   `json:"base_commit"`
-	HeadCommit        string                   `json:"head_commit"`
-	MergeBaseCommit   string                   `json:"merge_base_commit"`
-	SelectedProviders []string                 `json:"selected_providers"`
-	PreparedAt        string                   `json:"prepared_at"`
-	Artifacts         []Artifact               `json:"artifacts"`
+	Admission         *reviewprogress.Admission `json:"admission,omitempty"`
+	ReviewRanges      map[string]ReviewRange    `json:"review_ranges,omitempty"`
+	Settings          *reviewsettings.Snapshot  `json:"settings,omitempty"`
+	SchemaVersion     string                    `json:"schema_version"`
+	RunID             string                    `json:"run_id"`
+	Repository        RepositoryIdentity        `json:"repository"`
+	PullRequest       int                       `json:"pull_request"`
+	BaseCommit        string                    `json:"base_commit"`
+	HeadCommit        string                    `json:"head_commit"`
+	MergeBaseCommit   string                    `json:"merge_base_commit"`
+	SelectedProviders []string                  `json:"selected_providers"`
+	PreparedAt        string                    `json:"prepared_at"`
+	Artifacts         []Artifact                `json:"artifacts"`
 }
 
 func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDir string) (Manifest, []byte, error) {
@@ -71,6 +74,8 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	}
 	sort.Slice(artifactsList, func(i, j int) bool { return artifactsList[i].Path < artifactsList[j].Path })
 	manifest := Manifest{
+		Admission:         req.Admission,
+		ReviewRanges:      req.ReviewRanges,
 		Settings:          req.Settings,
 		SchemaVersion:     RunManifestSchema,
 		RunID:             req.RunID,
@@ -126,6 +131,9 @@ func listInputFiles(workDir string) ([]string, error) {
 
 // ValidateStandaloneManifest checks schema, identity, required objects, and unique paths.
 func ValidateStandaloneManifest(got Manifest) error {
+	if err := validateReviewRanges(got); err != nil {
+		return err
+	}
 	if err := validateSettings(got); err != nil {
 		return err
 	}

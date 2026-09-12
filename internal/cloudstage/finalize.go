@@ -88,6 +88,11 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 		return out, failed
 	}
 	out := Outcome{Status: StatusRecorded, Classification: result.Classification}
+	if result.Publication != nil && !req.SkipGitHub {
+		if err := completeCoverage(ctx, host, store, finalReq); err != nil {
+			return Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed, History: "recorded", Publication: "published"}, err
+		}
+	}
 	out.History = "recorded"
 	out.Publication = "not_published"
 	if result.Publication != nil {

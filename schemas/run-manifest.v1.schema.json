@@ -17,6 +17,37 @@
     "artifacts"
   ],
   "properties": {
+    "admission": {
+      "type": "object", "additionalProperties": false,
+      "required": ["run_id", "ordinal", "automatic", "followups", "head", "base", "coverage"],
+      "properties": {
+        "run_id": {"type": "string", "pattern": "^[a-z0-9]{16}$"},
+        "ordinal": {"type": "integer", "minimum": 1},
+        "automatic": {"type": "boolean"},
+        "followups": {"type": "integer", "minimum": 0},
+        "head": {"$ref": "#/$defs/commit"},
+        "base": {"$ref": "#/$defs/commit"},
+        "coverage": {
+          "type": ["object", "null"],
+          "propertyNames": {"enum": ["codex", "claude", "antigravity", "grok"]},
+          "additionalProperties": {"$ref": "#/$defs/coverage"}
+        }
+      }
+    },
+    "review_ranges": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"enum": ["codex", "claude", "antigravity", "grok"]},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "required": ["scope", "base_commit", "reason"],
+        "properties": {
+          "scope": {"enum": ["full", "incremental"]},
+          "base_commit": {"$ref": "#/$defs/commit"},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
     "settings": {
       "type": "object",
       "additionalProperties": false,
@@ -28,6 +59,7 @@
           "type": "object", "additionalProperties": false,
           "required": ["reviewers", "synthesis"],
           "properties": {
+            "automatic_followups": {"type": "integer", "minimum": 0},
             "synthesis": {"$ref": "#/$defs/selection"},
             "reviewers": {
               "type": "object", "additionalProperties": false,
@@ -111,6 +143,17 @@
     }
   },
   "$defs": {
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "coverage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ordinal", "head", "base", "fingerprint"],
+      "properties": {
+        "ordinal": {"type": "integer", "minimum": 1},
+        "head": {"$ref": "#/$defs/commit"},
+        "base": {"$ref": "#/$defs/commit"},
+        "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
     "reasoning": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
     "selection": {

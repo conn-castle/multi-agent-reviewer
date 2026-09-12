@@ -23,6 +23,15 @@ func buildFakeCLI(t *testing.T) string {
 	return bin
 }
 
+func TestClaudeRejectsUnrecognizedReviewEffortBeforeLaunch(t *testing.T) {
+	request, _ := testRequest(t)
+	request.Reasoning = "minimal"
+	err := (ClaudeReviewer{}).Review(context.Background(), request)
+	if err == nil || !strings.Contains(err.Error(), "Claude review reasoning must be") {
+		t.Fatalf("expected native effort validation before binary/auth access: %v", err)
+	}
+}
+
 func packageDir(t *testing.T) string {
 	t.Helper()
 	wd, err := os.Getwd()
@@ -162,6 +171,9 @@ func TestCodexPromotesLastMessageFromRuntime(t *testing.T) {
 		t.Fatal("codex wrote last-message onto the retained output path")
 	}
 	instruction := "developer_instructions=" + tomlQuoted(reviewInstruction(req))
+	if !strings.Contains(strings.Join(runner.spec.Args, " "), "Review the pull-request changes in git diff "+req.BaseCommit+"..."+req.HeadCommit) {
+		t.Fatal("native invocation does not identify the pull-request diff")
+	}
 	if !containsArg(runner.spec.Args, instruction) {
 		t.Fatalf("codex review instruction missing from %v", runner.spec.Args)
 	}
@@ -302,7 +314,11 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 				t.Fatal(err)
 			}
 			prompt := argValue(runner.spec.Args, test.promptFlag)
-			if !strings.Contains(prompt, req.ContextPath) || !strings.Contains(prompt, req.BaseCommit+"..."+req.HeadCommit) {
+			if test.provider == Claude {
+				if want := "/review low " + req.BaseCommit + "..." + req.HeadCommit; prompt != want {
+					t.Fatalf("Claude native review target: got %q, want %q", prompt, want)
+				}
+			} else if !strings.Contains(prompt, req.ContextPath) || !strings.Contains(prompt, req.BaseCommit+"..."+req.HeadCommit) {
 				t.Fatalf("%s review prompt=%q", test.provider, prompt)
 			}
 			if got := argValue(runner.spec.Args, "--model"); got != req.Model {

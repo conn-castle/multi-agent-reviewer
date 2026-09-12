@@ -40,6 +40,22 @@ func TestRepositoryInheritanceAndImmutableSnapshot(t *testing.T) {
 	}
 }
 
+func TestClaudeReviewEffortValidationPreservesStoredHistory(t *testing.T) {
+	for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
+		if err := (Selection{Model: "opus", Reasoning: level}).ValidateForProvider("claude"); err != nil {
+			t.Fatalf("supported effort %s: %v", level, err)
+		}
+	}
+	selection := Selection{Model: "opus", Reasoning: "minimal"}
+	var field *SelectionError
+	if err := selection.ValidateForProvider("claude"); !errors.As(err, &field) || field.Field != "reasoning" {
+		t.Fatalf("unsupported native review effort must fail with actionable field: %v", err)
+	}
+	if err := selection.Validate(); err != nil {
+		t.Fatalf("historical selection should remain readable: %v", err)
+	}
+}
+
 func TestInvalidConfigurationFailsClosed(t *testing.T) {
 	for _, edit := range []func(*Document){
 		func(d *Document) { delete(d.Defaults.Reviewers, "grok") },
@@ -115,6 +131,8 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 		t.Fatal(d, err)
 	}
 	d.Defaults.Synthesis = Selection{"custom-synthesis", "high"}
+	// An explicitly saved older Claude effort survives the new medium default.
+	d.Defaults.Reviewers["claude"] = Reviewer{true, Selection{"sonnet", "low"}}
 	if err = store.Save(ctx, d, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +142,9 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 	loaded, err := store.Load(ctx)
 	if err != nil || loaded.Defaults.Synthesis.Model != "custom-synthesis" || loaded.Revision != 2 {
 		t.Fatal(loaded, err)
+	}
+	if loaded.Defaults.Reviewers["claude"].Reasoning != "low" {
+		t.Fatal("saved Claude effort replaced by the new default")
 	}
 	db.item["data"] = &types.AttributeValueMemberS{Value: `{}`}
 	if _, err = store.Load(ctx); err == nil {

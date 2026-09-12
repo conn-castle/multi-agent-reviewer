@@ -43,6 +43,17 @@
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="revision" value="{{.Settings.Revision}}">
     <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
+    <section class="card" aria-labelledby="followups_heading">
+      <h2 id="followups_heading">Automatic follow-up reviews</h2>
+      <p class="muted">Each pull request starts with a full review. Later reviews cover changes since each provider’s last successful review when that history is still applicable. The default is 2 follow-ups: 3 automatic reviews including the initial review. Set 0 to disable automatic follow-ups. Admitted attempts count even if they fail. Explicit review requests bypass the limit and neither consume nor reset this allowance.</p>
+      {{if .Settings.Repository.ID}}<span class="badge" id="followups_source">{{if .Settings.FollowupsInherited}}Installation default{{else}}Repository override{{end}}</span><label class="checkbox-label inheritance-control"><input type="checkbox" name="followups_inherit" data-inherit="followups_fields" data-source="followups_source" {{if .Settings.FollowupsInherited}}checked{{end}}> Use installation defaults</label>{{end}}
+      <fieldset id="followups_fields">
+        <legend class="sr-only">Automatic follow-up limit</legend>
+        <label for="automatic_followups">Maximum automatic follow-ups per pull request</label>
+        <input type="number" id="automatic_followups" name="automatic_followups" min="0" step="1" required value="{{.Settings.Followups}}" data-default="{{.Settings.DefaultFollowups}}">
+      </fieldset>
+      <p class="muted">After the allowance is used, request another review explicitly with <code>reviewer hosted-start --repo owner/name --pr number</code>. Increasing this limit permits more follow-ups on later automatic triggers.</p>
+    </section>
     <div class="settings-section-heading"><h2>Reviewers</h2><span id="reviewer-summary" class="badge" role="status">{{.Settings.EnabledCount}} of 4 enabled</span></div>
     <p class="muted">Enabled reviewers work independently. Connect each enabled provider, plus Codex to combine their findings.</p>
     <div id="reviews-paused" class="settings-notice warning" role="status" {{if .Settings.EnabledCount}}hidden{{end}}>No reviewers are enabled. {{if .Settings.Repository.ID}}Saving prevents new reviews for this repository.{{else}}Saving prevents new reviews where all reviewer rows inherit these defaults. Repository overrides may still enable reviewers.{{end}} Reviews already running are not canceled.</div>
@@ -50,6 +61,7 @@
     {{if .Synthesis}}<div class="settings-section-heading synthesis-heading"><h2>Combine the findings</h2><span class="badge">Uses Codex</span></div><p class="muted">Normalizes native findings, selects the best original comment for duplicates, and recommends approval or changes. Original wording and reviewer attribution are preserved. This model choice is independent of the Codex reviewer above.</p>{{end}}
     <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading">
       <div class="reviewer-heading"><h3 id="{{.ID}}_heading">{{.Name}}</h3>{{if $.Settings.Repository.ID}}<span class="badge inheritance-badge" id="{{.ID}}_source">{{if .Inherited}}Installation default{{else}}Repository override{{end}}</span>{{end}}</div>
+      {{if eq .ID "claude"}}<p class="muted">Claude starts with medium reasoning effort. Change Reasoning effort below to configure its native effort setting. Previously saved selections are preserved.</p>{{end}}
       {{if $.Settings.Repository.ID}}
       <label class="checkbox-label inheritance-control"><input type="checkbox" name="{{.ID}}_inherit" data-inherit="{{.ID}}_fields" data-source="{{.ID}}_source" {{if .Inherited}}checked{{end}}> Use installation defaults</label>
       {{end}}

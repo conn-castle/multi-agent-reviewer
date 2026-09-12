@@ -67,8 +67,8 @@ const (
 	// Markdown comment bodies (gist comments and check-run summaries).
 	GitHubReviewBodyLimit = 65535
 	// PublicationReserveBytes reserves space for the run heading,
-	// separators, and hidden publication marker.
-	PublicationReserveBytes = 128
+	// provider ranges, separators, and hidden publication marker.
+	PublicationReserveBytes = 2048
 	// MarkerSentinel is forbidden in normalized content.
 	MarkerSentinel = "<!-- mar-review"
 	// MaxOverallMarkdownBytes bounds the model-produced overall body.

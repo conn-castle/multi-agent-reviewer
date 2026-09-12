@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
@@ -38,6 +39,12 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 type failStore struct {
 	memStore
 	err error
+}
+
+type existingObjectStore struct{ memStore }
+
+func (s *existingObjectStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
+	return artifacts.ErrAlreadyExists
 }
 
 func (s *failStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
@@ -77,7 +84,7 @@ func TestWriteReportingHeadTreatsIdenticalObjectAsSuccess(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	head := strings.Repeat("a", 40)
 	body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
-	store := &claimStore{memStore: memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/head.json": body}}}
+	store := &existingObjectStore{memStore: memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/head.json": body}}}
 	writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", head)
 	if strings.Contains(logs.String(), "ERROR") {
 		t.Fatalf("log=%q", logs.String())

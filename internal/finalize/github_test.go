@@ -29,7 +29,7 @@ func TestCreateInlineOnlyKeepsSingleCall(t *testing.T) {
 	if created.ReviewID != 1 || gh.creates != 1 {
 		t.Fatalf("created=%+v gh=%+v", created, gh.counts())
 	}
-	if !bytes.Contains(gh.lastCreate, []byte(`"event":"APPROVE"`)) || !bytes.Contains(gh.lastCreate, []byte(`"path":"README"`)) {
+	if !bytes.Contains(gh.lastCreate, []byte(`"event":"COMMENT"`)) || !bytes.Contains(gh.lastCreate, []byte(`"path":"README"`)) {
 		t.Fatalf("payload=%s", gh.lastCreate)
 	}
 	if bytes.Contains(gh.lastCreate, []byte("file_comments")) {
@@ -62,6 +62,29 @@ func TestCreateReportsStringArrayDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "ghp_") {
 		t.Fatalf("leaked secret: %v", err)
+	}
+}
+
+func TestPublicationIsAdvisoryForEveryNormalizedVerdict(t *testing.T) {
+	for _, event := range []normalize.Event{normalize.EventApprove, normalize.EventRequestChanges, normalize.EventComment} {
+		t.Run(string(event), func(t *testing.T) {
+			review := normalize.Review{OverallMarkdown: "Please fix the defect.", Event: event, InlineComments: []normalize.InlineComment{{Path: "README", Line: 1, Side: normalize.SideRight, Body: "Original finding."}}}
+			request, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gh := newPublicationGitHub(t)
+			if _, err := gh.publisher().Create(context.Background(), "acme", "widget", 3, request); err != nil {
+				t.Fatal(err)
+			}
+			var payload ReviewRequest
+			if err := json.Unmarshal(gh.lastCreate, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Event != "COMMENT" || !strings.Contains(payload.Body, "Please fix the defect.") || len(payload.Comments) != 1 || payload.Comments[0].Body != "Original finding." {
+				t.Fatalf("advisory publication lost findings or changed verdict: %s", gh.lastCreate)
+			}
+		})
 	}
 }
 

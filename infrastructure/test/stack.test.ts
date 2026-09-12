@@ -647,6 +647,7 @@ test("live workflow reads an explicit preparation decision before agent fan-out"
     name.endsWith("Prepare"),
   )![1];
   const resultName = String(preparation.Next);
+  expect(JSON.stringify(preparation)).toContain("automatic");
   const result = states[resultName];
   expect(result.Resource).toBe("arn:aws:states:::aws-sdk:s3:getObject");
   expect(JSON.stringify(result.Arguments)).toContain("/preparation.json");
@@ -655,9 +656,20 @@ test("live workflow reads an explicit preparation decision before agent fan-out"
   expect(decision.Type).toBe("Choice");
   const choices = decision.Choices as Array<Record<string, string>>;
   expect(
-    states[choices.find((choice) => choice.Condition.includes("= true"))!.Next]
-      .Type,
+    states[
+      choices.find((choice) =>
+        choice.Condition.includes("duplicate_head = true"),
+      )!.Next
+    ].Type,
   ).toBe("Succeed");
+  const limitReport =
+    states[
+      choices.find((choice) =>
+        choice.Condition.includes("review_limit_reached = true"),
+      )!.Next
+    ];
+  expect(limitReport.Resource).toBe("arn:aws:states:::lambda:invoke");
+  expect(states[String(limitReport.Next)].Type).toBe("Succeed");
   const report =
     states[
       choices.find((choice) => choice.Condition.includes("= false"))!.Next
@@ -883,6 +895,37 @@ test("every task role is denied artifact deletion", () => {
   }
 });
 
+test("only live prepare and finalize tasks can persist review progress", () => {
+  const template = synth();
+  for (const [id, resource] of Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
+    const allowed =
+      id.startsWith("PrepareTask") || id.startsWith("FinalizeTask");
+    const environment = JSON.stringify(
+      resource.Properties?.ContainerDefinitions,
+    );
+    expect(environment.includes("MAR_REVIEW_PROGRESS_TABLE")).toBe(allowed);
+    const grants = statementsForRole(template, taskRoleId(resource)).filter(
+      (s) => JSON.stringify(s).includes("review-progress"),
+    );
+    if (!allowed) {
+      expect(grants).toHaveLength(0);
+      continue;
+    }
+    expect(grants).toHaveLength(1);
+    expect(grants[0]).toMatchObject({
+      Action: ["dynamodb:GetItem", "dynamodb:PutItem"],
+      Condition: {
+        "ForAllValues:StringEquals": {
+          "dynamodb:LeadingKeys": ["review-progress"],
+        },
+      },
+    });
+    expect(JSON.stringify(grants[0].Resource)).toContain("ManagementAuth");
+  }
+});
+
 test("provider, normalizer, and trusted task authority stays separated", () => {
   const template = synth();
   const tasks = template.findResources("AWS::ECS::TaskDefinition");
@@ -972,7 +1015,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(secretNames).toEqual(["MAR_DATABASE_SECRET"]);
     }
     if (id.startsWith("PrepareTask")) {
-      expect(reads).toContain("review-heads/*");
+      expect(reads).not.toContain("review-heads/*");
       expect(reads).not.toContain("runs/");
     }
     if (id.startsWith("FixturePrepareTask")) {

@@ -458,7 +458,7 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 			Side: normalize.SideRight,
 		}},
 	})
-	for _, want := range []string{"multi-agent review preview", "event: REQUEST_CHANGES", "Please fix the widget.", `"README" RIGHT:1`, "Rename this.", "# Multi-agent review", finalize.MarkerLine(runID)} {
+	for _, want := range []string{"multi-agent review preview", "event: COMMENT", "Please fix the widget.", `"README" RIGHT:1`, "Rename this.", "# Multi-agent review", finalize.MarkerLine(runID)} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %s", want, got)
 		}

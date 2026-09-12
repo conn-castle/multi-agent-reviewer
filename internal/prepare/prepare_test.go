@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -228,9 +229,9 @@ func TestPrepareRejectsMismatchedSettingsBeforeClaim(t *testing.T) {
 	claimed := false
 	_, err = Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work, Settings: &snapshot}, Deps{
 		Run: githubStub(t, base, head),
-		ClaimHead: func(context.Context, int64, int, string) error {
+		Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) {
 			claimed = true
-			return nil
+			return reviewprogress.Admission{}, nil
 		},
 	})
 	if claimed {
@@ -251,12 +252,12 @@ func TestPrepareClaimsCurrentResolvedHeadBeforeClone(t *testing.T) {
 	duplicate := errors.New("already claimed")
 	_, err := Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 7, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work}, Deps{
 		Run: githubStub(t, base, head),
-		ClaimHead: func(_ context.Context, repoID int64, pr int, sha string) error {
+		Admit: func(_ context.Context, repoID int64, pr int, sha, _ string) (reviewprogress.Admission, error) {
 			claimed = true
 			if repoID <= 0 || pr != 7 || sha != head {
 				t.Fatalf("claim identity=%d/%d/%s", repoID, pr, sha)
 			}
-			return duplicate
+			return reviewprogress.Admission{}, duplicate
 		},
 	})
 	if !claimed || !errors.Is(err, duplicate) {

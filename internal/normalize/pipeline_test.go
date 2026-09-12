@@ -103,8 +103,8 @@ func TestPipelinePreservesEveryOriginalFindingAndAttributesGeneralComments(t *te
 	if len(result.Findings) != 3 || len(result.Groups) != 3 {
 		t.Fatalf("lost findings: %+v", result.Findings)
 	}
-	if result.Final.Review.Event != EventApprove {
-		t.Fatal("finding presence replaced synthesizer verdict")
+	if result.Final.Review.Event != EventComment {
+		t.Fatal("normalized review must remain advisory regardless of model verdict")
 	}
 	if len(result.Final.Review.InlineComments) != 1 || result.Final.Review.InlineComments[0].Line != 1 {
 		t.Fatal("verified quote did not correct anchor")

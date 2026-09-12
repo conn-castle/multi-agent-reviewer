@@ -25,7 +25,7 @@ func materializeCheckout(ctx context.Context, deps Deps, hub githubCLI, req Requ
 	}
 	url := deps.RemoteURL(req.Owner, req.Name)
 	refspecs := []string{
-		fmt.Sprintf("+refs/pull/%d/head:refs/mar/head", req.PullNumber),
+		"+" + resolved.HeadCommit + ":refs/mar/head",
 		"+" + resolved.BaseCommit + ":refs/mar/base",
 	}
 	if err := deps.gitFetch(ctx, dest, url, refspecs); err != nil {

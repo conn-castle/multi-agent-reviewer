@@ -99,9 +99,11 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if err != nil {
 		return err
 	}
+	limitReached := false
 	if preparation != nil {
 		var result struct {
 			Duplicate bool `json:"duplicate_head"`
+			Limit     bool `json:"review_limit_reached"`
 		}
 		if json.Unmarshal(preparation, &result) != nil {
 			return fmt.Errorf("preparation result is invalid")
@@ -109,6 +111,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		if result.Duplicate {
 			return nil
 		}
+		limitReached = result.Limit
 	}
 	var history []types.HistoryEvent
 	var next *string
@@ -169,7 +172,30 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if err != nil {
 		return err
 	}
+	if limitReached {
+		if check.Head == "" {
+			return fmt.Errorf("review limit result is missing its resolved head")
+		}
+		check.Status, check.Conclusion = "completed", "action_required"
+		check.Output = Output{Title: "Automatic review limit reached", Summary: "No providers were started for this head. Request a manual hosted review or increase the automatic follow-up limit in repository settings. Manual reviews neither consume nor reset the automatic allowance."}
+		*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
+		return github.Upsert(ctx, req.Repository, check)
+	}
 	var summary strings.Builder
+	if runRaw != nil {
+		var run prepare.Manifest
+		if err := json.Unmarshal(runRaw, &run); err != nil {
+			return err
+		}
+		for _, p := range run.SelectedProviders {
+			if scope, ok := run.ReviewRanges[p]; ok {
+				fmt.Fprintf(&summary, "- %s: %s review `%s...%s` (%s).\n", p, scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
+			}
+		}
+		if run.Admission != nil {
+			summary.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved.\n\n")
+		}
+	}
 	fmt.Fprintf(&summary, "Run `%s` · PR #%d\n\n", req.RunID, req.PullNumber)
 	fmt.Fprintf(&summary, "[Other reviewed commits and their Checks](https://github.com/%s/pull/%d/commits) · each commit may have a separate run.\n\n", req.Repository, req.PullNumber)
 	if execution.StartDate != nil {

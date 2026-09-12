@@ -120,7 +120,7 @@ func TestEligibleDeliveryStartsAllProvidersWithoutPayloadHead(t *testing.T) {
 			if err := json.Unmarshal([]byte(*f.calls[0].Input), &input); err != nil {
 				t.Fatal(err)
 			}
-			if input.Repository != "acme/widget" || input.PullNumber != 79 || len(input.Providers) != 4 {
+			if !input.Automatic || input.Repository != "acme/widget" || input.PullNumber != 79 || len(input.Providers) != 4 {
 				t.Fatalf("input=%+v", input)
 			}
 			var raw map[string]any

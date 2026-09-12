@@ -1,5 +1,4 @@
 // Package reviewsettings defines administrator-owned review settings.
-// It deliberately does not define review triggers, timeouts or scheduling.
 package reviewsettings
 
 import (
@@ -24,15 +23,17 @@ type Reviewer struct {
 }
 
 type Settings struct {
-	Reviewers map[string]Reviewer `json:"reviewers"`
-	Synthesis Selection           `json:"synthesis"`
+	AutomaticFollowups *int                `json:"automatic_followups,omitempty"`
+	Reviewers          map[string]Reviewer `json:"reviewers"`
+	Synthesis          Selection           `json:"synthesis"`
 }
 
 // Override replaces complete reviewer rows; omitted rows remain inherited.
 type Override struct {
-	Name      string              `json:"name"`
-	Reviewers map[string]Reviewer `json:"reviewers,omitempty"`
-	Synthesis *Selection          `json:"synthesis,omitempty"`
+	AutomaticFollowups *int                `json:"automatic_followups,omitempty"`
+	Name               string              `json:"name"`
+	Reviewers          map[string]Reviewer `json:"reviewers,omitempty"`
+	Synthesis          *Selection          `json:"synthesis,omitempty"`
 }
 
 type Document struct {
@@ -50,7 +51,7 @@ type Snapshot struct {
 func Defaults() Settings {
 	return Settings{Reviewers: map[string]Reviewer{
 		"codex":       {true, Selection{"gpt-5.6-luna", "low"}},
-		"claude":      {true, Selection{"sonnet", "low"}},
+		"claude":      {true, Selection{"sonnet", "medium"}},
 		"antigravity": {true, Selection{"gemini-3.8-flash-low", "low"}},
 		"grok":        {true, Selection{"grok-4.6", "low"}},
 	}, Synthesis: Selection{"gpt-5.6-luna", "low"}}
@@ -83,6 +84,13 @@ func (s Selection) ValidateForProvider(provider string) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
+	if provider == "claude" {
+		switch s.Reasoning {
+		case "low", "medium", "high", "xhigh", "max":
+		default:
+			return &SelectionError{Field: "reasoning", Message: "Claude review reasoning must be low, medium, high, xhigh, or max"}
+		}
+	}
 	if provider == "antigravity" {
 		if level := AntigravityModelEffort(s.Model); level != "" && s.Reasoning != level {
 			return &SelectionError{Field: "reasoning", Message: fmt.Sprintf("this Antigravity model fixes reasoning to %s; use matching reasoning or choose the model variant ending in -%s", level, s.Reasoning)}
@@ -114,6 +122,9 @@ func Known(provider string) bool {
 }
 
 func (s Settings) Validate() error {
+	if err := validateFollowups(s.AutomaticFollowups); err != nil {
+		return err
+	}
 	if len(s.Reviewers) != len(Providers) {
 		return errors.New("settings must include all four reviewer configurations")
 	}
@@ -150,6 +161,9 @@ func (d Document) Validate() error {
 		return err
 	}
 	for id, o := range d.Repositories {
+		if err := validateFollowups(o.AutomaticFollowups); err != nil {
+			return err
+		}
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
 			return errors.New("invalid repository identity")
@@ -185,11 +199,18 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 	if err := d.Validate(); err != nil {
 		return Snapshot{}, err
 	}
-	s := Settings{Reviewers: map[string]Reviewer{}, Synthesis: d.Defaults.Synthesis}
+	s := Settings{Reviewers: map[string]Reviewer{}, Synthesis: d.Defaults.Synthesis, AutomaticFollowups: d.Defaults.AutomaticFollowups}
 	for p, r := range d.Defaults.Reviewers {
 		s.Reviewers[p] = r
 	}
 	o := d.Repositories[strconv.FormatInt(repositoryID, 10)]
+	if o.AutomaticFollowups != nil {
+		s.AutomaticFollowups = o.AutomaticFollowups
+	}
+	if s.AutomaticFollowups != nil {
+		limit := *s.AutomaticFollowups
+		s.AutomaticFollowups = &limit
+	}
 	for p, r := range o.Reviewers {
 		s.Reviewers[p] = r
 	}
@@ -197,6 +218,22 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 		s.Synthesis = *o.Synthesis
 	}
 	return Snapshot{d.Revision, repositoryID, s}, nil
+}
+
+// FollowupLimit excludes the initial review. An absent value preserves the
+// default for settings saved before automatic follow-ups were configurable.
+func (s Settings) FollowupLimit() int {
+	if s.AutomaticFollowups == nil {
+		return 2
+	}
+	return *s.AutomaticFollowups
+}
+
+func validateFollowups(value *int) error {
+	if value != nil && *value < 0 {
+		return errors.New("automatic follow-ups must be a non-negative whole number")
+	}
+	return nil
 }
 
 func (s Snapshot) Validate() error {
