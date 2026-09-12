@@ -549,6 +549,80 @@ func TestReconcileRetriesAPILaunchErrorsWithoutInventingOutcome(t *testing.T) {
 	}
 }
 
+func TestReconcileDoesNotRetryStructuredAmazonECSExceptionThatFailsProof(t *testing.T) {
+	t.Run("started task", func(t *testing.T) {
+		store, event := fixture(t)
+		event.Error = "ECS.AmazonECSException"
+		var cause map[string]any
+		if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+			t.Fatal(err)
+		}
+		cause["StartedAt"] = "2026-09-12T03:46:12Z"
+		raw, err := json.Marshal(cause)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event.Cause = string(raw)
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if err == nil || got.Status == "retry" || !strings.Contains(err.Error(), "does not prove") {
+			t.Fatalf("started AmazonECSException cause was retried: %+v %v", got, err)
+		}
+		if len(store.objects) != 1 {
+			t.Fatalf("started AmazonECSException wrote %d objects", len(store.objects)-1)
+		}
+	})
+	t.Run("wrong run", func(t *testing.T) {
+		store, event := fixture(t)
+		event.Error = "ECS.AmazonECSException"
+		var cause map[string]any
+		if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+			t.Fatal(err)
+		}
+		overrides := cause["Overrides"].(map[string]any)
+		containers := overrides["ContainerOverrides"].([]any)
+		environment := containers[0].(map[string]any)["Environment"].([]any)
+		environment[0].(map[string]any)["Value"] = strings.Replace(environment[0].(map[string]any)["Value"].(string), event.RunID, "wrongrunidentity0", 1)
+		raw, err := json.Marshal(cause)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event.Cause = string(raw)
+		got, handleErr := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+		if handleErr == nil || got.Status == "retry" || !strings.Contains(handleErr.Error(), "does not match") {
+			t.Fatalf("mis-bound AmazonECSException cause was retried: %+v %v", got, handleErr)
+		}
+	})
+}
+
+func TestReconcileRejectsMalformedFailuresWithoutFallingThroughToTask(t *testing.T) {
+	tooMany := make([]string, 17)
+	for i := range tooMany {
+		tooMany[i] = `{"reason":"RESOURCE:MEMORY"}`
+	}
+	for _, cause := range []string{
+		`{"Failures":[{"reason":""}]}`,
+		`{"Failures":[` + strings.Join(tooMany, ",") + `]}`,
+		`{"failures":[{"reason":"` + strings.Repeat("x", 2049) + `"}]}`,
+	} {
+		store, event := fixture(t)
+		event.Error = "AmazonECS.Unknown"
+		event.Cause = cause
+		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil {
+			t.Fatalf("malformed Failures were accepted: %s", cause)
+		}
+		if len(store.objects) != 1 {
+			t.Fatalf("malformed Failures wrote %d objects", len(store.objects)-1)
+		}
+	}
+	store, event := fixture(t)
+	event.Error = "ECS.AmazonECSException"
+	event.Cause = `{"Failures":[{"reason":""}]}`
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err == nil || got.Status == "retry" {
+		t.Fatalf("malformed AmazonECSException Failures were retried as a bare API error: %+v %v", got, err)
+	}
+}
+
 func TestReconcileAcceptsAmazonECSUnknownTaskFailedToStartCause(t *testing.T) {
 	store, event := fixture(t)
 	event.Error = "AmazonECS.Unknown"

@@ -570,9 +570,10 @@ Functions supplies its terminal ECS failure cause to that trusted boundary.
 Pre-start proof is either an identity-matched `TaskFailedToStart` record with
 no task/container start or exit evidence, including `AmazonECS.Unknown` when
 that is the integration error name, or a validated ECS `RunTask` `Failures`
-list. Those can be retried, at most twice. `ECS.ServerException` and
-`ECS.AmazonECSException` without that proof also consume remaining outer
-launches and do not commit a `launch_failed` outcome. Each launch with proof is
+list. Those can be retried, at most twice. Bare non-JSON `ECS.ServerException` and
+`ECS.AmazonECSException` causes also consume remaining outer launches and do
+not commit a `launch_failed` outcome. A Failures or task document that fails
+pre-start or identity checks stays unreconciled. Each launch with proof is
 retained with allowlisted task metadata or failure reasons and an immediate ECR
 `DescribeImages` probe. If all three launches fail before start with proof, the
 reconciler immutably commits a `provider-attempt-manifest.v3` failure with
