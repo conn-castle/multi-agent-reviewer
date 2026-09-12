@@ -97,3 +97,27 @@ func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T)
 		t.Fatal("unselected reviewer accepted")
 	}
 }
+
+func TestHostedSelectionPreservesIndependentClaudeControls(t *testing.T) {
+	d := reviewsettings.Empty()
+	claude := d.Defaults.Reviewers["claude"]
+	claude.Model, claude.Reasoning, claude.ReviewIntensity = "opus", "high", "low"
+	d.Defaults.Reviewers["claude"] = claude
+	snapshot, err := d.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := prepare.Manifest{SelectedProviders: []string{"claude"}, Settings: &snapshot}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained prepare.Manifest
+	if err := json.Unmarshal(raw, &retained); err != nil {
+		t.Fatal(err)
+	}
+	selection, err := runSelection(retained, "claude")
+	if err != nil || selection.Model != "opus" || selection.Reasoning != "high" || selection.ReviewIntensity != "low" {
+		t.Fatalf("snapshot lost controls: %+v %v", selection, err)
+	}
+}

@@ -88,11 +88,14 @@ func LoadProviderAttempts(ctx context.Context, store artifacts.Store, bucket, ru
 		var buf bytes.Buffer
 		size, sum, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
 		if err != nil {
-			return nil, fmt.Errorf("provider completion manifest is missing")
+			if artifacts.IsNotFound(err) {
+				return nil, fmt.Errorf("provider completion manifest is missing: %w", err)
+			}
+			return nil, fmt.Errorf("provider completion manifest could not be loaded: %w", err)
 		}
 		manifest, err := manifests.DecodeProviderAttempt(buf.Bytes())
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("provider completion manifest is corrupt: %w", err)
 		}
 		if manifest.RunID != runID || manifest.Provider != item.Provider || manifest.ProviderAttemptID != item.AttemptID {
 			return nil, fmt.Errorf("provider attempt does not match the selected identity")
@@ -116,6 +119,15 @@ func LoadProviderAttempts(ctx context.Context, store artifacts.Store, bucket, ru
 				return nil, err
 			}
 			loaded.NativeBody = body
+		}
+		if manifest.RecordedBy == "orchestration" {
+			body, err := getVerifiedRunBytes(ctx, store, bucket, runID, *manifest.LaunchEvidence, artifacts.MaxManifestBytes)
+			if err != nil {
+				return nil, fmt.Errorf("provider launch evidence could not be verified: %w", err)
+			}
+			if err := manifests.VerifyProviderLaunchEvidence(body, manifest); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, loaded)
 	}

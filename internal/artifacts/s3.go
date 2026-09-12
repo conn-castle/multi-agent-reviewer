@@ -25,6 +25,12 @@ type Client interface {
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 }
 
+// listClient is kept separate from Client so exact existence checks do not
+// widen the Store contract or the SDK surface required by unrelated callers.
+type listClient interface {
+	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+}
+
 // S3 is the production Store. It never retries PutObject, so a precondition
 // failure cannot become an overwrite.
 type S3 struct {
@@ -159,6 +165,34 @@ func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, m
 	}
 	sum := sha256.Sum256(buf.Bytes())
 	return written, hex.EncodeToString(sum[:]), nil
+}
+
+// ExactObjectExists uses the bucket-level ListBucket permission to distinguish
+// an absent exact key from a denied GetObject. Prefix matches are never treated
+// as the requested canonical object.
+func (s *S3) ExactObjectExists(ctx context.Context, bucket, key string) (bool, error) {
+	if !ValidBucket(bucket) || validObjectKey(key) != nil {
+		return false, fmt.Errorf("S3 existence check of %s failed", key)
+	}
+	if s == nil {
+		return false, fmt.Errorf("S3 existence check of %s failed", key)
+	}
+	client, ok := s.Client.(listClient)
+	if !ok {
+		return false, fmt.Errorf("S3 existence check of %s failed", key)
+	}
+	out, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(bucket),
+		Prefix:  aws.String(key),
+		MaxKeys: aws.Int32(1),
+	})
+	if err != nil {
+		return false, storageFailure("ListObjectsV2", key, err)
+	}
+	if out == nil {
+		return false, fmt.Errorf("S3 existence check of %s returned an invalid response", key)
+	}
+	return len(out.Contents) == 1 && aws.ToString(out.Contents[0].Key) == key, nil
 }
 
 func validatePut(bucket, key string, size int64, sha256hex, contentType string) error {

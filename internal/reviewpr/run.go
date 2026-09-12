@@ -329,18 +329,19 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
 	}
 	job := containerrun.Job{
-		Provider:   provider,
-		Name:       containerrun.ContainerName("pr", agg.RunID, provider),
-		Image:      containerrun.ImageName(provider),
-		Auth:       auth,
-		Checkout:   checkoutDir,
-		InputDir:   inputDir,
-		OutputDir:  outputDir,
-		OutputFile: "native-output",
-		Base:       prepared.BaseCommit,
-		Head:       prepared.HeadCommit,
-		Model:      selection.Model,
-		Reasoning:  selection.Reasoning,
+		Provider:        provider,
+		Name:            containerrun.ContainerName("pr", agg.RunID, provider),
+		Image:           containerrun.ImageName(provider),
+		Auth:            auth,
+		Checkout:        checkoutDir,
+		InputDir:        inputDir,
+		OutputDir:       outputDir,
+		OutputFile:      "native-output",
+		Base:            prepared.BaseCommit,
+		Head:            prepared.HeadCommit,
+		Model:           selection.Model,
+		Reasoning:       selection.Reasoning,
+		ReviewIntensity: selection.ReviewIntensity,
 	}
 	if provider == reviewer.Claude {
 		job.ClaudeSetupTokenFile = os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE")

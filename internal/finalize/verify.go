@@ -45,7 +45,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	for _, ref := range req.ProviderAttempts {
 		providerRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, ref.Attempt, maxManifestBytes)
 		if err != nil {
-			return verified{}, fail("verify", "provider completion manifest is missing")
+			return verified{}, s3OrVerify(err, "provider completion manifest could not be verified")
 		}
 		provider, err := manifests.DecodeProviderAttempt(providerRaw)
 		if err != nil {
@@ -56,6 +56,17 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 		}
 		if err := attestRetained(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID)); err != nil {
 			return verified{}, err
+		}
+		if provider.RecordedBy == "orchestration" {
+			launchRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
+				Path: provider.LaunchEvidence.Path, SizeBytes: provider.LaunchEvidence.SizeBytes, SHA256: provider.LaunchEvidence.SHA256,
+			}, maxManifestBytes)
+			if err != nil {
+				return verified{}, s3OrVerify(err, "provider launch evidence could not be verified")
+			}
+			if err := manifests.VerifyProviderLaunchEvidence(launchRaw, provider); err != nil {
+				return verified{}, fail("verify", err.Error())
+			}
 		}
 		if provider.Outcome == "success" {
 			anySuccess = true
@@ -122,9 +133,41 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if err != nil {
 		return verified{}, fail("verify", "normalized output failed canonical revalidation")
 	}
+	appendVerifiedProviderAvailability(&review, providers)
 	out.Review = &review
 	out.Publishable = true
 	return out, nil
+}
+
+func appendVerifiedProviderAvailability(review *normalize.Review, providers []manifests.ProviderAttempt) {
+	if review == nil {
+		return
+	}
+	var suffix strings.Builder
+	for _, provider := range providers {
+		if provider.Outcome == "success" && provider.NativeOutput != nil {
+			continue
+		}
+		line := fmt.Sprintf("%s · %s unavailable (%s).", providerHeading(provider.Provider), provider.Model, provider.Classification)
+		if strings.Contains(review.OverallMarkdown, line) {
+			continue
+		}
+		suffix.WriteString("\n\n")
+		suffix.WriteString(line)
+	}
+	extra := suffix.String()
+	if extra == "" {
+		return
+	}
+	body := strings.TrimRight(review.OverallMarkdown, "\n")
+	review.OverallMarkdown = body + extra
+}
+
+func providerHeading(provider string) string {
+	if provider == "" {
+		return "Provider"
+	}
+	return strings.ToUpper(provider[:1]) + provider[1:]
 }
 
 func decodeRunManifest(raw []byte) (prepare.Manifest, error) {
@@ -336,7 +379,10 @@ func s3OrVerify(err error, s3Message string) error {
 	if errors.As(err, &fe) {
 		return err
 	}
-	return fail("s3", s3Message)
+	if message, ok := artifacts.ServiceMessage(err); ok {
+		return failCause("s3", message, err)
+	}
+	return failCause("s3", s3Message, err)
 }
 
 func getDiscard(ctx context.Context, store artifacts.Store, bucket, runID string, ident manifests.ObjectIdentity) error {

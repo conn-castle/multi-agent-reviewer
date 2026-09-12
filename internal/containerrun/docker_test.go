@@ -34,6 +34,21 @@ func TestClaudeSetupTokenMountKeepsLegacyCredentialsOutOfContainer(t *testing.T)
 	}
 }
 
+func TestClaudeContainerKeepsReviewIntensitySeparate(t *testing.T) {
+	args := RunArgs(Job{Provider: "claude", Model: "opus", Reasoning: "high", ReviewIntensity: "low"})
+	value := func(flag string) string {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == flag {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+	if value("--reasoning") != "high" || value("--review-intensity") != "low" {
+		t.Fatalf("independent controls lost: %v", args)
+	}
+}
+
 func TestProjectJobAuthExcludesDeveloperHomeContamination(t *testing.T) {
 	root := t.TempDir()
 	durable := filepath.Join(root, ".codex")

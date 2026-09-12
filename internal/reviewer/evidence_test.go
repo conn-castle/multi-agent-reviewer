@@ -61,6 +61,19 @@ func TestEvidenceRetainsBothStreamsOnFailureAndParserOverflow(t *testing.T) {
 	}
 }
 
+func TestEvidenceRetainsIndependentClaudeControls(t *testing.T) {
+	dir := t.TempDir()
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Claude, Model: "opus", Reasoning: "high", ReviewIntensity: "low", Operation: "review"}})
+	defer result.Zero()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := readEvidenceIndex(t, dir)
+	if index.Model != "opus" || index.Reasoning != "high" || index.ReviewIntensity != "low" {
+		t.Fatalf("evidence lost controls: %+v", index)
+	}
+}
+
 func TestEvidenceCancellationRetainsPartialAndDiagnosticOutput(t *testing.T) {
 	dir := t.TempDir()
 	debug := filepath.Join(t.TempDir(), "native.log")

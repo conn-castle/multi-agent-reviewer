@@ -37,6 +37,7 @@ type Job struct {
 	Head                 string
 	Model                string
 	Reasoning            string
+	ReviewIntensity      string
 }
 
 // NormalizeJob is one isolated normalizer container invocation.
@@ -467,6 +468,9 @@ func RunArgs(job Job) []string {
 		"--model", job.Model,
 		"--reasoning", job.Reasoning,
 	)
+	if job.Provider == reviewer.Claude && job.ReviewIntensity != "" {
+		args = append(args, "--review-intensity", job.ReviewIntensity)
+	}
 	return args
 }
 

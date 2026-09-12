@@ -60,6 +60,8 @@ export type ImageTarget = (typeof IMAGE_TARGETS)[number];
 interface StageTask {
   definition: ecs.FargateTaskDefinition;
   securityGroup: ec2.ISecurityGroup;
+  expectedImage?: string;
+  imageDigest?: string;
 }
 
 function requirePositiveInteger(name: string, value: number): number {
@@ -295,6 +297,10 @@ export class ReviewerStack extends cdk.Stack {
           claudeToken: provider === "claude" ? claudeToken : undefined,
         },
       );
+      reviewTasks[provider].expectedImage = repository.repositoryUriForDigest(
+        props.imageDigests[provider],
+      );
+      reviewTasks[provider].imageDigest = props.imageDigests[provider];
     }
 
     const normalizeTask = providerStage(this, "NormalizeTask", {
@@ -335,6 +341,30 @@ export class ReviewerStack extends cdk.Stack {
         fixtureReviewTask,
       ]),
     );
+    for (const task of Object.values(fixtureReviewTasks)) {
+      task.expectedImage = repository.repositoryUriForDigest(
+        props.imageDigests.trusted,
+      );
+      task.imageDigest = props.imageDigests.trusted;
+    }
+    const failedFixtureDigest = `sha256:${"0".repeat(64)}`;
+    const fixtureLaunchFailedTask = trustedStage(
+      this,
+      "FixtureLaunchFailedTask",
+      {
+        cpu: 256,
+        memory: 512,
+        image: ecs.ContainerImage.fromRegistry(
+          repository.repositoryUriForDigest(failedFixtureDigest),
+        ),
+        command: ["cloud-stage", "review"],
+        securityGroup: modelSg,
+      },
+    );
+    fixtureLaunchFailedTask.expectedImage =
+      repository.repositoryUriForDigest(failedFixtureDigest);
+    fixtureLaunchFailedTask.imageDigest = failedFixtureDigest;
+    repository.grantPull(fixtureLaunchFailedTask.definition.executionRole!);
 
     const fixtureNormalizeTask = trustedStage(this, "FixtureNormalizeTask", {
       cpu: 256,
@@ -458,6 +488,71 @@ export class ReviewerStack extends cdk.Stack {
         resources: [bucket.bucketArn],
       }),
     );
+    const reconciliation = new lambda.DockerImageFunction(
+      this,
+      "LaunchReconciliation",
+      {
+        code: reportingCode,
+        architecture: lambda.Architecture.X86_64,
+        memorySize: 256,
+        timeout: cdk.Duration.seconds(30),
+        retryAttempts: 0,
+        environment: {
+          MAR_HANDLER_MODE: "reconcile-launch",
+        },
+        logGroup: new logs.LogGroup(this, "LaunchReconciliationLogs", {
+          retention: logs.RetentionDays.TWO_WEEKS,
+        }),
+      },
+    );
+    (
+      reconciliation.node.defaultChild as lambda.CfnFunction
+    ).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests["review-status"]),
+    );
+    reconciliation.addEnvironment(
+      "MAR_RECONCILER_IDENTITY",
+      reconciliation.role!.roleArn,
+    );
+    grantReadOnly(bucket, reconciliation.role!, [
+      "runs/*/run-manifest.json",
+      "runs/*/providers/*/review/*/manifest.json",
+      "runs/*/providers/*/review/*/evidence/launch/*.json",
+    ]);
+    reconciliation.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject", "s3:AbortMultipartUpload"],
+        resources: [
+          "runs/*/providers/*/review/*/manifest.json",
+          "runs/*/providers/*/review/*/evidence/launch/*.json",
+          "runs/*/providers/*/review/*/evidence/reconciliation-failures/*.json",
+        ].map((pattern) => bucket.arnForObjects(pattern)),
+      }),
+    );
+    reconciliation.addToRolePolicy(
+      new iam.PolicyStatement({
+        // The reconciler issues ListObjectsV2 with the complete canonical key
+        // as Prefix and MaxKeys=1, then rejects non-exact prefix siblings.
+        actions: ["s3:ListBucket"],
+        resources: [bucket.bucketArn],
+        conditions: {
+          StringLike: {
+            "s3:prefix": [
+              "runs/*/run-manifest.json",
+              "runs/*/providers/*/review/*/manifest.json",
+              "runs/*/providers/*/review/*/evidence/launch/*.json",
+            ],
+          },
+        },
+      }),
+    );
+    reconciliation.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ecr:DescribeImages"],
+        resources: [repository.repositoryArn],
+      }),
+    );
     const reviewMachine = stateMachine(this, "ReviewMachine", {
       vpc,
       cluster,
@@ -471,6 +566,9 @@ export class ReviewerStack extends cdk.Stack {
       fixture: false,
       bucket,
       reporting,
+      reconciliation,
+      imageRepository: props.imageRepositoryName,
+      imageRepositoryURI: repository.repositoryUri,
     });
     // Separate policy avoids a CloudFormation dependency cycle between the
     // function and the workflow that invokes it.
@@ -518,6 +616,10 @@ export class ReviewerStack extends cdk.Stack {
       finalizerSg,
       fixture: true,
       bucket,
+      reconciliation,
+      fixtureLaunchFailedTask,
+      imageRepository: props.imageRepositoryName,
+      imageRepositoryURI: repository.repositoryUri,
     });
 
     const webhookSecretName = "/multi-agent-reviewer/github-app/webhook-secret";
@@ -1239,6 +1341,9 @@ function grantReadOnly(
 
 interface MachineOpts {
   reporting?: lambda.IFunction;
+  reconciliation: lambda.IFunction;
+  imageRepository: string;
+  imageRepositoryURI: string;
   bucket: s3.IBucket;
   vpc: ec2.Vpc;
   cluster: ecs.Cluster;
@@ -1250,6 +1355,7 @@ interface MachineOpts {
   finalize: StageTask;
   finalizerSg: ec2.ISecurityGroup;
   fixture: boolean;
+  fixtureLaunchFailedTask?: StageTask;
 }
 
 function stateMachine(
@@ -1265,6 +1371,9 @@ function stateMachine(
     opts.normalize.definition,
     opts.finalize.definition,
     ...Object.values(opts.reviewTasks).map((task) => task.definition),
+    ...(opts.fixtureLaunchFailedTask
+      ? [opts.fixtureLaunchFailedTask.definition]
+      : []),
   ];
   for (const def of defs) {
     def.grantRun(role);
@@ -1293,6 +1402,7 @@ function stateMachine(
 
   const definition = reviewDefinition(scope, id, opts);
   if (opts.reporting) opts.reporting.grantInvoke(role);
+  opts.reconciliation.grantInvoke(role);
   if (!opts.fixture) {
     role.addToPrincipalPolicy(
       new iam.PolicyStatement({
@@ -1331,7 +1441,8 @@ function reviewDefinition(
     queryLanguage: sfn.QueryLanguage.JSONATA,
     items: sfn.ProvideItems.jsonata("{% $states.input.providers %}"),
     jsonataItemSelector: itemSelector(opts.fixture),
-    outputs: "{% $states.input %}",
+    outputs:
+      '{% $merge([$states.input, {"provider_results": $states.result}]) %}',
   });
   map.itemProcessor(branch(scope, id, opts));
   const preserve: sfn.CatchProps = { outputs: "{% $states.input %}" };
@@ -1390,7 +1501,30 @@ function reviewDefinition(
   finalize.next(reportComplete);
   normalize.addCatch(reportNormalized, preserve);
   normalize.next(reportNormalized);
-  map.next(normalize);
+  const reconciliationGate = new sfn.Choice(scope, `${id}ReconciliationGate`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+  });
+  const unreconciled = new sfn.Fail(scope, `${id}Unreconciled`, {
+    error: "provider_reconciliation_failed",
+    cause:
+      "one or more provider outcomes could not be authoritatively reconciled",
+  });
+  reconciliationGate.when(
+    sfn.Condition.jsonata(
+      '{% $count($states.input.provider_results) > 0 and $count($states.input.provider_results[reconciliation.status = "recorded"]) = $count($states.input.provider_results) %}',
+    ),
+    normalize,
+  );
+  reconciliationGate.otherwise(
+    reportThen(
+      scope,
+      `${id}ReportUnreconciled`,
+      opts.reporting,
+      unreconciled,
+      true,
+    ),
+  );
+  map.next(reconciliationGate);
   if (opts.fixture) {
     return prepare.next(map);
   }
@@ -1489,7 +1623,6 @@ function branch(
   id: string,
   opts: MachineOpts,
 ): sfn.IChainable {
-  const preserve: sfn.CatchProps = { outputs: "{% $states.input %}" };
   const done = new sfn.Pass(scope, `${id}ReviewDone`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
     outputs: "{% $states.input %}",
@@ -1504,18 +1637,35 @@ function branch(
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
   for (const provider of ["codex", "claude", "antigravity", "grok"]) {
-    const review = ecsTask(
+    const normal = providerLaunchFlow(
       scope,
-      `${id}${capitalize(provider)}Review`,
-      opts.cluster,
-      opts.vpc,
+      `${id}${capitalize(provider)}`,
+      opts,
       opts.reviewTasks[provider],
-      opts.modelSg,
-      45 * 60,
-      false,
+      reported,
     );
-    review.addCatch(reported, preserve);
-    review.next(reported);
+    let review: sfn.IChainable = normal;
+    if (opts.fixture && opts.fixtureLaunchFailedTask) {
+      const launchChoice = new sfn.Choice(
+        scope,
+        `${id}${capitalize(provider)}FixtureLaunchChoice`,
+        { queryLanguage: sfn.QueryLanguage.JSONATA },
+      );
+      launchChoice.when(
+        sfn.Condition.jsonata(
+          "{% $states.input.product_outcome = 'launch_failed' %}",
+        ),
+        providerLaunchFlow(
+          scope,
+          `${id}${capitalize(provider)}LaunchFixture`,
+          opts,
+          opts.fixtureLaunchFailedTask,
+          reported,
+        ),
+      );
+      launchChoice.otherwise(normal);
+      review = launchChoice;
+    }
     reviewChoice.when(
       sfn.Condition.jsonata(`{% $states.input.provider = '${provider}' %}`),
       review,
@@ -1523,9 +1673,149 @@ function branch(
   }
   const otherwise = new sfn.Pass(scope, `${id}UnknownProvider`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
-    outputs: "{% $states.input %}",
+    outputs:
+      '{% $merge([$states.input, {"reconciliation": {"status": "unreconciled"}}]) %}',
   });
   return reviewChoice.otherwise(otherwise);
+}
+
+function providerLaunchFlow(
+  scope: Construct,
+  id: string,
+  opts: MachineOpts,
+  task: StageTask,
+  reported: sfn.IChainable,
+): sfn.IChainable {
+  if (!task.expectedImage || !task.imageDigest) {
+    throw new Error(`${id} is missing its expected immutable image identity`);
+  }
+  const completed = new sfn.Pass(scope, `${id}Completed`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+    outputs:
+      '{% $merge([$states.input, {"reconciliation": {"status": "recorded"}}]) %}',
+  });
+  completed.next(reported);
+  const unresolved = new sfn.Pass(scope, `${id}Unresolved`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+    outputs:
+      '{% $merge([$states.input, {"reconciliation": {"status": "unreconciled", "failure": $exists($states.input.reconciliation_failure) ? $states.input.reconciliation_failure : {"Error": "InvalidReconciliationResult", "Cause": "launch reconciler returned an unknown, missing, or out-of-range status"}}}]) %}',
+  });
+  unresolved.next(reported);
+  let first: sfn.CustomState | undefined;
+  let previousRetry: sfn.Choice | undefined;
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    const review = ecsTask(
+      scope,
+      `${id}Review${attempt + 1}`,
+      opts.cluster,
+      opts.vpc,
+      task,
+      opts.modelSg,
+      45 * 60,
+      false,
+      reviewRequest(opts.fixture),
+    );
+    const reconcile = reconcileLaunch(
+      scope,
+      `${id}Reconcile${attempt + 1}`,
+      opts,
+      task,
+      attempt,
+      unresolved,
+    );
+    review.addCatch(reconcile, {
+      outputs: `{% $merge([$states.input, {"launch_failure": $states.errorOutput, "launch_attempt": ${attempt}}]) %}`,
+    });
+    review.next(completed);
+    if (!first) first = review;
+    if (previousRetry) {
+      previousRetry.when(
+        sfn.Condition.jsonata(
+          "{% $states.input.reconciliation.status = 'retry' %}",
+        ),
+        review,
+      );
+      previousRetry.otherwise(unresolved);
+    }
+    const decision = new sfn.Choice(scope, `${id}RetryChoice${attempt + 1}`, {
+      queryLanguage: sfn.QueryLanguage.JSONATA,
+    });
+    reconcile.next(decision);
+    decision.when(
+      sfn.Condition.jsonata(
+        "{% $states.input.reconciliation.status = 'recorded' %}",
+      ),
+      reported,
+    );
+    previousRetry = decision;
+  }
+  // The reconciler cannot return retry for launch attempt 2. Fail closed if a
+  // malformed or newer handler violates that bounded contract.
+  previousRetry!.otherwise(unresolved);
+  return first!;
+}
+
+function reconcileLaunch(
+  scope: Construct,
+  id: string,
+  opts: MachineOpts,
+  task: StageTask,
+  attempt: number,
+  unreconciledNext: sfn.IChainable,
+): sfn.CustomState {
+  const reconcile = new sfn.CustomState(scope, id, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: {
+        FunctionName: opts.reconciliation.functionArn,
+        Payload: {
+          run_id: "{% $states.input.run_id %}",
+          bucket: "{% $states.input.bucket %}",
+          provider: "{% $states.input.provider %}",
+          provider_attempt_id: "{% $states.input.provider_attempt_id %}",
+          execution_arn: "{% $states.context.Execution.Id %}",
+          error: "{% $states.input.launch_failure.Error %}",
+          cause:
+            "{% $exists($states.input.launch_failure.Cause) ? $states.input.launch_failure.Cause : '' %}",
+          expected_cluster: opts.cluster.clusterArn,
+          expected_task_definition: task.definition.taskDefinitionArn,
+          expected_execution_role: task.definition.executionRole!.roleArn,
+          expected_image: task.expectedImage,
+          image_repository: opts.imageRepository,
+          image_repository_uri: opts.imageRepositoryURI,
+          image_digest: task.imageDigest,
+          launch_attempt: attempt,
+          fixture: opts.fixture,
+        },
+      },
+      Output:
+        '{% $merge([$states.input, {"reconciliation": $states.result.Payload}]) %}',
+      TimeoutSeconds: 35,
+      Retry: [
+        {
+          ErrorEquals: [
+            "Lambda.TooManyRequestsException",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.TaskFailed",
+          ],
+          IntervalSeconds: 2,
+          BackoffRate: 2,
+          MaxAttempts: 3,
+        },
+      ],
+    },
+  });
+  (reconcile as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
+    sfn.QueryLanguage.JSONATA;
+  reconcile.addCatch(unreconciledNext, {
+    outputs:
+      '{% $merge([$states.input, {"reconciliation_failure": $states.errorOutput, "reconciliation": {"status": "unreconciled", "failure": $states.errorOutput}}]) %}',
+  });
+  return reconcile;
 }
 
 function reportThen(
@@ -1663,6 +1953,19 @@ function prepareRequest(): string {
     "normalization_attempt_id": $states.input.normalization_attempt_id,
     "providers": $states.input.providers
   }) %}`;
+}
+
+function reviewRequest(fixture: boolean): string {
+  return `{% $string({
+		"run_id": $states.input.run_id,
+		"repository": $states.input.repository,
+		"pull_number": $states.input.pull_number,
+		"bucket": $states.input.bucket,
+		"provider": $states.input.provider,
+		"provider_attempt_id": $states.input.provider_attempt_id,
+		"product_outcome": $states.input.product_outcome,
+		"fixture": ${fixture}
+	}) %}`;
 }
 
 function aggregateRequest(fixture: boolean): string {

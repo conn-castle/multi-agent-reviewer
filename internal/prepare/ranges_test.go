@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestPreparationUsesPerProviderCoverageAndFullPostableDiff(t *testing.T) {
@@ -77,6 +78,57 @@ func TestPreparationUsesPerProviderCoverageAndFullPostableDiff(t *testing.T) {
 	frozen, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }, Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) { return a, nil }})
 	if err != nil || frozen.HeadCommit != previous {
 		t.Fatalf("pinned preparation %s %v", frozen.HeadCommit, err)
+	}
+}
+
+func TestClaudeDefaultIntensitySavePreservesHistoricalIncrementalCoverage(t *testing.T) {
+	dir, base, previous := localRepo(t)
+	if err := gitAt(dir, "commit", "--allow-empty", "-m", "followup"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := gitOutput(dir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Frozen pre-field fingerprint of {"model":"opus","reasoning":"high"}.
+	// Do not derive historical evidence with the function under test.
+	const legacyFingerprint = "f1e3355c833c4f94330f9d70a199fe9671493f8308b9da9a6ad6ef22ff49205e"
+	for _, tc := range []struct{ name, reasoning, intensity, scope string }{
+		{"legacy omitted", "high", "", "incremental"},
+		{"saved explicit default", "high", "medium", "incremental"},
+		{"lower intensity", "high", "low", "full"},
+		{"higher intensity", "high", "high", "full"},
+		{"different reasoning", "low", "medium", "full"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot, err := reviewsettings.Empty().Resolve(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claude := snapshot.Settings.Reviewers["claude"]
+			claude.Model, claude.Reasoning, claude.ReviewIntensity = "opus", tc.reasoning, tc.intensity
+			snapshot.Settings.Reviewers["claude"] = claude
+			a := reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base, Coverage: map[string]reviewprogress.Coverage{"claude": {Head: previous, Base: base, Fingerprint: legacyFingerprint}}}
+			req := Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"claude"}, RunID: a.RunID, WorkDir: t.TempDir(), Settings: &snapshot}
+			result, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }, Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) { return a, nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := result.Manifest.ReviewRanges["claude"]
+			wantBase := previous
+			if tc.scope == "full" {
+				wantBase = base
+			}
+			if r.Scope != tc.scope || r.BaseCommit != wantBase {
+				t.Fatalf("unchanged controls lost coverage or changed controls reused it: %+v", r)
+			}
+			if err := ValidateStandaloneManifest(result.Manifest); err != nil {
+				t.Fatal(err)
+			}
+			if snapshot.Settings.Reviewers["claude"].ReviewIntensity != tc.intensity {
+				t.Fatal("fingerprinting mutated saved settings")
+			}
+		})
 	}
 }
 

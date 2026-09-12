@@ -13,7 +13,7 @@ import (
 
 func TestRepositoryInheritanceAndImmutableSnapshot(t *testing.T) {
 	d := Empty()
-	d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"claude": {false, Selection{"custom-model", "high"}}}, Synthesis: &Selection{"synthesis-model", "medium"}}
+	d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"claude": {false, Selection{Model: "custom-model", Reasoning: "high"}}}, Synthesis: &Selection{Model: "synthesis-model", Reasoning: "medium"}}
 	s, err := d.Resolve(42)
 	if err != nil {
 		t.Fatal(err)
@@ -21,7 +21,7 @@ func TestRepositoryInheritanceAndImmutableSnapshot(t *testing.T) {
 	if len(s.Settings.Enabled()) != 3 || s.Settings.Reviewers["claude"].Enabled || s.Settings.Synthesis.Model != "synthesis-model" {
 		t.Fatal(s)
 	}
-	d.Defaults.Reviewers["codex"] = Reviewer{true, Selection{"new-default", "high"}}
+	d.Defaults.Reviewers["codex"] = Reviewer{true, Selection{Model: "new-default", Reasoning: "high"}}
 	next, err := d.Resolve(42)
 	if err != nil {
 		t.Fatal(err)
@@ -37,6 +37,44 @@ func TestRepositoryInheritanceAndImmutableSnapshot(t *testing.T) {
 	other, _ := d.Resolve(43)
 	if other.Settings.Reviewers["claude"].Model == "custom-model" {
 		t.Fatal("override leaked")
+	}
+}
+
+func TestIndependentClaudeControlsPersistAndInherit(t *testing.T) {
+	d := Empty()
+	if got := d.Defaults.Reviewers["claude"]; got.Reasoning != "high" || got.ReviewIntensity != "medium" {
+		t.Fatalf("defaults: %+v", got)
+	}
+	claude := d.Defaults.Reviewers["claude"]
+	claude.Model, claude.ReviewIntensity = "opus", "low"
+	d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"claude": claude}}
+	store := DynamoStore{API: &database{}, Table: "settings"}
+	if err := store.Save(context.Background(), d, 0); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := loaded.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot.Settings.Reviewers["claude"]; got.Model != "opus" || got.Reasoning != "high" || got.ReviewIntensity != "low" {
+		t.Fatalf("override lost: %+v", got)
+	}
+	inherited, err := loaded.Resolve(43)
+	if err != nil || inherited.Settings.Reviewers["claude"].ReviewIntensity != "medium" {
+		t.Fatal("override leaked into defaults", err)
+	}
+	for _, reasoning := range []string{"low", "high"} {
+		old := Selection{Model: "opus", Reasoning: reasoning}
+		if old.EffectiveReviewIntensity() != "medium" {
+			t.Fatal("old settings coupled to reasoning")
+		}
+	}
+	if err := (Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "max"}).ValidateForProvider("claude"); err == nil {
+		t.Fatal("unsupported review level accepted")
 	}
 }
 
@@ -130,9 +168,9 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 	if err != nil || d.Revision != 1 {
 		t.Fatal(d, err)
 	}
-	d.Defaults.Synthesis = Selection{"custom-synthesis", "high"}
-	// An explicitly saved older Claude effort survives the new medium default.
-	d.Defaults.Reviewers["claude"] = Reviewer{true, Selection{"sonnet", "low"}}
+	d.Defaults.Synthesis = Selection{Model: "custom-synthesis", Reasoning: "high"}
+	// An explicitly saved older Claude effort survives the new high default.
+	d.Defaults.Reviewers["claude"] = Reviewer{true, Selection{Model: "sonnet", Reasoning: "low"}}
 	if err = store.Save(ctx, d, 1); err != nil {
 		t.Fatal(err)
 	}

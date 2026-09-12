@@ -76,7 +76,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
 	evidence := &reviewer.EvidenceReference{}
-	if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Result: evidence, Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence/native", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, Operation: "review"}); err != nil {
+	if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Result: evidence, Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence/native", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, ReviewIntensity: selection.ReviewIntensity, Operation: "review"}); err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
 	adapter, err := reviewer.Lookup(req.Provider, cfg)
@@ -86,13 +86,14 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	outputPath := filepath.Join(outputDir, "native-output")
 	phase = telemetry.Start(ctx, "native_review")
 	reviewErr := adapter.Review(ctx, reviewer.ReviewRequest{
-		CheckoutPath: checkoutDir,
-		ContextPath:  filepath.Join(inputDir, "context", "README.md"),
-		BaseCommit:   loaded.Manifest.ReviewBase(req.Provider),
-		HeadCommit:   loaded.Manifest.HeadCommit,
-		OutputPath:   outputPath,
-		Model:        selection.Model,
-		Reasoning:    selection.Reasoning,
+		CheckoutPath:    checkoutDir,
+		ContextPath:     filepath.Join(inputDir, "context", "README.md"),
+		BaseCommit:      loaded.Manifest.ReviewBase(req.Provider),
+		HeadCommit:      loaded.Manifest.HeadCommit,
+		OutputPath:      outputPath,
+		Model:           selection.Model,
+		Reasoning:       selection.Reasoning,
+		ReviewIntensity: selection.ReviewIntensity,
 	})
 	phase(reviewErr)
 	if evidence.Path != "" {

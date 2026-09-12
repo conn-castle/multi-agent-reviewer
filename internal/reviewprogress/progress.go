@@ -68,7 +68,14 @@ func Fingerprint(settings *reviewsettings.Snapshot, provider string) string {
 	if settings != nil {
 		s = settings.Settings
 	}
-	raw, _ := json.Marshal(s.Reviewers[provider].Selection)
+	selection := s.Reviewers[provider].Selection
+	// Preserve the historical omitted-field hash for the effective default.
+	// Saving an older settings form must not turn unchanged medium intensity
+	// into a configuration change that forces another full review.
+	if provider == "claude" && selection.EffectiveReviewIntensity() == "medium" {
+		selection.ReviewIntensity = ""
+	}
+	raw, _ := json.Marshal(selection)
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 func prefix(repo int64, pr int) string { return fmt.Sprintf("%d/%d/", repo, pr) }

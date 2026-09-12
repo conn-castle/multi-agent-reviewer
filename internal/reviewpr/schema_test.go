@@ -22,7 +22,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	root := repoRoot(t)
 	compiler := jsonschema.NewCompiler()
 	runSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "run-manifest.v1.schema.json"))
-	attemptSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "provider-attempt-manifest.v2.schema.json"))
+	attemptSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "provider-attempt-manifest.v3.schema.json"))
 
 	runRaw, err := json.Marshal(prepare.Manifest{
 		SchemaVersion:     "run-manifest.v1",
@@ -56,6 +56,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 	v := snapshot.Settings.Reviewers["claude"]
 	v.Model = "sonnet[1m]"
+	v.Reasoning, v.ReviewIntensity = "high", "low"
 	snapshot.Settings.Reviewers["claude"] = v
 	configured.Settings = &snapshot
 	limit := 0
@@ -157,6 +158,19 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 	if err := validateJSON(attemptSchema, credRaw); err != nil {
 		t.Fatalf("credential attempt: %v", err)
+	}
+	launchRaw, err := stage.EncodeAttempt(AttemptManifest{
+		SchemaVersion: attemptManifestSchema, RunID: "abcdefghijklmnop", ProviderAttemptID: "codexattempt0003", Provider: reviewer.Codex,
+		Input: InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("f", 64), RunManifestSizeBytes: 32},
+		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "failed", Classification: "launch_failed",
+		StartedAt: "2026-09-04T03:00:00Z", CompletedAt: "2026-09-04T03:01:00Z", ElapsedMS: 1000,
+		RecordedBy: "orchestration", LaunchEvidence: &LinkedObject{Path: "providers/codex/review/codexattempt0003/evidence/launch/2.json", SizeBytes: 12, SHA256: strings.Repeat("3", 64)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateJSON(attemptSchema, launchRaw); err != nil {
+		t.Fatalf("orchestration attempt: %v", err)
 	}
 
 	invalid := []byte(`{"schema_version":"run-manifest.v1","run_id":"bad"}`)

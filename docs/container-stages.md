@@ -86,7 +86,9 @@ Repository identity for downstream work comes from the verified run manifest.
 
 `providers` is an array of objects with `provider` and `provider_attempt_id`.
 Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
-`native_failed`, or `uncommitted`. `product_outcome` is rejected unless
+`native_failed`, `uncommitted`, or `launch_failed`. The last value is hosted
+workflow control for a dedicated task definition with a nonexistent digest and
+never reaches the container request. `product_outcome` is rejected unless
 `fixture` is true. Fixture normalize/finalize requests must set `fixture`.
 `skip_github` is allowed only on those fixture normalize and finalize
 requests, not on fixture review or `fixture-prepare`. Unknown fields remain
@@ -129,7 +131,9 @@ deadline; finalization uses its existing shorter deadline.
 
 Finalization verifies S3 evidence, records PostgreSQL history, and publishes at
 most one GitHub review. Retry it with the same request to reuse the publication.
-Missing completion manifests are errors, not successful empty reviews.
+Missing completion manifests are errors, not successful empty reviews. The sole
+automatic repair is an externally proven pre-start task failure; it never
+creates native output or native execution evidence.
 
 Local Docker invocations do not replace the hosted CDK stack. Fargate
 scheduling, Aurora resume, and scale-to-zero infrastructure are defined in

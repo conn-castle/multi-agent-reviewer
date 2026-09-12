@@ -13,12 +13,14 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
@@ -26,7 +28,13 @@ import (
 func main() {
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
-		log.Fatal("AWS reporting configuration could not be loaded")
+		log.Fatal("AWS configuration could not be loaded")
+	}
+	objects := s3.NewFromConfig(cfg)
+	if os.Getenv("MAR_HANDLER_MODE") == "reconcile-launch" {
+		reconciler := launchreconcile.Reconciler{Store: &artifacts.S3{Client: objects}, ECR: ecr.NewFromConfig(cfg), Identity: os.Getenv("MAR_RECONCILER_IDENTITY")}
+		lambda.Start(reconciler.HandleRaw)
+		return
 	}
 	appID, err := strconv.ParseInt(os.Getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	if err != nil || appID <= 0 {
@@ -36,7 +44,7 @@ func main() {
 	if err != nil || installation <= 0 {
 		log.Fatal("GitHub installation ID is invalid")
 	}
-	objects, parameters := s3.NewFromConfig(cfg), ssm.NewFromConfig(cfg)
+	parameters := ssm.NewFromConfig(cfg)
 	bucket := os.Getenv("MAR_BUCKET")
 	reporter := reviewstatus.Reporter{
 		Evidence: &artifacts.S3{Client: objects},

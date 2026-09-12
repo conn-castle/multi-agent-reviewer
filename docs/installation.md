@@ -276,9 +276,19 @@ settings. Each reviewer row controls enablement, native model ID, and reasoning
 effort. **Final review · Codex** separately controls the model and reasoning used to
 combine findings; disabling the Codex reviewer does not disable synthesis.
 
-Claude starts with medium reasoning effort. Its existing **Reasoning effort** field
-controls the native effort setting; installation defaults and repository overrides
-can change it. Previously saved selections remain unchanged.
+Claude defaults to high **Reasoning effort** and medium **Review intensity**.
+These are independent: reasoning maps to `--effort`, while review intensity maps
+to the native `/review low|medium|high` level. Both can be changed in installation
+settings or repository overrides. Existing saved reasoning is preserved; older
+settings without a review intensity use medium, independent of reasoning.
+
+**Rollback compatibility:** deploy all readers that support `review_intensity`
+before saving this field. Older releases strictly reject the new field in both
+stored settings and retained run snapshots. Once it has been saved, do not roll
+back to those readers without a schema-compatible rollback plan; prefer a forward
+fix. Removing the field only from live settings does not make newer immutable
+run snapshots readable by old code. Do not rewrite or delete retained review
+artifacts as a rollback workaround.
 
 Antigravity Gemini variants are a single model selection, displayed as, for
 example, **Gemini 3.8 Flash (High)**. MAR stores the native ID

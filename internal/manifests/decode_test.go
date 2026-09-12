@@ -1,6 +1,7 @@
 package manifests
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -164,5 +165,55 @@ func TestDecodeProviderAttemptRejectsNegativeUnverifiedEvidenceSize(t *testing.T
 	}
 	if _, err := DecodeProviderAttempt(append(raw, '\n')); err == nil {
 		t.Fatal("negative unverified evidence size was accepted")
+	}
+}
+
+func TestDecodeProviderAttemptPreservesV1V2Readability(t *testing.T) {
+	base := ProviderAttempt{
+		SchemaVersion: "provider-attempt-manifest.v2", RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001",
+		Input: InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1},
+		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "failed", Classification: string(reviewer.NativeFailed),
+		StartedAt: "2026-09-04T04:00:00Z", CompletedAt: "2026-09-04T04:01:00Z", ElapsedMS: 60000,
+	}
+	for _, schema := range []string{"provider-attempt-manifest.v1", "provider-attempt-manifest.v2"} {
+		m := base
+		m.SchemaVersion = schema
+		raw, _ := json.Marshal(m)
+		if _, err := DecodeProviderAttempt(raw); err != nil {
+			t.Fatalf("released %s history became unreadable: %v", schema, err)
+		}
+	}
+}
+
+func TestProviderLaunchEvidencePathAndLinkageAreExact(t *testing.T) {
+	manifest := ProviderAttempt{
+		SchemaVersion: ProviderAttemptSchema, RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001",
+		Input: InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1},
+		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "failed", Classification: string(reviewer.LaunchFailed),
+		StartedAt: "2026-09-04T04:00:00Z", CompletedAt: "2026-09-04T04:01:00Z", ElapsedMS: 60000,
+		RecordedBy: "orchestration", LaunchEvidence: &LinkedObject{Path: "providers/codex/review/codexattempt0001/evidence/launch/2.json", SizeBytes: 1, SHA256: strings.Repeat("b", 64)},
+	}
+	for _, bad := range []string{
+		"providers/codex/review/codexattempt0001/evidence/launch/../2.json",
+		"providers/codex/review/codexattempt0001/evidence/launch/2.json/extra.json",
+		"providers/codex/review/codexattempt0001/evidence/launch/02.json",
+		"providers/codex/review/codexattempt0001/evidence/launch/3.json",
+	} {
+		m := manifest
+		copy := *manifest.LaunchEvidence
+		copy.Path = bad
+		m.LaunchEvidence = &copy
+		raw, _ := json.Marshal(m)
+		if _, err := DecodeProviderAttempt(raw); err == nil {
+			t.Fatalf("unsafe launch path was accepted: %s", bad)
+		}
+	}
+	valid := []byte(`{"schema_version":"provider-launch-evidence.v1","run_id":"abcdefghijklmnop","provider":"codex","provider_attempt_id":"codexattempt0001","launch_attempt":2}`)
+	if err := VerifyProviderLaunchEvidence(valid, manifest); err != nil {
+		t.Fatalf("valid evidence linkage rejected: %v", err)
+	}
+	wrong := bytes.Replace(valid, []byte("abcdefghijklmnop"), []byte("wrongrunidentity0"), 1)
+	if err := VerifyProviderLaunchEvidence(wrong, manifest); err == nil {
+		t.Fatal("wrong-run launch evidence linkage was accepted")
 	}
 }

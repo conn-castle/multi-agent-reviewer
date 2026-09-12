@@ -117,8 +117,8 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	}
 	cookie := f.login(t)
 	page := f.request("GET", "/settings", nil, cookie)
-	if !strings.Contains(page.Body.String(), `id="claude_reasoning" name="claude_reasoning" value="medium"`) {
-		t.Fatal("new installation did not display Claude medium effort")
+	if !strings.Contains(page.Body.String(), `id="claude_reasoning" name="claude_reasoning" value="high"`) || !strings.Contains(page.Body.String(), `id="claude_review_intensity" name="claude_review_intensity" value="medium"`) {
+		t.Fatal("new installation did not display independent high reasoning / medium review intensity")
 	}
 	if strings.Contains(page.Body.String(), "recommends approval or changes") || !strings.Contains(page.Body.String(), "advisory COMMENT review") {
 		t.Fatal("synthesis copy still describes approval-or-change recommendations")
@@ -177,6 +177,52 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	response = f.request("GET", "/settings?saved=1&repository=42", nil, cookie)
 	if response.Code != 503 || strings.Contains(response.Body.String(), "No settings were changed") {
 		t.Fatal("failed GET falsely denied a preceding save", response.Code)
+	}
+}
+
+func TestClaudeSettingsSaveIndependentIntensityAndPreserveOldForms(t *testing.T) {
+	f := newFixture(t)
+	d := reviewsettings.Empty()
+	store := &settingsMemory{doc: d}
+	f.h.Settings = store
+	cookie := f.login(t)
+	page := f.request("GET", "/settings", nil, cookie)
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}}
+	for p, v := range d.Defaults.Reviewers {
+		form.Set(p+"_model", v.Model)
+		form.Set(p+"_reasoning", v.Reasoning)
+		form.Set(p+"_enabled", "on")
+	}
+	form.Set("synthesis_model", d.Defaults.Synthesis.Model)
+	form.Set("synthesis_reasoning", d.Defaults.Synthesis.Reasoning)
+	form.Set("claude_model", "opus")
+	form.Set("claude_reasoning", "high")
+	form.Set("claude_review_intensity", "max")
+	bad := f.request("POST", "/settings", form, cookie)
+	if bad.Code != 400 || store.saves != 0 || !strings.Contains(bad.Body.String(), `aria-invalid="true"`) {
+		t.Fatalf("invalid intensity accepted: %d", bad.Code)
+	}
+	form.Set("claude_review_intensity", "low")
+	if response := f.request("POST", "/settings", form, cookie); response.Code != 303 {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	got := store.doc.Defaults.Reviewers["claude"]
+	if got.Model != "opus" || got.Reasoning != "high" || got.ReviewIntensity != "low" {
+		t.Fatalf("coupled settings: %+v", got)
+	}
+	page = f.request("GET", "/settings", nil, cookie)
+	if !strings.Contains(page.Body.String(), `name="claude_review_intensity" value="low"`) || !strings.Contains(page.Body.String(), `name="claude_reasoning" value="high"`) {
+		t.Fatal("saved controls not displayed independently")
+	}
+	form.Set("revision", "1")
+	form.Del("claude_review_intensity")
+	form.Set("claude_reasoning", "medium")
+	if response := f.request("POST", "/settings", form, cookie); response.Code != 303 {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	got = store.doc.Defaults.Reviewers["claude"]
+	if got.Reasoning != "medium" || got.ReviewIntensity != "low" {
+		t.Fatalf("old form reset intensity: %+v", got)
 	}
 }
 

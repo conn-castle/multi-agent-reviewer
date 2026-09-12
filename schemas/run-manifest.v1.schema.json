@@ -164,7 +164,7 @@
     "reviewer": {
       "type": "object", "additionalProperties": false,
       "required": ["enabled", "model", "reasoning"],
-      "properties": {"enabled": {"type": "boolean"}, "model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}}
+      "properties": {"enabled": {"type": "boolean"}, "model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}, "review_intensity": {"type": "string", "enum": ["low", "medium", "high"]}}
     },
     "artifact": {
       "type": "object",

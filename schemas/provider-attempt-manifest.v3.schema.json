@@ -1,0 +1,294 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/provider-attempt-manifest.v3.schema.json",
+  "title": "Provider attempt manifest v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "provider_attempt_id",
+    "provider",
+    "input",
+    "model",
+    "reasoning",
+    "outcome",
+    "classification",
+    "started_at",
+    "completed_at",
+    "elapsed_ms"
+  ],
+  "properties": {
+    "failure": {"type": "string", "maxLength": 2048},
+    "recorded_by": {"const": "orchestration"},
+    "launch_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "size_bytes", "sha256"],
+      "properties": {
+        "path": {"type": "string", "pattern": "^providers/(codex|claude|antigravity|grok)/review/[a-z0-9]{16}/evidence/launch/[0-2]\\.json$"},
+        "size_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
+    "schema_version": {
+      "const": "provider-attempt-manifest.v3"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "provider_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "provider": {
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "grok"
+      ]
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_manifest_path",
+        "run_manifest_sha256",
+        "run_manifest_size_bytes"
+      ],
+      "properties": {
+        "run_manifest_path": {
+          "const": "run-manifest.json"
+        },
+        "run_manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "run_manifest_size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reasoning": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outcome": {
+      "enum": [
+        "success",
+        "failed"
+      ]
+    },
+    "classification": {
+      "enum": [
+        "success",
+        "invalid_request",
+        "authentication_required",
+        "launch_failed",
+        "native_failed",
+        "usage_limit",
+        "invalid_output",
+        "credential_detected",
+        "timed_out",
+        "cancelled",
+        "artifact_transfer_failed"
+      ]
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "completed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "elapsed_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "native_exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "native_signal": {
+      "type": "string"
+    },
+    "container_exit_code": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 255
+    },
+    "checkout_integrity": {
+      "enum": [
+        "clean",
+        "mutated",
+        "unknown"
+      ]
+    },
+    "native_output": {
+      "$ref": "#/$defs/retainedObject"
+    },
+    "discarded_native_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "reason"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reason": {
+          "const": "credential_detected"
+        }
+      }
+    },
+    "execution_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "complete"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^providers/(codex|claude|antigravity|grok)/review/[a-z0-9]{16}/evidence/native/index\\.json$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "gap": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "success"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "required": [
+          "native_output"
+        ],
+        "properties": {
+          "classification": {
+            "const": "success"
+          },
+          "discarded_native_output": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "failed"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "classification": {
+            "not": {
+              "const": "success"
+            }
+          },
+          "native_output": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "classification": {
+            "const": "credential_detected"
+          }
+        },
+        "required": [
+          "classification"
+        ]
+      },
+      "then": {
+        "required": [
+          "discarded_native_output"
+        ],
+        "properties": {
+          "native_output": false
+        }
+      }
+    },
+    {
+      "if": {"required": ["recorded_by"]},
+      "then": {
+        "required": ["launch_evidence"],
+        "properties": {
+          "outcome": {"const": "failed"},
+          "classification": {"const": "launch_failed"},
+          "native_output": false,
+          "discarded_native_output": false,
+          "execution_evidence": false
+        }
+      }
+    },
+    {
+      "if": {"required": ["launch_evidence"]},
+      "then": {"required": ["recorded_by"]}
+    }
+  ],
+  "$defs": {
+    "retainedObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "const": "native-output"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}

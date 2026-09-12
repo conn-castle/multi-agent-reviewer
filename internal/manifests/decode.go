@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,8 +89,26 @@ func validateProviderAttempt(m ProviderAttempt) error {
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
 		return fmt.Errorf("unsafe provider failure detail")
 	}
-	if m.SchemaVersion != ProviderAttemptSchema && m.SchemaVersion != "provider-attempt-manifest.v1" {
+	if m.SchemaVersion != ProviderAttemptSchema && m.SchemaVersion != "provider-attempt-manifest.v2" && m.SchemaVersion != "provider-attempt-manifest.v1" {
 		return fmt.Errorf("provider attempt schema is invalid")
+	}
+	if m.SchemaVersion == ProviderAttemptSchema {
+		if (m.RecordedBy == "") != (m.LaunchEvidence == nil) {
+			return fmt.Errorf("provider launch provenance is incomplete")
+		}
+		if m.RecordedBy != "" {
+			if m.RecordedBy != "orchestration" || m.Outcome != "failed" || m.Classification != string(reviewer.LaunchFailed) || m.ExecutionEvidence != nil || m.NativeOutput != nil || m.DiscardedNativeOutput != nil {
+				return fmt.Errorf("provider launch provenance is invalid")
+			}
+			if m.LaunchEvidence == nil || m.LaunchEvidence.SizeBytes < 1 || m.LaunchEvidence.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(m.LaunchEvidence.SHA256) {
+				return fmt.Errorf("provider launch evidence identity is invalid")
+			}
+			if _, err := ProviderLaunchAttempt(m.LaunchEvidence.Path, m.Provider, m.ProviderAttemptID); err != nil {
+				return err
+			}
+		}
+	} else if m.RecordedBy != "" || m.LaunchEvidence != nil {
+		return fmt.Errorf("provider launch provenance schema is invalid")
 	}
 	if e := m.ExecutionEvidence; e != nil {
 		if m.SchemaVersion == "provider-attempt-manifest.v1" || e.Path != strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "manifest.json")+"evidence/native/index.json" {
@@ -146,6 +166,56 @@ func validateProviderAttempt(m ProviderAttempt) error {
 		} else if m.DiscardedNativeOutput != nil {
 			return fmt.Errorf("provider attempt discarded output identity is invalid")
 		}
+	}
+	return nil
+}
+
+// ProviderLaunchAttempt validates the canonical, run-relative launch evidence
+// path and returns its bounded launch number. It accepts no path aliases.
+func ProviderLaunchAttempt(value, provider, attemptID string) (int, error) {
+	prefix := strings.TrimSuffix(ProviderAttemptPath(provider, attemptID), "manifest.json") + "evidence/launch/"
+	if value == "" || path.Clean(value) != value || !strings.HasPrefix(value, prefix) {
+		return 0, fmt.Errorf("provider launch evidence identity is invalid")
+	}
+	leaf := strings.TrimPrefix(value, prefix)
+	if strings.Contains(leaf, "/") || !strings.HasSuffix(leaf, ".json") {
+		return 0, fmt.Errorf("provider launch evidence identity is invalid")
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(leaf, ".json"))
+	if err != nil || n < 0 || n > 2 || leaf != strconv.Itoa(n)+".json" {
+		return 0, fmt.Errorf("provider launch evidence identity is invalid")
+	}
+	return n, nil
+}
+
+// VerifyProviderLaunchEvidence cross-links verified launch evidence bytes to
+// the orchestration manifest that references them. Diagnostic details remain
+// private to the evidence object.
+func VerifyProviderLaunchEvidence(raw []byte, manifest ProviderAttempt) error {
+	if manifest.RecordedBy != "orchestration" || manifest.LaunchEvidence == nil {
+		return fmt.Errorf("provider launch provenance is invalid")
+	}
+	wantAttempt, err := ProviderLaunchAttempt(manifest.LaunchEvidence.Path, manifest.Provider, manifest.ProviderAttemptID)
+	if err != nil {
+		return err
+	}
+	var evidence struct {
+		SchemaVersion     string `json:"schema_version"`
+		RunID             string `json:"run_id"`
+		Provider          string `json:"provider"`
+		ProviderAttemptID string `json:"provider_attempt_id"`
+		LaunchAttempt     int    `json:"launch_attempt"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := decoder.Decode(&evidence); err != nil {
+		return fmt.Errorf("provider launch evidence is invalid")
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("provider launch evidence is invalid")
+	}
+	if evidence.SchemaVersion != "provider-launch-evidence.v1" || evidence.RunID != manifest.RunID || evidence.Provider != manifest.Provider || evidence.ProviderAttemptID != manifest.ProviderAttemptID || evidence.LaunchAttempt != wantAttempt {
+		return fmt.Errorf("provider launch evidence linkage is invalid")
 	}
 	return nil
 }

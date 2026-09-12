@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -39,6 +40,27 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 type failStore struct {
 	memStore
 	err error
+}
+
+type stageServiceError struct {
+	code   string
+	status int
+}
+
+func (e stageServiceError) Error() string                 { return "redacted" }
+func (e stageServiceError) ErrorCode() string             { return e.code }
+func (e stageServiceError) ErrorMessage() string          { return "redacted" }
+func (e stageServiceError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
+func (e stageServiceError) HTTPStatusCode() int           { return e.status }
+func (e stageServiceError) ServiceRequestID() string      { return "request-456" }
+
+type exactFailureStore struct {
+	*memStore
+	err error
+}
+
+func (s *exactFailureStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
+	return 0, "", s.err
 }
 
 type existingObjectStore struct{ memStore }
@@ -183,6 +205,30 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 		if !strings.Contains(key, "/timing/") {
 			t.Fatalf("missing input produced a result: %s", key)
 		}
+	}
+}
+
+func TestNormalizePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testing.T) {
+	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
+	for _, tc := range []struct {
+		name  string
+		store artifacts.Store
+		want  string
+	}{
+		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure("S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "NoSuchKey", status: 404})}, want: "code=NoSuchKey http_status=404 request_id=request-456"},
+		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure("S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
+		{name: "corrupt", store: func() artifacts.Store {
+			s := &memStore{objects: map[string][]byte{}}
+			put(s, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", []byte("not-json"))
+			return s
+		}(), want: "provider completion manifest is corrupt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := Normalize(context.Background(), raw, Host{Store: tc.store})
+			if err == nil || out.Status != "normalize_failed" || !strings.Contains(out.Message, tc.want) {
+				t.Fatalf("outcome=%+v err=%v want=%q", out, err, tc.want)
+			}
+		})
 	}
 }
 

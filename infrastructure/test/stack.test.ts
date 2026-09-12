@@ -292,11 +292,17 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
     expect(IMAGE_TARGETS.map(imageParameter)).toContain(parameter);
     seen.add(parameter);
   };
-  for (const task of Object.values(
+  for (const [taskID, task] of Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
   )) {
     for (const container of task.Properties.ContainerDefinitions) {
-      assertDigest(container.Image);
+      if (taskID.startsWith("FixtureLaunchFailedTask")) {
+        expect(JSON.stringify(container.Image)).toContain(
+          `sha256:${"0".repeat(64)}`,
+        );
+      } else {
+        assertDigest(container.Image);
+      }
     }
     // Custom digest binding must retain ECR access on the execution role.
     const roleID = task.Properties.ExecutionRoleArn["Fn::GetAtt"][0];
@@ -326,7 +332,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(3);
+  expect(functions).toHaveLength(4);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -440,7 +446,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero and can only start the live workflow and read its signing secret", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 3);
+  template.resourceCountIs("AWS::Lambda::Function", 4);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -742,6 +748,10 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
   const checkReporting = (all: Record<string, Record<string, unknown>>) => {
     for (const [name, state] of Object.entries(all)) {
       if (state.Resource !== "arn:aws:states:::lambda:invoke") continue;
+      if (name.includes("Reconcile")) {
+        expect(state.Output).toContain('"reconciliation"');
+        continue;
+      }
       expect(state.Output).toBe(
         name.endsWith("ReportComplete")
           ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
@@ -777,14 +787,219 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
   checkReporting(branches);
   for (const state of Object.values(branches)) {
     if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") continue;
-    expect(branches[String(state.Next)].Resource).toBe(
+    const next = branches[String(state.Next)];
+    expect(next.Type).toBe("Pass");
+    expect(branches[String(next.Next)].Resource).toBe(
       "arn:aws:states:::lambda:invoke",
     );
   }
   const fixture = machineDefinitions(template).find(
     (text) => !text.includes("PreparationResult"),
   )!;
-  expect(fixture).not.toContain("lambda:invoke");
+  expect(fixture).toContain("Reconcile");
+  expect(fixture).not.toContain("ReportProvider");
+});
+
+test("launch reconciliation is isolated, bounded, and owns only diagnostic artifacts", () => {
+  const template = synth();
+  const functions = template.findResources("AWS::Lambda::Function");
+  const entry = Object.entries(functions).find(([id]) =>
+    id.startsWith("LaunchReconciliation"),
+  );
+  if (!entry) throw new Error("missing launch reconciliation function");
+  const [id, fn] = entry;
+  expect(fn.Properties.Environment.Variables).toEqual(
+    expect.objectContaining({
+      MAR_HANDLER_MODE: "reconcile-launch",
+      MAR_RECONCILER_IDENTITY: expect.anything(),
+    }),
+  );
+  expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
+  const policies = JSON.stringify(
+    Object.entries(template.findResources("AWS::IAM::Policy")).filter(
+      ([policyID]) => policyID.startsWith("LaunchReconciliation"),
+    ),
+  );
+  const reconciliationStatements = Object.entries(
+    template.findResources("AWS::IAM::Policy"),
+  )
+    .filter(([policyID]) => policyID.startsWith("LaunchReconciliation"))
+    .flatMap(([, policy]) => policy.Properties.PolicyDocument.Statement);
+  const listStatements = reconciliationStatements.filter((statement) =>
+    actionsOf(statement).includes("s3:ListBucket"),
+  );
+  expect(listStatements).toHaveLength(1);
+  const writes = reconciliationStatements.filter((statement) =>
+    actionsOf(statement).includes("s3:PutObject"),
+  );
+  expect(writes).toHaveLength(1);
+  expect(
+    writes[0].Resource.map(flatten).map((resource: string) =>
+      resource.slice(resource.indexOf("runs/")),
+    ),
+  ).toEqual([
+    "runs/*/providers/*/review/*/manifest.json",
+    "runs/*/providers/*/review/*/evidence/launch/*.json",
+    "runs/*/providers/*/review/*/evidence/reconciliation-failures/*.json",
+  ]);
+  expect(listStatements[0].Condition).toEqual({
+    StringLike: {
+      "s3:prefix": [
+        "runs/*/run-manifest.json",
+        "runs/*/providers/*/review/*/manifest.json",
+        "runs/*/providers/*/review/*/evidence/launch/*.json",
+      ],
+    },
+  });
+  for (const required of [
+    "s3:GetObject",
+    "s3:PutObject",
+    "s3:ListBucket",
+    "ecr:DescribeImages",
+    "/evidence/launch/",
+    "/manifest.json",
+    "s3:prefix",
+  ])
+    expect(policies).toContain(required);
+  for (const forbidden of [
+    "ssm:",
+    "secretsmanager:",
+    "elasticfilesystem:",
+    "states:GetExecutionHistory",
+    "github",
+  ])
+    expect(policies.toLowerCase()).not.toContain(forbidden.toLowerCase());
+  expect(JSON.stringify(fn.Properties.Code.ImageUri)).toContain(
+    `@sha256:${"a".repeat(64)}`,
+  );
+  expect(id).toContain("LaunchReconciliation");
+
+  for (const definition of machineDefinitions(template).filter((text) =>
+    text.includes("MachinePrepare"),
+  )) {
+    const parsed = parseDefinition(definition);
+    const top = parsed.States as Record<string, Record<string, unknown>>;
+    const map = Object.values(top).find((state) => state.Type === "Map")!;
+    expect(map.Output).toContain('"provider_results"');
+    expect(JSON.stringify(top)).toContain("provider_reconciliation_failed");
+    expect(JSON.stringify(top)).toContain("reconciliation.status = 'recorded'");
+    const branches = (
+      map.ItemProcessor as { States: Record<string, Record<string, unknown>> }
+    ).States;
+    const reconciles = Object.values(branches).filter(
+      (state) =>
+        state.Resource === "arn:aws:states:::lambda:invoke" &&
+        JSON.stringify(state.Arguments).includes("expected_task_definition"),
+    );
+    expect(reconciles.length).toBeGreaterThan(0);
+    for (const state of reconciles) {
+      const payload = (state.Arguments as { Payload: Record<string, unknown> })
+        .Payload;
+      expect(payload.error).toContain("launch_failure.Error");
+      expect(payload.cause).toContain("launch_failure.Cause");
+      expect(payload.execution_arn).toContain("Execution.Id");
+      expect(payload.expected_image).toBeDefined();
+      expect(payload.image_digest).toBeDefined();
+      expect(payload.expected_execution_role).toBeDefined();
+      expect(state.Output).toContain('"reconciliation"');
+      expect(JSON.stringify(state.Retry)).toContain("States.TaskFailed");
+      expect(JSON.stringify(state.Catch)).toContain("$states.errorOutput");
+      expect(JSON.stringify(state.Catch)).toContain("reconciliation_failure");
+    }
+  }
+});
+
+test("every reconciler is bound to its paired ECS task and actual container image", () => {
+  const template = synth();
+  // Preserve intrinsic identities: the generic flatten helper's TOKEN would
+  // hide a wrong task-definition or cluster reference.
+  function binding(value: unknown): string {
+    if (typeof value === "string") return value;
+    if (value && typeof value === "object") {
+      const join = (value as Record<string, unknown>)["Fn::Join"] as
+        | [string, unknown[]]
+        | undefined;
+      if (join) return join[1].map(binding).join(join[0]);
+    }
+    return encodeURIComponent(JSON.stringify(value));
+  }
+  const tasks = Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  );
+  let pairs = 0;
+  for (const machine of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
+    const definition = JSON.parse(binding(machine.Properties.DefinitionString));
+    const roleID = machine.Properties.RoleArn["Fn::GetAtt"][0];
+    const statements = Object.values(template.findResources("AWS::IAM::Policy"))
+      .filter((policy) =>
+        policy.Properties.Roles.some(
+          (role: { Ref?: string }) => role.Ref === roleID,
+        ),
+      )
+      .flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+    const allowed = (action: string) =>
+      statements
+        .filter(
+          (statement) =>
+            statement.Effect === "Allow" &&
+            actionsOf(statement).includes(action),
+        )
+        .flatMap((statement) =>
+          Array.isArray(statement.Resource)
+            ? statement.Resource
+            : [statement.Resource],
+        )
+        .map(binding);
+    walkStates(definition, (_name, state) => {
+      if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
+      const args = state.Arguments as { TaskDefinition: string };
+      expect(allowed("ecs:RunTask")).toContain(args.TaskDefinition);
+      const task = tasks.find(
+        ([id]) => binding({ Ref: id }) === args.TaskDefinition,
+      );
+      expect(task).toBeDefined();
+      for (const role of [
+        task![1].Properties.TaskRoleArn,
+        task![1].Properties.ExecutionRoleArn,
+      ]) {
+        expect(allowed("iam:PassRole")).toContain(binding(role));
+      }
+    });
+    walkStates(definition, (_name, state) => {
+      if (state.Type !== "Map") return;
+      const branches = (state.ItemProcessor as { States: Record<string, any> })
+        .States;
+      for (const [name, reconciliation] of Object.entries(branches)) {
+        const payload = reconciliation.Arguments?.Payload;
+        if (!payload?.expected_task_definition) continue;
+        const sources = Object.values(branches).filter(
+          (branch) =>
+            branch.Resource === "arn:aws:states:::ecs:runTask.sync" &&
+            branch.Catch?.some(
+              (caught: { Next: string }) => caught.Next === name,
+            ),
+        );
+        expect(sources).toHaveLength(1);
+        const actual = sources[0].Arguments;
+        expect(payload.expected_task_definition).toEqual(actual.TaskDefinition);
+        expect(payload.expected_cluster).toEqual(actual.Cluster);
+        const task = tasks.find(
+          ([id]) => binding({ Ref: id }) === actual.TaskDefinition,
+        );
+        expect(task).toBeDefined();
+        expect(payload.expected_image).toEqual(
+          binding(task![1].Properties.ContainerDefinitions[0].Image),
+        );
+        expect(payload.expected_execution_role).toEqual(
+          binding(task![1].Properties.ExecutionRoleArn),
+        );
+        pairs++;
+      }
+    });
+  }
+  expect(pairs).toBe(36);
 });
 
 test("history, database credentials, and provider auth survive stack removal or replacement", () => {
@@ -1265,7 +1480,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
         );
         expect(selector).not.toContain("normalization_attempt_id");
         expect(selector).not.toContain("$states.context.Value.provider");
-        expect(state.Output).toBe("{% $states.input %}");
+        expect(state.Output).toContain('"provider_results"');
         if (selector.includes('\\"product_outcome\\": \\"\\"')) {
           expect(selector).not.toContain(
             "$states.context.Map.Item.Value.product_outcome",
@@ -1305,12 +1520,16 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
         }
         const catches = (state.Catch as Array<{ Output?: string }>) ?? [];
         for (const caught of catches) {
-          expect(caught.Output).toBe("{% $states.input %}");
+          if (caught.Output?.includes("launch_failure")) {
+            expect(caught.Output).toContain("$states.errorOutput");
+          } else {
+            expect(caught.Output).toBe("{% $states.input %}");
+          }
         }
       }
     });
     expect(mapSelectors).toBe(1);
-    expect(ecsTasks).toBe(7);
+    expect(ecsTasks).toBeGreaterThanOrEqual(7);
   }
 });
 
@@ -1360,6 +1579,27 @@ test("workflow controls fixture mode and leaves deadline headroom", () => {
           name.includes("Finalize") ? 5 * 60 : 45 * 60,
         );
       } else {
+        expect(request).not.toBe("{% $string($states.input) %}");
+        for (const field of [
+          "run_id",
+          "repository",
+          "pull_number",
+          "bucket",
+          "provider",
+          "provider_attempt_id",
+          "product_outcome",
+          "fixture",
+        ]) {
+          expect(request).toContain(`"${field}":`);
+        }
+        for (const forbidden of [
+          "launch_failure",
+          "launch_attempt",
+          "reconciliation",
+          "provider_results",
+        ]) {
+          expect(request).not.toContain(`"${forbidden}":`);
+        }
         expect(state.TimeoutSeconds).toBe(45 * 60);
       }
     });

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 
@@ -175,6 +176,33 @@ func TestGetExactAcceptsManifestSizedObject(t *testing.T) {
 	}
 }
 
+func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {
+	key := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
+	fake := &memoryS3{t: t, objects: map[string][]byte{key + ".old": []byte("stale")}}
+	store := &S3{Client: fake}
+	found, err := store.ExactObjectExists(context.Background(), "mar-dev-bucket", key)
+	if err != nil || found {
+		t.Fatalf("prefix sibling became exact object: found=%v err=%v", found, err)
+	}
+	if len(fake.lists) != 1 || aws.ToString(fake.lists[0].Prefix) != key || aws.ToInt32(fake.lists[0].MaxKeys) != 1 {
+		t.Fatalf("existence list was not exact and bounded: %+v", fake.lists)
+	}
+	fake.objects[key] = []byte("canonical")
+	found, err = store.ExactObjectExists(context.Background(), "mar-dev-bucket", key)
+	if err != nil || !found {
+		t.Fatalf("exact object not found: found=%v err=%v", found, err)
+	}
+}
+
+func TestExactObjectExistsPreservesListDenial(t *testing.T) {
+	key := "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json"
+	fake := &memoryS3{t: t, listErr: diagnosticAPIError{code: "AccessDenied", status: 403, request: "list-request-1"}}
+	_, err := (&S3{Client: fake}).ExactObjectExists(context.Background(), "mar-dev-bucket", key)
+	if err == nil || !strings.Contains(err.Error(), "ListObjectsV2") || !strings.Contains(err.Error(), "code=AccessDenied") || !strings.Contains(err.Error(), "request_id=list-request-1") {
+		t.Fatalf("list denial was hidden: %v", err)
+	}
+}
+
 func TestGetVerifiedAcceptsExactObject(t *testing.T) {
 	body := []byte("snapshot")
 	size, hexSum := HashBytes(body)
@@ -257,9 +285,23 @@ type memoryS3 struct {
 	t              *testing.T
 	objects        map[string][]byte
 	puts           []*s3.PutObjectInput
+	lists          []*s3.ListObjectsV2Input
 	usedNopRetryer bool
 	headErr        error
+	listErr        error
 }
+
+type diagnosticAPIError struct {
+	code, request string
+	status        int
+}
+
+func (e diagnosticAPIError) Error() string                 { return e.code }
+func (e diagnosticAPIError) ErrorCode() string             { return e.code }
+func (e diagnosticAPIError) ErrorMessage() string          { return "sensitive" }
+func (e diagnosticAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
+func (e diagnosticAPIError) HTTPStatusCode() int           { return e.status }
+func (e diagnosticAPIError) ServiceRequestID() string      { return e.request }
 
 func (m *memoryS3) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
 	if m.headErr != nil {
@@ -298,4 +340,24 @@ func (m *memoryS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func
 		return nil, &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
 	}
 	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body))}, nil
+}
+
+func (m *memoryS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	m.lists = append(m.lists, in)
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	prefix := aws.ToString(in.Prefix)
+	keys := make([]string, 0, len(m.objects))
+	for key := range m.objects {
+		if strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	out := &s3.ListObjectsV2Output{}
+	if len(keys) > 0 {
+		out.Contents = []types.Object{{Key: aws.String(keys[0])}}
+	}
+	return out, nil
 }
