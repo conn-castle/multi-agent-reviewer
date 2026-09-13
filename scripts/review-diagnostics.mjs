@@ -149,14 +149,15 @@ export function inspectRun(directory) {
           capture.requested_model=identity(obj.requested_model);
           capture.requested_reasoning=identity(obj.requested_reasoning);
           capture.requested_review_intensity=identity(obj.requested_review_intensity);
+          if(Array.isArray(obj.invocations)) capture.invocations=obj.invocations.map(inv=>({number:number(inv.number),started:timestamp(inv.started),completed:timestamp(inv.finished),elapsed_ms:number(inv.elapsed_ms),exit_code:Number.isInteger(inv.exit_code)?inv.exit_code:undefined,signal:identity(inv.signal),outcome:identity(inv.outcome),native_status:identity(inv.native_status),conversation_id:identity(inv.conversation_id)}));
           for(const chunk of obj.chunks ?? []) {
             const name=basename(chunk.key);
             if(!/^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+)$/.test(name)) throw Error('Invalid evidence chunk identity');
             checked(join(dirname(file),name),chunk.bytes,chunk.sha256);
-            capture.uploads.push({stream:identity(chunk.stream),bytes:number(chunk.bytes),queued:timestamp(chunk.time),committed:timestamp(chunk.committed_at),upload_ms:number(chunk.upload_ms)});
+            capture.uploads.push({stream:identity(chunk.stream),invocation:number(chunk.invocation),bytes:number(chunk.bytes),queued:timestamp(chunk.time),committed:timestamp(chunk.committed_at),upload_ms:number(chunk.upload_ms)});
           }
           capture.integrity='verified';
-          if(!capture.complete) report.gaps.push({path,reason:identity(obj.gap) ?? 'capture incomplete',details: (obj.gaps ?? []).map(g=>({reason:identity(g.reason),stream:identity(g.stream),offset:number(g.offset_bytes)}))});
+          if(!capture.complete) report.gaps.push({path,reason:identity(obj.gap) ?? 'capture incomplete',details: (obj.gaps ?? []).map(g=>({reason:identity(g.reason),stream:identity(g.stream),offset:number(g.offset_bytes),invocation:number(g.invocation)}))});
         } else if(entry.name==='call-log' && Array.isArray(obj)) {
           for(const c of obj) {
             report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),queue_ms:number(c.queue_ms),validation_failure:typeof c.validation_failure==='string'});

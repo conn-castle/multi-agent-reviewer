@@ -8,7 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 )
 
-func TestLimitCompletesActionableCheckOnResolvedHeadWithoutProviders(t *testing.T) {
+func TestLimitCompletesNeutralCheckOnResolvedHeadWithoutProviders(t *testing.T) {
 	h := newHarness(t)
 	h.put("preparation.json", map[string]bool{"duplicate_head": false, "review_limit_reached": true})
 	head := strings.Repeat("c", 40)
@@ -17,11 +17,11 @@ func TestLimitCompletesActionableCheckOnResolvedHeadWithoutProviders(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Conclusion != "action_required" || result.Status != "completed" || len(h.checks) != 1 || h.checks[0].Head != head || h.eyes != 0 {
+	if result.Conclusion != "neutral" || result.Status != "completed" || len(h.checks) != 1 || h.checks[0].Head != head || h.eyes != 0 {
 		t.Fatalf("result %+v checks %+v eyes %d", result, h.checks, h.eyes)
 	}
-	if !strings.Contains(h.checks[0].Output.Summary, "No providers were started") || !strings.Contains(h.checks[0].Output.Summary, "manual") {
-		t.Fatal("limit check omits action or implies review")
+	if h.checks[0].Output.Title != "Automatic reviews complete." || h.checks[0].Output.Summary != "The automatic review allowance has been used. No providers were started for this head." {
+		t.Fatal("limit check invites another review or implies this head was reviewed")
 	}
 }
 

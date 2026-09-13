@@ -39,6 +39,9 @@ type ProcessSpec struct {
 	Credential      *syscall.Credential
 	Evidence        *EvidenceConfig
 	DiagnosticFiles []string
+	// capture is owned and finalized by the Antigravity review when its two
+	// bounded native invocations share one immutable evidence index.
+	capture *evidenceCapture
 }
 
 // EnvAssignment is an explicit child environment value. Values are never logged.
@@ -96,8 +99,14 @@ var commonAllow = []string{
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
-	capture := startEvidence(spec.Evidence)
+	capture := spec.capture
+	if capture == nil {
+		capture = startEvidence(spec.Evidence)
+	}
 	defer func() {
+		if spec.capture != nil {
+			return
+		}
 		evidenceErr := capture.finish(returned, returnedErr)
 		if returnedErr == nil {
 			return

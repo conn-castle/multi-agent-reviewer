@@ -91,6 +91,36 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	}
 }
 
+func TestContinuationGapKeepsInvocationLocalOffset(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c.invocation = 1
+	overflow := strings.Repeat("x", 4<<20+1) + "\n"
+	if _, err := c.stream("stdout").Write([]byte(overflow)); err != nil {
+		t.Fatal(err)
+	}
+	c.invocation = 2
+	if _, err := c.stream("stdout").Write([]byte(strings.Repeat("y", 4<<20+1) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.finish(ProcessResult{}, nil); err == nil {
+		t.Fatal("expected gap failure")
+	}
+	if len(c.index.Gaps) != 2 {
+		t.Fatalf("continuation gap dropped: %+v", c.index.Gaps)
+	}
+	first, second := c.index.Gaps[0], c.index.Gaps[1]
+	if first.Reason != second.Reason || first.Stream != "stdout" || second.Stream != "stdout" {
+		t.Fatalf("unexpected gap identity: %+v", c.index.Gaps)
+	}
+	if first.Invocation != 1 || second.Invocation != 2 {
+		t.Fatalf("gap invocations: %+v", c.index.Gaps)
+	}
+	if first.Offset == 0 || second.Offset == 0 {
+		t.Fatalf("missing stream-local offsets: %+v", c.index.Gaps)
+	}
+}
+
 func TestGapDeduplicatesIdenticalMessages(t *testing.T) {
 	dir := t.TempDir()
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
@@ -394,6 +424,30 @@ func TestShortJSONPEMDeltasAreWithheld(t *testing.T) {
 	}
 }
 
+func TestJSONPEMProsePrefixedUnterminatedMarkerWithholdsSuccessor(t *testing.T) {
+	dir := t.TempDir()
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	w := c.stream("stdout")
+	first, _ := json.Marshal(map[string]string{"text": "note -----BEGIN PRIVATE KEY-----"})
+	w.Write(append(first, '\n'))
+	w.Write([]byte(`{"text":"QUJDREVGR0hJSktMTU5PUA=="}` + "\n"))
+	w.Write([]byte(`{"text":"safe next event"}` + "\n"))
+	if err := c.finish(ProcessResult{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, chunk := range c.index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Write(body)
+	}
+	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(output.String(), "safe next event") {
+		t.Fatalf("prose-prefixed unterminated PEM leaked: %s", output.String())
+	}
+}
+
 func TestJSONPEMWithProseBeforeMarkerStillWithholdsPayload(t *testing.T) {
 	dir := t.TempDir()
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
@@ -418,8 +472,9 @@ func TestJSONPEMWithProseBeforeMarkerStillWithholdsPayload(t *testing.T) {
 }
 
 func TestJSONPEMLiteralDoesNotConsumeNextEvent(t *testing.T) {
+	dir := t.TempDir()
 	var ref EvidenceReference
-	c := startEvidence(&EvidenceConfig{Directory: t.TempDir(), Prefix: "native", Provider: Codex, Result: &ref})
+	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Result: &ref})
 	w := c.stream("stdout")
 	first, _ := json.Marshal(map[string]string{"text": "source literal -----BEGIN PRIVATE KEY-----"})
 	w.Write(append(first, '\n'))
@@ -427,7 +482,15 @@ func TestJSONPEMLiteralDoesNotConsumeNextEvent(t *testing.T) {
 	if err := c.finish(ProcessResult{}, nil); err != nil || !ref.Complete {
 		t.Fatalf("JSON source consumed unrelated events: %v", err)
 	}
-	if len(c.index.Chunks) == 0 {
-		t.Fatal("no retained output")
+	var output strings.Builder
+	for _, chunk := range c.index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output.Write(body)
+	}
+	if !strings.Contains(output.String(), "safe next event") {
+		t.Fatalf("JSON source consumed unrelated events: %s", output.String())
 	}
 }
