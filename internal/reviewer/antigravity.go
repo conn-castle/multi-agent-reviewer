@@ -111,7 +111,9 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		if attempt == 1 {
 			overall.StartedAt = result.StartedAt
 		}
-		overall.ExitedAt, overall.ExitCode, overall.Signal = result.ExitedAt, result.ExitCode, result.Signal
+		if !result.ExitedAt.IsZero() {
+			overall.ExitedAt, overall.ExitCode, overall.Signal = result.ExitedAt, result.ExitCode, result.Signal
+		}
 		session, status, nativeError := antigravitySession(result.Stdout)
 		// A contradictory diagnostic is not evidence of a transient failure.
 		_, _, authFailure := classifyProcessFailure(provider, ProcessResult{Stderr: result.Stderr})
@@ -207,6 +209,9 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest, context
 	}
 	if time.Until(deadline) < 3*time.Second {
 		return classified(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation")
+	}
+	if err := ctx.Err(); err != nil {
+		return classifyRunError(Antigravity, "continue", err)
 	}
 	return nil
 }
@@ -340,8 +345,8 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		if !utf8.Valid(line) || line[0] != '{' {
 			continue
 		}
-		var payload map[string]json.RawMessage
-		if err := json.Unmarshal(line, &payload); err != nil {
+		payload, ok := antigravityObject(line)
+		if !ok {
 			return nil, classified(Antigravity, "extract", InvalidOutput, "stream line is not a JSON object")
 		}
 		kind := jsonRawString(payload["event"])
@@ -355,8 +360,8 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 			continue
 		}
 		results++
-		var result map[string]json.RawMessage
-		if err := json.Unmarshal(payload["result"], &result); err != nil {
+		result, ok := antigravityObject(payload["result"])
+		if !ok {
 			return nil, classified(Antigravity, "extract", InvalidOutput, "result event is invalid")
 		}
 		if jsonRawString(result["status"]) != "SUCCESS" {

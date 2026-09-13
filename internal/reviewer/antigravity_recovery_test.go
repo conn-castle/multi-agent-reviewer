@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -17,29 +18,47 @@ const recoveryConversation = "7c0b7af6-9405-47a0-a42c-7042fb5b78ee"
 // The observed 1.1.25 envelope had an init identity, a result identity, an
 // answer-shaped response, ERROR, and this exact interruption diagnostic.
 func recoveryStream(id, status, body, message string) string {
+	return recoveryStreamEvents(id, status, body, message)
+}
+
+func recoveryJSONDelta(id, text string) string {
+	body, _ := json.Marshal(map[string]any{
+		"event": "step_update", "conversation_id": id,
+		"step_update": map[string]any{"conversation_id": id, "text": text},
+	})
+	return string(body)
+}
+
+func recoveryStreamEvents(id, status, body, message string, events ...string) string {
 	init, _ := json.Marshal(map[string]any{"event": "init", "conversation_id": id, "init": map[string]any{"model": "test-model"}})
 	result, _ := json.Marshal(map[string]any{"event": "result", "result": map[string]any{
 		"conversation_id": id, "status": status, "response": body, "error": message,
 	}})
-	return string(init) + "\n" + string(result) + "\n"
+	parts := append([]string{string(init)}, events...)
+	return strings.Join(append(parts, string(result), ""), "\n")
 }
 
 type recoveryProcess struct {
-	initial, continuation, stderr, exitCode string
-	hang                                    string
-	specs                                   []ProcessSpec
-	deadlines                               []time.Time
-	after                                   func(int)
+	initial, continuation, stderr, continuationStderr, exitCode string
+	hang                                                        string
+	failContinuationLaunch                                      bool
+	specs                                                       []ProcessSpec
+	deadlines                                                   []time.Time
+	after                                                       func(int)
 }
 
 func (r *recoveryProcess) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
 	r.specs = append(r.specs, spec)
 	deadline, _ := ctx.Deadline()
 	r.deadlines = append(r.deadlines, deadline)
+	if r.failContinuationLaunch && len(r.specs) == 2 {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
+	}
 	spec.ExtraEnv = append(append([]EnvAssignment(nil), spec.ExtraEnv...),
 		EnvAssignment{Name: "AGY_TEST_INITIAL", Value: r.initial},
 		EnvAssignment{Name: "AGY_TEST_CONTINUATION", Value: r.continuation},
 		EnvAssignment{Name: "AGY_TEST_STDERR", Value: r.stderr},
+		EnvAssignment{Name: "AGY_TEST_CONTINUATION_STDERR", Value: r.continuationStderr},
 		EnvAssignment{Name: "AGY_TEST_HANG", Value: r.hang},
 		EnvAssignment{Name: "AGY_TEST_EXIT", Value: r.exitCode})
 	result, err := (NativeRunner{}).Run(ctx, spec)
@@ -69,14 +88,15 @@ if [ -z "$conversation" ]; then
   printf 'original native diagnostic\n' > "$diagnostic"
   printf 'private same-session state\n' > "$HOME/session-proof"
   printf '%s' "$AGY_TEST_INITIAL"
+  printf '%s' "$AGY_TEST_STDERR" >&2
   if [ "$AGY_TEST_HANG" = initial ]; then sleep 20; fi
 else
   test -f "$HOME/session-proof" || exit 19
   printf 'continuation native diagnostic\n' > "$diagnostic"
   printf '%s' "$AGY_TEST_CONTINUATION"
+  printf '%s' "$AGY_TEST_CONTINUATION_STDERR" >&2
   if [ "$AGY_TEST_HANG" = continuation ]; then sleep 20; fi
 fi
-printf '%s' "$AGY_TEST_STDERR" >&2
 exit "${AGY_TEST_EXIT:-0}"
 `
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
@@ -372,5 +392,116 @@ func TestAntigravityRecoveryDeadlineCancellationAndMutation(t *testing.T) {
 				t.Fatal("evidence lost overall failure")
 			}
 		})
+	}
+}
+
+const splitKeyPayload = "QUJDREVGR0hJSktMTU5PUA=="
+
+func TestAntigravityContinuationWithholdsPrivateKeySplitAcrossInvocations(t *testing.T) {
+	process := successfulRecoveryProcess()
+	process.initial = recoveryStreamEvents(recoveryConversation, "ERROR", "Never publish this original answer-shaped text.", antigravityStreamInterrupted,
+		recoveryJSONDelta(recoveryConversation, "-----BEGIN PRIVATE KEY-----"))
+	process.continuation = recoveryStreamEvents(recoveryConversation, "SUCCESS", "Recovered native review.\n", "",
+		recoveryJSONDelta(recoveryConversation, splitKeyPayload+"\n"))
+	process.stderr = "-----BEGIN PRIVATE KEY-----\n"
+	process.continuationStderr = splitKeyPayload + "\n-----END PRIVATE KEY-----\n"
+	adapter, req, dir, ref := recoveryAdapter(t, process)
+	if err := adapter.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(req.OutputPath)
+	if err != nil || string(body) != "Recovered native review.\n" {
+		t.Fatalf("normalization received %q, err=%v", body, err)
+	}
+	if !ref.Complete {
+		t.Fatalf("capture incomplete: %+v", ref)
+	}
+	var retained strings.Builder
+	for _, chunk := range readEvidenceIndex(t, dir).Chunks {
+		data, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		retained.Write(data)
+	}
+	if strings.Contains(retained.String(), splitKeyPayload) {
+		t.Fatal("continuation uploaded unredacted private-key payload")
+	}
+}
+
+func TestAntigravityDoesNotPublishDuplicateResultStatus(t *testing.T) {
+	req, root := testRequest(t)
+	auth := filepath.Join(root, "auth")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adapter := testAdapter(t, Antigravity, Config{
+		Binary: "/bin/true", AuthSource: auth, Runtime: filepath.Join(root, "runtime"),
+		Runner: &captureRunner{stdout: []byte(`{"event":"result","result":{"status":"ERROR","status":"SUCCESS","response":"do not publish this body"}}`)},
+	})
+	if err := adapter.Review(context.Background(), req); err == nil {
+		t.Fatal("duplicate status published")
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("duplicate-status body published")
+	}
+}
+
+func TestAntigravityContinuationLaunchFailureKeepsOriginalNativeTiming(t *testing.T) {
+	process := successfulRecoveryProcess()
+	process.failContinuationLaunch = true
+	adapter, req, dir, _ := recoveryAdapter(t, process)
+	err := adapter.Review(context.Background(), req)
+	if Classify(err) != LaunchFailed || len(process.specs) != 2 {
+		t.Fatalf("calls=%d class=%s err=%v", len(process.specs), Classify(err), err)
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("failed continuation published")
+	}
+	index := readEvidenceIndex(t, dir)
+	if index.NativeStarted == nil || index.NativeFinished == nil || index.NativeElapsedMS == nil {
+		t.Fatalf("aggregate native timing lost: %+v", index)
+	}
+	if len(index.Invocations) < 1 || index.Invocations[0].Finished == nil || !index.NativeFinished.Equal(*index.Invocations[0].Finished) {
+		t.Fatalf("aggregate exit is not invocation 1: %+v", index)
+	}
+}
+
+func TestAntigravityContinuationDoesNotStartAfterCancelledIntegrityRecheck(t *testing.T) {
+	process := successfulRecoveryProcess()
+	adapter, req, _, _ := recoveryAdapter(t, process)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	original, err := os.ReadFile(req.ContextPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	process.after = func(int) {
+		if err := os.Remove(req.ContextPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(req.ContextPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(time.Second + 200*time.Millisecond)
+			cancel()
+			f, err := os.OpenFile(req.ContextPath, os.O_WRONLY, 0)
+			if err != nil {
+				return
+			}
+			_, _ = f.Write(original)
+			_ = f.Close()
+		}()
+	}
+	t.Cleanup(func() {
+		f, err := os.OpenFile(req.ContextPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			_ = f.Close()
+		}
+	})
+	err = adapter.Review(ctx, req)
+	if Classify(err) != Cancelled || len(process.specs) != 1 {
+		t.Fatalf("calls=%d class=%s err=%v", len(process.specs), Classify(err), err)
 	}
 }

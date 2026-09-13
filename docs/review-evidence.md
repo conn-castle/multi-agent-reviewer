@@ -71,8 +71,10 @@ The index includes bounded gap records with stream/byte position when known.
 Local mirroring polls new chunks and rechecks every retained chunk at completion;
 unchanged size/mtime is never accepted as proof of unchanged content. Complete JSON
 records isolate PEM-looking source literals from subsequent unrelated events, while
-PEM base64 continuations in the same streamed JSON value remain withheld. A terminal
-index write has its own bounded context even after upload-drain cancellation.
+PEM base64 continuations in the same streamed JSON value remain withheld. Same-named
+continuation streams inherit that block state so a key split across Antigravity
+invocations is not uploaded. A terminal index write has its own bounded context even
+after upload-drain cancellation.
 
 Provider v2/v3 and normalization v6 manifests may include a bounded credential-screened
 `failure` detail. Older manifests without it remain readable. Native execution and

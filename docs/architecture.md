@@ -643,9 +643,11 @@ Both native invocations retain numbered output, command and diagnostic chunks
 under one immutable `execution-evidence.v1` index. Optional `invocations` records
 retain each process's timing, exit code, classification, native status and
 conversation ID; optional chunk `invocation` numbers bind its evidence. Existing
-single-process indexes remain readable. Aggregate native timing spans the first
-start through the last exit (including the continuation wait); per-invocation
-timings describe actual process intervals. Only an explicit successful result
+single-process indexes remain readable. Same-named streams inherit unterminated
+private-key redaction state across the two invocations. Aggregate native timing
+spans the first start through the last actual process exit (including the
+continuation wait); a continuation that never starts does not clear that timing.
+Per-invocation timings describe actual process intervals. Only an explicit successful result
 from the original conversation supplies the recovered review body. Recovery uses
 normal success presentation; the first interruption remains in private evidence.
 
@@ -957,7 +959,7 @@ Legacy runs do not acquire invented coverage.
 
 Preparation writes `runs/<run-id>/preparation.json`, which Step Functions reads
 to distinguish a prepared snapshot, duplicate or exhausted automatic allowance.
-The last case completes an actionable non-success Check without starting providers.
+The last case completes a neutral Check without starting providers.
 Missing/invalid results
 and S3 failures fail the workflow; they are not interpreted as duplicates.
 Full native review history remains in S3/Aurora, independently of admission state.
