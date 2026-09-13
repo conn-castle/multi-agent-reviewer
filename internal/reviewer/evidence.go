@@ -100,9 +100,10 @@ type EvidenceInvocation struct {
 }
 
 type EvidenceGap struct {
-	Reason string `json:"reason"`
-	Stream string `json:"stream,omitempty"`
-	Offset int64  `json:"offset_bytes,omitempty"`
+	Reason     string `json:"reason"`
+	Stream     string `json:"stream,omitempty"`
+	Offset     int64  `json:"offset_bytes,omitempty"`
+	Invocation int    `json:"invocation,omitempty"`
 }
 
 // A record is held until a newline, so unbounded credential forms cannot
@@ -419,7 +420,6 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 			}
 		}
 		if at := privateKeyBegin.FindStringIndex(v); at != nil {
-			before := strings.TrimSpace(v[:at[0]])
 			after := strings.TrimSpace(v[at[1]:])
 			complete := strings.Contains(v[at[0]:], "-----END ")
 			header := ""
@@ -429,7 +429,8 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 				header = after
 			}
 			hasPayload := complete || pemContinuation.MatchString(after) || pemShortPayload.MatchString(after) || pemBase64Line.MatchString(after) || pemHeader.MatchString(header)
-			start := hasPayload || (before == "" && after == "")
+			// Unterminated begin at end of string is an active block even with preceding text.
+			start := hasPayload || after == ""
 			if start {
 				*value = v[:at[0]] + "[REDACTED PRIVATE KEY]"
 				if !complete {
@@ -715,16 +716,16 @@ func collectCredentialValues(value any, out *[]string) {
 }
 
 func (c *evidenceCapture) gap(message string) {
-	c.addGap(EvidenceGap{Reason: message})
+	c.addGap(EvidenceGap{Reason: message, Invocation: c.invocation})
 }
 
 func (c *evidenceCapture) streamGap(message string, s *evidenceStream) {
-	c.addGap(EvidenceGap{Reason: message, Stream: s.name, Offset: s.offset})
+	c.addGap(EvidenceGap{Reason: message, Stream: s.name, Offset: s.offset, Invocation: s.invocation})
 }
 
 func (c *evidenceCapture) addGap(g EvidenceGap) {
 	for _, existing := range c.index.Gaps {
-		if existing.Reason == g.Reason && existing.Stream == g.Stream {
+		if existing.Reason == g.Reason && existing.Stream == g.Stream && existing.Invocation == g.Invocation {
 			if c.err == nil {
 				c.err = errors.New(g.Reason)
 				c.index.Gap = g.Reason

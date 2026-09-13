@@ -94,6 +94,24 @@ test('recovered native interruption stays successful with both invocation diagno
   assert.ok(!JSON.stringify(report).includes('private diagnostic'));
 });
 
+test('incomplete capture gaps retain per-invocation offsets',()=>{
+  const {root,dir}=fixture();
+  writeFileSync(join(dir,'index.json'),JSON.stringify({
+    version:'execution-evidence.v1',complete:false,gap:'native record exceeds safe redaction buffer',chunks:[],
+    gaps:[
+      {reason:'native record exceeds safe redaction buffer',stream:'stdout',offset_bytes:10,invocation:1},
+      {reason:'native record exceeds safe redaction buffer',stream:'stdout',offset_bytes:4,invocation:2},
+    ]
+  }));
+  const report=inspectRun(root);
+  const captureGap=report.gaps.find(g=>g.reason==='native record exceeds safe redaction buffer');
+  assert.ok(captureGap);
+  assert.deepEqual(captureGap.details,[
+    {reason:'native record exceeds safe redaction buffer',stream:'stdout',offset:10,invocation:1},
+    {reason:'native record exceeds safe redaction buffer',stream:'stdout',offset:4,invocation:2},
+  ]);
+});
+
 test('corrupt chunks never report verified integrity',()=>{
   const {root,dir}=fixture();
   writeFileSync(join(dir,'000001-stdout'),'wrong');

@@ -32,7 +32,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 	if err := validateRequest(provider, req); err != nil {
 		return err
 	}
-	contextBody, err := os.ReadFile(req.ContextPath)
+	contextBody, err := readRegularContext(req.ContextPath)
 	if err != nil {
 		return classified(provider, "request", InvalidRequest, "review context could not be read")
 	}

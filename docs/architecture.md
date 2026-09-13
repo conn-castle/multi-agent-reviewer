@@ -643,9 +643,11 @@ is no third invocation or whole-review replay.
 Both native invocations retain numbered output, command and diagnostic chunks
 under one immutable `execution-evidence.v1` index. Optional `invocations` records
 retain each process's timing, exit code, classification, native status and
-conversation ID; optional chunk `invocation` numbers bind its evidence. Existing
-single-process indexes remain readable. Same-named streams flush pending records
-and inherit unterminated private-key redaction state across the two invocations.
+conversation ID; optional chunk and gap `invocation` numbers bind evidence and
+capture loss to a process. Existing single-process indexes remain readable.
+Same-named streams flush pending records and inherit unterminated private-key
+redaction state across the two invocations, including a JSON begin marker that
+follows ordinary text.
 Aggregate native timing spans the first start through the last actual process
 exit (including the continuation wait); a continuation that never starts does
 not clear that timing. Per-invocation timings describe actual process intervals.

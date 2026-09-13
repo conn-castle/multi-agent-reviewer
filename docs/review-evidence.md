@@ -67,13 +67,16 @@ Evidence uploads run outside the native pipe mutex through a bounded staging que
 log bursts do not immediately exhaust a handful of network requests.
 Queue exhaustion, upload failure and a bounded final drain timeout remain explicit
 capture failures; they do not change the original native failure classification.
-The index includes bounded gap records with stream/byte position when known.
+The index includes bounded gap records with stream/byte position and optional
+invocation number when known. The same reason and stream on a later invocation
+is a distinct gap; its `offset_bytes` is that process's stream-local offset.
 Local mirroring polls new chunks and rechecks every retained chunk at completion;
 unchanged size/mtime is never accepted as proof of unchanged content. Complete JSON
 records isolate PEM-looking source literals from subsequent unrelated events, while
-PEM base64 continuations in the same streamed JSON value remain withheld. Same-named
-continuation streams flush any pending record, then inherit that block state so a
-key split across Antigravity invocations is not uploaded. A terminal index write
+PEM base64 continuations in the same streamed JSON value remain withheld. An
+unterminated JSON begin marker still starts that block when ordinary text precedes
+it. Same-named continuation streams flush any pending record, then inherit that
+block state so a key split across Antigravity invocations is not uploaded. A terminal index write
 has its own bounded context even after upload-drain cancellation.
 
 Provider v2/v3 and normalization v6 manifests may include a bounded credential-screened
