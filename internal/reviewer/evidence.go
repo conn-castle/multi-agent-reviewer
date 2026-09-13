@@ -201,13 +201,15 @@ func startEvidence(cfg *EvidenceConfig) *evidenceCapture {
 
 func (c *evidenceCapture) stream(name string) io.Writer {
 	s := &evidenceStream{c: c, name: name, invocation: c.invocation}
-	// Continuation reuses this capture with new writers. PEM block state is
-	// per-writer, so the successor takes over the previous same-named stream.
+	// Continuation reuses this capture with new writers. Flush any unterminated
+	// record first: a BEGIN line still in pending has not set block yet.
+	// The successor then takes over the previous same-named stream's PEM state.
 	for i := len(c.streams) - 1; i >= 0; i-- {
 		if c.streams[i].name != name {
 			continue
 		}
 		prev := c.streams[i]
+		prev.flush()
 		s.block, prev.block = prev.block, false
 		s.jsonPEM, prev.jsonPEM = prev.jsonPEM, nil
 		break

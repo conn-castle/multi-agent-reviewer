@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -201,7 +202,7 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest, context
 		}
 		return classified(Antigravity, "continue", InvalidOutput, "stream interrupted; reviewed checkout changed before continuation")
 	}
-	contextBody, err := os.ReadFile(req.ContextPath)
+	contextBody, err := readRegularContext(req.ContextPath)
 	unchanged := err == nil && sha256Hex(contextBody) == contextHash
 	zero(contextBody)
 	if !unchanged {
@@ -219,8 +220,9 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest, context
 var antigravityConversationID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // Only an unambiguous native init/result pair can identify a resumable session.
-// This deliberately rejects banners, corrupt records, explicit error events,
-// mismatched identities and anything emitted after the terminal result.
+// This deliberately rejects banners, unrecognized event kinds, corrupt records,
+// explicit error events, mismatched identities and anything emitted after the
+// terminal result.
 func antigravitySession(stdout []byte) (conversation, status, nativeError string) {
 	initialized, terminal := false, false
 	for _, line := range bytes.Split(stdout, []byte("\n")) {
@@ -233,7 +235,7 @@ func antigravitySession(stdout []byte) (conversation, status, nativeError string
 			return "", "", ""
 		}
 		kind := jsonRawString(payload["event"])
-		if kind == "" || kind == "error" {
+		if kind != "init" && kind != "step_update" && kind != "result" {
 			return "", "", ""
 		}
 		if kind == "init" {
@@ -308,6 +310,24 @@ func antigravityObject(raw []byte) (map[string]json.RawMessage, bool) {
 		result[key] = value
 	}
 	return result, true
+}
+
+// readRegularContext opens path without blocking on a FIFO or other non-file
+// and reads only after the descriptor is a regular file.
+func readRegularContext(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("review context is not a regular file")
+	}
+	return io.ReadAll(f)
 }
 
 func printTimeoutFor(ctx context.Context) time.Duration {

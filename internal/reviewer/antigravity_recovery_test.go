@@ -300,6 +300,7 @@ func TestAntigravityDoesNotRecoverUnrelatedOrAmbiguousFailures(t *testing.T) {
 		{name: "duplicate result", stream: valid + strings.SplitN(valid, "\n", 2)[1]},
 		{name: "trailing corrupt envelope", stream: valid + "{broken\n"},
 		{name: "explicit error event", stream: strings.Replace(valid, "\n", "\n{\"event\":\"error\"}\n", 1)},
+		{name: "unrecognized event kind", stream: strings.Replace(valid, "\n", "\n{\"event\":\"diagnostic\"}\n", 1)},
 		{name: "duplicate conversation key", stream: strings.Replace(valid, `"conversation_id":`, `"conversation_id":"`+otherID+`","conversation_id":`, 1)},
 		{name: "invalid utf8", stream: valid + string([]byte{0xff})},
 		{name: "process failure", stream: valid, exit: "2"},
@@ -429,6 +430,34 @@ func TestAntigravityContinuationWithholdsPrivateKeySplitAcrossInvocations(t *tes
 	}
 }
 
+func TestAntigravityContinuationWithholdsUnterminatedPrivateKeyHeader(t *testing.T) {
+	process := successfulRecoveryProcess()
+	process.stderr = "-----BEGIN PRIVATE KEY-----"
+	process.continuationStderr = splitKeyPayload + "\n-----END PRIVATE KEY-----\n"
+	adapter, req, dir, ref := recoveryAdapter(t, process)
+	if err := adapter.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(req.OutputPath)
+	if err != nil || string(body) != "Recovered native review.\n" {
+		t.Fatalf("normalization received %q, err=%v", body, err)
+	}
+	if !ref.Complete {
+		t.Fatalf("capture incomplete: %+v", ref)
+	}
+	var retained strings.Builder
+	for _, chunk := range readEvidenceIndex(t, dir).Chunks {
+		data, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		retained.Write(data)
+	}
+	if strings.Contains(retained.String(), splitKeyPayload) {
+		t.Fatal("unterminated private-key header leaked continuation payload")
+	}
+}
+
 func TestAntigravityDoesNotPublishDuplicateResultStatus(t *testing.T) {
 	req, root := testRequest(t)
 	auth := filepath.Join(root, "auth")
@@ -467,15 +496,11 @@ func TestAntigravityContinuationLaunchFailureKeepsOriginalNativeTiming(t *testin
 	}
 }
 
-func TestAntigravityContinuationDoesNotStartAfterCancelledIntegrityRecheck(t *testing.T) {
+func TestAntigravityContinuationDoesNotStartAfterNonRegularContextRecheck(t *testing.T) {
 	process := successfulRecoveryProcess()
 	adapter, req, _, _ := recoveryAdapter(t, process)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	original, err := os.ReadFile(req.ContextPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	process.after = func(int) {
 		if err := os.Remove(req.ContextPath); err != nil {
 			t.Fatal(err)
@@ -483,16 +508,6 @@ func TestAntigravityContinuationDoesNotStartAfterCancelledIntegrityRecheck(t *te
 		if err := syscall.Mkfifo(req.ContextPath, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		go func() {
-			time.Sleep(time.Second + 200*time.Millisecond)
-			cancel()
-			f, err := os.OpenFile(req.ContextPath, os.O_WRONLY, 0)
-			if err != nil {
-				return
-			}
-			_, _ = f.Write(original)
-			_ = f.Close()
-		}()
 	}
 	t.Cleanup(func() {
 		f, err := os.OpenFile(req.ContextPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
@@ -500,8 +515,14 @@ func TestAntigravityContinuationDoesNotStartAfterCancelledIntegrityRecheck(t *te
 			_ = f.Close()
 		}
 	})
-	err = adapter.Review(ctx, req)
-	if Classify(err) != Cancelled || len(process.specs) != 1 {
-		t.Fatalf("calls=%d class=%s err=%v", len(process.specs), Classify(err), err)
+	done := make(chan error, 1)
+	go func() { done <- adapter.Review(ctx, req) }()
+	select {
+	case err := <-done:
+		if Classify(err) != InvalidOutput || len(process.specs) != 1 {
+			t.Fatalf("calls=%d class=%s err=%v", len(process.specs), Classify(err), err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("context reread blocked on FIFO")
 	}
 }

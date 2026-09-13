@@ -632,22 +632,24 @@ code is a reference for these flags, not a runtime dependency.
 An Antigravity review may continue its exact native conversation once when the
 first process exits normally with the observed `ERROR` stream-interruption
 message and matching, valid init/result conversation IDs. It waits one second,
-rechecks checkout integrity and the original context, and supplies only a neutral
-continuation prompt with `--conversation`. Both processes share the original
-task deadline, native home, selected model/effort and pinned inputs. Corrupt or
-ambiguous envelopes, unrelated errors, cancellation, timeout, changed inputs and
-insufficient remaining time do not continue. A second interruption remains a
-failure; there is no third invocation or whole-review replay.
+rechecks checkout integrity and rereads the original context as a regular file,
+and supplies only a neutral continuation prompt with `--conversation`. Both
+processes share the original task deadline, native home, selected model/effort
+and pinned inputs. Corrupt or ambiguous envelopes, unrecognized stream event
+kinds, unrelated errors, cancellation, timeout, changed inputs and insufficient
+remaining time do not continue. A second interruption remains a failure; there
+is no third invocation or whole-review replay.
 
 Both native invocations retain numbered output, command and diagnostic chunks
 under one immutable `execution-evidence.v1` index. Optional `invocations` records
 retain each process's timing, exit code, classification, native status and
 conversation ID; optional chunk `invocation` numbers bind its evidence. Existing
-single-process indexes remain readable. Same-named streams inherit unterminated
-private-key redaction state across the two invocations. Aggregate native timing
-spans the first start through the last actual process exit (including the
-continuation wait); a continuation that never starts does not clear that timing.
-Per-invocation timings describe actual process intervals. Only an explicit successful result
+single-process indexes remain readable. Same-named streams flush pending records
+and inherit unterminated private-key redaction state across the two invocations.
+Aggregate native timing spans the first start through the last actual process
+exit (including the continuation wait); a continuation that never starts does
+not clear that timing. Per-invocation timings describe actual process intervals.
+Only an explicit successful result
 from the original conversation supplies the recovered review body. Recovery uses
 normal success presentation; the first interruption remains in private evidence.
 
