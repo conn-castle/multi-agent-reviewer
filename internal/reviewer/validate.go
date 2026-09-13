@@ -1,6 +1,7 @@
 package reviewer
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,27 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
+
+// CheckoutIntegrity checks the pinned commit and all tracked, untracked and
+// ignored files. Both stage completion and native continuation use this gate.
+func CheckoutIntegrity(ctx context.Context, dir, wantHead string) string {
+	git := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	head, err := git("rev-parse", "HEAD")
+	if err != nil || head != wantHead {
+		return "mutated"
+	}
+	status, err := git("status", "--porcelain", "--untracked-files=all", "--ignored")
+	if err != nil || status != "" {
+		return "mutated"
+	}
+	return "clean"
+}
 
 func validateRequest(provider string, req ReviewRequest) error {
 	if provider == Antigravity || provider == Claude || req.ReviewIntensity != "" {

@@ -629,6 +629,26 @@ Claude and Antigravity use `--dangerously-skip-permissions`; Grok uses
 approval allowlist or nested native sandbox is imposed. Agent Layer's launch
 code is a reference for these flags, not a runtime dependency.
 
+An Antigravity review may continue its exact native conversation once when the
+first process exits normally with the observed `ERROR` stream-interruption
+message and matching, valid init/result conversation IDs. It waits one second,
+rechecks checkout integrity and the original context, and supplies only a neutral
+continuation prompt with `--conversation`. Both processes share the original
+task deadline, native home, selected model/effort and pinned inputs. Corrupt or
+ambiguous envelopes, unrelated errors, cancellation, timeout, changed inputs and
+insufficient remaining time do not continue. A second interruption remains a
+failure; there is no third invocation or whole-review replay.
+
+Both native invocations retain numbered output, command and diagnostic chunks
+under one immutable `execution-evidence.v1` index. Optional `invocations` records
+retain each process's timing, exit code, classification, native status and
+conversation ID; optional chunk `invocation` numbers bind its evidence. Existing
+single-process indexes remain readable. Aggregate native timing spans the first
+start through the last exit (including the continuation wait); per-invocation
+timings describe actual process intervals. Only an explicit successful result
+from the original conversation supplies the recovered review body. Recovery uses
+normal success presentation; the first interruption remains in private evidence.
+
 The container remains the enforced security boundary: no Docker socket or host
 workspace mount, restricted credentials, an unprivileged native child and
 read-only task inputs for stage execution. The local driver mounts the disposable
@@ -914,6 +934,9 @@ Automatic triggers for an already admitted head finish as `duplicate_head`.
 Explicit `hosted-start` requests bypass head deduplication and the limit, neither
 consuming nor resetting the automatic allowance. Increasing the limit permits
 future automatic triggers; it does not rerun previous rejected executions.
+An exhausted allowance completes a neutral GitHub check titled "Automatic
+reviews complete." Its summary states that no providers started for that head;
+it does not invite another review or imply that the unreviewed head passed.
 Admission retries reuse their original commits, coverage and outcome. This does
 not promise that all preparation artifacts can be recreated after partial
 immutable uploads. Admitted runs finish their pinned heads after newer pushes.
@@ -1193,7 +1216,8 @@ The following choices are not part of the current architecture agreement:
 - immediate native-login cancellation;
 - agent responses to human discussion in review threads;
 - queryable findings, analytics, and retrospective processing;
-- automatic model-stage retries and advanced checkpoint recovery;
+- general model-stage retries and advanced checkpoint recovery beyond the bounded
+  Antigravity same-conversation interruption continuation;
 - automated S3/database reconciliation;
 - destructive migration/uninstallation workflows and public/package-manager distribution; and
 - GitHub presentation beyond the initial Milestone 1 review format.

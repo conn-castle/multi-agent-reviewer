@@ -43,6 +43,7 @@ type EvidenceReference struct {
 }
 
 type EvidenceChunk struct {
+	Invocation  int       `json:"invocation,omitempty"`
 	UploadMS    int64     `json:"upload_ms"`
 	CommittedAt time.Time `json:"committed_at"`
 	Sequence    int       `json:"sequence"`
@@ -56,30 +57,46 @@ type EvidenceChunk struct {
 }
 
 type EvidenceIndex struct {
-	FirstOutput     *time.Time      `json:"first_output_observed,omitempty"`
-	LastOutput      *time.Time      `json:"last_output_observed,omitempty"`
-	NativeStarted   *time.Time      `json:"native_started,omitempty"`
-	NativeFinished  *time.Time      `json:"native_finished,omitempty"`
-	NativeElapsedMS *int64          `json:"native_elapsed_ms,omitempty"`
-	CaptureFinished time.Time       `json:"capture_finished"`
-	Gaps            []EvidenceGap   `json:"gaps,omitempty"`
-	NativeVersion   string          `json:"native_version,omitempty"`
-	Unavailable     []string        `json:"unavailable"`
-	Outcome         string          `json:"native_outcome"`
-	Version         string          `json:"version"`
-	Provider        string          `json:"provider"`
-	Model           string          `json:"requested_model"`
-	Reasoning       string          `json:"requested_reasoning"`
-	ReviewIntensity string          `json:"requested_review_intensity,omitempty"`
-	Operation       string          `json:"operation"`
-	Started         time.Time       `json:"started"`
-	Finished        time.Time       `json:"finished"`
-	ElapsedMS       int64           `json:"elapsed_ms"`
-	ExitCode        int             `json:"exit_code"`
-	Signal          string          `json:"signal,omitempty"`
-	Complete        bool            `json:"complete"`
-	Gap             string          `json:"gap,omitempty"`
-	Chunks          []EvidenceChunk `json:"chunks"`
+	Invocations     []EvidenceInvocation `json:"invocations,omitempty"`
+	FirstOutput     *time.Time           `json:"first_output_observed,omitempty"`
+	LastOutput      *time.Time           `json:"last_output_observed,omitempty"`
+	NativeStarted   *time.Time           `json:"native_started,omitempty"`
+	NativeFinished  *time.Time           `json:"native_finished,omitempty"`
+	NativeElapsedMS *int64               `json:"native_elapsed_ms,omitempty"`
+	CaptureFinished time.Time            `json:"capture_finished"`
+	Gaps            []EvidenceGap        `json:"gaps,omitempty"`
+	NativeVersion   string               `json:"native_version,omitempty"`
+	Unavailable     []string             `json:"unavailable"`
+	Outcome         string               `json:"native_outcome"`
+	Version         string               `json:"version"`
+	Provider        string               `json:"provider"`
+	Model           string               `json:"requested_model"`
+	Reasoning       string               `json:"requested_reasoning"`
+	ReviewIntensity string               `json:"requested_review_intensity,omitempty"`
+	Operation       string               `json:"operation"`
+	Started         time.Time            `json:"started"`
+	Finished        time.Time            `json:"finished"`
+	ElapsedMS       int64                `json:"elapsed_ms"`
+	ExitCode        int                  `json:"exit_code"`
+	Signal          string               `json:"signal,omitempty"`
+	Complete        bool                 `json:"complete"`
+	Gap             string               `json:"gap,omitempty"`
+	Chunks          []EvidenceChunk      `json:"chunks"`
+}
+
+// EvidenceInvocation identifies each process in a bounded Antigravity review.
+// Older captures omit this optional detail. Chunk invocation numbers bind the
+// original command, output and diagnostics to the corresponding terminal state.
+type EvidenceInvocation struct {
+	Number         int        `json:"number"`
+	Started        *time.Time `json:"started,omitempty"`
+	Finished       *time.Time `json:"finished,omitempty"`
+	ElapsedMS      *int64     `json:"elapsed_ms,omitempty"`
+	ExitCode       int        `json:"exit_code"`
+	Signal         string     `json:"signal,omitempty"`
+	Outcome        string     `json:"outcome"`
+	NativeStatus   string     `json:"native_status,omitempty"`
+	ConversationID string     `json:"conversation_id,omitempty"`
 }
 
 type EvidenceGap struct {
@@ -93,18 +110,20 @@ type EvidenceGap struct {
 // state rather than a finite lookbehind. Incomplete records remain unflushed
 // until safe; a crash cannot preserve bytes that have not been committed.
 type evidenceStream struct {
-	c        *evidenceCapture
-	name     string
-	pending  []byte
-	block    bool
-	jsonPEM  map[string]bool
-	discard  bool
-	safe     []byte
-	redacted bool
-	offset   int64
+	invocation int
+	c          *evidenceCapture
+	name       string
+	pending    []byte
+	block      bool
+	jsonPEM    map[string]bool
+	discard    bool
+	safe       []byte
+	redacted   bool
+	offset     int64
 }
 
 type evidenceCapture struct {
+	invocation    int
 	mu            sync.Mutex
 	cfg           EvidenceConfig
 	index         EvidenceIndex
@@ -181,7 +200,7 @@ func startEvidence(cfg *EvidenceConfig) *evidenceCapture {
 }
 
 func (c *evidenceCapture) stream(name string) io.Writer {
-	s := &evidenceStream{c: c, name: name}
+	s := &evidenceStream{c: c, name: name, invocation: c.invocation}
 	c.streams = append(c.streams, s)
 	return s
 }
@@ -355,7 +374,7 @@ func (s *evidenceStream) commit() {
 		s.redacted = false
 		return
 	}
-	s.c.put(s.name, s.safe, s.redacted)
+	s.c.putInvocation(s.name, s.safe, s.redacted, s.invocation)
 	zero(s.safe)
 	s.safe = nil
 	s.redacted = false
@@ -748,6 +767,10 @@ func (c *evidenceCapture) input(raw []byte) {
 }
 
 func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
+	c.putInvocation(stream, body, redacted, c.invocation)
+}
+
+func (c *evidenceCapture) putInvocation(stream string, body []byte, redacted bool, invocation int) {
 	if c.storageFailed || c.closed || len(body) == 0 {
 		return
 	}
@@ -755,7 +778,7 @@ func (c *evidenceCapture) put(stream string, body []byte, redacted bool) {
 	hash := hex.EncodeToString(sum[:])
 	c.sequence++
 	key := fmt.Sprintf("%s/%06d-%s", strings.TrimSuffix(c.cfg.Prefix, "/"), c.sequence, stream)
-	chunk := EvidenceChunk{Sequence: c.sequence, Stream: stream, Key: key, Bytes: len(body), SHA256: hash, Time: time.Now().UTC(), ElapsedMS: time.Since(c.started).Milliseconds(), Redacted: redacted}
+	chunk := EvidenceChunk{Invocation: invocation, Sequence: c.sequence, Stream: stream, Key: key, Bytes: len(body), SHA256: hash, Time: time.Now().UTC(), ElapsedMS: time.Since(c.started).Milliseconds(), Redacted: redacted}
 	copyBody := append([]byte(nil), body...)
 	if len(body) > evidenceStagingBytes-c.pendingBytes {
 		zero(copyBody)

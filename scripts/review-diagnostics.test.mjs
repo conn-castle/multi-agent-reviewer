@@ -71,6 +71,29 @@ test('reports verified capture without printing native content',()=>{
   assert.ok(!JSON.stringify(report).includes('private native text'));
 });
 
+test('recovered native interruption stays successful with both invocation diagnostics',()=>{
+  const {root,dir}=fixture();
+  const chunks=[];
+  for(let invocation=1;invocation<=2;invocation++) {
+    const name=`00000${invocation}-diagnostic-1`, body=Buffer.from(`private diagnostic ${invocation}\n`);
+    writeFileSync(join(dir,name),body);
+    chunks.push({invocation,stream:'diagnostic-1',key:`native/${name}`,bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')});
+  }
+  const invocations=[
+    {number:1,started:'2026-09-12T00:00:00Z',finished:'2026-09-12T00:00:02Z',elapsed_ms:2000,exit_code:0,outcome:'native_failed',native_status:'ERROR'},
+    {number:2,started:'2026-09-12T00:00:03Z',finished:'2026-09-12T00:00:04Z',elapsed_ms:1000,exit_code:0,outcome:'success',native_status:'SUCCESS'},
+  ];
+  writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',complete:true,native_outcome:'success',exit_code:0,chunks,invocations}));
+  const report=inspectRun(root), capture=report.captures[0];
+  assert.equal(capture.integrity,'verified');
+  assert.equal(capture.native_outcome,'success');
+  assert.deepEqual(capture.invocations.map(i=>i.native_status),['ERROR','SUCCESS']);
+  assert.deepEqual(capture.invocations.map(i=>i.elapsed_ms),[2000,1000]);
+  assert.deepEqual(capture.uploads.map(i=>i.invocation),[1,2]);
+  assert.equal(report.gaps.length,0);
+  assert.ok(!JSON.stringify(report).includes('private diagnostic'));
+});
+
 test('corrupt chunks never report verified integrity',()=>{
   const {root,dir}=fixture();
   writeFileSync(join(dir,'000001-stdout'),'wrong');

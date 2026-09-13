@@ -176,8 +176,8 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		if check.Head == "" {
 			return fmt.Errorf("review limit result is missing its resolved head")
 		}
-		check.Status, check.Conclusion = "completed", "action_required"
-		check.Output = Output{Title: "Automatic review limit reached", Summary: "No providers were started for this head. Request a manual hosted review or increase the automatic follow-up limit in repository settings. Manual reviews neither consume nor reset the automatic allowance."}
+		check.Status, check.Conclusion = "completed", "neutral"
+		check.Output = Output{Title: "Automatic reviews complete.", Summary: "The automatic review allowance has been used. No providers were started for this head."}
 		*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
 		return github.Upsert(ctx, req.Repository, check)
 	}
