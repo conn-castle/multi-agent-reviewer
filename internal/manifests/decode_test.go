@@ -170,6 +170,31 @@ func TestDecodeProviderAttemptRejectsNegativeUnverifiedEvidenceSize(t *testing.T
 	}
 }
 
+func TestDecodeProviderAttemptUnicodeLabel(t *testing.T) {
+	m := ProviderAttempt{
+		SchemaVersion: ProviderAttemptSchema, RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ReviewerID: "codex", ProviderAttemptID: "codexattempt0001",
+		Input: InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1},
+		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "failed", Classification: string(reviewer.NativeFailed),
+		StartedAt: "2026-09-04T04:00:00Z", CompletedAt: "2026-09-04T04:01:00Z", ElapsedMS: 60000,
+	}
+	for _, char := range []string{"é", "🧪"} {
+		for _, count := range []int{100, 101} {
+			m.ReviewerLabel = strings.Repeat(char, count)
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := DecodeProviderAttempt(raw)
+			if count == 100 && (err != nil || got.ReviewerLabel != m.ReviewerLabel) {
+				t.Fatalf("valid Unicode label did not round trip: %v", err)
+			}
+			if count == 101 && err == nil {
+				t.Fatal("accepted overlong Unicode label")
+			}
+		}
+	}
+}
+
 func TestDecodeProviderAttemptPreservesV1V2Readability(t *testing.T) {
 	base := ProviderAttempt{
 		SchemaVersion: "provider-attempt-manifest.v2", RunID: "abcdefghijklmnop", Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001",

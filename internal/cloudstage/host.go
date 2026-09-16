@@ -120,17 +120,24 @@ func selectionFor(provider string) containerrun.Selection {
 	return containerrun.Defaults[reviewer.Codex]
 }
 
-func runSelection(manifest prepare.Manifest, provider string) (containerrun.Selection, error) {
-	if !slices.Contains(manifest.SelectedProviders, provider) {
+func runSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (containerrun.Selection, error) {
+	if !slices.Contains(manifest.ReviewerIDs(), provider) {
 		return containerrun.Selection{}, fmt.Errorf("reviewer is not selected for this run")
 	}
 	if manifest.Settings == nil {
+		if len(expectedProvider) > 0 && expectedProvider[0] != provider {
+			return containerrun.Selection{}, fmt.Errorf("reviewer provider does not match run settings")
+		}
 		return selectionFor(provider), nil
 	}
-	if !manifest.Settings.Settings.Reviewers[provider].Enabled {
+	item, ok := manifest.Settings.Settings.FindInstance(provider)
+	if !ok || !item.Enabled {
 		return containerrun.Selection{}, fmt.Errorf("reviewer is disabled in run settings")
 	}
-	return manifest.Settings.Settings.Reviewers[provider].Selection, nil
+	if len(expectedProvider) > 0 && item.Provider != expectedProvider[0] {
+		return containerrun.Selection{}, fmt.Errorf("reviewer provider does not match run settings")
+	}
+	return item.Selection, nil
 }
 
 func writeGHToken(token string) error {

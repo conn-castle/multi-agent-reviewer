@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,6 +36,13 @@ func TestHermeticReviewPipeline(t *testing.T) {
 	if os.Getenv("MAR_SERVICE_QUALIFICATION") != "1" {
 		t.Skip("run scripts/qualify.mjs local to enable local services")
 	}
+	toolDir := t.TempDir()
+	build := exec.Command("go", "build", "-o", filepath.Join(toolDir, "reviewer"), "./cmd/reviewer")
+	build.Dir = repoRoot(t)
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build finding CLI: %v %s", err, output)
+	}
+	t.Setenv("PATH", toolDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "MAR_CLAUDE_SETUP_TOKEN_FILE"} {
 		t.Setenv(key, "")
 	}
@@ -139,9 +147,36 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					}
 					responsePath := filepath.Join(job.OutputDir, "fixture-response")
 					writeHermeticFile(t, responsePath, response, 0600)
-					binary := filepath.Join(job.OutputDir, "codex-fixture")
-					writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nwhile [ \"$#\" -gt 0 ]; do\n if [ \"$1\" = --output-last-message ]; then shift; dest=$1; fi\n shift\ndone\n/bin/cat >/dev/null\n/bin/cp "+shellFixtureQuote(responsePath)+" \"$dest\"\nprintf '%s\\n' '{\"type\":\"turn.completed\"}'\n"), 0700)
-					cfg := reviewer.Config{Binary: binary, AuthSource: job.Auth, Runtime: filepath.Join(job.OutputDir, "runtime")}
+					corrected := response
+					if job.Operation == string(normalize.OpGroup) {
+						// This retained corpus predates the advisory COMMENT
+						// contract. Simulate its correction in the same session.
+						var grouping normalize.Grouping
+						if err := json.Unmarshal(response, &grouping); err != nil {
+							return nil, err
+						}
+						grouping.Event = normalize.EventComment
+						corrected, err = json.Marshal(grouping)
+						if err != nil {
+							return nil, err
+						}
+					}
+					correctedPath := filepath.Join(job.OutputDir, "fixture-corrected-response")
+					writeHermeticFile(t, correctedPath, corrected, 0600)
+					binary := filepath.Join(job.OutputDir, "codex")
+					t.Setenv("PATH", job.OutputDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+					resumeFailure := ""
+					extractionCommands := ""
+					if job.Operation == string(normalize.OpExtract) && scenario != "malformed-normalizer" {
+						extractionCommands = "/bin/sh " + shellFixtureQuote(filepath.Join(corpus, "pr24-findings.sh")) + " >&2\n"
+					}
+					if scenario == "malformed-normalizer" {
+						// Exercise invalid output followed by a terminal native
+						// continuation failure without consuming the suite deadline.
+						resumeFailure = " if [ \"$1\" = resume ]; then exit 9; fi\n"
+					}
+					writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi\nsource="+shellFixtureQuote(responsePath)+"\nwhile [ \"$#\" -gt 0 ]; do\n"+resumeFailure+" if [ \"$1\" = resume ]; then source="+shellFixtureQuote(correctedPath)+"; fi\n shift\ndone\n/bin/cat >/dev/null\n"+extractionCommands+"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"11111111-1111-4111-8111-111111111111\"}'\nnode -e 'console.log(JSON.stringify({type:\"item.completed\",item:{type:\"agent_message\",text:require(\"fs\").readFileSync(process.argv[1],\"utf8\")}}))' \"$source\"\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"), 0700)
+					cfg := reviewer.Config{AuthSource: job.Auth, Runtime: filepath.Join(job.OutputDir, "runtime")}
 					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: reviewer.Codex, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation}); err != nil {
 						return nil, err
 					}

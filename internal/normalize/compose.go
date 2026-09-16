@@ -9,18 +9,22 @@ import (
 
 // ProviderSource is one labeled native review or an unavailable attempt.
 type ProviderSource struct {
-	Model          string
-	Attempt        string
-	Provider       string
-	Classification string
-	Body           []byte
+	ReviewerID      string
+	Label           string
+	Reasoning       string
+	ReviewIntensity string
+	Model           string
+	Attempt         string
+	Provider        string
+	Classification  string
+	Body            []byte
 }
 
 func (s ProviderSource) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct{ Provider, Model, Attempt, Classification, Body string }{s.Provider, s.Model, s.Attempt, s.Classification, string(s.Body)})
+	return json.Marshal(struct{ Provider, Model, Attempt, Classification, Body, ReviewerID, Label, Reasoning, ReviewIntensity string }{s.Provider, s.Model, s.Attempt, s.Classification, string(s.Body), s.ReviewerID, s.Label, s.Reasoning, s.ReviewIntensity})
 }
 func (s *ProviderSource) UnmarshalJSON(raw []byte) error {
-	var v struct{ Provider, Model, Attempt, Classification, Body string }
+	var v struct{ Provider, Model, Attempt, Classification, Body, ReviewerID, Label, Reasoning, ReviewIntensity string }
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return err
 	}
@@ -29,7 +33,50 @@ func (s *ProviderSource) UnmarshalJSON(raw []byte) error {
 	s.Attempt = v.Attempt
 	s.Classification = v.Classification
 	s.Body = []byte(v.Body)
+	s.ReviewerID, s.Label, s.Reasoning, s.ReviewIntensity = v.ReviewerID, v.Label, v.Reasoning, v.ReviewIntensity
 	return nil
+}
+
+func (s ProviderSource) ReviewerKey() string {
+	if s.ReviewerID != "" {
+		return s.ReviewerID
+	}
+	return s.Provider
+}
+func (s ProviderSource) DisplayName() string {
+	name := providerHeading(s.Provider) + " · " + s.Model
+	label := strings.TrimSpace(s.Label)
+	if label == "" {
+		label = s.ReviewerID
+	}
+	if label == s.Provider {
+		label = ""
+	}
+	if label != "" {
+		name += " · " + EscapeMarkdown(label)
+	} else if s.ReviewerID == "" && strings.TrimSpace(s.Label) == "" {
+		return name
+	}
+	if s.Reasoning != "" {
+		name += " · " + s.Reasoning + " reasoning"
+	}
+	if s.ReviewIntensity != "" {
+		name += " · " + s.ReviewIntensity + " review"
+	}
+	return name
+}
+
+func EscapeMarkdown(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for _, r := range s {
+		switch r {
+		case '\\', '`', '*', '_', '[', ']', '(', ')', '<', '>', '&':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // ComposeModelInput builds the labeled aggregate normalizer input. Native
@@ -46,10 +93,10 @@ func ComposeModelInput(providers []ProviderSource, diff []byte) ([]byte, error) 
 		if _, err := reviewer.SelectIDs([]string{item.Provider}); err != nil {
 			return nil, classified(reviewer.InvalidRequest, "input", "normalization provider identity is invalid")
 		}
-		if _, dup := seen[item.Provider]; dup {
+		if _, dup := seen[item.ReviewerKey()]; dup {
 			return nil, classified(reviewer.InvalidRequest, "input", "normalization provider list is invalid")
 		}
-		seen[item.Provider] = struct{}{}
+		seen[item.ReviewerKey()] = struct{}{}
 		if int64(len(item.Body)) > NativeBodyLimitBytes {
 			return nil, classified(reviewer.InvalidRequest, "input", "native review exceeds the size limit")
 		}

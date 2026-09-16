@@ -17,6 +17,7 @@ import (
 
 // Request is one trusted GitHub preparation.
 type Request struct {
+	ReviewerIDs  []string
 	Admission    *reviewprogress.Admission
 	ReviewRanges map[string]ReviewRange
 	Settings     *reviewsettings.Snapshot

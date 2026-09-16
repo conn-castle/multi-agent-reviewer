@@ -21,6 +21,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
+      - name: Install pinned Agent Layer CLI for hermetic integration tests
+        run: |
+          curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v0.20.0/al-linux-amd64 --output "$RUNNER_TEMP/al"
+          echo "ddd3f0a6d7845b19ed380be3aec2f7279a00fdc0b50918fc92c6adf4398ba027  $RUNNER_TEMP/al" | sha256sum --check
+          chmod 0555 "$RUNNER_TEMP/al"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Local integration and regression tests (no cloud credentials)
         run: node scripts/qualify.mjs local
       - name: Infrastructure contracts

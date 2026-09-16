@@ -33,13 +33,15 @@ type Reviewer struct {
 }
 
 type Settings struct {
+	Instances          []Instance          `json:"reviewer_instances"`
 	AutomaticFollowups *int                `json:"automatic_followups,omitempty"`
-	Reviewers          map[string]Reviewer `json:"reviewers"`
+	Reviewers          map[string]Reviewer `json:"reviewers,omitempty"`
 	Synthesis          Selection           `json:"synthesis"`
 }
 
 // Override replaces complete reviewer rows; omitted rows remain inherited.
 type Override struct {
+	Instances          []Instance          `json:"reviewer_instances"`
 	AutomaticFollowups *int                `json:"automatic_followups,omitempty"`
 	Name               string              `json:"name"`
 	Reviewers          map[string]Reviewer `json:"reviewers,omitempty"`
@@ -143,10 +145,20 @@ func (s Settings) Validate() error {
 	if err := validateFollowups(s.AutomaticFollowups); err != nil {
 		return err
 	}
-	if len(s.Reviewers) != len(Providers) {
+	if s.Instances != nil {
+		if s.Reviewers != nil {
+			return errors.New("choose reviewer_instances, not both reviewer formats")
+		}
+		if err := ValidateInstances(s.Instances); err != nil {
+			return err
+		}
+	} else if len(s.Reviewers) != len(Providers) {
 		return errors.New("settings must include all four reviewer configurations")
 	}
 	for _, p := range Providers {
+		if s.Instances != nil {
+			break
+		}
 		r, ok := s.Reviewers[p]
 		if !ok {
 			return fmt.Errorf("missing %s settings", p)
@@ -169,9 +181,11 @@ func (s Settings) Validate() error {
 
 func (s Settings) Enabled() []string {
 	result := []string{}
-	for _, p := range Providers {
-		if s.Reviewers[p].Enabled {
-			result = append(result, p)
+	seen := map[string]bool{}
+	for _, instance := range s.ReviewerInstances() {
+		if instance.Enabled && !seen[instance.Provider] {
+			result = append(result, instance.Provider)
+			seen[instance.Provider] = true
 		}
 	}
 	return result
@@ -185,6 +199,14 @@ func (d Document) Validate() error {
 		return err
 	}
 	for id, o := range d.Repositories {
+		if o.Instances != nil {
+			if o.Reviewers != nil {
+				return errors.New("choose reviewer_instances, not both reviewer formats")
+			}
+			if err := ValidateInstances(o.Instances); err != nil {
+				return err
+			}
+		}
 		if err := validateFollowups(o.AutomaticFollowups); err != nil {
 			return err
 		}
@@ -230,6 +252,10 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	s := Settings{Reviewers: map[string]Reviewer{}, Synthesis: d.Defaults.Synthesis, AutomaticFollowups: d.Defaults.AutomaticFollowups}
+	if d.Defaults.Instances != nil {
+		s.Instances = append([]Instance{}, d.Defaults.Instances...)
+		s.Reviewers = nil
+	}
 	for p, r := range d.Defaults.Reviewers {
 		s.Reviewers[p] = r
 	}
@@ -242,7 +268,24 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 		s.AutomaticFollowups = &limit
 	}
 	for p, r := range o.Reviewers {
-		s.Reviewers[p] = r
+		if s.Instances != nil {
+			matched := false
+			for i := range s.Instances {
+				if s.Instances[i].ID == p && s.Instances[i].Provider == p {
+					s.Instances[i].Reviewer = r
+					matched = true
+				}
+			}
+			if !matched {
+				return Snapshot{}, fmt.Errorf("repository override for %s no longer matches an installation reviewer; save its reviewer list in settings", p)
+			}
+		} else {
+			s.Reviewers[p] = r
+		}
+	}
+	if o.Instances != nil {
+		s.Instances = append([]Instance{}, o.Instances...)
+		s.Reviewers = nil
 	}
 	if o.Synthesis != nil {
 		s.Synthesis = *o.Synthesis

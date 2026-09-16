@@ -1,6 +1,7 @@
 package reviewer
 
 import (
+	"os"
 	"strings"
 )
 
@@ -20,6 +21,25 @@ func (c Config) InvocationRuntime(provider string) (home, auth, work string, che
 		return "", "", "", nil, err
 	}
 	return inv.Home, inv.Auth, inv.Work, inv.checkAuth, nil
+}
+
+// IsolatedInvocationRuntime allocates a distinct runtime even when a shared
+// adapter executes concurrent calls. The caller retains it across continuation.
+func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work string, checkAuth func() error, err error) {
+	root, err := c.resolvedRuntime(provider)
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	if err = os.MkdirAll(root, credentialDirMode); err == nil {
+		err = applyCredential(root, c.Credential)
+	}
+	if err == nil {
+		c.Runtime, err = os.MkdirTemp(root, "invocation-")
+	}
+	if err != nil {
+		return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "isolated invocation runtime could not be created")
+	}
+	return c.InvocationRuntime(provider)
 }
 
 // LoginRuntime prepares native login and returns its completion function. Codex

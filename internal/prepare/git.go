@@ -28,6 +28,11 @@ func gitEnv() []string {
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_LFS_SKIP_SMUDGE=1",
 		"GIT_OPTIONAL_LOCKS=0",
+		// This short-lived checkout is archived immediately. Background Git
+		// maintenance must not mutate its object database after fetch returns.
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=maintenance.auto",
+		"GIT_CONFIG_VALUE_0=false",
 		"GIT_ASKPASS=",
 		"SSH_ASKPASS=",
 		"GCM_INTERACTIVE=never",

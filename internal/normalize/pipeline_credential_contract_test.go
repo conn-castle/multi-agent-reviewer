@@ -21,11 +21,14 @@ func (n *credentialContractNormalizer) Normalize(_ context.Context, req Request)
 	if i >= len(n.responses) {
 		return fmt.Errorf("unexpected call after unsafe response")
 	}
+	if req.Operation == OpExtract && n.responses[i] == "use-finding-tool" {
+		return saveTestFinding(req.InputPath, req.OutputPath)
+	}
 	return os.WriteFile(req.OutputPath, []byte(n.responses[i]), 0600)
 }
 
 func TestPipelineDiscardsEscapedCredentialsBeforeRetainingOrContinuing(t *testing.T) {
-	const extracted = `{"segments":[{"start_line":1,"start_anchor":"","kind":"finding","reason":"","path":"","line":0,"side":"","quote":""}]}`
+	const extracted = "use-finding-tool"
 	escaped := `\u0073k-ant-api03-` + strings.Repeat("A", 24)
 	for _, responses := range [][]string{
 		{`{"unexpected":"` + escaped + `"}`},

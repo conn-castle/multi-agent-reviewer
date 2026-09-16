@@ -3,7 +3,9 @@ package normalize_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,6 +33,14 @@ func TestPR24PipelineReplay(t *testing.T) { testPR24Qualification(t, false) }
 type recordedPR24Normalizer struct{}
 
 func (recordedPR24Normalizer) Normalize(_ context.Context, req normalize.Request) error {
+	if req.Operation == normalize.OpExtract {
+		cmd := exec.Command("sh", "testdata/pr24-findings.sh")
+		cmd.Env = append(os.Environ(), "MAR_FINDINGS_SOURCE="+req.InputPath, "MAR_FINDINGS_STATE="+req.OutputPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("finding CLI: %w: %s", err, out)
+		}
+		return nil
+	}
 	body, err := os.ReadFile("testdata/pr24-" + string(req.Operation) + ".json")
 	if err != nil {
 		return err
@@ -59,6 +69,12 @@ func testPR24Qualification(t *testing.T, native bool) {
 		t.Fatal(err)
 	}
 	t.Logf("retained qualification evidence: %s", work)
+	build := exec.Command("go", "build", "-o", filepath.Join(work, "reviewer"), "./cmd/reviewer")
+	build.Dir = root
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v %s", err, output)
+	}
+	t.Setenv("PATH", work+string(os.PathListSeparator)+os.Getenv("PATH"))
 	body, err := os.ReadFile("testdata/pr24-grok.txt")
 	if err != nil {
 		t.Fatal(err)

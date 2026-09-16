@@ -94,11 +94,26 @@ provider/model/attempt, original and resolved locations, and placement reasons.
 The grouping output retains all duplicate members and representative-selection
 rationales. Partial successful call records remain when a sibling call fails.
 
-The source-extraction v2 contract returns ordered starts in host-numbered source
-lines, optionally using a unique exact within-line anchor. It never returns comment
-bodies. The host slices original source bytes, including punctuation/newlines,
-and rejects ambiguous boundaries or uncertain segmentation. No partial-source
-publication or automatic model retry is introduced.
+Extraction uses the local finding CLI on retained Markdown. The CLI returns
+immediate errors for invalid submissions and saves accepted selections separately
+from the agent's final response. Source-extraction v3 artifacts contain host-resolved
+ranges, source digest, explicit dispositions, and completion. The host revalidates
+these against the original bytes before publication. Unaccounted non-whitespace
+text blocks completion. Repeated text can be identified using the unaccounted
+passage IDs returned by `findings list`, without model-computed offsets.
+
+If a turn ends without a valid result, normalization resumes its exact session
+under the original deadline and bounded history budget. Turn history retains
+assistant output, finding-artifact snapshots and hashes, validation feedback,
+timings, Agent Layer conversation handles, and immutable dispatch invocation IDs.
+Agent Layer owns the native session; its `dispatch.json` and raw provider streams
+are retained as execution evidence. MAR streams append-only provider artifacts
+while waiting, then collects the complete retained files, including on failure or
+cancellation. It does not use the bounded `dispatch output` display excerpt.
+Snapshots use an evidence stream; the mutable CLI state
+file is not treated as an append-only log. Large call logs can reference complete
+execution evidence instead of repeating artifact bytes. Partial source is not
+published, and failed recovery remains explicit.
 
 Trusted stage timing events cover preparation queries/git work and upload,
 review input download/checkout verification/native work, normalization downloads,

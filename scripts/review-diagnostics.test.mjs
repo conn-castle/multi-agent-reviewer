@@ -14,6 +14,60 @@ function fixture() {
   return {root,dir};
 }
 
+test('normalization verifies Agent Layer call captures without inventing a top-level capture',()=>{
+  const {root}=fixture();
+  const attempt='normalization/ponmlkjihgfedcba', capture=attempt+'/evidence/extract-0-call-01';
+  mkdirSync(join(root,capture),{recursive:true});
+  const artifact=Buffer.from('private native transcript');
+  const kinds=['dispatch-prompt','dispatch-prompt.txt','dispatch-provider.stdout','dispatch-provider.stderr','dispatch-provider.events','dispatch-result.md','dispatch-worker.log','dispatch-dispatch.json','finding-artifact'];
+  const chunks=kinds.map((stream,i)=>{
+    const key=`runs/abcdefghijklmnop/${capture}/${String(i+1).padStart(6,'0')}-${stream}`;
+    writeFileSync(join(root,key.slice('runs/abcdefghijklmnop/'.length)),artifact);
+    return {key,stream,bytes:artifact.length,sha256:createHash('sha256').update(artifact).digest('hex')};
+  });
+  const index=Buffer.from(JSON.stringify({version:'execution-evidence.v1',complete:true,chunks}));
+  writeFileSync(join(root,capture,'index.json'),index);
+  const ref={path:`runs/abcdefghijklmnop/${capture}/index.json`,complete:true,size_bytes:index.length,sha256:createHash('sha256').update(index).digest('hex')};
+  function manifest(calls) {
+    const log=Buffer.from(JSON.stringify(calls));
+    writeFileSync(join(root,attempt,'call-log'),log);
+    writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v6',call_log:{path:'call-log',size_bytes:log.length,sha256:createHash('sha256').update(log).digest('hex')}}));
+  }
+  manifest([{call_id:'extract-0-call-01',execution_evidence:ref}]);
+  let report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.equal(report.captures[0].integrity,'verified');
+  assert.equal(report.captures[0].chunks,kinds.length);
+  assert.ok(!JSON.stringify(report).includes('private native transcript'));
+  // Still reject genuine missing references and corrupt retained content.
+  manifest([{call_id:'extract-0-call-01'}]);
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='normalization call evidence missing'));
+  manifest([{call_id:'extract-0-call-01',execution_evidence:{...ref,path:ref.path.replace('index.json','missing.json')}}]);
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='referenced evidence index missing'));
+  manifest([{call_id:'extract-0-call-01',execution_evidence:ref}]);
+  writeFileSync(join(root,capture,'000001-dispatch-prompt'),'corrupt');
+  report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='Evidence size/hash mismatch'));
+  assert.equal(report.captures[0].integrity,'not_verified');
+});
+
+test('invalid normalization call-log identity is rejected before parsing its sibling',()=>{
+  const {root}=fixture();
+  const attempt='normalization/ponmlkjihgfedcba';
+  mkdirSync(join(root,attempt),{recursive:true});
+  const body=Buffer.from('not JSON');
+  writeFileSync(join(root,attempt,'native-output'),body);
+  writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v6',call_log:{path:'native-output',size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}}));
+  const gaps=inspectRun(root).gaps.filter(g=>g.path===attempt+'/manifest.json');
+  assert.deepEqual(gaps,[{path:attempt+'/manifest.json',reason:'normalization call-log reference invalid'}]);
+});
+
+test('dispatch-only partial captures still report a missing terminal index',()=>{
+  const {root,dir}=fixture();
+  writeFileSync(join(dir,'000001-dispatch-provider.events'),'partial');
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason.startsWith('terminal evidence index missing')));
+});
+
 test('retained reconciliation failures surface correlation and missing completion without private text',()=>{
   const {root,dir}=fixture();
   const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';

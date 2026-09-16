@@ -36,7 +36,12 @@ node scripts/qualify.mjs local
 This starts test-only PostgreSQL and LocalStack containers on loopback ports
 15433 and 14566, then runs the full Go suite with PostgreSQL/service integration
 enabled and race detection, vet and Node diagnostics/qualification tests. It does not use cloud credentials.
-The ordinary PR/push Tests workflow runs this command, independently of releases.
+The ordinary PR/push Tests workflow installs checksum-pinned Agent Layer v0.20.0
+and runs this command, independently of releases. Local runs require that CLI on
+PATH, along with the GitHub CLI. A real `gh` subprocess test uses a local HTTPS
+server and synthetic credentials to verify recovery from a transient GitHub
+read failure; it does not contact GitHub. Normalization tests run the real dispatch CLI with offline native-provider
+fixtures, including same-conversation correction and detached-worker cancellation.
 Existing unit tests remain valuable for failure injection; they are not replaced.
 The service suite begins one partial-review case with a genuinely absent
 provider completion manifest, runs the trusted pre-start reconciler through the

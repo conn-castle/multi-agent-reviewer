@@ -678,13 +678,7 @@ func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) (
 	}
 	var body []byte
 	if job.Operation == string(normalize.OpExtract) {
-		var source struct {
-			Source string `json:"source"`
-		}
-		if err := json.Unmarshal(input, &source); err != nil {
-			return nil, err
-		}
-		body, _ = json.Marshal(map[string]any{"segments": []normalize.SourceSelection{{StartLine: 1, Kind: "context", Reason: "Fixture review has no concrete finding."}}})
+		return nil, writeFindingToolFixture(job, []string{"add", "--kind", "context", "--reason", "Fixture review has no concrete finding."})
 	} else {
 		var p struct {
 			Findings []normalize.SourceFinding `json:"findings"`
@@ -699,6 +693,32 @@ func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) (
 		body, _ = json.Marshal(g)
 	}
 	return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
+}
+
+func writeFindingToolFixture(job containerrun.NormalizeJob, args []string) error {
+	input := filepath.Join(job.InputDir, job.InputFile)
+	state := filepath.Join(job.OutputDir, job.OutputFile)
+	body, err := os.ReadFile(input)
+	if err != nil {
+		return err
+	}
+	env := func(key string) string {
+		if key == "MAR_FINDINGS_SOURCE" {
+			return input
+		}
+		if key == "MAR_FINDINGS_STATE" {
+			return state
+		}
+		return ""
+	}
+	var result bytes.Buffer
+	if normalize.RunFindingTool(args, bytes.NewReader(body), &result, &result, env) != 0 {
+		return fmt.Errorf("fixture add: %s", result.String())
+	}
+	if normalize.RunFindingTool([]string{"finish"}, strings.NewReader(""), &result, &result, env) != 0 {
+		return fmt.Errorf("fixture finish: %s", result.String())
+	}
+	return nil
 }
 
 const testDiff = `diff --git a/README b/README
@@ -792,6 +812,10 @@ func initGit(t *testing.T, dir string) string {
 			"PATH=" + os.Getenv("PATH"),
 			"GIT_CONFIG_NOSYSTEM=1",
 			"GIT_CONFIG_GLOBAL=/dev/null",
+			// This fixture is archived immediately after commit returns.
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=maintenance.auto",
+			"GIT_CONFIG_VALUE_0=false",
 			"GIT_TERMINAL_PROMPT=0",
 			"GIT_AUTHOR_NAME=Test",
 			"GIT_AUTHOR_EMAIL=test@example.test",

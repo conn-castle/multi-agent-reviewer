@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -38,6 +38,7 @@ type StartOptions struct {
 }
 
 type ExecutionInput struct {
+	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
 	Automatic              bool                      `json:"automatic"`
 	Settings               *reviewsettings.Snapshot  `json:"settings,omitempty"`
 	RunID                  string                    `json:"run_id"`
@@ -72,9 +73,9 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	if err != nil {
 		return "", err
 	}
-	raw, err := json.Marshal(input)
+	raw, err := EncodeExecution(ctx, input, clients.Store)
 	if err != nil {
-		return "", fmt.Errorf("execution input could not be encoded")
+		return "", fmt.Errorf("execution input could not be stored or encoded: %w", err)
 	}
 	if opts.Stdout != nil {
 		if opts.Fixture {
@@ -146,12 +147,26 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		return ExecutionInput{}, err
 	}
 	work := make([]cloudstage.ProviderWork, 0, len(providers))
-	for _, provider := range providers {
+	instances := []reviewsettings.Instance{}
+	if opts.Settings != nil {
+		for _, item := range opts.Settings.Settings.ReviewerInstances() {
+			if item.Enabled && slices.Contains(providers, item.Provider) {
+				instances = append(instances, item)
+			}
+		}
+	} else {
+		for _, provider := range providers {
+			instances = append(instances, reviewsettings.Instance{ID: provider, Provider: provider})
+		}
+	}
+	for _, instance := range instances {
+		provider := instance.Provider
 		providerAttempt, err := artifacts.NewID()
 		if err != nil {
 			return ExecutionInput{}, err
 		}
 		item := cloudstage.ProviderWork{
+			ReviewerID:        instance.ID,
 			Provider:          provider,
 			ProviderAttemptID: providerAttempt,
 		}

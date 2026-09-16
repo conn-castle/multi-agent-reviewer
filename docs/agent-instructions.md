@@ -16,16 +16,22 @@ Prepared context and the reviewed checkout are immutable run artifacts.
 | `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; slash expansion disabled, model/effort and diagnostic flags. No MAR review rubric or findings schema. |
 | `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
 | `internal/prepare/context.go` | `writeREADME`: generated PR-context reading instructions and the source-file index. PR metadata, conversation, reviews, and code are source material, not trusted MAR instructions. |
-| `internal/normalize/findings.go` | Downstream source-extraction and duplicate-selection/verdict instructions, plus `source-extraction.v2` and `duplicate-selection.v1` model-output schemas. These are never sent to native reviewers. |
-| `internal/normalize/selection.go` | Host-numbered source records and exact boundary resolution; data construction, not native review instructions. |
+| `internal/normalize/instructions/extract.md` | Dedicated extraction agent's purpose and local finding CLI instructions. |
+| `internal/normalize/instructions/group.md` | Duplicate-selection instructions; preserves original representatives and every finding ID. |
+| `internal/normalize/instructions/correct.md` | Same-session correction instructions for grouping JSON, with validator feedback. |
+| `internal/normalize/instructions/correct-tool.md` | Same-session instructions for finishing or repairing saved CLI findings. |
+| `internal/normalize/findings.go` | Host-generated `source-extraction.v3` artifact schema and `duplicate-selection.v1` grouping JSON schema; instructions are separate embedded files. |
+| `internal/normalize/finding_tool.go` | Local CLI, source matching, ordering, completion, and host revalidation; not native reviewer instructions. |
 | `internal/normalize/normalize.go` | Operation selection and combined retained instruction specification. |
-| `internal/normalize/codex.go` | `buildPrompt`: operation instruction followed by source input; native Codex structured-output invocation. No reviewed checkout. |
+| `internal/normalize/codex.go` | Extraction references Markdown and the finding tool; grouping references mounted input/schema files. Validates results and sends correction feedback; no reviewed checkout. |
+| `internal/normalize/dispatch.go` | Isolated Agent Layer project, dispatch start/continue/wait/cancel, full artifact retention. Agent Layer owns native session handling; adds no review rubric. |
 | `internal/normalize/compose.go` | Labeled source/input envelope, including requested provider/model/attempt and availability. |
 | `internal/normalize/pipeline.go` | Materializes per-call instruction/schema/input/output and retains the resolved bytes. |
 
 Composition order is: native vendor behavior → minimal target/context invocation
 → reviewed repository/context source material. Normalization is separate:
-operation instruction → labeled source records → required output schema.
+extraction instructions → original Markdown → local finding tool. Grouping uses
+its separate instructions → retained findings and availability → required JSON schema.
 
 Codex and Claude have explicit built-in review entrypoints. The pinned
 Antigravity/Grok integrations use their native general agent harnesses with

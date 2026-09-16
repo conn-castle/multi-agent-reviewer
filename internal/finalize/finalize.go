@@ -183,6 +183,7 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 			HeadCommit:        v.Run.HeadCommit,
 			MergeBaseCommit:   v.Run.MergeBaseCommit,
 			SelectedProviders: append([]string(nil), v.Run.SelectedProviders...),
+			SelectedReviewers: append([]string(nil), v.Run.ReviewerIDs()...),
 			PreparedAt:        preparedAt.UTC(),
 			RunManifestPath:   req.RunManifest.Path,
 			RunManifestSize:   req.RunManifest.SizeBytes,
@@ -191,14 +192,14 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 		},
 	}
 	for i, provider := range v.Providers {
-		providerAttempt, err := attemptRow(req.RunID, provider.Provider, "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, provider.Model, provider.Reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, req.ProviderAttempts[i].Attempt, retainedMeta(provider.NativeOutput), discardedMeta(provider.DiscardedNativeOutput))
+		providerAttempt, err := attemptRow(req.RunID, provider.Provider, provider.ReviewerKey(), "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, provider.Model, provider.Reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, req.ProviderAttempts[i].Attempt, retainedMeta(provider.NativeOutput), discardedMeta(provider.DiscardedNativeOutput))
 		if err != nil {
 			return postgres.Record{}, err
 		}
 		rec.Attempts = append(rec.Attempts, providerAttempt)
 	}
 	if v.Normalization != nil {
-		normAttempt, err := attemptRow(req.RunID, manifests.ScopeAggregate, "normalization", v.Normalization.NormalizationAttemptID, v.Normalization.Outcome, v.Normalization.Classification, v.Normalization.Model, v.Normalization.Reasoning, v.Normalization.StartedAt, v.Normalization.CompletedAt, v.Normalization.ElapsedMS, *req.NormalizationAttempt, retainedMeta(v.Normalization.NormalizedOutput), discardedMeta(v.Normalization.DiscardedNormalizedOutput))
+		normAttempt, err := attemptRow(req.RunID, manifests.ScopeAggregate, "", "normalization", v.Normalization.NormalizationAttemptID, v.Normalization.Outcome, v.Normalization.Classification, v.Normalization.Model, v.Normalization.Reasoning, v.Normalization.StartedAt, v.Normalization.CompletedAt, v.Normalization.ElapsedMS, *req.NormalizationAttempt, retainedMeta(v.Normalization.NormalizedOutput), discardedMeta(v.Normalization.DiscardedNormalizedOutput))
 		if err != nil {
 			return postgres.Record{}, err
 		}
@@ -217,7 +218,7 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 	return rec, nil
 }
 
-func attemptRow(runID, scope, stage, attemptID, outcome, classification, model, reasoning, started, completed string, elapsed int64, ident manifests.ObjectIdentity, retained retained, discarded discarded) (postgres.AttemptRow, error) {
+func attemptRow(runID, scope, reviewerID, stage, attemptID, outcome, classification, model, reasoning, started, completed string, elapsed int64, ident manifests.ObjectIdentity, retained retained, discarded discarded) (postgres.AttemptRow, error) {
 	startTime, err := time.Parse(time.RFC3339, started)
 	if err != nil {
 		return postgres.AttemptRow{}, fail("verify", "attempt timestamps are invalid")
@@ -229,6 +230,7 @@ func attemptRow(runID, scope, stage, attemptID, outcome, classification, model, 
 	return postgres.AttemptRow{
 		RunID:           runID,
 		Scope:           scope,
+		ReviewerID:      reviewerID,
 		Stage:           stage,
 		AttemptID:       attemptID,
 		Outcome:         outcome,

@@ -36,6 +36,10 @@ RUN apt-get update \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
+ADD --checksum=sha256:ddd3f0a6d7845b19ed380be3aec2f7279a00fdc0b50918fc92c6adf4398ba027 \
+    --chmod=0555 \
+    https://github.com/conn-castle/agent-layer/releases/download/v0.20.0/al-linux-amd64 \
+    /usr/local/bin/al
 COPY schemas /opt/mar/schemas
 WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]

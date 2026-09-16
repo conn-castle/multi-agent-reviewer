@@ -273,6 +273,7 @@ type RunRow struct {
 	HeadCommit                  string
 	MergeBaseCommit             string
 	SelectedProviders           []string
+	SelectedReviewers           []string
 	PreparedAt                  time.Time
 	RunManifestPath             string
 	RunManifestSize             int64
@@ -291,6 +292,7 @@ type RunRow struct {
 type AttemptRow struct {
 	RunID           string
 	Scope           string
+	ReviewerID      string
 	Stage           string
 	AttemptID       string
 	Outcome         string
@@ -362,12 +364,12 @@ func insertOrVerifyRun(ctx context.Context, tx pgx.Tx, run RunRow) error {
 	_, err := tx.Exec(ctx, `
 INSERT INTO review_runs (
     run_id, repository_owner, repository_name, repository_id, pull_request,
-    base_commit, head_commit, merge_base_commit, selected_providers, prepared_at,
+    base_commit, head_commit, merge_base_commit, selected_providers, selected_reviewers, prepared_at,
     run_manifest_path, run_manifest_size_bytes, run_manifest_sha256
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 ON CONFLICT (run_id) DO NOTHING`,
 		run.RunID, run.RepositoryOwner, run.RepositoryName, run.RepositoryID, run.PullRequest,
-		run.BaseCommit, run.HeadCommit, run.MergeBaseCommit, run.SelectedProviders, run.PreparedAt,
+		run.BaseCommit, run.HeadCommit, run.MergeBaseCommit, run.SelectedProviders, nullIfEmptyStrings(run.SelectedReviewers), run.PreparedAt,
 		run.RunManifestPath, run.RunManifestSize, run.RunManifestSHA256,
 	)
 	if err != nil {
@@ -376,12 +378,12 @@ ON CONFLICT (run_id) DO NOTHING`,
 	var got RunRow
 	err = tx.QueryRow(ctx, `
 SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
-       base_commit, head_commit, merge_base_commit, selected_providers, prepared_at,
+       base_commit, head_commit, merge_base_commit, selected_providers, selected_reviewers, prepared_at,
        run_manifest_path, run_manifest_size_bytes, run_manifest_sha256
   FROM review_runs WHERE run_id = $1`, run.RunID,
 	).Scan(
 		&got.RunID, &got.RepositoryOwner, &got.RepositoryName, &got.RepositoryID, &got.PullRequest,
-		&got.BaseCommit, &got.HeadCommit, &got.MergeBaseCommit, &got.SelectedProviders, &got.PreparedAt,
+		&got.BaseCommit, &got.HeadCommit, &got.MergeBaseCommit, &got.SelectedProviders, &got.SelectedReviewers, &got.PreparedAt,
 		&got.RunManifestPath, &got.RunManifestSize, &got.RunManifestSHA256,
 	)
 	if err != nil {
@@ -396,13 +398,13 @@ SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
 func insertOrVerifyAttempt(ctx context.Context, tx pgx.Tx, attempt AttemptRow) error {
 	_, err := tx.Exec(ctx, `
 INSERT INTO stage_attempts (
-    run_id, scope, stage, attempt_id, outcome, classification, model, reasoning,
+    run_id, scope, reviewer_id, stage, attempt_id, outcome, classification, model, reasoning,
     started_at, completed_at, elapsed_ms, manifest_path, manifest_size_bytes, manifest_sha256,
     retained_output_path, retained_output_size_bytes, retained_output_sha256,
     discarded_output_sha256, discarded_output_reason
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 ON CONFLICT (run_id, stage, attempt_id) DO NOTHING`,
-		attempt.RunID, attempt.Scope, attempt.Stage, attempt.AttemptID,
+		attempt.RunID, attempt.Scope, nullIfEmpty(attempt.ReviewerID), attempt.Stage, attempt.AttemptID,
 		attempt.Outcome, attempt.Classification, attempt.Model, attempt.Reasoning,
 		attempt.StartedAt, attempt.CompletedAt, attempt.ElapsedMS,
 		attempt.ManifestPath, attempt.ManifestSize, attempt.ManifestSHA256,
@@ -413,9 +415,9 @@ ON CONFLICT (run_id, stage, attempt_id) DO NOTHING`,
 		return databaseError("stage attempt could not be recorded", err)
 	}
 	var got AttemptRow
-	var retainedPath, retainedSHA, discardedSHA, discardedReason *string
+	var reviewerID, retainedPath, retainedSHA, discardedSHA, discardedReason *string
 	err = tx.QueryRow(ctx, `
-SELECT run_id, scope, stage, attempt_id, outcome, classification, model, reasoning,
+SELECT run_id, scope, reviewer_id, stage, attempt_id, outcome, classification, model, reasoning,
        started_at, completed_at, elapsed_ms, manifest_path, manifest_size_bytes, manifest_sha256,
        retained_output_path, retained_output_size_bytes, retained_output_sha256,
        discarded_output_sha256, discarded_output_reason
@@ -423,7 +425,7 @@ SELECT run_id, scope, stage, attempt_id, outcome, classification, model, reasoni
  WHERE run_id = $1 AND stage = $2 AND attempt_id = $3`,
 		attempt.RunID, attempt.Stage, attempt.AttemptID,
 	).Scan(
-		&got.RunID, &got.Scope, &got.Stage, &got.AttemptID, &got.Outcome, &got.Classification,
+		&got.RunID, &got.Scope, &reviewerID, &got.Stage, &got.AttemptID, &got.Outcome, &got.Classification,
 		&got.Model, &got.Reasoning, &got.StartedAt, &got.CompletedAt, &got.ElapsedMS,
 		&got.ManifestPath, &got.ManifestSize, &got.ManifestSHA256,
 		&retainedPath, &got.RetainedSize, &retainedSHA, &discardedSHA, &discardedReason,
@@ -431,6 +433,7 @@ SELECT run_id, scope, stage, attempt_id, outcome, classification, model, reasoni
 	if err != nil {
 		return databaseError("stage attempt could not be read", err)
 	}
+	got.ReviewerID = deref(reviewerID)
 	got.RetainedPath = deref(retainedPath)
 	got.RetainedSHA256 = deref(retainedSHA)
 	got.DiscardedSHA256 = deref(discardedSHA)
@@ -532,20 +535,16 @@ func sameRun(got, want RunRow) bool {
 		got.RunManifestSHA256 != want.RunManifestSHA256 {
 		return false
 	}
-	if len(got.SelectedProviders) != len(want.SelectedProviders) {
+	if !sameStrings(got.SelectedProviders, want.SelectedProviders) {
 		return false
 	}
-	for i := range got.SelectedProviders {
-		if got.SelectedProviders[i] != want.SelectedProviders[i] {
-			return false
-		}
-	}
-	return true
+	return sameStrings(reviewerRoster(got.SelectedReviewers, got.SelectedProviders), reviewerRoster(want.SelectedReviewers, want.SelectedProviders))
 }
 
 func sameAttempt(got, want AttemptRow) bool {
 	if got.RunID != want.RunID ||
 		got.Scope != want.Scope ||
+		attemptReviewerID(got) != attemptReviewerID(want) ||
 		got.Stage != want.Stage ||
 		got.AttemptID != want.AttemptID ||
 		got.Outcome != want.Outcome ||
@@ -582,6 +581,42 @@ func nullIfEmpty(value string) any {
 		return nil
 	}
 	return value
+}
+
+func nullIfEmptyStrings(values []string) any {
+	if len(values) == 0 {
+		return nil
+	}
+	return values
+}
+
+func sameStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func reviewerRoster(reviewers, providers []string) []string {
+	if len(reviewers) > 0 {
+		return reviewers
+	}
+	return providers
+}
+
+func attemptReviewerID(row AttemptRow) string {
+	if row.ReviewerID != "" {
+		return row.ReviewerID
+	}
+	if row.Stage == "provider" {
+		return row.Scope
+	}
+	return ""
 }
 
 func deref(value *string) string {

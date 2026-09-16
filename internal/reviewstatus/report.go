@@ -16,6 +16,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -77,7 +78,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if err != nil {
 		return artifacts.ServiceFailure("StepFunctions", "DescribeExecution", arn, err)
 	}
-	req, err := cloudstage.DecodePrepare([]byte(aws.ToString(execution.Input)))
+	req, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(execution.Input)))
 	if err != nil || req.Bucket != r.Bucket {
 		return fmt.Errorf("review execution input is invalid")
 	}
@@ -113,6 +114,15 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		}
 		limitReached = result.Limit
 	}
+	if limitReached {
+		*result = Result{RunID: req.RunID, Status: "skipped"}
+		return nil
+	}
+	// Admission must resolve before any visible Check or reaction. A head
+	// record alone does not establish that the automatic allowance admitted it.
+	if preparation == nil && execution.Status == types.ExecutionStatusRunning && !event.Failed {
+		return nil
+	}
 	var history []types.HistoryEvent
 	var next *string
 	for {
@@ -126,7 +136,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 			break
 		}
 	}
-	states := taskStates(history)
+	states := taskStates(history, req.Providers)
 	var retentionErr error
 	if r.Evidence != nil {
 		retentionErr = retainControlHistory(ctx, r.Evidence, r.Bucket, req.RunID, history)
@@ -143,8 +153,8 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if err != nil {
 		return err
 	}
+	var run prepare.Manifest
 	if runRaw != nil {
-		var run prepare.Manifest
 		if json.Unmarshal(runRaw, &run) != nil || prepare.ValidateStandaloneManifest(run) != nil || run.RunID != req.RunID || run.PullRequest != req.PullNumber || !strings.EqualFold(run.Repository.Owner+"/"+run.Repository.Name, req.Repository) {
 			return fmt.Errorf("review run manifest is invalid")
 		}
@@ -172,27 +182,14 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if err != nil {
 		return err
 	}
-	if limitReached {
-		if check.Head == "" {
-			return fmt.Errorf("review limit result is missing its resolved head")
-		}
-		check.Status, check.Conclusion = "completed", "neutral"
-		check.Output = Output{Title: "Automatic reviews complete.", Summary: "The automatic review allowance has been used. No providers were started for this head."}
-		*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
-		return github.Upsert(ctx, req.Repository, check)
-	}
 	var summary strings.Builder
 	if runRaw != nil {
-		var run prepare.Manifest
-		if err := json.Unmarshal(runRaw, &run); err != nil {
-			return err
-		}
-		for _, p := range run.SelectedProviders {
+		for _, p := range run.ReviewerIDs() {
 			if scope, ok := run.ReviewRanges[p]; ok {
-				fmt.Fprintf(&summary, "- %s: %s review `%s...%s` (%s).\n", p, scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
+				fmt.Fprintf(&summary, "- %s: %s review `%s...%s` (%s).\n", normalize.EscapeMarkdown(run.ReviewerDisplay(p)), scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
 			}
 		}
-		if prepare.HasIncrementalRange(run.SelectedProviders, run.ReviewRanges) {
+		if prepare.HasIncrementalRange(run.ReviewerIDs(), run.ReviewRanges) {
 			summary.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved.\n\n")
 		}
 	}
@@ -235,12 +232,12 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		if err != nil {
 			return err
 		}
-		class := missingOutcome(states[provider.Provider], finished)
+		class := missingOutcome(states[provider.ReviewerKey()], finished)
 		incomplete := false
 		detail := ""
 		if raw != nil {
 			m, err := manifests.DecodeProviderAttempt(raw)
-			if err != nil || m.RunID != req.RunID || m.Provider != provider.Provider || m.ProviderAttemptID != provider.ProviderAttemptID {
+			if err != nil || m.RunID != req.RunID || m.Provider != provider.Provider || m.ProviderAttemptID != provider.ProviderAttemptID || m.ReviewerKey() != provider.ReviewerKey() {
 				class = "invalid_manifest"
 			} else {
 				class = m.Classification
@@ -251,12 +248,16 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 				}
 			}
 		}
-		add(provider.Provider, class)
+		label := provider.ReviewerKey()
+		if runRaw != nil {
+			label = normalize.EscapeMarkdown(run.ReviewerDisplay(provider.ReviewerKey()))
+		}
+		add(label, class)
 		if detail != "" {
 			fmt.Fprintf(&summary, "  Diagnostic: %s\n", detail)
 		}
 		if incomplete {
-			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", provider.Provider)
+			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
 		}
 	}
 	normRaw, err := read(manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
@@ -388,14 +389,37 @@ func outcomeText(class string) string {
 }
 
 // Walk event ancestry rather than relying on interleaved Map event order.
-func taskStates(events []types.HistoryEvent) map[string]string {
+func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWork) map[string]string {
 	byID := make(map[int64]types.HistoryEvent, len(events))
 	states := map[string]string{}
+	instanceName := func(event types.HistoryEvent, name string) string {
+		if len(selected) == 0 {
+			return name
+		}
+		for prior := event.PreviousEventId; prior > 0; {
+			parent, ok := byID[prior]
+			if !ok {
+				break
+			}
+			if detail := parent.MapIterationStartedEventDetails; detail != nil {
+				i := int(detail.Index)
+				if i >= 0 && i < len(selected[0]) && selected[0][i].Provider == name {
+					return selected[0][i].ReviewerKey()
+				}
+				break
+			}
+			if parent.PreviousEventId >= prior {
+				break
+			}
+			prior = parent.PreviousEventId
+		}
+		return name
+	}
 	for _, event := range events {
 		byID[event.Id] = event
 		if event.Type == types.HistoryEventTypeTaskStateEntered && event.StateEnteredEventDetails != nil {
 			if name := stageName(aws.ToString(event.StateEnteredEventDetails.Name)); name != "" {
-				states[name] = "running"
+				states[instanceName(event, name)] = "running"
 			}
 		}
 		status := ""
@@ -417,7 +441,7 @@ func taskStates(events []types.HistoryEvent) map[string]string {
 			}
 			if parent.Type == types.HistoryEventTypeTaskStateEntered && parent.StateEnteredEventDetails != nil {
 				if name := stageName(aws.ToString(parent.StateEnteredEventDetails.Name)); name != "" {
-					states[name] = status
+					states[instanceName(parent, name)] = status
 				}
 				break
 			}

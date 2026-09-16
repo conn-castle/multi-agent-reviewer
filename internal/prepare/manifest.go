@@ -38,6 +38,7 @@ type RepositoryIdentity struct {
 
 // Manifest is the run completion marker. It is not self-listed.
 type Manifest struct {
+	SelectedReviewers []string                  `json:"selected_reviewers,omitempty"`
 	Admission         *reviewprogress.Admission `json:"admission,omitempty"`
 	ReviewRanges      map[string]ReviewRange    `json:"review_ranges,omitempty"`
 	Settings          *reviewsettings.Snapshot  `json:"settings,omitempty"`
@@ -74,6 +75,7 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	}
 	sort.Slice(artifactsList, func(i, j int) bool { return artifactsList[i].Path < artifactsList[j].Path })
 	manifest := Manifest{
+		SelectedReviewers: append([]string(nil), req.ReviewerIDs...),
 		Admission:         req.Admission,
 		ReviewRanges:      req.ReviewRanges,
 		Settings:          req.Settings,
@@ -187,6 +189,7 @@ func ValidateStandaloneManifest(got Manifest) error {
 
 func validateResolvedSettings(req Request, resolved resolvedPR) error {
 	return validateSettings(Manifest{
+		SelectedReviewers: req.ReviewerIDs,
 		Settings:          req.Settings,
 		Repository:        RepositoryIdentity{ID: resolved.RepositoryID},
 		SelectedProviders: req.Providers,
@@ -195,6 +198,9 @@ func validateResolvedSettings(req Request, resolved resolvedPR) error {
 
 func validateSettings(m Manifest) error {
 	if m.Settings == nil {
+		if m.SelectedReviewers != nil && !sameStrings(m.SelectedReviewers, m.SelectedProviders) {
+			return fmt.Errorf("reviewer instances require frozen run settings")
+		}
 		return nil
 	}
 	if err := m.Settings.Validate(); err != nil {
@@ -203,12 +209,48 @@ func validateSettings(m Manifest) error {
 	if m.Settings.RepositoryID != m.Repository.ID {
 		return fmt.Errorf("run settings repository does not match prepared repository")
 	}
-	for _, provider := range m.SelectedProviders {
-		if !m.Settings.Settings.Reviewers[provider].Enabled {
+	seen := map[string]bool{}
+	providers := map[string]bool{}
+	for _, provider := range m.ReviewerIDs() {
+		item, ok := m.Settings.Settings.FindInstance(provider)
+		if !ok || !item.Enabled || seen[provider] {
 			return fmt.Errorf("run settings disable selected reviewer %s", provider)
+		}
+		seen[provider] = true
+		providers[item.Provider] = true
+	}
+	if len(providers) != len(m.SelectedProviders) || len(seen) == 0 {
+		return fmt.Errorf("selected reviewer instances do not match selected providers")
+	}
+	for _, provider := range m.SelectedProviders {
+		if !providers[provider] {
+			return fmt.Errorf("selected reviewer instances do not match selected providers")
 		}
 	}
 	return nil
+}
+
+func (m Manifest) ReviewerIDs() []string {
+	if m.SelectedReviewers != nil {
+		return m.SelectedReviewers
+	}
+	return m.SelectedProviders
+}
+
+// ReviewerDisplay is the operator-facing name for a selected reviewer ID.
+func (m Manifest) ReviewerDisplay(id string) string {
+	if m.Settings != nil {
+		if item, ok := m.Settings.Settings.FindInstance(id); ok {
+			return item.DisplayLabel()
+		}
+	}
+	return id
+}
+func (r Request) SelectedReviewerIDs() []string {
+	if r.ReviewerIDs != nil {
+		return r.ReviewerIDs
+	}
+	return r.Providers
 }
 
 func validSelectedProviders(providers []string) error {
@@ -249,6 +291,9 @@ func MatchConsumedManifest(got Manifest, prepared Result) error {
 	}
 	if !sameStrings(got.SelectedProviders, want.SelectedProviders) {
 		return fmt.Errorf("run manifest providers do not match the prepared input")
+	}
+	if !sameStrings(got.ReviewerIDs(), want.ReviewerIDs()) {
+		return fmt.Errorf("consumed reviewer instances differ from prepared manifest")
 	}
 	seen := map[string]Artifact{}
 	for _, art := range got.Artifacts {

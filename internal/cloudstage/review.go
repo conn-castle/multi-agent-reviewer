@@ -57,11 +57,16 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err := HandOffReadableTree(inputDir); err != nil {
 		return commitReview(ctx, host, store, req, started, nil, err, nil)
 	}
-	selection, err := runSelection(loaded.Manifest, req.Provider)
+	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "settings", err.Error()), nil)
 	}
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selection.Model, selection.Reasoning, loaded.SHA256, loaded.Size, started)
+	manifest.ReviewIntensity = selection.ReviewIntensity
+	if loaded.Manifest.Settings != nil {
+		item, _ := loaded.Manifest.Settings.Settings.FindInstance(req.ReviewerKey())
+		manifest.ReviewerLabel = item.Label
+	}
 	phase = telemetry.Start(ctx, "verify_checkout")
 	err = stage.ExtractAndVerifyCheckout(ctx, req.Provider, filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir, loaded.Manifest.HeadCommit)
 	phase(err)
@@ -88,7 +93,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	reviewErr := adapter.Review(ctx, reviewer.ReviewRequest{
 		CheckoutPath:    checkoutDir,
 		ContextPath:     filepath.Join(inputDir, "context", "README.md"),
-		BaseCommit:      loaded.Manifest.ReviewBase(req.Provider),
+		BaseCommit:      loaded.Manifest.ReviewBase(req.ReviewerKey()),
 		HeadCommit:      loaded.Manifest.HeadCommit,
 		OutputPath:      outputPath,
 		Model:           selection.Model,
@@ -126,6 +131,7 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 		m := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selectionFor(req.Provider).Model, selectionFor(req.Provider).Reasoning, "", 0, started)
 		manifest = &m
 	}
+	manifest.ReviewerID = req.ReviewerID
 	committed := stage.CommitProvider(ctx, stage.ProviderCommit{
 		Store:     store,
 		Now:       host.Now,

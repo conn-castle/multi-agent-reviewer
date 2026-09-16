@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
@@ -127,7 +129,7 @@ Destructive migrations and uninstallation are not supported.`)
 	if err != nil {
 		return err
 	}
-	clients := hosted.Clients{SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg)}
+	clients := hosted.Clients{Store: &artifacts.S3{Client: s3.NewFromConfig(cfg)}, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg)}
 	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
 	if err != nil {
 		return err

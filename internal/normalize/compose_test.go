@@ -55,6 +55,41 @@ func TestComposeModelInputRejectsOversizedDiff(t *testing.T) {
 	}
 }
 
+func TestDisplayNameUsesConfiguredLabelAndEscapesMarkdown(t *testing.T) {
+	defaultLabel := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "reviewer-00000000-0000-4000-8000-000000000001", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
+	if defaultLabel != "Claude · opus · high reasoning · medium review" {
+		t.Fatalf("default UI label exposed opaque ID: %s", defaultLabel)
+	}
+	htmlLabel := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "opus-high", Label: "<b>high</b> &amp;"}.DisplayName()
+	if !strings.Contains(htmlLabel, `\<b\>high\</b\> \&amp;`) {
+		t.Fatalf("label can be interpreted as HTML or an entity: %s", htmlLabel)
+	}
+	plain := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "reviewer-00000000-0000-4000-8000-000000000001", Label: "Opus comparison", Reasoning: "high", ReviewIntensity: "medium"}
+	got := plain.DisplayName()
+	if !strings.Contains(got, "Opus comparison") || strings.Contains(got, plain.ReviewerID) {
+		t.Fatalf("display=%q", got)
+	}
+	if !strings.Contains(got, "high reasoning") || !strings.Contains(got, "medium review") {
+		t.Fatalf("display=%q", got)
+	}
+	escaped := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "opus-high", Label: "Opus *high* [primary]"}.DisplayName()
+	if !strings.Contains(escaped, `Opus \*high\* \[primary\]`) || strings.Contains(escaped, "Opus *high*") {
+		t.Fatalf("escaped=%q", escaped)
+	}
+	fallback := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "opus-low"}.DisplayName()
+	if !strings.Contains(fallback, "opus-low") {
+		t.Fatalf("fallback=%q", fallback)
+	}
+	legacy := ProviderSource{Provider: reviewer.Claude, Model: "opus"}.DisplayName()
+	if legacy != "Claude · opus" {
+		t.Fatalf("legacy=%q", legacy)
+	}
+	hostedLegacy := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "claude", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
+	if hostedLegacy != "Claude · opus · high reasoning · medium review" || strings.Contains(hostedLegacy, " · claude · ") {
+		t.Fatalf("hosted legacy=%q", hostedLegacy)
+	}
+}
+
 func TestComposeModelInputAcceptsMaximumBoundedPieces(t *testing.T) {
 	if ModelInputLimitBytes != 13<<20 {
 		t.Fatalf("model input limit=%d", ModelInputLimitBytes)

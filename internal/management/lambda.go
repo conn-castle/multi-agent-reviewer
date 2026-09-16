@@ -17,6 +17,13 @@ type response struct {
 	body   bytes.Buffer
 }
 
+func requestBodyLimit(path string) int64 {
+	if path == "/settings" {
+		return 2 << 20
+	}
+	return 4096
+}
+
 func (w *response) Header() http.Header { return w.header }
 func (w *response) WriteHeader(status int) {
 	if w.status == 0 {
@@ -35,7 +42,12 @@ func (w *response) Write(b []byte) (int, error) {
 func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
 	return func(ctx context.Context, event events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
 		bad := events.LambdaFunctionURLResponse{StatusCode: 400, Body: "Invalid request", Headers: map[string]string{"Cache-Control": "no-store"}}
-		if len(event.Body) > 8192 || len(event.RawQueryString) > 4096 || !strings.HasPrefix(event.RawPath, "/") || strings.ContainsAny(event.RawPath, "?#\r\n") {
+		limit := int(requestBodyLimit(event.RawPath))
+		encodedLimit := limit
+		if event.IsBase64Encoded {
+			encodedLimit = base64.StdEncoding.EncodedLen(limit)
+		}
+		if len(event.Body) > encodedLimit || len(event.RawQueryString) > 4096 || !strings.HasPrefix(event.RawPath, "/") || strings.ContainsAny(event.RawPath, "?#\r\n") {
 			return bad, nil
 		}
 		body := []byte(event.Body)
@@ -47,6 +59,9 @@ func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLR
 			}
 		}
 		target := "https://management.invalid" + event.RawPath
+		if len(body) > limit {
+			return bad, nil
+		}
 		if event.RawQueryString != "" {
 			target += "?" + event.RawQueryString
 		}

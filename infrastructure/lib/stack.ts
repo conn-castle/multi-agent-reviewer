@@ -254,6 +254,7 @@ export class ReviewerStack extends cdk.Stack {
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
       s3WritePrefix: "runs/",
+      s3ReadPatterns: ["runs/*/execution-input.json"],
     });
     const fixturePrepareTask = trustedStage(this, "FixturePrepareTask", {
       cpu: 256,
@@ -263,6 +264,7 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: prepareSg,
       bucket,
       s3WritePrefix: "runs/",
+      s3ReadPatterns: ["runs/*/execution-input.json"],
     });
 
     const reviewTasks: Record<string, StageTask> = {};
@@ -312,6 +314,7 @@ export class ReviewerStack extends cdk.Stack {
       bucket,
       s3ReadPatterns: [
         "runs/*/run-manifest.json",
+        "runs/*/execution-input.json",
         "runs/*/diff.patch",
         "runs/*/providers/*/review/*/*",
       ],
@@ -375,6 +378,7 @@ export class ReviewerStack extends cdk.Stack {
       bucket,
       s3ReadPatterns: [
         "runs/*/run-manifest.json",
+        "runs/*/execution-input.json",
         "runs/*/diff.patch",
         "runs/*/providers/*/review/*/*",
       ],
@@ -654,7 +658,22 @@ export class ReviewerStack extends cdk.Stack {
       repository.repositoryUriForDigest(props.imageDigests.webhook),
     );
     webhookSecret.grantRead(webhook);
+    webhook.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject", "s3:GetObject"],
+        resources: [bucket.arnForObjects("runs/*/execution-input.json")],
+      }),
+    );
     reviewMachine.grantStartExecution(webhook);
+    webhook.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:ListBucket"],
+        resources: [bucket.bucketArn],
+        conditions: {
+          StringLike: { "s3:prefix": "runs/*/execution-input.json" },
+        },
+      }),
+    );
     const webhookUrl = webhook.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
     });
@@ -1437,7 +1456,7 @@ function reviewDefinition(
     prepareRequest(),
   );
   const map = new sfn.Map(scope, `${id}Providers`, {
-    maxConcurrency: 4,
+    maxConcurrency: 40,
     queryLanguage: sfn.QueryLanguage.JSONATA,
     items: sfn.ProvideItems.jsonata("{% $states.input.providers %}"),
     jsonataItemSelector: itemSelector(opts.fixture),
@@ -1511,7 +1530,7 @@ function reviewDefinition(
   });
   reconciliationGate.when(
     sfn.Condition.jsonata(
-      '{% $count($states.input.provider_results) > 0 and $count($states.input.provider_results[reconciliation.status = "recorded"]) = $count($states.input.provider_results) %}',
+      "{% $count($states.input.provider_results) > 0 and $count($states.input.provider_results[$ = true]) = $count($states.input.providers) %}",
     ),
     normalize,
   );
@@ -1612,6 +1631,7 @@ function itemSelector(fixture: boolean): string {
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,
     "provider": $states.context.Map.Item.Value.provider,
+    "reviewer_id": $exists($states.context.Map.Item.Value.reviewer_id) ? $states.context.Map.Item.Value.reviewer_id : $states.context.Map.Item.Value.provider,
     "provider_attempt_id": $states.context.Map.Item.Value.provider_attempt_id,
     "product_outcome": ${productOutcome},
     "fixture": ${fixture}
@@ -1625,7 +1645,7 @@ function branch(
 ): sfn.IChainable {
   const done = new sfn.Pass(scope, `${id}ReviewDone`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
-    outputs: "{% $states.input %}",
+    outputs: '{% $states.input.reconciliation.status = "recorded" %}',
   });
   const reported = reportThen(
     scope,
@@ -1775,6 +1795,8 @@ function reconcileLaunch(
           run_id: "{% $states.input.run_id %}",
           bucket: "{% $states.input.bucket %}",
           provider: "{% $states.input.provider %}",
+          reviewer_id:
+            "{% $exists($states.input.reviewer_id) ? $states.input.reviewer_id : $states.input.provider %}",
           provider_attempt_id: "{% $states.input.provider_attempt_id %}",
           execution_arn: "{% $states.context.Execution.Id %}",
           error: "{% $states.input.launch_failure.Error %}",
@@ -1947,12 +1969,13 @@ function prepareRequest(): string {
   return `{% $string({
     "automatic": $exists($states.input.automatic) ? $states.input.automatic : false,
     "settings": $exists($states.input.settings) ? $states.input.settings : null,
+    "stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null,
     "run_id": $states.input.run_id,
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,
     "bucket": $states.input.bucket,
     "normalization_attempt_id": $states.input.normalization_attempt_id,
-    "providers": $states.input.providers
+    "providers": $exists($states.input.stored_input) ? null : $states.input.providers
   }) %}`;
 }
 
@@ -1963,6 +1986,7 @@ function reviewRequest(fixture: boolean): string {
 		"pull_number": $states.input.pull_number,
 		"bucket": $states.input.bucket,
 		"provider": $states.input.provider,
+		"reviewer_id": $exists($states.input.reviewer_id) ? $states.input.reviewer_id : $states.input.provider,
 		"provider_attempt_id": $states.input.provider_attempt_id,
 		"product_outcome": $states.input.product_outcome,
 		"fixture": ${fixture}
@@ -1976,7 +2000,8 @@ function aggregateRequest(fixture: boolean): string {
     "pull_number": $states.input.pull_number,
     "bucket": $states.input.bucket,
     "normalization_attempt_id": $states.input.normalization_attempt_id,
-    "providers": $states.input.providers,
+    "providers": $exists($states.input.stored_input) ? null : $states.input.providers,
+    "stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null,
     "fixture": ${fixture},
     "skip_github": ${fixture}
   }) %}`;

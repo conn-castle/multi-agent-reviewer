@@ -19,6 +19,9 @@
     "elapsed_ms"
   ],
   "properties": {
+    "reviewer_id":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
+    "reviewer_label":{"type":"string","maxLength":100},
+    "review_intensity":{"enum":["low","medium","high"]},
     "failure": {"type": "string", "maxLength": 2048},
     "recorded_by": {"const": "orchestration"},
     "launch_evidence": {

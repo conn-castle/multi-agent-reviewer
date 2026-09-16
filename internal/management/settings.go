@@ -19,6 +19,7 @@ var settingsScript []byte
 var settingsHTML string
 
 type settingsRow struct {
+	Provider, Label                         string
 	ID, Name                                string
 	Inherited, Enabled, Synthesis           bool
 	Model, Reasoning                        string
@@ -32,6 +33,8 @@ type settingsRow struct {
 }
 
 type settingsView struct {
+	ProviderDefaults            []reviewsettings.Instance
+	ReviewersInherited          bool
 	Followups, DefaultFollowups string
 	FollowupsInherited          bool
 	Revision                    int64
@@ -57,7 +60,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		unavailable(w, err)
 		return
 	}
-	v := settingsView{Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
+	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
 	id := r.URL.Query().Get("repository")
 	removeID := ""
 	if r.Method == "POST" {
@@ -173,11 +176,13 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	v.Followups = strconv.Itoa(effective.FollowupLimit())
 	v.DefaultFollowups = strconv.Itoa(doc.Defaults.FollowupLimit())
 	v.FollowupsInherited = v.Repository.ID > 0 && override.AutomaticFollowups == nil
-	for _, p := range reviewsettings.Providers {
+	v.ReviewersInherited = v.Repository.ID > 0 && override.Instances == nil && len(override.Reviewers) == 0
+	for _, instance := range effective.ReviewerInstances() {
+		p := instance.ID
 		_, overridden := override.Reviewers[p]
-		value := effective.Reviewers[p]
-		defaults := doc.Defaults.Reviewers[p]
-		v.Rows = append(v.Rows, settingsRow{ID: p, Name: providerNames[p], Inherited: v.Repository.ID > 0 && !overridden, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
+		value := instance.Reviewer
+		defaults, _ := doc.Defaults.FindInstance(p)
+		v.Rows = append(v.Rows, settingsRow{ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && !overridden && override.Instances == nil, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
 	}
 	v.Rows = append(v.Rows, settingsRow{ID: "synthesis", Name: "Final review · Codex", Synthesis: true, Inherited: v.Repository.ID > 0 && override.Synthesis == nil, Model: effective.Synthesis.Model, Reasoning: effective.Synthesis.Reasoning, DefaultModel: doc.Defaults.Synthesis.Model, DefaultReasoning: doc.Defaults.Synthesis.Reasoning})
 	status := http.StatusOK
@@ -210,6 +215,22 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 		} else {
 			updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
+			listForm := r.PostForm.Get("reviewer_list_version") == "1"
+			if !listForm && effective.Instances != nil {
+				failure(w, 409, "The reviewer list format changed. Reload settings before saving.")
+				return
+			}
+			v.ReviewersInherited = v.Repository.ID > 0 && r.PostForm.Get("reviewers_inherit") == "on"
+			if listForm && !v.ReviewersInherited {
+				synthesis := v.Rows[len(v.Rows)-1]
+				v.Rows = nil
+				for _, rowID := range r.PostForm["reviewer_order"] {
+					provider := r.PostForm.Get(rowID + "_provider")
+					v.Rows = append(v.Rows, settingsRow{ID: rowID, Provider: provider, Label: strings.TrimSpace(r.PostForm.Get(rowID + "_label")), Name: providerNames[provider]})
+				}
+				v.Rows = append(v.Rows, synthesis)
+			}
+			instances := []reviewsettings.Instance{}
 			v.FollowupsInherited = v.Repository.ID > 0 && r.PostForm.Get("followups_inherit") == "on"
 			if v.FollowupsInherited {
 				v.Followups = v.DefaultFollowups
@@ -230,6 +251,9 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			for i := range v.Rows {
 				row := &v.Rows[i]
 				row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
+				if listForm && !row.Synthesis {
+					row.Inherited = v.ReviewersInherited
+				}
 				if row.Inherited {
 					row.Model, row.Reasoning, row.Enabled = row.DefaultModel, row.DefaultReasoning, row.DefaultEnabled
 					row.ReviewIntensity = row.DefaultReviewIntensity
@@ -238,22 +262,22 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
 				row.Model = strings.TrimSpace(r.PostForm.Get(row.ID + "_model"))
 				row.Reasoning = strings.TrimSpace(r.PostForm.Get(row.ID + "_reasoning"))
-				if row.ID == "antigravity" {
+				if row.Provider == "antigravity" {
 					row.Model = antigravityModelID(row.Model)
 					if fixed := reviewsettings.AntigravityModelEffort(row.Model); fixed != "" {
 						row.Reasoning = fixed
 					}
 				}
 				selection := reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}
-				if row.ID == "claude" {
+				if row.Provider == "claude" {
 					// Preserve the saved intensity when an older open form omits it.
-					if r.PostForm.Has("claude_review_intensity") {
-						row.ReviewIntensity = strings.TrimSpace(r.PostForm.Get("claude_review_intensity"))
+					if r.PostForm.Has(row.ID + "_review_intensity") {
+						row.ReviewIntensity = strings.TrimSpace(r.PostForm.Get(row.ID + "_review_intensity"))
 					}
 					selection.ReviewIntensity = row.ReviewIntensity
 				}
-				validationErr := selection.ValidateForProvider(row.ID)
-				if row.ID == "claude" && row.ReviewIntensity == "" {
+				validationErr := selection.ValidateForProvider(row.Provider)
+				if row.Provider == "claude" && row.ReviewIntensity == "" {
 					validationErr = &reviewsettings.SelectionError{Field: "review_intensity", Message: "Choose low, medium, or high review intensity"}
 				}
 				if validationErr != nil {
@@ -273,10 +297,25 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					}
 				} else {
 					value := reviewsettings.Reviewer{Enabled: row.Enabled, Selection: selection}
-					if v.Repository.ID > 0 {
+					if listForm {
+						instances = append(instances, reviewsettings.Instance{ID: row.ID, Provider: row.Provider, Label: row.Label, Reviewer: value})
+					} else if v.Repository.ID > 0 {
 						updated.Reviewers[row.ID] = value
 					} else {
 						doc.Defaults.Reviewers[row.ID] = value
+					}
+				}
+			}
+			if listForm && !v.ReviewersInherited {
+				if err := reviewsettings.ValidateInstances(instances); err != nil {
+					v.Error = err.Error()
+				}
+				if v.Repository.ID > 0 {
+					updated.Instances = instances
+					updated.Reviewers = nil
+				} else {
+					if err := doc.SetReviewerInstances(instances); err != nil {
+						v.Error = err.Error()
 					}
 				}
 			}
@@ -286,7 +325,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 			if v.Error == "" {
 				if v.Repository.ID > 0 {
-					if len(updated.Reviewers) == 0 && updated.Synthesis == nil && updated.AutomaticFollowups == nil {
+					if updated.Instances == nil && len(updated.Reviewers) == 0 && updated.Synthesis == nil && updated.AutomaticFollowups == nil {
 						delete(doc.Repositories, id)
 					} else {
 						doc.Repositories[id] = updated
@@ -324,7 +363,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	for i := range v.Rows {
 		row := &v.Rows[i]
 		row.ModelDisplay, row.DefaultModelDisplay = row.Model, row.DefaultModel
-		if row.ID == "antigravity" {
+		if row.Provider == "antigravity" {
 			row.ModelDisplay, row.DefaultModelDisplay = antigravityModelLabel(row.Model), antigravityModelLabel(row.DefaultModel)
 			row.FixedReasoning = reviewsettings.AntigravityModelEffort(row.Model)
 		}

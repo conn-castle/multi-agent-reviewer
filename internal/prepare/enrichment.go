@@ -141,11 +141,11 @@ func writeMergeRequirements(ctx context.Context, hub githubCLI, dest string, obs
 	}
 	status, protection, err := hub.get(ctx, fmt.Sprintf("repos/%s/%s/branches/%s/protection", owner, name, url.PathEscape(branch)))
 	if err != nil && status != 403 && status != 404 {
-		return fmt.Errorf("GitHub merge requirements were unavailable")
+		return fmt.Errorf("GitHub branch protection was unavailable: %w", err)
 	}
 	rulesStatus, rules, rulesErr := hub.slurp(ctx, fmt.Sprintf("repos/%s/%s/rulesets?per_page=100", owner, name))
 	if rulesErr != nil && rulesStatus != 403 && rulesStatus != 404 {
-		return fmt.Errorf("GitHub merge requirements were unavailable")
+		return fmt.Errorf("GitHub repository rulesets were unavailable: %w", rulesErr)
 	}
 
 	branchSource := map[string]any{"available": false, "complete": false}
@@ -179,7 +179,7 @@ func writeMergeRequirements(ctx context.Context, hub githubCLI, dest string, obs
 			detailStatus, detail, detailErr := hub.get(ctx, fmt.Sprintf("repos/%s/%s/rulesets/%d", owner, name, identity.ID))
 			if detailErr != nil {
 				if detailStatus != 403 && detailStatus != 404 {
-					return fmt.Errorf("GitHub merge requirements were unavailable")
+					return fmt.Errorf("GitHub repository ruleset %d was unavailable: %w", identity.ID, detailErr)
 				}
 				complete = false
 				record, marshalErr := json.Marshal(map[string]any{

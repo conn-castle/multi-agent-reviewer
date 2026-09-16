@@ -35,7 +35,7 @@ func CompleteCoverage(ctx context.Context, progress reviewprogress.Store, store 
 		if err != nil {
 			return err
 		}
-		if provider.RunID != req.RunID || provider.Provider != ref.Provider || provider.ProviderAttemptID == "" || ref.Attempt.Path != manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID) {
+		if provider.RunID != req.RunID || provider.Provider != ref.Provider || provider.ReviewerKey() != ref.ReviewerKey() || provider.ProviderAttemptID == "" || ref.Attempt.Path != manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID) {
 			return fail("verify", "provider attempt does not match coverage identity")
 		}
 		if provider.RecordedBy == "orchestration" {
@@ -48,7 +48,7 @@ func CompleteCoverage(ctx context.Context, progress reviewprogress.Store, store 
 			}
 		}
 		if provider.Outcome == "success" {
-			completed[ref.Provider] = reviewprogress.Coverage{Ordinal: run.Admission.Ordinal, Head: run.HeadCommit, Base: run.BaseCommit, Fingerprint: reviewprogress.Fingerprint(run.Settings, ref.Provider)}
+			completed[ref.ReviewerKey()] = reviewprogress.Coverage{Ordinal: run.Admission.Ordinal, Head: run.HeadCommit, Base: run.BaseCommit, Fingerprint: reviewprogress.Fingerprint(run.Settings, ref.ReviewerKey())}
 		}
 	}
 	return progress.Complete(ctx, run.Repository.ID, run.PullRequest, *run.Admission, completed)

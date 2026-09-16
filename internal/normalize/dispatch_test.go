@@ -1,0 +1,452 @@
+package normalize
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+func TestDispatchMalformedLaunchRecoversNewInvocation(t *testing.T) {
+	for _, failedCommand := range []string{"start", "continue"} {
+		t.Run(failedCommand, func(t *testing.T) {
+			r := &correctingRunner{t: t, respond: func(attempt int, _ reviewer.ProcessSpec, handle string) (string, string) {
+				if attempt == 1 && failedCommand == "continue" {
+					return invalidSelection, handle
+				}
+				return validSelection, handle
+			}}
+			cfg, req := correctionFixture(t, nil)
+			var recovered string
+			cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				result, err := r.Run(ctx, spec)
+				if spec.Args[1] == failedCommand {
+					result.Stdout = []byte("truncated response")
+				}
+				if spec.Args[1] == "inspect" {
+					recovered = spec.Args[2]
+				}
+				return result, err
+			})
+			if err := NewCodex(cfg).Normalize(context.Background(), req); err == nil {
+				t.Fatal("malformed launch accepted")
+			}
+			turns := readTurns(t, req.OutputPath)
+			last := turns[len(turns)-1]
+			if recovered == "" || last.InvocationID != recovered {
+				t.Fatalf("new invocation not recovered: %+v %s", turns, recovered)
+			}
+			if len(turns) == 2 && turns[0].InvocationID == last.InvocationID {
+				t.Fatal("previous invocation reused")
+			}
+		})
+	}
+}
+
+func TestDispatchTransportFailureDoesNotAskModelToCorrect(t *testing.T) {
+	for _, failure := range []string{"missing", "path"} {
+		t.Run(failure, func(t *testing.T) {
+			r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) { return validSelection, handle }}
+			cfg, req := correctionFixture(t, nil)
+			cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				if spec.Args[1] == "continue" {
+					t.Fatal("infrastructure error sent to model")
+				}
+				result, err := r.Run(ctx, spec)
+				if spec.Args[1] == "wait" {
+					var observation dispatchObservation
+					_ = json.Unmarshal(result.Stdout, &observation)
+					if failure == "missing" {
+						_ = os.Remove(observation.ResultPath)
+					} else {
+						observation.ResultPath += "-wrong"
+					}
+					result.Stdout, _ = json.Marshal(observation)
+				}
+				return result, err
+			})
+			if err := NewCodex(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.NativeFailed {
+				t.Fatalf("wrong classification: %v", err)
+			}
+		})
+	}
+}
+
+func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) {
+	r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) { return validSelection, handle }}
+	cfg, req := correctionFixture(t, nil)
+	var launched, cancelled string
+	cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		if spec.Args[1] == "inspect" {
+			return reviewer.ProcessResult{ExitCode: 70}, errors.New("inspection unavailable")
+		}
+		result, err := r.Run(ctx, spec)
+		if spec.Args[1] == "start" {
+			var observation dispatchObservation
+			_ = json.Unmarshal(result.Stdout, &observation)
+			launched = observation.Invocation
+			result.Stdout = []byte("truncated response")
+		}
+		if spec.Args[1] == "cancel" {
+			cancelled = spec.Args[2]
+		}
+		return result, err
+	})
+	if err := NewCodex(cfg).Normalize(context.Background(), req); err == nil {
+		t.Fatal("launch failure accepted")
+	}
+	if launched == "" || cancelled != launched {
+		t.Fatalf("worker not cancelled: launched=%s cancelled=%s", launched, cancelled)
+	}
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 1 || turns[0].InvocationID != launched || turns[0].SessionID == "" {
+		t.Fatal("invocation evidence lost")
+	}
+}
+
+func TestDispatchCompletedWaitPreservesStopProofWhenCallerCancels(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) { return validSelection, handle }}
+	cfg, req := correctionFixture(t, nil)
+	cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		if spec.Args[1] == "inspect" || spec.Args[1] == "cancel" {
+			t.Fatalf("confirmed worker was queried/cancelled again: %v", spec.Args)
+		}
+		result, err := r.Run(ctx, spec)
+		if spec.Args[1] == "start" {
+			var observation dispatchObservation
+			_ = json.Unmarshal(result.Stdout, &observation)
+			observation.Stopped = false
+			result.Stdout, _ = json.Marshal(observation)
+		}
+		if spec.Args[1] == "wait" {
+			cancel()
+			return result, context.Canceled
+		}
+		return result, err
+	})
+	if err := NewCodex(cfg).Normalize(ctx, req); reviewer.Classify(err) != reviewer.Cancelled {
+		t.Fatalf("deadline policy changed: %v", err)
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("published after caller cancellation")
+	}
+	turns := readTurns(t, req.OutputPath)
+	for dir := range r.calls {
+		body, err := os.ReadFile(filepath.Join(dir, ".agent-layer/tmp/runs", turns[0].InvocationID, "result.md"))
+		if err != nil || string(body) != validSelection {
+			t.Fatal("completed answer evidence lost")
+		}
+	}
+}
+
+func TestDispatchCloseWaitsForCompletedWorkerDrain(t *testing.T) {
+	id := "11111111-1111-4111-8111-111111111111"
+	waited := false
+	runner := normalizeRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		if spec.Args[1] == "cancel" {
+			return reviewer.ProcessResult{ExitCode: 70}, errors.New("already completed")
+		}
+		if spec.Args[1] == "wait" {
+			waited = true
+		}
+		body, _ := json.Marshal(dispatchObservation{Handle: "test-handle", Invocation: id, State: "completed", Stopped: waited})
+		return reviewer.ProcessResult{Stdout: body}, nil
+	})
+	sequence := (reviewer.Config{Runner: runner}).NewProcessSequence()
+	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: t.TempDir()}, sequence: sequence, handle: "test-handle", invocation: id}
+	if err := d.close(); err != nil || !waited || !d.stopped {
+		t.Fatalf("drain not confirmed: %v", err)
+	}
+	if err := sequence.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtractionDiscardsStateWhenAnswerContainsCredentials(t *testing.T) {
+	var state string
+	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		state = envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE")
+		if err := os.WriteFile(state, []byte("synthetic-private-token"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return "synthetic-private-token", handle
+	}}
+	cfg, req := correctionFixture(t, r)
+	req.Operation = OpExtract
+	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
+	if err := NewCodex(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
+		t.Fatalf("unexpected result: %v", err)
+	}
+	if _, err := os.Lstat(state); !os.IsNotExist(err) {
+		t.Fatal("unsafe extraction state retained")
+	}
+}
+
+func TestDispatchCloseHandlesCompletionRaces(t *testing.T) {
+	for _, race := range []bool{false, true} {
+		t.Run(fmt.Sprintf("race-%t", race), func(t *testing.T) {
+			calls := []string{}
+			id := "11111111-1111-4111-8111-111111111111"
+			runner := normalizeRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				calls = append(calls, spec.Args[1])
+				if spec.Args[2] != id {
+					t.Fatal("close did not use exact invocation")
+				}
+				if spec.Args[1] == "cancel" {
+					return reviewer.ProcessResult{ExitCode: 70}, errors.New("already completed")
+				}
+				if spec.Args[1] != "inspect" {
+					t.Fatalf("unexpected command: %v", spec.Args)
+				}
+				body, _ := json.Marshal(dispatchObservation{Handle: "test-native-normalize", Invocation: id, State: "completed", Stopped: !race || len(calls) > 1})
+				return reviewer.ProcessResult{Stdout: body}, nil
+			})
+			sequence := (reviewer.Config{Runner: runner}).NewProcessSequence()
+			d := dispatchConversation{spec: reviewer.ProcessSpec{Path: "/bin/true", Dir: t.TempDir()}, sequence: sequence, handle: "test-native-normalize", invocation: id}
+			if err := d.close(); err != nil || !d.stopped {
+				t.Fatalf("finished worker not recognized: %v", err)
+			}
+			want := 1
+			if race {
+				want = 3
+			}
+			if len(calls) != want {
+				t.Fatalf("unexpected close calls: %v", calls)
+			}
+			if err := sequence.Finish(nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDispatchMissingStreamsDependOnLaunchEvidence(t *testing.T) {
+	for _, launched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("launched-%t", launched), func(t *testing.T) {
+			dir := t.TempDir()
+			ref := &reviewer.EvidenceReference{}
+			sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence()
+			d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, sequence: sequence, invocation: "11111111-1111-4111-8111-111111111111"}
+			run := filepath.Join(dir, d.runRelative())
+			if err := os.MkdirAll(run, 0700); err != nil {
+				t.Fatal(err)
+			}
+			record, _ := json.Marshal(map[string]any{"id": d.invocation, "state": "failed", "provider_launch_intent": launched})
+			writeFile(t, run, "dispatch.json", string(record))
+			stop := sequence.FollowOptionalFiles([]string{filepath.Join(run, "provider.stdout"), filepath.Join(run, "provider.stderr"), filepath.Join(run, "provider.events")})
+			stop()
+			err := d.retainArtifacts()
+			finishErr := sequence.Finish(err)
+			if launched {
+				if err == nil || finishErr == nil || ref.Complete {
+					t.Fatalf("missing post-launch streams accepted: %v %+v", err, ref)
+				}
+			} else if err != nil || finishErr != nil || !ref.Complete {
+				t.Fatalf("pre-launch failure invented missing evidence: %v %v %+v", err, finishErr, ref)
+			}
+			index, _ := os.ReadFile(filepath.Join(dir, "evidence/index.json"))
+			if !strings.Contains(string(index), "dispatch-dispatch.json") {
+				t.Fatal("launch record not retained")
+			}
+		})
+	}
+}
+
+func TestDispatchCancellationStopsDetachedProvider(t *testing.T) {
+	cfg, req := correctionFixture(t, nil)
+	bin := filepath.Join(filepath.Dir(req.OutputPath), "codex")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
+cat >/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
+echo 'provider-started' >&2
+touch provider-ready
+sleep 60
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cfg.Binary = ""
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var work string
+	cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		work = spec.Dir
+		if spec.Args[1] == "wait" && ctx.Err() == nil {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(filepath.Join(work, "provider-ready")); err == nil {
+					cancel()
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		return (reviewer.NativeRunner{}).Run(ctx, spec)
+	})
+	ref := &reviewer.EvidenceReference{}
+	evidence := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
+	cfg.Evidence = &reviewer.EvidenceConfig{Directory: evidence, Prefix: "cancel", Result: ref}
+	err := NewCodex(cfg).Normalize(ctx, req)
+	t.Logf("cancellation outcome: %v", err)
+	if reviewer.Classify(err) != reviewer.Cancelled {
+		logFixtureDispatchFailures(t, cfg.Runtime)
+		t.Fatalf("cancel: %v", err)
+	}
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 1 || turns[0].InvocationID == "" {
+		t.Fatalf("missing invocation evidence: %+v", turns)
+	}
+	body, err := os.ReadFile(filepath.Join(work, ".agent-layer/tmp/runs", turns[0].InvocationID, "dispatch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		State         string `json:"state"`
+		Stopped       bool   `json:"termination_confirmed"`
+		SupervisorPID int    `json:"supervisor_pid"`
+	}
+	if err := json.Unmarshal(body, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.State != "cancelled" || !record.Stopped {
+		t.Fatalf("detached worker not stopped: %+v", record)
+	}
+	// AL's native-provider stop proof can precede the supervisor's final
+	// session-file cleanup. Let that process exit before testing.TempDir
+	// removes its project. Production retains the invocation directory.
+	until := time.Now().Add(2 * time.Second)
+	for record.SupervisorPID > 0 && syscall.Kill(record.SupervisorPID, 0) == nil && time.Now().Before(until) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ref.Complete {
+		t.Fatalf("cancellation lost evidence: %+v", ref)
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("cancelled call published output")
+	}
+}
+
+func logFixtureDispatchFailures(t *testing.T, root string) {
+	t.Helper()
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && entry.Name() == "dispatch.json" {
+			body, _ := os.ReadFile(path)
+			var record struct {
+				Reason string `json:"terminal_reason"`
+			}
+			_ = json.Unmarshal(body, &record)
+			t.Logf("fixture dispatch failure: %s", record.Reason)
+			stderr, _ := os.ReadFile(filepath.Join(filepath.Dir(path), "provider.stderr"))
+			t.Logf("fixture provider stderr: %s", stderr)
+		}
+		return nil
+	})
+}
+
+func TestDispatchFullAnswerAndPathConfinement(t *testing.T) {
+	dir := t.TempDir()
+	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, invocation: "11111111-1111-4111-8111-111111111111"}
+	path := filepath.Join(dir, d.runRelative(), "result.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("x", 70<<10)
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := d.answer(dispatchObservation{ResultPath: path})
+	if err != nil || string(raw.Body) != body {
+		t.Fatalf("full answer truncated: len=%d err=%v", len(raw.Body), err)
+	}
+	if _, err := d.answer(dispatchObservation{ResultPath: filepath.Join(dir, "other")}); err == nil {
+		t.Fatal("accepted unexpected result path")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	outside := writeFile(t, t.TempDir(), "outside", "not the answer")
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.answer(dispatchObservation{ResultPath: path}); err == nil {
+		t.Fatal("followed artifact outside invocation")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.answer(dispatchObservation{ResultPath: path}); err == nil {
+		t.Fatal("accepted a FIFO as final output")
+	}
+}
+
+func TestDispatchCorruptRecordStillRetainsAvailableEvidence(t *testing.T) {
+	dir := t.TempDir()
+	ref := &reviewer.EvidenceReference{}
+	sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence()
+	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, sequence: sequence, invocation: "11111111-1111-4111-8111-111111111111"}
+	run := filepath.Join(dir, d.runRelative())
+	if err := os.MkdirAll(run, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, run, "dispatch.json", `{"id":`)
+	writeFile(t, run, "worker.log", "supervisor evidence\n")
+	err := d.retainArtifacts()
+	if err == nil {
+		t.Fatal("corrupt record accepted")
+	}
+	_ = sequence.Finish(err)
+	if ref.Complete {
+		t.Fatal("corruption hidden from evidence status")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "evidence/index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index reviewer.EvidenceIndex
+	if err := json.Unmarshal(body, &index); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]string{}
+	for _, chunk := range index.Chunks {
+		body, err := os.ReadFile(filepath.Join(dir, "evidence", filepath.Base(chunk.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[chunk.Stream] += string(body)
+	}
+	if seen["dispatch-dispatch.json"] != `{"id":` || seen["dispatch-worker.log"] != "supervisor evidence\n" {
+		t.Fatalf("failure evidence dropped: %v", seen)
+	}
+}
+
+func TestDispatchPromptDoesNotFollowExistingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := writeFile(t, dir, "target", "original")
+	link := filepath.Join(dir, "prompt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDispatchFile(link, []byte("changed"), reviewer.ProcessSpec{}); err == nil {
+		t.Fatal("followed planted prompt symlink")
+	}
+	body, _ := os.ReadFile(target)
+	if string(body) != "original" {
+		t.Fatal("overwrote symlink target")
+	}
+}

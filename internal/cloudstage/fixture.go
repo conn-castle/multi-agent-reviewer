@@ -29,6 +29,9 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (Outcome, error)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	if err := req.hydrate(ctx, store); err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
 	workDir := filepath.Join(WorkRoot, "prepare")
 	if err := os.MkdirAll(filepath.Join(workDir, "context"), 0o755); err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
@@ -80,11 +83,16 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host) (Outcome, 
 	if err != nil {
 		return uncommittedReview(req, host, stage.ClassificationArtifactTransfer, "run manifest could not be verified")
 	}
-	selection, err := runSelection(loaded.Manifest, req.Provider)
+	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	if err != nil {
 		return uncommittedReview(req, host, reviewer.LaunchFailed, err.Error())
 	}
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selection.Model, selection.Reasoning, loaded.SHA256, loaded.Size, started)
+	manifest.ReviewIntensity = selection.ReviewIntensity
+	if loaded.Manifest.Settings != nil {
+		item, _ := loaded.Manifest.Settings.Settings.FindInstance(req.ReviewerKey())
+		manifest.ReviewerLabel = item.Label
+	}
 	manifest.CheckoutIntegrity = "clean"
 	if req.ProductOutcome == "native_failed" {
 		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.NativeFailed, "review", "fixture native failure"), nil)
@@ -141,6 +149,8 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 		artifactsList = append(artifactsList, prepare.Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
 	manifest := prepare.Manifest{
+		Settings:          req.Settings,
+		SelectedReviewers: SelectedReviewers(req.Providers),
 		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             req.RunID,
 		Repository:        prepare.RepositoryIdentity{Owner: owner, Name: name, ID: 1},
@@ -151,6 +161,9 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 		SelectedProviders: SelectedProviders(req.Providers),
 		PreparedAt:        now.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
+	}
+	if req.Settings != nil {
+		manifest.Repository.ID = req.Settings.RepositoryID
 	}
 	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -164,7 +177,7 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 	return prepare.Result{
 		Owner:          owner,
 		Name:           name,
-		RepositoryID:   1,
+		RepositoryID:   manifest.Repository.ID,
 		PullNumber:     req.PullNumber,
 		BaseCommit:     head,
 		HeadCommit:     head,

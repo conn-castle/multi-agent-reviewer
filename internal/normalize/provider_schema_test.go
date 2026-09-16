@@ -9,7 +9,8 @@ import (
 // valid general-purpose JSON Schema. Inactive fields must be required/nullable.
 // https://developers.openai.com/api/docs/guides/structured-outputs#all-fields-must-be-required
 func TestModelSchemasRequireEveryPropertyForStructuredOutputs(t *testing.T) {
-	for name, raw := range map[string][]byte{"extraction": []byte(extractionSchema), "grouping": []byte(groupingSchema)} {
+	// Extraction is a CLI-generated artifact, not provider Structured Output.
+	for name, raw := range map[string][]byte{"grouping": []byte(groupingSchema)} {
 		t.Run(name, func(t *testing.T) {
 			var schema map[string]any
 			if err := json.Unmarshal(raw, &schema); err != nil {

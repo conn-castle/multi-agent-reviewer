@@ -34,6 +34,8 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case "findings":
+		os.Exit(normalize.RunFindingTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 	case "demo-native":
 		os.Exit(runDemo(os.Args[2:]))
 	case "review-pr":
@@ -69,6 +71,7 @@ func usage() {
   reviewer finalize --input <request.json>
   reviewer review --provider --checkout --context --base --head --output --model --reasoning
   reviewer normalize --input --schema --output --model --reasoning --operation
+  reviewer findings add|list|remove|finish
   reviewer cloud-stage prepare|review|normalize|finalize|auth|fixture-prepare
   reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>]
   reviewer hosted-auth --provider <provider>

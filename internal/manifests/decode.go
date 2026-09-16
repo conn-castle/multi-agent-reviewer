@@ -10,10 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const maxManifestBytes = 1 << 20
@@ -86,6 +88,15 @@ func DecodeNormalizationAttempt(data []byte) (NormalizationAttempt, error) {
 }
 
 func validateProviderAttempt(m ProviderAttempt) error {
+	if m.ReviewerID != "" && !reviewsettings.ValidInstanceID(m.ReviewerID) {
+		return fmt.Errorf("reviewer instance identity is invalid")
+	}
+	if utf8.RuneCountInString(m.ReviewerLabel) > 100 || strings.ContainsAny(m.ReviewerLabel, "\r\n") {
+		return fmt.Errorf("reviewer instance label is invalid")
+	}
+	if m.ReviewIntensity != "" && (m.Provider != reviewer.Claude || (m.ReviewIntensity != "low" && m.ReviewIntensity != "medium" && m.ReviewIntensity != "high")) {
+		return fmt.Errorf("reviewer intensity is invalid")
+	}
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
 		return fmt.Errorf("unsafe provider failure detail")
 	}
@@ -463,10 +474,10 @@ func validateNormalizationInput(input NormalizationInput) error {
 		if !validProvider(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) {
 			return fmt.Errorf("normalization provider identity is invalid")
 		}
-		if _, dup := seen[item.Provider]; dup {
+		if _, dup := seen[item.ReviewerKey()]; dup {
 			return fmt.Errorf("normalization provider list is invalid")
 		}
-		seen[item.Provider] = struct{}{}
+		seen[item.ReviewerKey()] = struct{}{}
 		if err := validateLinked(item.AttemptManifest); err != nil {
 			return fmt.Errorf("normalization provider attempt identity is invalid")
 		}

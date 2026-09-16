@@ -9,6 +9,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -22,23 +23,26 @@ const (
 )
 
 type ProviderWork struct {
+	ReviewerID        string `json:"reviewer_id,omitempty"`
 	Provider          string `json:"provider"`
 	ProviderAttemptID string `json:"provider_attempt_id"`
 	ProductOutcome    string `json:"product_outcome,omitempty"`
 }
 
 type PrepareRequest struct {
-	Automatic              bool                     `json:"automatic"`
-	Settings               *reviewsettings.Snapshot `json:"settings,omitempty"`
-	RunID                  string                   `json:"run_id"`
-	Repository             string                   `json:"repository"`
-	PullNumber             int                      `json:"pull_number"`
-	Bucket                 string                   `json:"bucket"`
-	NormalizationAttemptID string                   `json:"normalization_attempt_id"`
-	Providers              []ProviderWork           `json:"providers"`
+	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
+	Automatic              bool                      `json:"automatic"`
+	Settings               *reviewsettings.Snapshot  `json:"settings,omitempty"`
+	RunID                  string                    `json:"run_id"`
+	Repository             string                    `json:"repository"`
+	PullNumber             int                       `json:"pull_number"`
+	Bucket                 string                    `json:"bucket"`
+	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
+	Providers              []ProviderWork            `json:"providers"`
 }
 
 type ReviewRequest struct {
+	ReviewerID        string `json:"reviewer_id,omitempty"`
 	RunID             string `json:"run_id"`
 	Repository        string `json:"repository,omitempty"`
 	PullNumber        int    `json:"pull_number,omitempty"`
@@ -50,25 +54,27 @@ type ReviewRequest struct {
 }
 
 type NormalizeRequest struct {
-	RunID                  string         `json:"run_id"`
-	Repository             string         `json:"repository,omitempty"`
-	PullNumber             int            `json:"pull_number,omitempty"`
-	Bucket                 string         `json:"bucket"`
-	NormalizationAttemptID string         `json:"normalization_attempt_id"`
-	Providers              []ProviderWork `json:"providers"`
-	Fixture                bool           `json:"fixture,omitempty"`
-	SkipGitHub             bool           `json:"skip_github,omitempty"`
+	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
+	RunID                  string                    `json:"run_id"`
+	Repository             string                    `json:"repository,omitempty"`
+	PullNumber             int                       `json:"pull_number,omitempty"`
+	Bucket                 string                    `json:"bucket"`
+	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
+	Providers              []ProviderWork            `json:"providers"`
+	Fixture                bool                      `json:"fixture,omitempty"`
+	SkipGitHub             bool                      `json:"skip_github,omitempty"`
 }
 
 type FinalizeRequest struct {
-	RunID                  string         `json:"run_id"`
-	Repository             string         `json:"repository,omitempty"`
-	PullNumber             int            `json:"pull_number,omitempty"`
-	Bucket                 string         `json:"bucket"`
-	NormalizationAttemptID string         `json:"normalization_attempt_id"`
-	Providers              []ProviderWork `json:"providers"`
-	Fixture                bool           `json:"fixture,omitempty"`
-	SkipGitHub             bool           `json:"skip_github,omitempty"`
+	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
+	RunID                  string                    `json:"run_id"`
+	Repository             string                    `json:"repository,omitempty"`
+	PullNumber             int                       `json:"pull_number,omitempty"`
+	Bucket                 string                    `json:"bucket"`
+	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
+	Providers              []ProviderWork            `json:"providers"`
+	Fixture                bool                      `json:"fixture,omitempty"`
+	SkipGitHub             bool                      `json:"skip_github,omitempty"`
 }
 
 type AuthRequest struct {
@@ -115,6 +121,11 @@ func withFailureDetail(out Outcome, err error) Outcome {
 	}
 	if message, ok := artifacts.ServiceMessage(err); ok {
 		out.Message = message
+		return out
+	}
+	var githubFailure *githubcli.RequestError
+	if errors.As(err, &githubFailure) {
+		out.Message = githubFailure.Error()
 		return out
 	}
 	out.Message = "stage failed"
@@ -201,6 +212,9 @@ func DecodeAuth(raw []byte) (AuthRequest, error) {
 }
 
 func validatePrepare(req PrepareRequest) error {
+	if req.StoredInput != nil {
+		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0 && req.Settings == nil)
+	}
 	if req.Settings != nil {
 		if err := req.Settings.Validate(); err != nil {
 			return err
@@ -228,7 +242,8 @@ func validatePrepare(req PrepareRequest) error {
 		return nil
 	}
 	for _, p := range req.Providers {
-		if !req.Settings.Settings.Reviewers[p.Provider].Enabled {
+		item, ok := req.Settings.Settings.FindInstance(p.ReviewerKey())
+		if !ok || item.Provider != p.Provider || !item.Enabled {
 			return fmt.Errorf("selected reviewer %s is disabled", p.Provider)
 		}
 	}
@@ -236,6 +251,9 @@ func validatePrepare(req PrepareRequest) error {
 }
 
 func validateReview(req ReviewRequest) error {
+	if !reviewsettings.ValidInstanceID(req.ReviewerKey()) {
+		return fmt.Errorf("reviewer instance identity is invalid")
+	}
 	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.ProviderAttemptID) {
 		return fmt.Errorf("attempt identity is invalid")
 	}
@@ -252,6 +270,9 @@ func validateReview(req ReviewRequest) error {
 }
 
 func validateNormalize(req NormalizeRequest) error {
+	if req.StoredInput != nil {
+		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
+	}
 	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
 		return fmt.Errorf("attempt identity is invalid")
 	}
@@ -265,6 +286,9 @@ func validateNormalize(req NormalizeRequest) error {
 }
 
 func validateFinalize(req FinalizeRequest) error {
+	if req.StoredInput != nil {
+		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
+	}
 	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
 		return fmt.Errorf("attempt identity is invalid")
 	}
@@ -306,9 +330,19 @@ func validateProviderWork(providers []ProviderWork) error {
 	if len(providers) == 0 {
 		return fmt.Errorf("provider selection is required")
 	}
-	ids := make([]string, 0, len(providers))
+	seen := map[string]bool{}
+	attempts := map[string]bool{}
 	for _, item := range providers {
-		ids = append(ids, item.Provider)
+		if !reviewsettings.ValidInstanceID(item.ReviewerKey()) {
+			return fmt.Errorf("reviewer instance identity is invalid")
+		}
+		if !reviewsettings.Known(item.Provider) {
+			return fmt.Errorf("unknown provider %q", item.Provider)
+		}
+		if seen[item.ReviewerKey()] || attempts[item.ProviderAttemptID] {
+			return fmt.Errorf("reviewer instance and attempt identities must be unique")
+		}
+		seen[item.ReviewerKey()], attempts[item.ProviderAttemptID] = true, true
 		if !artifacts.ValidID(item.ProviderAttemptID) {
 			return fmt.Errorf("attempt identity is invalid")
 		}
@@ -316,10 +350,20 @@ func validateProviderWork(providers []ProviderWork) error {
 			return err
 		}
 	}
-	if _, err := reviewer.SelectIDs(ids); err != nil {
-		return err
-	}
 	return nil
+}
+
+func (p ProviderWork) ReviewerKey() string {
+	if p.ReviewerID != "" {
+		return p.ReviewerID
+	}
+	return p.Provider
+}
+func (p ReviewRequest) ReviewerKey() string {
+	if p.ReviewerID != "" {
+		return p.ReviewerID
+	}
+	return p.Provider
 }
 
 func validProductOutcome(value string) error {
@@ -386,9 +430,21 @@ func validHandoffParameter(name string) bool {
 }
 
 func SelectedProviders(work []ProviderWork) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, item := range work {
+		if !seen[item.Provider] {
+			out = append(out, item.Provider)
+			seen[item.Provider] = true
+		}
+	}
+	return out
+}
+
+func SelectedReviewers(work []ProviderWork) []string {
 	out := make([]string, len(work))
 	for i, item := range work {
-		out[i] = item.Provider
+		out[i] = item.ReviewerKey()
 	}
 	return out
 }

@@ -38,7 +38,7 @@ func reviewRanges(ctx context.Context, d Deps, req Request, pr resolvedPR, dir s
 		return nil, nil
 	}
 	out := map[string]ReviewRange{}
-	for _, provider := range req.Providers {
+	for _, provider := range req.SelectedReviewerIDs() {
 		r := ReviewRange{Scope: "full", BaseCommit: pr.BaseCommit, Reason: "no successful provider coverage"}
 		c, ok := req.Admission.Coverage[provider]
 		switch {
@@ -89,11 +89,11 @@ func validateReviewRanges(m Manifest) error {
 	if a.Rejection != "" || a.RunID != m.RunID || a.Ordinal < 1 || a.Head != m.HeadCommit || a.Base != m.BaseCommit || a.Followups < 0 {
 		return fmt.Errorf("run admission does not match manifest")
 	}
-	if len(m.ReviewRanges) != len(m.SelectedProviders) {
+	if len(m.ReviewRanges) != len(m.ReviewerIDs()) {
 		return fmt.Errorf("review ranges do not match selected providers")
 	}
 	for p, r := range m.ReviewRanges {
-		if !slices.Contains(m.SelectedProviders, p) || !validCommit(r.BaseCommit) || r.Reason == "" {
+		if !slices.Contains(m.ReviewerIDs(), p) || !validCommit(r.BaseCommit) || r.Reason == "" {
 			return fmt.Errorf("invalid provider review range")
 		}
 		if r.Scope == "full" {

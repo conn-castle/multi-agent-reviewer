@@ -27,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
@@ -45,19 +46,23 @@ func (qualificationNormalizer) Normalize(_ context.Context, req normalize.Reques
 	}
 	var output any
 	if req.Operation == normalize.OpExtract {
-		var payload struct {
-			Lines []string `json:"lines"`
-		}
-		if err := json.Unmarshal(input, &payload); err != nil {
-			return err
-		}
-		segments := make([]normalize.SourceSelection, 0, len(payload.Lines))
-		for i, line := range payload.Lines {
-			if line != "" {
-				segments = append(segments, normalize.SourceSelection{StartLine: i + 1, Kind: "finding"})
+		env := func(key string) string {
+			if key == "MAR_FINDINGS_SOURCE" {
+				return req.InputPath
 			}
+			if key == "MAR_FINDINGS_STATE" {
+				return req.OutputPath
+			}
+			return ""
 		}
-		output = map[string]any{"segments": segments}
+		var result strings.Builder
+		if normalize.RunFindingTool([]string{"add"}, strings.NewReader(string(input)), &result, &result, env) != 0 {
+			return fmt.Errorf("add: %s", result.String())
+		}
+		if normalize.RunFindingTool([]string{"finish"}, strings.NewReader(""), &result, &result, env) != 0 {
+			return fmt.Errorf("finish: %s", result.String())
+		}
+		return nil
 	} else {
 		var payload struct {
 			Findings []normalize.SourceFinding `json:"findings"`
@@ -102,6 +107,14 @@ func (p *partialPublisher) Create(_ context.Context, _, _ string, _ int, review 
 // finalization verifies all four manifests and publishes the three successful
 // providers exactly once through real PostgreSQL recovery state.
 func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t *testing.T) {
+	qualifyReviewerInstances(t, 0)
+}
+
+func TestLocalServicesRepeatedReviewerInstancesRetainAllOutcomesAndCoverage(t *testing.T) {
+	qualifyReviewerInstances(t, 20)
+}
+
+func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if os.Getenv("MAR_SERVICE_QUALIFICATION") != "1" {
 		t.Skip("explicit local service qualification required")
 	}
@@ -138,6 +151,16 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 	progress := reviewprogress.DynamoStore{API: dynamo, Table: table}
 
 	providers := []string{reviewer.Codex, reviewer.Claude, reviewer.Antigravity, reviewer.Grok}
+	canonicalProviders := append([]string(nil), providers...)
+	for i := 0; i < duplicates; i++ {
+		providers = append(providers, fmt.Sprintf("claude-%d", i))
+	}
+	providerFor := func(id string) string {
+		if strings.HasPrefix(id, "claude-") {
+			return reviewer.Claude
+		}
+		return id
+	}
 	ids := map[string]string{}
 	for _, provider := range providers {
 		ids[provider], _ = artifacts.NewID()
@@ -147,12 +170,26 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 		SchemaVersion: prepare.RunManifestSchema, RunID: runID,
 		Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 3,
 		BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40),
-		SelectedProviders: providers, PreparedAt: "2026-09-12T03:45:00Z",
+		SelectedProviders: canonicalProviders, PreparedAt: "2026-09-12T03:45:00Z",
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: sumOf([]byte("x"))},
 			{Path: "context/README.md", SizeBytes: 1, SHA256: sumOf([]byte("r"))},
 			{Path: "diff.patch", SizeBytes: int64(len(diff)), SHA256: sumOf(diff)},
 		},
+	}
+	if duplicates > 0 {
+		doc := reviewsettings.Empty()
+		doc.Defaults.Instances = doc.Defaults.ReviewerInstances()
+		doc.Defaults.Reviewers = nil
+		for _, id := range providers[len(canonicalProviders):] {
+			doc.Defaults.Instances = append(doc.Defaults.Instances, reviewsettings.Instance{ID: id, Label: "Repeated Opus", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
+		}
+		snapshot, err := doc.Resolve(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.Settings = &snapshot
+		run.SelectedReviewers = providers
 	}
 	admission, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: run.Repository.ID, PullNumber: run.PullRequest, RunID: runID, Head: run.HeadCommit, Base: run.BaseCommit, Automatic: true, Limit: 3})
 	if err != nil {
@@ -207,8 +244,9 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 	}
 
 	selected := make([]stage.ProviderAttemptIdentity, 0, len(providers))
-	for _, provider := range providers {
-		path := manifests.ProviderAttemptPath(provider, ids[provider])
+	for _, reviewerID := range providers {
+		provider := providerFor(reviewerID)
+		path := manifests.ProviderAttemptPath(provider, ids[reviewerID])
 		key := "runs/" + runID + "/" + path
 		if provider != reviewer.Antigravity {
 			body := []byte(provider + " retained finding\n")
@@ -216,17 +254,26 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 				body = []byte("Surviving connected finding.\n")
 			}
 			manifest := manifests.ProviderAttempt{
-				SchemaVersion: manifests.ProviderAttemptSchema, RunID: runID, ProviderAttemptID: ids[provider], Provider: provider,
+				SchemaVersion: manifests.ProviderAttemptSchema, RunID: runID, ProviderAttemptID: ids[reviewerID], Provider: provider,
 				Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: runSHA, RunManifestSizeBytes: runSize},
 				Model: "fixture", Reasoning: "deterministic", Outcome: "success", Classification: "success",
 				StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:47:00Z", ElapsedMS: 60000,
 				NativeOutput: &manifests.RetainedObject{Path: "native-output", SizeBytes: int64(len(body)), SHA256: sumOf(body)},
 			}
+			if duplicates > 0 {
+				manifest.ReviewerID = reviewerID
+				item, _ := run.Settings.Settings.FindInstance(reviewerID)
+				manifest.Model, manifest.Reasoning, manifest.ReviewIntensity = item.Model, item.Reasoning, item.ReviewIntensity
+			}
 			raw, _ := json.Marshal(manifest)
 			putQualificationObject(t, ctx, store, bucket, key, append(raw, '\n'))
-			putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/"+manifests.ProviderOutputPath(provider, ids[provider]), body)
+			putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/"+manifests.ProviderOutputPath(provider, ids[reviewerID]), body)
 		}
-		selected = append(selected, stage.ProviderAttemptIdentity{Provider: provider, AttemptID: ids[provider]})
+		selectedID := ""
+		if duplicates > 0 {
+			selectedID = reviewerID
+		}
+		selected = append(selected, stage.ProviderAttemptIdentity{Provider: provider, AttemptID: ids[reviewerID], ReviewerID: selectedID})
 	}
 	loaded, err := stage.LoadProviderAttempts(ctx, store, bucket, runID, selected)
 	if err != nil {
@@ -267,7 +314,7 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 	}
 	refs := make([]ProviderAttemptRef, 0, len(loaded))
 	for _, provider := range loaded {
-		refs = append(refs, ProviderAttemptRef{Provider: provider.Provider, Attempt: manifests.ObjectIdentity{Path: provider.ManifestPath, SizeBytes: provider.ManifestSize, SHA256: provider.ManifestSHA256}})
+		refs = append(refs, ProviderAttemptRef{Provider: provider.Provider, ReviewerID: provider.Manifest.ReviewerID, Attempt: manifests.ObjectIdentity{Path: provider.ManifestPath, SizeBytes: provider.ManifestSize, SHA256: provider.ManifestSHA256}})
 	}
 	normPath := manifests.NormalizationAttemptPath(normID)
 	req := Request{Bucket: bucket, RunID: runID, RunManifest: manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: runSize, SHA256: runSHA}, ProviderAttempts: refs, NormalizationAttempt: &manifests.ObjectIdentity{Path: normPath, SizeBytes: committed.ManifestSize, SHA256: committed.ManifestSHA256}}
@@ -283,7 +330,11 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 	if !first.Created || !second.Reused || pub.creates != 1 {
 		t.Fatalf("publication first=%+v second=%+v creates=%d", first, second, pub.creates)
 	}
-	if !strings.Contains(pub.body, "Antigravity · gemini-3.8-flash-low unavailable (launch_failed).") {
+	unavailable := "Antigravity · gemini-3.8-flash-low unavailable (launch_failed)."
+	if len(providers) > 4 {
+		unavailable = "Antigravity · gemini-3.8-flash-low · low reasoning unavailable (launch_failed)."
+	}
+	if !strings.Contains(pub.body, unavailable) {
 		t.Fatalf("failed provider is not visible: %s", pub.body)
 	}
 	if !strings.Contains(pub.body, "Surviving connected finding.\n") {
@@ -297,8 +348,8 @@ func TestLocalServicesAbsentContainerManifestPublishesPartialReviewExactlyOnce(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(next.Coverage) != 3 {
-		t.Fatalf("durable coverage=%+v want exactly three successful providers", next.Coverage)
+	if len(next.Coverage) != len(providers)-1 {
+		t.Fatalf("durable coverage=%+v want exactly %d successful instances", next.Coverage, len(providers)-1)
 	}
 	if _, failedCovered := next.Coverage[reviewer.Antigravity]; failedCovered {
 		t.Fatalf("failed provider advanced durable coverage: %+v", next.Coverage)

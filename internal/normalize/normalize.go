@@ -45,9 +45,6 @@ const (
 	// ModelInputFileName is the composed labeled normalizer input.
 	ModelInputFileName = "model-input"
 
-	// Instruction documents the complete post-native normalization contract.
-	Instruction = extractionInstruction + "\n\n" + groupingInstruction
-
 	// DefaultTimeout is the product hard limit for one normalization attempt.
 	DefaultTimeout = 30 * time.Minute
 
@@ -154,9 +151,9 @@ func NewCodex(cfg reviewer.Config) Normalizer {
 func InstructionFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return extractionInstruction, "source-extraction.v2", nil
+		return extractionInstruction, "source-extraction.v3", nil
 	case OpGroup:
-		return groupingInstruction, "duplicate-selection.v1", nil
+		return groupingInstruction, "duplicate-selection.v3", nil
 	default:
 		return "", "", classified(reviewer.InvalidRequest, "request", "normalization operation is invalid")
 	}
@@ -166,7 +163,7 @@ func InstructionFor(op Operation) (string, string, error) {
 func SchemaFileFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return "source-extraction.v2.schema.json", "source-extraction.v2", nil
+		return "source-extraction.v3.schema.json", "source-extraction.v3", nil
 	case OpGroup:
 		return "duplicate-selection.v1.schema.json", "duplicate-selection.v1", nil
 	default:

@@ -29,6 +29,7 @@ type Starter interface {
 }
 
 type Handler struct {
+	Store           artifacts.Store
 	Settings        reviewsettings.Store
 	Secret          func(context.Context) ([]byte, error)
 	SFN             Starter
@@ -124,6 +125,31 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 		slog.ErrorContext(ctx, "GitHub webhook is missing required workflow configuration")
 		return reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
 	}
+	// Delivery identity pins the run prefix and Step Functions name so a
+	// redelivery reuses the first stored input instead of leaking another.
+	id := sha256.Sum256([]byte(delivery))
+	runID := hex.EncodeToString(id[:])[:16]
+	name := fmt.Sprintf("github-%x", id[:])
+	start := func(raw []byte) (events.LambdaFunctionURLResponse, error) {
+		_, err := h.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(h.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
+		var exists *types.ExecutionAlreadyExists
+		if errors.As(err, &exists) {
+			return reply(200, "delivery already accepted")
+		}
+		if err != nil {
+			slog.ErrorContext(ctx, "GitHub-triggered workflow could not be started", "delivery", delivery, "code", safeErrorCode(err))
+			return reply(503, "workflow could not be started; redeliver from GitHub")
+		}
+		slog.InfoContext(ctx, "GitHub-triggered review accepted", "delivery", delivery, "run_id", runID)
+		return reply(202, "review trigger accepted")
+	}
+	probe := hosted.ExecutionInput{Automatic: true, RunID: runID, Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket}
+	if raw, ok, err := hosted.ReuseStoredExecution(ctx, h.Store, probe); err != nil {
+		slog.Error("review execution input failed", "run_id", runID, "delivery_id", delivery, "error", err)
+		return reply(500, "review input could not be encoded")
+	} else if ok {
+		return start(raw)
+	}
 	var settings *reviewsettings.Snapshot
 	if h.Settings != nil {
 		document, loadErr := h.Settings.Load(ctx)
@@ -145,25 +171,13 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	if err != nil {
 		return reply(500, "review input could not be created")
 	}
-	raw, err := json.Marshal(input)
+	input.RunID = runID
+	raw, err := hosted.EncodeExecution(ctx, input, h.Store)
 	if err != nil {
+		slog.Error("review execution input failed", "run_id", input.RunID, "delivery_id", delivery, "error", err)
 		return reply(500, "review input could not be encoded")
 	}
-	// Delivery identity suppresses transport retries. Preparation independently
-	// claims the resolved head, including when different deliveries reach it.
-	id := sha256.Sum256([]byte(delivery))
-	name := fmt.Sprintf("github-%x", id[:])
-	_, err = h.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(h.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
-	var exists *types.ExecutionAlreadyExists
-	if errors.As(err, &exists) {
-		return reply(200, "delivery already accepted")
-	}
-	if err != nil {
-		slog.ErrorContext(ctx, "GitHub-triggered workflow could not be started", "delivery", delivery, "code", safeErrorCode(err))
-		return reply(503, "workflow could not be started; redeliver from GitHub")
-	}
-	slog.InfoContext(ctx, "GitHub-triggered review accepted", "delivery", delivery, "run_id", input.RunID)
-	return reply(202, "review trigger accepted")
+	return start(raw)
 }
 
 func safeErrorCode(err error) string {

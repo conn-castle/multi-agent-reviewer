@@ -2,29 +2,42 @@ package normalize
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-// CodexNormalizer invokes native `codex exec` with structured output.
+// CodexNormalizer uses Agent Layer dispatch for the configured Codex normalizer.
 type CodexNormalizer struct {
 	reviewer.Config
 }
 
-func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
-	const provider = reviewer.Codex
+func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedErr error) {
 	if err := validateNormalizeRequest(req); err != nil {
 		return err
 	}
-	binary, err := n.ResolveBinary(provider, "codex", "/opt/providers/codex/codex")
+	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	defer cancel()
+	validate, err := operationValidator(req)
 	if err != nil {
 		return err
 	}
-	home, auth, work, checkAuth, err := n.InvocationRuntime(provider)
+	binary, err := n.ResolveBinary(reviewer.Codex, "al", "/usr/local/bin/al")
+	if err != nil {
+		return err
+	}
+	home, auth, work, checkAuth, err := n.IsolatedInvocationRuntime(reviewer.Codex)
+	if err != nil {
+		return err
+	}
+	defer func() { returnedErr = reviewer.CombineRunAuthCheck(returnedErr, checkAuth()) }()
+	work, err = filepath.EvalSymlinks(work)
 	if err != nil {
 		return err
 	}
@@ -32,44 +45,111 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) error {
 	if err != nil {
 		return err
 	}
-	lastMessage := filepath.Join(work, "last-message")
-	args := []string{
-		"exec",
-		"-c", "approval_policy=never",
-		"-c", "sandbox_mode=danger-full-access",
-		"--ignore-user-config",
-		"--ephemeral",
-		"--json",
-		"--skip-git-repo-check",
-		"--output-schema", req.SchemaPath,
-		"--output-last-message", lastMessage,
-		"-c", "model_reasoning_effort=" + reviewer.QuoteTOML(req.Reasoning),
-		"--model", req.Model,
-		"-",
-	}
-	spec := reviewer.ProcessSpec{
-		Path:  binary,
-		Args:  args,
-		Dir:   work,
-		Stdin: prompt,
+	statePath := filepath.Join(work, "findings.json")
+	spec := reviewer.ProcessSpec{Path: binary, Dir: work, Credential: n.Credential,
 		ExtraEnv: []reviewer.EnvAssignment{
-			{Name: "HOME", Value: home},
-			{Name: "CODEX_HOME", Value: auth},
+			{Name: "HOME", Value: home}, {Name: "CODEX_HOME", Value: auth},
 			{Name: "CODEX_DISABLE_AUTO_UPDATE", Value: "1"},
-		},
-		Credential: n.Credential,
+			{Name: "AL_VERSION", Value: "0.20.0"}, {Name: "AL_NO_NETWORK", Value: "1"},
+			{Name: "MAR_FINDINGS_SOURCE", Value: req.InputPath}, {Name: "MAR_FINDINGS_STATE", Value: statePath},
+		}}
+	if err := prepareDispatchProject(ctx, spec); err != nil {
+		return err
 	}
-	result, runErr := n.runner().Run(ctx, spec)
-	if err := reviewer.ClassifyNativeFailure(provider, "exec-normalize", result, runErr); err != nil {
-		result.Zero()
-		return reviewer.CombineRunAuthCheck(err, checkAuth())
+	sequence := n.Config.NewProcessSequence()
+	defer func() { returnedErr = sequence.Finish(returnedErr) }()
+	dispatch := &dispatchConversation{spec: spec, sequence: sequence}
+	defer func() { returnedErr = reviewer.WithSecondary(returnedErr, dispatch.close()) }()
+	var turns []TurnRecord
+	var validationErr error
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			return reviewer.WithSecondary(ctx.Err(), validationErr)
+		}
+		encoded, _ := json.Marshal(turns)
+		if len(encoded)+12*OutputLimitBytes+len(prompt)+8192 > CallLogLimitBytes {
+			return correctionExhausted(dispatch.handle, validationErr)
+		}
+		turn := TurnRecord{Number: attempt, Started: time.Now().UTC()}
+		if attempt > 1 {
+			prompt = correctionPrompt(validationErr)
+			if req.Operation == OpExtract {
+				prompt = []byte(strings.ReplaceAll(toolCorrectionInstruction, "{{validation_failure}}", reviewer.FailureMessage(validationErr)))
+			}
+			turn.Feedback = string(prompt)
+		}
+		observation, runErr := dispatch.turn(ctx, req, prompt, attempt)
+		if runErr != nil {
+			runErr = reviewer.WithSecondary(runErr, dispatch.close())
+		}
+		turn.SessionID, turn.InvocationID = dispatch.handle, dispatch.invocation
+		evidenceErr := dispatch.retainArtifacts()
+		runErr = reviewer.WithSecondary(runErr, evidenceErr)
+		if runErr == nil && observation.State != "completed" {
+			runErr = classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")
+		}
+		var raw InspectedRaw
+		var readErr error
+		if runErr == nil {
+			raw, readErr = dispatch.answer(observation)
+			if readErr == nil {
+				readErr = n.Config.CheckOutput(raw.Body)
+			}
+			if readErr == nil {
+				turn.Output, turn.OutputSHA256 = string(raw.Body), raw.SHA256
+			}
+			if reviewer.Classify(readErr) == reviewer.CredentialDetected {
+				turn.OutputSHA256 = raw.SHA256
+				_ = os.Remove(observation.ResultPath)
+				if req.Operation == OpExtract {
+					_ = os.Remove(statePath)
+				}
+			}
+		}
+		if req.Operation == OpExtract && runErr == nil && (readErr == nil || reviewer.Classify(readErr) == reviewer.InvalidOutput) {
+			zero(raw.Body)
+			raw, readErr = InspectRawFile(statePath)
+			if readErr == nil {
+				readErr = n.Config.CheckOutput(raw.Body)
+			}
+			if readErr == nil {
+				turn.Artifact, turn.ArtifactSHA256 = string(raw.Body), raw.SHA256
+				sequence.Snapshot("finding-artifact", raw.Body)
+			}
+			if reviewer.Classify(readErr) == reviewer.CredentialDetected {
+				turn.ArtifactSHA256 = raw.SHA256
+				_ = os.Remove(statePath)
+			}
+		}
+		err = runErr
+		validationErr = nil
+		if err == nil {
+			err = readErr
+			if err == nil {
+				err = validate(raw.Body)
+			}
+			if reviewer.Classify(err) == reviewer.InvalidOutput {
+				validationErr = err
+			}
+		}
+		if ctx.Err() != nil {
+			err = reviewer.WithSecondary(ctx.Err(), err)
+			validationErr = nil
+		}
+		turn.Completed, turn.Classification, turn.Failure = time.Now().UTC(), string(reviewer.Classify(err)), reviewer.FailureMessage(err)
+		turns = append(turns, turn)
+		if historyErr := retainTurns(req.OutputPath, turns); historyErr != nil {
+			zero(raw.Body)
+			return reviewer.WithSecondary(err, historyErr)
+		}
+		if err == nil {
+			return saveRawOutput(req.OutputPath, raw.Body)
+		}
+		zero(raw.Body)
+		if validationErr == nil {
+			return err
+		}
 	}
-	result.Zero()
-	return reviewer.CombineRunAuthCheck(copyRawOutput(lastMessage, req.OutputPath, n.Config.CheckOutput), checkAuth())
-}
-
-func (n CodexNormalizer) runner() reviewer.Runner {
-	return n.ProcessRunner()
 }
 
 func buildPrompt(req Request) ([]byte, error) {
@@ -81,11 +161,11 @@ func buildPrompt(req Request) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var b []byte
-	b = append(b, instruction...)
-	b = append(b, "\n\n"...)
-	b = append(b, input...)
-	return b, nil
+	defer zero(input)
+	if req.Operation == OpExtract {
+		return []byte(instruction), nil
+	}
+	return []byte(instruction + "\n\nInput file: " + reviewer.QuoteTOML(req.InputPath) + "\nOutput schema file: " + reviewer.QuoteTOML(req.SchemaPath)), nil
 }
 
 func readBoundedFile(path string, limit int, label string) ([]byte, error) {
@@ -110,38 +190,7 @@ func readBoundedFile(path string, limit int, label string) ([]byte, error) {
 	return body, nil
 }
 
-func copyRawOutput(src, dest string, checks ...func([]byte) error) error {
-	file, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return classified(reviewer.InvalidOutput, "output", "normalized output is missing")
-		}
-		return classified(reviewer.InvalidOutput, "output", "normalized output could not be read")
-	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		_ = file.Close()
-		return classified(reviewer.InvalidOutput, "output", "normalized output is not a regular file")
-	}
-	if info.Size() > OutputLimitBytes {
-		_ = file.Close()
-		_ = os.Remove(src)
-		return classified(reviewer.InvalidOutput, "output", "normalized output exceeds the size limit")
-	}
-	body := make([]byte, info.Size())
-	n, err := io.ReadFull(file, body)
-	_ = file.Close()
-	_ = os.Remove(src)
-	if err != nil || int64(n) != info.Size() {
-		zero(body)
-		return classified(reviewer.InvalidOutput, "output", "normalized output could not be read")
-	}
-	for _, check := range checks {
-		if err := check(body); err != nil {
-			zero(body)
-			return err
-		}
-	}
+func saveRawOutput(dest string, body []byte) error {
 	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		zero(body)
