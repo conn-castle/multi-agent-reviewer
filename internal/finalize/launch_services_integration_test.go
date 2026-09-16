@@ -330,7 +330,11 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if !first.Created || !second.Reused || pub.creates != 1 {
 		t.Fatalf("publication first=%+v second=%+v creates=%d", first, second, pub.creates)
 	}
-	if !strings.Contains(pub.body, "Antigravity · gemini-3.8-flash-low unavailable (launch_failed).") {
+	unavailable := "Antigravity · gemini-3.8-flash-low unavailable (launch_failed)."
+	if len(providers) > 4 {
+		unavailable = "Antigravity · gemini-3.8-flash-low · antigravity · low reasoning unavailable (launch_failed)."
+	}
+	if !strings.Contains(pub.body, unavailable) {
 		t.Fatalf("failed provider is not visible: %s", pub.body)
 	}
 	if !strings.Contains(pub.body, "Surviving connected finding.\n") {

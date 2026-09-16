@@ -9,6 +9,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -120,6 +121,11 @@ func withFailureDetail(out Outcome, err error) Outcome {
 	}
 	if message, ok := artifacts.ServiceMessage(err); ok {
 		out.Message = message
+		return out
+	}
+	var githubFailure *githubcli.RequestError
+	if errors.As(err, &githubFailure) {
+		out.Message = githubFailure.Error()
 		return out
 	}
 	out.Message = "stage failed"

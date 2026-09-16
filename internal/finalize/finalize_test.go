@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -153,6 +154,12 @@ func TestVerifiedProviderAvailabilityIsVisibleExactlyOnce(t *testing.T) {
 	if !strings.Contains(review.OverallMarkdown, line) {
 		t.Fatalf("verified failed provider omitted: %s", review.OverallMarkdown)
 	}
+	labeled := manifests.ProviderAttempt{Provider: reviewer.Claude, Model: "opus", ReviewerID: "reviewer-00000000-0000-4000-8000-000000000001", ReviewerLabel: "Opus comparison", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}
+	review.OverallMarkdown = "Summary."
+	appendVerifiedProviderAvailability(&review, []manifests.ProviderAttempt{labeled})
+	if !strings.Contains(review.OverallMarkdown, "Opus comparison") || strings.Contains(review.OverallMarkdown, labeled.ReviewerID) {
+		t.Fatalf("labeled availability=%s", review.OverallMarkdown)
+	}
 }
 
 func TestVerifiedProviderAvailabilityPreservesNearLimitUTF8Finding(t *testing.T) {
@@ -234,6 +241,58 @@ func TestFinalizeOmitsClassificationWhenAllProvidersFailed(t *testing.T) {
 	}
 	if _, ok := db.Attempts[fx.runID+"/grok/provider/"+grokID]; !ok {
 		t.Fatal("grok attempt was not recorded")
+	}
+}
+
+func TestFinalizePersistsReviewerKeysForRepeatedInstances(t *testing.T) {
+	fx := newFixture(t)
+	fx.run.SelectedProviders = []string{reviewer.Claude}
+	fx.run.SelectedReviewers = []string{"opus-low", "opus-medium"}
+	runRaw := fx.putJSON("run-manifest.json", fx.run)
+	size, sum := artifacts.HashBytes(runRaw)
+	ids := []string{"opus-low", "opus-medium"}
+	req := Request{
+		Bucket:      "mar-dev-bucket",
+		RunID:       fx.runID,
+		RunManifest: manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: size, SHA256: sum},
+	}
+	for i, id := range ids {
+		attemptID := fmt.Sprintf("claudeattempt00%d", i+1)
+		item := fx.provider
+		item.Provider = reviewer.Claude
+		item.ReviewerID = id
+		item.ProviderAttemptID = attemptID
+		item.Outcome = "failed"
+		item.Classification = string(reviewer.NativeFailed)
+		item.NativeOutput = nil
+		item.Input.RunManifestSizeBytes = size
+		item.Input.RunManifestSHA256 = sum
+		raw := fx.putJSON(manifests.ProviderAttemptPath(reviewer.Claude, attemptID), item)
+		asize, asum := artifacts.HashBytes(raw)
+		req.ProviderAttempts = append(req.ProviderAttempts, ProviderAttemptRef{
+			Provider:   reviewer.Claude,
+			ReviewerID: id,
+			Attempt:    manifests.ObjectIdentity{Path: manifests.ProviderAttemptPath(reviewer.Claude, attemptID), SizeBytes: asize, SHA256: asum},
+		})
+	}
+	db := NewMemoryDB()
+	result, err := Run(context.Background(), req, Deps{Store: fx.store, DB: db, Publisher: &FakePublisher{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Publication != nil || result.Outcome != "failed" {
+		t.Fatalf("result=%+v", result)
+	}
+	got := db.Runs[fx.runID]
+	if strings.Join(got.SelectedProviders, ",") != reviewer.Claude || strings.Join(got.SelectedReviewers, ",") != "opus-low,opus-medium" {
+		t.Fatalf("run=%+v", got)
+	}
+	for i, id := range ids {
+		attemptID := fmt.Sprintf("claudeattempt00%d", i+1)
+		row, ok := db.Attempts[fx.runID+"/claude/provider/"+attemptID]
+		if !ok || row.Scope != reviewer.Claude || row.ReviewerID != id {
+			t.Fatalf("attempt %s=%+v ok=%v", attemptID, row, ok)
+		}
 	}
 }
 

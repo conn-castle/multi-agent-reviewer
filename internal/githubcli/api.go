@@ -49,7 +49,7 @@ func (c Client) Get(ctx context.Context, path string) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	out, err := c.invoke(ctx, apiArgs("--include", path), nil)
+	out, err := c.read(ctx, "GET", path, apiArgs("--include", path))
 	if err != nil {
 		status := StatusFromError(err, out)
 		if status == 0 {
@@ -79,7 +79,7 @@ func (c Client) slurp(ctx context.Context, path string, options []string) (int, 
 	}
 	args := append([]string{}, options...)
 	args = append(args, "--include", "--paginate", "--slurp", path)
-	out, err := c.invoke(ctx, apiArgs(args...), nil)
+	out, err := c.read(ctx, "GET/paginate", path, apiArgs(args...))
 	if err != nil {
 		status := StatusFromError(err, out)
 		if status == 0 {

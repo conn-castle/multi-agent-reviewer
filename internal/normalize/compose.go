@@ -45,10 +45,14 @@ func (s ProviderSource) ReviewerKey() string {
 }
 func (s ProviderSource) DisplayName() string {
 	name := providerHeading(s.Provider) + " · " + s.Model
-	if s.ReviewerID == "" {
+	label := strings.TrimSpace(s.Label)
+	if label == "" {
+		label = s.ReviewerID
+	}
+	if label == "" {
 		return name
 	}
-	name += " · " + s.ReviewerID
+	name += " · " + escapeMarkdown(label)
 	if s.Reasoning != "" {
 		name += " · " + s.Reasoning + " reasoning"
 	}
@@ -56,6 +60,19 @@ func (s ProviderSource) DisplayName() string {
 		name += " · " + s.ReviewIntensity + " review"
 	}
 	return name
+}
+
+func escapeMarkdown(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for _, r := range s {
+		switch r {
+		case '\\', '`', '*', '_', '[', ']', '(', ')', '<', '>', '&':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // ComposeModelInput builds the labeled aggregate normalizer input. Native

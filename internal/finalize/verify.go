@@ -148,7 +148,15 @@ func appendVerifiedProviderAvailability(review *normalize.Review, providers []ma
 		if provider.Outcome == "success" && provider.NativeOutput != nil {
 			continue
 		}
-		line := fmt.Sprintf("%s · %s unavailable (%s).", providerHeading(provider.Provider), provider.Model, provider.Classification)
+		source := normalize.ProviderSource{
+			ReviewerID:      provider.ReviewerID,
+			Label:           provider.ReviewerLabel,
+			Reasoning:       provider.Reasoning,
+			ReviewIntensity: provider.ReviewIntensity,
+			Model:           provider.Model,
+			Provider:        provider.Provider,
+		}
+		line := fmt.Sprintf("%s unavailable (%s).", source.DisplayName(), provider.Classification)
 		if strings.Contains(review.OverallMarkdown, line) {
 			continue
 		}
@@ -161,13 +169,6 @@ func appendVerifiedProviderAvailability(review *normalize.Review, providers []ma
 	}
 	body := strings.TrimRight(review.OverallMarkdown, "\n")
 	review.OverallMarkdown = body + extra
-}
-
-func providerHeading(provider string) string {
-	if provider == "" {
-		return "Provider"
-	}
-	return strings.ToUpper(provider[:1]) + provider[1:]
 }
 
 func decodeRunManifest(raw []byte) (prepare.Manifest, error) {

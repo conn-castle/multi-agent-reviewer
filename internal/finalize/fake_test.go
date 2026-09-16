@@ -95,6 +95,21 @@ func sameMemoryRunIdentity(a, b postgres.RunRow) bool {
 			return false
 		}
 	}
+	aReviewers, bReviewers := a.SelectedReviewers, b.SelectedReviewers
+	if len(aReviewers) == 0 {
+		aReviewers = a.SelectedProviders
+	}
+	if len(bReviewers) == 0 {
+		bReviewers = b.SelectedProviders
+	}
+	if len(aReviewers) != len(bReviewers) {
+		return false
+	}
+	for i := range aReviewers {
+		if aReviewers[i] != bReviewers[i] {
+			return false
+		}
+	}
 	return true
 }
 

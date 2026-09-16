@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS review_runs (
         cardinality(selected_providers) >= 1
         AND selected_providers <@ ARRAY['codex', 'claude', 'antigravity', 'grok']::text[]
     ),
+    selected_reviewers TEXT[],
     prepared_at TIMESTAMPTZ NOT NULL,
     run_manifest_path TEXT NOT NULL CHECK (run_manifest_path = 'run-manifest.json'),
     run_manifest_size_bytes BIGINT NOT NULL CHECK (run_manifest_size_bytes > 0),
@@ -92,6 +93,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS review_runs_github_review_id_uidx
 CREATE TABLE IF NOT EXISTS stage_attempts (
     run_id TEXT NOT NULL REFERENCES review_runs (run_id),
     scope TEXT NOT NULL CHECK (scope <> ''),
+    reviewer_id TEXT,
     stage TEXT NOT NULL CHECK (stage IN ('provider', 'normalization')),
     attempt_id TEXT NOT NULL CHECK (attempt_id ~ '^[a-z0-9]{16}$'),
     outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failed')),
@@ -193,5 +195,48 @@ DO $$ BEGIN
                 'success', 'invalid_request', 'authentication_required', 'launch_failed',
                 'native_failed', 'usage_limit', 'invalid_output', 'credential_detected',
                 'timed_out', 'cancelled', 'artifact_transfer_failed'));
+    END IF;
+END $$;
+
+-- Persist reviewer instance identities on existing aggregate schemas without
+-- replacing tables or rewriting historical rows. migrate() holds the schema
+-- advisory lock and applies this transactionally. NULL selected_reviewers and
+-- reviewer_id mean the provider-named identity already stored on the row.
+DO $$ BEGIN
+    ALTER TABLE review_runs ADD COLUMN IF NOT EXISTS selected_reviewers TEXT[];
+    ALTER TABLE stage_attempts ADD COLUMN IF NOT EXISTS reviewer_id TEXT;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'review_runs'::regclass
+           AND conname = 'review_runs_selected_reviewers_check'
+    ) THEN
+        ALTER TABLE review_runs ADD CONSTRAINT review_runs_selected_reviewers_check CHECK (
+            selected_reviewers IS NULL OR (
+                cardinality(selected_reviewers) >= 1
+                AND selected_reviewers::text ~ '^\{[a-z][a-z0-9_-]{0,63}(,[a-z][a-z0-9_-]{0,63})*\}$'
+            )
+        );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'stage_attempts'::regclass
+           AND conname = 'stage_attempts_reviewer_id_check'
+    ) THEN
+        ALTER TABLE stage_attempts ADD CONSTRAINT stage_attempts_reviewer_id_check CHECK (
+            reviewer_id IS NULL
+            OR (
+                reviewer_id ~ '^[a-z][a-z0-9_-]{0,63}$'
+                AND reviewer_id <> 'synthesis'
+            )
+        );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'stage_attempts'::regclass
+           AND conname = 'stage_attempts_reviewer_id_stage_check'
+    ) THEN
+        ALTER TABLE stage_attempts ADD CONSTRAINT stage_attempts_reviewer_id_stage_check CHECK (
+            stage <> 'normalization' OR reviewer_id IS NULL
+        );
     END IF;
 END $$;

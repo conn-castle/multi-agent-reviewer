@@ -501,12 +501,16 @@ output remains an explicit recorded outcome.
 The initial schema has two tables:
 
 - `review_runs` stores immutable run identity, reviewed commits, selected
-  providers, the run-manifest identity, the run-scoped normalization outcome,
-  optional GitHub publication identity, and the finalized timestamp.
+  providers, the ordered reviewer roster (`selected_reviewers`), the
+  run-manifest identity, the run-scoped normalization outcome, optional GitHub
+  publication identity, and the finalized timestamp. Historical rows may omit
+  `selected_reviewers`; the provider list is then the roster.
 - `stage_attempts` append-only indexes every provider attempt plus the one
   aggregate normalization attempt, including its `scope` (the provider or
-  `aggregate`), outcome, S3 object identities, sizes, checksums, and safe
-  metadata. The primary key is `(run_id, stage, attempt_id)`.
+  `aggregate`), optional `reviewer_id` (the stable instance identity for a
+  provider attempt), outcome, S3 object identities, sizes, checksums, and safe
+  metadata. The primary key is `(run_id, stage, attempt_id)`. Historical
+  provider rows may omit `reviewer_id`; `scope` is then the instance identity.
 
 Complete artifact bodies remain only in S3. Separate `artifacts`, `findings`,
 and `publications` tables are deferred until a demonstrated query or one-to-many
