@@ -20,6 +20,39 @@ type observedEvidenceStore struct {
 	once     sync.Once
 }
 
+type retainedEvidenceStore struct {
+	artifacts.Store
+	objects map[string]string
+}
+
+func (s *retainedEvidenceStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, hash, _ string) error {
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	s.objects[key] = string(raw)
+	return nil
+}
+
+func TestMirrorRetainsAgentLayerNormalizationArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	names := []string{"000001-dispatch-prompt", "000002-dispatch-prompt.txt", "000003-dispatch-provider.stdout", "000004-dispatch-provider.stderr", "000005-dispatch-provider.events", "000006-dispatch-result.md", "000007-dispatch-worker.log", "000008-dispatch-dispatch.json", "000009-finding-artifact"}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("retained "+name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &retainedEvidenceStore{objects: map[string]string{}}
+	if err := MirrorEvidence(store, "bucket", "evidence", dir)(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if store.objects["evidence/"+name] != "retained "+name {
+			t.Fatalf("missing or changed normalization evidence: %s", name)
+		}
+	}
+}
+
 func (s *observedEvidenceStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
 	s.once.Do(func() { close(s.uploaded) })
 	return nil

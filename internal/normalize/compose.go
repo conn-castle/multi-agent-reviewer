@@ -46,7 +46,7 @@ func (s ProviderSource) ReviewerKey() string {
 func (s ProviderSource) DisplayName() string {
 	name := providerHeading(s.Provider) + " · " + s.Model
 	label := strings.TrimSpace(s.Label)
-	if label == "" || label == s.Provider {
+	if label == "" {
 		label = s.ReviewerID
 	}
 	if label == s.Provider {

@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -181,7 +182,7 @@ func TestDeliveryRedeliveryAndStartFailure(t *testing.T) {
 	if out.StatusCode != 200 || *f.calls[0].Name != *f.calls[1].Name {
 		t.Fatal("delivery identity was not reused")
 	}
-	if store.puts != 2 || len(store.objects) != 1 {
+	if store.puts != 1 || len(store.objects) != 1 {
 		t.Fatalf("redelivery leaked stored input puts=%d objects=%d", store.puts, len(store.objects))
 	}
 	var first, second hosted.ExecutionInput
@@ -198,6 +199,28 @@ func TestDeliveryRedeliveryAndStartFailure(t *testing.T) {
 	out, _ = h.Handle(context.Background(), req)
 	if out.StatusCode != 503 {
 		t.Fatal("start failure was hidden")
+	}
+}
+
+func TestRedeliveryStartsStoredRunAfterReviewersDisabled(t *testing.T) {
+	d := reviewsettings.Empty()
+	starter := &fakeStarter{}
+	h := testHandler(starter)
+	h.Store = &recordingStore{objects: map[string][]byte{}}
+	h.Settings = settingsStore{d, nil}
+	req := signedRequest("synchronize")
+	out, err := h.Handle(context.Background(), req)
+	if err != nil || out.StatusCode != 202 || len(starter.calls) != 1 {
+		t.Fatalf("first=%+v err=%v calls=%d", out, err, len(starter.calls))
+	}
+	for p, v := range d.Defaults.Reviewers {
+		v.Enabled = false
+		d.Defaults.Reviewers[p] = v
+	}
+	h.Settings = settingsStore{d, nil}
+	out, err = h.Handle(context.Background(), req)
+	if err != nil || out.StatusCode != 202 || out.Body == "all reviewers disabled for repository" || len(starter.calls) != 2 {
+		t.Fatalf("stored delivery was dropped after disable out=%+v err=%v calls=%d", out, err, len(starter.calls))
 	}
 }
 
@@ -238,7 +261,7 @@ func (s *recordingStore) GetVerified(_ context.Context, _, key string, dest io.W
 func (s *recordingStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
 	raw, ok := s.objects[key]
 	if !ok {
-		return 0, "", errors.New("missing")
+		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
 	}
 	if int64(len(raw)) > max {
 		return 0, "", errors.New("too large")

@@ -56,6 +56,8 @@ const updateSummary = () => {
   for (const row of form.querySelectorAll('[data-reviewer-id]')) {
     row.hidden = !!inherited;
     row.querySelector("fieldset").disabled = !!inherited;
+    const label = row.querySelector("[data-reviewer-label]");
+    label.setCustomValidity([...label.value].length > 100 ? "Use at most 100 characters for the reviewer label." : "");
   }
   document.getElementById("reviewer-add-controls").hidden = !!inherited;
   document.getElementById("reviews-paused").hidden = !!inherited || count !== 0;
@@ -119,6 +121,7 @@ function addReviewer(provider, values) {
     element.name = name === "order" ? "reviewer_order" : `${id}_${name}`;
     element.id = `${id}_${name}`;
     element.value = String(value);
+    if (name === "label") element.dataset.reviewerLabel = "";
     if (type === "checkbox") { element.value = "on"; element.checked = !!value; element.dataset.reviewerEnabled = ""; }
     if (type !== "hidden") {
       const label = document.createElement("label"); label.htmlFor = element.id; label.textContent = title; block.append(label);

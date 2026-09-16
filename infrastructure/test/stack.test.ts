@@ -444,7 +444,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
   template.resourceCountIs("AWS::ElasticLoadBalancing::LoadBalancer", 0);
 });
 
-test("webhook scales to zero and can only start the live workflow and read its signing secret", () => {
+test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
   template.resourceCountIs("AWS::Lambda::Function", 4);
   template.resourceCountIs("AWS::Lambda::Url", 2);
@@ -470,7 +470,6 @@ test("webhook scales to zero and can only start the live workflow and read its s
   expect(text).toContain("states:StartExecution");
   expect(text).toContain("webhook-secret");
   for (const forbidden of [
-    "s3:GetObject",
     "s3:DeleteObject",
     "ecs:",
     "secretsmanager:",
@@ -481,6 +480,19 @@ test("webhook scales to zero and can only start the live workflow and read its s
   }
   expect(text).toContain("s3:PutObject");
   expect(text).toContain("runs/*/execution-input.json");
+  const reads = webhookPolicies.flatMap(([, policy]) =>
+    policy.Properties.PolicyDocument.Statement.filter((statement: any) =>
+      actionsOf(statement).includes("s3:GetObject"),
+    ),
+  );
+  expect(reads).toHaveLength(1);
+  const resources = Array.isArray(reads[0].Resource)
+    ? reads[0].Resource
+    : [reads[0].Resource];
+  expect(resources).toHaveLength(1);
+  expect(JSON.stringify(resources[0])).toMatch(
+    /\/runs\/\*\/execution-input\.json"/,
+  );
   template.resourceCountIs("AWS::Lambda::Alias", 0);
 });
 

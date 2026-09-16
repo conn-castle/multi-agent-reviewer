@@ -660,7 +660,7 @@ export class ReviewerStack extends cdk.Stack {
     webhookSecret.grantRead(webhook);
     webhook.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["s3:PutObject"],
+        actions: ["s3:PutObject", "s3:GetObject"],
         resources: [bucket.arnForObjects("runs/*/execution-input.json")],
       }),
     );

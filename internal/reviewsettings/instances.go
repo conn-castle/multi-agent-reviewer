@@ -63,7 +63,7 @@ func (s Settings) ReviewerInstances() []Instance {
 // rows keep the provider identity; configured labels replace opaque IDs.
 func (item Instance) DisplayLabel() string {
 	label := strings.TrimSpace(item.Label)
-	if label != "" && label != item.Provider {
+	if label != "" {
 		return label
 	}
 	if item.ID != "" && item.ID != item.Provider {

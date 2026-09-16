@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 )
+
+const storedInputRetry = time.Second
 
 // EncodeExecution freezes the complete configuration in S3. ECS receives only
 // an immutable reference, not a growing settings document in its 8 KiB overrides.
@@ -30,25 +33,108 @@ func EncodeExecution(ctx context.Context, input ExecutionInput, store artifacts.
 		}
 		size, sum := artifacts.HashBytes(body)
 		err = store.PutImmutable(ctx, input.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
-		if errors.Is(err, artifacts.ErrAlreadyExists) {
-			var buf bytes.Buffer
-			size, sum, err = store.GetExact(ctx, input.Bucket, key, &buf, artifacts.MaxManifestBytes)
+		if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+			stored, ident, err := readStoredExecution(ctx, store, input.Bucket, key)
 			if err != nil {
 				return nil, err
 			}
-			var stored ExecutionInput
-			if json.Unmarshal(buf.Bytes(), &stored) != nil || stored.RunID != input.RunID {
-				return nil, fmt.Errorf("existing execution input is invalid")
+			if err := sameStoredOrigin(stored, input); err != nil {
+				return nil, err
 			}
-			input = stored
-		} else if err != nil {
+			return compactExecution(stored, ident)
+		}
+		if err != nil {
 			return nil, err
 		}
-		input.StoredInput = &manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: size, SHA256: sum}
-		input.Settings = nil
-	} else if input.Settings != nil && input.Settings.Settings.Instances != nil {
+		return compactExecution(input, manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: size, SHA256: sum})
+	}
+	if input.Settings != nil && input.Settings.Settings.Instances != nil {
 		return nil, fmt.Errorf("reviewer-list execution requires immutable input storage")
 	}
+	raw, err := json.Marshal(input)
+	if len(raw)+6*len(input.Providers)+100 > 256<<10 {
+		return nil, fmt.Errorf("reviewer schedule exceeds the Step Functions input payload quota; no reviewers were started")
+	}
+	return raw, err
+}
+
+// ReuseStoredExecution returns the compact workflow payload for an already
+// stored delivery input. ok is false when the object is absent.
+func ReuseStoredExecution(ctx context.Context, store artifacts.Store, want ExecutionInput) ([]byte, bool, error) {
+	if store == nil {
+		return nil, false, nil
+	}
+	key, err := artifacts.RunKey(want.RunID, cloudstage.StoredInputPath)
+	if err != nil {
+		return nil, false, err
+	}
+	var buf bytes.Buffer
+	size, sum, err := store.GetExact(ctx, want.Bucket, key, &buf, artifacts.MaxManifestBytes)
+	if artifacts.IsNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var stored ExecutionInput
+	if manifests.DecodeJSON(buf.Bytes(), &stored) != nil {
+		return nil, false, fmt.Errorf("existing execution input is invalid")
+	}
+	if err := sameStoredOrigin(stored, want); err != nil {
+		return nil, false, err
+	}
+	raw, err := compactExecution(stored, manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: size, SHA256: sum})
+	return raw, true, err
+}
+
+func readStoredExecution(ctx context.Context, store artifacts.Store, bucket, key string) (ExecutionInput, manifests.ObjectIdentity, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, storedInputRetry)
+		defer cancel()
+	}
+	delay := 20 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return ExecutionInput{}, manifests.ObjectIdentity{}, err
+		}
+		var buf bytes.Buffer
+		size, sum, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
+		if err == nil {
+			var stored ExecutionInput
+			if manifests.DecodeJSON(buf.Bytes(), &stored) != nil {
+				return ExecutionInput{}, manifests.ObjectIdentity{}, fmt.Errorf("existing execution input is invalid")
+			}
+			return stored, manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: size, SHA256: sum}, nil
+		}
+		if !artifacts.IsNotFound(err) {
+			return ExecutionInput{}, manifests.ObjectIdentity{}, err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ExecutionInput{}, manifests.ObjectIdentity{}, ctx.Err()
+		case <-timer.C:
+		}
+		if delay < 200*time.Millisecond {
+			delay *= 2
+		}
+	}
+}
+
+func sameStoredOrigin(stored, want ExecutionInput) error {
+	if stored.StoredInput != nil || stored.RunID != want.RunID || stored.Repository != want.Repository || stored.PullNumber != want.PullNumber || stored.Bucket != want.Bucket || stored.Automatic != want.Automatic {
+		return fmt.Errorf("existing execution input is invalid")
+	}
+	return nil
+}
+
+func compactExecution(input ExecutionInput, ident manifests.ObjectIdentity) ([]byte, error) {
+	if ident.Path != "" {
+		input.StoredInput = &ident
+	}
+	input.Settings = nil
 	raw, err := json.Marshal(input)
 	if len(raw)+6*len(input.Providers)+100 > 256<<10 {
 		return nil, fmt.Errorf("reviewer schedule exceeds the Step Functions input payload quota; no reviewers were started")

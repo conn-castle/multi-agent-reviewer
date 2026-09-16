@@ -63,6 +63,9 @@ func TestValidateInstancesCountsUnicodeCharacters(t *testing.T) {
 }
 
 func TestDisplayLabelPrefersConfiguredNameOverProviderID(t *testing.T) {
+	if (Instance{ID: "reviewer-00000000-0000-4000-8000-000000000001", Label: "claude", Provider: "claude"}).DisplayLabel() != "claude" {
+		t.Fatal("default UI label became an opaque instance ID")
+	}
 	if (Instance{ID: "claude", Label: "claude", Provider: "claude"}).DisplayLabel() != "claude" {
 		t.Fatal("legacy provider row changed identity")
 	}

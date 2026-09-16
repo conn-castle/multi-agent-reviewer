@@ -56,6 +56,10 @@ func TestComposeModelInputRejectsOversizedDiff(t *testing.T) {
 }
 
 func TestDisplayNameUsesConfiguredLabelAndEscapesMarkdown(t *testing.T) {
+	defaultLabel := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "reviewer-00000000-0000-4000-8000-000000000001", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
+	if defaultLabel != "Claude · opus · high reasoning · medium review" {
+		t.Fatalf("default UI label exposed opaque ID: %s", defaultLabel)
+	}
 	htmlLabel := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "opus-high", Label: "<b>high</b> &amp;"}.DisplayName()
 	if !strings.Contains(htmlLabel, `\<b\>high\</b\> \&amp;`) {
 		t.Fatalf("label can be interpreted as HTML or an entity: %s", htmlLabel)

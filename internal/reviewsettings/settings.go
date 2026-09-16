@@ -146,7 +146,7 @@ func (s Settings) Validate() error {
 		return err
 	}
 	if s.Instances != nil {
-		if len(s.Reviewers) != 0 {
+		if s.Reviewers != nil {
 			return errors.New("choose reviewer_instances, not both reviewer formats")
 		}
 		if err := ValidateInstances(s.Instances); err != nil {

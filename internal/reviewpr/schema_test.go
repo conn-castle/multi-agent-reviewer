@@ -83,6 +83,23 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err := validateJSON(runSchema, bothRaw); err == nil {
 		t.Fatal("legacy and instance settings formats were both accepted")
 	}
+	// Presence of an empty legacy object still specifies both formats. The
+	// runtime validator and external schema must agree on that boundary.
+	inner["reviewers"] = map[string]any{}
+	bothRaw, err = json.Marshal(both)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateJSON(runSchema, bothRaw); err == nil {
+		t.Fatal("schema accepted both formats with an empty legacy map")
+	}
+	var decoded prepare.Manifest
+	if err := json.Unmarshal(bothRaw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := decoded.Settings.Validate(); err == nil {
+		t.Fatal("runtime accepted both formats with an empty legacy map")
+	}
 
 	for _, badPath := range []string{"..", ".", "../secret", "a/../b", "a/./b", "dir/.."} {
 		var runObj map[string]any

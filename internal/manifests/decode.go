@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
@@ -90,7 +91,7 @@ func validateProviderAttempt(m ProviderAttempt) error {
 	if m.ReviewerID != "" && !reviewsettings.ValidInstanceID(m.ReviewerID) {
 		return fmt.Errorf("reviewer instance identity is invalid")
 	}
-	if len(m.ReviewerLabel) > 100 || strings.ContainsAny(m.ReviewerLabel, "\r\n") {
+	if utf8.RuneCountInString(m.ReviewerLabel) > 100 || strings.ContainsAny(m.ReviewerLabel, "\r\n") {
 		return fmt.Errorf("reviewer instance label is invalid")
 	}
 	if m.ReviewIntensity != "" && (m.Provider != reviewer.Claude || (m.ReviewIntensity != "low" && m.ReviewIntensity != "medium" && m.ReviewIntensity != "high")) {

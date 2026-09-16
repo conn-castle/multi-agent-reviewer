@@ -812,6 +812,10 @@ func initGit(t *testing.T, dir string) string {
 			"PATH=" + os.Getenv("PATH"),
 			"GIT_CONFIG_NOSYSTEM=1",
 			"GIT_CONFIG_GLOBAL=/dev/null",
+			// This fixture is archived immediately after commit returns.
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=maintenance.auto",
+			"GIT_CONFIG_VALUE_0=false",
 			"GIT_TERMINAL_PROMPT=0",
 			"GIT_AUTHOR_NAME=Test",
 			"GIT_AUTHOR_EMAIL=test@example.test",
