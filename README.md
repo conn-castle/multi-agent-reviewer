@@ -10,7 +10,7 @@ reviews into one workflow so developers get multiple perspectives without
 paying for a separate subscription to another review service.
 
 The current increment prepares one real GitHub pull request into an immutable,
-checksummed S3 snapshot, runs the four native reviewers against identical
+checksummed S3 snapshot, runs configured native reviewer instances against identical
 verified copies of that input, then synthesizes one Codex normalization over
 every committed provider outcome and publishes at most one GitHub review. That
 loop still runs locally through `review-pr`. The same prepare, review,

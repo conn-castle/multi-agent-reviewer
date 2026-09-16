@@ -29,6 +29,7 @@ type Starter interface {
 }
 
 type Handler struct {
+	Store           artifacts.Store
 	Settings        reviewsettings.Store
 	Secret          func(context.Context) ([]byte, error)
 	SFN             Starter
@@ -145,8 +146,9 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	if err != nil {
 		return reply(500, "review input could not be created")
 	}
-	raw, err := json.Marshal(input)
+	raw, err := hosted.EncodeExecution(ctx, input, h.Store)
 	if err != nil {
+		slog.Error("review execution input failed", "run_id", input.RunID, "delivery_id", delivery, "error", err)
 		return reply(500, "review input could not be encoded")
 	}
 	// Delivery identity suppresses transport retries. Preparation independently

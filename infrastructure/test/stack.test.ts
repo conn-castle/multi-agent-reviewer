@@ -470,7 +470,8 @@ test("webhook scales to zero and can only start the live workflow and read its s
   expect(text).toContain("states:StartExecution");
   expect(text).toContain("webhook-secret");
   for (const forbidden of [
-    "s3:",
+    "s3:GetObject",
+    "s3:DeleteObject",
     "ecs:",
     "secretsmanager:",
     "elasticfilesystem:",
@@ -478,6 +479,8 @@ test("webhook scales to zero and can only start the live workflow and read its s
   ]) {
     expect(text).not.toContain(forbidden);
   }
+  expect(text).toContain("s3:PutObject");
+  expect(text).toContain("runs/*/execution-input.json");
   template.resourceCountIs("AWS::Lambda::Alias", 0);
 });
 
@@ -1240,10 +1243,11 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     }
     if (id.startsWith("PrepareTask")) {
       expect(reads).not.toContain("review-heads/*");
-      expect(reads).not.toContain("runs/");
+      expect(reads).toContain("runs/*/execution-input.json");
+      expect(reads).not.toContain("run-manifest.json");
     }
     if (id.startsWith("FixturePrepareTask")) {
-      expect(reads).toBe("");
+      expect(reads).toContain("runs/*/execution-input.json");
     }
   }
 });
@@ -1324,7 +1328,7 @@ test("provider auth mounts one provider-specific shared EFS directory", () => {
   expect(mounts).toBeGreaterThan(0);
 });
 
-test("Step Functions Standard Map has concurrency 4 and no copied provider branches", () => {
+test("Step Functions Standard Map has bounded concurrency 40 and no copied provider branches", () => {
   const template = synth();
   template.resourceCountIs("AWS::StepFunctions::StateMachine", 6);
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
@@ -1341,7 +1345,7 @@ test("Step Functions Standard Map has concurrency 4 and no copied provider branc
     walkStates(parsed, (_name, state) => {
       if (state.Type === "Map") {
         maps += 1;
-        expect(state.MaxConcurrency).toBe(4);
+        expect(state.MaxConcurrency).toBe(40);
       }
     });
     expect(maps).toBe(1);
@@ -1572,7 +1576,12 @@ test("workflow controls fixture mode and leaves deadline headroom", () => {
       expect(request).toBeDefined();
       if (name.includes("Prepare")) {
         expect(request).toContain('"run_id": $states.input.run_id');
-        expect(request).toContain('"providers": $states.input.providers');
+        expect(request).toContain(
+          '"providers": $exists($states.input.stored_input) ? null : $states.input.providers',
+        );
+        expect(request).toContain(
+          '"stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null',
+        );
         expect(request).toContain(
           '"settings": $exists($states.input.settings) ? $states.input.settings : null',
         );

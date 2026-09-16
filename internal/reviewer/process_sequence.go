@@ -1,0 +1,92 @@
+package reviewer
+
+import (
+	"bytes"
+	"context"
+	"io"
+)
+
+// ProcessSequence retains one immutable evidence index across related native
+// processes. Call Finish after validation, before the invocation runtime closes.
+type ProcessSequence struct {
+	runner  Runner
+	capture *evidenceCapture
+	overall ProcessResult
+	number  int
+}
+
+func (c Config) NewProcessSequence() *ProcessSequence {
+	return &ProcessSequence{runner: c.ProcessRunner(), capture: startEvidence(c.Evidence)}
+}
+
+func (s *ProcessSequence) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+	s.number++
+	if s.capture != nil {
+		s.capture.mu.Lock()
+		s.capture.invocation = s.number
+		s.capture.mu.Unlock()
+	}
+	spec.capture = s.capture
+	result, err := s.runner.Run(ctx, spec)
+	if s.number == 1 {
+		s.overall.StartedAt = result.StartedAt
+	}
+	s.overall.ExitedAt, s.overall.ExitCode, s.overall.Signal = result.ExitedAt, result.ExitCode, result.Signal
+	return result, err
+}
+
+func (s *ProcessSequence) Record(result ProcessResult, session string, err error) {
+	if s.capture == nil {
+		return
+	}
+	inv := EvidenceInvocation{Number: s.number, ConversationID: session, Outcome: string(Classify(err)), ExitCode: result.ExitCode, Signal: result.Signal, Failure: FailureMessage(err)}
+	if !result.StartedAt.IsZero() && !result.ExitedAt.IsZero() {
+		start, end := result.StartedAt.UTC(), result.ExitedAt.UTC()
+		elapsed := end.Sub(start).Milliseconds()
+		inv.Started, inv.Finished, inv.ElapsedMS = &start, &end, &elapsed
+	}
+	s.capture.mu.Lock()
+	s.capture.index.Invocations = append(s.capture.index.Invocations, inv)
+	s.capture.mu.Unlock()
+}
+
+func (s *ProcessSequence) Finish(err error) error {
+	evidenceErr := s.capture.finish(s.overall, err)
+	return WithSecondary(err, evidenceErr)
+}
+
+// Snapshot captures one complete, possibly replaced artifact after a process
+// exits. It is not an append-only file follower. Redaction/chunking and errors
+// use the same evidence pipeline as native streams.
+func (s *ProcessSequence) Snapshot(name string, body []byte) {
+	_ = s.SnapshotReader(name, bytes.NewReader(body))
+}
+
+// SnapshotReader keeps one redaction stream for the entire artifact, including
+// credentials or PEM markers split across reader boundaries.
+func (s *ProcessSequence) SnapshotReader(name string, source io.Reader) error {
+	if s.capture == nil {
+		return nil
+	}
+	s.capture.mu.Lock()
+	writer := s.capture.stream(name)
+	s.capture.mu.Unlock()
+	_, err := io.Copy(writer, source)
+	return err
+}
+
+// FollowOptionalFiles streams detached-child artifacts that may not exist if
+// launch fails. The caller must check required artifacts using launch evidence.
+func (s *ProcessSequence) FollowOptionalFiles(paths []string) func() {
+	return s.capture.followFilesPolicy(paths, true)
+}
+
+// EvidenceGap records a caller-detected gap using an authored, secret-safe message.
+func (s *ProcessSequence) EvidenceGap(message string) {
+	if s.capture == nil {
+		return
+	}
+	s.capture.mu.Lock()
+	defer s.capture.mu.Unlock()
+	s.capture.gap(message)
+}

@@ -272,7 +272,11 @@ login simultaneously for the same provider.
 
 In the signed-in workspace, choose **Configure reviews**. Installation defaults
 apply to every authorized repository. Select a repository to view its effective
-settings. Each reviewer row controls enablement, native model ID, and reasoning
+settings. Add, duplicate, remove, or reorder reviewer entries. Multiple entries
+may use the same provider, model, and reasoning; each runs independently with a
+stable reviewer ID and editable label. There is no fixed reviewer-count limit.
+Actual configuration storage and workflow payload quotas are checked explicitly;
+hosted fan-out runs at most 40 entries concurrently. Each reviewer row controls enablement, native model ID, and reasoning
 effort. **Final review · Codex** separately controls the model and reasoning used to
 combine findings; disabling the Codex reviewer does not disable synthesis.
 
@@ -283,7 +287,7 @@ settings or repository overrides. Existing saved reasoning is preserved; older
 settings without a review intensity use medium, independent of reasoning.
 
 **Rollback compatibility:** deploy all readers that support `review_intensity`
-before saving this field. Older releases strictly reject the new field in both
+and `reviewer_instances` before saving these fields. Older releases strictly reject new fields in both
 stored settings and retained run snapshots. Once it has been saved, do not roll
 back to those readers without a schema-compatible rollback plan; prefer a forward
 fix. Removing the field only from live settings does not make newer immutable
@@ -298,9 +302,12 @@ Suggestions are not an exhaustive catalog. Other Antigravity models retain
 their independent effort field. The native adapter still sends the matching
 `--model` and `--effort` flags.
 
-Repository rows use installation defaults until **Use installation defaults** is
-unchecked. An override replaces the whole row. Checking inheritance again removes
-that override, including any pinned model choice. Overrides follow GitHub's numeric
+Repositories use the installation reviewer list until **Use the installation
+reviewer list** is unchecked. A customization replaces the entire list; synthesis
+and automatic follow-ups inherit independently. Checking list inheritance again
+removes the customized list, including pinned model choices. Existing legacy
+per-provider overrides are preserved as explicit lists when installation defaults
+are converted. Overrides follow GitHub's numeric
 repository ID across renames, not another repository later created with its name.
 Only repositories currently accessible to the installed App can be edited. Stored
 overrides for repositories the App can no longer access remain until an
@@ -315,7 +322,9 @@ defaults. Disabling all reviewers prevents new workflows for that repository.
 Settings are one versioned record in the existing management DynamoDB table, without
 secrets or an expiry. Concurrent saves fail with a reload instruction instead of
 overwriting another administrator's changes. Each admitted review snapshots its
-effective settings into the workflow and immutable S3 run manifest. Later edits do
+effective settings into an immutable S3 execution descriptor and run manifest.
+The workflow carries the compact reviewer schedule and descriptor checksum; ECS
+receives a verified reference rather than the full configuration. Later edits do
 not change running reviews. The operator `hosted-start` command uses the same stored
 settings; `--providers` may narrow but cannot re-enable disabled reviewers.
 `hosted-start` resolves the repository's numeric identity through operator `gh`
@@ -324,12 +333,13 @@ development commands and credential-free `mar verify` fixtures keep their defaul
 
 Automatic reviews allow one initial review and two follow-ups by default. Set
 the follow-up limit to zero to allow only the initial automatic review. Admitted
-attempts consume the allowance even when they fail. Each provider reviews from
+attempts consume the allowance even when they fail. Each reviewer instance reviews from
 its own last successful head when that history and its settings still apply;
 otherwise it performs a full review. Explicit `hosted-start` requests bypass the
 limit and automatic same-head deduplication without consuming or resetting the
 allowance. Saving settings does not rerun a commit; raising the limit permits
-later automatic triggers. Draft behavior, timeouts and no cancellation on newer
+later automatic triggers. Exhaustion is silent: MAR creates no check, comment, or
+reaction for that trigger. Admitted failures remain explicit. Draft behavior, timeouts and no cancellation on newer
 commits remain unchanged.
 
 <a id="connect-codex-in-the-browser"></a>

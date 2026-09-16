@@ -27,6 +27,9 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	if err != nil {
 		return uncommittedNormalize(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
+	if err := req.hydrate(ctx, store); err != nil {
+		return uncommittedNormalize(req, host, reviewer.InvalidRequest, "stored normalization input could not be verified: "+err.Error())
+	}
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, normalize.DefaultTimeout)
 	defer cancel()
@@ -39,7 +42,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	defer finishStageTrace(&outcome, &retErr, trace)
 	selected := make([]stage.ProviderAttemptIdentity, 0, len(req.Providers))
 	for _, item := range req.Providers {
-		selected = append(selected, stage.ProviderAttemptIdentity{Provider: item.Provider, AttemptID: item.ProviderAttemptID})
+		selected = append(selected, stage.ProviderAttemptIdentity{Provider: item.Provider, AttemptID: item.ProviderAttemptID, ReviewerID: item.ReviewerID})
 	}
 	phase := telemetry.Start(ctx, "download_provider_results")
 	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, selected)

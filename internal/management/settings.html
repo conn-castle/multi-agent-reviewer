@@ -14,7 +14,7 @@
       </div>
       <small id="scope-switch-help" class="muted" hidden>Choosing a different scope opens its saved settings.</small>
     </form>
-    <p class="muted">{{if .Settings.Repository.ID}}Changes here affect <strong>{{.Settings.Repository.Name}}</strong> only. Uncheck “Use installation defaults” on a row to customize it. Inherited rows follow future default changes.{{else}}Set the starting configuration for every repository. Repository overrides stay unchanged.{{end}}</p>
+    <p class="muted">{{if .Settings.Repository.ID}}Changes here affect <strong>{{.Settings.Repository.Name}}</strong> only. Inherit the installation reviewer list or customize the whole list for this repository.{{else}}Set the starting configuration for every repository. Repository overrides stay unchanged.{{end}}</p>
     {{if .Settings.RepositoryError}}<p class="settings-notice warning" role="status">{{.Settings.RepositoryError}}</p>{{end}}
     {{if .Settings.ListIncomplete}}<p class="settings-notice warning" role="status">The GitHub repository list is incomplete. Reload this page to retry. Repository overrides that are not listed yet cannot be edited or removed until the full list loads.</p>{{end}}
   </section>
@@ -41,7 +41,9 @@
 
   <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if .Settings.Error}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <datalist id="claude-review-intensities"><option value="low"><option value="medium"><option value="high"></datalist>
     <input type="hidden" name="revision" value="{{.Settings.Revision}}">
+    <input type="hidden" name="reviewer_list_version" value="1">
     <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
     <section class="card" aria-labelledby="followups_heading">
       <h2 id="followups_heading">Automatic follow-up reviews</h2>
@@ -52,28 +54,32 @@
         <label for="automatic_followups">Maximum automatic follow-ups per pull request</label>
         <input type="number" id="automatic_followups" name="automatic_followups" min="0" step="1" required value="{{.Settings.Followups}}" data-default="{{.Settings.DefaultFollowups}}">
       </fieldset>
-      <p class="muted">After the allowance is used, request another review explicitly with <code>reviewer hosted-start --repo owner/name --pr number</code>. Increasing this limit permits more follow-ups on later automatic triggers.</p>
+      <p class="muted">After the allowance is used, MAR does not post a new result or notification. Increasing this limit permits more follow-ups on later automatic triggers.</p>
     </section>
-    <div class="settings-section-heading"><h2>Reviewers</h2><span id="reviewer-summary" class="badge" role="status">{{.Settings.EnabledCount}} of 4 enabled</span></div>
+    <div class="settings-section-heading"><h2>Reviewers</h2><span id="reviewer-summary" class="badge" role="status">{{.Settings.EnabledCount}} enabled</span></div>
+    {{if .Settings.Repository.ID}}<label class="checkbox-label"><input type="checkbox" id="reviewers_inherit" name="reviewers_inherit" {{if .Settings.ReviewersInherited}}checked{{end}}> Use the installation reviewer list</label>{{end}}
+    <div class="actions" id="reviewer-add-controls"><label for="new-reviewer-provider">Add reviewer</label><select id="new-reviewer-provider">{{range .Settings.ProviderDefaults}}<option value="{{.Provider}}" data-model="{{.Model}}" data-reasoning="{{.Reasoning}}">{{.Provider}}</option>{{end}}</select><button type="button" id="add-reviewer">Add reviewer</button></div>
     <p class="muted">Enabled reviewers work independently. Connect each enabled provider, plus Codex to combine their findings.</p>
     <div id="reviews-paused" class="settings-notice warning" role="status" {{if .Settings.EnabledCount}}hidden{{end}}>No reviewers are enabled. {{if .Settings.Repository.ID}}Saving prevents new reviews for this repository.{{else}}Saving prevents new reviews where all reviewer rows inherit these defaults. Repository overrides may still enable reviewers.{{end}} Reviews already running are not canceled.</div>
     {{range .Settings.Rows}}
     {{if .Synthesis}}<div class="settings-section-heading synthesis-heading"><h2>Combine the findings</h2><span class="badge">Uses Codex</span></div><p class="muted">Normalizes native findings, selects the best original comment for duplicates, and publishes an advisory COMMENT review. Humans own the merge decision. Original wording and reviewer attribution are preserved. This model choice is independent of the Codex reviewer above.</p>{{end}}
-    <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading">
+    <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading" {{if not .Synthesis}}data-reviewer-id="{{.ID}}" data-provider="{{.Provider}}"{{else}}id="synthesis-section"{{end}}>
       <div class="reviewer-heading"><h3 id="{{.ID}}_heading">{{.Name}}</h3>{{if $.Settings.Repository.ID}}<span class="badge inheritance-badge" id="{{.ID}}_source">{{if .Inherited}}Installation default{{else}}Repository override{{end}}</span>{{end}}</div>
-      {{if eq .ID "claude"}}<p class="muted">Claude defaults to high reasoning effort and medium review intensity. Reasoning effort controls model reasoning; review intensity controls the native /review level. These controls are independent. Previously saved reasoning selections are preserved.</p>{{end}}
-      {{if $.Settings.Repository.ID}}
+      {{if eq .Provider "claude"}}<p class="muted">Claude defaults to high reasoning effort and medium review intensity. Reasoning effort controls model reasoning; review intensity controls the native /review level. These controls are independent. Previously saved reasoning selections are preserved.</p>{{end}}
+      {{if and $.Settings.Repository.ID .Synthesis}}
       <label class="checkbox-label inheritance-control"><input type="checkbox" name="{{.ID}}_inherit" data-inherit="{{.ID}}_fields" data-source="{{.ID}}_source" {{if .Inherited}}checked{{end}}> Use installation defaults</label>
       {{end}}
       <fieldset id="{{.ID}}_fields" {{if .Error}}aria-describedby="{{.ID}}_error"{{end}}>
         <legend class="sr-only">{{.Name}} configuration</legend>
+        {{if not .Synthesis}}<input type="hidden" name="reviewer_order" value="{{.ID}}"><input type="hidden" name="{{.ID}}_provider" value="{{.Provider}}"><label for="{{.ID}}_label">Label</label><input id="{{.ID}}_label" name="{{.ID}}_label" value="{{.Label}}" maxlength="100" required><p class="muted">Reviewer ID: <code>{{.ID}}</code>. Each entry runs independently, even with identical settings.</p>{{end}}
         {{if not .Synthesis}}<label class="checkbox-label enabled-control"><input type="checkbox" name="{{.ID}}_enabled" data-reviewer-enabled data-default="{{.DefaultEnabled}}" {{if .Enabled}}checked{{end}}> Reviewer enabled</label>{{end}}
         <div class="model-fields">
-          <div><label for="{{.ID}}_model">{{if eq .ID "antigravity"}}Model variant{{else}}Model{{end}}</label><input id="{{.ID}}_model" name="{{.ID}}_model" value="{{.ModelDisplay}}" data-default="{{.DefaultModelDisplay}}" maxlength="140" required spellcheck="false" autocomplete="off" {{if eq .ID "antigravity"}}list="antigravity-model-suggestions" aria-describedby="antigravity_model_help{{if eq .InvalidField "model"}} antigravity_error{{end}}"{{else}}{{if eq .InvalidField "model"}}aria-describedby="{{.ID}}_error"{{end}}{{end}} {{if eq .InvalidField "model"}}aria-invalid="true"{{end}}>{{if eq .ID "antigravity"}}<small class="input-help" id="antigravity_model_help">Gemini variants include reasoning: choose Low, Medium, or High in the model name. Native model IDs are also accepted.</small>{{end}}</div>
+          <div><label for="{{.ID}}_model">{{if eq .Provider "antigravity"}}Model variant{{else}}Model{{end}}</label><input id="{{.ID}}_model" name="{{.ID}}_model" value="{{.ModelDisplay}}" data-default="{{.DefaultModelDisplay}}" maxlength="140" required spellcheck="false" autocomplete="off" {{if eq .Provider "antigravity"}}list="antigravity-model-suggestions" aria-describedby="{{.ID}}_model_help{{if eq .InvalidField "model"}} {{.ID}}_error{{end}}"{{else}}{{if eq .InvalidField "model"}}aria-describedby="{{.ID}}_error"{{end}}{{end}} {{if eq .InvalidField "model"}}aria-invalid="true"{{end}}>{{if eq .Provider "antigravity"}}<small class="input-help" id="{{.ID}}_model_help">Gemini variants include reasoning: choose Low, Medium, or High in the model name. Native model IDs are also accepted.</small>{{end}}</div>
           <div id="{{.ID}}_effort_field" {{if .FixedReasoning}}hidden{{end}}><label for="{{.ID}}_reasoning">Reasoning effort</label><input id="{{.ID}}_reasoning" name="{{.ID}}_reasoning" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" {{if .FixedReasoning}}readonly{{else}}required{{end}} spellcheck="false" autocomplete="off" list="effort-suggestions" aria-describedby="{{.ID}}_effort_help{{if eq .InvalidField "reasoning"}} {{.ID}}_error{{end}}" {{if eq .InvalidField "reasoning"}}aria-invalid="true"{{end}}><small class="input-help" id="{{.ID}}_effort_help">Native effort, e.g. low, medium, high.</small></div>
-          {{if eq .ID "claude"}}<div><label for="claude_review_intensity">Review intensity</label><input id="claude_review_intensity" name="claude_review_intensity" value="{{.ReviewIntensity}}" data-default="{{.DefaultReviewIntensity}}" required maxlength="6" pattern="low|medium|high" list="claude-review-intensities" spellcheck="false" autocomplete="off" aria-describedby="claude_review_intensity_help{{if eq .InvalidField "review_intensity"}} claude_error{{end}}" {{if eq .InvalidField "review_intensity"}}aria-invalid="true"{{end}}><datalist id="claude-review-intensities"><option value="low"><option value="medium"><option value="high"></datalist><small class="input-help" id="claude_review_intensity_help">Native /review level: low, medium, or high. Does not change reasoning effort.</small></div>{{end}}
+          {{if eq .Provider "claude"}}<div><label for="{{.ID}}_review_intensity">Review intensity</label><input id="{{.ID}}_review_intensity" name="{{.ID}}_review_intensity" value="{{.ReviewIntensity}}" data-default="{{.DefaultReviewIntensity}}" required maxlength="6" pattern="low|medium|high" list="claude-review-intensities" spellcheck="false" autocomplete="off" aria-describedby="{{.ID}}_review_intensity_help{{if eq .InvalidField "review_intensity"}} {{.ID}}_error{{end}}" {{if eq .InvalidField "review_intensity"}}aria-invalid="true"{{end}}><small class="input-help" id="{{.ID}}_review_intensity_help">Native /review level: low, medium, or high. Does not change reasoning effort.</small></div>{{end}}
         </div>
       </fieldset>
+      {{if not .Synthesis}}<div class="actions" data-reviewer-actions><button type="button" data-action="duplicate">Duplicate</button><button type="button" data-action="up" aria-label="Move {{.Label}} up">Move up</button><button type="button" data-action="down" aria-label="Move {{.Label}} down">Move down</button><button type="button" data-action="remove">Remove</button></div>{{end}}
       {{if .Error}}<p class="field-error" id="{{.ID}}_error">{{.Error}}</p>{{end}}
     </section>
     {{end}}

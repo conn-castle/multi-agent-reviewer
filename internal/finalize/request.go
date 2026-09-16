@@ -23,8 +23,13 @@ type Request struct {
 
 // ProviderAttemptRef names one committed provider completion manifest.
 type ProviderAttemptRef struct {
-	Provider string                   `json:"provider"`
-	Attempt  manifests.ObjectIdentity `json:"attempt"`
+	ReviewerID string                   `json:"reviewer_id,omitempty"`
+	Provider   string                   `json:"provider"`
+	Attempt    manifests.ObjectIdentity `json:"attempt"`
+}
+
+func (p ProviderAttemptRef) ReviewerKey() string {
+	return manifests.ReviewerKey(p.Provider, p.ReviewerID)
 }
 
 // EncodeRequest writes a retryable finalization request.
@@ -65,23 +70,21 @@ func ValidateRequest(req Request) error {
 	if len(req.ProviderAttempts) < 1 {
 		return fail("request", "provider attempt list is invalid")
 	}
-	ids := make([]string, 0, len(req.ProviderAttempts))
 	seen := map[string]struct{}{}
 	for _, item := range req.ProviderAttempts {
-		if _, dup := seen[item.Provider]; dup {
+		if _, dup := seen[item.ReviewerKey()]; dup {
 			return fail("request", "provider attempt list is invalid")
 		}
-		seen[item.Provider] = struct{}{}
-		ids = append(ids, item.Provider)
+		seen[item.ReviewerKey()] = struct{}{}
+		if _, err := reviewer.SelectIDs([]string{item.Provider}); err != nil {
+			return fail("request", "provider is invalid")
+		}
 		if !validProviderAttemptPath(item.Attempt.Path, item.Provider) {
 			return fail("request", "provider attempt path is invalid")
 		}
 		if err := validateIdentity(item.Attempt, item.Attempt.Path, maxManifestBytes); err != nil {
 			return fail("request", "provider attempt identity is invalid")
 		}
-	}
-	if _, err := reviewer.SelectIDs(ids); err != nil {
-		return fail("request", "provider is invalid")
 	}
 	if req.NormalizationAttempt != nil {
 		if !validNormalizationPath(req.NormalizationAttempt.Path) {

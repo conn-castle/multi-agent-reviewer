@@ -203,14 +203,54 @@ The shared hosted/local pipeline extracts each available source independently
 duplicate-selection and summary call. The existing Synthesis model/effort
 settings control these calls. Extraction does not repeatedly receive the diff.
 
-Extraction returns source-line starts and optional unique exact within-line anchors,
-not model-authored copies of comment bodies. The host slices findings from the
-retained source, assigns IDs, records provider/model/attempt and byte spans,
-and rejects ambiguous boundaries, uncovered bytes, or uncertain segmentation. Non-finding
-segments need explicit reasons. Extraction keeps each complete native comment
-together, including supporting examples and suggested fixes. Byte coverage is not proof of semantic
-completeness: the model can still misclassify prose, so all decisions and source
-text remain inspectable.
+Before each normalization container closes, the adapter validates the response
+against the retained Markdown or finding IDs. Invalid results receive
+specific validation feedback through `al dispatch continue` with the original
+conversation handle. Agent Layer owns the provider-native session ID and resume
+command. MAR waits on each exact invocation UUID and requires confirmed worker
+termination before accepting output or continuing. Each call retains its private
+runtime across corrections; missing, invalid, or changed dispatch identities fail
+without creating a replacement session. Corrections share the original timeout
+and the bounded call-history budget. Exhaustion is a failed normalization.
+Each turn's output, feedback, classification, and session identity are retained
+in the call history, alongside one native evidence index covering all processes.
+The host still validates source extraction, grouping, and final publication.
+
+Agent Layer v0.20.0 is checksum-pinned in the runtime image. It runs under the
+same restricted identity and filtered environment as native tools, in a generated
+call-local project and empty Git repository (required by native Codex), with no
+reviewed PR files, repository instructions, or external MCP servers.
+Its built-in dispatch server remains present; `max_depth=1` prevents nested agent
+work. MAR cancels detached work on deadline/error and checks termination evidence.
+Provider stdout/stderr/events are streamed during execution and complete retained
+artifacts are collected afterward; the 64 KB `dispatch output` excerpt is not used
+as the normalization result. The configured normalizer remains Codex; native
+reviewer adapters are unchanged. No Agent Layer source change or new service is
+required.
+
+Web search is disabled in the generated normalizer configuration. Grouping
+receives paths to the input and JSON schema files; Agent Layer does not enforce
+an output schema at the provider CLI. MAR validates the returned bytes and sends
+format corrections through the same conversation. Live diagnostic streams and
+final `dispatch-*` artifact snapshots intentionally overlap: final snapshots
+retain bytes written during cancellation after live following stops.
+
+Extraction reads the original native Markdown and uses the local `reviewer findings`
+CLI in its isolated container. `add` accepts exact original text on stdin, plus
+optional reported code locations; `list` shows saved items and unaccounted text;
+`remove` corrects saved items; `finish` checks completion. Rejected submissions
+return an actionable JSON error and nonzero exit without changing accepted items.
+Code resolves unique source matches, sorts positions, and accounts for whitespace.
+Every non-whitespace passage must be identified as a finding or explicitly explained
+as context. The tool saves a `source-extraction.v3` artifact; the agent's final
+response is retained evidence, not the extraction handoff. Missing completion is
+fed back to the exact session with saved items intact. The host revalidates the
+artifact against its original source, slices the original bytes, attaches
+provider/model/attempt identity, and checks publication locations. The model
+neither counts source lines nor supplies attribution. Byte coverage is not proof
+of semantic completeness: the model can still misclassify prose, so all decisions
+and source text remain inspectable. Tool commands and responses are retained in
+native execution evidence; per-turn finding artifacts are retained in call history.
 
 The combining model returns a complete disjoint partition of finding IDs,
 one original representative per group, a selection rationale, and an advisory
@@ -357,13 +397,25 @@ milestone.
 ### Minimal review state machine
 
 One Standard Step Functions `Map` state runs only the provider review tasks.
+The schedule contains one item per stable reviewer instance, not one item per
+provider. An ordered `reviewer_instances` settings list permits repeated providers
+and identical selections. Provider identity selects credentials and image; reviewer
+ID selects configuration, incremental coverage, attribution, and status; attempt
+ID selects immutable output paths. Changing an instance's configuration invalidates
+its previous coverage fingerprint, while reordering or relabeling does not.
+The full settings/schedule descriptor is stored immutably at
+`runs/<run-id>/execution-input.json`; stages verify its size and checksum before
+using it. Step Functions retains the compact schedule and boolean branch results,
+with bounded concurrency 40. Real storage and workflow payload limits fail
+explicitly before reviewers start; MAR does not impose a fixed roster count.
+
 It does not contain four copied provider branches, and it does not normalize or
-finalize inside the Map. The Map returns the original run envelope rather than
-its branch result array:
+finalize inside the Map. The Map retains the run envelope and compact branch
+completion flags, not repeated copies of each branch's input:
 
 ```text
 prepare once
-Map selected providers
+Map selected reviewer instances
   consume prepared input
   run provider task
     task error -> catch and continue so siblings finish
@@ -940,9 +992,10 @@ Automatic triggers for an already admitted head finish as `duplicate_head`.
 Explicit `hosted-start` requests bypass head deduplication and the limit, neither
 consuming nor resetting the automatic allowance. Increasing the limit permits
 future automatic triggers; it does not rerun previous rejected executions.
-An exhausted allowance completes a neutral GitHub check titled "Automatic
-reviews complete." Its summary states that no providers started for that head;
-it does not invite another review or imply that the unreviewed head passed.
+An exhausted allowance is silent: no GitHub check, comment, or reaction is
+created for that trigger. Status reporting waits for preparation's admission
+decision before opening a check. Admitted failures still report explicitly;
+silence is not a successful review of the current head.
 Admission retries reuse their original commits, coverage and outcome. This does
 not promise that all preparation artifacts can be recreated after partial
 immutable uploads. Admitted runs finish their pinned heads after newer pushes.

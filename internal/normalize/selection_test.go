@@ -3,100 +3,32 @@ package normalize
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
 
-func TestSourceSelectionsAssembleVerbatimWithoutModelCopy(t *testing.T) {
-	source := "Intro.## First\r\nUnicode λ & `x`\r\n```go\r\n}\r\n```\r\n## Second\nExact [link](file.go).\n"
-	findings, err := selectedFindings(ProviderSource{Provider: "grok", Body: []byte(source)}, []SourceSelection{
-		{StartLine: 1, Kind: "context", Reason: "Introduction"},
-		{StartLine: 1, StartAnchor: "## First", Kind: "finding"},
-		{StartLine: 6, Kind: "finding"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(findings) != 2 || findings[0].Text != "## First\r\nUnicode λ & `x`\r\n```go\r\n}\r\n```\r\n" || findings[1].Text != "## Second\nExact [link](file.go).\n" {
-		t.Fatalf("changed source: %+v", findings)
-	}
-}
-
-func TestSourceSelectionRejectsAmbiguityGapsAndReordering(t *testing.T) {
-	source := ProviderSource{Provider: "grok", Body: []byte("same same\nsecond\n")}
-	for _, selections := range [][]SourceSelection{
-		{{StartLine: 1, StartAnchor: "same", Kind: "finding"}},
-		{{StartLine: 2, Kind: "finding"}},
-		{{StartLine: 1, Kind: "finding"}, {StartLine: 1, Kind: "finding"}},
-		{{StartLine: 3, Kind: "finding"}},
-		{{StartLine: 1, Kind: "finding"}, {StartLine: 2, StartAnchor: "invented", Kind: "finding"}},
-		{{StartLine: 1, Kind: "uncertain"}},
-	} {
-		if _, err := selectedFindings(source, selections); err == nil {
-			t.Fatalf("accepted invalid boundary: %+v", selections)
-		}
-	}
-}
-
-func TestSourceSelectionRejectsOverlappingAnchors(t *testing.T) {
-	_, err := selectedFindings(ProviderSource{Provider: "grok", Body: []byte("aaa\n")}, []SourceSelection{
-		{StartLine: 1, StartAnchor: "aa", Kind: "finding"},
-	})
-	if err == nil {
-		t.Fatal("accepted overlapping boundary anchor")
-	}
-}
-
-type selectionContractRunner struct{ output string }
+type selectionContractRunner struct{ body string }
 
 func (r selectionContractRunner) Normalize(_ context.Context, req Request) error {
-	return os.WriteFile(req.OutputPath, []byte(r.output), 0600)
-}
-
-func TestNumberedExtractionInputRejectsBeforeMarshal(t *testing.T) {
-	body := bytes.Repeat([]byte("x\n"), 3<<20)
-	if !numberedSourceExceedsLimit("grok", body) {
-		t.Fatal("expanded short lines were not bounded before JSON marshaling")
-	}
-}
-
-func TestNumberedExtractionInputStaysWithinModelLimit(t *testing.T) {
-	body := bytes.Repeat([]byte("x\n"), 512*1024)
-	input, err := findingModelInput(map[string]any{"provider": "grok", "lines": sourceLineTexts(body)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(input) > ModelInputLimitBytes {
-		t.Fatalf("compact lines exceeded model input: %d", len(input))
-	}
-	var parsed struct {
-		Lines []string `json:"lines"`
-	}
-	if json.Unmarshal(input, &parsed) != nil || len(parsed.Lines) != len(body)/2 {
-		t.Fatalf("lost line array: n=%d", len(parsed.Lines))
-	}
+	return os.WriteFile(req.OutputPath, []byte(r.body), 0600)
 }
 
 func TestPipelineRejectsOldCopiedBodyContract(t *testing.T) {
 	input, _ := ComposeModelInput([]ProviderSource{{Provider: "grok", Classification: "success", Body: []byte("Exact native text.")}}, []byte(hunkDiff))
 	result, err := RunPipeline(context.Background(), selectionContractRunner{`{"segments":[{"text":"Exact native text.","kind":"finding"}]}`}, PipelineWork{Model: "configured", Reasoning: "high", WorkDir: t.TempDir(), ModelInput: input, Diff: []byte(hunkDiff), Schemas: testSchemas(t)})
 	if err == nil || result.Final != nil || len(result.Log) != 1 {
-		t.Fatalf("accepted body or lost failed call: %v", err)
+		t.Fatalf("accepted legacy output or lost evidence: %v", err)
 	}
-	var inputObject map[string]json.RawMessage
-	if json.Unmarshal([]byte(result.Log[0].Input), &inputObject) != nil || inputObject["lines"] == nil || inputObject["source"] != nil {
-		t.Fatal("did not present numbered source")
-	}
-	if !strings.Contains(string(result.LogBytes), "Exact native text.") {
-		t.Fatal("failed input/output evidence lost")
+	if result.Log[0].Input != "Exact native text." {
+		t.Fatal("did not retain original Markdown")
 	}
 }
 
-// These manually enumerated issue starts come from the retained native reviews,
-// not from extraction output. The test proves exact host assembly/accounting;
-// native model selection accuracy is a separate qualification gate.
+// Issue starts are independently enumerated from native reviews. This tests
+// source preservation through the actual CLI boundary, not model accuracy.
 func TestPR23NativeSourceSelectionInventory(t *testing.T) {
 	cases := []struct {
 		file   string
@@ -108,52 +40,70 @@ func TestPR23NativeSourceSelectionInventory(t *testing.T) {
 		{"pr23-last-antigravity.txt", []string{"1. **Status File", "2. **Repeated I/O", "3. **Redundant Manifest", "4. **Per-Line", "5. **Schema Pattern"}, ""},
 		{"pr23-last-grok.txt", []string{"## Timeout and cancellation", "## Local evidence recheck", "## Stage timing failures", "## Evidence capture holds", "## `review` does not", "## Grok and Antigravity"}, "The grouping host checks"},
 	}
+
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {
-			body, err := os.ReadFile("testdata/" + tc.file)
+			source, err := os.ReadFile("testdata/" + tc.file)
 			if err != nil {
 				t.Fatal(err)
 			}
-			text := string(body)
-			selections := []SourceSelection{{StartLine: 1, Kind: "context", Reason: "Native introduction"}}
+			text := string(source)
+			types := map[int]string{0: "context"}
 			var offsets []int
-			var ends []int
 			for _, start := range tc.starts {
 				at := strings.Index(text, start)
 				if at < 0 || strings.Count(text, start) != 1 {
 					t.Fatalf("ambiguous golden issue %s", start)
 				}
 				offsets = append(offsets, at)
-				if len(ends) < len(offsets)-1 {
-					ends = append(ends, at)
-				}
-				if tc.file == "pr23-first-grok.txt" && start == "- `sourceQuoteMatches`" {
-					contextAt := strings.Index(text, "## What looks solid")
-					ends[len(ends)-1] = contextAt
-					selections = append(selections, SourceSelection{StartLine: strings.Count(text[:contextAt], "\n") + 1, Kind: "context", Reason: "Positive assessment before residual suggestions"})
-				}
-				line := strings.Count(text[:at], "\n") + 1
-				anchor := ""
-				if at > 0 && text[at-1] != '\n' {
-					anchor = start
-				}
-				selections = append(selections, SourceSelection{StartLine: line, StartAnchor: anchor, Kind: "finding"})
+				types[at] = "finding"
 			}
-			end := len(text)
+			if tc.file == "pr23-first-grok.txt" {
+				types[strings.Index(text, "## What looks solid")] = "context"
+			}
 			if tc.tail != "" {
-				end = strings.Index(text, tc.tail)
-				if end < 0 {
+				at := strings.Index(text, tc.tail)
+				if at < 0 {
 					t.Fatal("missing golden tail")
 				}
-				selections = append(selections, SourceSelection{StartLine: strings.Count(text[:end], "\n") + 1, Kind: "context", Reason: "Concluding assessment"})
+				types[at] = "context"
 			}
-			ends = append(ends, end)
-			findings, err := selectedFindings(ProviderSource{Provider: "grok", Body: body}, selections)
+			var boundaries []int
+			for at := range types {
+				boundaries = append(boundaries, at)
+			}
+			sort.Ints(boundaries)
+			boundaries = append(boundaries, len(source))
+			dir := t.TempDir()
+			input := writeFile(t, dir, "source.md", text)
+			state := filepath.Join(dir, "findings.json")
+			env := toolEnv(input, state)
+			expected := map[int]string{}
+			for i := len(boundaries) - 2; i >= 0; i-- {
+				start, end := boundaries[i], boundaries[i+1]
+				kind := types[start]
+				args := []string{"add", "--kind", kind}
+				if kind == "context" {
+					args = append(args, "--reason", "Audited introduction or concluding assessment")
+				} else {
+					expected[start] = text[start:end]
+				}
+				var out bytes.Buffer
+				if RunFindingTool(args, strings.NewReader(text[start:end]), &out, &out, env) != 0 {
+					t.Fatalf("add: %s", out.String())
+				}
+			}
+			var out bytes.Buffer
+			if RunFindingTool([]string{"finish"}, strings.NewReader(""), &out, &out, env) != 0 {
+				t.Fatalf("finish: %s", out.String())
+			}
+			raw, _ := os.ReadFile(state)
+			findings, err := toolFindings(ProviderSource{Provider: "grok", Body: source}, raw)
 			if err != nil || len(findings) != len(tc.starts) {
-				t.Fatalf("lost original issues: %v", err)
+				t.Fatalf("lost issues: %v count=%d", err, len(findings))
 			}
 			for i, f := range findings {
-				if f.Text != text[offsets[i]:ends[i]] {
+				if f.Text != expected[offsets[i]] {
 					t.Fatalf("rewrote issue %d", i)
 				}
 			}

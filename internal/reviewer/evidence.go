@@ -84,7 +84,7 @@ type EvidenceIndex struct {
 	Chunks          []EvidenceChunk      `json:"chunks"`
 }
 
-// EvidenceInvocation identifies each process in a bounded Antigravity review.
+// EvidenceInvocation identifies each process in a related native sequence.
 // Older captures omit this optional detail. Chunk invocation numbers bind the
 // original command, output and diagnostics to the corresponding terminal state.
 type EvidenceInvocation struct {
@@ -97,6 +97,7 @@ type EvidenceInvocation struct {
 	Outcome        string     `json:"outcome"`
 	NativeStatus   string     `json:"native_status,omitempty"`
 	ConversationID string     `json:"conversation_id,omitempty"`
+	Failure        string     `json:"failure,omitempty"`
 }
 
 type EvidenceGap struct {
@@ -222,6 +223,10 @@ func (c *evidenceCapture) stream(name string) io.Writer {
 // followFiles observes only explicitly named invocation-local diagnostic logs.
 // It never scans a native home or copies credentials/session directories.
 func (c *evidenceCapture) followFiles(paths []string) func() {
+	return c.followFilesPolicy(paths, false)
+}
+
+func (c *evidenceCapture) followFilesPolicy(paths []string, allowMissing bool) func() {
 	if c == nil || len(paths) == 0 {
 		return func() {}
 	}
@@ -244,7 +249,7 @@ func (c *evidenceCapture) followFiles(paths []string) func() {
 			file := &files[i]
 			f, err := os.OpenFile(file.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if os.IsNotExist(err) {
-				if final && !file.seen {
+				if final && !file.seen && !allowMissing {
 					c.mu.Lock()
 					c.gap("native diagnostic file was not emitted")
 					c.mu.Unlock()

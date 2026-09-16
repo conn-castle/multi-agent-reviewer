@@ -25,6 +25,7 @@ type PipelineWork struct {
 
 // CallRecord is one retained model call in attempt history.
 type CallRecord struct {
+	Turns              []TurnRecord                `json:"turns,omitempty"`
 	QueueMS            *int64                      `json:"queue_ms,omitempty"`
 	ValidationFailure  string                      `json:"validation_failure,omitempty"`
 	ExecutionEvidence  *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
@@ -129,6 +130,16 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	}
 	record.Completed = time.Now().UTC()
 	record.ElapsedMS = time.Since(started).Milliseconds()
+	historyPath := correctionHistoryPath(outputPath)
+	if _, historyErr := os.Lstat(historyPath); historyErr == nil {
+		record.Turns, historyErr = readTurnHistory(historyPath)
+		if historyErr != nil {
+			record.Turns = nil
+			runErr = reviewer.WithSecondary(runErr, historyErr)
+		}
+	} else if !os.IsNotExist(historyErr) {
+		runErr = reviewer.WithSecondary(runErr, classified(reviewer.InvalidOutput, "correction", "normalization correction history could not be read"))
+	}
 	record.Classification = string(reviewer.Classify(runErr))
 	inspected, inspectErr := InspectRawFile(outputPath)
 	var outputError *reviewer.Error
@@ -192,6 +203,28 @@ func appendCall(result *PipelineResult, record CallRecord) error {
 	next := append(append([]CallRecord{}, result.Log...), record)
 	raw, err := encodeCallLog(next)
 	if err != nil {
+		// Never lose the correlation to native evidence when repeated invalid
+		// responses exhaust the aggregate log budget. Keep all turn metadata
+		// and hashes; the indexed native streams retain the response bytes.
+		if record.ExecutionEvidence != nil && record.ExecutionEvidence.Complete && len(record.Turns) > 0 {
+			record.Turns = append([]TurnRecord(nil), record.Turns...)
+			for i := range record.Turns {
+				if record.Turns[i].Artifact != "" {
+					record.Turns[i].Artifact = ""
+					record.Turns[i].ArtifactInEvidence = true
+				}
+				if record.Turns[i].Output != "" {
+					record.Turns[i].Output = ""
+					record.Turns[i].OutputInEvidence = true
+				}
+			}
+			record.ValidationFailure = reviewer.FailureMessage(err)
+			record.Classification = string(reviewer.InvalidOutput)
+			next[len(next)-1] = record
+			if compact, compactErr := encodeCallLog(next); compactErr == nil {
+				result.Log, result.LogBytes = next, compact
+			}
+		}
 		return err
 	}
 	result.Log = next

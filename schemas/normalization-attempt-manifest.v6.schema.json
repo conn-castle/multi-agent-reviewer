@@ -283,6 +283,7 @@
         "attempt_manifest"
       ],
       "properties": {
+        "reviewer_id":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
         "provider": {
           "enum": [
             "codex",

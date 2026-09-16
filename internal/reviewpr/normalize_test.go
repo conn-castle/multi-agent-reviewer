@@ -224,8 +224,7 @@ func TestOffDiffFindingIsRoutedToOverallBody(t *testing.T) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("Specific finding."), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
 		if job.Operation == string(normalize.OpExtract) {
-			body, _ := json.Marshal(map[string]any{"segments": []normalize.SourceSelection{{StartLine: 1, Kind: "finding", Path: "README", Line: 99, Side: normalize.SideRight}}})
-			return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0600)
+			return nil, writeFindingToolFixture(job, []string{"add", "--path", "README", "--line", "99"})
 		}
 		return writeApprovedNormalized(context.Background(), job)
 	})

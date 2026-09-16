@@ -36,7 +36,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if run.RunID != req.RunID {
 		return verified{}, fail("verify", "run manifest identity is invalid")
 	}
-	if err := matchProviderOrder(run.SelectedProviders, req.ProviderAttempts); err != nil {
+	if err := matchProviderOrder(run.ReviewerIDs(), req.ProviderAttempts); err != nil {
 		return verified{}, err
 	}
 
@@ -226,7 +226,7 @@ func matchProviderOrder(selected []string, refs []ProviderAttemptRef) error {
 		return fail("verify", "provider attempt list does not match the run")
 	}
 	for i, provider := range selected {
-		if refs[i].Provider != provider {
+		if refs[i].ReviewerKey() != provider {
 			return fail("verify", "provider attempt list does not match the run")
 		}
 	}
@@ -234,7 +234,7 @@ func matchProviderOrder(selected []string, refs []ProviderAttemptRef) error {
 }
 
 func linkProvider(req Request, run prepare.Manifest, ref ProviderAttemptRef, provider manifests.ProviderAttempt) error {
-	if provider.RunID != req.RunID || provider.Provider != ref.Provider {
+	if provider.RunID != req.RunID || provider.Provider != ref.Provider || provider.ReviewerKey() != ref.ReviewerKey() {
 		return fail("verify", "provider attempt does not match the finalization request")
 	}
 	wantPath := manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID)
@@ -283,7 +283,7 @@ func linkNormalization(req Request, run prepare.Manifest, providers []manifests.
 	for i, item := range norm.Input.Providers {
 		provider := providers[i]
 		ref := req.ProviderAttempts[i]
-		if item.Provider != provider.Provider || item.ProviderAttemptID != provider.ProviderAttemptID {
+		if item.Provider != provider.Provider || item.ProviderAttemptID != provider.ProviderAttemptID || item.ReviewerKey() != provider.ReviewerKey() {
 			return fail("verify", "normalization attempt provider list does not match the run")
 		}
 		if item.AttemptManifest.Path != ref.Attempt.Path ||

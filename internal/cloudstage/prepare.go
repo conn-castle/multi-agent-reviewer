@@ -42,6 +42,9 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	if err := req.hydrate(ctx, store); err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/preparation/timing")
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
@@ -61,13 +64,14 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		settings = req.Settings.Settings
 	}
 	prepared, err := host.Prepare(ctx, prepare.Request{
-		Settings:   req.Settings,
-		Owner:      owner,
-		Name:       name,
-		PullNumber: req.PullNumber,
-		Providers:  SelectedProviders(req.Providers),
-		RunID:      req.RunID,
-		WorkDir:    workDir,
+		Settings:    req.Settings,
+		Owner:       owner,
+		Name:        name,
+		PullNumber:  req.PullNumber,
+		Providers:   SelectedProviders(req.Providers),
+		ReviewerIDs: SelectedReviewers(req.Providers),
+		RunID:       req.RunID,
+		WorkDir:     workDir,
 	}, prepare.Deps{Admit: func(ctx context.Context, repoID int64, pr int, head, base string) (reviewprogress.Admission, error) {
 		a, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: repoID, PullNumber: pr, RunID: req.RunID, Head: head, Base: base, Automatic: req.Automatic, Limit: settings.FollowupLimit()})
 		if a.Head != "" {

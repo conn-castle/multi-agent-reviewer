@@ -1,0 +1,424 @@
+package normalize
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+// dispatchConversation uses Agent Layer's released CLI protocol. Agent Layer,
+// not MAR, owns the vendor session identifier and continuation command.
+type dispatchConversation struct {
+	spec       reviewer.ProcessSpec
+	sequence   *reviewer.ProcessSequence
+	handle     string
+	invocation string
+	stopped    bool
+}
+
+type dispatchObservation struct {
+	Handle     string `json:"handle"`
+	Invocation string `json:"invocation_id"`
+	State      string `json:"state"`
+	ResultPath string `json:"result_path"`
+	Error      string `json:"error"`
+	Stopped    bool   `json:"termination_confirmed"`
+}
+
+func (d *dispatchConversation) command(ctx context.Context, args ...string) (dispatchObservation, error) {
+	spec := d.spec
+	spec.Args = append([]string{"dispatch"}, args...)
+	result, err := d.sequence.Run(ctx, spec)
+	defer result.Zero()
+	if err == nil && result.ExitCode != 0 {
+		err = classified(reviewer.NativeFailed, "dispatch", "Agent Layer command failed; see execution evidence")
+	}
+	var observation dispatchObservation
+	if decodeErr := json.Unmarshal(result.Stdout, &observation); decodeErr != nil && err == nil {
+		err = classified(reviewer.InvalidOutput, "dispatch", "Agent Layer returned invalid command JSON")
+	}
+	if err != nil {
+		err = reviewer.ClassifyNativeFailure(reviewer.Codex, "dispatch", result, err)
+	}
+	handle := d.handle
+	if handle == "" && sessionUUID.MatchString(observation.Invocation) {
+		handle = observation.Handle
+	}
+	d.sequence.Record(result, handle, err)
+	return observation, err
+}
+
+func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []byte, number int) (dispatchObservation, error) {
+	promptPath := filepath.Join(d.spec.Dir, fmt.Sprintf("prompt-%03d.txt", number))
+	if err := writeDispatchFile(promptPath, prompt, d.spec); err != nil {
+		return dispatchObservation{}, err
+	}
+	args := []string{"start", "--agent", reviewer.Codex, "--model", req.Model, "--reasoning-effort", req.Reasoning, "--prompt-file", promptPath}
+	if d.handle != "" {
+		args = []string{"continue", d.handle, "--prompt-file", promptPath}
+	}
+	priorRuns, err := d.runIDs()
+	if err != nil {
+		return dispatchObservation{}, err
+	}
+	oldHandle, oldInvocation := d.handle, d.invocation
+	// A new turn must never inherit the previous turn's stop proof/evidence.
+	d.invocation, d.stopped = "", false
+	// Start/continue publication must finish even when the caller cancels, so
+	// MAR receives the invocation capability needed to stop a detached worker.
+	launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	observation, err := d.command(launchCtx, args...)
+	d.sequence.Snapshot("dispatch-prompt", prompt)
+	defer cancel()
+	if observation.Handle == "" || !sessionUUID.MatchString(observation.Invocation) {
+		if err == nil {
+			err = classified(reviewer.NativeFailed, "dispatch", "Agent Layer omitted its conversation or invocation identifier")
+		}
+		// Recover only from this isolated project's newly created invocation.
+		// The launch error remains fatal; recovery is for cleanup and evidence.
+		recoveryCtx, stopRecovery := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		recovered, recoverErr := d.recoverLaunch(recoveryCtx, priorRuns)
+		stopRecovery()
+		if recoverErr == nil {
+			observation = recovered
+		}
+		err = reviewer.WithSecondary(err, recoverErr)
+	}
+	if observation.Handle != "" && sessionUUID.MatchString(observation.Invocation) {
+		d.handle, d.invocation, d.stopped = observation.Handle, observation.Invocation, observation.Stopped
+		if (oldHandle != "" && oldHandle != d.handle) || oldInvocation == d.invocation {
+			return observation, classified(reviewer.InvalidOutput, "dispatch", "Agent Layer continuation changed conversation or reused invocation")
+		}
+	} else if err == nil {
+		err = classified(reviewer.InvalidOutput, "dispatch", "Agent Layer omitted its conversation or invocation identifier")
+	}
+	if err != nil {
+		return observation, err
+	}
+	var paths []string
+	for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
+		paths = append(paths, filepath.Join(d.spec.Dir, d.runRelative(), name))
+	}
+	stopFollowing := d.sequence.FollowOptionalFiles(paths)
+	defer stopFollowing()
+	for {
+		observation, err = d.command(ctx, "wait", d.invocation, "--condition", "termination_confirmed")
+		// A cancelled CLI wait can still return durable stop proof. Preserve
+		// that proof without overriding the caller's deadline/publication policy.
+		if d.matches(observation) {
+			d.stopped = observation.Stopped
+		}
+		if err != nil {
+			return observation, err
+		}
+		if observation.Handle != d.handle || observation.Invocation != d.invocation {
+			return observation, classified(reviewer.InvalidOutput, "dispatch", "Agent Layer wait returned another invocation")
+		}
+		d.stopped = observation.Stopped
+		if observation.Stopped {
+			return observation, nil
+		}
+		if ctx.Err() != nil {
+			return observation, ctx.Err()
+		}
+	}
+}
+
+func (d *dispatchConversation) runIDs() (map[string]bool, error) {
+	entries, err := os.ReadDir(filepath.Join(d.spec.Dir, ".agent-layer", "tmp", "runs"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	ids := make(map[string]bool)
+	for _, entry := range entries {
+		if entry.IsDir() && sessionUUID.MatchString(entry.Name()) {
+			ids[entry.Name()] = true
+		}
+	}
+	return ids, nil
+}
+
+func (d *dispatchConversation) recoverLaunch(ctx context.Context, prior map[string]bool) (dispatchObservation, error) {
+	current, err := d.runIDs()
+	if err != nil {
+		return dispatchObservation{}, err
+	}
+	var candidate string
+	for id := range current {
+		if prior[id] {
+			continue
+		}
+		if candidate != "" {
+			return dispatchObservation{}, classified(reviewer.NativeFailed, "dispatch-recovery", "multiple new Agent Layer invocations require operator inspection")
+		}
+		candidate = id
+	}
+	if candidate == "" {
+		return dispatchObservation{}, nil
+	}
+	// The directory belongs to this isolated launch. Retain its exact cleanup
+	// capability even if inspect cannot read/decode the invocation record yet.
+	d.invocation = candidate
+	observation, err := d.command(ctx, "inspect", candidate)
+	if err == nil && (observation.Invocation != candidate || observation.Handle == "") {
+		err = classified(reviewer.NativeFailed, "dispatch-recovery", "Agent Layer launch identity could not be recovered; inspect the isolated invocation directory")
+	}
+	return observation, err
+}
+
+func (d *dispatchConversation) close() error {
+	if d.invocation == "" || d.stopped {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	observation, inspectErr := d.command(ctx, "inspect", d.invocation)
+	if inspectErr == nil && d.matches(observation) && observation.Stopped {
+		d.stopped = true
+		return nil
+	}
+	observation, err := d.command(ctx, "cancel", d.invocation)
+	if err != nil {
+		// The worker can finish between inspect and cancel. Agent Layer
+		// rejects cancel of a completed invocation; confirm it instead.
+		confirmed, confirmErr := d.command(ctx, "inspect", d.invocation)
+		if confirmErr == nil && d.matches(confirmed) && confirmed.Stopped {
+			d.stopped = true
+			return nil
+		}
+		if confirmErr == nil && d.matches(confirmed) && confirmed.State == "completed" {
+			// Completion can precede the provider/process-group drain. Cancel
+			// is rejected in this state, but wait can obtain durable stop proof.
+			confirmed, confirmErr = d.command(ctx, "wait", d.invocation, "--condition", "termination_confirmed")
+			if confirmErr == nil && d.matches(confirmed) && confirmed.Stopped {
+				d.stopped = true
+				return nil
+			}
+		}
+		return reviewer.WithSecondary(err, confirmErr)
+	}
+	if !observation.Stopped {
+		observation, err = d.command(ctx, "wait", d.invocation, "--condition", "termination_confirmed")
+	}
+	if err != nil {
+		return err
+	}
+	if !d.matches(observation) || !observation.Stopped {
+		return classified(reviewer.NativeFailed, "dispatch-cancel", "Agent Layer worker termination could not be confirmed")
+	}
+	d.stopped = true
+	return nil
+}
+
+func (d *dispatchConversation) matches(observation dispatchObservation) bool {
+	if observation.Invocation != d.invocation || observation.Handle == "" {
+		return false
+	}
+	// Failed launch-output recovery may know the UUID before the handle.
+	// Bind only from a response for that exact invocation.
+	if d.handle == "" {
+		d.handle = observation.Handle
+	}
+	return observation.Handle == d.handle
+}
+
+func writeDispatchFile(path string, body []byte, spec reviewer.ProcessSpec) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(body)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if spec.Credential != nil {
+		return os.Chown(path, int(spec.Credential.Uid), int(spec.Credential.Gid))
+	}
+	return nil
+}
+
+func (d *dispatchConversation) runRelative() string {
+	return filepath.Join(".agent-layer", "tmp", "runs", d.invocation)
+}
+
+// Read the pinned release's complete retained files, not the 64 KB display
+// excerpt returned by dispatch output. Root confinement prevents path escape.
+func (d *dispatchConversation) retainArtifacts() error {
+	if d.invocation == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(d.spec.Dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// These streams are created before provider launch intent is recorded.
+	// No launch means they may legitimately be absent. After launch (or
+	// completion), absence is lost evidence, not an optional diagnostic.
+	recordFile, err := openDispatchArtifact(root, filepath.Join(d.runRelative(), "dispatch.json"))
+	var captureErr error
+	var record struct {
+		ID     string `json:"id"`
+		State  string `json:"state"`
+		Launch bool   `json:"provider_launch_intent"`
+	}
+	if err != nil {
+		captureErr = d.evidenceGap("Agent Layer invocation record is missing or unreadable")
+	} else {
+		body, readErr := io.ReadAll(io.LimitReader(recordFile, (1<<20)+1))
+		_ = recordFile.Close()
+		if readErr != nil || len(body) > 1<<20 || json.Unmarshal(body, &record) != nil || record.ID != d.invocation {
+			captureErr = d.evidenceGap("Agent Layer invocation record is invalid")
+		}
+		zero(body)
+	}
+	for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events", "result.md", "prompt.txt", "worker.log", "dispatch.json"} {
+		path := filepath.Join(d.runRelative(), name)
+		info, err := root.Lstat(path)
+		if os.IsNotExist(err) {
+			if (record.Launch || record.State == "completed") && (name == "provider.stdout" || name == "provider.stderr" || name == "provider.events") {
+				captureErr = d.evidenceGap("Agent Layer provider stream is missing after launch")
+			}
+			continue
+		}
+		if err != nil {
+			captureErr = d.evidenceGap("Agent Layer artifact metadata could not be read")
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			captureErr = d.evidenceGap("Agent Layer artifact is not a regular file")
+			continue
+		}
+		file, err := openDispatchArtifact(root, path)
+		if err != nil {
+			captureErr = d.evidenceGap("Agent Layer artifact could not be read safely")
+			continue
+		}
+		readErr := d.sequence.SnapshotReader("dispatch-"+name, file)
+		_ = file.Close()
+		if readErr != nil {
+			captureErr = d.evidenceGap("Agent Layer artifact read failed")
+		}
+	}
+	return captureErr
+}
+
+func openDispatchArtifact(root *os.Root, path string) (*os.File, error) {
+	file, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, classified(reviewer.InvalidOutput, "dispatch-artifact", "Agent Layer artifact is not a regular file")
+	}
+	return file, nil
+}
+
+func (d *dispatchConversation) evidenceGap(message string) error {
+	d.sequence.EvidenceGap(message)
+	return classified(reviewer.InvalidOutput, "dispatch-evidence", message)
+}
+
+func (d *dispatchConversation) answer(observation dispatchObservation) (InspectedRaw, error) {
+	expected := filepath.Join(d.spec.Dir, d.runRelative(), "result.md")
+	if observation.ResultPath != expected {
+		return InspectedRaw{}, classified(reviewer.NativeFailed, "dispatch-output", "Agent Layer returned an unexpected result path")
+	}
+	root, err := os.OpenRoot(d.spec.Dir)
+	if err != nil {
+		return InspectedRaw{}, err
+	}
+	defer root.Close()
+	file, err := openDispatchArtifact(root, filepath.Join(d.runRelative(), "result.md"))
+	if err != nil {
+		return InspectedRaw{}, classified(reviewer.NativeFailed, "dispatch-output", "Agent Layer final answer is missing or unreadable")
+	}
+	defer file.Close()
+	body, err := io.ReadAll(io.LimitReader(file, OutputLimitBytes+1))
+	if err != nil {
+		return InspectedRaw{}, err
+	}
+	inspected := inspectRawBytes(body)
+	if inspected.Classification != reviewer.Success {
+		zero(body)
+		return inspected, classified(inspected.Classification, "dispatch-output", inspected.Message)
+	}
+	return inspected, nil
+}
+
+// The project contains only MAR-generated settings: no repository instructions,
+// skills, external MCP servers, inherited settings, or prior session state.
+// Agent Layer's built-in dispatch server remains projected; max_depth=1 blocks
+// nested provider work by the normalizer.
+func prepareDispatchProject(ctx context.Context, spec reviewer.ProcessSpec) error {
+	// Agent Layer's native Codex command requires a Git workspace. Initialize
+	// an empty repository, not a checkout of the reviewed PR. Disable templates
+	// so host/system Git hooks cannot enter the isolated invocation.
+	git, err := exec.LookPath("git")
+	if err != nil {
+		return classified(reviewer.LaunchFailed, "dispatch-project", "git is required for the isolated Agent Layer workspace")
+	}
+	initSpec := spec
+	initSpec.Path = git
+	initSpec.Args = []string{"init", "--quiet", "--template=", spec.Dir}
+	result, err := (reviewer.NativeRunner{}).Run(ctx, initSpec)
+	defer result.Zero()
+	if err != nil || result.ExitCode != 0 {
+		return classified(reviewer.LaunchFailed, "dispatch-project", "could not initialize isolated Agent Layer workspace")
+	}
+	root := filepath.Join(spec.Dir, ".agent-layer")
+	for _, path := range []string{root, filepath.Join(root, "instructions"), filepath.Join(root, "skills")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			return err
+		}
+		if spec.Credential != nil {
+			if err := os.Chown(path, int(spec.Credential.Uid), int(spec.Credential.Gid)); err != nil {
+				return err
+			}
+		}
+	}
+	config := `[dispatch]
+max_depth = 1
+[approvals]
+mode = "yolo"
+[agents.codex]
+enabled = true
+local_config_dir = false
+[agents.codex.agent_specific]
+web_search = "disabled"
+[agents.claude]
+enabled = false
+[agents.antigravity]
+enabled = false
+[agents.grok]
+enabled = false
+[agents.claude_vscode]
+enabled = false
+[agents.vscode]
+enabled = false
+[agents.copilot_cli]
+enabled = false
+[warnings]
+noise_mode = "quiet"
+`
+	for name, body := range map[string]string{"config.toml": config, ".env": "", "commands.allow": "", "gitignore.block": "", "version": "0.20.0\n"} {
+		if err := writeDispatchFile(filepath.Join(root, name), []byte(body), spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -3,7 +3,6 @@ package reviewprogress
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,15 +67,7 @@ func Fingerprint(settings *reviewsettings.Snapshot, provider string) string {
 	if settings != nil {
 		s = settings.Settings
 	}
-	selection := s.Reviewers[provider].Selection
-	// Preserve the historical omitted-field hash for the effective default.
-	// Saving an older settings form must not turn unchanged medium intensity
-	// into a configuration change that forces another full review.
-	if provider == "claude" && selection.EffectiveReviewIntensity() == "medium" {
-		selection.ReviewIntensity = ""
-	}
-	raw, _ := json.Marshal(selection)
-	return fmt.Sprintf("%x", sha256.Sum256(raw))
+	return s.CoverageFingerprint(provider)
 }
 func prefix(repo int64, pr int) string { return fmt.Sprintf("%d/%d/", repo, pr) }
 func key(sk string) map[string]types.AttributeValue {
@@ -248,7 +239,7 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 		}
 		changed := false
 		for provider, c := range completed {
-			if !reviewsettings.Known(provider) || c.Ordinal != a.Ordinal || c.Head != a.Head || c.Base != a.Base || c.Fingerprint == "" {
+			if !reviewsettings.ValidInstanceID(provider) || c.Ordinal != a.Ordinal || c.Head != a.Head || c.Base != a.Base || c.Fingerprint == "" {
 				return errors.New("invalid completed review coverage")
 			}
 			if st.Coverage[provider].Ordinal < c.Ordinal {

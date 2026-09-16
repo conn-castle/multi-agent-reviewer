@@ -304,7 +304,11 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	attempt := ProviderAttempt{Provider: provider, AttemptID: attemptID}
 	selection := containerrun.Defaults[provider]
 	if prepared.Manifest.Settings != nil {
-		selection = prepared.Manifest.Settings.Settings.Reviewers[provider].Selection
+		instance, ok := prepared.Manifest.Settings.Settings.FindInstance(provider)
+		if !ok {
+			return failedAttempt(provider, attemptID, started, env.Now(), reviewer.InvalidRequest, "selected reviewer instance is missing")
+		}
+		selection = instance.Selection
 	}
 	manifest := stage.NewProviderManifest(agg.RunID, provider, attemptID, selection.Model, selection.Reasoning, prepared.ManifestSHA256, prepared.ManifestSize, started)
 

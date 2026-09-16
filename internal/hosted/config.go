@@ -11,8 +11,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -38,6 +40,7 @@ type Outputs struct {
 }
 
 type Clients struct {
+	Store  artifacts.Store
 	Dynamo reviewsettings.DynamoAPI
 	SSM    SSMAPI
 	SFN    SFNAPI
@@ -72,6 +75,7 @@ func LoadClients(ctx context.Context) (Clients, error) {
 		return Clients{}, fmt.Errorf("AWS region is not configured")
 	}
 	return Clients{
+		Store:  &artifacts.S3{Client: s3.NewFromConfig(cfg)},
 		Dynamo: dynamodb.NewFromConfig(cfg),
 		SSM:    ssm.NewFromConfig(cfg),
 		SFN:    sfn.NewFromConfig(cfg),

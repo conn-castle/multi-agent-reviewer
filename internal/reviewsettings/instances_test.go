@@ -1,0 +1,61 @@
+package reviewsettings
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+)
+
+func TestRepeatedReviewerInstancesRoundTripAndOverride(t *testing.T) {
+	d := Empty()
+	d.Defaults.Reviewers = nil
+	d.Defaults.Instances = []Instance{}
+	for i := 0; i < 20; i++ {
+		d.Defaults.Instances = append(d.Defaults.Instances, Instance{ID: fmt.Sprintf("claude-%d", i), Label: "Opus high", Provider: "claude", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
+	}
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loaded Document
+	if err = json.Unmarshal(raw, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := loaded.Resolve(42)
+	if err != nil || len(snap.Settings.ReviewerInstances()) != 20 {
+		t.Fatalf("list lost: %v %+v", err, snap)
+	}
+	before := snap.Settings.CoverageFingerprint("claude-1")
+	loaded.Defaults.Instances[0], loaded.Defaults.Instances[1] = loaded.Defaults.Instances[1], loaded.Defaults.Instances[0]
+	if loaded.Defaults.CoverageFingerprint("claude-1") != before {
+		t.Fatal("reordering changed coverage")
+	}
+	loaded.Defaults.Instances[0].ReviewIntensity = "low"
+	if loaded.Defaults.CoverageFingerprint("claude-1") == before {
+		t.Fatal("changed intensity inherited coverage")
+	}
+	loaded.Repositories["42"] = Override{Name: "acme/widget", Instances: []Instance{loaded.Defaults.Instances[0]}}
+	override, err := loaded.Resolve(42)
+	if err != nil || len(override.Settings.Instances) != 1 {
+		t.Fatal("repository list was merged rather than replaced", err)
+	}
+	loaded.Repositories["42"] = Override{Name: "acme/widget", Instances: []Instance{}}
+	override, err = loaded.Resolve(42)
+	if err != nil || len(override.Settings.Enabled()) != 0 {
+		t.Fatal("empty list did not disable reviews", err)
+	}
+}
+
+func TestReviewerInstancesRejectAmbiguityAndUnsupportedSettings(t *testing.T) {
+	base := Instance{ID: "opus-a", Label: "Opus", Provider: "claude", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}}
+	if err := ValidateInstances([]Instance{base, base}); err == nil {
+		t.Fatal("duplicate stable identity accepted")
+	}
+	base.Provider = "grok"
+	if err := ValidateInstances([]Instance{base}); err == nil {
+		t.Fatal("Claude-only intensity silently accepted for Grok")
+	}
+}

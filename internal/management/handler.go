@@ -147,7 +147,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			failure(w, 403, "Request origin did not match this installation.")
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		limit := requestBodyLimit(r.URL.Path)
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") || r.ParseForm() != nil {
 			failure(w, 400, "Invalid form submission.")
 			return

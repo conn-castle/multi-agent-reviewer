@@ -18,8 +18,9 @@ import (
 )
 
 type ProviderAttemptIdentity struct {
-	Provider  string
-	AttemptID string
+	ReviewerID string
+	Provider   string
+	AttemptID  string
 }
 
 type LoadedProviderAttempt struct {
@@ -100,6 +101,9 @@ func LoadProviderAttempts(ctx context.Context, store artifacts.Store, bucket, ru
 		if manifest.RunID != runID || manifest.Provider != item.Provider || manifest.ProviderAttemptID != item.AttemptID {
 			return nil, fmt.Errorf("provider attempt does not match the selected identity")
 		}
+		if manifest.ReviewerKey() != manifests.ReviewerKey(item.Provider, item.ReviewerID) {
+			return nil, fmt.Errorf("provider attempt does not match selected reviewer instance")
+		}
 		loaded := LoadedProviderAttempt{
 			Provider:       item.Provider,
 			AttemptID:      item.AttemptID,
@@ -158,6 +162,7 @@ func NormalizationInputFrom(runSize int64, runSHA string, artifactsList []prepar
 	providers := make([]manifests.NormalizationProviderInput, 0, len(loaded))
 	for _, item := range loaded {
 		entry := manifests.NormalizationProviderInput{
+			ReviewerID:        item.Manifest.ReviewerID,
 			Provider:          item.Provider,
 			ProviderAttemptID: item.AttemptID,
 			AttemptManifest: LinkedObject{
@@ -200,11 +205,15 @@ func ComposeSources(loaded []LoadedProviderAttempt) []normalize.ProviderSource {
 	out := make([]normalize.ProviderSource, 0, len(loaded))
 	for _, item := range loaded {
 		out = append(out, normalize.ProviderSource{
-			Model:          item.Manifest.Model,
-			Attempt:        item.Manifest.ProviderAttemptID,
-			Provider:       item.Provider,
-			Classification: item.Manifest.Classification,
-			Body:           item.NativeBody,
+			ReviewerID:      item.Manifest.ReviewerID,
+			Label:           item.Manifest.ReviewerLabel,
+			Reasoning:       item.Manifest.Reasoning,
+			ReviewIntensity: item.Manifest.ReviewIntensity,
+			Model:           item.Manifest.Model,
+			Attempt:         item.Manifest.ProviderAttemptID,
+			Provider:        item.Provider,
+			Classification:  item.Manifest.Classification,
+			Body:            item.NativeBody,
 		})
 	}
 	return out

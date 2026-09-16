@@ -34,6 +34,9 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if err != nil {
 		return finalizerFailed(req, host, err)
 	}
+	if err := req.hydrate(ctx, store); err != nil {
+		return finalizerFailed(req, host, err)
+	}
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/finalization/timing")
 	if err != nil {
 		return finalizerFailed(req, host, err)
@@ -149,7 +152,8 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Finali
 			anySuccess = true
 		}
 		out.ProviderAttempts = append(out.ProviderAttempts, finalize.ProviderAttemptRef{
-			Provider: item.Provider,
+			ReviewerID: item.ReviewerID,
+			Provider:   item.Provider,
 			Attempt: manifests.ObjectIdentity{
 				Path:      providerPath,
 				SizeBytes: providerSize,

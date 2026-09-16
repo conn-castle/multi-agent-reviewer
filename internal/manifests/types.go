@@ -14,6 +14,9 @@ const (
 
 // ProviderAttempt is the provider-attempt completion marker.
 type ProviderAttempt struct {
+	ReviewerLabel         string                      `json:"reviewer_label,omitempty"`
+	ReviewIntensity       string                      `json:"review_intensity,omitempty"`
+	ReviewerID            string                      `json:"reviewer_id,omitempty"`
 	Failure               string                      `json:"failure,omitempty"`
 	ExecutionEvidence     *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
 	RecordedBy            string                      `json:"recorded_by,omitempty"`
@@ -36,6 +39,17 @@ type ProviderAttempt struct {
 	CheckoutIntegrity     string                      `json:"checkout_integrity,omitempty"`
 	NativeOutput          *RetainedObject             `json:"native_output,omitempty"`
 	DiscardedNativeOutput *DiscardedObject            `json:"discarded_native_output,omitempty"`
+}
+
+func ReviewerKey(provider, id string) string {
+	if id != "" {
+		return id
+	}
+	return provider
+}
+func (p ProviderAttempt) ReviewerKey() string { return ReviewerKey(p.Provider, p.ReviewerID) }
+func (p NormalizationProviderInput) ReviewerKey() string {
+	return ReviewerKey(p.Provider, p.ReviewerID)
 }
 
 // InputIdentity binds the attempt to the exact run manifest consumed from S3.
@@ -96,6 +110,7 @@ type NormalizationInput struct {
 // NormalizationProviderInput names one committed provider attempt consumed by
 // aggregate normalization. Failed attempts have no native body.
 type NormalizationProviderInput struct {
+	ReviewerID        string        `json:"reviewer_id,omitempty"`
 	Provider          string        `json:"provider"`
 	ProviderAttemptID string        `json:"provider_attempt_id"`
 	AttemptManifest   LinkedObject  `json:"attempt_manifest"`

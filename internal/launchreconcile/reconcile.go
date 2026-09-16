@@ -36,6 +36,7 @@ const (
 )
 
 type Event struct {
+	ReviewerID             string `json:"reviewer_id,omitempty"`
 	RunID                  string `json:"run_id"`
 	Bucket                 string `json:"bucket"`
 	Provider               string `json:"provider"`
@@ -109,6 +110,7 @@ type environmentOverride struct {
 // causeReviewRequest mirrors the exact public container review request. Keep
 // this private: the environment is used once for identity binding, then dropped.
 type causeRequest struct {
+	ReviewerID        string `json:"reviewer_id,omitempty"`
 	RunID             string `json:"run_id"`
 	Repository        string `json:"repository,omitempty"`
 	PullNumber        int    `json:"pull_number,omitempty"`
@@ -285,15 +287,24 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 	if err != nil {
 		return Result{}, failure("canonical_run", "run_manifest_read_failed", fmt.Errorf("canonical run manifest could not be verified: %w", err))
 	}
-	if !contains(loaded.Manifest.SelectedProviders, event.Provider) {
+	if !contains(loaded.Manifest.ReviewerIDs(), manifests.ReviewerKey(event.Provider, event.ReviewerID)) {
 		return Result{}, failure("canonical_run", "unselected_provider", fmt.Errorf("provider is not selected by the canonical run manifest"))
+	}
+	if loaded.Manifest.Settings != nil {
+		item, ok := loaded.Manifest.Settings.Settings.FindInstance(manifests.ReviewerKey(event.Provider, event.ReviewerID))
+		if !ok || item.Provider != event.Provider {
+			return Result{}, failure("canonical_run", "provider_mismatch", fmt.Errorf("reviewer provider differs from frozen run settings"))
+		}
 	}
 	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
 	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, manifestKey); err != nil {
 		return Result{}, failure("provider_manifest_existence", "existence_check_failed", fmt.Errorf("provider completion existence check failed: %w", err))
 	} else if found {
 		m, decodeErr := manifests.DecodeProviderAttempt(existing)
-		model, reasoning, selectionErr := selection(loaded.Manifest, event.Provider)
+		model, reasoning, selectionErr := selection(loaded.Manifest, manifests.ReviewerKey(event.Provider, event.ReviewerID))
+		if decodeErr == nil && m.ReviewerKey() != manifests.ReviewerKey(event.Provider, event.ReviewerID) {
+			return Result{}, failure("provider_manifest_validation", "invalid_existing_manifest", fmt.Errorf("existing completion belongs to another reviewer instance"))
+		}
 		if decodeErr != nil || selectionErr != nil || m.RunID != event.RunID || m.Provider != event.Provider || m.ProviderAttemptID != event.ProviderAttemptID || m.Input.RunManifestPath != "run-manifest.json" || m.Input.RunManifestSHA256 != loaded.SHA256 || m.Input.RunManifestSizeBytes != loaded.Size || m.Model != model || m.Reasoning != reasoning {
 			return Result{}, failure("provider_manifest_validation", "invalid_existing_manifest", fmt.Errorf("existing provider completion manifest is invalid"))
 		}
@@ -330,7 +341,7 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 	if retained.Retryable && event.LaunchAttempt < maxLaunchTry {
 		return Result{Status: "retry", LaunchAttempt: event.LaunchAttempt + 1, EvidencePath: evidencePath}, nil
 	}
-	model, reasoning, err := selection(loaded.Manifest, event.Provider)
+	model, reasoning, err := selection(loaded.Manifest, manifests.ReviewerKey(event.Provider, event.ReviewerID))
 	if err != nil {
 		return Result{}, err
 	}
@@ -339,6 +350,7 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 		started, stopped = cause.CreatedAt.Time, cause.StoppedAt.Time
 	}
 	manifest := manifests.ProviderAttempt{
+		ReviewerID:    event.ReviewerID,
 		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, ProviderAttemptID: event.ProviderAttemptID, Provider: event.Provider,
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: loaded.SHA256, RunManifestSizeBytes: loaded.Size},
 		Model: model, Reasoning: reasoning, Outcome: "failed", Classification: string(reviewer.LaunchFailed),
@@ -346,6 +358,10 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 		StartedAt: started.UTC().Format(time.RFC3339Nano), CompletedAt: stopped.UTC().Format(time.RFC3339Nano), ElapsedMS: max(0, stopped.Sub(started).Milliseconds()),
 		CheckoutIntegrity: "unknown", RecordedBy: "orchestration",
 		LaunchEvidence: &manifests.LinkedObject{Path: evidencePath, SizeBytes: evidenceSize, SHA256: evidenceSHA},
+	}
+	if loaded.Manifest.Settings != nil {
+		item, _ := loaded.Manifest.Settings.Settings.FindInstance(manifests.ReviewerKey(event.Provider, event.ReviewerID))
+		manifest.ReviewerLabel, manifest.ReviewIntensity = item.Label, item.ReviewIntensity
 	}
 	manifestRaw, err := stage.EncodeAttempt(manifest)
 	if err != nil {
@@ -597,7 +613,7 @@ func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
 		return taskCause{}, nil, fmt.Errorf("terminal task cause does not prove a pre-start failure")
 	}
 	request, err := causeReviewRequest(cause)
-	if err != nil || request.RunID != e.RunID || request.Bucket != e.Bucket || request.Provider != e.Provider || request.ProviderAttemptID != e.ProviderAttemptID {
+	if err != nil || request.RunID != e.RunID || request.Bucket != e.Bucket || request.Provider != e.Provider || manifests.ReviewerKey(request.Provider, request.ReviewerID) != manifests.ReviewerKey(e.Provider, e.ReviewerID) || request.ProviderAttemptID != e.ProviderAttemptID {
 		return taskCause{}, nil, fmt.Errorf("terminal task cause does not match the provider attempt")
 	}
 	return cause, nil, nil
@@ -821,7 +837,11 @@ func putCanonical(ctx context.Context, store artifacts.Store, bucket, key string
 
 func selection(run prepare.Manifest, provider string) (string, string, error) {
 	if run.Settings != nil {
-		s := run.Settings.Settings.Reviewers[provider].Selection
+		item, ok := run.Settings.Settings.FindInstance(provider)
+		if !ok || !item.Enabled {
+			return "", "", fmt.Errorf("reviewer instance is not selected")
+		}
+		s := item.Selection
 		return s.Model, s.Reasoning, nil
 	}
 	s := reviewsettings.Defaults().Reviewers[provider].Selection

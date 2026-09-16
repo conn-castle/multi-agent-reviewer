@@ -1,8 +1,10 @@
 package normalize
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,25 @@ import (
 )
 
 const hunkDiff = "diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+widget\n"
+
+func TestCallLogCompactsArtifactsOnlyWithCompleteEvidence(t *testing.T) {
+	record := CallRecord{ExecutionEvidence: &reviewer.EvidenceReference{Path: "index.json", Complete: true}}
+	for i := 0; i < 40; i++ {
+		record.Turns = append(record.Turns, TurnRecord{Number: i + 1, Artifact: strings.Repeat("x", 1<<20), ArtifactSHA256: "retained-hash"})
+	}
+	result := PipelineResult{}
+	if err := appendCall(&result, record); err == nil {
+		t.Fatal("aggregate history limit not reported")
+	}
+	if len(result.Log) != 1 {
+		t.Fatal("lost call identity on artifact compaction")
+	}
+	for _, turn := range result.Log[0].Turns {
+		if turn.Artifact != "" || !turn.ArtifactInEvidence || turn.ArtifactSHA256 != "retained-hash" {
+			t.Fatal("compaction lost artifact correlation")
+		}
+	}
+}
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -52,27 +73,25 @@ func (n *findingTestNormalizer) Normalize(_ context.Context, req Request) error 
 	var body []byte
 	if req.Operation == OpExtract {
 		time.Sleep(20 * time.Millisecond)
-		var p struct {
-			Lines []string `json:"lines"`
-		}
-		if err := json.Unmarshal(input, &p); err != nil {
-			return err
-		}
-		segments := []SourceSelection{}
-		for i, text := range p.Lines {
+		for _, line := range bytes.SplitAfter(input, []byte{'\n'}) {
+			text := string(line)
 			if text == "" {
 				continue
 			}
-			segment := SourceSelection{StartLine: i + 1, Kind: "finding"}
+			args := []string{"add"}
 			if strings.Contains(text, "widget") {
-				segment.Path = "README"
-				segment.Line = 99
-				segment.Side = SideRight
-				segment.Quote = "widget"
+				args = append(args, "--path", "README", "--line", "99", "--quote", "widget")
 			}
-			segments = append(segments, segment)
+			var out strings.Builder
+			if RunFindingTool(args, strings.NewReader(text), &out, &out, toolEnv(req.InputPath, req.OutputPath)) != 0 {
+				return &testToolError{out.String()}
+			}
 		}
-		body, _ = json.Marshal(map[string]any{"segments": segments})
+		var out strings.Builder
+		if RunFindingTool([]string{"finish"}, strings.NewReader(""), &out, &out, toolEnv(req.InputPath, req.OutputPath)) != 0 {
+			return &testToolError{out.String()}
+		}
+		return nil
 	} else {
 		var p struct {
 			Findings []SourceFinding `json:"findings"`

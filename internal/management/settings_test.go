@@ -241,7 +241,7 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 	}
 	cookie := f.login(t)
 	page := f.request("GET", "/settings?repository=42", nil, cookie)
-	if page.Code != 200 || !strings.Contains(page.Body.String(), `data-source="codex_source" checked`) || !strings.Contains(page.Body.String(), `/assets/settings.js`) {
+	if page.Code != 200 || !strings.Contains(page.Body.String(), `name="reviewers_inherit" checked`) || !strings.Contains(page.Body.String(), `/assets/settings.js`) {
 		t.Fatal(page.Code, page.Body.String())
 	}
 	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {"42"}}
