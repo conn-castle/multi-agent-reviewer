@@ -70,6 +70,19 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	if err := validateJSON(runSchema, configuredRaw); err != nil {
 		t.Fatal("settings-bearing manifest rejected", err)
 	}
+	var both map[string]any
+	if err := json.Unmarshal(configuredRaw, &both); err != nil {
+		t.Fatal(err)
+	}
+	inner := both["settings"].(map[string]any)["settings"].(map[string]any)
+	inner["reviewer_instances"] = []any{map[string]any{"id": "claude", "label": "Claude", "provider": "claude", "enabled": true, "model": "opus", "reasoning": "high"}}
+	bothRaw, err := json.Marshal(both)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateJSON(runSchema, bothRaw); err == nil {
+		t.Fatal("legacy and instance settings formats were both accepted")
+	}
 
 	for _, badPath := range []string{"..", ".", "../secret", "a/../b", "a/./b", "dir/.."} {
 		var runObj map[string]any

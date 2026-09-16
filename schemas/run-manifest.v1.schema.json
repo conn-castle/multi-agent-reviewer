@@ -59,7 +59,7 @@
         "settings": {
           "type": "object", "additionalProperties": false,
           "required": ["synthesis"],
-          "anyOf": [{"required":["reviewers"]},{"required":["reviewer_instances"],"properties":{"reviewer_instances":{"type":"array"}}}],
+          "oneOf": [{"required":["reviewers"]},{"required":["reviewer_instances"],"properties":{"reviewer_instances":{"type":"array"}}}],
           "properties": {
             "reviewer_instances": {"type":["array","null"],"items":{"$ref":"#/$defs/instance"}},
             "automatic_followups": {"type": "integer", "minimum": 0},

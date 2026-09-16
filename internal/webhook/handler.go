@@ -146,6 +146,10 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	if err != nil {
 		return reply(500, "review input could not be created")
 	}
+	// Delivery identity pins the run prefix and Step Functions name so a
+	// redelivery reuses the first stored input instead of leaking another.
+	id := sha256.Sum256([]byte(delivery))
+	input.RunID = hex.EncodeToString(id[:])[:16]
 	raw, err := hosted.EncodeExecution(ctx, input, h.Store)
 	if err != nil {
 		slog.Error("review execution input failed", "run_id", input.RunID, "delivery_id", delivery, "error", err)
@@ -153,7 +157,6 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	}
 	// Delivery identity suppresses transport retries. Preparation independently
 	// claims the resolved head, including when different deliveries reach it.
-	id := sha256.Sum256([]byte(delivery))
 	name := fmt.Sprintf("github-%x", id[:])
 	_, err = h.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(h.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
 	var exists *types.ExecutionAlreadyExists

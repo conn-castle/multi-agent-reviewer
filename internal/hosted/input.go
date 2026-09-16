@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -28,7 +29,19 @@ func EncodeExecution(ctx context.Context, input ExecutionInput, store artifacts.
 			return nil, err
 		}
 		size, sum := artifacts.HashBytes(body)
-		if err := store.PutImmutable(ctx, input.Bucket, key, bytes.NewReader(body), size, sum, "application/json"); err != nil {
+		err = store.PutImmutable(ctx, input.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
+		if errors.Is(err, artifacts.ErrAlreadyExists) {
+			var buf bytes.Buffer
+			size, sum, err = store.GetExact(ctx, input.Bucket, key, &buf, artifacts.MaxManifestBytes)
+			if err != nil {
+				return nil, err
+			}
+			var stored ExecutionInput
+			if json.Unmarshal(buf.Bytes(), &stored) != nil || stored.RunID != input.RunID {
+				return nil, fmt.Errorf("existing execution input is invalid")
+			}
+			input = stored
+		} else if err != nil {
 			return nil, err
 		}
 		input.StoredInput = &manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: size, SHA256: sum}

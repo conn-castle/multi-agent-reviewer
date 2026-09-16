@@ -45,7 +45,7 @@ func Render(runID, headCommit string, review normalize.Review, manifests ...prep
 		var scope strings.Builder
 		for _, p := range m.ReviewerIDs() {
 			r := m.ReviewRanges[p]
-			fmt.Fprintf(&scope, "- %s: %s review `%s...%s` (%s).\n", p, r.Scope, r.BaseCommit, headCommit, r.Reason)
+			fmt.Fprintf(&scope, "- %s: %s review `%s...%s` (%s).\n", normalize.EscapeMarkdown(m.ReviewerDisplay(p)), r.Scope, r.BaseCommit, headCommit, r.Reason)
 		}
 		if prepare.HasIncrementalRange(m.ReviewerIDs(), m.ReviewRanges) {
 			scope.WriteString("\nIncremental reviews cover only those changes. Earlier findings are not reassessed or resolved by a clean incremental review.\n\n")

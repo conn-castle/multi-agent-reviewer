@@ -9,6 +9,7 @@ const digest = body => createHash('sha256').update(body).digest('hex');
 const identity = value => typeof value === 'string' && /^[a-zA-Z0-9_./:+@ -]{1,250}$/.test(value) ? value : undefined;
 const timestamp = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+-]+Z?$/.test(value) ? value : undefined;
 const number = value => Number.isFinite(value) && value >= 0 ? value : undefined;
+const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+|finding-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
 
 export function inspectRun(directory) {
   const root = resolve(directory);
@@ -107,7 +108,7 @@ export function inspectRun(directory) {
         entries.push(entry);
       }
     } finally { handle.closeSync(); }
-    const hasChunks=entries.some(e=>/^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+)$/.test(e.name));
+    const hasChunks=entries.some(e=>evidenceChunkName.test(e.name));
     if(hasChunks && !entries.some(e=>e.name==='index.json')) report.gaps.push({path:relative(root,dir),reason:'terminal evidence index missing; retained chunks may be partial'});
     for (const entry of entries) {
       if(traversalStopped) return;
@@ -137,6 +138,12 @@ export function inspectRun(directory) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
           if(obj.schema_version==='provider-attempt-manifest.v3' && obj.recorded_by==='orchestration') referencedObject(obj.launch_evidence,path,obj);
+          else if(['normalization-attempt-manifest.v5','normalization-attempt-manifest.v6'].includes(obj.schema_version) && obj.call_log) {
+            // Normalization retains a separate capture for each extraction,
+            // grouping or correction call, not one top-level native capture.
+            const calls=JSON.parse(read(join(dirname(file),obj.call_log.path),32*1024*1024));
+            if(obj.call_log.path!=='call-log' || !Array.isArray(calls) || !calls.length || calls.some(c=>!c?.execution_evidence)) report.gaps.push({path,reason:'normalization call evidence missing'});
+          }
           else if(!obj.execution_evidence) report.gaps.push({path, reason:'referenced evidence index missing'});
           else referencedIndex(obj.execution_evidence, path);
         } else if(obj.schema_version==='provider-launch-evidence.v1') {
@@ -152,7 +159,7 @@ export function inspectRun(directory) {
           if(Array.isArray(obj.invocations)) capture.invocations=obj.invocations.map(inv=>({number:number(inv.number),started:timestamp(inv.started),completed:timestamp(inv.finished),elapsed_ms:number(inv.elapsed_ms),exit_code:Number.isInteger(inv.exit_code)?inv.exit_code:undefined,signal:identity(inv.signal),outcome:identity(inv.outcome),native_status:identity(inv.native_status),conversation_id:identity(inv.conversation_id)}));
           for(const chunk of obj.chunks ?? []) {
             const name=basename(chunk.key);
-            if(!/^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+)$/.test(name)) throw Error('Invalid evidence chunk identity');
+            if(!evidenceChunkName.test(name)) throw Error('Invalid evidence chunk identity');
             checked(join(dirname(file),name),chunk.bytes,chunk.sha256);
             capture.uploads.push({stream:identity(chunk.stream),invocation:number(chunk.invocation),bytes:number(chunk.bytes),queued:timestamp(chunk.time),committed:timestamp(chunk.committed_at),upload_ms:number(chunk.upload_ms)});
           }

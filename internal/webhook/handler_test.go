@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -8,11 +9,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -169,6 +172,8 @@ func TestInvalidAndUnneededDeliveriesDoNotStartWork(t *testing.T) {
 func TestDeliveryRedeliveryAndStartFailure(t *testing.T) {
 	f := &fakeStarter{}
 	h := testHandler(f)
+	store := &recordingStore{objects: map[string][]byte{}}
+	h.Store = store
 	req := signedRequest("synchronize")
 	_, _ = h.Handle(context.Background(), req)
 	f.err = &types.ExecutionAlreadyExists{}
@@ -176,9 +181,69 @@ func TestDeliveryRedeliveryAndStartFailure(t *testing.T) {
 	if out.StatusCode != 200 || *f.calls[0].Name != *f.calls[1].Name {
 		t.Fatal("delivery identity was not reused")
 	}
+	if store.puts != 2 || len(store.objects) != 1 {
+		t.Fatalf("redelivery leaked stored input puts=%d objects=%d", store.puts, len(store.objects))
+	}
+	var first, second hosted.ExecutionInput
+	if err := json.Unmarshal([]byte(*f.calls[0].Input), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(*f.calls[1].Input), &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.RunID != second.RunID || first.StoredInput == nil || second.StoredInput == nil || first.StoredInput.SHA256 != second.StoredInput.SHA256 {
+		t.Fatalf("redelivery changed stored run identity first=%+v second=%+v", first, second)
+	}
 	f.err = errors.New("unavailable")
 	out, _ = h.Handle(context.Background(), req)
 	if out.StatusCode != 503 {
 		t.Fatal("start failure was hidden")
 	}
+}
+
+type recordingStore struct {
+	objects map[string][]byte
+	puts    int
+}
+
+func (s *recordingStore) HeadBucket(context.Context, string) error { return nil }
+func (s *recordingStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha, _ string) error {
+	s.puts++
+	if _, ok := s.objects[key]; ok {
+		return artifacts.ErrAlreadyExists
+	}
+	raw, err := io.ReadAll(body)
+	if err != nil || int64(len(raw)) != size {
+		return errors.New("bad body")
+	}
+	_, got := artifacts.HashBytes(raw)
+	if got != sha {
+		return errors.New("bad digest")
+	}
+	s.objects[key] = append([]byte(nil), raw...)
+	return nil
+}
+func (s *recordingStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sha string) error {
+	raw, ok := s.objects[key]
+	if !ok {
+		return errors.New("missing")
+	}
+	gotSize, gotSHA := artifacts.HashBytes(raw)
+	if gotSize != size || gotSHA != sha {
+		return errors.New("identity mismatch")
+	}
+	_, err := dest.Write(raw)
+	return err
+}
+func (s *recordingStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
+	raw, ok := s.objects[key]
+	if !ok {
+		return 0, "", errors.New("missing")
+	}
+	if int64(len(raw)) > max {
+		return 0, "", errors.New("too large")
+	}
+	_, _ = io.Copy(dest, bytes.NewReader(raw))
+	size, sha := artifacts.HashBytes(raw)
+	return size, sha, nil
 }

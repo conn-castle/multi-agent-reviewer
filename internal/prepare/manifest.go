@@ -236,6 +236,16 @@ func (m Manifest) ReviewerIDs() []string {
 	}
 	return m.SelectedProviders
 }
+
+// ReviewerDisplay is the operator-facing name for a selected reviewer ID.
+func (m Manifest) ReviewerDisplay(id string) string {
+	if m.Settings != nil {
+		if item, ok := m.Settings.Settings.FindInstance(id); ok {
+			return item.DisplayLabel()
+		}
+	}
+	return id
+}
 func (r Request) SelectedReviewerIDs() []string {
 	if r.ReviewerIDs != nil {
 		return r.ReviewerIDs

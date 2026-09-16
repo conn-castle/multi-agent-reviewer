@@ -1,11 +1,13 @@
 package finalize
 
 import (
+	"strings"
+	"testing"
+
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
-	"strings"
-	"testing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
@@ -43,5 +45,26 @@ func TestFullAdmittedReviewDoesNotClaimIncrementalScope(t *testing.T) {
 	}
 	if !strings.Contains(r.Body, "codex: full") || strings.Contains(r.Body, "Earlier findings are not reassessed") {
 		t.Fatalf("full review mislabeled as incremental: %s", r.Body)
+	}
+}
+
+func TestScopeUsesConfiguredReviewerLabel(t *testing.T) {
+	head := strings.Repeat("b", 40)
+	base := strings.Repeat("a", 40)
+	id := "reviewer-00000000-0000-4000-8000-000000000001"
+	snapshot := reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: reviewsettings.Settings{Instances: []reviewsettings.Instance{{ID: id, Label: "Opus comparison", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}}}}}
+	m := prepare.Manifest{
+		Admission:         &reviewprogress.Admission{},
+		SelectedReviewers: []string{id},
+		SelectedProviders: []string{"claude"},
+		Settings:          &snapshot,
+		ReviewRanges:      map[string]prepare.ReviewRange{id: {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"}},
+	}
+	r, err := Render("abcdefghijklmnop", head, normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.Body, "Opus comparison: full") || strings.Contains(r.Body, id) {
+		t.Fatalf("published opaque id: %s", r.Body)
 	}
 }

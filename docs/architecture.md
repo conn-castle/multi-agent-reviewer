@@ -1020,7 +1020,8 @@ Legacy runs do not acquire invented coverage.
 
 Preparation writes `runs/<run-id>/preparation.json`, which Step Functions reads
 to distinguish a prepared snapshot, duplicate or exhausted automatic allowance.
-The last case completes a neutral Check without starting providers.
+The last case stays silent: status reporting records `skipped` and does not
+open or update a GitHub Check, matching the exhausted-allowance policy above.
 Missing/invalid results
 and S3 failures fail the workflow; they are not interpreted as duplicates.
 Full native review history remains in S3/Aurora, independently of admission state.

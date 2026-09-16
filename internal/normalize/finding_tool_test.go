@@ -125,6 +125,32 @@ func TestFindingToolRepeatedSeparatorsUseListedPassageIDs(t *testing.T) {
 	}
 }
 
+func TestFindingToolHeredocNewlineMatchesScopedGap(t *testing.T) {
+	dir := t.TempDir()
+	source := writeFile(t, dir, "source.md", "The defect is here.\nKeep this.\nThe defect is here.")
+	state := filepath.Join(dir, "findings.json")
+	call := func(want int, text string, args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		got := RunFindingTool(args, strings.NewReader(text), &out, io.Discard, toolEnv(source, state))
+		if got != want {
+			t.Fatalf("%v: code %d, want %d: %s", args, got, want, out.String())
+		}
+		return out.String()
+	}
+	call(0, "Keep this.\n", "add", "--kind", "context", "--reason", "Separator")
+	var listing struct {
+		Unaccounted []findingGap `json:"unaccounted"`
+	}
+	if err := json.Unmarshal([]byte(call(0, "", "list")), &listing); err != nil || len(listing.Unaccounted) < 2 {
+		t.Fatalf("listing=%+v err=%v", listing, err)
+	}
+	gap := listing.Unaccounted[len(listing.Unaccounted)-1]
+	if got := call(0, "The defect is here.\n", "add", "--within", gap.ID); !strings.Contains(got, "text-") {
+		t.Fatalf("scoped heredoc rejected: %s", got)
+	}
+}
+
 func TestFindingToolConcurrentAdds(t *testing.T) {
 	dir := t.TempDir()
 	source := writeFile(t, dir, "source.md", "First issue.\nSecond issue.")

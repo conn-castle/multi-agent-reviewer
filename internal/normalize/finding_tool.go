@@ -108,14 +108,6 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		if err != nil || len(text) > ModelInputLimitBytes {
 			return errors.New("cannot read bounded source text")
 		}
-		// A shell heredoc adds a final newline. Accept that transport newline
-		// only when the exact supplied bytes do not occur in the original.
-		if bytes.Count(source, text) == 0 && bytes.HasSuffix(text, []byte{'\n'}) {
-			text = bytes.TrimSuffix(text, []byte{'\n'})
-		}
-		if len(text) == 0 || strings.TrimSpace(string(text)) == "" {
-			return errors.New("submit the full finding or non-finding text; whitespace is accounted for automatically")
-		}
 		search, base := source, 0
 		if *within != "" {
 			found := false
@@ -130,6 +122,14 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 			if !found {
 				return errors.New("unaccounted passage changed or does not exist; run findings list again")
 			}
+		}
+		// A shell heredoc adds a final newline. Accept that transport newline
+		// only when the exact supplied bytes do not occur in the match window.
+		if bytes.Count(search, text) == 0 && bytes.HasSuffix(text, []byte{'\n'}) {
+			text = bytes.TrimSuffix(text, []byte{'\n'})
+		}
+		if len(text) == 0 || strings.TrimSpace(string(text)) == "" {
+			return errors.New("submit the full finding or non-finding text; whitespace is accounted for automatically")
 		}
 		matches := exactOccurrences(search, text)
 		if matches != 1 {

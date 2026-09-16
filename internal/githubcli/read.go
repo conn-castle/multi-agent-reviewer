@@ -43,7 +43,7 @@ func transientReadFailure(err *RequestError) bool {
 	case "timeout", "dns", "connection_reset", "connection_refused":
 		return true
 	case "http":
-		return err.Diagnostic.Status == 502 || err.Diagnostic.Status == 503 || err.Diagnostic.Status == 504
+		return err.Diagnostic.Status == 500 || err.Diagnostic.Status == 502 || err.Diagnostic.Status == 503 || err.Diagnostic.Status == 504
 	default:
 		return false
 	}

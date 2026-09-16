@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Instance identifies one reviewer independently of its provider, settings,
@@ -30,7 +31,7 @@ func ValidateInstances(instances []Instance) error {
 			return fmt.Errorf("reviewer IDs must be unique lowercase identifiers (1–64 characters)")
 		}
 		seen[item.ID] = true
-		if strings.TrimSpace(item.Label) == "" || len(item.Label) > 100 || strings.ContainsAny(item.Label, "\r\n") {
+		if strings.TrimSpace(item.Label) == "" || utf8.RuneCountInString(item.Label) > 100 || strings.ContainsAny(item.Label, "\r\n") {
 			return fmt.Errorf("reviewer %s needs a single-line label (1–100 characters)", item.ID)
 		}
 		if !Known(item.Provider) {
@@ -56,6 +57,22 @@ func (s Settings) ReviewerInstances() []Instance {
 		}
 	}
 	return items
+}
+
+// DisplayLabel is the operator-facing name for one instance. Legacy provider
+// rows keep the provider identity; configured labels replace opaque IDs.
+func (item Instance) DisplayLabel() string {
+	label := strings.TrimSpace(item.Label)
+	if label != "" && label != item.Provider {
+		return label
+	}
+	if item.ID != "" && item.ID != item.Provider {
+		return item.ID
+	}
+	if item.Provider != "" {
+		return item.Provider
+	}
+	return item.ID
 }
 
 func (s Settings) FindInstance(id string) (Instance, bool) {

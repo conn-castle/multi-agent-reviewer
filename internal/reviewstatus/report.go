@@ -16,6 +16,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -152,8 +153,8 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if err != nil {
 		return err
 	}
+	var run prepare.Manifest
 	if runRaw != nil {
-		var run prepare.Manifest
 		if json.Unmarshal(runRaw, &run) != nil || prepare.ValidateStandaloneManifest(run) != nil || run.RunID != req.RunID || run.PullRequest != req.PullNumber || !strings.EqualFold(run.Repository.Owner+"/"+run.Repository.Name, req.Repository) {
 			return fmt.Errorf("review run manifest is invalid")
 		}
@@ -183,13 +184,9 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	}
 	var summary strings.Builder
 	if runRaw != nil {
-		var run prepare.Manifest
-		if err := json.Unmarshal(runRaw, &run); err != nil {
-			return err
-		}
 		for _, p := range run.ReviewerIDs() {
 			if scope, ok := run.ReviewRanges[p]; ok {
-				fmt.Fprintf(&summary, "- %s: %s review `%s...%s` (%s).\n", p, scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
+				fmt.Fprintf(&summary, "- %s: %s review `%s...%s` (%s).\n", normalize.EscapeMarkdown(run.ReviewerDisplay(p)), scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
 			}
 		}
 		if prepare.HasIncrementalRange(run.ReviewerIDs(), run.ReviewRanges) {
@@ -251,12 +248,16 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 				}
 			}
 		}
-		add(provider.ReviewerKey(), class)
+		label := provider.ReviewerKey()
+		if runRaw != nil {
+			label = normalize.EscapeMarkdown(run.ReviewerDisplay(provider.ReviewerKey()))
+		}
+		add(label, class)
 		if detail != "" {
 			fmt.Fprintf(&summary, "  Diagnostic: %s\n", detail)
 		}
 		if incomplete {
-			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", provider.ReviewerKey())
+			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
 		}
 	}
 	normRaw, err := read(manifests.NormalizationAttemptPath(req.NormalizationAttemptID))

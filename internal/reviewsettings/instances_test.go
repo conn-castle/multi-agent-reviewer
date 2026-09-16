@@ -3,6 +3,7 @@ package reviewsettings
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -46,6 +47,27 @@ func TestRepeatedReviewerInstancesRoundTripAndOverride(t *testing.T) {
 	override, err = loaded.Resolve(42)
 	if err != nil || len(override.Settings.Enabled()) != 0 {
 		t.Fatal("empty list did not disable reviews", err)
+	}
+}
+
+func TestValidateInstancesCountsUnicodeCharacters(t *testing.T) {
+	label := strings.Repeat("é", 100)
+	item := Instance{ID: "opus-a", Label: label, Provider: "claude", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}}
+	if err := ValidateInstances([]Instance{item}); err != nil {
+		t.Fatal(err)
+	}
+	item.Label = label + "é"
+	if err := ValidateInstances([]Instance{item}); err == nil {
+		t.Fatal("101-character label accepted")
+	}
+}
+
+func TestDisplayLabelPrefersConfiguredNameOverProviderID(t *testing.T) {
+	if (Instance{ID: "claude", Label: "claude", Provider: "claude"}).DisplayLabel() != "claude" {
+		t.Fatal("legacy provider row changed identity")
+	}
+	if (Instance{ID: "reviewer-00000000-0000-4000-8000-000000000001", Label: "Opus comparison", Provider: "claude"}).DisplayLabel() != "Opus comparison" {
+		t.Fatal("configured label ignored")
 	}
 }
 

@@ -46,13 +46,17 @@ func (s ProviderSource) ReviewerKey() string {
 func (s ProviderSource) DisplayName() string {
 	name := providerHeading(s.Provider) + " · " + s.Model
 	label := strings.TrimSpace(s.Label)
-	if label == "" {
+	if label == "" || label == s.Provider {
 		label = s.ReviewerID
 	}
-	if label == "" {
+	if label == s.Provider {
+		label = ""
+	}
+	if label != "" {
+		name += " · " + EscapeMarkdown(label)
+	} else if s.ReviewerID == "" && strings.TrimSpace(s.Label) == "" {
 		return name
 	}
-	name += " · " + escapeMarkdown(label)
 	if s.Reasoning != "" {
 		name += " · " + s.Reasoning + " reasoning"
 	}
@@ -62,7 +66,7 @@ func (s ProviderSource) DisplayName() string {
 	return name
 }
 
-func escapeMarkdown(s string) string {
+func EscapeMarkdown(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) * 2)
 	for _, r := range s {

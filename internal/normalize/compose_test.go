@@ -80,6 +80,10 @@ func TestDisplayNameUsesConfiguredLabelAndEscapesMarkdown(t *testing.T) {
 	if legacy != "Claude · opus" {
 		t.Fatalf("legacy=%q", legacy)
 	}
+	hostedLegacy := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "claude", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
+	if hostedLegacy != "Claude · opus · high reasoning · medium review" || strings.Contains(hostedLegacy, " · claude · ") {
+		t.Fatalf("hosted legacy=%q", hostedLegacy)
+	}
 }
 
 func TestComposeModelInputAcceptsMaximumBoundedPieces(t *testing.T) {

@@ -10,26 +10,28 @@ import (
 )
 
 func TestRESTReadRecoversTransientFailures(t *testing.T) {
-	for _, paginate := range []bool{false, true} {
-		t.Run(fmt.Sprint(paginate), func(t *testing.T) {
-			t.Parallel()
-			calls := 0
-			c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
-				calls++
-				if calls < 3 {
-					return []byte("HTTP/2.0 503 Service Unavailable\r\nX-Github-Request-Id: retry-123\r\n\r\n{}"), &CommandError{Name: "gh", ExitCode: 1}
+	for _, status := range []int{500, 502, 503, 504} {
+		for _, paginate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/%v", status, paginate), func(t *testing.T) {
+				t.Parallel()
+				calls := 0
+				c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+					calls++
+					if calls < 3 {
+						return []byte(fmt.Sprintf("HTTP/2.0 %d Error\r\nX-Github-Request-Id: retry-123\r\n\r\n{}", status)), &CommandError{Name: "gh", ExitCode: 1}
+					}
+					return []byte(`[[{"id":7}]]`), nil
+				}}
+				read := c.Get
+				if paginate {
+					read = c.Slurp
 				}
-				return []byte(`[[{"id":7}]]`), nil
-			}}
-			read := c.Get
-			if paginate {
-				read = c.Slurp
-			}
-			status, body, err := read(context.Background(), "repos/acme/widget/rulesets")
-			if err != nil || status != 200 || calls != 3 || string(body) != `[[{"id":7}]]` {
-				t.Fatalf("status=%d calls=%d body=%s err=%v", status, calls, body, err)
-			}
-		})
+				gotStatus, body, err := read(context.Background(), "repos/acme/widget/rulesets")
+				if err != nil || gotStatus != 200 || calls != 3 || string(body) != `[[{"id":7}]]` {
+					t.Fatalf("status=%d calls=%d body=%s err=%v", gotStatus, calls, body, err)
+				}
+			})
+		}
 	}
 }
 
