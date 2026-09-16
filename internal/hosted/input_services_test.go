@@ -46,6 +46,9 @@ func TestLocalS3ConcurrentDeliveriesReuseOneCompleteDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	second.RunID = first.RunID
+	if _, found, err := ReuseStoredExecution(ctx, store, first); err != nil || found {
+		t.Fatalf("new delivery existence: found=%v err=%v", found, err)
+	}
 	if first.Providers[0].ProviderAttemptID == second.Providers[0].ProviderAttemptID {
 		t.Fatal("test requires distinct competing schedules")
 	}
@@ -69,6 +72,10 @@ func TestLocalS3ConcurrentDeliveriesReuseOneCompleteDescriptor(t *testing.T) {
 	}
 	if !bytes.Equal(a.body, b.body) {
 		t.Fatal("same delivery produced different workflow schedules")
+	}
+	reused, found, err := ReuseStoredExecution(ctx, store, first)
+	if err != nil || !found || !bytes.Equal(reused, a.body) {
+		t.Fatalf("redelivery did not restore canonical schedule: found=%v err=%v", found, err)
 	}
 	var compact ExecutionInput
 	if err := json.Unmarshal(a.body, &compact); err != nil || compact.StoredInput == nil {

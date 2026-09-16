@@ -134,6 +134,10 @@ export function inspectRun(directory) {
           const runMatched=!providerAttempt || Boolean(runIdentity) && obj.run_id===runIdentity;
           if(providerAttempt && !runMatched) report.gaps.push({path,reason:'provider attempt run identity invalid'});
           report.attempts.push({path,schema:identity(obj.schema_version),provider:identity(obj.provider),reviewer_id:identity(obj.reviewer_id ?? obj.provider),review_intensity:identity(obj.review_intensity),attempt:identity(obj.provider_attempt_id ?? obj.normalization_attempt_id),outcome:identity(obj.outcome),classification:identity(obj.classification),model:identity(obj.model),reasoning:identity(obj.reasoning),started:timestamp(obj.started_at),completed:timestamp(obj.completed_at),elapsed_ms:number(obj.elapsed_ms),failure_detail_available:typeof obj.failure==='string',run:runMatched?identity(obj.run_id):undefined});
+          if(['normalization-attempt-manifest.v5','normalization-attempt-manifest.v6'].includes(obj.schema_version) && obj.call_log && obj.call_log.path!=='call-log') {
+            report.gaps.push({path,reason:'normalization call-log reference invalid'});
+            continue;
+          }
           for(const key of ['native_output','normalized_output','call_log','model_input','instruction','output_schema']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
@@ -142,7 +146,7 @@ export function inspectRun(directory) {
             // Normalization retains a separate capture for each extraction,
             // grouping or correction call, not one top-level native capture.
             const calls=JSON.parse(read(join(dirname(file),obj.call_log.path),32*1024*1024));
-            if(obj.call_log.path!=='call-log' || !Array.isArray(calls) || !calls.length || calls.some(c=>!c?.execution_evidence)) report.gaps.push({path,reason:'normalization call evidence missing'});
+            if(!Array.isArray(calls) || !calls.length || calls.some(c=>!c?.execution_evidence)) report.gaps.push({path,reason:'normalization call evidence missing'});
           }
           else if(!obj.execution_evidence) report.gaps.push({path, reason:'referenced evidence index missing'});
           else referencedIndex(obj.execution_evidence, path);

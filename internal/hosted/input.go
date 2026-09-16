@@ -68,11 +68,20 @@ func ReuseStoredExecution(ctx context.Context, store artifacts.Store, want Execu
 	if err != nil {
 		return nil, false, err
 	}
+	// GetObject alone cannot distinguish an absent key from AccessDenied
+	// without bucket-list authority. Use the existing exact-prefix probe.
+	existence, ok := store.(interface {
+		ExactObjectExists(context.Context, string, string) (bool, error)
+	})
+	if !ok {
+		return nil, false, fmt.Errorf("execution storage does not support exact existence checks")
+	}
+	found, err := existence.ExactObjectExists(ctx, want.Bucket, key)
+	if err != nil || !found {
+		return nil, false, err
+	}
 	var buf bytes.Buffer
 	size, sum, err := store.GetExact(ctx, want.Bucket, key, &buf, artifacts.MaxManifestBytes)
-	if artifacts.IsNotFound(err) {
-		return nil, false, nil
-	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -88,11 +97,8 @@ func ReuseStoredExecution(ctx context.Context, store artifacts.Store, want Execu
 }
 
 func readStoredExecution(ctx context.Context, store artifacts.Store, bucket, key string) (ExecutionInput, manifests.ObjectIdentity, error) {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, storedInputRetry)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, storedInputRetry)
+	defer cancel()
 	delay := 20 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {

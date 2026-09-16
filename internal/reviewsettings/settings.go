@@ -200,7 +200,7 @@ func (d Document) Validate() error {
 	}
 	for id, o := range d.Repositories {
 		if o.Instances != nil {
-			if len(o.Reviewers) != 0 {
+			if o.Reviewers != nil {
 				return errors.New("choose reviewer_instances, not both reviewer formats")
 			}
 			if err := ValidateInstances(o.Instances); err != nil {

@@ -665,6 +665,15 @@ export class ReviewerStack extends cdk.Stack {
       }),
     );
     reviewMachine.grantStartExecution(webhook);
+    webhook.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:ListBucket"],
+        resources: [bucket.bucketArn],
+        conditions: {
+          StringLike: { "s3:prefix": "runs/*/execution-input.json" },
+        },
+      }),
+    );
     const webhookUrl = webhook.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
     });

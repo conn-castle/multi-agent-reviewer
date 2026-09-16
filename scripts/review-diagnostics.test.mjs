@@ -51,6 +51,17 @@ test('normalization verifies Agent Layer call captures without inventing a top-l
   assert.equal(report.captures[0].integrity,'not_verified');
 });
 
+test('invalid normalization call-log identity is rejected before parsing its sibling',()=>{
+  const {root}=fixture();
+  const attempt='normalization/ponmlkjihgfedcba';
+  mkdirSync(join(root,attempt),{recursive:true});
+  const body=Buffer.from('not JSON');
+  writeFileSync(join(root,attempt,'native-output'),body);
+  writeFileSync(join(root,attempt,'manifest.json'),JSON.stringify({schema_version:'normalization-attempt-manifest.v6',call_log:{path:'native-output',size_bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}}));
+  const gaps=inspectRun(root).gaps.filter(g=>g.path===attempt+'/manifest.json');
+  assert.deepEqual(gaps,[{path:attempt+'/manifest.json',reason:'normalization call-log reference invalid'}]);
+});
+
 test('dispatch-only partial captures still report a missing terminal index',()=>{
   const {root,dir}=fixture();
   writeFileSync(join(dir,'000001-dispatch-provider.events'),'partial');

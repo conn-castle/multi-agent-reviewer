@@ -74,6 +74,18 @@ func TestDisplayLabelPrefersConfiguredNameOverProviderID(t *testing.T) {
 	}
 }
 
+func TestDocumentValidateRejectsOverrideWithBothFormats(t *testing.T) {
+	d := Empty()
+	d.Repositories["42"] = Override{
+		Name:      "acme/widget",
+		Instances: []Instance{{ID: "opus-a", Label: "Opus", Provider: "claude", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}}},
+		Reviewers: map[string]Reviewer{},
+	}
+	if err := d.Validate(); err == nil {
+		t.Fatal("override with instances and an empty reviewers map was accepted")
+	}
+}
+
 func TestReviewerInstancesRejectAmbiguityAndUnsupportedSettings(t *testing.T) {
 	base := Instance{ID: "opus-a", Label: "Opus", Provider: "claude", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}}
 	if err := ValidateInstances([]Instance{base, base}); err == nil {

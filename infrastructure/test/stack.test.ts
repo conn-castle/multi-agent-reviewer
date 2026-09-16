@@ -486,6 +486,15 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
     ),
   );
   expect(reads).toHaveLength(1);
+  const lists = webhookPolicies.flatMap(([, policy]) =>
+    policy.Properties.PolicyDocument.Statement.filter((statement: any) =>
+      actionsOf(statement).includes("s3:ListBucket"),
+    ),
+  );
+  expect(lists).toHaveLength(1);
+  expect(lists[0].Condition).toEqual({
+    StringLike: { "s3:prefix": "runs/*/execution-input.json" },
+  });
   const resources = Array.isArray(reads[0].Resource)
     ? reads[0].Resource
     : [reads[0].Resource];
