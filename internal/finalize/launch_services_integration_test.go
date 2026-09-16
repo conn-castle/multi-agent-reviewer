@@ -332,7 +332,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	}
 	unavailable := "Antigravity · gemini-3.8-flash-low unavailable (launch_failed)."
 	if len(providers) > 4 {
-		unavailable = "Antigravity · gemini-3.8-flash-low · antigravity · low reasoning unavailable (launch_failed)."
+		unavailable = "Antigravity · gemini-3.8-flash-low · low reasoning unavailable (launch_failed)."
 	}
 	if !strings.Contains(pub.body, unavailable) {
 		t.Fatalf("failed provider is not visible: %s", pub.body)
