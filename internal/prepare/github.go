@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -50,9 +51,14 @@ func (h githubCLI) graphql(ctx context.Context, query string, vars map[string]an
 	if err != nil {
 		return nil, fmt.Errorf("GitHub GraphQL request could not be encoded")
 	}
-	out, err := h.run(ctx, "gh", []string{"api", "graphql", "--input", "-"}, RunOpts{Env: ghEnv(), Stdin: payload})
+	out, err := h.client().GraphQL(ctx, payload)
 	if err != nil {
-		return nil, fmt.Errorf("GitHub GraphQL request failed")
+		slog.WarnContext(ctx, "github_graphql_failed", "diagnostic", err.Error())
+		var failure *githubcli.RequestError
+		if errors.As(err, &failure) && (failure.Diagnostic.Status == 403 || failure.Diagnostic.Code == "FORBIDDEN") {
+			return nil, errUnavailable{reason: "GitHub returned 403 for a permission-sensitive resource"}
+		}
+		return nil, err
 	}
 	return decodeGraphQL(out)
 }
@@ -136,20 +142,20 @@ func resolvePullRequest(ctx context.Context, hub githubCLI, owner, name string, 
 	status, repoBody, err := hub.get(ctx, fmt.Sprintf("repos/%s/%s", owner, name))
 	if err != nil {
 		if status == 404 {
-			return resolvedPR{}, fmt.Errorf("GitHub repository %s/%s was not found", owner, name)
+			return resolvedPR{}, fmt.Errorf("GitHub repository %s/%s was not found: %w", owner, name, err)
 		}
 		if status == 401 || status == 403 {
-			return resolvedPR{}, fmt.Errorf("GitHub authentication is required")
+			return resolvedPR{}, fmt.Errorf("GitHub authentication is required: %w", err)
 		}
 		return resolvedPR{}, err
 	}
 	status, pullBody, err := hub.get(ctx, fmt.Sprintf("repos/%s/%s/pulls/%d", owner, name, number))
 	if err != nil {
 		if status == 404 {
-			return resolvedPR{}, fmt.Errorf("GitHub pull request %s/%s#%d was not found", owner, name, number)
+			return resolvedPR{}, fmt.Errorf("GitHub pull request %s/%s#%d was not found: %w", owner, name, number, err)
 		}
 		if status == 401 || status == 403 {
-			return resolvedPR{}, fmt.Errorf("GitHub authentication is required")
+			return resolvedPR{}, fmt.Errorf("GitHub authentication is required: %w", err)
 		}
 		return resolvedPR{}, err
 	}

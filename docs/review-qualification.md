@@ -147,21 +147,27 @@ The script does not automatically clean up containers or test data.
 
 ## Trigger and admission corpus
 
-The retained admission corpus includes 18 saved decisions across PR25–28: fourteen
-accepted and four review-limit rejections. Tests use their matching execution
-inputs, explicit legacy-format conversions, real local DynamoDB and S3, and the
-production admission boundary. These cases prove saved-decision reuse and handoff
-integrity, not reconstruction of unavailable original pre-decision state.
+Keep full historical corpora, run configurations and provenance inventories outside
+Git. Preserve original evidence in artifact storage or ignored investigation
+directories. Commit only the smallest regression inputs needed to distinguish
+desired behavior; do not copy repeated historical runs into the test suite.
+Required tests must not download that external evidence or depend on scratch files.
 
-A separate connected scenario routes 19 retained PR28 delivery projections
-through today's receiver and admission code, starting with explicitly empty
-progress. Thirteen events must stop at routing; six eligible heads yield the
-initial review plus two follow-ups and three limit rejections. Tests assert
-immutable input reuse, frozen configuration, handoff identity and tamper rejection.
-These are regenerated current-code inputs, not historical output claims. Full git
-checkout and native agent execution are covered separately, not by this scenario.
+`TestSavedAdmissionHandoff` covers four distinct saved-decision cases using real
+local DynamoDB/S3: full, incremental, duplicate and limit. It verifies stable
+retries and accepted/rejected preparation handoffs, not initial decision logic.
 
-See [the corpus provenance and limits](../internal/cloudstage/testdata/README.md).
+`TestWebhookAdmissionSequence` exercises initial admission, duplicate suppression,
+two follow-ups, limit rejection and ignored deliveries through production receiver
+and admission boundaries. Real local S3/DynamoDB retain settings, deployment
+references and immutable handoffs. Two instances of the same provider distinguish
+reviewer identities; changing settings/deployment must affect new deliveries but
+not redelivery. Tampered handoffs fail before checkout. Separate receiver cases
+cover eligible actions, invalid requests and ignored events.
+
+These compact behavior cases replace the checked-in PR25–28 JSON corpora. They are
+not claimed as a replay of every historical run. Full checkout and native agent
+execution are covered separately.
 
 ## PR24 regression provenance
 

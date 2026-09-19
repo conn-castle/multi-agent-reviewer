@@ -147,6 +147,8 @@ func TestInvalidAndUnneededDeliveriesDoNotStartWork(t *testing.T) {
 		{"wrong-installation", 403, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.InstallationID = 321 }},
 		{"unconfigured-installation", 403, func(_ *events.LambdaFunctionURLRequest, h *Handler) { h.InstallationID = 0 }},
 		{"ignored-action", 200, func(r *events.LambdaFunctionURLRequest, _ *Handler) { *r = signedRequest("edited") }},
+		{"closed", 200, func(r *events.LambdaFunctionURLRequest, _ *Handler) { *r = signedRequest("closed") }},
+		{"check-suite", 200, func(r *events.LambdaFunctionURLRequest, _ *Handler) { r.Headers["x-github-event"] = "check_suite" }},
 		{"ping", 200, func(r *events.LambdaFunctionURLRequest, _ *Handler) { r.Headers["x-github-event"] = "ping" }},
 		{"missing-delivery", 400, func(r *events.LambdaFunctionURLRequest, _ *Handler) { delete(r.Headers, "x-github-delivery") }},
 		{"get", 405, func(r *events.LambdaFunctionURLRequest, _ *Handler) { r.RequestContext.HTTP.Method = "GET" }},

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,9 +21,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
-// Replay recorded saved decisions through real DynamoDB/S3 adapters. Historical
-// pre-decision state is unavailable: this does not recreate initial admission.
-func TestHistoricalAdmissionHandoff(t *testing.T) {
+// Saved decisions must survive retries unchanged and produce an integrity-bound
+// handoff. Each case represents a distinct behavior, not a historical run census.
+func TestSavedAdmissionHandoff(t *testing.T) {
 	if os.Getenv("MAR_SERVICE_QUALIFICATION") != "1" {
 		t.Skip("requires local service qualification")
 	}
@@ -35,24 +36,14 @@ func TestHistoricalAdmissionHandoff(t *testing.T) {
 		}
 		endpoints[name] = e
 	}
-	raw, err := os.ReadFile("testdata/historical-admissions.v1.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dataset struct {
-		Cases []struct {
-			ID           string              `json:"id"`
-			Input        PrepareRequest      `json:"input"`
-			RepositoryID int64               `json:"repository_id"`
-			Admission    historicalAdmission `json:"admission"`
-			Expected     string              `json:"expected_decision"`
-		} `json:"cases"`
-	}
-	if err := json.Unmarshal(raw, &dataset); err != nil {
-		t.Fatal(err)
-	}
-	if len(dataset.Cases) < 18 {
-		t.Fatal("reassess historical admission coverage")
+	cases := []struct {
+		name, decision string
+		checkpoint     bool
+	}{
+		{"accepted_full", "accepted", false},
+		{"accepted_incremental", "accepted", true},
+		{"duplicate_head", "duplicate_head", false},
+		{"review_limit_reached", "review_limit_reached", false},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -74,11 +65,26 @@ func TestHistoricalAdmissionHandoff(t *testing.T) {
 	if _, err := s3api.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range dataset.Cases {
-		t.Run(c.ID, func(t *testing.T) {
-			// Convert the recorded reviewer coverage to the explicitly chosen common
-			// checkpoint contract. This is a replay adaptation, not a data migration.
-			admission := c.Admission.common(t)
+	for i, scenario := range cases {
+		t.Run(scenario.name, func(t *testing.T) {
+			c := struct {
+				ID           string
+				Input        PrepareRequest
+				RepositoryID int64
+				Admission    reviewprogress.Admission
+				Expected     string
+			}{Input: admissionRequest(), RepositoryID: 42, Expected: scenario.decision}
+			c.ID = fmt.Sprintf("case%012d", i)
+			c.Input.RunID, c.Input.Automatic = c.ID, true
+			c.Admission = reviewprogress.Admission{RunID: c.ID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Automatic: true, Ordinal: 2, Followups: 1}
+			if scenario.decision != "accepted" {
+				c.Admission.Rejection = scenario.decision
+				c.Admission.Ordinal = 0
+			}
+			if scenario.checkpoint {
+				c.Admission.Checkpoint = &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("c", 40), Base: c.Admission.Base}
+			}
+			admission := c.Admission
 			admissionRaw, err := json.Marshal(admission)
 			if err != nil {
 				t.Fatal(err)
@@ -126,30 +132,11 @@ func TestHistoricalAdmissionHandoff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Logf("replayed_admission_handoff=%s", handoffRaw)
+			t.Logf("saved_admission_handoff=%s", handoffRaw)
 			retry, err := Admit(ctx, inputRaw, host)
 			if err != nil || retry != first {
 				t.Fatalf("repeat changed immutable handoff: %+v %v", retry, err)
 			}
 		})
 	}
-}
-
-type historicalAdmission struct {
-	reviewprogress.Admission
-	Coverage map[string]reviewprogress.Checkpoint `json:"coverage"`
-}
-
-func (h historicalAdmission) common(t *testing.T) reviewprogress.Admission {
-	t.Helper()
-	a := h.Admission
-	for _, c := range h.Coverage {
-		if a.Checkpoint == nil || c.Ordinal > a.Checkpoint.Ordinal {
-			checkpoint := c
-			a.Checkpoint = &checkpoint
-		} else if c.Ordinal == a.Checkpoint.Ordinal && (c.Head != a.Checkpoint.Head || c.Base != a.Checkpoint.Base) {
-			t.Fatal("historical reviewers disagree on the same ordinal")
-		}
-	}
-	return a
 }

@@ -56,7 +56,7 @@ func writeReviewThreads(ctx context.Context, hub githubCLI, dest string, observe
 			if _, ok := err.(errUnavailable); ok {
 				return writeUnavailable(dest, observed, err.Error())
 			}
-			return fmt.Errorf("GitHub review threads were unavailable")
+			return fmt.Errorf("GitHub review threads were unavailable: %w", err)
 		}
 		var parsed struct {
 			Repository struct {
@@ -124,7 +124,7 @@ func writeCheckAnnotations(ctx context.Context, hub githubCLI, dest string, obse
 				unavailable = append(unavailable, record)
 				continue
 			}
-			return fmt.Errorf("GitHub check annotations were unavailable")
+			return fmt.Errorf("GitHub check annotations were unavailable: %w", annErr)
 		}
 		items, err := collectionItems(annBody)
 		if err != nil {
@@ -262,14 +262,14 @@ func writeLinkedIssues(ctx context.Context, hub githubCLI, dest string, observed
 				unavailable = append(unavailable, record)
 				return nil
 			}
-			return fmt.Errorf("GitHub linked issues were unavailable")
+			return fmt.Errorf("GitHub linked issues were unavailable: %w", err)
 		}
 		commentStatus, commentsBody, commentErr := hub.slurp(ctx, fmt.Sprintf("repos/%s/%s/issues/%d/comments?per_page=100", issueOwner, issueName, issueNumber))
 		comments := json.RawMessage("[]")
 		issueComplete := true
 		if commentErr != nil {
 			if commentStatus != 403 && commentStatus != 404 {
-				return fmt.Errorf("GitHub linked issues were unavailable")
+				return fmt.Errorf("GitHub linked issues were unavailable: %w", commentErr)
 			}
 			issueComplete = false
 			complete = false

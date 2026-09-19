@@ -194,10 +194,10 @@ func writeCoreCollection(ctx context.Context, hub githubCLI, dest string, observ
 			return writeUnavailable(dest, observed, statusReason(status, path))
 		}
 		if required && (status == 401 || status == 403) {
-			return fmt.Errorf("GitHub authentication is required")
+			return fmt.Errorf("GitHub authentication is required: %w", err)
 		}
 		if required && status == 404 {
-			return fmt.Errorf("GitHub collection for %s was unavailable", safeAPIPath(path))
+			return fmt.Errorf("GitHub collection for %s was unavailable: %w", safeAPIPath(path), err)
 		}
 		return err
 	}
@@ -212,7 +212,7 @@ func writeCountedCollection(ctx context.Context, hub githubCLI, dest string, obs
 	status, body, err := hub.slurp(ctx, path)
 	if err != nil {
 		if status == 401 || status == 403 {
-			return fmt.Errorf("GitHub authentication is required")
+			return fmt.Errorf("GitHub authentication is required: %w", err)
 		}
 		return err
 	}
@@ -231,9 +231,9 @@ func writeChecks(ctx context.Context, hub githubCLI, dest string, observed time.
 	status, body, err := hub.slurp(ctx, path)
 	if err != nil {
 		if status == 401 || status == 403 {
-			return nil, fmt.Errorf("GitHub authentication is required")
+			return nil, fmt.Errorf("GitHub authentication is required: %w", err)
 		}
-		return nil, fmt.Errorf("GitHub check runs were unavailable")
+		return nil, fmt.Errorf("GitHub check runs were unavailable: %w", err)
 	}
 	pages, err := flattenSlurp(body)
 	if err != nil {
@@ -268,17 +268,17 @@ func writeStatuses(ctx context.Context, hub githubCLI, dest string, observed tim
 	status, combined, err := hub.get(ctx, path)
 	if err != nil {
 		if status == 401 || status == 403 {
-			return fmt.Errorf("GitHub GET %s returned HTTP %d; verify token validity, repository access, Commit statuses read permission, and API rate limits", safeAPIPath(path), status)
+			return fmt.Errorf("GitHub GET %s returned HTTP %d; verify token validity, repository access, Commit statuses read permission, and API rate limits: %w", safeAPIPath(path), status, err)
 		}
-		return fmt.Errorf("GitHub commit statuses were unavailable")
+		return fmt.Errorf("GitHub commit statuses were unavailable: %w", err)
 	}
 	path = fmt.Sprintf("repos/%s/%s/commits/%s/statuses?per_page=100", owner, name, head)
 	listStatus, listBody, err := hub.slurp(ctx, path)
 	if err != nil {
 		if listStatus == 401 || listStatus == 403 {
-			return fmt.Errorf("GitHub GET %s returned HTTP %d; verify token validity, repository access, Commit statuses read permission, and API rate limits", safeAPIPath(path), listStatus)
+			return fmt.Errorf("GitHub GET %s returned HTTP %d; verify token validity, repository access, Commit statuses read permission, and API rate limits: %w", safeAPIPath(path), listStatus, err)
 		}
-		return fmt.Errorf("GitHub commit statuses were unavailable")
+		return fmt.Errorf("GitHub commit statuses were unavailable: %w", err)
 	}
 	items, err := collectionItems(listBody)
 	if err != nil {
