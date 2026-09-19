@@ -22,7 +22,6 @@ type resolvedPR struct {
 	Name         string
 	RepositoryID int64
 	CommitCount  int
-	BaseRef      string
 	BaseCommit   string
 	HeadCommit   string
 	MergeBase    string
@@ -201,7 +200,6 @@ func resolvePullRequest(ctx context.Context, hub githubCLI, owner, name string, 
 		Name:         canonicalName,
 		RepositoryID: id,
 		CommitCount:  int(commitCount),
-		BaseRef:      jsonString(base["ref"]),
 		BaseCommit:   baseSHA,
 		HeadCommit:   headSHA,
 		RepoJSON:     safeRepo,

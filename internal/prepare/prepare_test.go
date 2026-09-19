@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -629,99 +628,6 @@ func TestLinkedIssuesDoNotHydrateCrossRepositoryReferences(t *testing.T) {
 	}
 }
 
-func TestBranchProtectionEscapesSlash(t *testing.T) {
-	var paths []string
-	hub := githubCLI{run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-		paths = append(paths, args[len(args)-1])
-		return nil, &CommandError{Name: "gh", Stderr: []byte("HTTP 404")}
-	}}
-	if err := writeMergeRequirements(context.Background(), hub, filepath.Join(t.TempDir(), "merge.json"), time.Now().UTC(), "acme", "widget", "release/1.0"); err != nil {
-		t.Fatal(err)
-	}
-	joined := strings.Join(paths, "\n")
-	if !strings.Contains(joined, "branches/release%2F1.0/protection") {
-		t.Fatalf("paths=%v", paths)
-	}
-	if strings.Contains(joined, "branches/release/1.0/protection") {
-		t.Fatal("base branch was not escaped")
-	}
-}
-
-func TestUnavailableMergeRequirementsAreExplicit(t *testing.T) {
-	dir := t.TempDir()
-	hub := githubCLI{run: func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
-		return nil, &CommandError{Name: "gh", Stderr: []byte("gh: Resource not accessible by integration (HTTP 403)")}
-	}}
-	path := filepath.Join(dir, "merge-requirements.json")
-	if err := writeMergeRequirements(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", "main"); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(raw, []byte(`"available": false`)) || !bytes.Contains(raw, []byte("403")) {
-		t.Fatalf("unavailable record=%s", raw)
-	}
-	if bytes.Contains(raw, []byte("gho_")) {
-		t.Fatal("credential leaked into unavailable record")
-	}
-}
-
-func TestPartialMergeRequirementsAreMarkedIncomplete(t *testing.T) {
-	dir := t.TempDir()
-	hub := githubCLI{run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-		path := args[len(args)-1]
-		if strings.Contains(path, "/protection") {
-			return []byte(`{"required_status_checks":{"strict":true}}`), nil
-		}
-		return nil, &CommandError{Name: "gh", ExitCode: 1, Stderr: []byte("HTTP 403")}
-	}}
-	path := filepath.Join(dir, "merge-requirements.json")
-	if err := writeMergeRequirements(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", "main"); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(raw, []byte(`"available": true`)) || !bytes.Contains(raw, []byte(`"complete": false`)) || !bytes.Contains(raw, []byte(`"repository_rulesets"`)) {
-		t.Fatalf("partial merge requirements=%s", raw)
-	}
-}
-
-func TestMergeRequirementsFetchFullRulesetDetails(t *testing.T) {
-	var paths []string
-	hub := githubCLI{run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-		path := args[len(args)-1]
-		paths = append(paths, path)
-		switch {
-		case strings.Contains(path, "/protection"):
-			return nil, &CommandError{Name: "gh", Stderr: []byte("HTTP 404")}
-		case path == "repos/acme/widget/rulesets?per_page=100":
-			return []byte(`[[{"id":7,"name":"summary"}]]`), nil
-		case path == "repos/acme/widget/rulesets/7":
-			return []byte(`{"id":7,"name":"full","rules":[{"type":"required_signatures"}]}`), nil
-		default:
-			return nil, fmt.Errorf("unexpected path %s", path)
-		}
-	}}
-	path := filepath.Join(t.TempDir(), "merge-requirements.json")
-	if err := writeMergeRequirements(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", "main"); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(raw, []byte(`"required_signatures"`)) || !bytes.Contains(raw, []byte(`"complete": true`)) {
-		t.Fatalf("ruleset details were not complete: %s", raw)
-	}
-	if !slices.Contains(paths, "repos/acme/widget/rulesets/7") {
-		t.Fatalf("ruleset detail was not requested: %v", paths)
-	}
-}
-
 func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	work := t.TempDir()
 	if err := os.WriteFile(filepath.Join(work, "diff.patch"), []byte("diff\n"), 0o600); err != nil {
@@ -836,8 +742,6 @@ func githubStub(t *testing.T, base, head string) Runner {
 			return []byte(`[[{"sha":"` + head + `"}]]`), nil
 		case strings.Contains(path, "check-runs"):
 			return emptyChecks, nil
-		case strings.Contains(path, "/protection") || path == "repos/acme/widget/rulesets":
-			return nil, &CommandError{Name: "gh", Stderr: []byte("HTTP 404")}
 		case strings.Contains(path, "/status") && !strings.Contains(path, "statuses"):
 			return []byte(`{"state":"success","statuses":[],"sha":"` + head + `"}`), nil
 		default:

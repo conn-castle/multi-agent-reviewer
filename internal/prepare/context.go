@@ -50,9 +50,6 @@ func writeContext(ctx context.Context, deps Deps, hub githubCLI, req Request, re
 	if err := writeCheckAnnotations(ctx, hub, filepath.Join(contextDir, "check-annotations.json"), observed, req.Owner, req.Name, checkRuns); err != nil {
 		return err
 	}
-	if err := writeMergeRequirements(ctx, hub, filepath.Join(contextDir, "merge-requirements.json"), observed, req.Owner, req.Name, resolved.BaseRef); err != nil {
-		return err
-	}
 	if err := writeLinkedIssues(ctx, hub, filepath.Join(contextDir, "linked-issues.json"), observed, req.Owner, req.Name, req.PullNumber, resolved.PullJSON); err != nil {
 		return err
 	}
@@ -388,7 +385,6 @@ func writeREADME(contextDir string, req Request, resolved *resolvedPR, observed 
 		"checks.json",
 		"check-annotations.json",
 		"statuses.json",
-		"merge-requirements.json",
 		"linked-issues.json",
 	}
 	sort.Strings(files[1:])

@@ -379,8 +379,6 @@ func (h *hermeticGitHub) run(ctx context.Context, name string, args []string, op
 		return encode(review)
 	case "repos/acme/widget/pulls/3/comments", "repos/acme/widget/issues/3/comments", "repos/acme/widget/issues/3/timeline":
 		return []byte(`[[]]`), nil
-	case "repos/acme/widget/branches/main/protection", "repos/acme/widget/rulesets":
-		return nil, &githubcli.CommandError{Name: "gh", Stderr: []byte("HTTP 404")}
 	case "repos/acme/widget/commits/" + h.head + "/check-runs":
 		return []byte(`[{"total_count":0,"check_runs":[]}]`), nil
 	case "repos/acme/widget/commits/" + h.head + "/status":

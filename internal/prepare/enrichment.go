@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -133,92 +132,6 @@ func writeCheckAnnotations(ctx context.Context, hub githubCLI, dest string, obse
 		annotations = append(annotations, items...)
 	}
 	return writeCollectionStatus(dest, observed, annotations, unavailable, len(unavailable) == 0)
-}
-
-func writeMergeRequirements(ctx context.Context, hub githubCLI, dest string, observed time.Time, owner, name, branch string) error {
-	if branch == "" {
-		return writeUnavailable(dest, observed, "pull request base branch was unavailable")
-	}
-	status, protection, err := hub.get(ctx, fmt.Sprintf("repos/%s/%s/branches/%s/protection", owner, name, url.PathEscape(branch)))
-	if err != nil && status != 403 && status != 404 {
-		return fmt.Errorf("GitHub branch protection was unavailable: %w", err)
-	}
-	rulesStatus, rules, rulesErr := hub.slurp(ctx, fmt.Sprintf("repos/%s/%s/rulesets?per_page=100", owner, name))
-	if rulesErr != nil && rulesStatus != 403 && rulesStatus != 404 {
-		return fmt.Errorf("GitHub repository rulesets were unavailable: %w", rulesErr)
-	}
-
-	branchSource := map[string]any{"available": false, "complete": false}
-	if err == nil && status == 200 {
-		branchSource["available"] = true
-		branchSource["complete"] = true
-		branchSource["resource"] = json.RawMessage(protection)
-	} else if status == 404 {
-		branchSource["complete"] = true
-		branchSource["reason"] = "branch protection is not configured"
-	} else {
-		branchSource["reason"] = statusReason(status, "branch protection")
-	}
-
-	rulesSource := map[string]any{"available": false, "complete": false}
-	if rulesErr == nil && rulesStatus == 200 {
-		summaries, flattenErr := collectionItems(rules)
-		if flattenErr != nil {
-			return flattenErr
-		}
-		items := make([]json.RawMessage, 0, len(summaries))
-		var unavailable []json.RawMessage
-		complete := true
-		for _, summary := range summaries {
-			var identity struct {
-				ID int64 `json:"id"`
-			}
-			if err := json.Unmarshal(summary, &identity); err != nil || identity.ID < 1 {
-				return fmt.Errorf("GitHub repository rulesets were not valid JSON")
-			}
-			detailStatus, detail, detailErr := hub.get(ctx, fmt.Sprintf("repos/%s/%s/rulesets/%d", owner, name, identity.ID))
-			if detailErr != nil {
-				if detailStatus != 403 && detailStatus != 404 {
-					return fmt.Errorf("GitHub repository ruleset %d was unavailable: %w", identity.ID, detailErr)
-				}
-				complete = false
-				record, marshalErr := json.Marshal(map[string]any{
-					"ruleset_id": identity.ID,
-					"available":  false,
-					"complete":   false,
-					"reason":     statusReason(detailStatus, "repository ruleset"),
-				})
-				if marshalErr != nil {
-					return marshalErr
-				}
-				unavailable = append(unavailable, record)
-				continue
-			}
-			items = append(items, json.RawMessage(detail))
-		}
-		rulesSource["available"] = true
-		rulesSource["complete"] = complete
-		rulesSource["items"] = rawArray(items)
-		if len(unavailable) > 0 {
-			rulesSource["unavailable"] = rawArray(unavailable)
-		}
-	} else {
-		rulesSource["reason"] = statusReason(rulesStatus, "repository rulesets")
-	}
-
-	branchComplete, _ := branchSource["complete"].(bool)
-	rulesComplete, _ := rulesSource["complete"].(bool)
-	branchAvailable, _ := branchSource["available"].(bool)
-	rulesAvailable, _ := rulesSource["available"].(bool)
-	return writeJSON(dest, map[string]any{
-		"observed_at": observed.UTC().Format(time.RFC3339),
-		"available":   branchAvailable || rulesAvailable,
-		"complete":    branchComplete && rulesComplete,
-		"sources": map[string]any{
-			"branch_protection":   branchSource,
-			"repository_rulesets": rulesSource,
-		},
-	})
 }
 
 func writeLinkedIssues(ctx context.Context, hub githubCLI, dest string, observed time.Time, owner, name string, number int, pullJSON json.RawMessage) error {
