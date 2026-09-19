@@ -170,7 +170,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		SchemaVersion: prepare.RunManifestSchema, RunID: runID,
 		Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 3,
 		BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40),
-		SelectedProviders: canonicalProviders, PreparedAt: "2026-09-12T03:45:00Z",
+		SelectedReviewers: canonicalProviders, PreparedAt: "2026-09-12T03:45:00Z",
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: sumOf([]byte("x"))},
 			{Path: "context/README.md", SizeBytes: 1, SHA256: sumOf([]byte("r"))},
@@ -196,10 +196,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		t.Fatal(err)
 	}
 	run.Admission = &admission
-	run.ReviewRanges = map[string]prepare.ReviewRange{}
-	for _, provider := range providers {
-		run.ReviewRanges[provider] = prepare.ReviewRange{Scope: "full", BaseCommit: run.BaseCommit, Reason: "no successful provider coverage"}
-	}
+	run.ReviewRange = &prepare.ReviewRange{Scope: "full", BaseCommit: run.BaseCommit, Reason: "no successful review"}
 	runRaw, _ := json.Marshal(run)
 	runRaw = append(runRaw, '\n')
 	putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/run-manifest.json", runRaw)
@@ -339,20 +336,6 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	}
 	if !strings.Contains(pub.body, "Surviving connected finding.\n") {
 		t.Fatalf("real normalization rewrote or dropped the surviving finding: %s", pub.body)
-	}
-	if err := CompleteCoverage(ctx, progress, store, req); err != nil {
-		t.Fatal(err)
-	}
-	nextRunID, _ := artifacts.NewID()
-	next, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: run.Repository.ID, PullNumber: run.PullRequest, RunID: nextRunID, Head: strings.Repeat("c", 40), Base: run.BaseCommit, Automatic: false, Limit: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(next.Coverage) != len(providers)-1 {
-		t.Fatalf("durable coverage=%+v want exactly %d successful instances", next.Coverage, len(providers)-1)
-	}
-	if _, failedCovered := next.Coverage[reviewer.Antigravity]; failedCovered {
-		t.Fatalf("failed provider advanced durable coverage: %+v", next.Coverage)
 	}
 }
 

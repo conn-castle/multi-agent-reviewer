@@ -400,9 +400,9 @@ One Standard Step Functions `Map` state runs only the provider review tasks.
 The schedule contains one item per stable reviewer instance, not one item per
 provider. An ordered `reviewer_instances` settings list permits repeated providers
 and identical selections. Provider identity selects credentials and image; reviewer
-ID selects configuration, incremental coverage, attribution, and status; attempt
-ID selects immutable output paths. Changing an instance's configuration invalidates
-its previous coverage fingerprint, while reordering or relabeling does not.
+ID selects configuration, attribution, and status; attempt ID selects immutable
+output paths. Incremental coverage belongs to the PR as a whole: changing or
+adding a reviewer does not create a separate catch-up range.
 The full settings/schedule descriptor is stored immutably at
 `runs/<run-id>/execution-input.json`; stages verify its size and checksum before
 using it. Step Functions retains the compact schedule and boolean branch results,
@@ -475,7 +475,7 @@ provider entries also link their retained native output; failed entries have no
 body.
 
 The run manifest binds repository identity, pull request, exact base and head
-commits, selected providers, versioned configuration, and the size and SHA-256
+commits, selected reviewer instances, versioned configuration, and the size and SHA-256
 digest of the prepared checkout, diff, and context. The preparer writes this
 manifest last so it is also the completion marker for run input.
 
@@ -500,11 +500,11 @@ output remains an explicit recorded outcome.
 
 The initial schema has two tables:
 
-- `review_runs` stores immutable run identity, reviewed commits, selected
-  providers, the ordered reviewer roster (`selected_reviewers`), the
+- `review_runs` stores immutable run identity, reviewed commits, the ordered
+  reviewer roster (`selected_reviewers`), the
   run-manifest identity, the run-scoped normalization outcome, optional GitHub
-  publication identity, and the finalized timestamp. Historical rows may omit
-  `selected_reviewers`; the provider list is then the roster.
+  publication identity, and the finalized timestamp. Provider types belong to
+  attempt records and frozen configuration, not a second roster.
 - `stage_attempts` append-only indexes every provider attempt plus the one
   aggregate normalization attempt, including its `scope` (the provider or
   `aggregate`), optional `reviewer_id` (the stable instance identity for a
@@ -977,16 +977,31 @@ follows its run's reviewers, but can overlap other runs' Codex invocations.
 A scale-to-zero Go Lambda Function URL receives GitHub App webhooks. It verifies
 the SHA-256 HMAC over the original request bytes using an SSM SecureString secret
 and checks the configured installation. `pull_request` actions `opened`,
-`reopened`, `synchronize`, and `ready_for_review` on open PRs trigger all four
-providers, including draft PRs. Other actions do not start work. There is no
-debounce, supersession cancellation, or per-agent configuration in this increment.
+`reopened`, `synchronize`, and `ready_for_review` on open PRs trigger the enabled
+reviewer instances, including draft PRs. Other actions do not start work.
+Each handled request emits a structured receipt and terminal decision with safe delivery
+correlation, HTTP status, reason, duration, and run/execution identity when started.
+Payloads, signatures, and credentials are excluded. Receipt without a decision is
+an incomplete invocation, not evidence of acceptance. Events that never reach
+the receiver still require GitHub-side delivery evidence. Dependency operations
+(secret lookup, stored-input reuse, settings lookup, input storage, workflow start)
+emit start/completion records and elapsed time. Lambda invocation IDs connect
+these records to runtime timeout/crash reports even if no terminal decision can
+be written. A missing completion identifies the in-flight operation, not the
+underlying service's root cause. Raw SDK messages are not logged.
+Webhook operational logs are retained for 30 days. Missing reviews are investigated
+using GitHub delivery history and these logs; there is no scheduled delivery
+reconciliation service or separate delivery ledger. Expired evidence cannot be
+recovered by extending retention.
 
 The webhook starts the existing Standard Step Functions workflow and returns
 without waiting for Fargate. GitHub delivery identity provides a deterministic
 execution name for redelivery suppression. It does not pin the payload's head:
-the preparer resolves the current head immediately before checkout preparation.
+the admission Lambda resolves the current head before allocating preparation.
 
-Before cloning, preparation atomically records admission in the existing
+The first live workflow step is a dedicated admission Lambda (using the existing
+review-status image with `MAR_HANDLER_MODE=admission`). Both webhook and manual
+starts pass through it. It atomically records admission in the existing
 management DynamoDB table under the `review-progress` partition. Conditional
 transactions update the per-PR counter and immutable run/head records together.
 The first automatic review is followed by at most two automatic follow-ups by
@@ -997,33 +1012,77 @@ Explicit `hosted-start` requests bypass head deduplication and the limit, neithe
 consuming nor resetting the automatic allowance. Increasing the limit permits
 future automatic triggers; it does not rerun previous rejected executions.
 An exhausted allowance is silent: no GitHub check, comment, or reaction is
-created for that trigger. Status reporting waits for preparation's admission
-decision before opening a check. Admitted failures still report explicitly;
+created for that trigger. Neither limit nor duplicate-head exits launch Fargate.
+Status reporting waits for the preparation result before opening a check.
+Admitted failures still report explicitly;
 silence is not a successful review of the current head.
-Admission retries reuse their original commits, coverage and outcome. This does
+Admission retries reuse their original commits, shared checkpoint and outcome. This does
 not promise that all preparation artifacts can be recreated after partial
 immutable uploads. Admitted runs finish their pinned heads after newer pushes.
+Lambda writes `admission.json` (`admission.v1`) containing the canonical repository
+ID, frozen progress decision, and hash of the hydrated execution input. It returns
+the object's size and SHA-256 to Step Functions; its fixed filename is derived,
+not repeated in the reference. Preparation verifies that
+identity and input binding, rejects policy skips and repository mismatches, and
+uses the admitted commits even if GitHub's PR head has since changed. Preparation
+has no review-progress DynamoDB permission and does not make another claim.
 Review-progress records do not set the table's `expires` attribute; they are
 retained until the table is removed so retries, duplicate-head suppression, and
-provider coverage checkpoints remain available.
+the shared reviewed-commit checkpoint remains available.
 
-Each provider has its own successful coverage checkpoint. After normalization,
-publication and history succeed, successful providers advance their checkpoints;
-failed siblings retain prior coverage. An older admission finishing late cannot
-replace a newer checkpoint. The native review base is the provider's previous
-successful head only when it remains an ancestor and the PR base and provider
-model/reasoning match. Otherwise the provider performs a full review with a
-recorded reason. The complete checkout, GitHub context and full postable PR diff
-remain available. Manifests, published bodies and Checks identify each provider's
-range; a clean incremental review does not reassess or resolve earlier findings.
-Legacy runs do not acquire invented coverage.
+Any verified successful reviewer advances one shared PR checkpoint. Failed
+siblings do not retain separate coverage, and all-failed runs do not advance it.
+The existing status reporter records this while processing reviewer outcomes,
+independently of normalization or GitHub publication success. It is invoked after
+each provider and on later workflow transitions/failures. No container task can
+write review progress. Checkpoint errors remain explicit, but do not suppress
+GitHub status reporting or prevent publication/history work from being attempted.
+An older admission finishing late cannot replace a newer checkpoint. Preparation
+selects one common native-review range using the previous successful head only
+when it remains an ancestor and the PR base is unchanged. Otherwise all reviewers
+perform a full review with a recorded reason. Model/reasoning changes do not
+invalidate the shared checkpoint. The complete checkout, GitHub context and full
+postable PR diff remain available. Manifests, published bodies and Checks identify
+the shared range; a clean incremental review does not reassess earlier findings.
+Provider types are derived from selected reviewer instances and their frozen
+settings rather than repeated in new `run-manifest.v2` preparation manifests.
+Historical examples remain unchanged; the obsolete v1 schema and runtime contract
+are removed rather than supported through compatibility branches. This development
+change does not migrate old run artifacts or obsolete development history tables.
+Fixed execution-input and admission references have a pathless type containing
+size/checksum only; their
+paths are defined by the receiving stage. The preparation artifact inventory
+still names the objects it verifies; those names are not redundant path copies.
 
-Preparation writes `runs/<run-id>/preparation.json`, which Step Functions reads
-to distinguish a prepared snapshot, duplicate or exhausted automatic allowance.
-The last case stays silent: status reporting records `skipped` and does not
-open or update a GitHub Check, matching the exhausted-allowance policy above.
-Missing/invalid results
-and S3 failures fail the workflow; they are not interpreted as duplicates.
+The immutable `execution-input.json` freezes the effective repository review
+settings and revision, reviewer schedule, and a size/checksum reference to the
+configured deployment snapshot. Before a new hosted run is scheduled, the
+receiver or CLI reads the deployment configuration published by infrastructure
+to `/multi-agent-reviewer/hosted/deployment` and retains it at
+`deployments/<sha256>.json` in the artifact bucket. Subsequent runs with identical
+configuration share that immutable object. Redelivery reuses the original input
+and deployment reference instead of rebinding to today's configuration.
+
+Infrastructure derives the snapshot from its configured constructs: release
+image digests and repository, task-definition identities, task CPU/memory and
+timeouts, Lambda memory/timeouts/concurrency, and workflow timeout, reviewer
+concurrency and Fargate platform selection. The snapshot contains no credential
+values, environment dump or secret payloads. Missing or invalid configuration
+fails the new-run path explicitly; content integrity is verified when retained
+and when the stored run input is consumed.
+
+This is **configured deployment provenance**, not a claim that mutable AWS
+workflow routing or `LATEST` platform selection has been pinned. Actual launch
+and execution observations remain separate evidence. Old runs without a snapshot
+are not assigned invented deployment history. No new service or custom resource
+is required; the configuration document uses Standard SSM and existing S3.
+
+Step Functions branches on the admission Lambda's returned decision. Admission
+writes `runs/<run-id>/preparation.json` for policy skips; preparation writes it
+for preparation outcomes. The reporter reads this artifact. Successful policy
+skips stay silent and do not open or update a GitHub Check. Missing/invalid
+results and S3 failures fail the workflow and remain visible; they are not
+interpreted as successful policy skips.
 Full native review history remains in S3/Aurora, independently of admission state.
 There is no additional database, always-running listener, or authentication queue.
 

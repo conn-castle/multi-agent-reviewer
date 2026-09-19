@@ -1,9 +1,6 @@
 package reviewsettings
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -113,37 +110,4 @@ func (d *Document) SetReviewerInstances(items []Instance) error {
 	}
 	d.Defaults.Instances, d.Defaults.Reviewers = append([]Instance{}, items...), nil
 	return nil
-}
-
-// CoverageFingerprint binds incremental coverage to provider and effective
-// configuration. Coverage is separately keyed by the stable reviewer ID.
-func (s Settings) CoverageFingerprint(id string) string {
-	item, ok := s.FindInstance(id)
-	if !ok {
-		return ""
-	}
-	selection := item.Selection
-	if item.ID == item.Provider {
-		return LegacyCoverageFingerprint(item.Provider, selection)
-	}
-	if item.Provider == "claude" {
-		selection.ReviewIntensity = selection.EffectiveReviewIntensity()
-	}
-	raw, _ := json.Marshal(struct {
-		Provider  string
-		Selection Selection
-	}{item.Provider, selection})
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
-
-// LegacyCoverageFingerprint preserves released provider-named checkpoints when
-// their settings document changes representation without changing selection.
-func LegacyCoverageFingerprint(provider string, selection Selection) string {
-	if provider == "claude" && selection.EffectiveReviewIntensity() == "medium" {
-		selection.ReviewIntensity = ""
-	}
-	raw, _ := json.Marshal(selection)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
 }

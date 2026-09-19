@@ -175,6 +175,7 @@ func TestDeliveryRedeliveryAndStartFailure(t *testing.T) {
 	h := testHandler(f)
 	store := &recordingStore{objects: map[string][]byte{}}
 	h.Store = store
+	h.Deployment = testDeployment
 	req := signedRequest("synchronize")
 	_, _ = h.Handle(context.Background(), req)
 	f.err = &types.ExecutionAlreadyExists{}
@@ -182,7 +183,7 @@ func TestDeliveryRedeliveryAndStartFailure(t *testing.T) {
 	if out.StatusCode != 200 || *f.calls[0].Name != *f.calls[1].Name {
 		t.Fatal("delivery identity was not reused")
 	}
-	if store.puts != 1 || len(store.objects) != 1 {
+	if store.puts != 2 || len(store.objects) != 2 {
 		t.Fatalf("redelivery leaked stored input puts=%d objects=%d", store.puts, len(store.objects))
 	}
 	var first, second hosted.ExecutionInput
@@ -207,6 +208,7 @@ func TestRedeliveryStartsStoredRunAfterReviewersDisabled(t *testing.T) {
 	starter := &fakeStarter{}
 	h := testHandler(starter)
 	h.Store = &recordingStore{objects: map[string][]byte{}}
+	h.Deployment = testDeployment
 	h.Settings = settingsStore{d, nil}
 	req := signedRequest("synchronize")
 	out, err := h.Handle(context.Background(), req)
@@ -227,6 +229,7 @@ func TestRedeliveryStartsStoredRunAfterReviewersDisabled(t *testing.T) {
 type recordingStore struct {
 	objects map[string][]byte
 	puts    int
+	putErr  error
 }
 
 type deniedExistenceStore struct{ recordingStore }
@@ -254,6 +257,9 @@ func (s *recordingStore) ExactObjectExists(_ context.Context, _, key string) (bo
 func (s *recordingStore) HeadBucket(context.Context, string) error { return nil }
 func (s *recordingStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha, _ string) error {
 	s.puts++
+	if s.putErr != nil {
+		return s.putErr
+	}
 	if _, ok := s.objects[key]; ok {
 		return artifacts.ErrAlreadyExists
 	}

@@ -22,13 +22,14 @@ import (
 )
 
 type Host struct {
-	Progress reviewprogress.Store
-	Schemas  func() (normalize.OperationSchemas, error)
-	Store    artifacts.Store
-	Now      func() time.Time
-	Prepare  func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
-	Lookup   func(string) (string, bool)
-	Mint     func(ctx context.Context, owner, repo string, publication bool) (string, error)
+	ResolveIdentity func(context.Context, string, string, int) (prepare.PullIdentity, error)
+	Progress        reviewprogress.Store
+	Schemas         func() (normalize.OperationSchemas, error)
+	Store           artifacts.Store
+	Now             func() time.Time
+	Prepare         func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
+	Lookup          func(string) (string, bool)
+	Mint            func(ctx context.Context, owner, repo string, publication bool) (string, error)
 }
 
 func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {

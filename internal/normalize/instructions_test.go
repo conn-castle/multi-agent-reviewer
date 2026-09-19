@@ -16,7 +16,7 @@ func TestStandaloneInstructionsPreserveReleasedPromptBytes(t *testing.T) {
 		op           Operation
 		version, sha string
 	}{
-		{OpExtract, "source-extraction.v3", "5b38898663722d750f94bdd87f6396c5e4ef6a1c23fc7ba1daf02ea4e62bb42c"},
+		{OpExtract, "source-extraction.v4", "94c05c7599b1923887a23c97262dd2895a6d62d9868c6049d52bfd5169aac84b"},
 		{OpGroup, "duplicate-selection.v3", "a85e38bf3ce67a8bebed11ca48a8d3a0f4c3a3ad2a874b1cbd793c2c5e72e500"},
 	} {
 		t.Run(string(tc.op), func(t *testing.T) {

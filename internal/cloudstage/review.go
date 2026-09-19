@@ -93,7 +93,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	reviewErr := adapter.Review(ctx, reviewer.ReviewRequest{
 		CheckoutPath:    checkoutDir,
 		ContextPath:     filepath.Join(inputDir, "context", "README.md"),
-		BaseCommit:      loaded.Manifest.ReviewBase(req.ReviewerKey()),
+		BaseCommit:      loaded.Manifest.ReviewBase(),
 		HeadCommit:      loaded.Manifest.HeadCommit,
 		OutputPath:      outputPath,
 		Model:           selection.Model,

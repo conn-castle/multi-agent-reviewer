@@ -12,7 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-func TestPreparationUsesPerProviderCoverageAndFullPostableDiff(t *testing.T) {
+func TestPreparationUsesCommonCheckpointAndFullPostableDiff(t *testing.T) {
 	dir, base, previous := localRepo(t)
 	if err := os.WriteFile(filepath.Join(dir, "new.txt"), []byte("delta\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -28,14 +28,14 @@ func TestPreparationUsesPerProviderCoverageAndFullPostableDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	work := t.TempDir()
-	a := reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base, Coverage: map[string]reviewprogress.Coverage{"codex": {Head: previous, Base: base, Fingerprint: reviewprogress.Fingerprint(nil, "codex")}}}
-	req := Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex", "claude"}, RunID: a.RunID, WorkDir: work}
-	result, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }, Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) { return a, nil }})
+	a := reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base, Checkpoint: &reviewprogress.Checkpoint{Head: previous, Base: base}}
+	req := Request{Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex", "claude"}, RunID: a.RunID, Admission: &a, WorkDir: work}
+	result, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Manifest.ReviewBase("codex") != previous || result.Manifest.ReviewBase("claude") != base {
-		t.Fatalf("ranges %+v", result.Manifest.ReviewRanges)
+	if result.Manifest.ReviewBase() != previous {
+		t.Fatalf("ranges %+v", result.Manifest.ReviewRange)
 	}
 	diff, err := os.ReadFile(filepath.Join(work, "diff.patch"))
 	if err != nil {
@@ -47,12 +47,33 @@ func TestPreparationUsesPerProviderCoverageAndFullPostableDiff(t *testing.T) {
 	if err := ValidateStandaloneManifest(result.Manifest); err != nil {
 		t.Fatal(err)
 	}
+	rawManifest, err := json.Marshal(result.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawManifest), "selected_providers") || strings.Contains(string(rawManifest), "review_ranges") || strings.Contains(string(rawManifest), "fingerprint") || strings.Contains(string(rawManifest), "coverage") {
+		t.Fatalf("new manifest repeats obsolete per-provider state: %s", rawManifest)
+	}
+	var wire struct {
+		Schema    string                    `json:"schema_version"`
+		Reviewers []string                  `json:"selected_reviewers"`
+		Range     *ReviewRange              `json:"review_range"`
+		Admission *reviewprogress.Admission `json:"admission"`
+	}
+	if err := json.Unmarshal(rawManifest, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Schema != "run-manifest.v2" || strings.Join(wire.Reviewers, ",") != "codex,claude" || wire.Range == nil || wire.Range.BaseCommit != previous || wire.Admission == nil || wire.Admission.Checkpoint == nil || wire.Admission.Checkpoint.Head != previous {
+		t.Fatalf("new manifest omitted shared selection or checkpoint: %s", rawManifest)
+	}
+	oldVersion := result.Manifest
+	oldVersion.SchemaVersion = "run-manifest.v1"
+	if err := ValidateStandaloneManifest(oldVersion); err == nil {
+		t.Fatal("incompatible v1 manifest silently accepted as v2")
+	}
 	for _, mutate := range []func(*Manifest){
-		func(m *Manifest) { r := m.ReviewRanges["codex"]; r.BaseCommit = base; m.ReviewRanges["codex"] = r },
-		func(m *Manifest) {
-			delete(m.ReviewRanges, "claude")
-			m.ReviewRanges["grok"] = ReviewRange{Scope: "full", BaseCommit: base, Reason: "unselected"}
-		},
+		func(m *Manifest) { m.ReviewRange.BaseCommit = base },
+		func(m *Manifest) { m.ReviewRange = nil },
 		func(m *Manifest) { m.Admission.Head = base },
 	} {
 		var changed Manifest
@@ -67,21 +88,21 @@ func TestPreparationUsesPerProviderCoverageAndFullPostableDiff(t *testing.T) {
 	}
 	legacy := result.Manifest
 	legacy.Admission = nil
-	legacy.ReviewRanges = nil
-	if err := ValidateStandaloneManifest(legacy); err != nil || legacy.ReviewBase("codex") != base {
+	legacy.ReviewRange = nil
+	if err := ValidateStandaloneManifest(legacy); err != nil || legacy.ReviewBase() != base {
 		t.Fatalf("legacy full review rejected: %v", err)
 	}
 	// Admission wins over a later API head; checkout still materializes the frozen SHA.
 	req.WorkDir = t.TempDir()
 	a.Head = previous
-	a.Coverage = nil
-	frozen, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }, Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) { return a, nil }})
+	a.Checkpoint = nil
+	frozen, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }})
 	if err != nil || frozen.HeadCommit != previous {
 		t.Fatalf("pinned preparation %s %v", frozen.HeadCommit, err)
 	}
 }
 
-func TestClaudeDefaultIntensitySavePreservesHistoricalIncrementalCoverage(t *testing.T) {
+func TestSettingsChangesAndNewReviewerKeepCommonCheckpoint(t *testing.T) {
 	dir, base, previous := localRepo(t)
 	if err := gitAt(dir, "commit", "--allow-empty", "-m", "followup"); err != nil {
 		t.Fatal(err)
@@ -90,15 +111,12 @@ func TestClaudeDefaultIntensitySavePreservesHistoricalIncrementalCoverage(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Frozen pre-field fingerprint of {"model":"opus","reasoning":"high"}.
-	// Do not derive historical evidence with the function under test.
-	const legacyFingerprint = "f1e3355c833c4f94330f9d70a199fe9671493f8308b9da9a6ad6ef22ff49205e"
 	for _, tc := range []struct{ name, reasoning, intensity, scope string }{
 		{"legacy omitted", "high", "", "incremental"},
 		{"saved explicit default", "high", "medium", "incremental"},
-		{"lower intensity", "high", "low", "full"},
-		{"higher intensity", "high", "high", "full"},
-		{"different reasoning", "low", "medium", "full"},
+		{"lower intensity", "high", "low", "incremental"},
+		{"higher intensity", "high", "high", "incremental"},
+		{"different reasoning", "low", "medium", "incremental"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot, err := reviewsettings.Empty().Resolve(1)
@@ -108,31 +126,33 @@ func TestClaudeDefaultIntensitySavePreservesHistoricalIncrementalCoverage(t *tes
 			claude := snapshot.Settings.Reviewers["claude"]
 			claude.Model, claude.Reasoning, claude.ReviewIntensity = "opus", tc.reasoning, tc.intensity
 			snapshot.Settings.Reviewers["claude"] = claude
-			a := reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base, Coverage: map[string]reviewprogress.Coverage{"claude": {Head: previous, Base: base, Fingerprint: legacyFingerprint}}}
-			req := Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"claude"}, RunID: a.RunID, WorkDir: t.TempDir(), Settings: &snapshot}
-			result, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }, Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) { return a, nil }})
+			snapshot.Settings.Instances = []reviewsettings.Instance{{ID: "new-reviewer", Label: "New reviewer", Provider: "claude", Reviewer: claude}}
+			snapshot.Settings.Reviewers = nil
+			a := reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base, Checkpoint: &reviewprogress.Checkpoint{Head: previous, Base: base}}
+			req := Request{Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"new-reviewer"}, RunID: a.RunID, Admission: &a, WorkDir: t.TempDir(), Settings: &snapshot}
+			result, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }})
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := result.Manifest.ReviewRanges["claude"]
+			r := result.Manifest.ReviewRange
 			wantBase := previous
 			if tc.scope == "full" {
 				wantBase = base
 			}
 			if r.Scope != tc.scope || r.BaseCommit != wantBase {
-				t.Fatalf("unchanged controls lost coverage or changed controls reused it: %+v", r)
+				t.Fatalf("settings or new reviewer lost shared baseline: %+v", r)
 			}
 			if err := ValidateStandaloneManifest(result.Manifest); err != nil {
 				t.Fatal(err)
 			}
-			if snapshot.Settings.Reviewers["claude"].ReviewIntensity != tc.intensity {
-				t.Fatal("fingerprinting mutated saved settings")
+			if snapshot.Settings.Instances[0].ReviewIntensity != tc.intensity {
+				t.Fatal("preparation mutated saved settings")
 			}
 		})
 	}
 }
 
-func TestRangesFallBackForChangedHistoryAndSettings(t *testing.T) {
+func TestRangesFallBackForChangedHistory(t *testing.T) {
 	dir, base, head := localRepo(t)
 	// Create a divergent head whose old sibling remains locally available.
 	if err := gitAt(dir, "checkout", "--detach", base); err != nil {
@@ -147,26 +167,25 @@ func TestRangesFallBackForChangedHistoryAndSettings(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		c      reviewprogress.Coverage
+		c      reviewprogress.Checkpoint
 		reason string
 	}{
-		{"ancestor", reviewprogress.Coverage{Head: base, Base: base, Fingerprint: reviewprogress.Fingerprint(nil, "codex")}, "changes since successful provider review"},
-		{"same head", reviewprogress.Coverage{Head: head, Base: base, Fingerprint: reviewprogress.Fingerprint(nil, "codex")}, "same head already reviewed"},
-		{"base changed", reviewprogress.Coverage{Head: base, Base: head, Fingerprint: reviewprogress.Fingerprint(nil, "codex")}, "PR base changed"},
-		{"settings changed", reviewprogress.Coverage{Head: base, Base: base, Fingerprint: "old"}, "reviewer settings changed"},
-		{"non ancestor", reviewprogress.Coverage{Head: divergent, Base: base, Fingerprint: reviewprogress.Fingerprint(nil, "codex")}, "prior reviewed commit is not an ancestor of this head"},
-		{"missing", reviewprogress.Coverage{Head: strings.Repeat("a", 40), Base: base, Fingerprint: reviewprogress.Fingerprint(nil, "codex")}, "prior reviewed commit is absent from current history"},
+		{"ancestor", reviewprogress.Checkpoint{Head: base, Base: base}, "changes since successful review"},
+		{"same head", reviewprogress.Checkpoint{Head: head, Base: base}, "same head already reviewed"},
+		{"base changed", reviewprogress.Checkpoint{Head: base, Base: head}, "PR base changed"},
+		{"non ancestor", reviewprogress.Checkpoint{Head: divergent, Base: base}, "prior reviewed commit is not an ancestor of this head"},
+		{"missing", reviewprogress.Checkpoint{Head: strings.Repeat("a", 40), Base: base}, "prior reviewed commit is absent from current history"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := Request{Providers: []string{"codex"}, Admission: &reviewprogress.Admission{Coverage: map[string]reviewprogress.Coverage{"codex": tc.c}}}
-			ranges, err := reviewRanges(context.Background(), Deps{}.defaults(), req, resolvedPR{BaseCommit: base, HeadCommit: head}, dir)
+			req := Request{ReviewerIDs: []string{"codex"}, Admission: &reviewprogress.Admission{Checkpoint: &tc.c}}
+			ranges, err := reviewRange(context.Background(), Deps{}.defaults(), req, resolvedPR{BaseCommit: base, HeadCommit: head}, dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ranges["codex"].Reason != tc.reason {
-				t.Fatalf("range %+v", ranges["codex"])
+			if ranges.Reason != tc.reason {
+				t.Fatalf("range %+v", ranges)
 			}
-			if tc.name != "ancestor" && ranges["codex"].Scope != "full" {
+			if tc.name != "ancestor" && ranges.Scope != "full" {
 				t.Fatal("unsafe incremental range")
 			}
 		})

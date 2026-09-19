@@ -8,7 +8,7 @@ first test of native review, extraction, or GitHub publication.
 
 | Gate | Actual boundaries exercised | Deliberate substitutions / limits |
 | --- | --- | --- |
-| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real stage loading and controlled normalization with an unchanged nonempty finding, PostgreSQL partial publication/exact-once recovery, and durable DynamoDB success-only coverage; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility. |
+| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real stage loading and controlled normalization with an unchanged nonempty finding, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility. |
 | Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex normalization adapter and subprocess, extraction/grouping, real GitHub publisher protocol handling, PostgreSQL history and publication recovery | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
 | Native corpus | Real native Codex normalization with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI. |
 | Native containers | Current provider images, all four actual tools, configured models/efforts, credential projection, local git fixture, output admission and retained results | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality. |
@@ -24,6 +24,40 @@ compatibility or model quality. Missing credentials, a skipped optional suite,
 failed provider, missing evidence or wrong model is **not a pass** for that check.
 Do not switch models, weaken assertions or keep retrying until a model produces
 a passing answer. Investigate each failure and retain it.
+
+## Real-world boundary regression policy
+
+The regression corpus records desired behavior between product blocks, not the
+current implementation's output. Use all available historical incidents and
+successful runs that are relevant to a boundary; do not restrict the corpus to
+one PR, successful runs, or cases with an already convenient artifact shape.
+
+For each case, retain safe input bytes, source run/event identity and hashes,
+the observed historical failure or result, and an independently stated expected
+behavior. Assert meaningful outputs and side effects: the admitted commit and
+reviewer configuration, intentional non-execution, retained evidence, visible
+failure, correct findings/attribution, or non-duplicated publication. Avoid tests
+that merely compare generated output with another output from the same code.
+
+When a downstream input was not retained, execute earlier production blocks to
+generate it using recorded external responses and explicitly defined initial
+state. Label this **regenerated under current code**, not an original historical
+artifact. Preserve the originals and describe compatibility conversions and
+missing dependencies. A delivery intentionally ignored upstream does not create
+a downstream execution; denominators follow the actual contract at each block.
+
+Exercise real git, serializers, adapters, and local storage/database services
+where practical. Substitute external boundaries, not the logic under test.
+Most automated model steps should replay recorded agent responses: live model
+calls are costly and non-hermetic. Those tests establish MAR's handling of the
+response, not the model's ability to produce it. Evaluate model quality separately.
+
+For every newly discovered failure, first ask **why the existing tests missed
+it**. Preserve the exact safe failing input and relevant configuration, add a
+regression at the failing public boundary with the desired outcome, reproduce
+the failure, then fix it. Add a connected test when the defect is in the handoff
+between blocks. If sensitive data must be withheld or a dependency was not
+captured, record that limitation rather than inventing an exact replay.
 
 ## Commands
 
@@ -110,6 +144,24 @@ Each invocation retains logs, durations and a candidate-content hash under
 artifacts. The script rejects candidate changes during a run. Do not delete
 evidence automatically or describe results from an older candidate as current.
 The script does not automatically clean up containers or test data.
+
+## Trigger and admission corpus
+
+The retained admission corpus includes 18 saved decisions across PR25–28: fourteen
+accepted and four review-limit rejections. Tests use their matching execution
+inputs, explicit legacy-format conversions, real local DynamoDB and S3, and the
+production admission boundary. These cases prove saved-decision reuse and handoff
+integrity, not reconstruction of unavailable original pre-decision state.
+
+A separate connected scenario routes 19 retained PR28 delivery projections
+through today's receiver and admission code, starting with explicitly empty
+progress. Thirteen events must stop at routing; six eligible heads yield the
+initial review plus two follow-ups and three limit rejections. Tests assert
+immutable input reuse, frozen configuration, handoff identity and tamper rejection.
+These are regenerated current-code inputs, not historical output claims. Full git
+checkout and native agent execution are covered separately, not by this scenario.
+
+See [the corpus provenance and limits](../internal/cloudstage/testdata/README.md).
 
 ## PR24 regression provenance
 

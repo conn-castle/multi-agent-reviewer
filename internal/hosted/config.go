@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -27,6 +28,7 @@ type AuthTask struct {
 }
 
 type Outputs struct {
+	DeploymentParameter       string              `json:"deploymentParameter"`
 	SettingsTable             string              `json:"settingsTable"`
 	GitHubAppID               int64               `json:"githubAppId"`
 	GitHubInstallationID      int64               `json:"githubInstallationId"`
@@ -89,6 +91,7 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		return Outputs{}, fmt.Errorf("hosted operational configuration could not be read")
 	}
 	var decoded struct {
+		DeploymentParameter       string              `json:"deploymentParameter"`
 		SettingsTable             string              `json:"settingsTable"`
 		GitHubAppID               json.RawMessage     `json:"githubAppId"`
 		GitHubInstallationID      json.RawMessage     `json:"githubInstallationId"`
@@ -109,6 +112,7 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		return Outputs{}, fmt.Errorf("hosted operational configuration is invalid")
 	}
 	return Outputs{
+		DeploymentParameter:       decoded.DeploymentParameter,
 		SettingsTable:             decoded.SettingsTable,
 		GitHubAppID:               appID,
 		GitHubInstallationID:      installationID,
@@ -120,6 +124,20 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		AuthHandoffPrefix:         decoded.AuthHandoffPrefix,
 		Auth:                      decoded.Auth,
 	}, nil
+}
+
+func LoadDeployment(ctx context.Context, api SSMAPI, parameter string) (deployment.Snapshot, error) {
+	if api == nil || parameter != deployment.Parameter {
+		return deployment.Snapshot{}, fmt.Errorf("deployment snapshot parameter configuration is invalid")
+	}
+	out, err := api.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(parameter)})
+	if err != nil {
+		return deployment.Snapshot{}, artifacts.ServiceFailure("SSM", "GetParameter", parameter, err)
+	}
+	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
+		return deployment.Snapshot{}, fmt.Errorf("deployment snapshot configuration could not be read")
+	}
+	return deployment.Decode([]byte(*out.Parameter.Value))
 }
 
 func parseGitHubID(raw json.RawMessage) (int64, error) {

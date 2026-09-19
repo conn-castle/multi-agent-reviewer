@@ -182,7 +182,6 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 			BaseCommit:        v.Run.BaseCommit,
 			HeadCommit:        v.Run.HeadCommit,
 			MergeBaseCommit:   v.Run.MergeBaseCommit,
-			SelectedProviders: append([]string(nil), v.Run.SelectedProviders...),
 			SelectedReviewers: append([]string(nil), v.Run.ReviewerIDs()...),
 			PreparedAt:        preparedAt.UTC(),
 			RunManifestPath:   req.RunManifest.Path,

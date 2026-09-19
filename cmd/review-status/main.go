@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"os"
 	"strconv"
 	"time"
@@ -13,19 +15,23 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
 		log.Fatal("AWS configuration could not be loaded")
@@ -46,7 +52,26 @@ func main() {
 	}
 	parameters := ssm.NewFromConfig(cfg)
 	bucket := os.Getenv("MAR_BUCKET")
+	if os.Getenv("MAR_HANDLER_MODE") == "admission" {
+		host := cloudstage.Host{
+			Store:    &artifacts.S3{Client: objects},
+			Progress: reviewprogress.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_REVIEW_PROGRESS_TABLE")},
+			Mint: func(ctx context.Context, owner, name string, publication bool) (string, error) {
+				key, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(os.Getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")), WithDecryption: aws.Bool(true)})
+				if err != nil || key.Parameter == nil || key.Parameter.Value == nil {
+					return "", fmt.Errorf("admission GitHub App private key could not be read; check SSM permissions")
+				}
+				client := githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: appID, InstallationID: installation}}
+				return client.Mint(ctx, name, *key.Parameter.Value)
+			},
+		}
+		lambda.Start(func(ctx context.Context, raw json.RawMessage) (cloudstage.AdmissionResult, error) {
+			return cloudstage.Admit(ctx, raw, host)
+		})
+		return
+	}
 	reporter := reviewstatus.Reporter{
+		Progress: reviewprogress.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_REVIEW_PROGRESS_TABLE")},
 		Evidence: &artifacts.S3{Client: objects},
 		SFN:      sfn.NewFromConfig(cfg), ExecutionPrefix: os.Getenv("MAR_EXECUTION_PREFIX"), Bucket: bucket,
 		Read: func(ctx context.Context, key string) ([]byte, error) {

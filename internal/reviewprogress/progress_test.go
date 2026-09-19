@@ -14,7 +14,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // This exercises real conditional transactions, not a mock of their semantics.
@@ -60,7 +59,7 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	}
 	for n := 3; n <= 4; n++ {
 		a, err := s.Admit(ctx, request(1, n, true))
-		if err != nil || a.Followups != n-2 || len(a.Coverage) != 0 {
+		if err != nil || a.Followups != n-2 || a.Checkpoint != nil {
 			t.Fatalf("failed attempts must count without coverage: %+v %v", a, err)
 		}
 	}
@@ -133,7 +132,7 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	if admitted != 3 {
 		t.Fatalf("allowance admitted %d runs", admitted)
 	}
-	// Failed siblings keep their older checkpoint; late older runs cannot regress newer coverage.
+	// Late older runs cannot regress the common checkpoint.
 	older, err := s.Admit(ctx, request(4, 60, true))
 	if err != nil {
 		t.Fatal(err)
@@ -142,21 +141,18 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	coverage := func(a Admission, p string) Coverage {
-		return Coverage{Ordinal: a.Ordinal, Head: a.Head, Base: a.Base, Fingerprint: Fingerprint(nil, p)}
-	}
-	if err = s.Complete(ctx, 1, 4, newer, map[string]Coverage{"codex": coverage(newer, "codex")}); err != nil {
+	if err = s.Complete(ctx, 1, 4, newer); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Complete(ctx, 1, 4, older, map[string]Coverage{"codex": coverage(older, "codex"), "claude": coverage(older, "claude")}); err != nil {
+	if err = s.Complete(ctx, 1, 4, older); err != nil {
 		t.Fatal(err)
 	}
 	next, err := s.Admit(ctx, request(4, 62, false))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next.Coverage["codex"].Head != newer.Head || next.Coverage["claude"].Head != older.Head || len(newer.Coverage) != 0 {
-		t.Fatalf("coverage %+v; admitted ranges changed %+v", next.Coverage, newer.Coverage)
+	if next.Checkpoint == nil || next.Checkpoint.Head != newer.Head || newer.Checkpoint != nil {
+		t.Fatalf("coverage %+v; admitted ranges changed %+v", next.Checkpoint, newer.Checkpoint)
 	}
 	zero := request(5, 70, true)
 	zero.Limit = 0
@@ -167,26 +163,5 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	zero.Head = first.Head
 	if _, err = s.Admit(ctx, zero); !errors.Is(err, ErrLimit) {
 		t.Fatalf("zero allows followup: %v", err)
-	}
-}
-
-func TestFingerprintIgnoresUnrelatedSettings(t *testing.T) {
-	s := reviewsettings.Snapshot{RepositoryID: 1, Revision: 1, Settings: reviewsettings.Defaults()}
-	want := Fingerprint(&s, "codex")
-	n := 7
-	s.Revision++
-	s.Settings.AutomaticFollowups = &n
-	s.Settings.Synthesis.Reasoning = "high"
-	claude := s.Settings.Reviewers["claude"]
-	claude.Reasoning = "high"
-	s.Settings.Reviewers["claude"] = claude
-	if Fingerprint(&s, "codex") != want {
-		t.Fatal("unrelated settings invalidate coverage")
-	}
-	codex := s.Settings.Reviewers["codex"]
-	codex.Reasoning = "high"
-	s.Settings.Reviewers["codex"] = codex
-	if Fingerprint(&s, "codex") == want {
-		t.Fatal("reviewer effort did not invalidate coverage")
 	}
 }

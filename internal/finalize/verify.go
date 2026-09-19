@@ -191,7 +191,7 @@ func decodeRunManifest(raw []byte) (prepare.Manifest, error) {
 	if !validCommit(run.BaseCommit) || !validCommit(run.HeadCommit) || !validCommit(run.MergeBaseCommit) {
 		return prepare.Manifest{}, fail("verify", "run manifest commits are invalid")
 	}
-	if _, err := reviewer.SelectIDs(run.SelectedProviders); err != nil {
+	if _, err := reviewer.SelectIDs(run.ProviderIDs()); err != nil {
 		return prepare.Manifest{}, fail("verify", "run manifest providers are invalid")
 	}
 	if _, err := time.Parse(time.RFC3339, run.PreparedAt); err != nil {

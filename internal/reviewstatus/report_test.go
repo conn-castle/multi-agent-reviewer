@@ -175,22 +175,16 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 	base := strings.Repeat("c", 40)
 	for _, tc := range []struct {
 		name     string
-		ranges   map[string]prepare.ReviewRange
+		ranges   *prepare.ReviewRange
 		wantNote bool
 	}{
 		{
-			name: "full",
-			ranges: map[string]prepare.ReviewRange{
-				"codex":  {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
-				"claude": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
-			},
+			name:   "full",
+			ranges: &prepare.ReviewRange{Scope: "full", BaseCommit: base, Reason: "no successful review"},
 		},
 		{
-			name: "mixed",
-			ranges: map[string]prepare.ReviewRange{
-				"codex":  {Scope: "incremental", BaseCommit: strings.Repeat("d", 40), Reason: "changes since successful provider review"},
-				"claude": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
-			},
+			name:     "mixed",
+			ranges:   &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("d", 40), Reason: "changes since successful review"},
 			wantNote: true,
 		},
 	} {
@@ -203,11 +197,9 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 			}
 			run.Admission = &reviewprogress.Admission{RunID: run.RunID, Ordinal: 1, Head: run.HeadCommit, Base: run.BaseCommit}
 			if tc.wantNote {
-				run.Admission.Coverage = map[string]reviewprogress.Coverage{
-					"codex": {Ordinal: 1, Head: strings.Repeat("d", 40), Base: run.BaseCommit, Fingerprint: reviewprogress.Fingerprint(nil, "codex")},
-				}
+				run.Admission.Checkpoint = &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("d", 40), Base: run.BaseCommit}
 			}
-			run.ReviewRanges = tc.ranges
+			run.ReviewRange = tc.ranges
 			h.put("run-manifest.json", run)
 			check := h.report(t)
 			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote {
@@ -221,7 +213,7 @@ func (h *harness) prepared() {
 	for _, p := range []string{"checkout.tar.gz", "diff.patch", "context/README.md"} {
 		arts = append(arts, prepare.Artifact{Path: p, SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
 	}
-	h.put("run-manifest.json", prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 7, BaseCommit: strings.Repeat("c", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("c", 40), SelectedProviders: []string{"codex", "claude"}, PreparedAt: "2026-09-07T00:00:00Z", Artifacts: arts})
+	h.put("run-manifest.json", prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 7, BaseCommit: strings.Repeat("c", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("c", 40), SelectedReviewers: []string{"codex", "claude"}, PreparedAt: "2026-09-07T00:00:00Z", Artifacts: arts})
 	h.put("preparation.json", map[string]bool{"duplicate_head": false})
 }
 func (h *harness) provider(index int, class string) {
@@ -230,6 +222,9 @@ func (h *harness) provider(index int, class string) {
 	if class == "success" {
 		m.Outcome = "success"
 		m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: 1, SHA256: strings.Repeat("a", 64)}
+	}
+	if raw := h.objects["run-manifest.json"]; raw != nil {
+		m.Input.RunManifestSizeBytes, m.Input.RunManifestSHA256 = artifacts.HashBytes(raw)
 	}
 	h.put(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), m)
 }

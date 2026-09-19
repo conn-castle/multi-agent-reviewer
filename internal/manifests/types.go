@@ -6,7 +6,7 @@ const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v3"
 	NormalizationAttemptSchema     = "normalization-attempt-manifest.v6"
 	LaunchEvidenceSchema           = "provider-launch-evidence.v1"
-	RunManifestSchema              = "run-manifest.v1"
+	RunManifestSchema              = "run-manifest.v2"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
 	MaxLaunchAttempt               = 2
@@ -132,7 +132,13 @@ type VersionedObject struct {
 	Version   string `json:"version"`
 }
 
-// ObjectIdentity is a path/size/SHA-256 triple used in finalization requests.
+// FixedObjectIdentity binds immutable bytes whose path is defined by the contract.
+type FixedObjectIdentity struct {
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+}
+
+// ObjectIdentity names and binds immutable bytes at a dynamic path.
 type ObjectIdentity struct {
 	Path      string `json:"path"`
 	SizeBytes int64  `json:"size_bytes"`

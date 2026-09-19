@@ -21,18 +21,18 @@ import (
 func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	root := repoRoot(t)
 	compiler := jsonschema.NewCompiler()
-	runSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "run-manifest.v1.schema.json"))
+	runSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "run-manifest.v2.schema.json"))
 	attemptSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "provider-attempt-manifest.v3.schema.json"))
 
 	runRaw, err := json.Marshal(prepare.Manifest{
-		SchemaVersion:     "run-manifest.v1",
+		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             "abcdefghijklmnop",
 		Repository:        prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1},
 		PullRequest:       7,
 		BaseCommit:        strings.Repeat("a", 40),
 		HeadCommit:        strings.Repeat("b", 40),
 		MergeBaseCommit:   strings.Repeat("a", 40),
-		SelectedProviders: []string{reviewer.Codex, reviewer.Grok},
+		SelectedReviewers: []string{reviewer.Codex, reviewer.Grok},
 		PreparedAt:        time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC).Format(time.RFC3339),
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 12, SHA256: strings.Repeat("c", 64)},
@@ -61,14 +61,28 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	configured.Settings = &snapshot
 	limit := 0
 	configured.Settings.Settings.AutomaticFollowups = &limit
-	configured.Admission = &reviewprogress.Admission{RunID: configured.RunID, Ordinal: 2, Head: configured.HeadCommit, Base: configured.BaseCommit, Coverage: map[string]reviewprogress.Coverage{"codex": {Ordinal: 1, Head: strings.Repeat("c", 40), Base: configured.BaseCommit, Fingerprint: reviewprogress.Fingerprint(&snapshot, "codex")}}}
-	configured.ReviewRanges = map[string]prepare.ReviewRange{"codex": {Scope: "incremental", BaseCommit: strings.Repeat("c", 40), Reason: "changes since successful provider review"}, "grok": {Scope: "full", BaseCommit: configured.BaseCommit, Reason: "no successful provider coverage"}}
+	configured.Admission = &reviewprogress.Admission{RunID: configured.RunID, Ordinal: 2, Head: configured.HeadCommit, Base: configured.BaseCommit, Checkpoint: &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("c", 40), Base: configured.BaseCommit}}
+	configured.ReviewRange = &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("c", 40), Reason: "changes since successful review"}
 	configuredRaw, err := json.Marshal(configured)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := validateJSON(runSchema, configuredRaw); err != nil {
 		t.Fatal("settings-bearing manifest rejected", err)
+	}
+	for _, field := range []string{"selected_providers", "review_ranges"} {
+		var obsolete map[string]any
+		if err := json.Unmarshal(configuredRaw, &obsolete); err != nil {
+			t.Fatal(err)
+		}
+		obsolete[field] = []string{"codex"}
+		raw, err := json.Marshal(obsolete)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateJSON(runSchema, raw); err == nil {
+			t.Fatalf("v2 accepted obsolete field %s", field)
+		}
 	}
 	var both map[string]any
 	if err := json.Unmarshal(configuredRaw, &both); err != nil {
@@ -203,7 +217,7 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		t.Fatalf("orchestration attempt: %v", err)
 	}
 
-	invalid := []byte(`{"schema_version":"run-manifest.v1","run_id":"bad"}`)
+	invalid := []byte(`{"schema_version":"run-manifest.v2","run_id":"bad"}`)
 	if err := validateJSON(runSchema, invalid); err == nil {
 		t.Fatal("invalid run manifest was accepted")
 	}

@@ -14,28 +14,12 @@ const (
 	SchemaVersion = "normalized-review.v3"
 	// SchemaFileName is the final schema filename mounted into the normalizer.
 	SchemaFileName = "normalized-review.v3.schema.json"
-	// DraftSchemaVersion is the draft synthesis contract.
-	DraftSchemaVersion = "normalized-review-draft.v1"
-	// DraftSchemaFileName is the draft schema filename.
-	DraftSchemaFileName = "normalized-review-draft.v1.schema.json"
-	// DispositionSchemaVersion is the per-finding outcome contract.
-	DispositionSchemaVersion = "finding-disposition.v1"
-	// DispositionSchemaFileName is the disposition schema filename.
-	DispositionSchemaFileName = "finding-disposition.v1.schema.json"
-	// ReconcileSchemaVersion is the summary/event reconciliation contract.
-	ReconcileSchemaVersion = "review-reconciliation.v1"
-	// ReconcileSchemaFileName is the reconciliation schema filename.
-	ReconcileSchemaFileName = "review-reconciliation.v1.schema.json"
 	// SchemaObjectName is the attempt-relative S3 name for the published output schema.
 	SchemaObjectName = "output-schema"
 	// InstructionFileName is the attempt-relative S3 name for the static draft instruction.
 	InstructionFileName = "instruction"
 	// InstructionVersion identifies the static draft instruction bytes.
 	InstructionVersion = "normalization-instruction.v6"
-	// DispositionInstructionVersion identifies the disposition instruction bytes.
-	DispositionInstructionVersion = "finding-disposition-instruction.v2"
-	// ReconcileInstructionVersion identifies the reconciliation instruction bytes.
-	ReconcileInstructionVersion = "review-reconciliation-instruction.v1"
 	// OutputFileName is the canonical normalized artifact name.
 	OutputFileName = "normalized-output"
 	// DraftOutputFileName is the canonical draft artifact name.
@@ -84,25 +68,17 @@ const (
 	MaxPathBytes = 512
 	// MaxLine is the maximum accepted inline line number.
 	MaxLine = 10_000_000
-	// MaxRationaleBytes bounds a disposition rationale.
-	MaxRationaleBytes = GitHubInlineCommentBodyLimit
 )
 
 // Operation selects one single-call normalizer instruction and schema.
 type Operation string
 
 const (
-	OpDraft             Operation = "draft"
-	OpDisposition       Operation = "disposition"
-	OpReconcile         Operation = "reconcile"
-	EventApprove        Event     = "APPROVE"
-	EventRequestChanges Event     = "REQUEST_CHANGES"
-	EventComment        Event     = "COMMENT"
-	SideLeft            Side      = "LEFT"
-	SideRight           Side      = "RIGHT"
-	OutcomeReference              = "reference"
-	OutcomeDrop                   = "drop"
-	OutcomeGeneral                = "general"
+	EventApprove        Event = "APPROVE"
+	EventRequestChanges Event = "REQUEST_CHANGES"
+	EventComment        Event = "COMMENT"
+	SideLeft            Side  = "LEFT"
+	SideRight           Side  = "RIGHT"
 )
 
 // Event is the normalized GitHub review event.
@@ -151,7 +127,7 @@ func NewCodex(cfg reviewer.Config) Normalizer {
 func InstructionFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return extractionInstruction, "source-extraction.v3", nil
+		return extractionInstruction, "source-extraction.v4", nil
 	case OpGroup:
 		return groupingInstruction, "duplicate-selection.v3", nil
 	default:
@@ -171,12 +147,9 @@ func SchemaFileFor(op Operation) (string, string, error) {
 	}
 }
 
-// OperationSchemas holds the static JSON schema bytes for each call kind.
+// OperationSchemas holds the published normalized review schema bytes.
 type OperationSchemas struct {
-	Draft       []byte
-	Disposition []byte
-	Reconcile   []byte
-	Final       []byte
+	Final []byte
 }
 
 // LoadOperationSchemas reads the published contract. Per-call extraction and

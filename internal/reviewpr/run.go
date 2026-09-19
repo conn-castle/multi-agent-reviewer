@@ -194,12 +194,12 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	env.Printer("local run directory: " + runDir)
 
 	prepared, err := env.Prepare(ctx, prepare.Request{
-		Owner:      owner,
-		Name:       name,
-		PullNumber: opts.PullNumber,
-		Providers:  opts.Providers,
-		RunID:      runID,
-		WorkDir:    runDir,
+		Owner:       owner,
+		Name:        name,
+		PullNumber:  opts.PullNumber,
+		ReviewerIDs: opts.Providers,
+		RunID:       runID,
+		WorkDir:     runDir,
 	}, prepare.Deps{})
 	if err != nil {
 		agg.Failed = true

@@ -29,15 +29,6 @@ func TestRepeatedReviewerInstancesRoundTripAndOverride(t *testing.T) {
 	if err != nil || len(snap.Settings.ReviewerInstances()) != 20 {
 		t.Fatalf("list lost: %v %+v", err, snap)
 	}
-	before := snap.Settings.CoverageFingerprint("claude-1")
-	loaded.Defaults.Instances[0], loaded.Defaults.Instances[1] = loaded.Defaults.Instances[1], loaded.Defaults.Instances[0]
-	if loaded.Defaults.CoverageFingerprint("claude-1") != before {
-		t.Fatal("reordering changed coverage")
-	}
-	loaded.Defaults.Instances[0].ReviewIntensity = "low"
-	if loaded.Defaults.CoverageFingerprint("claude-1") == before {
-		t.Fatal("changed intensity inherited coverage")
-	}
 	loaded.Repositories["42"] = Override{Name: "acme/widget", Instances: []Instance{loaded.Defaults.Instances[0]}}
 	override, err := loaded.Resolve(42)
 	if err != nil || len(override.Settings.Instances) != 1 {

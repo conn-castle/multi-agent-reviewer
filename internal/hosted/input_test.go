@@ -36,8 +36,11 @@ func TestEncodeExecutionReusesExistingInput(t *testing.T) {
 		t.Fatalf("existing input was not reused puts=%d objects=%d", store.puts, len(store.objects))
 	}
 	var got ExecutionInput
-	if err := json.Unmarshal(raw2, &got); err != nil || got.StoredInput == nil || got.StoredInput.Path != cloudstage.StoredInputPath || got.Settings != nil {
+	if err := json.Unmarshal(raw2, &got); err != nil || got.StoredInput == nil || got.Settings != nil {
 		t.Fatalf("compact payload=%+v err=%v", got, err)
+	}
+	if bytes.Contains(raw2, []byte(`"path"`)) {
+		t.Fatal("fixed-name input repeats its path")
 	}
 }
 
@@ -60,7 +63,7 @@ func TestEncodeExecutionRejectsExistingDescriptorFromAnotherOrigin(t *testing.T)
 			case "automatic":
 				stored.Automatic = !stored.Automatic
 			case "nested":
-				stored.StoredInput = &manifests.ObjectIdentity{Path: cloudstage.StoredInputPath}
+				stored.StoredInput = &manifests.FixedObjectIdentity{}
 			}
 			body, err := json.Marshal(stored)
 			if err != nil {
@@ -130,8 +133,17 @@ func (s *recordingStore) PutImmutable(_ context.Context, _, key string, body io.
 	s.objects[key] = append([]byte(nil), raw...)
 	return nil
 }
-func (s *recordingStore) GetVerified(context.Context, string, string, io.Writer, int64, string) error {
-	return errors.New("unused")
+func (s *recordingStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sum string) error {
+	body, ok := s.objects[key]
+	if !ok {
+		return errors.New("missing")
+	}
+	gotSize, gotSum := artifacts.HashBytes(body)
+	if gotSize != size || gotSum != sum {
+		return errors.New("identity mismatch")
+	}
+	_, err := dest.Write(body)
+	return err
 }
 func (s *recordingStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
 	s.gets++

@@ -29,7 +29,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 		t.Fatal("fixture does not exceed ECS override limit")
 	}
 	size, sum := artifacts.HashBytes(body)
-	ref := &manifests.ObjectIdentity{Path: StoredInputPath, SizeBytes: size, SHA256: sum}
+	ref := &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
 	store := &memStore{objects: map[string][]byte{"runs/" + input.RunID + "/" + StoredInputPath: body}}
 	compact := input
 	scheduled := input
@@ -45,6 +45,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	compact.Settings = nil
 	compact.Providers = nil
 	compact.StoredInput = ref
+	compact.Admission = &manifests.FixedObjectIdentity{SizeBytes: 1, SHA256: sum}
 	raw, _ := json.Marshal(compact)
 	decoded, err := DecodePrepare(raw)
 	if err != nil {
@@ -52,6 +53,19 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	}
 	if err = decoded.hydrate(context.Background(), store); err != nil || len(decoded.Providers) != 40 || len(decoded.Settings.Settings.Instances) != 40 {
 		t.Fatal("lost immutable list", err)
+	}
+	if decoded.Admission == nil || *decoded.Admission != *compact.Admission {
+		t.Fatal("hydration lost admission handoff")
+	}
+	// Fixed-name references cannot redirect the consumer to another object.
+	var withPath map[string]any
+	if err := json.Unmarshal(scheduledRaw, &withPath); err != nil {
+		t.Fatal(err)
+	}
+	withPath["stored_input"].(map[string]any)["path"] = StoredInputPath
+	badRaw, _ := json.Marshal(withPath)
+	if _, err := DecodeExecutionInput(badRaw); err == nil {
+		t.Fatal("obsolete path field accepted")
 	}
 	norm := NormalizeRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, NormalizationAttemptID: input.NormalizationAttemptID, StoredInput: ref}
 	if err = norm.hydrate(context.Background(), store); err != nil || len(norm.Providers) != 40 {

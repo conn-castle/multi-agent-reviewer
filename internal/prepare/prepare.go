@@ -18,13 +18,13 @@ import (
 // Request is one trusted GitHub preparation.
 type Request struct {
 	ReviewerIDs  []string
+	RepositoryID int64 // Expected repository identity; zero leaves local requests unbound.
 	Admission    *reviewprogress.Admission
-	ReviewRanges map[string]ReviewRange
+	ReviewRange  *ReviewRange
 	Settings     *reviewsettings.Snapshot
 	Owner        string
 	Name         string
 	PullNumber   int
-	Providers    []string
 	RunID        string
 	WorkDir      string
 }
@@ -48,7 +48,6 @@ type Result struct {
 
 // Deps are the injectable git/gh boundaries.
 type Deps struct {
-	Admit     func(context.Context, int64, int, string, string) (reviewprogress.Admission, error)
 	Run       Runner
 	Now       func() time.Time
 	RemoteURL func(owner, name string) string
@@ -148,18 +147,16 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	req.Owner = resolved.Owner
 	req.Name = resolved.Name
+	if req.RepositoryID != 0 && req.RepositoryID != resolved.RepositoryID {
+		return Result{}, fmt.Errorf("preparation repository differs from admission")
+	}
 	if err := validateResolvedSettings(req, resolved); err != nil {
 		return Result{}, err
 	}
-	if deps.Admit != nil {
-		a, err := deps.Admit(ctx, resolved.RepositoryID, req.PullNumber, resolved.HeadCommit, resolved.BaseCommit)
-		if err != nil {
-			return Result{}, err
-		}
+	if a := req.Admission; a != nil {
 		if !validCommit(a.Head) || !validCommit(a.Base) {
 			return Result{}, fmt.Errorf("admitted commits are invalid")
 		}
-		req.Admission = &a
 		resolved.HeadCommit, resolved.BaseCommit = a.Head, a.Base
 	}
 
@@ -170,7 +167,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	if err := materializeCheckout(ctx, deps, hub, req, &resolved, checkout); err != nil {
 		return Result{}, err
 	}
-	req.ReviewRanges, err = reviewRanges(ctx, deps, req, resolved, checkout)
+	req.ReviewRange, err = reviewRange(ctx, deps, req, resolved, checkout)
 	if err != nil {
 		return Result{}, err
 	}
@@ -232,8 +229,8 @@ func validateRequest(req Request) error {
 	if req.PullNumber < 1 {
 		return fmt.Errorf("pull request number is invalid")
 	}
-	if len(req.Providers) == 0 {
-		return fmt.Errorf("provider selection is required")
+	if len(req.ReviewerIDs) == 0 {
+		return fmt.Errorf("reviewer selection is required")
 	}
 	if req.WorkDir == "" || !filepath.IsAbs(req.WorkDir) {
 		return fmt.Errorf("preparation directory must be an absolute path")

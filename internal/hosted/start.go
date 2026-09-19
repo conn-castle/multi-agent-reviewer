@@ -18,6 +18,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -38,15 +39,16 @@ type StartOptions struct {
 }
 
 type ExecutionInput struct {
-	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
-	Automatic              bool                      `json:"automatic"`
-	Settings               *reviewsettings.Snapshot  `json:"settings,omitempty"`
-	RunID                  string                    `json:"run_id"`
-	Repository             string                    `json:"repository"`
-	PullNumber             int                       `json:"pull_number"`
-	Bucket                 string                    `json:"bucket"`
-	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
-	Providers              []cloudstage.ProviderWork `json:"providers"`
+	Deployment             *manifests.FixedObjectIdentity `json:"deployment,omitempty"`
+	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
+	Automatic              bool                           `json:"automatic"`
+	Settings               *reviewsettings.Snapshot       `json:"settings,omitempty"`
+	RunID                  string                         `json:"run_id"`
+	Repository             string                         `json:"repository"`
+	PullNumber             int                            `json:"pull_number"`
+	Bucket                 string                         `json:"bucket"`
+	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	Providers              []cloudstage.ProviderWork      `json:"providers"`
 }
 
 func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (string, error) {
@@ -72,6 +74,18 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	input, err := NewExecutionInput(opts)
 	if err != nil {
 		return "", err
+	}
+	if !opts.Fixture && outputs.DeploymentParameter != "" {
+		snapshot, err := LoadDeployment(ctx, clients.SSM, outputs.DeploymentParameter)
+		if err != nil {
+			return "", err
+		}
+		input.Deployment, err = deployment.Retain(ctx, clients.Store, input.Bucket, snapshot)
+		if err != nil {
+			return "", err
+		}
+	} else if !opts.Fixture {
+		return "", fmt.Errorf("hosted deployment snapshot parameter is missing")
 	}
 	raw, err := EncodeExecution(ctx, input, clients.Store)
 	if err != nil {

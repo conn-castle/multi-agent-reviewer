@@ -107,7 +107,7 @@ func TestHostedSelectionPreservesIndependentClaudeControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := prepare.Manifest{SelectedProviders: []string{"claude"}, Settings: &snapshot}
+	manifest := prepare.Manifest{SelectedReviewers: []string{"claude"}, Settings: &snapshot}
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)

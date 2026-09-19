@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"io"
 	"strings"
 	"testing"
@@ -194,7 +195,7 @@ func TestVerifiedProviderAvailabilityFailsAtGenuineRenderedLimitWithoutTruncatio
 
 func TestFinalizeOmitsClassificationWhenAllProvidersFailed(t *testing.T) {
 	fx := newFixture(t)
-	fx.run.SelectedProviders = []string{reviewer.Codex, reviewer.Grok}
+	fx.run.SelectedReviewers = []string{reviewer.Codex, reviewer.Grok}
 	fx.provider.Outcome = "failed"
 	fx.provider.Classification = string(reviewer.NativeFailed)
 	fx.provider.NativeOutput = nil
@@ -246,8 +247,12 @@ func TestFinalizeOmitsClassificationWhenAllProvidersFailed(t *testing.T) {
 
 func TestFinalizePersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 	fx := newFixture(t)
-	fx.run.SelectedProviders = []string{reviewer.Claude}
 	fx.run.SelectedReviewers = []string{"opus-low", "opus-medium"}
+	settings := reviewsettings.Defaults()
+	claude := settings.Reviewers[reviewer.Claude]
+	settings.Reviewers = nil
+	settings.Instances = []reviewsettings.Instance{{ID: "opus-low", Label: "Opus low", Provider: reviewer.Claude, Reviewer: claude}, {ID: "opus-medium", Label: "Opus medium", Provider: reviewer.Claude, Reviewer: claude}}
+	fx.run.Settings = &reviewsettings.Snapshot{RepositoryID: fx.run.Repository.ID, Revision: 1, Settings: settings}
 	runRaw := fx.putJSON("run-manifest.json", fx.run)
 	size, sum := artifacts.HashBytes(runRaw)
 	ids := []string{"opus-low", "opus-medium"}
@@ -284,7 +289,7 @@ func TestFinalizePersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 		t.Fatalf("result=%+v", result)
 	}
 	got := db.Runs[fx.runID]
-	if strings.Join(got.SelectedProviders, ",") != reviewer.Claude || strings.Join(got.SelectedReviewers, ",") != "opus-low,opus-medium" {
+	if strings.Join(got.SelectedReviewers, ",") != "opus-low,opus-medium" {
 		t.Fatalf("run=%+v", got)
 	}
 	for i, id := range ids {
@@ -675,14 +680,14 @@ func newFixture(t *testing.T) *fixture {
 	}
 	fx.modelInput = composed
 	fx.run = prepare.Manifest{
-		SchemaVersion:     "run-manifest.v1",
+		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             fx.runID,
 		Repository:        prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1},
 		PullRequest:       3,
 		BaseCommit:        strings.Repeat("a", 40),
 		HeadCommit:        strings.Repeat("b", 40),
 		MergeBaseCommit:   strings.Repeat("a", 40),
-		SelectedProviders: []string{reviewer.Codex},
+		SelectedReviewers: []string{reviewer.Codex},
 		PreparedAt:        "2026-09-04T04:00:00Z",
 		Artifacts: []prepare.Artifact{
 			hashArt("checkout.tar.gz", []byte("checkout")),
@@ -932,7 +937,7 @@ func postgresRun(fx *fixture, id *int64) postgres.RunRow {
 	return postgres.RunRow{
 		RunID: fx.runID, RepositoryOwner: "acme", RepositoryName: "widget", RepositoryID: 1, PullRequest: 3,
 		BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40),
-		SelectedProviders: []string{reviewer.Codex}, PreparedAt: time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC),
+		SelectedReviewers: []string{reviewer.Codex}, PreparedAt: time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC),
 		RunManifestPath: req.RunManifest.Path, RunManifestSize: req.RunManifest.SizeBytes, RunManifestSHA256: req.RunManifest.SHA256,
 		NormalizationAttemptID: fx.normID, NormalizationOutcome: "success", NormalizationClassification: "success",
 		GitHubReviewID: id, GitHubReviewURL: "https://example.test",

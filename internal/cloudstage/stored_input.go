@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 )
 
@@ -31,18 +32,18 @@ func DecodeExecutionInput(raw []byte) (PrepareRequest, error) {
 	return input, err
 }
 
-func validateStoredRequest(run, bucket string, ref *manifests.ObjectIdentity, exclusive bool) error {
-	if !exclusive || !artifacts.ValidID(run) || !artifacts.ValidBucket(bucket) || ref.Path != StoredInputPath || ref.SizeBytes < 1 || ref.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(ref.SHA256) {
+func validateStoredRequest(run, bucket string, ref *manifests.FixedObjectIdentity, exclusive bool) error {
+	if !exclusive || !artifacts.ValidID(run) || !artifacts.ValidBucket(bucket) || ref.SizeBytes < 1 || ref.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(ref.SHA256) {
 		return fmt.Errorf("stored execution input identity is invalid")
 	}
 	return nil
 }
 
-func loadStoredInput(ctx context.Context, store artifacts.Store, run, bucket string, ref *manifests.ObjectIdentity) (PrepareRequest, error) {
+func loadStoredInput(ctx context.Context, store artifacts.Store, run, bucket string, ref *manifests.FixedObjectIdentity) (PrepareRequest, error) {
 	if err := validateStoredRequest(run, bucket, ref, true); err != nil {
 		return PrepareRequest{}, err
 	}
-	key, _ := artifacts.RunKey(run, ref.Path)
+	key, _ := artifacts.RunKey(run, StoredInputPath)
 	var body bytes.Buffer
 	if err := store.GetVerified(ctx, bucket, key, &body, ref.SizeBytes, ref.SHA256); err != nil {
 		return PrepareRequest{}, fmt.Errorf("stored execution input could not be verified: %w", err)
@@ -53,6 +54,11 @@ func loadStoredInput(ctx context.Context, store artifacts.Store, run, bucket str
 	}
 	if input.StoredInput != nil || input.RunID != run || input.Bucket != bucket {
 		return input, fmt.Errorf("stored execution input belongs to another run")
+	}
+	if input.Deployment != nil {
+		if _, err := deployment.Load(ctx, store, bucket, *input.Deployment); err != nil {
+			return input, err
+		}
 	}
 	return input, validatePrepare(input)
 }
@@ -68,6 +74,7 @@ func (r *PrepareRequest) hydrate(ctx context.Context, store artifacts.Store) err
 	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.NormalizationAttemptID != input.NormalizationAttemptID || r.Automatic != input.Automatic {
 		return fmt.Errorf("stored preparation identity differs from request")
 	}
+	input.Admission = r.Admission
 	*r = input
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"os"
 	"strconv"
 
@@ -15,11 +16,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
 		log.Fatalf("AWS configuration could not be loaded: %v", err)
@@ -29,7 +33,13 @@ func main() {
 		log.Fatal("GitHub installation configuration is invalid")
 	}
 	parameters := ssm.NewFromConfig(cfg)
+	if os.Getenv("MAR_DEPLOYMENT_PARAMETER") != deployment.Parameter {
+		log.Fatal("deployment snapshot parameter configuration is invalid")
+	}
 	handler := webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: os.Getenv("MAR_STATE_MACHINE_ARN"), Bucket: os.Getenv("MAR_BUCKET"), InstallationID: installation,
+		Deployment: func(ctx context.Context) (deployment.Snapshot, error) {
+			return hosted.LoadDeployment(ctx, parameters, deployment.Parameter)
+		},
 		Store:    &artifacts.S3{Client: s3.NewFromConfig(cfg)},
 		Settings: reviewsettings.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")},
 		Secret: func(ctx context.Context) ([]byte, error) {

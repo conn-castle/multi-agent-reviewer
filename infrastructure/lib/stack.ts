@@ -62,7 +62,14 @@ interface StageTask {
   securityGroup: ec2.ISecurityGroup;
   expectedImage?: string;
   imageDigest?: string;
+  timeoutSeconds?: number;
 }
+
+const WORKFLOW_RUNTIME = {
+  timeout_seconds: 3 * 60 * 60,
+  provider_concurrency: 40,
+  platform_version: "LATEST",
+};
 
 function requirePositiveInteger(name: string, value: number): number {
   if (cdk.Token.isUnresolved(value)) return value;
@@ -225,8 +232,10 @@ export class ReviewerStack extends cdk.Stack {
     }
     // CDK's tag-or-digest helper treats unresolved parameters as tags. Bind the
     // digest URI explicitly, retaining the task execution role's pull grant.
+    const taskImages = new Map<ecs.TaskDefinition, ImageTarget>();
     const image = (target: ImageTarget): ecs.ContainerImage => ({
       bind: (_scope, container) => {
+        taskImages.set(container.taskDefinition, target);
         repository.grantPull(container.taskDefinition.obtainExecutionRole());
         return {
           imageName: repository.repositoryUriForDigest(
@@ -557,7 +566,52 @@ export class ReviewerStack extends cdk.Stack {
         resources: [repository.repositoryArn],
       }),
     );
+    const admission = new lambda.DockerImageFunction(this, "ReviewAdmission", {
+      code: reportingCode,
+      architecture: lambda.Architecture.X86_64,
+      memorySize: 256,
+      timeout: cdk.Duration.seconds(60),
+      environment: {
+        MAR_HANDLER_MODE: "admission",
+        MAR_BUCKET: bucket.bucketName,
+        MAR_GITHUB_APP_ID: githubIdString(props.githubAppId),
+        MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
+        MAR_GITHUB_PRIVATE_KEY_PARAMETER: props.githubPrivateKeyParameterName,
+      },
+      logGroup: new logs.LogGroup(this, "ReviewAdmissionLogs", {
+        retention: logs.RetentionDays.TWO_WEEKS,
+      }),
+    });
+    (admission.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests["review-status"]),
+    );
+    githubKey.grantRead(admission);
+    const admissionObjects = [
+      "admission.json",
+      "head.json",
+      "preparation.json",
+    ];
+    admission.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject"],
+        resources: admissionObjects.map((name) =>
+          bucket.arnForObjects(`runs/*/${name}`),
+        ),
+      }),
+    );
+    grantReadOnly(
+      bucket,
+      admission.role!,
+      [...admissionObjects, "execution-input.json"].map(
+        (name) => `runs/*/${name}`,
+      ),
+    );
+    grantReadOnly(bucket, prepareTask.definition.taskRole, [
+      "runs/*/admission.json",
+    ]);
     const reviewMachine = stateMachine(this, "ReviewMachine", {
+      admission,
       vpc,
       cluster,
       prepare: prepareTask,
@@ -648,9 +702,10 @@ export class ReviewerStack extends cdk.Stack {
         MAR_BUCKET: bucket.bucketName,
         MAR_GITHUB_INSTALLATION_ID: githubIdString(props.githubInstallationId),
         MAR_WEBHOOK_SECRET_PARAMETER: webhookSecretName,
+        MAR_DEPLOYMENT_PARAMETER: "/multi-agent-reviewer/hosted/deployment",
       },
       logGroup: new logs.LogGroup(this, "WebhookLogs", {
-        retention: logs.RetentionDays.ONE_WEEK,
+        retention: logs.RetentionDays.ONE_MONTH,
       }),
     });
     (webhook.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
@@ -661,7 +716,10 @@ export class ReviewerStack extends cdk.Stack {
     webhook.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject", "s3:GetObject"],
-        resources: [bucket.arnForObjects("runs/*/execution-input.json")],
+        resources: [
+          bucket.arnForObjects("runs/*/execution-input.json"),
+          bucket.arnForObjects("deployments/*.json"),
+        ],
       }),
     );
     reviewMachine.grantStartExecution(webhook);
@@ -855,27 +913,38 @@ export class ReviewerStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
     webhook.addEnvironment("MAR_AUTH_TABLE", authTable.tableName);
-    for (const stage of [prepareTask, finalizeTask]) {
-      stage.definition.defaultContainer!.addEnvironment(
-        "MAR_REVIEW_PROGRESS_TABLE",
-        authTable.tableName,
-      );
-      stage.definition.taskRole.addToPrincipalPolicy(
-        new iam.PolicyStatement({
-          actions: [
-            "dynamodb:GetItem",
-            "dynamodb:PutItem",
-            "dynamodb:TransactWriteItems",
-          ],
-          resources: [authTable.tableArn],
-          conditions: {
-            "ForAllValues:StringEquals": {
-              "dynamodb:LeadingKeys": ["review-progress"],
-            },
+    reporting.addEnvironment("MAR_REVIEW_PROGRESS_TABLE", authTable.tableName);
+    reporting.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "dynamodb:GetItem",
+          "dynamodb:PutItem",
+          "dynamodb:TransactWriteItems",
+        ],
+        resources: [authTable.tableArn],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:LeadingKeys": ["review-progress"],
           },
-        }),
-      );
-    }
+        },
+      }),
+    );
+    admission.addEnvironment("MAR_REVIEW_PROGRESS_TABLE", authTable.tableName);
+    admission.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "dynamodb:GetItem",
+          "dynamodb:PutItem",
+          "dynamodb:TransactWriteItems",
+        ],
+        resources: [authTable.tableArn],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:LeadingKeys": ["review-progress"],
+          },
+        },
+      }),
+    );
     webhook.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["dynamodb:GetItem"],
@@ -1023,7 +1092,63 @@ export class ReviewerStack extends cdk.Stack {
     });
     new cdk.CfnOutput(this, "ManagementUrl", { value: managementURL.url });
 
+    // Retain only explicit non-secret runtime properties from their canonical
+    // constructs. Webhook and CLI freeze this snapshot before scheduling;
+    // it does not claim that mutable workflow routing or LATEST is pinned.
+    const deployment = {
+      schema_version: 1,
+      image_repository: repository.repositoryUri,
+      images: props.imageDigests,
+      tasks: Object.fromEntries(
+        Object.entries({
+          prepare: prepareTask,
+          normalize: normalizeTask,
+          finalize: finalizeTask,
+          ...reviewTasks,
+        }).map(([name, task]) => [
+          name,
+          {
+            definition: task.definition.taskDefinitionArn,
+            image: taskImages.get(task.definition),
+            cpu: task.definition.cpu,
+            memory_mib: task.definition.memoryMiB,
+            timeout_seconds: task.timeoutSeconds,
+          },
+        ]),
+      ),
+      functions: Object.fromEntries(
+        Object.entries({ webhook, admission, reporting, reconciliation }).map(
+          ([name, fn]) => {
+            const resource = fn.node.defaultChild as lambda.CfnFunction;
+            return [
+              name,
+              {
+                memory_mib: resource.memorySize,
+                timeout_seconds: resource.timeout,
+                reserved_concurrency: resource.reservedConcurrentExecutions,
+              },
+            ];
+          },
+        ),
+      ),
+      workflow: WORKFLOW_RUNTIME,
+    };
+    const deploymentParameter = new ssm.StringParameter(
+      this,
+      "DeploymentSnapshot",
+      {
+        parameterName: "/multi-agent-reviewer/hosted/deployment",
+        stringValue: JSON.stringify(deployment),
+      },
+    );
+    deploymentParameter.grantRead(webhook);
+    grantReadOnly(bucket, admission.role!, ["deployments/*.json"]);
+    for (const task of [prepareTask, normalizeTask, finalizeTask]) {
+      grantReadOnly(bucket, task.definition.taskRole, ["deployments/*.json"]);
+    }
+
     const outputs = {
+      deploymentParameter: deploymentParameter.parameterName,
       settingsTable: authTable.tableName,
       githubAppId: githubIdString(props.githubAppId),
       githubInstallationId: githubIdString(props.githubInstallationId),
@@ -1359,6 +1484,7 @@ function grantReadOnly(
 }
 
 interface MachineOpts {
+  admission?: lambda.IFunction;
   reporting?: lambda.IFunction;
   reconciliation: lambda.IFunction;
   imageRepository: string;
@@ -1421,21 +1547,14 @@ function stateMachine(
 
   const definition = reviewDefinition(scope, id, opts);
   if (opts.reporting) opts.reporting.grantInvoke(role);
+  if (opts.admission) opts.admission.grantInvoke(role);
   opts.reconciliation.grantInvoke(role);
-  if (!opts.fixture) {
-    role.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObject"],
-        resources: [opts.bucket.arnForObjects("runs/*/preparation.json")],
-      }),
-    );
-  }
   return new sfn.StateMachine(scope, id, {
     stateMachineType: sfn.StateMachineType.STANDARD,
     role,
     definitionBody: sfn.DefinitionBody.fromChainable(definition),
     queryLanguage: sfn.QueryLanguage.JSONATA,
-    timeout: cdk.Duration.hours(3),
+    timeout: cdk.Duration.seconds(WORKFLOW_RUNTIME.timeout_seconds),
   });
 }
 
@@ -1456,7 +1575,7 @@ function reviewDefinition(
     prepareRequest(),
   );
   const map = new sfn.Map(scope, `${id}Providers`, {
-    maxConcurrency: 40,
+    maxConcurrency: WORKFLOW_RUNTIME.provider_concurrency,
     queryLanguage: sfn.QueryLanguage.JSONATA,
     items: sfn.ProvideItems.jsonata("{% $states.input.providers %}"),
     jsonataItemSelector: itemSelector(opts.fixture),
@@ -1547,63 +1666,66 @@ function reviewDefinition(
   if (opts.fixture) {
     return prepare.next(map);
   }
-  const prepared = new sfn.CustomState(scope, `${id}PreparationResult`, {
+  if (!opts.admission) throw new Error("Live reviews require admission Lambda");
+  const admit = new sfn.CustomState(scope, `${id}Admission`, {
     stateJson: {
       Type: "Task",
       QueryLanguage: "JSONata",
-      Resource: "arn:aws:states:::aws-sdk:s3:getObject",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: {
+        FunctionName: opts.admission.functionArn,
+        Payload: "{% $states.input %}",
+      },
+      Output:
+        '{% $merge([$states.input, {"admission_result": $states.result.Payload, "admission": $states.result.Payload.handoff}]) %}',
+      TimeoutSeconds: 65,
       Retry: [
         {
-          ErrorEquals: ["States.TaskFailed"],
+          ErrorEquals: [
+            "Lambda.TooManyRequestsException",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+          ],
           IntervalSeconds: 2,
           MaxAttempts: 3,
           BackoffRate: 2,
         },
       ],
-      Arguments: {
-        Bucket: "{% $states.input.bucket %}",
-        Key: '{% "runs/" & $states.input.run_id & "/preparation.json" %}',
-      },
-      Output:
-        '{% $merge([$states.input, {"preparation": $parse($states.result.Body)}]) %}',
     },
   });
-  const decision = new sfn.Choice(scope, `${id}HeadClaim`, {
+  (admit as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
+    sfn.QueryLanguage.JSONATA;
+  const admissionDecision = new sfn.Choice(scope, `${id}AdmissionDecision`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
-  const duplicate = new sfn.Succeed(scope, `${id}DuplicateHead`, {
-    queryLanguage: sfn.QueryLanguage.JSONATA,
-    outputs: '{% "duplicate_head" %}',
-  });
-  decision.when(
+  admissionDecision.when(
     sfn.Condition.jsonata(
-      `{% $states.input.preparation.review_limit_reached = true %}`,
+      '{% $states.input.admission_result.decision = "accepted" %}',
     ),
-    reportThen(
-      scope,
-      `${id}ReportReviewLimit`,
-      opts.reporting,
-      new sfn.Succeed(scope, `${id}ReviewLimit`, {
-        queryLanguage: sfn.QueryLanguage.JSONATA,
-        outputs: '{% "review_limit_reached" %}',
-      }),
-    ),
+    prepare,
   );
-  decision.when(
+  admissionDecision.when(
     sfn.Condition.jsonata(
-      `{% $states.input.preparation.duplicate_head = false %}`,
+      '{% $states.input.admission_result.decision = "duplicate_head" %}',
     ),
-    reportThen(scope, `${id}ReportPrepared`, opts.reporting, map),
+    new sfn.Succeed(scope, `${id}AdmissionDuplicate`, {
+      queryLanguage: sfn.QueryLanguage.JSONATA,
+      outputs: '{% "duplicate_head" %}',
+    }),
   );
-  decision.when(
+  admissionDecision.when(
     sfn.Condition.jsonata(
-      `{% $states.input.preparation.duplicate_head = true %}`,
+      '{% $states.input.admission_result.decision = "review_limit_reached" %}',
     ),
-    duplicate,
+    new sfn.Succeed(scope, `${id}AdmissionLimit`, {
+      queryLanguage: sfn.QueryLanguage.JSONATA,
+      outputs: '{% "review_limit_reached" %}',
+    }),
   );
-  decision.otherwise(
-    new sfn.Fail(scope, `${id}InvalidPreparation`, {
-      error: "invalid_preparation_result",
+  admissionDecision.otherwise(
+    new sfn.Fail(scope, `${id}InvalidAdmission`, {
+      error: "invalid_admission_result",
     }),
   );
   const preparationFailed = new sfn.Fail(scope, `${id}PreparationFailed`, {
@@ -1617,8 +1739,9 @@ function reviewDefinition(
     true,
   );
   prepare.addCatch(reportPreparationFailure, preserve);
-  prepared.addCatch(reportPreparationFailure, preserve);
-  return prepare.next(prepared).next(decision);
+  admit.addCatch(reportPreparationFailure, preserve);
+  prepare.next(reportThen(scope, `${id}ReportPrepared`, opts.reporting, map));
+  return admit.next(admissionDecision);
 }
 
 function itemSelector(fixture: boolean): string {
@@ -1902,6 +2025,7 @@ function ecsTask(
   request: string = "{% $string($states.input) %}",
   retryTransient = true,
 ): sfn.CustomState {
+  task.timeoutSeconds = timeoutSeconds;
   const state: Record<string, unknown> = {
     Type: "Task",
     QueryLanguage: "JSONata",
@@ -1910,7 +2034,7 @@ function ecsTask(
       Cluster: cluster.clusterArn,
       TaskDefinition: task.definition.taskDefinitionArn,
       LaunchType: "FARGATE",
-      PlatformVersion: "LATEST",
+      PlatformVersion: WORKFLOW_RUNTIME.platform_version,
       NetworkConfiguration: {
         AwsvpcConfiguration: {
           Subnets: vpc.publicSubnets.map((subnet) => subnet.subnetId),
@@ -1967,6 +2091,7 @@ function ecsTask(
 
 function prepareRequest(): string {
   return `{% $string({
+    "admission": $exists($states.input.admission) ? $states.input.admission : null,
     "automatic": $exists($states.input.automatic) ? $states.input.automatic : false,
     "settings": $exists($states.input.settings) ? $states.input.settings : null,
     "stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null,

@@ -11,16 +11,13 @@ import (
 )
 
 func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
-	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedProviders: []string{"codex", "claude", "antigravity", "grok"}, ReviewRanges: map[string]prepare.ReviewRange{}}
-	for _, p := range m.SelectedProviders {
-		m.ReviewRanges[p] = prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful provider review"}
-	}
+	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}}
 	body := strings.Repeat("x", normalize.MaxOverallMarkdownBytes)
 	r, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{OverallMarkdown: body, Event: normalize.EventApprove}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Event != "COMMENT" || !strings.Contains(r.Body, body) || !strings.Contains(r.Body, "Earlier findings are not reassessed or resolved") || !strings.Contains(r.Body, "antigravity: incremental") {
+	if r.Event != "COMMENT" || !strings.Contains(r.Body, body) || !strings.Contains(r.Body, "Earlier findings are not reassessed or resolved") || !strings.Contains(r.Body, "incremental review") {
 		t.Fatal("publication changed native text or omitted advisory scope")
 	}
 	if len(r.Body) > normalize.GitHubReviewBodyLimit || !HasExactMarker(r.Body, MarkerLine("abcdefghijklmnop")) {
@@ -33,22 +30,19 @@ func TestFullAdmittedReviewDoesNotClaimIncrementalScope(t *testing.T) {
 	base := strings.Repeat("a", 40)
 	m := prepare.Manifest{
 		Admission:         &reviewprogress.Admission{},
-		SelectedProviders: []string{"codex", "claude"},
-		ReviewRanges: map[string]prepare.ReviewRange{
-			"codex":  {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
-			"claude": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"},
-		},
+		SelectedReviewers: []string{"codex", "claude"},
+		ReviewRange:       &prepare.ReviewRange{Scope: "full", BaseCommit: base, Reason: "no successful review"},
 	}
 	r, err := Render("abcdefghijklmnop", head, normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(r.Body, "codex: full") || strings.Contains(r.Body, "Earlier findings are not reassessed") {
+	if !strings.Contains(r.Body, "full review") || strings.Contains(r.Body, "Earlier findings are not reassessed") {
 		t.Fatalf("full review mislabeled as incremental: %s", r.Body)
 	}
 }
 
-func TestScopeUsesConfiguredReviewerLabel(t *testing.T) {
+func TestScopeIsCommonAcrossConfiguredReviewers(t *testing.T) {
 	head := strings.Repeat("b", 40)
 	base := strings.Repeat("a", 40)
 	id := "reviewer-00000000-0000-4000-8000-000000000001"
@@ -56,15 +50,14 @@ func TestScopeUsesConfiguredReviewerLabel(t *testing.T) {
 	m := prepare.Manifest{
 		Admission:         &reviewprogress.Admission{},
 		SelectedReviewers: []string{id},
-		SelectedProviders: []string{"claude"},
 		Settings:          &snapshot,
-		ReviewRanges:      map[string]prepare.ReviewRange{id: {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"}},
+		ReviewRange:       &prepare.ReviewRange{Scope: "full", BaseCommit: base, Reason: "no successful review"},
 	}
 	r, err := Render("abcdefghijklmnop", head, normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(r.Body, "Opus comparison: full") || strings.Contains(r.Body, id) {
+	if !strings.Contains(r.Body, "full review") || strings.Contains(r.Body, id) {
 		t.Fatalf("published opaque id: %s", r.Body)
 	}
 }

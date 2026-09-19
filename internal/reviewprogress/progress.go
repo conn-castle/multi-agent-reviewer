@@ -1,4 +1,4 @@
-// Package reviewprogress persists automatic admission and successful provider coverage.
+// Package reviewprogress persists automatic admission and the last reviewed PR commit.
 package reviewprogress
 
 import (
@@ -11,7 +11,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const Key = "review-progress"
@@ -19,21 +18,20 @@ const Key = "review-progress"
 var ErrDuplicate = errors.New("automatic review already admitted for this head")
 var ErrLimit = errors.New("automatic review follow-up limit reached; request a manual review or raise the repository limit")
 
-type Coverage struct {
-	Ordinal     int64  `json:"ordinal"`
-	Head        string `json:"head"`
-	Base        string `json:"base"`
-	Fingerprint string `json:"fingerprint"`
+type Checkpoint struct {
+	Ordinal int64  `json:"ordinal"`
+	Head    string `json:"head"`
+	Base    string `json:"base"`
 }
 type Admission struct {
-	Rejection string              `json:"rejection,omitempty"`
-	RunID     string              `json:"run_id"`
-	Ordinal   int64               `json:"ordinal"`
-	Automatic bool                `json:"automatic"`
-	Followups int                 `json:"followups"`
-	Head      string              `json:"head"`
-	Base      string              `json:"base"`
-	Coverage  map[string]Coverage `json:"coverage"`
+	Rejection  string      `json:"rejection,omitempty"`
+	RunID      string      `json:"run_id"`
+	Ordinal    int64       `json:"ordinal"`
+	Automatic  bool        `json:"automatic"`
+	Followups  int         `json:"followups"`
+	Head       string      `json:"head"`
+	Base       string      `json:"base"`
+	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 }
 type Request struct {
 	RepositoryID      int64
@@ -44,7 +42,7 @@ type Request struct {
 }
 type Store interface {
 	Admit(context.Context, Request) (Admission, error)
-	Complete(context.Context, int64, int, Admission, map[string]Coverage) error
+	Complete(context.Context, int64, int, Admission) error
 }
 type API interface {
 	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
@@ -55,20 +53,13 @@ type DynamoStore struct {
 	Table string
 }
 type state struct {
-	Revision  int64               `json:"revision"`
-	Ordinal   int64               `json:"ordinal"`
-	Initial   bool                `json:"initial"`
-	Followups int                 `json:"followups"`
-	Coverage  map[string]Coverage `json:"coverage"`
+	Revision   int64       `json:"revision"`
+	Ordinal    int64       `json:"ordinal"`
+	Initial    bool        `json:"initial"`
+	Followups  int         `json:"followups"`
+	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 }
 
-func Fingerprint(settings *reviewsettings.Snapshot, provider string) string {
-	s := reviewsettings.Defaults()
-	if settings != nil {
-		s = settings.Settings
-	}
-	return s.CoverageFingerprint(provider)
-}
 func prefix(repo int64, pr int) string { return fmt.Sprintf("%d/%d/", repo, pr) }
 func key(sk string) map[string]types.AttributeValue {
 	return map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: Key}, "sk": &types.AttributeValueMemberS{Value: sk}}
@@ -187,7 +178,7 @@ func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 			}
 			st.Initial = true
 		}
-		a = Admission{RunID: r.RunID, Ordinal: st.Ordinal, Automatic: r.Automatic, Followups: st.Followups, Head: r.Head, Base: r.Base, Coverage: st.Coverage}
+		a = Admission{RunID: r.RunID, Ordinal: st.Ordinal, Automatic: r.Automatic, Followups: st.Followups, Head: r.Head, Base: r.Base, Checkpoint: st.Checkpoint}
 		a.Rejection = rejection
 		statePut, err := s.put(pre+"state", st, old)
 		if err != nil {
@@ -215,7 +206,7 @@ func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 	}
 	return Admission{}, errors.New("review admission remained busy; retry preparation")
 }
-func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admission, completed map[string]Coverage) error {
+func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admission) error {
 	pre := prefix(repo, pr)
 	var admitted Admission
 	found, err := s.get(ctx, pre+"run/"+a.RunID, &admitted)
@@ -223,7 +214,7 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 		return err
 	}
 	if !found || admitted.Rejection != "" || admitted.Ordinal != a.Ordinal || admitted.Head != a.Head || admitted.Base != a.Base {
-		return errors.New("review coverage has no matching admission")
+		return errors.New("review completion has no matching admission")
 	}
 	for i := 0; i < 32; i++ {
 		var st state
@@ -234,22 +225,10 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 		if !found {
 			return errors.New("review progress state is missing")
 		}
-		if st.Coverage == nil {
-			st.Coverage = map[string]Coverage{}
-		}
-		changed := false
-		for provider, c := range completed {
-			if !reviewsettings.ValidInstanceID(provider) || c.Ordinal != a.Ordinal || c.Head != a.Head || c.Base != a.Base || c.Fingerprint == "" {
-				return errors.New("invalid completed review coverage")
-			}
-			if st.Coverage[provider].Ordinal < c.Ordinal {
-				st.Coverage[provider] = c
-				changed = true
-			}
-		}
-		if !changed {
+		if st.Checkpoint != nil && st.Checkpoint.Ordinal >= a.Ordinal {
 			return nil
 		}
+		st.Checkpoint = &Checkpoint{Ordinal: a.Ordinal, Head: a.Head, Base: a.Base}
 		old := st.Revision
 		st.Revision++
 		p, err := s.put(pre+"state", st, old)
@@ -261,8 +240,8 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 			return nil
 		}
 		if !conflict(err) {
-			return fmt.Errorf("save review coverage: %w", err)
+			return fmt.Errorf("save review checkpoint: %w", err)
 		}
 	}
-	return errors.New("review coverage remained busy; retry finalization")
+	return errors.New("review checkpoint remained busy; retry finalization")
 }

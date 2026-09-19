@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -27,6 +28,7 @@ type Executions interface {
 }
 
 type Reporter struct {
+	Progress        reviewprogress.Store
 	Evidence        artifacts.Store
 	SFN             Executions
 	ExecutionPrefix string
@@ -178,18 +180,16 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if check.Head == "" && !terminal {
 		return nil
 	}
-	github, err := r.GitHub(ctx, req.Repository)
-	if err != nil {
-		return err
-	}
+	// The trusted reporter also observes failed/unreconciled workflows, which
+	// may never reach finalization. A committed reviewer success still counts.
+	var checkpointErr, evidenceErr error
+	defer func() { retErr = errors.Join(retErr, checkpointErr, evidenceErr) }()
 	var summary strings.Builder
 	if runRaw != nil {
-		for _, p := range run.ReviewerIDs() {
-			if scope, ok := run.ReviewRanges[p]; ok {
-				fmt.Fprintf(&summary, "- %s: %s review `%s...%s` (%s).\n", normalize.EscapeMarkdown(run.ReviewerDisplay(p)), scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
-			}
+		if scope := run.ReviewRange; scope != nil {
+			fmt.Fprintf(&summary, "%s review `%s...%s` (%s).\n", scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
 		}
-		if prepare.HasIncrementalRange(run.ReviewerIDs(), run.ReviewRanges) {
+		if run.ReviewRange != nil && run.ReviewRange.Scope == "incremental" {
 			summary.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved.\n\n")
 		}
 	}
@@ -200,10 +200,6 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		fmt.Fprintf(&summary, "Workflow admitted: %s. This clock includes preparation and task startup. Each admitted run finishes against its own reviewed commit, even after updates or merge.\n\n", check.StartedAt)
 	}
 	if check.Head == "" {
-		check.Head, err = github.Head(ctx, req.Repository, req.PullNumber)
-		if err != nil {
-			return err
-		}
 		summary.WriteString("Preparation failed before a review snapshot was recorded. This Check is attached to the PR's current head; it does not indicate that this commit was reviewed.\n\n")
 	} else {
 		fmt.Fprintf(&summary, "Review snapshot: `%s`\n\n", check.Head)
@@ -229,14 +225,20 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	successes := 0
 	for _, provider := range req.Providers {
 		raw, err := read(manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID))
-		if err != nil {
-			return err
-		}
 		class := missingOutcome(states[provider.ReviewerKey()], finished)
 		incomplete := false
 		detail := ""
-		if raw != nil {
+		if err != nil {
+			evidenceErr = errors.Join(evidenceErr, fmt.Errorf("read reviewer %s: %w", provider.ReviewerKey(), err))
+			class = "artifact_transfer_failed"
+		} else if raw != nil {
 			m, err := manifests.DecodeProviderAttempt(raw)
+			if err == nil && runRaw != nil && m.Outcome == "success" {
+				err = validateSuccessfulReviewer(run, runRaw, m)
+				if err != nil {
+					evidenceErr = errors.Join(evidenceErr, fmt.Errorf("reviewer %s: %w", provider.ReviewerKey(), err))
+				}
+			}
 			if err != nil || m.RunID != req.RunID || m.Provider != provider.Provider || m.ProviderAttemptID != provider.ProviderAttemptID || m.ReviewerKey() != provider.ReviewerKey() {
 				class = "invalid_manifest"
 			} else {
@@ -258,6 +260,14 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		}
 		if incomplete {
 			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
+		}
+	}
+	if successes > 0 && runRaw != nil && run.Admission != nil && r.Progress != nil {
+		phase := telemetry.Start(ctx, "record_review_checkpoint")
+		err := r.Progress.Complete(ctx, run.Repository.ID, run.PullRequest, *run.Admission)
+		phase(err)
+		if err != nil {
+			checkpointErr = errors.Join(checkpointErr, fmt.Errorf("record reviewed commit: %w", err))
 		}
 	}
 	normRaw, err := read(manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
@@ -290,6 +300,10 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	} else {
 		add("Publication and history", missingOutcome(states["Finalize"], finished))
 	}
+	if checkpointErr != nil {
+		add("Reviewed-commit checkpoint", "failed")
+		summary.WriteString("  The reviewed commit could not be safely recorded. The operator should inspect the reporting error for this run.\n")
+	}
 	if finished {
 		check.Status = "completed"
 		check.Conclusion = "success"
@@ -318,6 +332,18 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the reporting error for this run.\n"
 	}
 	phase := telemetry.Start(ctx, "github_check_update")
+	github, err := r.GitHub(ctx, req.Repository)
+	if err != nil {
+		phase(err)
+		return err
+	}
+	if check.Head == "" {
+		check.Head, err = github.Head(ctx, req.Repository, req.PullNumber)
+		if err != nil {
+			phase(err)
+			return err
+		}
+	}
 	checkErr := github.Upsert(ctx, req.Repository, check)
 	phase(checkErr)
 	// Acknowledgment is persistent, not a live-running indicator. Do not react
@@ -455,7 +481,7 @@ func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWo
 }
 
 func stageName(name string) string {
-	for _, stage := range []string{"Prepare", "Normalize", "Finalize"} {
+	for _, stage := range []string{"Admission", "Prepare", "Normalize", "Finalize"} {
 		if strings.HasSuffix(name, stage) {
 			return stage
 		}

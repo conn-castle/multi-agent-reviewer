@@ -87,21 +87,7 @@ func sameMemoryRunIdentity(a, b postgres.RunRow) bool {
 		a.RunManifestSHA256 != b.RunManifestSHA256 || a.RunManifestSize != b.RunManifestSize {
 		return false
 	}
-	if len(a.SelectedProviders) != len(b.SelectedProviders) {
-		return false
-	}
-	for i := range a.SelectedProviders {
-		if a.SelectedProviders[i] != b.SelectedProviders[i] {
-			return false
-		}
-	}
 	aReviewers, bReviewers := a.SelectedReviewers, b.SelectedReviewers
-	if len(aReviewers) == 0 {
-		aReviewers = a.SelectedProviders
-	}
-	if len(bReviewers) == 0 {
-		bReviewers = b.SelectedProviders
-	}
 	if len(aReviewers) != len(bReviewers) {
 		return false
 	}

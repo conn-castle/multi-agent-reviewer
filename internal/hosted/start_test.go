@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -112,7 +113,7 @@ func (f *fakeSFN) DescribeExecution(context.Context, *sfn.DescribeExecutionInput
 
 func TestStartAllowsOverlappingExecutions(t *testing.T) {
 	sfnAPI := &fakeSFN{running: 1}
-	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket"}, Clients{SFN: sfnAPI}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
+	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket"}, liveStartClients(sfnAPI), Outputs{DeploymentParameter: deployment.Parameter, FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatalf("overlap error=%v", err)
 	}
@@ -320,7 +321,8 @@ func TestStartLiveUsesLiveMachineWithoutProductOutcomes(t *testing.T) {
 		Providers:  []string{reviewer.Codex, reviewer.Grok},
 		Bucket:     "mar-dev-bucket",
 		Stdout:     &buf,
-	}, Clients{SFN: sfnAPI}, Outputs{
+	}, liveStartClients(sfnAPI), Outputs{
+		DeploymentParameter:    deployment.Parameter,
 		StateMachineArn:        live,
 		FixtureStateMachineArn: fixture,
 		Bucket:                 "mar-dev-bucket",
@@ -345,6 +347,27 @@ func TestStartLiveUsesLiveMachineWithoutProductOutcomes(t *testing.T) {
 		if item.ProductOutcome != "" {
 			t.Fatalf("live input contained product_outcome: %+v", item)
 		}
+	}
+}
+
+func liveStartClients(api *fakeSFN) Clients {
+	snapshot := deployment.Snapshot{
+		SchemaVersion: 1, ImageRepository: "123456789012.dkr.ecr.us-east-1.amazonaws.com/reviewer",
+		Images:    map[string]string{"trusted": "sha256:" + strings.Repeat("a", 64)},
+		Tasks:     map[string]deployment.Task{"prepare": {Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/prepare:1", Image: "trusted", CPU: 256, MemoryMiB: 512, TimeoutSeconds: 900}},
+		Functions: map[string]deployment.Function{"webhook": {MemoryMiB: 128, TimeoutSeconds: 8}},
+		Workflow:  deployment.Workflow{TimeoutSeconds: 10800, ProviderConcurrency: 40, PlatformVersion: "LATEST"},
+	}
+	body, _ := json.Marshal(snapshot)
+	value := string(body)
+	return Clients{SFN: api, SSM: &fakeSSM{val: &value}, Store: &recordingStore{objects: map[string][]byte{}}}
+}
+
+func TestStartLiveRequiresDeploymentSnapshot(t *testing.T) {
+	api := &fakeSFN{}
+	_, err := Start(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"}, Clients{SFN: api}, Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"})
+	if err == nil || !strings.Contains(err.Error(), "deployment snapshot parameter is missing") || api.started != 0 {
+		t.Fatalf("missing configuration accepted: %v starts=%d", err, api.started)
 	}
 }
 

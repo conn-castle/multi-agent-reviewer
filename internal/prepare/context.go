@@ -397,13 +397,11 @@ func writeREADME(contextDir string, req Request, resolved *resolvedPR, observed 
 	fmt.Fprintf(&b, "This directory is the agent-readable GitHub context for `%s/%s#%d`.\n\n", req.Owner, req.Name, req.PullNumber)
 	fmt.Fprintf(&b, "- Observed at: %s\n", observed.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "- Base commit: `%s`\n", resolved.BaseCommit)
-	for _, provider := range req.SelectedReviewerIDs() {
-		if r, ok := req.ReviewRanges[provider]; ok {
-			fmt.Fprintf(&b, "- %s review: %s, `%s...%s` (%s)\n", provider, r.Scope, r.BaseCommit, resolved.HeadCommit, r.Reason)
-		}
+	if r := req.ReviewRange; r != nil {
+		fmt.Fprintf(&b, "- Review: %s, `%s...%s` (%s)\n", r.Scope, r.BaseCommit, resolved.HeadCommit, r.Reason)
 	}
-	if HasIncrementalRange(req.SelectedReviewerIDs(), req.ReviewRanges) {
-		b.WriteString("\nIncremental ranges cover only changes since that provider's successful review. Earlier findings are not reassessed or resolved by a clean incremental review. The full PR diff and surrounding repository context remain available.\n")
+	if req.ReviewRange != nil && req.ReviewRange.Scope == "incremental" {
+		b.WriteString("\nIncremental ranges cover only changes since the last successful review. Earlier findings are not reassessed or resolved by a clean incremental review. The full PR diff and surrounding repository context remain available.\n")
 	}
 	fmt.Fprintf(&b, "- Head commit: `%s`\n", resolved.HeadCommit)
 	fmt.Fprintf(&b, "- Merge-base commit: `%s`\n\n", resolved.MergeBase)

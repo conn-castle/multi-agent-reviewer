@@ -209,7 +209,7 @@ func baseRun(runID string, now time.Time) RunRow {
 		RunID: runID, RepositoryOwner: "acme", RepositoryName: "widget",
 		RepositoryID: 1, PullRequest: 3, BaseCommit: strings.Repeat("a", 40),
 		HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40),
-		SelectedProviders: []string{"codex", "grok"}, SelectedReviewers: []string{"codex", "grok"}, PreparedAt: now,
+		SelectedReviewers: []string{"codex", "grok"}, PreparedAt: now,
 		RunManifestPath: "run-manifest.json", RunManifestSize: 12, RunManifestSHA256: strings.Repeat("c", 64),
 		FinalizedAt: now,
 	}
@@ -246,7 +246,7 @@ func successfulRecord(runID, providerAttemptID, normalizationAttemptID string, r
 			RetainedPath: "normalized-output", RetainedSize: &size, RetainedSHA256: strings.Repeat("2", 64),
 		},
 	}
-	rec.Run.SelectedProviders = []string{"codex"}
+	rec.Run.SelectedReviewers = []string{"codex"}
 	rec.Run.NormalizationAttemptID = normalizationAttemptID
 	rec.Run.NormalizationOutcome = "success"
 	rec.Run.NormalizationClassification = "success"
@@ -295,7 +295,7 @@ func TestRecordPersistsDistinctReviewerInstances(t *testing.T) {
 	now := time.Date(2026, 9, 16, 4, 0, 0, 0, time.UTC)
 	runID := uniqueRunID(t)
 	rec := failedRecord(runID, now)
-	rec.Run.SelectedProviders = []string{"claude"}
+
 	rec.Run.SelectedReviewers = []string{"opus-low", "opus-medium"}
 	rec.Attempts = []AttemptRow{
 		failedAttempt(runID, "claude", "claudeattempt001", strings.Repeat("d", 64), now),
@@ -337,26 +337,6 @@ func TestRecordPersistsDistinctReviewerInstances(t *testing.T) {
 	}
 }
 
-func TestRecordAcceptsReviewerIdentityOnLegacyRows(t *testing.T) {
-	db := openTestDB(t)
-	ctx := context.Background()
-	rec := failedRecord(uniqueRunID(t), time.Date(2026, 9, 16, 4, 0, 0, 0, time.UTC))
-	rec.Run.SelectedReviewers = nil
-	for i := range rec.Attempts {
-		rec.Attempts[i].ReviewerID = ""
-	}
-	if err := db.Record(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
-	rec.Run.SelectedReviewers = append([]string(nil), rec.Run.SelectedProviders...)
-	for i := range rec.Attempts {
-		rec.Attempts[i].ReviewerID = rec.Attempts[i].Scope
-	}
-	if err := db.Record(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestUsageLimitUpgradePreservesOldRowsAndIsRepeatable(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
@@ -386,60 +366,6 @@ func TestUsageLimitUpgradePreservesOldRowsAndIsRepeatable(t *testing.T) {
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil || count != 2 {
 			t.Fatalf("table=%s count=%d err=%v", table, count, err)
 		}
-	}
-}
-
-func TestReviewerIdentityUpgradePreservesOldRowsAndIsRepeatable(t *testing.T) {
-	db := openTestDB(t)
-	ctx := context.Background()
-	tx, err := db.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	schema := "reviewer_id_test_" + uniqueRunID(t)
-	_, err = tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+`;
-CREATE TABLE review_runs (run_id TEXT PRIMARY KEY, selected_providers TEXT[] NOT NULL);
-CREATE TABLE stage_attempts (
-    run_id TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    stage TEXT NOT NULL,
-    attempt_id TEXT NOT NULL,
-    PRIMARY KEY (run_id, stage, attempt_id)
-);
-INSERT INTO review_runs VALUES ('abcdefghijklmnop', ARRAY['codex']);
-INSERT INTO stage_attempts VALUES ('abcdefghijklmnop', 'codex', 'provider', 'codexattempt0001');
-INSERT INTO stage_attempts VALUES ('abcdefghijklmnop', 'aggregate', 'normalization', 'aggregatenorm000');`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	migration := schemaSQL[strings.Index(schemaSQL, "-- Persist reviewer instance identities"):]
-	for i := 0; i < 2; i++ {
-		if _, err := tx.Exec(ctx, migration); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var reviewers []string
-	if err := tx.QueryRow(ctx, "SELECT selected_reviewers FROM review_runs WHERE run_id='abcdefghijklmnop'").Scan(&reviewers); err != nil {
-		t.Fatal(err)
-	}
-	if reviewers != nil {
-		t.Fatalf("historical selected_reviewers=%v", reviewers)
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO review_runs (run_id, selected_providers, selected_reviewers) VALUES ('bcdefghijklmnoqa', ARRAY['claude'], ARRAY['opus-low','opus-medium'])`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO stage_attempts (run_id, scope, reviewer_id, stage, attempt_id) VALUES ('bcdefghijklmnoqa', 'claude', 'opus-low', 'provider', 'claudeattempt001')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, "SAVEPOINT no_norm_id"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO stage_attempts (run_id, scope, reviewer_id, stage, attempt_id) VALUES ('bcdefghijklmnoqa', 'aggregate', 'opus-low', 'normalization', 'aggregatenorm000')`); err == nil {
-		t.Fatal("normalization reviewer_id was accepted")
-	}
-	if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT no_norm_id"); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -493,6 +419,12 @@ func TestRejectStaleSchemaUsesSearchPathRelation(t *testing.T) {
 	}
 	if err := rejectStaleSchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "stale") {
 		t.Fatalf("err=%v", err)
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE `+probe+`.review_runs ADD COLUMN github_review_id bigint, ADD COLUMN selected_providers text[]`); err != nil {
+		t.Fatal(err)
+	}
+	if err := rejectStaleSchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("obsolete provider roster schema accepted: %v", err)
 	}
 }
 

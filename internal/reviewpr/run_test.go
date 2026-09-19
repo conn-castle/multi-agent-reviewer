@@ -127,12 +127,12 @@ func TestRunProviderRejectsInvalidAttemptPrefix(t *testing.T) {
 	setupRepo(t, root, reviewer.Codex)
 	work := t.TempDir()
 	prepared, err := writePrepared(t, prepare.Request{
-		Owner:      "acme",
-		Name:       "widget",
-		PullNumber: 3,
-		Providers:  []string{reviewer.Codex},
-		RunID:      "abcdefghijklmnop",
-		WorkDir:    work,
+		Owner:       "acme",
+		Name:        "widget",
+		PullNumber:  3,
+		ReviewerIDs: []string{reviewer.Codex},
+		RunID:       "abcdefghijklmnop",
+		WorkDir:     work,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -162,12 +162,12 @@ func TestRunProviderKeepsNativeOutputWhenEvidenceMirrorFails(t *testing.T) {
 	setupRepo(t, root, reviewer.Codex)
 	work := t.TempDir()
 	prepared, err := writePrepared(t, prepare.Request{
-		Owner:      "acme",
-		Name:       "widget",
-		PullNumber: 3,
-		Providers:  []string{reviewer.Codex},
-		RunID:      "abcdefghijklmnop",
-		WorkDir:    work,
+		Owner:       "acme",
+		Name:        "widget",
+		PullNumber:  3,
+		ReviewerIDs: []string{reviewer.Codex},
+		RunID:       "abcdefghijklmnop",
+		WorkDir:     work,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -203,12 +203,12 @@ func TestRunProviderClassifiesContainerExitWithoutStatus(t *testing.T) {
 	setupRepo(t, root, reviewer.Codex)
 	work := t.TempDir()
 	prepared, err := writePrepared(t, prepare.Request{
-		Owner:      "acme",
-		Name:       "widget",
-		PullNumber: 3,
-		Providers:  []string{reviewer.Codex},
-		RunID:      "abcdefghijklmnop",
-		WorkDir:    work,
+		Owner:       "acme",
+		Name:        "widget",
+		PullNumber:  3,
+		ReviewerIDs: []string{reviewer.Codex},
+		RunID:       "abcdefghijklmnop",
+		WorkDir:     work,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -781,14 +781,14 @@ func testBuildManifest(req prepare.Request, base, head string) (prepare.Manifest
 		arts = append(arts, prepare.Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
 	manifest := prepare.Manifest{
-		SchemaVersion:     "run-manifest.v1",
+		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             req.RunID,
 		Repository:        prepare.RepositoryIdentity{Owner: req.Owner, Name: req.Name, ID: 1},
 		PullRequest:       req.PullNumber,
 		BaseCommit:        base,
 		HeadCommit:        head,
 		MergeBaseCommit:   base,
-		SelectedProviders: append([]string(nil), req.Providers...),
+		SelectedReviewers: append([]string(nil), req.ReviewerIDs...),
 		PreparedAt:        "2026-09-04T04:00:00Z",
 		Artifacts:         arts,
 	}
@@ -1053,14 +1053,14 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 	store := newMemoryStore()
 	runID := "abcdefghijklmnop"
 	manifestData := prepare.Manifest{
-		SchemaVersion:     "run-manifest.v1",
+		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             runID,
 		Repository:        prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1},
 		PullRequest:       7,
 		BaseCommit:        strings.Repeat("a", 40),
 		HeadCommit:        strings.Repeat("b", 40),
 		MergeBaseCommit:   strings.Repeat("a", 40),
-		SelectedProviders: []string{reviewer.Codex},
+		SelectedReviewers: []string{reviewer.Codex},
 		PreparedAt:        time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC).Format(time.RFC3339),
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 12, SHA256: strings.Repeat("c", 64)},

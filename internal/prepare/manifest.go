@@ -20,7 +20,7 @@ var requiredInputObjects = []string{
 }
 
 // RunManifestSchema is the current run-manifest schema version.
-const RunManifestSchema = "run-manifest.v1"
+const RunManifestSchema = "run-manifest.v2"
 
 // Artifact is one immutable prepared object.
 type Artifact struct {
@@ -38,9 +38,9 @@ type RepositoryIdentity struct {
 
 // Manifest is the run completion marker. It is not self-listed.
 type Manifest struct {
-	SelectedReviewers []string                  `json:"selected_reviewers,omitempty"`
+	SelectedReviewers []string                  `json:"selected_reviewers"`
 	Admission         *reviewprogress.Admission `json:"admission,omitempty"`
-	ReviewRanges      map[string]ReviewRange    `json:"review_ranges,omitempty"`
+	ReviewRange       *ReviewRange              `json:"review_range,omitempty"`
 	Settings          *reviewsettings.Snapshot  `json:"settings,omitempty"`
 	SchemaVersion     string                    `json:"schema_version"`
 	RunID             string                    `json:"run_id"`
@@ -49,7 +49,6 @@ type Manifest struct {
 	BaseCommit        string                    `json:"base_commit"`
 	HeadCommit        string                    `json:"head_commit"`
 	MergeBaseCommit   string                    `json:"merge_base_commit"`
-	SelectedProviders []string                  `json:"selected_providers"`
 	PreparedAt        string                    `json:"prepared_at"`
 	Artifacts         []Artifact                `json:"artifacts"`
 }
@@ -77,7 +76,7 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	manifest := Manifest{
 		SelectedReviewers: append([]string(nil), req.ReviewerIDs...),
 		Admission:         req.Admission,
-		ReviewRanges:      req.ReviewRanges,
+		ReviewRange:       req.ReviewRange,
 		Settings:          req.Settings,
 		SchemaVersion:     RunManifestSchema,
 		RunID:             req.RunID,
@@ -86,7 +85,6 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 		BaseCommit:        resolved.BaseCommit,
 		HeadCommit:        resolved.HeadCommit,
 		MergeBaseCommit:   resolved.MergeBase,
-		SelectedProviders: append([]string(nil), req.Providers...),
 		PreparedAt:        observed.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
 	}
@@ -133,7 +131,7 @@ func listInputFiles(workDir string) ([]string, error) {
 
 // ValidateStandaloneManifest checks schema, identity, required objects, and unique paths.
 func ValidateStandaloneManifest(got Manifest) error {
-	if err := validateReviewRanges(got); err != nil {
+	if err := validateReviewRange(got); err != nil {
 		return err
 	}
 	if err := validateSettings(got); err != nil {
@@ -160,7 +158,7 @@ func ValidateStandaloneManifest(got Manifest) error {
 	if _, err := time.Parse(time.RFC3339, got.PreparedAt); err != nil {
 		return fmt.Errorf("run manifest timestamp is invalid")
 	}
-	if err := validSelectedProviders(got.SelectedProviders); err != nil {
+	if err := validSelectedProviders(got.ProviderIDs()); err != nil {
 		return err
 	}
 	seen := map[string]Artifact{}
@@ -192,13 +190,12 @@ func validateResolvedSettings(req Request, resolved resolvedPR) error {
 		SelectedReviewers: req.ReviewerIDs,
 		Settings:          req.Settings,
 		Repository:        RepositoryIdentity{ID: resolved.RepositoryID},
-		SelectedProviders: req.Providers,
 	})
 }
 
 func validateSettings(m Manifest) error {
 	if m.Settings == nil {
-		if m.SelectedReviewers != nil && !sameStrings(m.SelectedReviewers, m.SelectedProviders) {
+		if validSelectedProviders(m.ReviewerIDs()) != nil {
 			return fmt.Errorf("reviewer instances require frozen run settings")
 		}
 		return nil
@@ -210,31 +207,40 @@ func validateSettings(m Manifest) error {
 		return fmt.Errorf("run settings repository does not match prepared repository")
 	}
 	seen := map[string]bool{}
-	providers := map[string]bool{}
 	for _, provider := range m.ReviewerIDs() {
 		item, ok := m.Settings.Settings.FindInstance(provider)
 		if !ok || !item.Enabled || seen[provider] {
 			return fmt.Errorf("run settings disable selected reviewer %s", provider)
 		}
 		seen[provider] = true
-		providers[item.Provider] = true
 	}
-	if len(providers) != len(m.SelectedProviders) || len(seen) == 0 {
-		return fmt.Errorf("selected reviewer instances do not match selected providers")
-	}
-	for _, provider := range m.SelectedProviders {
-		if !providers[provider] {
-			return fmt.Errorf("selected reviewer instances do not match selected providers")
-		}
+	if len(seen) == 0 {
+		return fmt.Errorf("run has no selected reviewer instances")
 	}
 	return nil
 }
 
-func (m Manifest) ReviewerIDs() []string {
-	if m.SelectedReviewers != nil {
-		return m.SelectedReviewers
+func (m Manifest) ReviewerIDs() []string { return m.SelectedReviewers }
+
+// ProviderIDs derives providers from the selected reviewer instances.
+func (m Manifest) ProviderIDs() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, id := range m.SelectedReviewers {
+		provider := id
+		if m.Settings != nil {
+			item, ok := m.Settings.Settings.FindInstance(id)
+			if !ok {
+				return nil
+			}
+			provider = item.Provider
+		}
+		if !seen[provider] {
+			out = append(out, provider)
+			seen[provider] = true
+		}
 	}
-	return m.SelectedProviders
+	return out
 }
 
 // ReviewerDisplay is the operator-facing name for a selected reviewer ID.
@@ -246,13 +252,6 @@ func (m Manifest) ReviewerDisplay(id string) string {
 	}
 	return id
 }
-func (r Request) SelectedReviewerIDs() []string {
-	if r.ReviewerIDs != nil {
-		return r.ReviewerIDs
-	}
-	return r.Providers
-}
-
 func validSelectedProviders(providers []string) error {
 	if len(providers) == 0 {
 		return fmt.Errorf("run manifest providers are invalid")
@@ -289,7 +288,7 @@ func MatchConsumedManifest(got Manifest, prepared Result) error {
 	case got.BaseCommit != prepared.BaseCommit || got.HeadCommit != prepared.HeadCommit || got.MergeBaseCommit != prepared.MergeBase:
 		return fmt.Errorf("run manifest commits do not match the prepared input")
 	}
-	if !sameStrings(got.SelectedProviders, want.SelectedProviders) {
+	if !sameStrings(got.ProviderIDs(), want.ProviderIDs()) {
 		return fmt.Errorf("run manifest providers do not match the prepared input")
 	}
 	if !sameStrings(got.ReviewerIDs(), want.ReviewerIDs()) {

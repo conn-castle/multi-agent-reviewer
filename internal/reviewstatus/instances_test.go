@@ -13,7 +13,7 @@ import (
 func TestStatusAcceptsStoredWorkflowSchedule(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
-	h.input.StoredInput = &manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: 200, SHA256: strings.Repeat("a", 64)}
+	h.input.StoredInput = &manifests.FixedObjectIdentity{SizeBytes: 200, SHA256: strings.Repeat("a", 64)}
 	raw, _ := json.Marshal(h.input)
 	h.execution.description.Input = aws.String(string(raw))
 	check := h.report(t)

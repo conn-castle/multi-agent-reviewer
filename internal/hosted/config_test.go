@@ -9,11 +9,37 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 )
 
 type fakeSSM struct {
 	val *string
 	err error
+}
+
+func TestLoadDeploymentFailsOnMissingOrInvalidConfiguration(t *testing.T) {
+	for _, api := range []*fakeSSM{
+		{err: errors.New("missing")}, {},
+		{val: aws.String(`not json`)},
+		{val: aws.String(`{"schema_version":1}`)},
+	} {
+		if _, err := LoadDeployment(context.Background(), api, deployment.Parameter); err == nil {
+			t.Fatal("accepted unavailable or invalid deployment configuration")
+		}
+	}
+	if _, err := LoadDeployment(context.Background(), nil, ""); err == nil {
+		t.Fatal("accepted unconfigured snapshot loader")
+	}
+}
+
+func TestLoadDeploymentPreservesSafeServiceDiagnosis(t *testing.T) {
+	_, err := LoadDeployment(context.Background(), &fakeSSM{err: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "sensitive response must not escape"}}, deployment.Parameter)
+	details, ok := artifacts.ServiceDetails(err)
+	if !ok || details.Service != "SSM" || details.Operation != "GetParameter" || details.Code != "AccessDeniedException" || strings.Contains(err.Error(), "sensitive response") {
+		t.Fatalf("lost safe service diagnosis: %+v %v", details, err)
+	}
 }
 
 func (f *fakeSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {

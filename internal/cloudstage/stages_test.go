@@ -73,17 +73,17 @@ func (s *failStore) PutImmutable(context.Context, string, string, io.Reader, int
 	return s.err
 }
 
-func TestWriteReportingHeadLogsUnderlyingError(t *testing.T) {
+func TestWriteReportingHeadLogsSafeServiceDiagnosis(t *testing.T) {
 	var logs bytes.Buffer
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	want := errors.New("AccessDenied")
+	want := &smithy.GenericAPIError{Code: "AccessDenied", Message: "SENSITIVE_RAW_SDK_MESSAGE"}
 	err := writeReportingHead(context.Background(), &failStore{err: want}, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
 	got := logs.String()
 	if !errors.Is(err, want) {
 		t.Fatalf("err=%v", err)
 	}
-	if !strings.Contains(got, "ERROR review_status_head_write_failed") || !strings.Contains(got, "abcdefghijklmnop") || !strings.Contains(got, "AccessDenied") {
+	if !strings.Contains(got, "ERROR review_status_head_write_failed") || !strings.Contains(got, "abcdefghijklmnop") || !strings.Contains(got, "AccessDenied") || strings.Contains(got, want.Message) {
 		t.Fatalf("log=%q", got)
 	}
 }

@@ -158,7 +158,6 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 		BaseCommit:        head,
 		HeadCommit:        head,
 		MergeBaseCommit:   head,
-		SelectedProviders: SelectedProviders(req.Providers),
 		PreparedAt:        now.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
 	}

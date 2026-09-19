@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -44,7 +43,7 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 		BaseCommit:        strings.Repeat("a", 40),
 		HeadCommit:        strings.Repeat("b", 40),
 		MergeBaseCommit:   strings.Repeat("c", 40),
-		SelectedProviders: []string{"codex"},
+		SelectedReviewers: []string{"codex"},
 		PreparedAt:        "2026-09-04T00:00:00Z",
 		Artifacts: []Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)},
@@ -174,12 +173,12 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 	}
 	work := t.TempDir()
 	req := Request{
-		Owner:      "acme",
-		Name:       "widget",
-		PullNumber: 7,
-		Providers:  []string{"codex"},
-		RunID:      "abcdefghijklmnop",
-		WorkDir:    work,
+		Owner:       "acme",
+		Name:        "widget",
+		PullNumber:  7,
+		ReviewerIDs: []string{"codex"},
+		RunID:       "abcdefghijklmnop",
+		WorkDir:     work,
 	}
 	result, err := Prepare(context.Background(), req, Deps{
 		Run:       githubStub(t, base, head),
@@ -245,7 +244,7 @@ func TestPrepareFetchesUnadvertisedForkHeadThroughPullRef(t *testing.T) {
 	}
 	work := t.TempDir()
 	result, err := Prepare(context.Background(), Request{
-		Owner: "acme", Name: "widget", PullNumber: 7, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
+		Owner: "acme", Name: "widget", PullNumber: 7, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
 	}, Deps{
 		Run:       githubStub(t, base, head),
 		Now:       func() time.Time { return time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC) },
@@ -269,9 +268,9 @@ func TestContextREADMEWarnsOnlyForIncrementalRanges(t *testing.T) {
 	base := strings.Repeat("a", 40)
 	resolved := &resolvedPR{Owner: "acme", Name: "widget", BaseCommit: base, HeadCommit: head, MergeBase: base}
 	req := Request{
-		Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"},
-		Admission:    &reviewprogress.Admission{},
-		ReviewRanges: map[string]ReviewRange{"codex": {Scope: "full", BaseCommit: base, Reason: "no successful provider coverage"}},
+		Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"},
+		Admission:   &reviewprogress.Admission{},
+		ReviewRange: &ReviewRange{Scope: "full", BaseCommit: base, Reason: "no successful review"},
 	}
 	if err := writeREADME(dir, req, resolved, time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
@@ -280,10 +279,10 @@ func TestContextREADMEWarnsOnlyForIncrementalRanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), "codex review: full") || strings.Contains(string(body), "Earlier findings are not reassessed") {
+	if !strings.Contains(string(body), "Review: full") || strings.Contains(string(body), "Earlier findings are not reassessed") {
 		t.Fatalf("full review context=%s", body)
 	}
-	req.ReviewRanges["codex"] = ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("c", 40), Reason: "changes since successful provider review"}
+	req.ReviewRange = &ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("c", 40), Reason: "changes since successful provider review"}
 	if err := writeREADME(dir, req, resolved, time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
@@ -296,52 +295,37 @@ func TestContextREADMEWarnsOnlyForIncrementalRanges(t *testing.T) {
 	}
 }
 
-func TestPrepareRejectsMismatchedSettingsBeforeClaim(t *testing.T) {
+func TestPrepareRejectsMismatchedAdmissionRepositoryBeforeClone(t *testing.T) {
+	_, base, head := localRepo(t)
+	work := t.TempDir()
+	_, err := Prepare(context.Background(), Request{
+		Owner: "acme", Name: "widget", RepositoryID: 99, PullNumber: 1,
+		ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
+		Admission: &reviewprogress.Admission{Head: head, Base: base},
+	}, Deps{Run: githubStub(t, base, head)})
+	if err == nil || !strings.Contains(err.Error(), "repository differs from admission") {
+		t.Fatalf("err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "checkout")); !os.IsNotExist(err) {
+		t.Fatal("mismatched admission cloned the head")
+	}
+}
+
+func TestPrepareRejectsMismatchedSettingsBeforeClone(t *testing.T) {
 	_, base, head := localRepo(t)
 	work := t.TempDir()
 	snapshot, err := reviewsettings.Empty().Resolve(99)
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed := false
-	_, err = Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work, Settings: &snapshot}, Deps{
+	_, err = Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work, Settings: &snapshot}, Deps{
 		Run: githubStub(t, base, head),
-		Admit: func(context.Context, int64, int, string, string) (reviewprogress.Admission, error) {
-			claimed = true
-			return reviewprogress.Admission{}, nil
-		},
 	})
-	if claimed {
-		t.Fatal("mismatched settings claimed the head")
-	}
 	if err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("claimed=%v err=%v", claimed, err)
+		t.Fatalf("err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(work, "checkout")); !os.IsNotExist(err) {
 		t.Fatal("invalid settings cloned the head")
-	}
-}
-
-func TestPrepareClaimsCurrentResolvedHeadBeforeClone(t *testing.T) {
-	_, base, head := localRepo(t)
-	work := t.TempDir()
-	claimed := false
-	duplicate := errors.New("already claimed")
-	_, err := Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 7, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work}, Deps{
-		Run: githubStub(t, base, head),
-		Admit: func(_ context.Context, repoID int64, pr int, sha, _ string) (reviewprogress.Admission, error) {
-			claimed = true
-			if repoID <= 0 || pr != 7 || sha != head {
-				t.Fatalf("claim identity=%d/%d/%s", repoID, pr, sha)
-			}
-			return reviewprogress.Admission{}, duplicate
-		},
-	})
-	if !claimed || !errors.Is(err, duplicate) {
-		t.Fatalf("claimed=%v err=%v", claimed, err)
-	}
-	if _, err := os.Stat(filepath.Join(work, "checkout")); !os.IsNotExist(err) {
-		t.Fatal("duplicate head was cloned")
 	}
 }
 
@@ -749,7 +733,7 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, "context", "README.md"), []byte("hi\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	req := Request{RunID: "abcdefghijklmnop", PullNumber: 3, Providers: []string{"codex", "grok"}}
+	req := Request{RunID: "abcdefghijklmnop", PullNumber: 3, ReviewerIDs: []string{"codex", "grok"}}
 	resolved := &resolvedPR{Owner: "acme", Name: "widget", RepositoryID: 9, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBase: strings.Repeat("a", 40)}
 	snapshot, err := reviewsettings.Empty().Resolve(9)
 	if err != nil {
@@ -788,7 +772,7 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if !bytes.Equal(raw1, raw2) {
 		t.Fatal("manifest encoding is not deterministic")
 	}
-	if first.SchemaVersion != "run-manifest.v1" || len(second.Artifacts) != 2 {
+	if first.SchemaVersion != RunManifestSchema || len(second.Artifacts) != 2 {
 		t.Fatalf("%+v", first)
 	}
 	for _, art := range first.Artifacts {
@@ -805,7 +789,7 @@ func prepareAt(t *testing.T, origin, base, head string) (Result, error) {
 	t.Helper()
 	work := t.TempDir()
 	return Prepare(context.Background(), Request{
-		Owner: "acme", Name: "widget", PullNumber: 1, Providers: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
+		Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
 	}, Deps{
 		Run:       githubStub(t, base, head),
 		Now:       func() time.Time { return time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC) },

@@ -238,6 +238,12 @@ SELECT to_regclass('review_runs') IS NOT NULL
            AND attname = 'github_review_id'
            AND attnum > 0
            AND NOT attisdropped
+   ) OR EXISTS (
+        SELECT 1 FROM pg_attribute
+         WHERE attrelid = to_regclass('review_runs')
+           AND attname = 'selected_providers'
+           AND attnum > 0
+           AND NOT attisdropped
    )`).Scan(&missingTerminal); err != nil {
 		return fmt.Errorf("database schema could not be applied")
 	}
@@ -272,7 +278,6 @@ type RunRow struct {
 	BaseCommit                  string
 	HeadCommit                  string
 	MergeBaseCommit             string
-	SelectedProviders           []string
 	SelectedReviewers           []string
 	PreparedAt                  time.Time
 	RunManifestPath             string
@@ -364,12 +369,12 @@ func insertOrVerifyRun(ctx context.Context, tx pgx.Tx, run RunRow) error {
 	_, err := tx.Exec(ctx, `
 INSERT INTO review_runs (
     run_id, repository_owner, repository_name, repository_id, pull_request,
-    base_commit, head_commit, merge_base_commit, selected_providers, selected_reviewers, prepared_at,
+    base_commit, head_commit, merge_base_commit, selected_reviewers, prepared_at,
     run_manifest_path, run_manifest_size_bytes, run_manifest_sha256
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 ON CONFLICT (run_id) DO NOTHING`,
 		run.RunID, run.RepositoryOwner, run.RepositoryName, run.RepositoryID, run.PullRequest,
-		run.BaseCommit, run.HeadCommit, run.MergeBaseCommit, run.SelectedProviders, nullIfEmptyStrings(run.SelectedReviewers), run.PreparedAt,
+		run.BaseCommit, run.HeadCommit, run.MergeBaseCommit, run.SelectedReviewers, run.PreparedAt,
 		run.RunManifestPath, run.RunManifestSize, run.RunManifestSHA256,
 	)
 	if err != nil {
@@ -378,12 +383,12 @@ ON CONFLICT (run_id) DO NOTHING`,
 	var got RunRow
 	err = tx.QueryRow(ctx, `
 SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
-       base_commit, head_commit, merge_base_commit, selected_providers, selected_reviewers, prepared_at,
+       base_commit, head_commit, merge_base_commit, selected_reviewers, prepared_at,
        run_manifest_path, run_manifest_size_bytes, run_manifest_sha256
   FROM review_runs WHERE run_id = $1`, run.RunID,
 	).Scan(
 		&got.RunID, &got.RepositoryOwner, &got.RepositoryName, &got.RepositoryID, &got.PullRequest,
-		&got.BaseCommit, &got.HeadCommit, &got.MergeBaseCommit, &got.SelectedProviders, &got.SelectedReviewers, &got.PreparedAt,
+		&got.BaseCommit, &got.HeadCommit, &got.MergeBaseCommit, &got.SelectedReviewers, &got.PreparedAt,
 		&got.RunManifestPath, &got.RunManifestSize, &got.RunManifestSHA256,
 	)
 	if err != nil {
@@ -494,14 +499,14 @@ func selectRun(ctx context.Context, tx pgx.Tx, runID string) (RunRow, error) {
 	var finalized *time.Time
 	err := tx.QueryRow(ctx, `
 SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
-       base_commit, head_commit, merge_base_commit, selected_providers, prepared_at,
+       base_commit, head_commit, merge_base_commit, selected_reviewers, prepared_at,
        run_manifest_path, run_manifest_size_bytes, run_manifest_sha256,
        normalization_attempt_id, normalization_outcome, normalization_classification,
        github_review_id, github_review_url, github_review_commit, publisher_login, finalized_at
   FROM review_runs WHERE run_id = $1`, runID,
 	).Scan(
 		&row.RunID, &row.RepositoryOwner, &row.RepositoryName, &row.RepositoryID, &row.PullRequest,
-		&row.BaseCommit, &row.HeadCommit, &row.MergeBaseCommit, &row.SelectedProviders, &row.PreparedAt,
+		&row.BaseCommit, &row.HeadCommit, &row.MergeBaseCommit, &row.SelectedReviewers, &row.PreparedAt,
 		&row.RunManifestPath, &row.RunManifestSize, &row.RunManifestSHA256,
 		&normID, &normOutcome, &normClass, &row.GitHubReviewID, &url, &commit, &login, &finalized,
 	)
@@ -535,10 +540,7 @@ func sameRun(got, want RunRow) bool {
 		got.RunManifestSHA256 != want.RunManifestSHA256 {
 		return false
 	}
-	if !sameStrings(got.SelectedProviders, want.SelectedProviders) {
-		return false
-	}
-	return sameStrings(reviewerRoster(got.SelectedReviewers, got.SelectedProviders), reviewerRoster(want.SelectedReviewers, want.SelectedProviders))
+	return sameStrings(got.SelectedReviewers, want.SelectedReviewers)
 }
 
 func sameAttempt(got, want AttemptRow) bool {
@@ -583,13 +585,6 @@ func nullIfEmpty(value string) any {
 	return value
 }
 
-func nullIfEmptyStrings(values []string) any {
-	if len(values) == 0 {
-		return nil
-	}
-	return values
-}
-
 func sameStrings(got, want []string) bool {
 	if len(got) != len(want) {
 		return false
@@ -600,13 +595,6 @@ func sameStrings(got, want []string) bool {
 		}
 	}
 	return true
-}
-
-func reviewerRoster(reviewers, providers []string) []string {
-	if len(reviewers) > 0 {
-		return reviewers
-	}
-	return providers
 }
 
 func attemptReviewerID(row AttemptRow) string {

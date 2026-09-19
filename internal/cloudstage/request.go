@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -30,15 +31,17 @@ type ProviderWork struct {
 }
 
 type PrepareRequest struct {
-	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
-	Automatic              bool                      `json:"automatic"`
-	Settings               *reviewsettings.Snapshot  `json:"settings,omitempty"`
-	RunID                  string                    `json:"run_id"`
-	Repository             string                    `json:"repository"`
-	PullNumber             int                       `json:"pull_number"`
-	Bucket                 string                    `json:"bucket"`
-	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
-	Providers              []ProviderWork            `json:"providers"`
+	Deployment             *manifests.FixedObjectIdentity `json:"deployment,omitempty"`
+	Admission              *manifests.FixedObjectIdentity `json:"admission,omitempty"`
+	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
+	Automatic              bool                           `json:"automatic"`
+	Settings               *reviewsettings.Snapshot       `json:"settings,omitempty"`
+	RunID                  string                         `json:"run_id"`
+	Repository             string                         `json:"repository"`
+	PullNumber             int                            `json:"pull_number"`
+	Bucket                 string                         `json:"bucket"`
+	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	Providers              []ProviderWork                 `json:"providers"`
 }
 
 type ReviewRequest struct {
@@ -54,27 +57,27 @@ type ReviewRequest struct {
 }
 
 type NormalizeRequest struct {
-	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
-	RunID                  string                    `json:"run_id"`
-	Repository             string                    `json:"repository,omitempty"`
-	PullNumber             int                       `json:"pull_number,omitempty"`
-	Bucket                 string                    `json:"bucket"`
-	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
-	Providers              []ProviderWork            `json:"providers"`
-	Fixture                bool                      `json:"fixture,omitempty"`
-	SkipGitHub             bool                      `json:"skip_github,omitempty"`
+	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
+	RunID                  string                         `json:"run_id"`
+	Repository             string                         `json:"repository,omitempty"`
+	PullNumber             int                            `json:"pull_number,omitempty"`
+	Bucket                 string                         `json:"bucket"`
+	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	Providers              []ProviderWork                 `json:"providers"`
+	Fixture                bool                           `json:"fixture,omitempty"`
+	SkipGitHub             bool                           `json:"skip_github,omitempty"`
 }
 
 type FinalizeRequest struct {
-	StoredInput            *manifests.ObjectIdentity `json:"stored_input,omitempty"`
-	RunID                  string                    `json:"run_id"`
-	Repository             string                    `json:"repository,omitempty"`
-	PullNumber             int                       `json:"pull_number,omitempty"`
-	Bucket                 string                    `json:"bucket"`
-	NormalizationAttemptID string                    `json:"normalization_attempt_id"`
-	Providers              []ProviderWork            `json:"providers"`
-	Fixture                bool                      `json:"fixture,omitempty"`
-	SkipGitHub             bool                      `json:"skip_github,omitempty"`
+	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
+	RunID                  string                         `json:"run_id"`
+	Repository             string                         `json:"repository,omitempty"`
+	PullNumber             int                            `json:"pull_number,omitempty"`
+	Bucket                 string                         `json:"bucket"`
+	NormalizationAttemptID string                         `json:"normalization_attempt_id"`
+	Providers              []ProviderWork                 `json:"providers"`
+	Fixture                bool                           `json:"fixture,omitempty"`
+	SkipGitHub             bool                           `json:"skip_github,omitempty"`
 }
 
 type AuthRequest struct {
@@ -212,6 +215,11 @@ func DecodeAuth(raw []byte) (AuthRequest, error) {
 }
 
 func validatePrepare(req PrepareRequest) error {
+	if req.Deployment != nil {
+		if _, err := deployment.Key(*req.Deployment); err != nil {
+			return err
+		}
+	}
 	if req.StoredInput != nil {
 		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0 && req.Settings == nil)
 	}
@@ -427,18 +435,6 @@ func validHandoffParameter(name string) bool {
 	}
 	prefix := AuthHandoffPrefix + "/"
 	return strings.HasPrefix(name, prefix) && len(name) > len(prefix)
-}
-
-func SelectedProviders(work []ProviderWork) []string {
-	out := []string{}
-	seen := map[string]bool{}
-	for _, item := range work {
-		if !seen[item.Provider] {
-			out = append(out, item.Provider)
-			seen[item.Provider] = true
-		}
-	}
-	return out
 }
 
 func SelectedReviewers(work []ProviderWork) []string {

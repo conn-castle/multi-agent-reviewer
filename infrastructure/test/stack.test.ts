@@ -30,6 +30,17 @@ function synth(): Template {
   return Template.fromStack(stack);
 }
 
+test("webhook operational logs remain available for 30 days", () => {
+  const resources = synth().toJSON().Resources;
+  const webhookLogs = Object.entries(resources).filter(
+    ([id, resource]) =>
+      id.startsWith("WebhookLogs") &&
+      (resource as any).Type === "AWS::Logs::LogGroup",
+  );
+  expect(webhookLogs).toHaveLength(1);
+  expect((webhookLogs[0][1] as any).Properties.RetentionInDays).toBe(30);
+});
+
 test("auth timing preserves only scoped lifecycle metadata, never auth payloads", () => {
   const template = synth();
   const resources = template.toJSON().Resources;
@@ -332,7 +343,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(4);
+  expect(functions).toHaveLength(5);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -446,7 +457,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 4);
+  template.resourceCountIs("AWS::Lambda::Function", 5);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -498,10 +509,11 @@ test("webhook scales to zero with descriptor-only S3 access and live workflow st
   const resources = Array.isArray(reads[0].Resource)
     ? reads[0].Resource
     : [reads[0].Resource];
-  expect(resources).toHaveLength(1);
+  expect(resources).toHaveLength(2);
   expect(JSON.stringify(resources[0])).toMatch(
     /\/runs\/\*\/execution-input\.json"/,
   );
+  expect(JSON.stringify(resources[1])).toContain("/deployments/*.json");
   template.resourceCountIs("AWS::Lambda::Alias", 0);
 });
 
@@ -667,46 +679,48 @@ test("Claude login writes its canonical token without reading tokens or mounting
   expect(actionsOf(token[0])).toEqual(["ssm:PutParameter"]);
 });
 
-test("live workflow reads an explicit preparation decision before agent fan-out", () => {
-  const defs = machineDefinitions(synth());
+test("admission skips finish before Fargate and accepted work carries a verified handoff", () => {
+  const template = synth();
   const live = parseDefinition(
-    defs.find((text) => text.includes("PreparationResult"))!,
+    machineDefinitions(template).find((text) =>
+      text.includes("AdmissionDecision"),
+    )!,
   );
-  const states = live.States as Record<string, Record<string, unknown>>;
-  const preparation = Object.entries(states).find(([name]) =>
-    name.endsWith("Prepare"),
-  )![1];
-  const resultName = String(preparation.Next);
-  expect(JSON.stringify(preparation)).toContain("automatic");
-  const result = states[resultName];
-  expect(result.Resource).toBe("arn:aws:states:::aws-sdk:s3:getObject");
-  expect(JSON.stringify(result.Arguments)).toContain("/preparation.json");
-  expect(String(result.Output)).toContain("$parse($states.result.Body)");
-  const decision = states[String(result.Next)];
+  const states = live.States as Record<string, Record<string, any>>;
+  const admission = states[String(live.StartAt)];
+  expect(admission.Resource).toBe("arn:aws:states:::lambda:invoke");
+  expect(admission.Output).toContain("$states.result.Payload.handoff");
+  const decision = states[admission.Next];
   expect(decision.Type).toBe("Choice");
-  const choices = decision.Choices as Array<Record<string, string>>;
-  expect(
-    states[
-      choices.find((choice) =>
-        choice.Condition.includes("duplicate_head = true"),
-      )!.Next
-    ].Type,
-  ).toBe("Succeed");
-  const limitReport =
-    states[
-      choices.find((choice) =>
-        choice.Condition.includes("review_limit_reached = true"),
-      )!.Next
-    ];
-  expect(limitReport.Resource).toBe("arn:aws:states:::lambda:invoke");
-  expect(states[String(limitReport.Next)].Type).toBe("Succeed");
-  const report =
-    states[
-      choices.find((choice) => choice.Condition.includes("= false"))!.Next
-    ];
-  expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
-  expect(states[String(report.Next)].Type).toBe("Map");
-  expect(states[String(decision.Default)].Type).toBe("Fail");
+  for (const choice of decision.Choices) {
+    const next = states[choice.Next];
+    if (choice.Condition.includes('"accepted"')) {
+      expect(next.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+      const request =
+        next.Arguments.Overrides.ContainerOverrides[0].Environment.find(
+          (entry: { Name: string }) => entry.Name === "MAR_CLOUD_REQUEST",
+        );
+      expect(request.Value).toContain(
+        '"admission": $exists($states.input.admission)',
+      );
+      const report = states[next.Next];
+      expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
+      expect(states[report.Next].Type).toBe("Map");
+    } else {
+      expect(next.Type).toBe("Succeed");
+      expect(next.Next).toBeUndefined();
+    }
+  }
+  expect(states[decision.Default].Type).toBe("Fail");
+  template.hasResourceProperties("AWS::Lambda::Function", {
+    Environment: {
+      Variables: Match.objectLike({
+        MAR_HANDLER_MODE: "admission",
+        MAR_REVIEW_PROGRESS_TABLE: Match.anyValue(),
+      }),
+    },
+    VpcConfig: Match.absent(),
+  });
 });
 
 test("status reporting is isolated, event-driven, and cannot fail a review", () => {
@@ -765,7 +779,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
 
   const live = parseDefinition(
     machineDefinitions(template).find((text) =>
-      text.includes("PreparationResult"),
+      text.includes("AdmissionDecision"),
     )!,
   );
   const states = live.States as Record<string, Record<string, unknown>>;
@@ -776,6 +790,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
         expect(state.Output).toContain('"reconciliation"');
         continue;
       }
+      if (name.endsWith("Admission")) continue;
       expect(state.Output).toBe(
         name.endsWith("ReportComplete")
           ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
@@ -818,7 +833,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
     );
   }
   const fixture = machineDefinitions(template).find(
-    (text) => !text.includes("PreparationResult"),
+    (text) => !text.includes("AdmissionDecision"),
   )!;
   expect(fixture).toContain("Reconcile");
   expect(fixture).not.toContain("ReportProvider");
@@ -1139,39 +1154,42 @@ test("every task role is denied artifact deletion", () => {
   }
 });
 
-test("only live prepare and finalize tasks can persist review progress", () => {
+test("container tasks cannot persist review progress", () => {
   const template = synth();
-  for (const [id, resource] of Object.entries(
+  for (const resource of Object.values(
     template.findResources("AWS::ECS::TaskDefinition"),
   )) {
-    const allowed =
-      id.startsWith("PrepareTask") || id.startsWith("FinalizeTask");
-    const environment = JSON.stringify(
-      resource.Properties?.ContainerDefinitions,
-    );
-    expect(environment.includes("MAR_REVIEW_PROGRESS_TABLE")).toBe(allowed);
+    expect(
+      JSON.stringify(resource.Properties?.ContainerDefinitions),
+    ).not.toContain("MAR_REVIEW_PROGRESS_TABLE");
     const grants = statementsForRole(template, taskRoleId(resource)).filter(
       (s) => JSON.stringify(s).includes("review-progress"),
     );
-    if (!allowed) {
-      expect(grants).toHaveLength(0);
-      continue;
-    }
-    expect(grants).toHaveLength(1);
-    expect(grants[0]).toMatchObject({
-      Action: [
-        "dynamodb:GetItem",
-        "dynamodb:PutItem",
-        "dynamodb:TransactWriteItems",
-      ],
-      Condition: {
-        "ForAllValues:StringEquals": {
-          "dynamodb:LeadingKeys": ["review-progress"],
-        },
-      },
-    });
-    expect(JSON.stringify(grants[0].Resource)).toContain("ManagementAuth");
+    expect(grants).toHaveLength(0);
   }
+});
+test("trusted reporting can checkpoint failed workflows without granting providers access", () => {
+  const template = synth();
+  const reporting = Object.entries(
+    template.findResources("AWS::Lambda::Function"),
+  ).find(([id]) => id.startsWith("ReviewStatus"))!;
+  expect(
+    reporting[1].Properties.Environment.Variables.MAR_REVIEW_PROGRESS_TABLE,
+  ).toBeDefined();
+  const policy = Object.entries(
+    template.findResources("AWS::IAM::Policy"),
+  ).filter(([id]) => id.startsWith("ReviewStatusServiceRole"));
+  const statements = policy
+    .flatMap(([, resource]) => resource.Properties.PolicyDocument.Statement)
+    .filter((statement: any) =>
+      JSON.stringify(statement).includes("review-progress"),
+    );
+  expect(statements).toHaveLength(1);
+  expect(statements[0].Condition).toEqual({
+    "ForAllValues:StringEquals": {
+      "dynamodb:LeadingKeys": ["review-progress"],
+    },
+  });
 });
 
 test("provider, normalizer, and trusted task authority stays separated", () => {
@@ -1373,6 +1391,107 @@ test("Step Functions Standard Map has bounded concurrency 40 and no copied provi
   }
 });
 
+test("deployment snapshot derives configured runtime identities and scopes read/write authority", () => {
+  const template = synth();
+  const parameter = Object.values(
+    template.findResources("AWS::SSM::Parameter"),
+  ).find(
+    (resource) =>
+      resource.Properties.Name === "/multi-agent-reviewer/hosted/deployment",
+  )!;
+  const value = flatten(parameter.Properties.Value);
+  const snapshot = JSON.parse(value);
+  expect(snapshot.schema_version).toBe(1);
+  expect(snapshot.images).toEqual(releaseImages.imageDigests);
+  expect(Object.keys(snapshot.tasks).sort()).toEqual([
+    "antigravity",
+    "claude",
+    "codex",
+    "finalize",
+    "grok",
+    "normalize",
+    "prepare",
+  ]);
+  expect(snapshot.tasks.claude).toMatchObject({
+    image: "claude",
+    cpu: 1024,
+    memory_mib: 4096,
+    timeout_seconds: 2700,
+  });
+  expect(snapshot.tasks.prepare.timeout_seconds).toBe(900);
+  expect(snapshot.functions.webhook).toEqual({
+    memory_mib: 128,
+    timeout_seconds: 8,
+  });
+  expect(snapshot.functions.reporting.reserved_concurrency).toBe(1);
+  expect(snapshot.workflow).toEqual({
+    timeout_seconds: 10800,
+    provider_concurrency: 40,
+    platform_version: "LATEST",
+  });
+  // Conservative expansion of every unresolved token to 150 characters keeps
+  // the current deployment inside Standard SSM's 4 KiB document limit.
+  expect(
+    Buffer.byteLength(value.replaceAll("TOKEN", "x".repeat(150))),
+  ).toBeLessThan(4096);
+  for (const forbidden of [
+    "environment",
+    "secret",
+    "private-key",
+    "OAUTH_TOKEN",
+    "PolicyDocument",
+  ]) {
+    expect(value).not.toContain(forbidden);
+  }
+  const functions = template.findResources("AWS::Lambda::Function");
+  for (const prefix of ["Webhook", "ReviewAdmission"]) {
+    const [, fn] = Object.entries(functions).find(([id]) =>
+      id.startsWith(prefix),
+    )!;
+    const role = fn.Properties.Role["Fn::GetAtt"][0];
+    const grants = statementsForRole(template, role).filter(
+      (s) =>
+        s.Effect === "Allow" &&
+        resourcesOf(s).some((r) => r.includes("/deployments/*.json")),
+    );
+    expect(grants.some((s) => actionsOf(s).includes("s3:GetObject"))).toBe(
+      true,
+    );
+    expect(grants.some((s) => actionsOf(s).includes("s3:PutObject"))).toBe(
+      prefix === "Webhook",
+    );
+    if (prefix === "Webhook") {
+      expect(fn.Properties.Environment.Variables.MAR_DEPLOYMENT_PARAMETER).toBe(
+        parameter.Properties.Name,
+      );
+      expect(
+        statementsForRole(template, role).some(
+          (s) =>
+            actionsOf(s).includes("ssm:GetParameter") &&
+            JSON.stringify(s.Resource).includes("DeploymentSnapshot"),
+        ),
+      ).toBe(true);
+    }
+  }
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  for (const prefix of ["PrepareTask", "NormalizeTask", "FinalizeTask"]) {
+    const [, task] = Object.entries(tasks).find(([id]) =>
+      id.startsWith(prefix),
+    )!;
+    const grants = statementsForRole(template, taskRoleId(task)).filter(
+      (s) =>
+        s.Effect === "Allow" &&
+        resourcesOf(s).some((r) => r.includes("/deployments/*.json")),
+    );
+    expect(grants.some((s) => actionsOf(s).includes("s3:GetObject"))).toBe(
+      true,
+    );
+    expect(grants.some((s) => actionsOf(s).includes("s3:PutObject"))).toBe(
+      false,
+    );
+  }
+});
+
 test("HostedOutputs JSON keys match the starter contract", () => {
   const template = synth();
   const params = template.findResources("AWS::SSM::Parameter");
@@ -1392,6 +1511,7 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "bucket",
     "claudeSetupTokenParameter",
     "clusterName",
+    "deploymentParameter",
     "fixtureStateMachineArn",
     "githubAppId",
     "githubInstallationId",

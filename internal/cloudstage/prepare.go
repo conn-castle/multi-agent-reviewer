@@ -12,8 +12,6 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -45,6 +43,10 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err := req.hydrate(ctx, store); err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	handoff, err := loadAdmission(ctx, store, req)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/preparation/timing")
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
@@ -55,48 +57,18 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	phase := telemetry.Start(ctx, "prepare_snapshot")
-	progress, err := host.loadProgress(ctx)
-	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	settings := reviewsettings.Defaults()
-	if req.Settings != nil {
-		settings = req.Settings.Settings
-	}
 	prepared, err := host.Prepare(ctx, prepare.Request{
-		Settings:    req.Settings,
-		Owner:       owner,
-		Name:        name,
-		PullNumber:  req.PullNumber,
-		Providers:   SelectedProviders(req.Providers),
-		ReviewerIDs: SelectedReviewers(req.Providers),
-		RunID:       req.RunID,
-		WorkDir:     workDir,
-	}, prepare.Deps{Admit: func(ctx context.Context, repoID int64, pr int, head, base string) (reviewprogress.Admission, error) {
-		a, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: repoID, PullNumber: pr, RunID: req.RunID, Head: head, Base: base, Automatic: req.Automatic, Limit: settings.FollowupLimit()})
-		if a.Head != "" {
-			head = a.Head
-		}
-		if writeErr := writeReportingHead(ctx, store, req.Bucket, req.RunID, head); writeErr != nil {
-			return a, writeErr
-		}
-		return a, err
-	}})
+		RepositoryID: handoff.RepositoryID,
+		Admission:    &handoff.Admission,
+		Settings:     req.Settings,
+		Owner:        owner,
+		Name:         name,
+		PullNumber:   req.PullNumber,
+		ReviewerIDs:  SelectedReviewers(req.Providers),
+		RunID:        req.RunID,
+		WorkDir:      workDir,
+	}, prepare.Deps{})
 	phase(err)
-	if errors.Is(err, reviewprogress.ErrDuplicate) {
-		if err := writePreparationResult(ctx, store, req, true); err != nil {
-			return Outcome{Status: StatusFinalizerFailed}, err
-		}
-		return Outcome{Status: StatusNoop, Classification: "duplicate_head"}, nil
-	}
-	if errors.Is(err, reviewprogress.ErrLimit) {
-		body := []byte(`{"duplicate_head":false,"review_limit_reached":true}`)
-		size, sum := artifacts.HashBytes(body)
-		if putErr := store.PutImmutable(ctx, req.Bucket, "runs/"+req.RunID+"/preparation.json", bytes.NewReader(body), size, sum, "application/json"); putErr != nil {
-			return Outcome{Status: StatusFinalizerFailed}, putErr
-		}
-		return Outcome{Status: StatusNoop, Classification: "review_limit_reached", Message: err.Error()}, nil
-	}
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
@@ -120,13 +92,14 @@ func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runI
 	defer cancel()
 	key := "runs/" + runID + "/head.json"
 	err := store.PutImmutable(reportCtx, bucket, key, bytes.NewReader(body), size, sum, "application/json")
-	if errors.Is(err, artifacts.ErrAlreadyExists) {
+	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
 		var existing bytes.Buffer
 		if _, _, readErr := store.GetExact(reportCtx, bucket, key, &existing, 1024); readErr == nil && bytes.Equal(existing.Bytes(), body) {
 			err = nil
 		}
 	}
 	if err != nil {
+		err = artifacts.ServiceFailure("S3", "RetainReportingHead", key, err)
 		log.Printf("ERROR review_status_head_write_failed run_id=%s error=%v", runID, err)
 	}
 	return err
