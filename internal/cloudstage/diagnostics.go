@@ -27,12 +27,7 @@ func finishStageTrace(out *Outcome, runErr *error, trace *telemetry.Trace) {
 // A safe fallback survives S3 diagnostic failure. Never serialize an arbitrary
 // error chain, request, environment, native stream or response body here.
 func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
-	var identity struct {
-		RunID string `json:"run_id"`
-	}
-	if json.Unmarshal(raw, &identity) == nil && artifacts.ValidID(identity.RunID) {
-		out.RunID = identity.RunID
-	}
+	out.RunID = stageRunID(raw)
 	out.Stage = stage
 	if *runErr == nil {
 		return
@@ -59,4 +54,14 @@ func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
 		Outcome Outcome `json:"outcome"`
 	}{"stage_failure", *out})
 	log.Print(string(body))
+}
+
+func stageRunID(raw []byte) string {
+	var identity struct {
+		RunID string `json:"run_id"`
+	}
+	if json.Unmarshal(raw, &identity) == nil && artifacts.ValidID(identity.RunID) {
+		return identity.RunID
+	}
+	return ""
 }

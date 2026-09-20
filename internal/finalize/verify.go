@@ -242,9 +242,9 @@ func linkProvider(req Request, run prepare.Manifest, ref ProviderAttemptRef, pro
 	if ref.Attempt.Path != wantPath {
 		return fail("verify", "provider attempt path does not match the attempt identity")
 	}
-	if provider.Input.RunManifestPath != "run-manifest.json" ||
+	if !provider.UnverifiedInput() && (provider.Input.RunManifestPath != "run-manifest.json" ||
 		provider.Input.RunManifestSHA256 != req.RunManifest.SHA256 ||
-		provider.Input.RunManifestSizeBytes != req.RunManifest.SizeBytes {
+		provider.Input.RunManifestSizeBytes != req.RunManifest.SizeBytes) {
 		return fail("verify", "provider attempt is not linked to the run manifest")
 	}
 	return nil

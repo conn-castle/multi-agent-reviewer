@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
 // Client is the narrow AWS SDK v2 surface used by the store.
@@ -123,7 +124,7 @@ func (s *S3) GetVerified(ctx context.Context, bucket, key string, dest io.Writer
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("S3 download of %s failed", key)
+		return storageFailure("ReadObject", key, err)
 	}
 	if written != size || hex.EncodeToString(hasher.Sum(nil)) != sha256hex {
 		return fmt.Errorf("S3 object %s failed checksum or size verification", key)
@@ -138,21 +139,29 @@ func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, m
 	if s == nil || s.Client == nil {
 		return 0, "", fmt.Errorf("S3 download of %s failed", key)
 	}
-	out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		return 0, "", storageFailure("GetObject", key, err)
-	}
-	defer func() { _ = out.Body.Close() }()
 	var buf bytes.Buffer
-	written, err := io.Copy(&buf, io.LimitReader(out.Body, maxBytes+1))
+	var written int64
+	err := retry.Do(ctx, "s3_read_exact", func() error {
+		buf.Reset()
+		out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		if err != nil {
+			return storageFailure("GetObject", key, err)
+		}
+		defer out.Body.Close()
+		written, err = io.Copy(&buf, io.LimitReader(out.Body, maxBytes+1))
+		if err != nil {
+			return storageFailure("ReadObject", key, err)
+		}
+		return nil
+	}, func(err error) bool {
+		d, ok := ServiceDetails(err)
+		return ok && d.Operation == "ReadObject" && transientStorageFailure(err)
+	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0, "", ctx.Err()
 		}
-		return 0, "", fmt.Errorf("S3 download of %s failed", key)
+		return 0, "", err
 	}
 	if written > maxBytes {
 		return 0, "", fmt.Errorf("S3 object %s exceeded the download limit", key)

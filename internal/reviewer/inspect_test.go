@@ -5,8 +5,35 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+func TestInspectNativeFileRejectsFIFOWithoutWaitingForWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native-output")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := InspectNativeFile(Grok, path)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if Classify(err) != InvalidOutput {
+			t.Fatalf("FIFO accepted: %v", err)
+		}
+	case <-time.After(time.Second):
+		// Unblock a regressed reader so the test does not leave a goroutine.
+		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			_ = f.Close()
+		}
+		t.Fatal("inspection blocked waiting for a FIFO writer")
+	}
+}
 
 func TestExtraReadDirsIncludesPreparedInputRoot(t *testing.T) {
 	got := extraReadDirs("/input/context/README.md")

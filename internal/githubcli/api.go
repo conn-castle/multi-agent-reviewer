@@ -56,7 +56,7 @@ func (c Client) Get(ctx context.Context, path string) (int, []byte, error) {
 			status = 1
 		}
 		body, _ := responseBody(out)
-		return status, body, requestFailure("GET", path, err, out)
+		return status, body, err
 	}
 	body, _ := responseBody(out)
 	return 200, body, nil
@@ -86,12 +86,12 @@ func (c Client) slurp(ctx context.Context, path string, options []string) (int, 
 			status = 1
 		}
 		body, _ := responseBody(out)
-		return status, body, requestFailure("GET/paginate", path, err, out)
+		return status, body, err
 	}
 	out, _ = responseBody(out)
 	var pages []json.RawMessage
 	if json.Unmarshal(bytes.TrimSpace(out), &pages) != nil {
-		return 200, nil, fmt.Errorf("GitHub collection for %s was not a complete JSON document", path)
+		return 200, nil, InvalidResponse("GET/paginate", path, out, "GitHub collection was not a complete JSON document")
 	}
 	return 200, out, nil
 }
@@ -139,26 +139,39 @@ func (c Client) Delete(ctx context.Context, path string) (int, []byte, error) {
 
 // GraphQL sends a JSON GraphQL document on stdin. HTTP 200 envelopes that
 // contain errors are failures; transport success is not treated as data success.
-func (c Client) GraphQL(ctx context.Context, payload []byte) ([]byte, error) {
+func (c Client) GraphQL(ctx context.Context, payload []byte) (result []byte, retErr error) {
+	var document struct {
+		OperationName string `json:"operationName"`
+	}
+	_ = json.Unmarshal(payload, &document)
+	operation := "POST/GraphQL"
+	if name := clipToken(document.OperationName, 64); name != "" {
+		operation += "/" + name
+	}
+	finish := requestTiming(ctx, operation, "graphql")
+	var out []byte
+	defer func() { finish(out, retErr) }()
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("GitHub GraphQL request failed")
 	}
 	out, err := c.invoke(ctx, apiArgs("--include", "graphql", "--input", "-"), payload)
 	body, _ := responseBody(out)
 	if err != nil {
-		failure := requestFailure("POST/GraphQL", "graphql", err, out).(*RequestError)
+		failure := requestFailure(operation, "graphql", err, out).(*RequestError)
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && graphqlEnvelopeError(body) != nil {
 			failure.Diagnostic = ParseGraphQLDiagnostic(body)
+			failure.Diagnostic.Status = StatusFromError(err, out)
 		}
 		return body, failure
 	}
 	if gqlErr := graphqlEnvelopeError(body); gqlErr != nil {
-		failure := requestFailure("POST/GraphQL", "graphql", gqlErr, out).(*RequestError)
+		failure := requestFailure(operation, "graphql", gqlErr, out).(*RequestError)
 		failure.Diagnostic = ParseGraphQLDiagnostic(body)
+		failure.Diagnostic.Status = StatusFromError(gqlErr, out)
 		return body, failure
 	}
 	if len(bytes.TrimSpace(body)) == 0 || !json.Valid(bytes.TrimSpace(body)) {
-		return body, fmt.Errorf("GitHub GraphQL response was not valid JSON")
+		return body, InvalidResponse(operation, "graphql", out, "GitHub GraphQL response was not valid JSON")
 	}
 	return body, nil
 }

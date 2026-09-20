@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
@@ -29,10 +28,6 @@ type resolvedPR struct {
 	PullJSON     json.RawMessage
 }
 
-func ghEnv() []string {
-	return githubcli.Env()
-}
-
 func (h githubCLI) client() githubcli.Client {
 	return githubcli.Client{Run: h.run}
 }
@@ -45,12 +40,12 @@ func (h githubCLI) slurp(ctx context.Context, path string) (int, []byte, error) 
 	return h.client().Slurp(ctx, path)
 }
 
-func (h githubCLI) graphql(ctx context.Context, query string, vars map[string]any) ([]byte, error) {
-	payload, err := json.Marshal(map[string]any{"query": query, "variables": vars})
+func (h githubCLI) graphql(ctx context.Context, operation, query string, vars map[string]any) ([]byte, error) {
+	payload, err := json.Marshal(map[string]any{"query": query, "variables": vars, "operationName": operation})
 	if err != nil {
 		return nil, fmt.Errorf("GitHub GraphQL request could not be encoded")
 	}
-	out, err := h.client().GraphQL(ctx, payload)
+	out, err := h.client().GraphQLRead(ctx, payload)
 	if err != nil {
 		slog.WarnContext(ctx, "github_graphql_failed", "diagnostic", err.Error())
 		var failure *githubcli.RequestError
@@ -59,29 +54,13 @@ func (h githubCLI) graphql(ctx context.Context, query string, vars map[string]an
 		}
 		return nil, err
 	}
-	return decodeGraphQL(out)
-}
-
-func decodeGraphQL(out []byte) ([]byte, error) {
+	// The shared client has already rejected GraphQL error envelopes. This
+	// layer only extracts the data needed by preparation.
 	var envelope struct {
-		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"errors"`
+		Data json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(out, &envelope); err != nil {
-		return nil, fmt.Errorf("GitHub GraphQL response was not valid JSON")
-	}
-	if len(envelope.Errors) > 0 {
-		typ := strings.ToUpper(envelope.Errors[0].Type)
-		if typ == "FORBIDDEN" || strings.Contains(strings.ToLower(envelope.Errors[0].Message), "resource not accessible") {
-			return nil, errUnavailable{reason: "GitHub returned 403 for a permission-sensitive resource"}
-		}
-		return nil, fmt.Errorf("GitHub GraphQL request failed")
-	}
-	if len(bytes.TrimSpace(envelope.Data)) == 0 {
-		return nil, fmt.Errorf("GitHub GraphQL request failed")
+	if err := json.Unmarshal(out, &envelope); err != nil || len(bytes.TrimSpace(envelope.Data)) == 0 {
+		return nil, githubcli.InvalidResponse("POST/GraphQL/"+operation, "graphql", out, "GitHub GraphQL response did not contain usable data")
 	}
 	return envelope.Data, nil
 }
@@ -89,42 +68,6 @@ func decodeGraphQL(out []byte) ([]byte, error) {
 type errUnavailable struct{ reason string }
 
 func (e errUnavailable) Error() string { return e.reason }
-
-func statusFromError(err error, out []byte) int {
-	var ce *CommandError
-	blob := append([]byte{}, out...)
-	if errors.As(err, &ce) {
-		blob = append(blob, ce.Stderr...)
-		blob = append(blob, ce.Stdout...)
-	}
-	return statusFromOutput(blob)
-}
-
-func statusFromOutput(out []byte) int {
-	text := string(out)
-	for _, prefix := range []string{"(HTTP ", "HTTP "} {
-		if i := strings.Index(text, prefix); i >= 0 {
-			j := i + len(prefix)
-			k := j
-			for k < len(text) && text[k] >= '0' && text[k] <= '9' {
-				k++
-			}
-			if n, err := strconv.Atoi(text[j:k]); err == nil {
-				return n
-			}
-		}
-	}
-	lower := strings.ToLower(text)
-	switch {
-	case strings.Contains(lower, `"not found"`) || strings.Contains(lower, "not found"):
-		return 404
-	case strings.Contains(lower, "bad credentials") || strings.Contains(lower, "requires authentication"):
-		return 401
-	case strings.Contains(lower, "resource not accessible") || strings.Contains(lower, "forbidden"):
-		return 403
-	}
-	return 0
-}
 
 func safeAPIPath(path string) string {
 	path = strings.TrimSpace(path)
@@ -160,20 +103,26 @@ func resolvePullRequest(ctx context.Context, hub githubCLI, owner, name string, 
 	}
 
 	var repo map[string]any
+	invalidRepo := func(reason string) error {
+		return githubcli.InvalidResponse("GET", fmt.Sprintf("repos/%s/%s", owner, name), repoBody, reason)
+	}
+	invalidPull := func(reason string) error {
+		return githubcli.InvalidResponse("GET", fmt.Sprintf("repos/%s/%s/pulls/%d", owner, name, number), pullBody, reason)
+	}
 	if err := json.Unmarshal(repoBody, &repo); err != nil {
-		return resolvedPR{}, fmt.Errorf("GitHub repository response was not valid JSON")
+		return resolvedPR{}, invalidRepo("GitHub repository response was not a JSON object")
 	}
 	var pull map[string]any
 	if err := json.Unmarshal(pullBody, &pull); err != nil {
-		return resolvedPR{}, fmt.Errorf("GitHub pull request response was not valid JSON")
+		return resolvedPR{}, invalidPull("GitHub pull request response was not a JSON object")
 	}
 	safeRepo, err := sanitizeGitHubResource(repoBody)
 	if err != nil {
-		return resolvedPR{}, fmt.Errorf("GitHub repository response was not valid JSON")
+		return resolvedPR{}, invalidRepo("GitHub repository response was not valid JSON")
 	}
 	safePull, err := sanitizeGitHubResource(pullBody)
 	if err != nil {
-		return resolvedPR{}, fmt.Errorf("GitHub pull request response was not valid JSON")
+		return resolvedPR{}, invalidPull("GitHub pull request response was not valid JSON")
 	}
 
 	base, _ := pull["base"].(map[string]any)
@@ -181,19 +130,19 @@ func resolvePullRequest(ctx context.Context, hub githubCLI, owner, name string, 
 	baseSHA := lowerHex(jsonString(base["sha"]))
 	headSHA := lowerHex(jsonString(head["sha"]))
 	if !validCommit(baseSHA) || !validCommit(headSHA) || baseSHA == headSHA {
-		return resolvedPR{}, fmt.Errorf("pull request %s/%s#%d does not have exact distinct base and head commits", owner, name, number)
+		return resolvedPR{}, invalidPull("pull request does not have exact distinct base and head commits")
 	}
 	id, ok := asInt64(repo["id"])
 	if !ok || id < 1 {
-		return resolvedPR{}, fmt.Errorf("GitHub repository response did not contain a canonical identity")
+		return resolvedPR{}, invalidRepo("GitHub repository response did not contain a canonical identity")
 	}
 	canonicalOwner, canonicalName, err := ParseRepository(jsonString(repo["full_name"]))
 	if err != nil {
-		return resolvedPR{}, fmt.Errorf("GitHub repository response did not contain a canonical identity")
+		return resolvedPR{}, invalidRepo("GitHub repository response did not contain a canonical identity")
 	}
 	commitCount, ok := asInt64(pull["commits"])
 	if !ok || commitCount < 1 || commitCount > int64(^uint(0)>>1) {
-		return resolvedPR{}, fmt.Errorf("GitHub pull request response did not contain a valid commit count")
+		return resolvedPR{}, invalidPull("GitHub pull request response did not contain a valid commit count")
 	}
 	return resolvedPR{
 		Owner:        canonicalOwner,
@@ -268,12 +217,8 @@ func asInt64(v any) (int64, bool) {
 	}
 }
 
-func flattenSlurp(body []byte) ([]json.RawMessage, error) {
-	return githubcli.FlattenSlurp(body)
-}
-
 func collectionItems(body []byte) ([]json.RawMessage, error) {
-	items, err := flattenSlurp(body)
+	items, err := githubcli.FlattenSlurp(body)
 	if err != nil {
 		return nil, err
 	}

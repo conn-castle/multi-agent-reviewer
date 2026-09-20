@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -102,7 +103,7 @@ func RequireGitHubAuth(ctx context.Context, run Runner) error {
 	if _, err := exec.LookPath("gh"); err != nil {
 		return fmt.Errorf("gh is not installed")
 	}
-	_, err := run(ctx, "gh", []string{"auth", "status"}, RunOpts{Env: ghEnv()})
+	_, err := run(ctx, "gh", []string{"auth", "status"}, RunOpts{Env: githubcli.Env()})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -117,14 +118,14 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	deps = deps.defaults()
 	baseRunner := deps.Run
 	deps.Run = func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
-		label := "github_query"
-		if name == "git" {
-			label = "git"
-			if len(args) > 0 {
-				switch args[0] {
-				case "clone", "fetch", "diff", "rev-parse", "archive":
-					label += "_" + args[0]
-				}
+		if name != "git" {
+			return baseRunner(ctx, name, args, opts)
+		}
+		label := "git"
+		if len(args) > 0 {
+			switch args[0] {
+			case "clone", "fetch", "diff", "rev-parse", "archive":
+				label += "_" + args[0]
 			}
 		}
 		end := telemetry.Start(ctx, label)

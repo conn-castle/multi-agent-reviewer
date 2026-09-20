@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
 var gitInherit = []string{
@@ -73,11 +75,13 @@ func (d Deps) gitFetch(ctx context.Context, dir, url string, refspecs []string) 
 		env = gitFetchEnv()
 	}
 	args = append(args, refspecs...)
-	_, err := d.Run(ctx, "git", args, RunOpts{Dir: dir, Env: env})
-	if err != nil {
-		return fmt.Errorf("git fetch of the reviewed commits failed")
-	}
-	return nil
+	return retry.Do(ctx, "git_fetch", func() error {
+		_, err := d.Run(ctx, "git", args, RunOpts{Dir: dir, Env: env})
+		if err != nil {
+			return classifyFetchFailure(err)
+		}
+		return nil
+	}, transientFetchFailure)
 }
 
 func safeGitOp(args []string) string {

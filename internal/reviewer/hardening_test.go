@@ -1,10 +1,12 @@
 package reviewer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,6 +72,10 @@ func TestEvidenceStorageDoesNotHoldNativePipeMutex(t *testing.T) {
 }
 
 func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	dir := t.TempDir()
 	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
 	c.mu.Lock()
@@ -84,6 +90,9 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	c.mu.Unlock()
 	if err := c.finish(ProcessResult{}, nil); err == nil {
 		t.Fatal("expected retained gap failure")
+	}
+	if strings.Count(logs.String(), `"msg":"execution_evidence_gap"`) != 64 || strings.Count(logs.String(), `"msg":"execution_evidence_gap_limit"`) != 1 {
+		t.Fatal("gap logs are not bounded by the retained gap limit")
 	}
 	got := c.index.Gaps[63]
 	if got.Reason != "earlier gap "+strings.Repeat("x", 64) || got.Stream != "stderr" || got.Offset != 99 || len(c.index.Gaps) != 64 {

@@ -72,11 +72,12 @@ func fetchReviewedCommits(ctx context.Context, deps Deps, dest, url string, pull
 }
 
 func fetchPinnedRef(ctx context.Context, deps Deps, dest, url, ref, sha string) error {
-	if err := deps.gitFetch(ctx, dest, url, []string{"+" + sha + ":" + ref}); err == nil {
+	fetchErr := deps.gitFetch(ctx, dest, url, []string{"+" + sha + ":" + ref})
+	if fetchErr == nil {
 		return nil
 	}
 	if err := updateRefIfPresent(ctx, deps, dest, ref, sha); err != nil {
-		return fmt.Errorf("git fetch of the reviewed commits failed")
+		return fmt.Errorf("git fetch of the reviewed commits failed: %w", fetchErr)
 	}
 	return nil
 }

@@ -18,10 +18,13 @@ import (
 
 func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer describeStage("prepare", raw, &outcome, &retErr)
+	ctx = telemetry.Local(ctx, "prepare", stageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	host = host.defaults()
+	phase := telemetry.Start(ctx, "decode_request")
 	req, err := DecodePrepare(raw)
+	phase(err)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
@@ -29,34 +32,50 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	token, err := host.mintToken(ctx, owner, name, false)
-	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	if err := writeGHToken(token); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
+	phase = telemetry.Start(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
+	phase(err)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	if err := req.hydrate(ctx, store); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	handoff, err := loadAdmission(ctx, store, req)
-	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
+	phase = telemetry.Start(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/preparation/timing")
+	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+		return Outcome{Status: StatusFinalizerFailed, DiagnosticsIncomplete: true}, err
 	}
 	defer finishStageTrace(&outcome, &retErr, trace)
-	workDir, err := createPrepareWorkDir(WorkRoot)
+	phase = telemetry.Start(ctx, "acquire_github_credentials")
+	token, err := host.mintToken(ctx, owner, name, false)
+	phase(err)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	phase := telemetry.Start(ctx, "prepare_snapshot")
+	phase = telemetry.Start(ctx, "write_github_credentials")
+	err = writeGHToken(token)
+	phase(err)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
+	phase = telemetry.Start(ctx, "load_execution_input")
+	err = req.hydrate(ctx, store)
+	phase(err)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
+	phase = telemetry.Start(ctx, "verify_admission")
+	handoff, err := loadAdmission(ctx, store, req)
+	phase(err)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
+	phase = telemetry.Start(ctx, "create_workspace")
+	workDir, err := createPrepareWorkDir(WorkRoot)
+	phase(err)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
+	phase = telemetry.Start(ctx, "prepare_snapshot")
 	prepared, err := host.Prepare(ctx, prepare.Request{
 		RepositoryID: handoff.RepositoryID,
 		Admission:    &handoff.Admission,
@@ -78,7 +97,10 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	if err := writePreparationResult(ctx, store, req, false); err != nil {
+	phase = telemetry.Start(ctx, "write_preparation_result")
+	err = writePreparationResult(ctx, store, req, false)
+	phase(err)
+	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
@@ -108,7 +130,7 @@ func writeReportingHead(ctx context.Context, store artifacts.Store, bucket, runI
 func writePreparationResult(ctx context.Context, store artifacts.Store, req PrepareRequest, duplicate bool) error {
 	body := []byte(fmt.Sprintf(`{"duplicate_head":%t,"review_limit_reached":false}`, duplicate))
 	size, sum := artifacts.HashBytes(body)
-	return store.PutImmutable(ctx, req.Bucket, "runs/"+req.RunID+"/preparation.json", bytes.NewReader(body), size, sum, "application/json")
+	return artifacts.PutVerified(ctx, store, req.Bucket, "runs/"+req.RunID+"/preparation.json", bytes.NewReader(body), size, sum, "application/json")
 }
 
 func createPrepareWorkDir(root string) (string, error) {

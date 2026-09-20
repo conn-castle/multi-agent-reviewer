@@ -57,6 +57,29 @@ context once, resolves the exact reviewed commits and mechanical diff, removes
 checkout credentials, and uploads one immutable review input plus its manifest
 to S3. Every provider receives the same prepared input.
 
+The workflow sends each reviewer a JSON request (`MAR_CLOUD_REQUEST`) containing
+the bucket, run ID and reviewer/attempt identity, not repository bytes. The
+consumer derives `runs/<run_id>/run-manifest.json`, downloads its listed objects,
+checks their sizes and SHA-256 digests, and extracts `checkout.tar.gz` into its
+local checkout before starting the native reviewer. Context files and the diff
+are separate S3 objects. Branch-protection and ruleset configuration are not
+collected; GitHub enforces those policies independently.
+
+Preparation retries selected transient REST/GraphQL reads and Git fetches at
+the operation boundary: at most three attempts with one- and two-second delays,
+cancelled by the enclosing context. Invalid inputs, permission errors and
+unknown failures are not blindly replayed. General GraphQL/REST mutations do
+not use read retries. Attempt logs retain safe diagnostics and recovery events.
+SDK request retries remain with the SDK; interrupted S3 response bodies can be
+retried into reset buffers or rewindable preparation-input files. Exhausted SDK
+requests are not wrapped in another request retry loop.
+
+Preparation artifact uploads and their completion marker use conditional writes
+with checksum-verified reconciliation after uncertain responses. Matching stored
+bytes are success; different bytes fail without overwriting. Claim/ownership
+writes retain their original explicit conflict semantics. This does not restart
+the whole preparation task or replay provider/model executions.
+
 The checkout contains the complete working tree at the reviewed head and the
 Git metadata required to compare it with the reviewed base. It does not imply
 every remote branch, tag, submodule, or Git LFS object; unsupported repository
@@ -65,8 +88,7 @@ features must fail explicitly rather than produce an incomplete review.
 The accompanying context contains all reasonably review-relevant information
 scoped to the pull request and available to the preparer. This includes:
 
-- repository identity, description, default branch, and relevant merge
-  requirements;
+- repository identity, description, and default branch;
 - pull-request title, body, author, draft state, labels, milestone, assignees,
   requested reviewers, refs, and base, head, and merge-base commits;
 - the complete pull-request diff, changed-file and rename information, binary
@@ -145,13 +167,14 @@ type Reviewer interface {
 }
 
 type ReviewRequest struct {
-	CheckoutPath string
-	ContextPath  string
-	BaseCommit   string
-	HeadCommit   string
-	OutputPath   string
-	Model        string
-	Reasoning    string
+	CheckoutPath    string
+	ContextPath     string
+	BaseCommit      string
+	HeadCommit      string
+	OutputPath      string
+	Model           string
+	Reasoning       string
+	ReviewIntensity string // Claude-only; independent of reasoning
 }
 ```
 
@@ -187,6 +210,31 @@ does not receive GitHub write authority and must not post reviews directly.
 The four adapters must pass the same contract tests through this boundary.
 Provider-specific native command behavior, output extraction, preflight checks,
 and secret-safe error classification remain behind it.
+
+All four validate model-specific settings, absolute paths and the pinned Git
+identity before launch. The shared host inspects the actual native bytes and
+derives their size and digest instead of trusting caller-supplied metadata.
+`reviewer.InspectedOutput` is the local typed result; the existing
+`manifests.ProviderAttempt` is the common persisted completion envelope. Native
+Markdown, spacing and Unicode are preserved, not normalized at this boundary.
+
+Preparation emits safe phase timings from request decoding onward. Startup
+events go to structured container logs before S3 is available; later phases
+also write immutable S3 timing records. Logging continues after an evidence-store
+failure, which is explicitly reported as incomplete diagnostics. GitHub reads
+include operation/resource identity, duration, outcome, available HTTP/request
+identity, and response byte count/hash. Invalid responses retain contextual
+diagnostics, not raw payloads or credentials. Read-only GraphQL operations are
+named so their timing can be distinguished.
+
+Reviewer orchestration uses the same startup/phase timing path. Correlated
+`review_started` and `review_completion` logs identify the reviewer instance and
+attempt, including failures that were successfully committed as product results.
+Completion logs include classification, phase, native exit information and capture
+completeness. Capture gaps also emit safe `execution_evidence_gap` logs independent
+of S3 availability; usable native output with incomplete capture keeps its existing
+product outcome. Vendor-unemitted internals and unflushed bytes after abrupt host
+loss remain explicitly declared capture limitations.
 
 Reviewers are not asked to produce the product's findings schema. Each adapter
 uses the vendor's native review behavior with minimal instructions and retains

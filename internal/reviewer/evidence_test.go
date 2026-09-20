@@ -4,12 +4,33 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestSuccessfulNativeProcessLogsCaptureFailure(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	blocked := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocked, []byte("PRIVATE_CONTENT"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ref := &EvidenceReference{}
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: &EvidenceConfig{Directory: blocked, Prefix: "runs/abcdefghijklmnop/providers/codex/review/providerattempt1/evidence/native", Provider: Codex, Operation: "review", Result: ref}})
+	defer result.Zero()
+	if err != nil || result.ExitCode != 0 || ref.Complete || ref.Gap == "" {
+		t.Fatalf("changed native outcome or lost capture failure: %+v %v", ref, err)
+	}
+	if !strings.Contains(logs.String(), `"msg":"execution_evidence_gap"`) || !strings.Contains(logs.String(), ref.Gap) || !strings.Contains(logs.String(), "providerattempt1") || strings.Contains(logs.String(), "PRIVATE_CONTENT") {
+		t.Fatalf("missing or unsafe capture diagnosis: %s", logs.String())
+	}
+}
 
 func TestEvidenceRetainsBothStreamsOnFailureAndParserOverflow(t *testing.T) {
 	for _, test := range []struct {

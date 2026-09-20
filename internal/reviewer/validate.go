@@ -32,10 +32,8 @@ func CheckoutIntegrity(ctx context.Context, dir, wantHead string) string {
 }
 
 func validateRequest(provider string, req ReviewRequest) error {
-	if provider == Antigravity || provider == Claude || req.ReviewIntensity != "" {
-		if err := (reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning, ReviewIntensity: req.ReviewIntensity}).ValidateForProvider(provider); err != nil {
-			return classified(provider, "settings", InvalidRequest, err.Error())
-		}
+	if err := (reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning, ReviewIntensity: req.ReviewIntensity}).ValidateForProvider(provider); err != nil {
+		return classified(provider, "settings", InvalidRequest, err.Error())
 	}
 	switch {
 	case req.CheckoutPath == "":
@@ -58,10 +56,6 @@ func validateRequest(provider string, req ReviewRequest) error {
 		return classified(provider, "request", InvalidRequest, "base and head commits must differ")
 	case !validCommitID(req.BaseCommit) || !validCommitID(req.HeadCommit):
 		return classified(provider, "request", InvalidRequest, "commits must be 40-character lowercase hex SHA-1 IDs")
-	case req.Model == "":
-		return classified(provider, "request", InvalidRequest, "model is required")
-	case req.Reasoning == "":
-		return classified(provider, "request", InvalidRequest, "reasoning is required")
 	}
 
 	checkout, err := os.Stat(req.CheckoutPath)

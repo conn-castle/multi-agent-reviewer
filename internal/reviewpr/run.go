@@ -313,24 +313,24 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	manifest := stage.NewProviderManifest(agg.RunID, provider, attemptID, selection.Model, selection.Reasoning, prepared.ManifestSHA256, prepared.ManifestSize, started)
 
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.LaunchFailed, "output", "output directory could not be created"))
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, reviewer.LaunchFailed, "output", "output directory could not be created"))
 	}
 
 	if _, _, err := stage.ConsumePrepared(ctx, env.Store, opts.Bucket, inputDir, prepared); err != nil {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"))
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"))
 	}
 
 	if err := stage.ExtractAndVerifyCheckout(ctx, provider, filepath.Join(inputDir, "checkout.tar.gz"), checkoutDir, prepared.HeadCommit); err != nil {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, err)
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, err)
 	}
 
 	auth := containerrun.AuthPath(opts.RepoRoot, provider)
 	if provider == reviewer.Antigravity {
 		if _, err := os.Stat(auth); err != nil {
-			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
+			return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
 		}
 	} else if !(provider == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "") && !reviewer.HasRequiredCredentials(provider, auth) {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent"))
 	}
 	job := containerrun.Job{
 		Provider:        provider,
@@ -357,7 +357,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 			if errors.Is(secretErr, context.DeadlineExceeded) || errors.Is(secretErr, context.Canceled) {
 				class = reviewer.Classify(secretErr)
 			}
-			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, nil, reviewerClass(provider, class, "auth-source", "subscription secret could not be projected"))
+			return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, class, "auth-source", "subscription secret could not be projected"))
 		}
 		if cleanup != nil {
 			defer cleanup()
@@ -395,17 +395,17 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		}
 		class := reviewer.Classify(runErr)
 		if class == reviewer.TimedOut || class == reviewer.Cancelled {
-			return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, reviewerClass(provider, class, "docker-wait", runErr.Error()))
+			return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, reviewerClass(provider, class, "docker-wait", runErr.Error()))
 		}
 		if containerFailed {
 			if statusErr := readStatus(outputDir, provider); statusErr != nil {
-				return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, reviewer.WithSecondary(statusErr, runErr))
+				return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, reviewer.WithSecondary(statusErr, runErr))
 			}
 		}
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, classifyRunFailure(provider, runErr))
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, classifyRunFailure(provider, runErr))
 	}
 	if inspectErr != nil {
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, inspectErr)
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, inspectErr)
 	}
 	checkCtx := ctx
 	if ctx.Err() != nil {
@@ -420,19 +420,16 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 			inspected.Body = nil
 		}
 		_ = os.Remove(outputPath)
-		return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, reviewerClass(provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"))
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, reviewerClass(provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"))
 	}
-	return finishAttempt(ctx, env, opts, agg, attempt, manifest, started, &inspected, nil)
+	return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, nil)
 }
 
-func finishAttempt(ctx context.Context, env Env, opts Options, agg Result, attempt ProviderAttempt, manifest AttemptManifest, started time.Time, inspected *reviewer.InspectedOutput, runErr error) ProviderAttempt {
+func finishAttempt(ctx context.Context, env Env, opts Options, attempt ProviderAttempt, manifest AttemptManifest, started time.Time, inspected *reviewer.InspectedOutput, runErr error) ProviderAttempt {
 	committed := stage.CommitProvider(ctx, stage.ProviderCommit{
 		Store:     env.Store,
 		Now:       env.Now,
 		Bucket:    opts.Bucket,
-		RunID:     agg.RunID,
-		Provider:  attempt.Provider,
-		AttemptID: attempt.AttemptID,
 		Manifest:  manifest,
 		Started:   started,
 		Inspected: inspected,

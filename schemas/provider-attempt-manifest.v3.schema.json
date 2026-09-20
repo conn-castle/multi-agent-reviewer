@@ -67,13 +67,18 @@
         },
         "run_manifest_sha256": {
           "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
+          "pattern": "^([0-9a-f]{64})?$"
         },
         "run_manifest_size_bytes": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 0
         }
-      }
+      },
+      "oneOf": [
+        {"properties": {"run_manifest_sha256": {"const": ""}, "run_manifest_size_bytes": {"const": 0}}},
+        {"properties": {"run_manifest_sha256": {"minLength": 64}, "run_manifest_size_bytes": {"minimum": 1}}}
+      ],
+      "description": "Verified snapshot identity, or empty digest and zero size when a failed attempt could not consume its input."
     },
     "model": {
       "type": "string",
@@ -206,6 +211,12 @@
           "classification": {
             "const": "success"
           },
+          "input": {
+            "properties": {
+              "run_manifest_sha256": {"minLength": 64},
+              "run_manifest_size_bytes": {"minimum": 1}
+            }
+          },
           "discarded_native_output": false
         }
       }
@@ -259,6 +270,7 @@
         "properties": {
           "outcome": {"const": "failed"},
           "classification": {"const": "launch_failed"},
+          "input": {"properties": {"run_manifest_sha256": {"minLength": 64}, "run_manifest_size_bytes": {"minimum": 1}}},
           "native_output": false,
           "discarded_native_output": false,
           "execution_evidence": false

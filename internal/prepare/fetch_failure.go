@@ -1,0 +1,72 @@
+package prepare
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+type fetchFailure struct {
+	transport string
+	status    int
+	cause     error
+}
+
+func (e *fetchFailure) Error() string {
+	return fmt.Sprintf("git fetch failed: transport=%s http_status=%d", e.transport, e.status)
+}
+func (e *fetchFailure) Unwrap() error { return e.cause }
+
+var gitHTTPStatus = regexp.MustCompile(`(?i)(?:returned error:|http(?:/\S+)?)[ :]+([45][0-9]{2})\b`)
+
+// Inspect stderr for known transport failures, but never include URLs, remote
+// text or credentials in errors/logs. Unknown failures are not replayed.
+func classifyFetchFailure(err error) error {
+	e := &fetchFailure{transport: "command_failed", cause: err}
+	var cmd *CommandError
+	if errors.As(err, &cmd) {
+		s := strings.ToLower(string(cmd.Stderr))
+		switch {
+		case cmd.StdoutOverflow || cmd.StderrOverflow:
+			e.transport = "output_limit"
+		case strings.Contains(s, "could not resolve host") || strings.Contains(s, "could not resolve proxy") || strings.Contains(s, "name resolution"):
+			e.transport = "dns"
+		case strings.Contains(s, "connection reset") || strings.Contains(s, "recv failure") || strings.Contains(s, "remote end hung up unexpectedly") || strings.Contains(s, "early eof"):
+			e.transport = "connection_reset"
+		case strings.Contains(s, "connection refused") || strings.Contains(s, "failed to connect"):
+			e.transport = "connection_refused"
+		case strings.Contains(s, "timed out") || strings.Contains(s, "timeout"):
+			e.transport = "timeout"
+		}
+		if e.transport != "output_limit" {
+			if m := gitHTTPStatus.FindStringSubmatch(s); m != nil {
+				e.status, _ = strconv.Atoi(m[1])
+				e.transport = "http"
+			}
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		e.transport = "cancelled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		e.transport = "timeout"
+	}
+	return e
+}
+
+func transientFetchFailure(err error) bool {
+	var e *fetchFailure
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.transport {
+	case "dns", "connection_reset", "connection_refused", "timeout":
+		return true
+	case "http":
+		return e.status == 500 || e.status == 502 || e.status == 503 || e.status == 504
+	}
+	return false
+}

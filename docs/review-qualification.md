@@ -25,6 +25,12 @@ failed provider, missing evidence or wrong model is **not a pass** for that chec
 Do not switch models, weaken assertions or keep retrying until a model produces
 a passing answer. Investigate each failure and retain it.
 
+Local integration requires the pinned Agent Layer executable (v0.20.0) on
+`PATH`, as CI installs it—not a version launcher that needs the developer's
+home/cache. Native fixtures deliberately use isolated homes and disable network
+access. A launcher reporting "version is not cached" in that environment is a
+missing test prerequisite; point `PATH` at the installed pinned executable.
+
 ## Real-world boundary regression policy
 
 The regression corpus records desired behavior between product blocks, not the

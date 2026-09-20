@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/textproto"
@@ -24,6 +26,8 @@ type RequestError struct {
 	RateLimitReset     string
 	Transport          string
 	Cause              error
+	ResponseSHA256     string
+	ResponseBytes      int
 }
 
 func (e *RequestError) AuthoredFailure() {}
@@ -39,7 +43,17 @@ func (e *RequestError) Error() string {
 	if e.Diagnostic.Status > 0 {
 		status = fmt.Sprint(e.Diagnostic.Status)
 	}
-	return fmt.Sprintf("GitHub %s %s: %s; http_status=%s transport=%s request_id=%s retry_after=%s rate_remaining=%s rate_reset=%s", e.Operation, e.Endpoint, e.Diagnostic.Error(), status, known(e.Transport), known(e.RequestID), known(e.RetryAfter), known(e.RateLimitRemaining), known(e.RateLimitReset))
+	return fmt.Sprintf("GitHub %s %s: %s; http_status=%s transport=%s request_id=%s retry_after=%s rate_remaining=%s rate_reset=%s response_bytes=%d response_sha256=%s", e.Operation, e.Endpoint, e.Diagnostic.Error(), status, known(e.Transport), known(e.RequestID), known(e.RetryAfter), known(e.RateLimitRemaining), known(e.RateLimitReset), e.ResponseBytes, known(e.ResponseSHA256))
+}
+
+// InvalidResponse describes a successfully received but unusable response.
+// reason is a trusted validation message, not a decoder error or API text.
+func InvalidResponse(operation, path string, raw []byte, reason string) error {
+	e := requestFailure(operation, path, nil, raw).(*RequestError)
+	e.Diagnostic = Diagnostic{Status: 200, Code: "invalid_response", Message: reason}
+	e.Transport = "response_validation"
+	slog.Warn("github_invalid_response", "diagnostic", e.Error())
+	return e
 }
 func (e *RequestError) Unwrap() error { return e.Cause }
 
@@ -109,6 +123,10 @@ func requestFailure(operation, path string, err error, out []byte) error {
 	status := StatusFromError(err, out)
 	endpoint, _, _ := strings.Cut(path, "?")
 	e := &RequestError{Operation: operation, Endpoint: endpoint, Diagnostic: ParseDiagnostic(status, body), Transport: "unavailable", Cause: err}
+	e.ResponseBytes = len(body)
+	if len(out) > 0 {
+		e.ResponseSHA256 = fmt.Sprintf("%x", sha256.Sum256(body))
+	}
 	if h != nil {
 		e.RequestID = clipToken(h.Get("X-Github-Request-Id"), 128)
 		e.RetryAfter = clipToken(h.Get("Retry-After"), 64)

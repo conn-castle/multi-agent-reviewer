@@ -28,7 +28,7 @@ func UploadRun(ctx context.Context, store artifacts.Store, bucket string, result
 			_ = file.Close()
 			return fmt.Errorf("prepared input %s changed before upload", art.Path)
 		}
-		err = store.PutImmutable(ctx, bucket, key, file, art.SizeBytes, art.SHA256, ContentType(art.Path))
+		err = artifacts.PutVerified(ctx, store, bucket, key, file, art.SizeBytes, art.SHA256, ContentType(art.Path))
 		closeErr := file.Close()
 		if err != nil {
 			return err
@@ -41,7 +41,7 @@ func UploadRun(ctx context.Context, store artifacts.Store, bucket string, result
 	if err != nil {
 		return err
 	}
-	return store.PutImmutable(ctx, bucket, key, bytes.NewReader(result.ManifestBytes), result.ManifestSize, result.ManifestSHA256, "application/json")
+	return artifacts.PutVerified(ctx, store, bucket, key, bytes.NewReader(result.ManifestBytes), result.ManifestSize, result.ManifestSHA256, "application/json")
 }
 
 // LoadedRun is a verified run manifest plus its derived object identity.
@@ -136,7 +136,7 @@ func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest str
 		if err != nil {
 			return fmt.Errorf("provider input %s could not be created", art.Path)
 		}
-		getErr := store.GetVerified(ctx, bucket, artKey, file, art.SizeBytes, art.SHA256)
+		getErr := artifacts.ReadVerified(ctx, store, bucket, artKey, file, art.SizeBytes, art.SHA256)
 		closeErr := file.Close()
 		if getErr != nil {
 			_ = os.Remove(path)

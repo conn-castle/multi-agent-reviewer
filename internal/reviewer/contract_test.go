@@ -23,15 +23,6 @@ func buildFakeCLI(t *testing.T) string {
 	return bin
 }
 
-func TestClaudeRejectsUnrecognizedReviewEffortBeforeLaunch(t *testing.T) {
-	request, _ := testRequest(t)
-	request.Reasoning = "minimal"
-	err := (ClaudeReviewer{}).Review(context.Background(), request)
-	if err == nil || !strings.Contains(err.Error(), "Claude review reasoning must be") {
-		t.Fatalf("expected native effort validation before binary/auth access: %v", err)
-	}
-}
-
 func packageDir(t *testing.T) string {
 	t.Helper()
 	wd, err := os.Getwd()
@@ -144,6 +135,41 @@ func TestMapWiresFourProviders(t *testing.T) {
 	}
 	if len(got) != 4 {
 		t.Fatalf("len=%d", len(got))
+	}
+}
+
+func TestReviewContractRejectsMalformedInputBeforeNativeLaunch(t *testing.T) {
+	for _, provider := range []string{Codex, Claude, Antigravity, Grok} {
+		for _, tc := range []struct {
+			name   string
+			change func(*ReviewRequest)
+		}{
+			{"model", func(r *ReviewRequest) { r.Model = "model with spaces" }},
+			{"reasoning", func(r *ReviewRequest) { r.Reasoning = "HIGH" }},
+			{"checkout", func(r *ReviewRequest) { r.CheckoutPath = "relative" }},
+			{"context", func(r *ReviewRequest) { r.ContextPath = "relative" }},
+			{"output", func(r *ReviewRequest) { r.OutputPath = "relative" }},
+			{"commit", func(r *ReviewRequest) { r.BaseCommit = "--option" }},
+			{"head", func(r *ReviewRequest) { r.HeadCommit = strings.Repeat("b", 40) }},
+		} {
+			t.Run(provider+"/"+tc.name, func(t *testing.T) {
+				req, _ := testRequest(t)
+				tc.change(&req)
+				runner := &captureRunner{}
+				adapter, err := Lookup(provider, Config{Binary: "/bin/true", Runner: runner})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = adapter.Review(context.Background(), req)
+				var failure *Error
+				if !errors.As(err, &failure) || failure.Provider != provider || failure.Classification != InvalidRequest {
+					t.Fatalf("request failure = %v", err)
+				}
+				if runner.spec.Path != "" {
+					t.Fatal("invalid input launched the native process")
+				}
+			})
+		}
 	}
 }
 

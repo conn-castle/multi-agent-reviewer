@@ -141,9 +141,9 @@ func validateProviderAttempt(m ProviderAttempt) error {
 	if !validProvider(m.Provider) {
 		return fmt.Errorf("provider is invalid")
 	}
-	if m.Input.RunManifestPath != "run-manifest.json" ||
+	if !m.UnverifiedInput() && (m.Input.RunManifestPath != "run-manifest.json" ||
 		!artifacts.ValidSHA256(m.Input.RunManifestSHA256) ||
-		m.Input.RunManifestSizeBytes < 1 {
+		m.Input.RunManifestSizeBytes < 1) {
 		return fmt.Errorf("provider attempt input identity is invalid")
 	}
 	if strings.TrimSpace(m.Model) == "" || strings.TrimSpace(m.Reasoning) == "" {

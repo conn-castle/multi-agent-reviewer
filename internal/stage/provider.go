@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -17,9 +18,6 @@ type ProviderCommit struct {
 	Store     artifacts.Store
 	Now       func() time.Time
 	Bucket    string
-	RunID     string
-	Provider  string
-	AttemptID string
 	Manifest  AttemptManifest
 	Started   time.Time
 	Inspected *reviewer.InspectedOutput
@@ -38,6 +36,9 @@ func EncodeAttempt(manifest AttemptManifest) ([]byte, error) {
 	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("provider attempt manifest could not be encoded")
+	}
+	if _, err := manifests.DecodeProviderAttempt(raw); err != nil {
+		return nil, fmt.Errorf("provider attempt manifest is invalid: %w", err)
 	}
 	return append(raw, '\n'), nil
 }
@@ -64,35 +65,49 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 	if req.Inspected != nil && req.Inspected.Body != nil {
 		defer zero(req.Inspected.Body)
 	}
-	now := time.Now().UTC()
+	completed := time.Now().UTC()
 	if req.Now != nil {
-		now = req.Now()
+		completed = req.Now()
 	}
-	completed := now
 	uploadCtx, cancelUpload := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelUpload()
 	manifest := req.Manifest
+	// Completion fields are derived from this invocation, never inherited from
+	// a prior result supplied as the manifest template.
+	manifest.NativeOutput = nil
+	manifest.DiscardedNativeOutput = nil
+	manifest.NativeExitCode = nil
+	manifest.NativeSignal = ""
 	runErr := req.RunErr
+	if req.Inspected != nil && req.Inspected.Body != nil {
+		// InspectedOutput is an exported value: revalidate its actual bytes and
+		// derive their identity instead of trusting mutable caller metadata.
+		inspected := reviewer.InspectNativeBytes(req.Manifest.Provider, req.Inspected.Body)
+		req.Inspected = &inspected
+	}
+	if runErr == nil && req.Inspected != nil && req.Inspected.Classification != "" && req.Inspected.Classification != reviewer.Success {
+		runErr = Classified(req.Manifest.Provider, req.Inspected.Classification, "output", req.Inspected.Message)
+	}
 	class := reviewer.Classify(runErr)
 	if req.Inspected != nil && req.Inspected.CredentialDetected {
 		class = reviewer.CredentialDetected
-		runErr = Classified(req.Provider, class, "output", req.Inspected.Message)
+		runErr = Classified(req.Manifest.Provider, class, "output", req.Inspected.Message)
 		manifest.DiscardedNativeOutput = &DiscardedObject{SHA256: req.Inspected.Meta.SHA256, Reason: string(class)}
 	} else if req.Inspected != nil && req.Inspected.Classification == reviewer.Success && req.Inspected.Body != nil && runErr == nil {
 		manifest.NativeOutput = &RetainedObject{Path: "native-output", SizeBytes: req.Inspected.Meta.Size, SHA256: req.Inspected.Meta.SHA256}
-		key, err := artifacts.AttemptKey(req.RunID, req.Provider, req.AttemptID, "native-output")
+		key, err := artifacts.AttemptKey(req.Manifest.RunID, req.Manifest.Provider, req.Manifest.ProviderAttemptID, "native-output")
 		if err != nil {
 			class = ClassificationArtifactTransfer
-			runErr = Classified(req.Provider, class, "s3-upload", "native output could not be uploaded")
+			runErr = Classified(req.Manifest.Provider, class, "s3-upload", "native output could not be uploaded")
 			manifest.NativeOutput = nil
 		} else if err := req.Store.PutImmutable(uploadCtx, req.Bucket, key, bytes.NewReader(req.Inspected.Body), req.Inspected.Meta.Size, req.Inspected.Meta.SHA256, "text/plain; charset=utf-8"); err != nil {
 			class = ClassificationArtifactTransfer
-			runErr = Classified(req.Provider, class, "s3-upload", "native output could not be uploaded")
+			runErr = Classified(req.Manifest.Provider, class, "s3-upload", "native output could not be uploaded")
 			manifest.NativeOutput = nil
 		}
 	} else if runErr == nil {
 		class = reviewer.InvalidOutput
-		runErr = Classified(req.Provider, class, "output", "native output is missing")
+		runErr = Classified(req.Manifest.Provider, class, "output", "native output is missing")
 	}
 	var classified *reviewer.Error
 	if errors.As(runErr, &classified) {
@@ -117,21 +132,21 @@ func writeProviderManifest(ctx context.Context, req ProviderCommit, result Provi
 	raw, err := EncodeAttempt(manifest)
 	if err != nil {
 		manifest = markAttemptUncommitted(manifest)
-		result.Err = Classified(req.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be encoded")
+		result.Err = Classified(req.Manifest.Provider, ClassificationArtifactTransfer, "manifest", err.Error())
 		result.Manifest = manifest
 		return result
 	}
-	key, err := artifacts.AttemptKey(req.RunID, req.Provider, req.AttemptID, "manifest.json")
+	key, err := artifacts.AttemptKey(req.Manifest.RunID, req.Manifest.Provider, req.Manifest.ProviderAttemptID, "manifest.json")
 	if err != nil {
 		manifest = markAttemptUncommitted(manifest)
-		result.Err = Classified(req.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
+		result.Err = Classified(req.Manifest.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
 		result.Manifest = manifest
 		return result
 	}
 	size, sum := artifacts.HashBytes(raw)
 	if err := req.Store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(raw), size, sum, "application/json"); err != nil {
 		manifest = markAttemptUncommitted(manifest)
-		result.Err = Classified(req.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
+		result.Err = Classified(req.Manifest.Provider, ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
 		result.Manifest = manifest
 		return result
 	}

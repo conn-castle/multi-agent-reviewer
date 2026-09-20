@@ -77,3 +77,29 @@ func TestPrepareDoesNotFetchMergePolicy(t *testing.T) {
 		t.Fatal("reviewer handoff still advertises merge-policy context", err)
 	}
 }
+
+func TestPrepareRetainsMalformedResponseIdentity(t *testing.T) {
+	origin, base, head := localRepo(t)
+	for _, endpoint := range []string{"repos/acme/widget", "repos/acme/widget/pulls/1", "repos/acme/widget/pulls/1/commits?per_page=100", "graphql"} {
+		t.Run(endpoint, func(t *testing.T) {
+			stub := githubStub(t, base, head)
+			run := func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
+				if name == "gh" && (args[len(args)-1] == endpoint || endpoint == "graphql" && strings.Contains(strings.Join(args, " "), "graphql")) {
+					// Syntactically valid JSON with the wrong resource shape exercises
+					// preparation's validation, not only the HTTP client's JSON check.
+					return []byte(`"PRIVATE_RESPONSE"`), nil
+				}
+				return stub(ctx, name, args, opts)
+			}
+			work := t.TempDir()
+			_, err := Prepare(context.Background(), Request{RunID: "abcdefghijklmnop", Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, WorkDir: work}, Deps{Run: run, RemoteURL: func(string, string) string { return origin }})
+			var cause *githubcli.RequestError
+			if !errors.As(err, &cause) || cause.ResponseSHA256 == "" || cause.ResponseBytes == 0 || !strings.Contains(err.Error(), strings.Split(endpoint, "?")[0]) || strings.Contains(err.Error(), "PRIVATE_RESPONSE") {
+				t.Fatalf("missing or unsafe invalid-response diagnosis: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(work, "run-manifest.json")); !os.IsNotExist(err) {
+				t.Fatal("invalid response published completion")
+			}
+		})
+	}
+}

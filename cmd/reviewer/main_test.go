@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +15,45 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
+
+func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "reviewer")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	cmd := exec.Command(bin, "cloud-stage", "review")
+	cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("invalid request succeeded")
+	}
+	var outcome map[string]any
+	if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &outcome) != nil || outcome["status"] != "review_failed" {
+		t.Fatalf("outcome stdout polluted: %s", stdout.String())
+	}
+	found := false
+	for _, line := range bytes.Split(stderr.Bytes(), []byte("\n")) {
+		var record struct {
+			Message string `json:"msg"`
+			Event   struct {
+				RunID   string `json:"run_id"`
+				Stage   string `json:"stage"`
+				Name    string `json:"name"`
+				Outcome string `json:"outcome"`
+			} `json:"event"`
+		}
+		if json.Unmarshal(line, &record) == nil && record.Message == "stage_timing" && record.Event.Name == "decode_request" && record.Event.Outcome == "failed" {
+			if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "review" {
+				t.Fatal("lost log correlation")
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("production stderr lacks structured timing: %s", stderr.String())
+	}
+}
 
 func TestClaudeSetupTokenReadsSubmittedLineWithoutEOF(t *testing.T) {
 	r, w := io.Pipe()

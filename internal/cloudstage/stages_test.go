@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,13 +19,15 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	want := errors.New("installation is unavailable")
 	raw := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	called := false
-	out, err := Prepare(context.Background(), raw, Host{Mint: func(ctx context.Context, owner, repo string, publication bool) (string, error) {
+	store := &memStore{objects: map[string][]byte{}}
+	out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: func(ctx context.Context, owner, repo string, publication bool) (string, error) {
 		called = true
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 30*time.Minute || owner != "acme" || repo != "widget" || publication {
@@ -34,6 +37,73 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	}})
 	if !called || !errors.Is(err, want) || out.Status != "prepare_failed" || out.Stage != "prepare" {
 		t.Fatalf("outcome=%+v err=%v called=%v", out, err, called)
+	}
+	found := false
+	for key, body := range store.objects {
+		if strings.Contains(key, "/preparation/timing/") && bytes.Contains(body, []byte(`"name":"acquire_github_credentials"`)) && bytes.Contains(body, []byte(`"outcome":"failed"`)) {
+			found = true
+		}
+		if bytes.Contains(body, []byte(want.Error())) {
+			t.Fatal("retained opaque credential failure text")
+		}
+	}
+	if !found {
+		t.Fatal("credential failure has no durable phase evidence")
+	}
+}
+
+func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase                                           string
+		corruptInput, badMetadata, failedStorage, storedInput bool
+	}{
+		{name: "invalid request", phase: "decode_request", corruptInput: true},
+		{name: "metadata unavailable", phase: "initialize_durable_timing", badMetadata: true},
+		{name: "missing admission", phase: "verify_admission"},
+		{name: "missing execution input", phase: "load_execution_input", storedInput: true},
+		{name: "evidence store unavailable", phase: "verify_admission", failedStorage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			t.Setenv("GH_TOKEN", "")
+			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+			if tc.badMetadata {
+				t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "invalid")
+			}
+			raw := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
+			if tc.corruptInput {
+				raw = []byte(`{"run_id":"abcdefghijklmnop"}`)
+			}
+			if tc.storedInput {
+				raw = []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","stored_input":{"size_bytes":100,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`)
+			}
+			var store artifacts.Store = &memStore{objects: map[string][]byte{}}
+			if tc.failedStorage {
+				store = &failStore{err: errors.New("PRIVATE_STORAGE_ERROR")}
+			}
+			out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "PRIVATE_TOKEN", nil }})
+			if err == nil || out.Classification == "success" {
+				t.Fatalf("false success: %+v %v", out, err)
+			}
+			if (tc.failedStorage || tc.badMetadata) && !out.DiagnosticsIncomplete {
+				t.Fatalf("lost diagnostics failure: %+v", out)
+			}
+			found := false
+			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+				var record struct {
+					Event telemetry.Event `json:"event"`
+				}
+				if json.Unmarshal(line, &record) == nil && record.Event.Name == tc.phase && record.Event.Phase == "completed" && record.Event.Outcome == "failed" && record.Event.RunID == "abcdefghijklmnop" {
+					found = true
+				}
+			}
+			if !found || strings.Contains(logs.String(), "PRIVATE_") {
+				t.Fatalf("missing/unsafe phase evidence: %s", logs.String())
+			}
+		})
 	}
 }
 

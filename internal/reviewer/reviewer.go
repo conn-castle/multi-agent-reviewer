@@ -23,13 +23,23 @@ const DefaultTimeout = 30 * time.Minute
 // IDs is the stable provider set for Pull Request 1.
 var IDs = []string{Codex, Claude, Antigravity, Grok}
 
-// Reviewer is the product review boundary. A successful call writes the exact
-// native review body to ReviewRequest.OutputPath.
+// Reviewer is the common native review boundary for all four providers.
+// Review validates ReviewRequest before launching a native process. Success
+// creates OutputPath exclusively with nonempty, bounded UTF-8 native review
+// prose, screened for credentials. Provider transport envelopes are extracted;
+// MAR does not require structured findings or rewrite the review into a schema.
+// Failures are classified errors; callers must not consume output on failure.
+// The trusted host revalidates output with InspectNativeFile before committing
+// the common provider-attempt manifest and checks checkout integrity separately.
 type Reviewer interface {
 	Review(context.Context, ReviewRequest) error
 }
 
-// ReviewRequest is the exact product request contract.
+// ReviewRequest is the shared input contract. Paths must be absolute: checkout
+// is an existing Git directory pinned to HeadCommit, context is a regular file,
+// and output must not exist but its parent directory must. BaseCommit and
+// HeadCommit are distinct lowercase SHA-1 IDs. Model and Reasoning are required
+// native selections validated by reviewsettings; ReviewIntensity is Claude-only.
 type ReviewRequest struct {
 	CheckoutPath    string
 	ContextPath     string

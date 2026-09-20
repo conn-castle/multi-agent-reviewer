@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -591,7 +592,7 @@ func publicationCredential(body []byte, secrets []string) bool {
 func (c Config) writeOutput(provider, path string, body []byte) (OutputMeta, error) {
 	if err := c.CheckOutput(body); err != nil {
 		zero(body)
-		return OutputMeta{}, err
+		return OutputMeta{}, classifyRunError(provider, "output", err)
 	}
 	return writeAcceptedOutput(provider, path, body)
 }
@@ -740,6 +741,10 @@ func (c *evidenceCapture) addGap(g EvidenceGap) {
 	}
 	if len(c.index.Gaps) < 64 {
 		c.index.Gaps = append(c.index.Gaps, g)
+		slog.Error("execution_evidence_gap", "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "operation", c.cfg.Operation, "reason", g.Reason, "stream", g.Stream, "invocation", g.Invocation, "offset_bytes", g.Offset)
+		if len(c.index.Gaps) == 64 {
+			slog.Error("execution_evidence_gap_limit", "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "limit", 64)
+		}
 	}
 	if c.err == nil {
 		c.err = errors.New(g.Reason)

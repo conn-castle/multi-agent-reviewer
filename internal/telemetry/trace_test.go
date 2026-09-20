@@ -1,14 +1,58 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx := Local(context.Background(), "prepare", "abcdefghijklmnop")
+	Start(ctx, "decode_request")(nil)
+	ctx, trace, err := With(ctx, &testStore{fail: true}, "bucket", "run/preparation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	Start(ctx, "acquire_github_credentials")(errors.New("PRIVATE_TOKEN"))
+	Start(ctx, "load_execution_input")(nil)
+	if err := trace.Finish(); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unsafe or absent capture failure: %v", err)
+	}
+	got := logs.String()
+	if strings.Contains(got, "PRIVATE_TOKEN") || strings.Contains(got, "secret-bearing") {
+		t.Fatal("unsafe logs")
+	}
+	completed := map[string]Event{}
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record struct {
+			Event Event `json:"event"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "prepare" {
+			t.Fatalf("missing identity: %s", line)
+		}
+		if record.Event.Phase == "completed" {
+			completed[record.Event.Name] = record.Event
+		}
+	}
+	for name, outcome := range map[string]string{"decode_request": "success", "acquire_github_credentials": "failed", "load_execution_input": "success"} {
+		if e, ok := completed[name]; !ok || e.Outcome != outcome || e.DurationMS == nil {
+			t.Fatalf("missing %s evidence: %+v", name, completed)
+		}
+	}
+}
 
 type testStore struct {
 	events []Event
@@ -51,14 +95,5 @@ func TestTraceMeasuresOperationAndDoesNotStoreErrorPayload(t *testing.T) {
 	raw, _ := json.Marshal(s.events)
 	if strings.Contains(string(raw), "secret") {
 		t.Fatal("stored opaque error contents")
-	}
-}
-func TestTraceStorageFailureIsExplicit(t *testing.T) {
-	s := &testStore{fail: true}
-	ctx, tr, _ := With(context.Background(), s, "bucket", "run/stage")
-	Start(ctx, "phase")(nil)
-	err := tr.Finish()
-	if err == nil || strings.Contains(err.Error(), "secret") {
-		t.Fatalf("unsafe or absent capture failure: %v", err)
 	}
 }

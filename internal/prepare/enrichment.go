@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,7 +14,7 @@ import (
 const graphqlPageBudget = 50
 
 func writeReviewThreads(ctx context.Context, hub githubCLI, dest string, observed time.Time, owner, name string, number int) error {
-	query := `query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+	query := `query ReviewThreads($owner:String!, $name:String!, $number:Int!, $cursor:String) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
       reviewThreads(first:100, after:$cursor) {
@@ -50,7 +51,7 @@ func writeReviewThreads(ctx context.Context, hub githubCLI, dest string, observe
 		if cursor != nil {
 			vars["cursor"] = *cursor
 		}
-		data, err := hub.graphql(ctx, query, vars)
+		data, err := hub.graphql(ctx, "ReviewThreads", query, vars)
 		if err != nil {
 			if _, ok := err.(errUnavailable); ok {
 				return writeUnavailable(dest, observed, err.Error())
@@ -68,7 +69,7 @@ func writeReviewThreads(ctx context.Context, hub githubCLI, dest string, observe
 			} `json:"repository"`
 		}
 		if err := json.Unmarshal(data, &parsed); err != nil {
-			return fmt.Errorf("GitHub review threads were not valid JSON")
+			return githubcli.InvalidResponse("POST/GraphQL/ReviewThreads", "graphql", data, "GitHub review threads were not valid JSON")
 		}
 		for _, node := range parsed.Repository.PullRequest.ReviewThreads.Nodes {
 			var thread struct {
@@ -77,7 +78,7 @@ func writeReviewThreads(ctx context.Context, hub githubCLI, dest string, observe
 				} `json:"comments"`
 			}
 			if json.Unmarshal(node, &thread) == nil && thread.Comments.PageInfo.HasNextPage {
-				return fmt.Errorf("GitHub review threads were truncated")
+				return githubcli.InvalidResponse("POST/GraphQL/ReviewThreads", "graphql", data, "GitHub review threads were truncated")
 			}
 			nodes = append(nodes, node)
 		}
@@ -85,8 +86,8 @@ func writeReviewThreads(ctx context.Context, hub githubCLI, dest string, observe
 			return writeCollection(dest, observed, nodes)
 		}
 		next := parsed.Repository.PullRequest.ReviewThreads.PageInfo.EndCursor
-		if next == "" {
-			return fmt.Errorf("GitHub review threads were truncated")
+		if next == "" || page == graphqlPageBudget-1 {
+			return githubcli.InvalidResponse("POST/GraphQL/ReviewThreads", "graphql", data, "GitHub review threads were truncated")
 		}
 		cursor = &next
 	}
@@ -98,7 +99,7 @@ type pageInfo struct {
 	EndCursor   string `json:"endCursor"`
 }
 
-func writeCheckAnnotations(ctx context.Context, hub githubCLI, dest string, observed time.Time, owner, name string, checkRuns []json.RawMessage) error {
+func writeCheckAnnotations(ctx context.Context, hub githubCLI, dest string, observed time.Time, owner, name, head string, checkRuns []json.RawMessage) error {
 	var annotations []json.RawMessage
 	var unavailable []json.RawMessage
 	for _, raw := range checkRuns {
@@ -106,9 +107,10 @@ func writeCheckAnnotations(ctx context.Context, hub githubCLI, dest string, obse
 			ID int64 `json:"id"`
 		}
 		if err := json.Unmarshal(raw, &run); err != nil || run.ID < 1 {
-			return fmt.Errorf("GitHub check annotations were not valid JSON")
+			return githubcli.InvalidResponse("GET/paginate", fmt.Sprintf("repos/%s/%s/commits/%s/check-runs", owner, name, head), raw, "GitHub check run did not contain a valid ID")
 		}
-		annStatus, annBody, annErr := hub.slurp(ctx, fmt.Sprintf("repos/%s/%s/check-runs/%d/annotations?per_page=100", owner, name, run.ID))
+		path := fmt.Sprintf("repos/%s/%s/check-runs/%d/annotations?per_page=100", owner, name, run.ID)
+		annStatus, annBody, annErr := hub.slurp(ctx, path)
 		if annErr != nil {
 			if annStatus == 403 || annStatus == 404 {
 				record, err := json.Marshal(map[string]any{
@@ -127,7 +129,7 @@ func writeCheckAnnotations(ctx context.Context, hub githubCLI, dest string, obse
 		}
 		items, err := collectionItems(annBody)
 		if err != nil {
-			return err
+			return githubcli.InvalidResponse("GET/paginate", path, annBody, "GitHub check annotations were not a valid collection")
 		}
 		annotations = append(annotations, items...)
 	}
@@ -177,7 +179,8 @@ func writeLinkedIssues(ctx context.Context, hub githubCLI, dest string, observed
 			}
 			return fmt.Errorf("GitHub linked issues were unavailable: %w", err)
 		}
-		commentStatus, commentsBody, commentErr := hub.slurp(ctx, fmt.Sprintf("repos/%s/%s/issues/%d/comments?per_page=100", issueOwner, issueName, issueNumber))
+		commentPath := fmt.Sprintf("repos/%s/%s/issues/%d/comments?per_page=100", issueOwner, issueName, issueNumber)
+		commentStatus, commentsBody, commentErr := hub.slurp(ctx, commentPath)
 		comments := json.RawMessage("[]")
 		issueComplete := true
 		if commentErr != nil {
@@ -189,7 +192,7 @@ func writeLinkedIssues(ctx context.Context, hub githubCLI, dest string, observed
 		} else {
 			items, err := collectionItems(commentsBody)
 			if err != nil {
-				return err
+				return githubcli.InvalidResponse("GET/paginate", commentPath, commentsBody, "GitHub issue comments were not a valid collection")
 			}
 			comments = rawArray(items)
 		}
@@ -227,7 +230,7 @@ type issueRef struct {
 }
 
 func closingIssueRefs(ctx context.Context, hub githubCLI, owner, name string, number int) ([]issueRef, error) {
-	query := `query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+	query := `query ClosingIssues($owner:String!, $name:String!, $number:Int!, $cursor:String) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
       closingIssuesReferences(first:100, after:$cursor) {
@@ -244,7 +247,7 @@ func closingIssueRefs(ctx context.Context, hub githubCLI, owner, name string, nu
 		if cursor != nil {
 			vars["cursor"] = *cursor
 		}
-		data, err := hub.graphql(ctx, query, vars)
+		data, err := hub.graphql(ctx, "ClosingIssues", query, vars)
 		if err != nil {
 			return nil, err
 		}
@@ -267,7 +270,7 @@ func closingIssueRefs(ctx context.Context, hub githubCLI, owner, name string, nu
 			} `json:"repository"`
 		}
 		if err := json.Unmarshal(data, &parsed); err != nil {
-			return nil, fmt.Errorf("GitHub linked issues were not valid JSON")
+			return nil, githubcli.InvalidResponse("POST/GraphQL/ClosingIssues", "graphql", data, "GitHub linked issues were not valid JSON")
 		}
 		for _, node := range parsed.Repository.PullRequest.ClosingIssuesReferences.Nodes {
 			if node.Number > 0 && node.Repository.Owner.Login != "" && node.Repository.Name != "" {
@@ -278,8 +281,8 @@ func closingIssueRefs(ctx context.Context, hub githubCLI, owner, name string, nu
 			return refs, nil
 		}
 		next := parsed.Repository.PullRequest.ClosingIssuesReferences.PageInfo.EndCursor
-		if next == "" {
-			return nil, fmt.Errorf("GitHub linked issues were truncated")
+		if next == "" || page == graphqlPageBudget-1 {
+			return nil, githubcli.InvalidResponse("POST/GraphQL/ClosingIssues", "graphql", data, "GitHub linked issues were truncated")
 		}
 		cursor = &next
 	}

@@ -48,6 +48,15 @@ func ReviewerKey(provider, id string) string {
 	return provider
 }
 func (p ProviderAttempt) ReviewerKey() string { return ReviewerKey(p.Provider, p.ReviewerID) }
+
+// UnverifiedInput identifies a v3 failure recorded before the run snapshot was
+// consumed. The canonical path is known, but no digest or size is asserted.
+// Successful reviews and partially populated identities never use this state.
+func (p ProviderAttempt) UnverifiedInput() bool {
+	return p.SchemaVersion == ProviderAttemptSchema && p.Outcome == "failed" && p.RecordedBy == "" &&
+		p.Input.RunManifestPath == "run-manifest.json" &&
+		p.Input.RunManifestSHA256 == "" && p.Input.RunManifestSizeBytes == 0
+}
 func (p NormalizationProviderInput) ReviewerKey() string {
 	return ReviewerKey(p.Provider, p.ReviewerID)
 }

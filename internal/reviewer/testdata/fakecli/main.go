@@ -32,6 +32,12 @@ func main() {
 		behavior = "success"
 	}
 	switch behavior {
+	case "prose":
+		writeBody("## Native review\n\n- [P2] Keep `value` intact — src/main.go:7\n\n  Provider wording, spacing, and Unicode: café.\n")
+		return
+	case "empty":
+		writeBody(" \n\t")
+		return
 	case "print-env":
 		for _, item := range os.Environ() {
 			fmt.Println(item)

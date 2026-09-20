@@ -305,7 +305,12 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 		if decodeErr == nil && m.ReviewerKey() != manifests.ReviewerKey(event.Provider, event.ReviewerID) {
 			return Result{}, failure("provider_manifest_validation", "invalid_existing_manifest", fmt.Errorf("existing completion belongs to another reviewer instance"))
 		}
-		if decodeErr != nil || selectionErr != nil || m.RunID != event.RunID || m.Provider != event.Provider || m.ProviderAttemptID != event.ProviderAttemptID || m.Input.RunManifestPath != "run-manifest.json" || m.Input.RunManifestSHA256 != loaded.SHA256 || m.Input.RunManifestSizeBytes != loaded.Size || m.Model != model || m.Reasoning != reasoning {
+		// Before consuming the snapshot, the host cannot assert its digest or
+		// frozen model selection. Such a failed completion is still canonical.
+		snapshotMatches := m.UnverifiedInput() || (m.Input.RunManifestPath == "run-manifest.json" &&
+			m.Input.RunManifestSHA256 == loaded.SHA256 && m.Input.RunManifestSizeBytes == loaded.Size &&
+			m.Model == model && m.Reasoning == reasoning)
+		if decodeErr != nil || selectionErr != nil || m.RunID != event.RunID || m.Provider != event.Provider || m.ProviderAttemptID != event.ProviderAttemptID || !snapshotMatches {
 			return Result{}, failure("provider_manifest_validation", "invalid_existing_manifest", fmt.Errorf("existing provider completion manifest is invalid"))
 		}
 		if m.RecordedBy == "orchestration" {

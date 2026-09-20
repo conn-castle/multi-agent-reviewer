@@ -26,7 +26,10 @@ type OutputMeta struct {
 	SHA256 string
 }
 
-// InspectedOutput is the trusted-host revalidation of one native body.
+// InspectedOutput is the shared output contract after host validation. Success
+// carries the unchanged native body and its digest; failure carries a safe
+// classification/message and no body. Credential rejection retains only a digest.
+// Body is owned by the caller, which must zero it after use.
 type InspectedOutput struct {
 	Classification     Classification
 	Message            string
@@ -35,7 +38,10 @@ type InspectedOutput struct {
 	CredentialDetected bool
 }
 
-func inspectBytes(provider string, body []byte) InspectedOutput {
+// InspectNativeBytes validates native prose without imposing a findings schema.
+// A successful result borrows body without copying or modifying it. Callers must
+// discard and zero rejected bytes themselves.
+func InspectNativeBytes(provider string, body []byte) InspectedOutput {
 	if len(bytesTrimSpace(body)) == 0 {
 		return InspectedOutput{Classification: InvalidOutput, Message: "native output is empty"}
 	}
@@ -68,7 +74,7 @@ func sha256Hex(body []byte) string {
 // InspectNativeFile opens path without following links and validates one
 // bounded regular file. Callers must zero Body after use.
 func InspectNativeFile(provider, path string) (InspectedOutput, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return InspectedOutput{Classification: InvalidOutput, Message: "native output is missing"}, classified(provider, "output", InvalidOutput, "native output is missing")
@@ -93,7 +99,7 @@ func InspectNativeFile(provider, path string) (InspectedOutput, error) {
 		_ = os.Remove(path)
 		return InspectedOutput{Classification: InvalidOutput, Message: "native output could not be read"}, classified(provider, "output", InvalidOutput, "native output could not be read")
 	}
-	inspected := inspectBytes(provider, body)
+	inspected := InspectNativeBytes(provider, body)
 	if inspected.Classification != Success {
 		zero(body)
 		inspected.Body = nil
@@ -104,7 +110,7 @@ func InspectNativeFile(provider, path string) (InspectedOutput, error) {
 }
 
 func writeAcceptedOutput(provider, path string, body []byte) (OutputMeta, error) {
-	inspected := inspectBytes(provider, body)
+	inspected := InspectNativeBytes(provider, body)
 	if inspected.Classification != Success {
 		if inspected.CredentialDetected {
 			zero(body)

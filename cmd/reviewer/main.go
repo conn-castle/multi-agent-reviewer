@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -410,6 +411,10 @@ type reviewStatus struct {
 }
 
 func runCloudStage(args []string) int {
+	// Keep machine-readable outcome stdout separate from CloudWatch diagnostics.
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	defer slog.SetDefault(previous)
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "cloud-stage command is required")
 		return 2

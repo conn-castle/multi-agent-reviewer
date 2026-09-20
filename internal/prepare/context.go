@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"os"
 	"path/filepath"
 	"sort"
@@ -47,7 +48,7 @@ func writeContext(ctx context.Context, deps Deps, hub githubCLI, req Request, re
 	if err := writeReviewThreads(ctx, hub, filepath.Join(contextDir, "review-threads.json"), observed, req.Owner, req.Name, req.PullNumber); err != nil {
 		return err
 	}
-	if err := writeCheckAnnotations(ctx, hub, filepath.Join(contextDir, "check-annotations.json"), observed, req.Owner, req.Name, checkRuns); err != nil {
+	if err := writeCheckAnnotations(ctx, hub, filepath.Join(contextDir, "check-annotations.json"), observed, req.Owner, req.Name, resolved.HeadCommit, checkRuns); err != nil {
 		return err
 	}
 	if err := writeLinkedIssues(ctx, hub, filepath.Join(contextDir, "linked-issues.json"), observed, req.Owner, req.Name, req.PullNumber, resolved.PullJSON); err != nil {
@@ -200,7 +201,7 @@ func writeCoreCollection(ctx context.Context, hub githubCLI, dest string, observ
 	}
 	items, err := collectionItems(body)
 	if err != nil {
-		return err
+		return githubcli.InvalidResponse("GET/paginate", path, body, "GitHub collection was not a complete JSON document")
 	}
 	return writeCollection(dest, observed, items)
 }
@@ -215,10 +216,10 @@ func writeCountedCollection(ctx context.Context, hub githubCLI, dest string, obs
 	}
 	items, err := collectionItems(body)
 	if err != nil {
-		return err
+		return githubcli.InvalidResponse("GET/paginate", path, body, "GitHub collection was not a complete JSON document")
 	}
 	if len(items) != expected {
-		return fmt.Errorf("GitHub collection for %s was truncated", safeAPIPath(path))
+		return githubcli.InvalidResponse("GET/paginate", path, body, "GitHub collection was truncated")
 	}
 	return writeCollection(dest, observed, items)
 }
@@ -232,9 +233,9 @@ func writeChecks(ctx context.Context, hub githubCLI, dest string, observed time.
 		}
 		return nil, fmt.Errorf("GitHub check runs were unavailable: %w", err)
 	}
-	pages, err := flattenSlurp(body)
+	pages, err := githubcli.FlattenSlurp(body)
 	if err != nil {
-		return nil, err
+		return nil, githubcli.InvalidResponse("GET/paginate", path, body, "GitHub check runs were not a complete JSON document")
 	}
 	var runs []json.RawMessage
 	total := 0
@@ -244,7 +245,7 @@ func writeChecks(ctx context.Context, hub githubCLI, dest string, observed time.
 			CheckRuns  []json.RawMessage `json:"check_runs"`
 		}
 		if err := json.Unmarshal(page, &obj); err != nil {
-			return nil, fmt.Errorf("GitHub check runs were not a complete JSON document")
+			return nil, githubcli.InvalidResponse("GET/paginate", path, body, "GitHub check runs were not a complete JSON document")
 		}
 		if obj.TotalCount > total {
 			total = obj.TotalCount
@@ -252,7 +253,7 @@ func writeChecks(ctx context.Context, hub githubCLI, dest string, observed time.
 		runs = append(runs, obj.CheckRuns...)
 	}
 	if total != len(runs) || len(runs) >= 1000 {
-		return nil, fmt.Errorf("GitHub check runs were truncated")
+		return nil, githubcli.InvalidResponse("GET/paginate", path, body, "GitHub check runs were truncated")
 	}
 	if err := writeCollection(dest, observed, runs); err != nil {
 		return nil, err
@@ -279,7 +280,7 @@ func writeStatuses(ctx context.Context, hub githubCLI, dest string, observed tim
 	}
 	items, err := collectionItems(listBody)
 	if err != nil {
-		return err
+		return githubcli.InvalidResponse("GET/paginate", path, listBody, "GitHub commit statuses were not a complete JSON document")
 	}
 	body := map[string]any{
 		"observed_at": observed.UTC().Format(time.RFC3339),

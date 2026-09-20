@@ -96,16 +96,6 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 	}
 }
 
-func TestFlattenSlurpRejectsConcatenatedPages(t *testing.T) {
-	if _, err := flattenSlurp([]byte(`[{"id":1}][{"id":2}]`)); err == nil {
-		t.Fatal("concatenated page arrays were accepted")
-	}
-	items, err := flattenSlurp([]byte(`[[{"id":1},{"id":2}]]`))
-	if err != nil || len(items) != 2 {
-		t.Fatalf("slurp flatten items=%d err=%v", len(items), err)
-	}
-}
-
 func TestCountedCollectionRejectsTruncation(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "commits.json")
 	hub := githubCLI{run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
@@ -550,7 +540,7 @@ func TestCheckAnnotationsRecordUnavailableRuns(t *testing.T) {
 		return nil, &CommandError{Name: "gh", Stderr: []byte("HTTP 403")}
 	}}
 	path := filepath.Join(dir, "check-annotations.json")
-	if err := writeCheckAnnotations(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", []json.RawMessage{json.RawMessage(`{"id":9}`)}); err != nil {
+	if err := writeCheckAnnotations(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", strings.Repeat("a", 40), []json.RawMessage{json.RawMessage(`{"id":9}`)}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(path)
