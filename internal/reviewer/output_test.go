@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -14,14 +13,9 @@ func TestValidateRequestRejectsInvalidInputs(t *testing.T) {
 	dir := t.TempDir()
 	checkout := filepath.Join(dir, "checkout")
 	head := initGitCheckout(t, checkout)
-	contextPath := filepath.Join(dir, "context.md")
-	if err := os.WriteFile(contextPath, []byte("pr"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	output := filepath.Join(dir, "out.txt")
 	valid := ReviewRequest{
 		CheckoutPath: checkout,
-		ContextPath:  contextPath,
 		BaseCommit:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		HeadCommit:   head,
 		OutputPath:   output,
@@ -117,13 +111,8 @@ func TestValidateRequestRejectsNonSHACommits(t *testing.T) {
 	if err := os.Mkdir(checkout, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	contextPath := filepath.Join(dir, "context.md")
-	if err := os.WriteFile(contextPath, []byte("pr"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	req := ReviewRequest{
 		CheckoutPath: checkout,
-		ContextPath:  contextPath,
 		BaseCommit:   "HEAD",
 		HeadCommit:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		OutputPath:   filepath.Join(dir, "out.txt"),
@@ -158,23 +147,23 @@ func TestWriteOutputDoesNotLeaveUnvalidatedDestination(t *testing.T) {
 
 func errorOf(meta OutputMeta, err error) error { return err }
 
-func TestExtractRequiresExactlyOneJSONDocument(t *testing.T) {
+func TestStreamsRejectConcatenatedJSONDocuments(t *testing.T) {
 	t.Parallel()
 	ok := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"findings"}` + "\n")
-	body, err := extractClaudeResult(ok)
+	body, err := extractClaudeStream(ok)
 	if err != nil || string(body) != "findings" {
 		t.Fatalf("trailing newline body=%q err=%v", body, err)
 	}
 	two := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"one"}{"type":"result","subtype":"success","is_error":false,"result":"two"}`)
-	if Classify(errorExtract(extractClaudeResult(two))) != InvalidOutput {
+	if Classify(errorExtract(extractClaudeStream(two))) != InvalidOutput {
 		t.Fatal("second JSON document must be rejected")
 	}
 	grokOK := []byte(`{"stopReason":"end_turn","text":"ok"}` + "\n\n")
-	if _, err := extractGrokResult(grokOK); err != nil {
+	if _, err := extractGrokStream(grokOK); err != nil {
 		t.Fatal(err)
 	}
 	grokTwo := []byte(`{"stopReason":"end_turn","text":"one"}{"stopReason":"end_turn","text":"two"}`)
-	if Classify(errorExtract(extractGrokResult(grokTwo))) != InvalidOutput {
+	if Classify(errorExtract(extractGrokStream(grokTwo))) != InvalidOutput {
 		t.Fatal("grok second JSON document must be rejected")
 	}
 	for reason, want := range map[string]string{
@@ -184,7 +173,7 @@ func TestExtractRequiresExactlyOneJSONDocument(t *testing.T) {
 		"cancelled":         "cancelled",
 		"future_reason":     "unrecognized incomplete",
 	} {
-		_, err := extractGrokResult([]byte(`{"stopReason":"` + reason + `","text":"partial"}`))
+		_, err := extractGrokStream([]byte(`{"stopReason":"` + reason + `","text":"partial"}`))
 		if Classify(err) != InvalidOutput || !strings.Contains(err.Error(), want) {
 			t.Fatalf("stopReason %q err=%v", reason, err)
 		}
@@ -193,32 +182,19 @@ func TestExtractRequiresExactlyOneJSONDocument(t *testing.T) {
 
 func errorExtract(body []byte, err error) error { return err }
 
-func TestValidateRequestRejectsNonRegularContextAndMismatchedHead(t *testing.T) {
+func TestValidateRequestRejectsMismatchedHead(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	checkout := filepath.Join(dir, "checkout")
 	head := initGitCheckout(t, checkout)
-	fifo := filepath.Join(dir, "context.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	req := ReviewRequest{
 		CheckoutPath: checkout,
-		ContextPath:  fifo,
 		BaseCommit:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		HeadCommit:   head,
 		OutputPath:   filepath.Join(dir, "out.txt"),
 		Model:        "model",
 		Reasoning:    "high",
 	}
-	if Classify(validateRequest(Codex, req)) != InvalidRequest {
-		t.Fatal("non-regular context must be invalid")
-	}
-	contextPath := filepath.Join(dir, "context.md")
-	if err := os.WriteFile(contextPath, []byte("pr"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	req.ContextPath = contextPath
 	req.HeadCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	if Classify(validateRequest(Codex, req)) != InvalidRequest {
 		t.Fatal("mismatched checkout HEAD must be invalid")

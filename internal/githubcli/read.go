@@ -40,18 +40,6 @@ func transientRequestFailure(err error) bool {
 	return errors.As(err, &request) && transientReadFailure(request)
 }
 
-// GraphQLRead is only for trusted, read-only queries. General GraphQL and REST
-// mutations remain single-attempt operations because replay may duplicate writes.
-func (c Client) GraphQLRead(ctx context.Context, payload []byte) ([]byte, error) {
-	var body []byte
-	err := retry.Do(ctx, "github_graphql_read", func() error {
-		var err error
-		body, err = c.GraphQL(ctx, payload)
-		return err
-	}, transientRequestFailure)
-	return body, err
-}
-
 func transientReadFailure(err *RequestError) bool {
 	switch err.Transport {
 	case "timeout", "dns", "connection_reset", "connection_refused":

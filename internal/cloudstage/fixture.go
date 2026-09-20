@@ -33,9 +33,6 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (Outcome, error)
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	workDir := filepath.Join(WorkRoot, "prepare")
-	if err := os.MkdirAll(filepath.Join(workDir, "context"), 0o755); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
 	checkout := filepath.Join(workDir, "git")
 	head, err := initFixtureRepo(ctx, checkout)
 	if err != nil {
@@ -45,9 +42,6 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (Outcome, error)
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	if err := os.WriteFile(filepath.Join(workDir, "diff.patch"), []byte("diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n"), 0o600); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	if err := os.WriteFile(filepath.Join(workDir, "context", "README.md"), []byte("# fixture PR\n"), 0o600); err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	owner, name, err := prepare.ParseRepository(req.Repository)
@@ -140,8 +134,8 @@ func fixtureNormalizedResult(ctx context.Context, host Host, store artifacts.Sto
 }
 
 func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now time.Time) (prepare.Result, error) {
-	artifactsList := make([]prepare.Artifact, 0, 3)
-	for _, rel := range []string{"checkout.tar.gz", "diff.patch", "context/README.md"} {
+	artifactsList := make([]prepare.Artifact, 0, 2)
+	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
 		size, sum, err := artifacts.HashRegularFile(filepath.Join(workDir, filepath.FromSlash(rel)))
 		if err != nil {
 			return prepare.Result{}, err

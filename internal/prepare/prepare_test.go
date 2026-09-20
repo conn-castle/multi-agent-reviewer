@@ -47,7 +47,6 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 		Artifacts: []Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)},
 			{Path: "diff.patch", SizeBytes: 1, SHA256: strings.Repeat("b", 64)},
-			{Path: "context/README.md", SizeBytes: 1, SHA256: strings.Repeat("c", 64)},
 		},
 	}
 	if err := ValidateStandaloneManifest(ok); err != nil {
@@ -67,14 +66,13 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 			m.Artifacts = append(append([]Artifact{}, ok.Artifacts...), ok.Artifacts[0])
 			return m
 		}(),
-		func() Manifest { m := ok; m.Artifacts = m.Artifacts[:2]; return m }(),
+		func() Manifest { m := ok; m.Artifacts = m.Artifacts[:1]; return m }(),
 		func() Manifest { m := ok; m.HeadCommit = "not-a-commit"; return m }(),
 		func() Manifest {
 			m := ok
 			m.Artifacts = []Artifact{
 				{Path: "checkout.tar.gz", SizeBytes: -1, SHA256: strings.Repeat("a", 64)},
 				ok.Artifacts[1],
-				ok.Artifacts[2],
 			}
 			return m
 		}(),
@@ -83,7 +81,6 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 			m.Artifacts = []Artifact{
 				{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("A", 64)},
 				ok.Artifacts[1],
-				ok.Artifacts[2],
 			}
 			return m
 		}(),
@@ -93,65 +90,6 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 		if err := ValidateStandaloneManifest(m); err == nil {
 			t.Fatalf("case %d was accepted", i)
 		}
-	}
-}
-
-func TestCountedCollectionRejectsTruncation(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), "commits.json")
-	hub := githubCLI{run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
-		return []byte(`[[{"sha":"one"}]]`), nil
-	}}
-	err := writeCountedCollection(context.Background(), hub, dest, time.Now().UTC(), "repos/acme/widget/pulls/1/commits?per_page=100", 2)
-	if err == nil || !strings.Contains(err.Error(), "truncated") {
-		t.Fatalf("incomplete commit collection err=%v", err)
-	}
-	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
-		t.Fatal("truncated commit collection was persisted")
-	}
-}
-
-func TestCheckRunsRequestAllAndRejectAPICap(t *testing.T) {
-	runs := make([]map[string]int, 1000)
-	for i := range runs {
-		runs[i] = map[string]int{"id": i + 1}
-	}
-	rawRuns, err := json.Marshal(runs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hub := githubCLI{run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-		path := args[len(args)-1]
-		if !strings.Contains(path, "filter=all") {
-			t.Fatalf("check runs did not request all runs: %s", path)
-		}
-		return []byte(`[{"total_count":1000,"check_runs":` + string(rawRuns) + `}]`), nil
-	}}
-	_, err = writeChecks(context.Background(), hub, filepath.Join(t.TempDir(), "checks.json"), time.Now().UTC(), "acme", "widget", strings.Repeat("a", 40))
-	if err == nil || !strings.Contains(err.Error(), "truncated") {
-		t.Fatalf("capped check runs err=%v", err)
-	}
-}
-
-func TestSanitizeGitHubResourceRemovesControlFieldsButKeepsAuthoredContent(t *testing.T) {
-	raw := []byte(`{
-		"temp_clone_token":"host-secret",
-		"permissions":{"admin":true},
-		"security_and_analysis":{"secret_scanning":{"status":"enabled"}},
-		"custom_properties":{"internal-owner":"team"},
-		"body":"review code that contains temp_clone_token and permissions",
-		"head":{"repo":{"temp_clone_token":"nested-secret","name":"fork"}}
-	}`)
-	got, err := sanitizeGitHubResource(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, forbidden := range []string{"host-secret", "nested-secret", `"permissions":`, `"security_and_analysis":`, `"custom_properties":`} {
-		if bytes.Contains(got, []byte(forbidden)) {
-			t.Fatalf("retained excluded field %q in %s", forbidden, got)
-		}
-	}
-	if !bytes.Contains(got, []byte("review code that contains temp_clone_token and permissions")) {
-		t.Fatalf("removed authored content: %s", got)
 	}
 }
 
@@ -201,6 +139,14 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 	if result.Manifest.Artifacts[0].Path == "run-manifest.json" {
 		t.Fatal("run manifest listed itself")
 	}
+	if _, err := os.Stat(filepath.Join(work, "context", "README.md")); !os.IsNotExist(err) {
+		t.Fatalf("reviewer README must not be generated: %v", err)
+	}
+	for _, art := range result.Manifest.Artifacts {
+		if art.Path == "context/README.md" {
+			t.Fatal("manifest advertises removed reviewer README")
+		}
+	}
 	diff, err := os.ReadFile(filepath.Join(work, "diff.patch"))
 	if err != nil || !strings.Contains(string(diff), "README") {
 		t.Fatalf("diff=%s err=%v", diff, err)
@@ -248,39 +194,6 @@ func TestPrepareFetchesUnadvertisedForkHeadThroughPullRef(t *testing.T) {
 	gotHead, err := gitOutput(result.CheckoutDir, "rev-parse", "HEAD")
 	if err != nil || gotHead != head {
 		t.Fatalf("checkout head=%s err=%v", gotHead, err)
-	}
-}
-
-func TestContextREADMEWarnsOnlyForIncrementalRanges(t *testing.T) {
-	dir := t.TempDir()
-	head := strings.Repeat("b", 40)
-	base := strings.Repeat("a", 40)
-	resolved := &resolvedPR{Owner: "acme", Name: "widget", BaseCommit: base, HeadCommit: head, MergeBase: base}
-	req := Request{
-		Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"},
-		Admission:   &reviewprogress.Admission{},
-		ReviewRange: &ReviewRange{Scope: "full", BaseCommit: base, Reason: "no successful review"},
-	}
-	if err := writeREADME(dir, req, resolved, time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC)); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(filepath.Join(dir, "README.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(body), "Review: full") || strings.Contains(string(body), "Earlier findings are not reassessed") {
-		t.Fatalf("full review context=%s", body)
-	}
-	req.ReviewRange = &ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("c", 40), Reason: "changes since successful provider review"}
-	if err := writeREADME(dir, req, resolved, time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC)); err != nil {
-		t.Fatal(err)
-	}
-	body, err = os.ReadFile(filepath.Join(dir, "README.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(body), "Earlier findings are not reassessed") {
-		t.Fatalf("incremental review context=%s", body)
 	}
 }
 
@@ -367,55 +280,6 @@ func TestPrepareFailsOnSubmoduleAndLFS(t *testing.T) {
 			t.Fatalf("err=%v", err)
 		}
 	})
-}
-
-func TestWriteChangedFilesMarksBinaryRename(t *testing.T) {
-	dir := t.TempDir()
-	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "user.name", "Test"}, {"config", "user.email", "test@example.test"}} {
-		if err := gitAt(dir, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, "old.bin"), []byte{0, 1, 2, 3, 0, 4}, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := gitAt(dir, "add", "old.bin"); err != nil {
-		t.Fatal(err)
-	}
-	if err := gitAt(dir, "commit", "--no-gpg-sign", "-m", "base"); err != nil {
-		t.Fatal(err)
-	}
-	base, err := gitOutput(dir, "rev-parse", "HEAD")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(dir, "old.bin"), filepath.Join(dir, "new.bin")); err != nil {
-		t.Fatal(err)
-	}
-	if err := gitAt(dir, "add", "-A"); err != nil {
-		t.Fatal(err)
-	}
-	if err := gitAt(dir, "commit", "--no-gpg-sign", "-m", "rename"); err != nil {
-		t.Fatal(err)
-	}
-	head, err := gitOutput(dir, "rev-parse", "HEAD")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dest := filepath.Join(t.TempDir(), "changed-files.json")
-	if err := writeChangedFiles(context.Background(), Deps{Run: hostRunner}, dir, &resolvedPR{MergeBase: base, HeadCommit: head}, dest, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	var envelope struct {
-		Items []changedFile `json:"items"`
-	}
-	raw, err := os.ReadFile(dest)
-	if err != nil || json.Unmarshal(raw, &envelope) != nil {
-		t.Fatalf("read changed files: %v", err)
-	}
-	if len(envelope.Items) != 1 || envelope.Items[0].Path != "new.bin" || envelope.Items[0].PreviousPath != "old.bin" || !envelope.Items[0].Binary {
-		t.Fatalf("binary rename=%+v", envelope.Items)
-	}
 }
 
 func TestArchiveDoesNotFollowLinksAndRejectsUnsafeExtract(t *testing.T) {
@@ -534,99 +398,16 @@ func TestRejectGitlinksFailsOnScannerError(t *testing.T) {
 	}
 }
 
-func TestCheckAnnotationsRecordUnavailableRuns(t *testing.T) {
-	dir := t.TempDir()
-	hub := githubCLI{run: func(_ context.Context, _ string, _ []string, _ RunOpts) ([]byte, error) {
-		return nil, &CommandError{Name: "gh", Stderr: []byte("HTTP 403")}
-	}}
-	path := filepath.Join(dir, "check-annotations.json")
-	if err := writeCheckAnnotations(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", strings.Repeat("a", 40), []json.RawMessage{json.RawMessage(`{"id":9}`)}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(raw, []byte(`"complete": false`)) || !bytes.Contains(raw, []byte("unavailable")) {
-		t.Fatalf("incomplete annotations=%s", raw)
-	}
-}
-
-func TestCommitStatusPermissionErrorsIdentifyTheEndpoint(t *testing.T) {
-	for _, suffix := range []string{"/status", "/statuses?per_page=100"} {
-		t.Run(suffix, func(t *testing.T) {
-			hub := githubCLI{run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-				for _, arg := range args {
-					if strings.HasSuffix(arg, suffix) {
-						return nil, &CommandError{Name: "gh", Stderr: []byte("secret-response HTTP 403")}
-					}
-				}
-				return []byte(`{"state":"success","statuses":[]}`), nil
-			}}
-			err := writeStatuses(context.Background(), hub, filepath.Join(t.TempDir(), "statuses.json"), time.Now(), "acme", "widget", strings.Repeat("a", 40))
-			if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "Commit statuses read") || !strings.Contains(err.Error(), strings.Split(suffix, "?")[0]) || strings.Contains(err.Error(), "secret-response") {
-				t.Fatalf("status error = %v", err)
-			}
-		})
-	}
-}
-
-func TestLinkedIssuePermissionFailureIsExplicit(t *testing.T) {
-	dir := t.TempDir()
-	hub := githubCLI{run: func(_ context.Context, _ string, args []string, opts RunOpts) ([]byte, error) {
-		if strings.Contains(strings.Join(args, " "), "graphql") {
-			return []byte(`{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":2,"repository":{"owner":{"login":"acme"},"name":"widget"}}]}}}}}`), nil
-		}
-		return nil, &CommandError{Name: "gh", Stderr: []byte("HTTP 404")}
-	}}
-	path := filepath.Join(dir, "linked-issues.json")
-	if err := writeLinkedIssues(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", 1, []byte(`{"body":""}`)); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(raw, []byte(`"complete": false`)) || !bytes.Contains(raw, []byte(`"available": false`)) {
-		t.Fatalf("linked issues=%s", raw)
-	}
-}
-
-func TestLinkedIssuesDoNotHydrateCrossRepositoryReferences(t *testing.T) {
-	var restPaths []string
-	hub := githubCLI{run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-		if strings.Contains(strings.Join(args, " "), "graphql") {
-			return []byte(`{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`), nil
-		}
-		restPaths = append(restPaths, args[len(args)-1])
-		return nil, fmt.Errorf("unexpected privileged read")
-	}}
-	path := filepath.Join(t.TempDir(), "linked-issues.json")
-	pull := []byte(`{"body":"See https://github.com/private/secret/issues/42"}`)
-	if err := writeLinkedIssues(context.Background(), hub, path, time.Now().UTC(), "acme", "widget", 1, pull); err != nil {
-		t.Fatal(err)
-	}
-	if len(restPaths) != 0 {
-		t.Fatalf("cross-repository reference caused REST reads: %v", restPaths)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(raw, []byte("private/secret")) {
-		t.Fatalf("cross-repository reference was retained: %s", raw)
-	}
-}
-
 func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	work := t.TempDir()
 	if err := os.WriteFile(filepath.Join(work, "diff.patch"), []byte("diff\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(work, "context"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(work, "checkout.tar.gz"), []byte("archive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(work, "context", "README.md"), []byte("hi\n"), 0o600); err != nil {
+	// Unrelated scratch files must not enter the immutable product handoff.
+	if err := os.WriteFile(filepath.Join(work, "unrelated.json"), []byte("not an input"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	req := Request{RunID: "abcdefghijklmnop", PullNumber: 3, ReviewerIDs: []string{"codex", "grok"}}
@@ -700,26 +481,19 @@ func githubStub(t *testing.T, base, head string) Runner {
 		t.Fatal(err)
 	}
 	pull, err := json.Marshal(map[string]any{
-		"number":  1,
-		"commits": 1,
-		"title":   "change",
-		"body":    "fixes #2",
-		"base":    map[string]any{"sha": base, "ref": "main"},
-		"head":    map[string]any{"sha": head, "ref": "feature"},
+		"number": 1,
+
+		"title": "change",
+		"body":  "fixes #2",
+		"base":  map[string]any{"sha": base, "ref": "main"},
+		"head":  map[string]any{"sha": head, "ref": "feature"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptySlurp := []byte(`[[]]`)
-	emptyChecks := []byte(`[{"total_count":0,"check_runs":[]}]`)
-	emptyGQL := []byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`)
 	return func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
 		if name == "git" {
 			return hostRunner(ctx, name, args, opts)
-		}
-		joined := strings.Join(args, " ")
-		if strings.Contains(joined, "graphql") {
-			return emptyGQL, nil
 		}
 		path := args[len(args)-1]
 		path, _, _ = strings.Cut(path, "?")
@@ -728,14 +502,8 @@ func githubStub(t *testing.T, base, head string) Runner {
 			return repo, nil
 		case strings.HasPrefix(path, "repos/acme/widget/pulls/") && strings.Count(path, "/") == 4:
 			return pull, nil
-		case strings.HasPrefix(path, "repos/acme/widget/pulls/") && strings.HasSuffix(path, "/commits"):
-			return []byte(`[[{"sha":"` + head + `"}]]`), nil
-		case strings.Contains(path, "check-runs"):
-			return emptyChecks, nil
-		case strings.Contains(path, "/status") && !strings.Contains(path, "statuses"):
-			return []byte(`{"state":"success","statuses":[],"sha":"` + head + `"}`), nil
 		default:
-			return emptySlurp, nil
+			return nil, fmt.Errorf("unexpected GitHub request: %s", path)
 		}
 	}
 }

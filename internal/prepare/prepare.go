@@ -141,7 +141,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 
 	observed := deps.Now().UTC()
-	hub := githubCLI{run: deps.Run}
+	hub := githubcli.Client{Run: deps.Run}
 	resolved, err := resolvePullRequest(ctx, hub, req.Owner, req.Name, req.PullNumber)
 	if err != nil {
 		return Result{}, err
@@ -165,19 +165,11 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	if err := os.MkdirAll(checkout, 0o755); err != nil {
 		return Result{}, fmt.Errorf("checkout directory could not be created")
 	}
-	if err := materializeCheckout(ctx, deps, hub, req, &resolved, checkout); err != nil {
+	if err := materializeCheckout(ctx, deps, req, &resolved, checkout); err != nil {
 		return Result{}, err
 	}
 	req.ReviewRange, err = reviewRange(ctx, deps, req, resolved, checkout)
 	if err != nil {
-		return Result{}, err
-	}
-
-	contextDir := filepath.Join(req.WorkDir, "context")
-	if err := os.MkdirAll(contextDir, 0o755); err != nil {
-		return Result{}, fmt.Errorf("context directory could not be created")
-	}
-	if err := writeContext(ctx, deps, hub, req, &resolved, checkout, contextDir, observed); err != nil {
 		return Result{}, err
 	}
 

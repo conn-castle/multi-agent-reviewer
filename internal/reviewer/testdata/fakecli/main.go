@@ -32,6 +32,17 @@ func main() {
 		behavior = "success"
 	}
 	switch behavior {
+	case "chatter":
+		writeChatter()
+		writeBody("## Final review\n\nPreserve `\\n` and café.\n")
+		return
+	case "codex-progress-only":
+		writeChatter()
+		return
+	case "grok-progress-only":
+		writeChatter()
+		fmt.Println(`{"type":"end","stopReason":"end_turn"}`)
+		return
 	case "prose":
 		writeBody("## Native review\n\n- [P2] Keep `value` intact — src/main.go:7\n\n  Provider wording, spacing, and Unicode: café.\n")
 		return
@@ -88,6 +99,32 @@ func hasAPIKey() bool {
 	return false
 }
 
+func writeChatter() {
+	args := os.Args[1:]
+	text := "Earlier assistant chatter synthetic-private-token"
+	switch {
+	case contains(args, "exec"):
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"type": "item.completed", "item": map[string]string{"type": "agent_message", "text": text}})
+	case contains(args, "--single"):
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"type": "text", "data": text})
+		fmt.Println(`{"type":"tool_call","name":"read_file"}`)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"type": "text", "data": "Still working"})
+		fmt.Println(`{"type":"tool_call_update","status":"completed"}`)
+	case contains(args, "--safe-mode"):
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"type": "assistant", "message": map[string]string{"content": text}})
+	default:
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"event": "step_update", "step_update": map[string]string{"text": text}})
+	}
+	for _, flag := range []string{"--debug-file", "--log-file"} {
+		if path := flagValue(args, flag); path != "" {
+			if err := os.WriteFile(path, []byte("native diagnostic synthetic-private-token\n"), 0o600); err != nil {
+				panic(err)
+			}
+		}
+	}
+	fmt.Fprintln(os.Stderr, "diagnostic synthetic-private-token")
+}
+
 func writeSuccess() {
 	writeBody("native review")
 }
@@ -106,6 +143,12 @@ func writeBody(body string) {
 		encoded, _ := json.Marshal(map[string]any{"event": "result", "result": map[string]string{"status": "SUCCESS", "response": body}})
 		fmt.Println(string(encoded))
 	case contains(args, "--single"):
+		if os.Getenv("REVIEW_FAKE_BEHAVIOR") == "chatter" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"type": "text", "data": body})
+			fmt.Println(`{"type":"usage","usage":{}}`)
+			fmt.Println(`{"type":"end","stopReason":"end_turn"}`)
+			return
+		}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{
 			"stopReason": "end_turn",
 			"text":       body,

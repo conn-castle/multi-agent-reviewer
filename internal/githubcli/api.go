@@ -62,23 +62,13 @@ func (c Client) Get(ctx context.Context, path string) (int, []byte, error) {
 	return 200, body, nil
 }
 
-// Slurp paginates a GitHub collection into one JSON document.
-func (c Client) Slurp(ctx context.Context, path string) (int, []byte, error) {
-	return c.slurp(ctx, path, nil)
-}
-
 // SlurpPages paginates a collection at 100 items per page.
 func (c Client) SlurpPages(ctx context.Context, path string) (int, []byte, error) {
-	return c.slurp(ctx, path, []string{"--method", "GET", "-F", "per_page=100"})
-}
-
-func (c Client) slurp(ctx context.Context, path string, options []string) (int, []byte, error) {
 	path, err := SafeAPIPath(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	args := append([]string{}, options...)
-	args = append(args, "--include", "--paginate", "--slurp", path)
+	args := []string{"--method", "GET", "-F", "per_page=100", "--include", "--paginate", "--slurp", path}
 	out, err := c.read(ctx, "GET/paginate", path, apiArgs(args...))
 	if err != nil {
 		status := StatusFromError(err, out)
@@ -116,74 +106,6 @@ func (c Client) Post(ctx context.Context, path string, payload []byte) (int, []b
 	}
 	body, _ := responseBody(out)
 	return 201, body, nil
-}
-
-// Delete removes a GitHub REST resource.
-func (c Client) Delete(ctx context.Context, path string) (int, []byte, error) {
-	path, err := SafeAPIPath(path)
-	if err != nil {
-		return 0, nil, err
-	}
-	out, err := c.invoke(ctx, apiArgs("--include", "--method", "DELETE", path), nil)
-	if err != nil {
-		status := StatusFromError(err, out)
-		if status == 0 {
-			status = 1
-		}
-		body, _ := responseBody(out)
-		return status, body, requestFailure("DELETE", path, err, out)
-	}
-	body, _ := responseBody(out)
-	return 204, body, nil
-}
-
-// GraphQL sends a JSON GraphQL document on stdin. HTTP 200 envelopes that
-// contain errors are failures; transport success is not treated as data success.
-func (c Client) GraphQL(ctx context.Context, payload []byte) (result []byte, retErr error) {
-	var document struct {
-		OperationName string `json:"operationName"`
-	}
-	_ = json.Unmarshal(payload, &document)
-	operation := "POST/GraphQL"
-	if name := clipToken(document.OperationName, 64); name != "" {
-		operation += "/" + name
-	}
-	finish := requestTiming(ctx, operation, "graphql")
-	var out []byte
-	defer func() { finish(out, retErr) }()
-	if len(payload) == 0 {
-		return nil, fmt.Errorf("GitHub GraphQL request failed")
-	}
-	out, err := c.invoke(ctx, apiArgs("--include", "graphql", "--input", "-"), payload)
-	body, _ := responseBody(out)
-	if err != nil {
-		failure := requestFailure(operation, "graphql", err, out).(*RequestError)
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && graphqlEnvelopeError(body) != nil {
-			failure.Diagnostic = ParseGraphQLDiagnostic(body)
-			failure.Diagnostic.Status = StatusFromError(err, out)
-		}
-		return body, failure
-	}
-	if gqlErr := graphqlEnvelopeError(body); gqlErr != nil {
-		failure := requestFailure(operation, "graphql", gqlErr, out).(*RequestError)
-		failure.Diagnostic = ParseGraphQLDiagnostic(body)
-		failure.Diagnostic.Status = StatusFromError(gqlErr, out)
-		return body, failure
-	}
-	if len(bytes.TrimSpace(body)) == 0 || !json.Valid(bytes.TrimSpace(body)) {
-		return body, InvalidResponse(operation, "graphql", out, "GitHub GraphQL response was not valid JSON")
-	}
-	return body, nil
-}
-
-func graphqlEnvelopeError(body []byte) error {
-	var env struct {
-		Errors []json.RawMessage `json:"errors"`
-	}
-	if json.Unmarshal(body, &env) != nil || len(env.Errors) == 0 {
-		return nil
-	}
-	return fmt.Errorf("%s", ParseGraphQLDiagnostic(body).Error())
 }
 
 // ViewerLogin returns the authenticated GitHub actor login. GraphQL's viewer
@@ -383,35 +305,6 @@ func ParseDiagnostic(status int, body []byte) Diagnostic {
 			} else if extra != diag.Message {
 				diag.Message = clipRunes(diag.Message+": "+extra, maxDiagnosticRunes)
 			}
-		}
-	}
-	return diag
-}
-
-// ParseGraphQLDiagnostic extracts a bounded GraphQL error message and type.
-func ParseGraphQLDiagnostic(body []byte) Diagnostic {
-	diag := Diagnostic{Message: "GitHub GraphQL request failed"}
-	var env struct {
-		Errors []json.RawMessage `json:"errors"`
-	}
-	if json.Unmarshal(body, &env) != nil || len(env.Errors) == 0 {
-		return diag
-	}
-	var obj struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(env.Errors[0], &obj) == nil {
-		if msg := safeDiagText(obj.Message, maxDiagnosticRunes); msg != "" {
-			diag.Message = msg
-		}
-		diag.Code = clipToken(obj.Type, 64)
-		return diag
-	}
-	var msg string
-	if json.Unmarshal(env.Errors[0], &msg) == nil {
-		if clipped := safeDiagText(msg, maxDiagnosticRunes); clipped != "" {
-			diag.Message = clipped
 		}
 	}
 	return diag

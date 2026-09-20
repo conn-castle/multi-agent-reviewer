@@ -16,12 +16,5 @@ func TestDiagnosticScreensFullCredentialBeforeTruncation(t *testing.T) {
 		if got := ParseDiagnostic(422, body).Message; got != "GitHub request failed" {
 			t.Fatalf("unsafe diagnostic retained: %q", got)
 		}
-		body, err = json.Marshal(map[string]any{"errors": []map[string]string{{"type": "UNPROCESSABLE", "message": message}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := ParseGraphQLDiagnostic(body).Message; got != "GitHub GraphQL request failed" {
-			t.Fatalf("unsafe GraphQL diagnostic retained: %q", got)
-		}
 	}
 }

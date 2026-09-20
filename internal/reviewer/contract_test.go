@@ -37,14 +37,9 @@ func testRequest(t *testing.T) (ReviewRequest, string) {
 	root := t.TempDir()
 	checkout := filepath.Join(root, "checkout")
 	head := initGitCheckout(t, checkout)
-	contextPath := filepath.Join(root, "context.md")
-	if err := os.WriteFile(contextPath, []byte("review this change"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	output := filepath.Join(root, "native-output")
 	return ReviewRequest{
 		CheckoutPath: checkout,
-		ContextPath:  contextPath,
 		BaseCommit:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		HeadCommit:   head,
 		OutputPath:   output,
@@ -147,7 +142,6 @@ func TestReviewContractRejectsMalformedInputBeforeNativeLaunch(t *testing.T) {
 			{"model", func(r *ReviewRequest) { r.Model = "model with spaces" }},
 			{"reasoning", func(r *ReviewRequest) { r.Reasoning = "HIGH" }},
 			{"checkout", func(r *ReviewRequest) { r.CheckoutPath = "relative" }},
-			{"context", func(r *ReviewRequest) { r.ContextPath = "relative" }},
 			{"output", func(r *ReviewRequest) { r.OutputPath = "relative" }},
 			{"commit", func(r *ReviewRequest) { r.BaseCommit = "--option" }},
 			{"head", func(r *ReviewRequest) { r.HeadCommit = strings.Repeat("b", 40) }},
@@ -196,12 +190,13 @@ func TestCodexPromotesLastMessageFromRuntime(t *testing.T) {
 	if strings.Contains(strings.Join(runner.spec.Args, " "), req.OutputPath) {
 		t.Fatal("codex wrote last-message onto the retained output path")
 	}
-	instruction := "developer_instructions=" + tomlQuoted(reviewInstruction(req))
-	if !strings.Contains(strings.Join(runner.spec.Args, " "), "Review the pull-request changes in git diff "+req.BaseCommit+"..."+req.HeadCommit) {
-		t.Fatal("native invocation does not identify the pull-request diff")
+	for _, arg := range runner.spec.Args {
+		if strings.HasPrefix(arg, "developer_instructions=") || arg == "--add-dir" {
+			t.Fatalf("unexpected supplemental Codex instructions: %v", runner.spec.Args)
+		}
 	}
-	if !containsArg(runner.spec.Args, instruction) {
-		t.Fatalf("codex review instruction missing from %v", runner.spec.Args)
+	if runner.spec.Dir != req.CheckoutPath {
+		t.Fatal("Codex must review the pinned checkout")
 	}
 	reviewAt := argIndex(runner.spec.Args, "review")
 	for _, config := range []string{"approval_policy=never", "sandbox_mode=danger-full-access"} {
@@ -308,7 +303,7 @@ func TestAdaptersExtractNativeBodies(t *testing.T) {
 	}
 }
 
-func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
+func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *testing.T) {
 	tests := []struct {
 		provider      string
 		stdout        string
@@ -348,7 +343,7 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 				if prompt != want {
 					t.Fatalf("Claude native review target: got %q, want %q", prompt, want)
 				}
-			} else if !strings.Contains(prompt, req.ContextPath) || !strings.Contains(prompt, req.BaseCommit+"..."+req.HeadCommit) {
+			} else if !strings.Contains(prompt, req.BaseCommit+"..."+req.HeadCommit) {
 				t.Fatalf("%s review prompt=%q", test.provider, prompt)
 			}
 			if got := argValue(runner.spec.Args, "--model"); got != req.Model {
@@ -370,8 +365,9 @@ func TestNativeCommandContractsIncludeReviewContextAndSelections(t *testing.T) {
 				if got := argValue(runner.spec.Args, "--sandbox"); got != "" {
 					t.Fatalf("grok nested sandbox=%q", got)
 				}
-			} else if !containsArg(runner.spec.Args, "--add-dir") {
-				t.Fatalf("%s missing --add-dir in %v", test.provider, runner.spec.Args)
+			}
+			if containsArg(runner.spec.Args, "--add-dir") || strings.Contains(prompt, "context") || strings.Contains(prompt, "README") {
+				t.Fatalf("obsolete reviewer context dependency: %v", runner.spec.Args)
 			}
 			if test.provider != Grok && !containsArg(runner.spec.Args, "--dangerously-skip-permissions") {
 				t.Fatalf("%s must bypass unattended permission prompts", test.provider)
@@ -744,4 +740,112 @@ type injectingRunner struct {
 func (r injectingRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
 	spec.ExtraEnv = append(append([]EnvAssignment{}, spec.ExtraEnv...), r.extra...)
 	return r.inner.Run(ctx, spec)
+}
+
+func TestAdaptersRetainOnlyFinalReviewAndCaptureChatterAsEvidence(t *testing.T) {
+	bin := buildFakeCLI(t)
+	for _, provider := range IDs {
+		t.Run(provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			dir := filepath.Join(root, "evidence")
+			adapter := testAdapter(t, provider, Config{
+				Binary: bin, AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"),
+				Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: provider, Secrets: []string{"synthetic-private-token"}},
+				Runner:   injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "chatter"}}},
+			})
+			if err := adapter.Review(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			body, err := os.ReadFile(req.OutputPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "## Final review\n\nPreserve `\\n` and café.\n"
+			if provider == Codex {
+				want += "\n"
+			}
+			if string(body) != want {
+				t.Fatalf("retained review = %q, want %q", body, want)
+			}
+			index := readEvidenceIndex(t, dir)
+			if !index.Complete {
+				t.Fatal("incomplete execution evidence")
+			}
+			var stdout, stderr strings.Builder
+			for _, chunk := range index.Chunks {
+				raw, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(raw), "synthetic-private-token") {
+					t.Fatal("evidence leaked secret")
+				}
+				if chunk.Stream == "stdout" {
+					stdout.Write(raw)
+				}
+				if chunk.Stream == "stderr" {
+					stderr.Write(raw)
+				}
+			}
+			if !strings.Contains(stdout.String(), "Earlier assistant chatter") || !strings.Contains(stderr.String(), "diagnostic") {
+				t.Fatal("lost execution evidence")
+			}
+		})
+	}
+}
+
+func TestAdaptersRejectProgressWithoutFinalResponse(t *testing.T) {
+	bin := buildFakeCLI(t)
+	for _, provider := range []string{Codex, Grok} {
+		t.Run(provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, provider, Config{
+				Binary: bin, AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"),
+				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: provider + "-progress-only"}}},
+			})
+			if err := adapter.Review(context.Background(), req); Classify(err) != InvalidOutput {
+				t.Fatalf("expected invalid output, got %v", err)
+			}
+			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+				t.Fatal("progress retained as review")
+			}
+		})
+	}
+}
+
+func TestGrokTerminalReviewSelection(t *testing.T) {
+	const chunks = "{\"type\":\"text\",\"data\":\"final review\"}\n"
+	for _, tc := range []struct{ name, stream, want string }{
+		{"absent terminal text", chunks + `{"stopReason":"end_turn"}`, "final review"},
+		{"empty terminal text", chunks + `{"stopReason":"end_turn","text":""}`, ""},
+		{"null terminal text", chunks + `{"stopReason":"end_turn","text":null}`, ""},
+		{"numeric terminal text", chunks + `{"stopReason":"end_turn","text":42}`, ""},
+		{"object terminal text", chunks + `{"stopReason":"end_turn","text":{}}`, ""},
+		{"whitespace terminal text", chunks + `{"stopReason":"end_turn","text":" \n\t"}`, ""},
+		{"explicit terminal text", "{\"type\":\"text\",\"data\":\"earlier chatter\"}\n{\"stopReason\":\"end_turn\",\"text\":\"final review\"}\n", "final review"},
+		{"text after terminal", "{\"stopReason\":\"end_turn\"}\n{\"type\":\"text\",\"data\":\"late chatter\"}\n", ""},
+		{"duplicate terminal", "{\"stopReason\":\"end_turn\",\"text\":\"first\"}\n{\"stopReason\":\"end_turn\",\"text\":\"second\"}\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, Grok, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: &captureRunner{stdout: []byte(tc.stream)}})
+			err := adapter.Review(context.Background(), req)
+			if tc.want == "" {
+				if Classify(err) != InvalidOutput {
+					t.Fatalf("expected invalid output, got %v", err)
+				}
+				if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+					t.Fatal("invalid review retained")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := os.ReadFile(req.OutputPath)
+			if err != nil || string(body) != tc.want {
+				t.Fatalf("review = %q, error = %v", body, err)
+			}
+		})
+	}
 }

@@ -70,13 +70,13 @@ func TestMintScopesAndSignsInstallationToken(t *testing.T) {
 					t.Errorf("read request body: %v", err)
 					return
 				}
-				if !strings.Contains(string(body), `"contents":"read"`) || !strings.Contains(string(body), `"pull_requests":"read"`) || !strings.Contains(string(body), `"issues":"read"`) || !strings.Contains(string(body), `"checks":"read"`) || !strings.Contains(string(body), `"statuses":"read"`) || strings.Contains(string(body), `"write"`) {
+				if !strings.Contains(string(body), `"contents":"read"`) || !strings.Contains(string(body), `"pull_requests":"read"`) || strings.Contains(string(body), `"issues"`) || strings.Contains(string(body), `"checks"`) || strings.Contains(string(body), `"statuses"`) || strings.Contains(string(body), `"write"`) {
 					t.Errorf("request scope = %s", body)
 					return
 				}
 				w.Header().Set("content-type", "application/json")
 				w.WriteHeader(http.StatusCreated)
-				w.Write([]byte(`{"token":"token-value","expires_at":"2026-08-23T20:30:00Z","repository_selection":"selected","repositories":[{"full_name":"Conn-Castle/Repo"}],"permissions":{"contents":"read","metadata":"read","pull_requests":"read","issues":"read","checks":"read","statuses":"read"}}`))
+				w.Write([]byte(`{"token":"token-value","expires_at":"2026-08-23T20:30:00Z","repository_selection":"selected","repositories":[{"full_name":"Conn-Castle/Repo"}],"permissions":{"contents":"read","metadata":"read","pull_requests":"read"}}`))
 			}))
 			defer server.Close()
 			client := Client{Config: Config{Owner: "conn-castle", AppID: 12345, InstallationID: 67890}, APIURL: server.URL, Now: func() time.Time { return now }}
@@ -141,7 +141,7 @@ func TestMintAllowsTheBoundedRoundTripExpiryTolerance(t *testing.T) {
 	now := time.Date(2026, 8, 23, 20, 0, 0, 900_000_000, time.UTC)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		w.Write([]byte(`{"token":"token-value","expires_at":"2026-08-23T21:00:00Z","repository_selection":"selected","repositories":[{"full_name":"conn-castle/repo"}],"permissions":{"contents":"read","pull_requests":"read","issues":"read","checks":"read","statuses":"read"}}`))
+		w.Write([]byte(`{"token":"token-value","expires_at":"2026-08-23T21:00:00Z","repository_selection":"selected","repositories":[{"full_name":"conn-castle/repo"}],"permissions":{"contents":"read","pull_requests":"read"}}`))
 	}))
 	defer server.Close()
 	client := Client{Config: Config{Owner: "conn-castle", AppID: 1, InstallationID: 2}, APIURL: server.URL, Now: func() time.Time { return now }}
@@ -153,10 +153,10 @@ func TestMintAllowsTheBoundedRoundTripExpiryTolerance(t *testing.T) {
 func TestMintRejectsMissingOrExcessivePreparationPermissions(t *testing.T) {
 	now := time.Date(2026, 8, 23, 20, 0, 0, 0, time.UTC)
 	key := testKey(t, false)
-	for _, permission := range []string{"contents", "pull_requests", "issues", "checks", "statuses"} {
+	for _, permission := range []string{"contents", "pull_requests"} {
 		for _, access := range []string{"", "write"} {
 			t.Run(permission+"/"+access, func(t *testing.T) {
-				permissions := map[string]string{"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "statuses": "read"}
+				permissions := map[string]string{"contents": "read", "pull_requests": "read"}
 				if access == "" {
 					delete(permissions, permission)
 				} else {
@@ -211,7 +211,7 @@ func TestMintAcceptsDotGithubRepository(t *testing.T) {
 		}
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		w.Write([]byte(`{"token":"token-value","expires_at":"2026-08-23T20:30:00Z","repository_selection":"selected","repositories":[{"full_name":"conn-castle/.github"}],"permissions":{"contents":"read","metadata":"read","pull_requests":"read","issues":"read","checks":"read","statuses":"read"}}`))
+		w.Write([]byte(`{"token":"token-value","expires_at":"2026-08-23T20:30:00Z","repository_selection":"selected","repositories":[{"full_name":"conn-castle/.github"}],"permissions":{"contents":"read","metadata":"read","pull_requests":"read"}}`))
 	}))
 	defer server.Close()
 	client := Client{Config: Config{Owner: "conn-castle", AppID: 12345, InstallationID: 67890}, APIURL: server.URL, Now: func() time.Time { return now }}

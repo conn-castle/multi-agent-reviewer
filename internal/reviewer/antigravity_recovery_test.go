@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -356,7 +355,7 @@ func TestAntigravityContinuationMustSucceedInOriginalConversation(t *testing.T) 
 }
 
 func TestAntigravityRecoveryDeadlineCancellationAndMutation(t *testing.T) {
-	for _, name := range []string{"insufficient deadline", "cancel during wait", "checkout mutation", "context mutation"} {
+	for _, name := range []string{"insufficient deadline", "cancel during wait", "checkout mutation"} {
 		t.Run(name, func(t *testing.T) {
 			process := successfulRecoveryProcess()
 			adapter, req, dir, _ := recoveryAdapter(t, process)
@@ -375,12 +374,6 @@ func TestAntigravityRecoveryDeadlineCancellationAndMutation(t *testing.T) {
 			case "checkout mutation":
 				process.after = func(int) {
 					if err := os.WriteFile(filepath.Join(req.CheckoutPath, "README"), []byte("mutated\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
-				}
-			case "context mutation":
-				process.after = func(int) {
-					if err := os.WriteFile(req.ContextPath, []byte("different context"), 0644); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -497,36 +490,5 @@ func TestAntigravityContinuationLaunchFailureKeepsOriginalNativeTiming(t *testin
 	}
 	if len(index.Invocations) < 1 || index.Invocations[0].Finished == nil || !index.NativeFinished.Equal(*index.Invocations[0].Finished) {
 		t.Fatalf("aggregate exit is not invocation 1: %+v", index)
-	}
-}
-
-func TestAntigravityContinuationDoesNotStartAfterNonRegularContextRecheck(t *testing.T) {
-	process := successfulRecoveryProcess()
-	adapter, req, _, _ := recoveryAdapter(t, process)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	process.after = func(int) {
-		if err := os.Remove(req.ContextPath); err != nil {
-			t.Fatal(err)
-		}
-		if err := syscall.Mkfifo(req.ContextPath, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Cleanup(func() {
-		f, err := os.OpenFile(req.ContextPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-		if err == nil {
-			_ = f.Close()
-		}
-	})
-	done := make(chan error, 1)
-	go func() { done <- adapter.Review(ctx, req) }()
-	select {
-	case err := <-done:
-		if Classify(err) != InvalidOutput || len(process.specs) != 1 {
-			t.Fatalf("calls=%d class=%s err=%v", len(process.specs), Classify(err), err)
-		}
-	case <-time.After(8 * time.Second):
-		t.Fatal("context reread blocked on FIFO")
 	}
 }

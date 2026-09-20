@@ -210,7 +210,7 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 }
 func (h *harness) prepared() {
 	arts := []prepare.Artifact{}
-	for _, p := range []string{"checkout.tar.gz", "diff.patch", "context/README.md"} {
+	for _, p := range []string{"checkout.tar.gz", "diff.patch"} {
 		arts = append(arts, prepare.Artifact{Path: p, SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
 	}
 	h.put("run-manifest.json", prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 7, BaseCommit: strings.Repeat("c", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("c", 40), SelectedReviewers: []string{"codex", "claude"}, PreparedAt: "2026-09-07T00:00:00Z", Artifacts: arts})

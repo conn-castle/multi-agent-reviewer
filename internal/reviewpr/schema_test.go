@@ -36,7 +36,6 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		PreparedAt:        time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC).Format(time.RFC3339),
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 12, SHA256: strings.Repeat("c", 64)},
-			{Path: "context/README.md", SizeBytes: 8, SHA256: strings.Repeat("d", 64)},
 			{Path: "diff.patch", SizeBytes: 4, SHA256: strings.Repeat("e", 64)},
 		},
 	})

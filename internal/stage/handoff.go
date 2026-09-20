@@ -47,7 +47,6 @@ func UploadRun(ctx context.Context, store artifacts.Store, bucket string, result
 // LoadedRun is a verified run manifest plus its derived object identity.
 type LoadedRun struct {
 	Manifest ManifestView
-	Raw      []byte
 	Size     int64
 	SHA256   string
 }
@@ -77,28 +76,25 @@ func LoadRunManifest(ctx context.Context, store artifacts.Store, bucket, runID s
 	if manifest.RunID != runID {
 		return LoadedRun{}, fmt.Errorf("run manifest identity is invalid")
 	}
-	return LoadedRun{Manifest: manifest, Raw: raw, Size: size, SHA256: sum}, nil
+	return LoadedRun{Manifest: manifest, Size: size, SHA256: sum}, nil
 }
 
-// ConsumePrepared downloads and verifies run input against a trusted local prepare result.
-func ConsumePrepared(ctx context.Context, store artifacts.Store, bucket, dest string, prepared prepare.Result) (prepare.Manifest, []byte, error) {
+// ConsumePrepared verifies the manifest and downloads only the reviewer checkout archive.
+func ConsumePrepared(ctx context.Context, store artifacts.Store, bucket, dest string, prepared prepare.Result) error {
 	loaded, err := LoadRunManifest(ctx, store, bucket, prepared.Manifest.RunID)
 	if err != nil {
-		return prepare.Manifest{}, nil, err
+		return err
 	}
 	if loaded.Size != prepared.ManifestSize || loaded.SHA256 != prepared.ManifestSHA256 {
-		return prepare.Manifest{}, nil, fmt.Errorf("run manifest failed checksum or size verification")
+		return fmt.Errorf("run manifest failed checksum or size verification")
 	}
 	if err := prepare.MatchConsumedManifest(loaded.Manifest, prepared); err != nil {
-		return prepare.Manifest{}, nil, err
+		return err
 	}
-	if err := materializeRun(ctx, store, bucket, dest, loaded); err != nil {
-		return prepare.Manifest{}, nil, err
-	}
-	return loaded.Manifest, loaded.Raw, nil
+	return materializeRun(ctx, store, bucket, dest, loaded)
 }
 
-// ConsumeRun downloads and verifies run input using only the immutable manifest.
+// ConsumeRun verifies the manifest and downloads only the reviewer checkout archive.
 func ConsumeRun(ctx context.Context, store artifacts.Store, bucket, dest, runID string) (LoadedRun, error) {
 	loaded, err := LoadRunManifest(ctx, store, bucket, runID)
 	if err != nil {
@@ -120,18 +116,15 @@ func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest str
 			_ = os.RemoveAll(dest)
 		}
 	}()
-	if err := os.WriteFile(filepath.Join(dest, "run-manifest.json"), loaded.Raw, 0o600); err != nil {
-		return fmt.Errorf("run manifest could not be written")
-	}
 	for _, art := range loaded.Manifest.Artifacts {
+		if art.Path != "checkout.tar.gz" {
+			continue
+		}
 		artKey, err := artifacts.RunKey(loaded.Manifest.RunID, art.Path)
 		if err != nil {
 			return err
 		}
 		path := filepath.Join(dest, filepath.FromSlash(art.Path))
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return fmt.Errorf("provider input directory could not be created")
-		}
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 		if err != nil {
 			return fmt.Errorf("provider input %s could not be created", art.Path)

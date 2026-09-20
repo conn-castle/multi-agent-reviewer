@@ -19,18 +19,12 @@ func TestPrepareRetainsGitHubFailure(t *testing.T) {
 	for _, endpoint := range []string{
 		"repos/acme/widget",
 		"repos/acme/widget/pulls/1",
-		"repos/acme/widget/pulls/1/commits?per_page=100",
-		"repos/acme/widget/pulls/1/reviews?per_page=100",
-		"repos/acme/widget/commits/" + head + "/check-runs?filter=all&per_page=100",
-		"repos/acme/widget/commits/" + head + "/status",
-		"repos/acme/widget/commits/" + head + "/statuses?per_page=100",
-		"graphql",
 	} {
 		for _, status := range []int{401, 422} {
 			t.Run(fmt.Sprintf("%s/%d", endpoint, status), func(t *testing.T) {
 				stub := githubStub(t, base, head)
 				run := func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
-					if name == "gh" && (args[len(args)-1] == endpoint || endpoint == "graphql" && strings.Contains(strings.Join(args, " "), "graphql")) {
+					if name == "gh" && args[len(args)-1] == endpoint {
 						return []byte(fmt.Sprintf("HTTP/2.0 %d Error\r\nX-Github-Request-Id: request-42\r\n\r\n{\"message\":\"test failure\",\"unlisted_field\":\"PRIVATE_RESPONSE\"}", status)), &CommandError{Name: "gh", ExitCode: 1, Stderr: []byte("PRIVATE_STDERR")}
 					}
 					return stub(ctx, name, args, opts)
@@ -52,14 +46,14 @@ func TestPrepareRetainsGitHubFailure(t *testing.T) {
 	}
 }
 
-func TestPrepareDoesNotFetchMergePolicy(t *testing.T) {
+func TestPrepareFetchesOnlyIdentityAndProducesRequiredArtifacts(t *testing.T) {
 	origin, base, head := localRepo(t)
 	stub := githubStub(t, base, head)
 	run := func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
 		if name == "gh" {
 			path := args[len(args)-1]
-			if strings.Contains(path, "/protection") || strings.Contains(path, "/rulesets") {
-				t.Fatalf("unnecessary merge-policy request: %s", path)
+			if path != "repos/acme/widget" && path != "repos/acme/widget/pulls/1" {
+				t.Fatalf("unnecessary GitHub request: %s", path)
 			}
 		}
 		return stub(ctx, name, args, opts)
@@ -69,22 +63,21 @@ func TestPrepareDoesNotFetchMergePolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(work, "context", "merge-requirements.json")); !os.IsNotExist(err) {
-		t.Fatal("preparation retained merge-policy context")
+	if _, err := os.Stat(filepath.Join(work, "context")); !os.IsNotExist(err) {
+		t.Fatal("preparation created unused context")
 	}
-	readme, err := os.ReadFile(filepath.Join(work, "context", "README.md"))
-	if err != nil || strings.Contains(string(readme), "merge-requirements") || strings.Contains(string(result.ManifestBytes), "merge-requirements") {
-		t.Fatal("reviewer handoff still advertises merge-policy context", err)
+	if len(result.Manifest.Artifacts) != 2 || result.Manifest.Artifacts[0].Path != "checkout.tar.gz" || result.Manifest.Artifacts[1].Path != "diff.patch" {
+		t.Fatalf("unexpected prepared artifacts: %+v", result.Manifest.Artifacts)
 	}
 }
 
 func TestPrepareRetainsMalformedResponseIdentity(t *testing.T) {
 	origin, base, head := localRepo(t)
-	for _, endpoint := range []string{"repos/acme/widget", "repos/acme/widget/pulls/1", "repos/acme/widget/pulls/1/commits?per_page=100", "graphql"} {
+	for _, endpoint := range []string{"repos/acme/widget", "repos/acme/widget/pulls/1"} {
 		t.Run(endpoint, func(t *testing.T) {
 			stub := githubStub(t, base, head)
 			run := func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
-				if name == "gh" && (args[len(args)-1] == endpoint || endpoint == "graphql" && strings.Contains(strings.Join(args, " "), "graphql")) {
+				if name == "gh" && args[len(args)-1] == endpoint {
 					// Syntactically valid JSON with the wrong resource shape exercises
 					// preparation's validation, not only the HTTP client's JSON check.
 					return []byte(`"PRIVATE_RESPONSE"`), nil

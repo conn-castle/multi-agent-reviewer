@@ -73,52 +73,42 @@ func extractGrokStream(stdout []byte) ([]byte, error) {
 	if len(bytes.TrimSpace(stdout)) == 0 {
 		return nil, classified(Grok, "extract", InvalidOutput, "native output is empty; consult execution evidence")
 	}
-	var final []byte
+	var final map[string]any
 	var text strings.Builder
 	for _, line := range bytes.Split(stdout, []byte("\n")) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		var event map[string]json.RawMessage
+		var event map[string]any
 		if json.Unmarshal(line, &event) != nil {
 			return nil, classified(Grok, "extract", InvalidOutput, "invalid native stream event")
 		}
-		if len(event["stopReason"]) > 0 {
+		_, terminal := event["stopReason"]
+		if final != nil && !terminal {
+			return nil, classified(Grok, "extract", InvalidOutput, "native stream event after terminal result")
+		}
+		if terminal {
 			if final != nil {
 				return nil, classified(Grok, "extract", InvalidOutput, "multiple native terminal events")
 			}
-			final = line
+			final = event
 		}
-		if jsonRawString(event["type"]) == "text" {
-			text.WriteString(jsonRawString(event["data"]))
+		switch jsonString(event["type"]) {
+		case "tool_call", "tool_call_update":
+			// Text before tool activity is an intermediate assistant response.
+			// Streaming end events may omit text; retain only the final response.
+			text.Reset()
+		case "text":
+			text.WriteString(jsonString(event["data"]))
 		}
 	}
 	if final == nil {
 		return nil, classified(Grok, "extract", InvalidOutput, "native terminal event missing; consult execution evidence")
 	}
-	var payload map[string]any
-	if json.Unmarshal(final, &payload) != nil {
-		return nil, classified(Grok, "extract", InvalidOutput, "invalid native terminal event")
-	}
-	if jsonString(payload["text"]) == "" {
-		payload["text"] = text.String()
-	}
-	raw, _ := json.Marshal(payload)
-	return extractGrokResult(raw)
-}
-
-func extractGrokResult(stdout []byte) ([]byte, error) {
-	if len(bytesTrimSpace(stdout)) == 0 {
-		return nil, classified(Grok, "extract", InvalidOutput, "native output is empty")
-	}
-	var payload map[string]any
-	if err := decodeExactlyOneJSON(Grok, "extract", stdout, &payload); err != nil {
-		return nil, err
-	}
-	if jsonString(payload["type"]) == "error" {
+	if jsonString(final["type"]) == "error" {
 		return nil, classified(Grok, "extract", InvalidOutput, "review envelope is an error result")
 	}
-	switch jsonString(payload["stopReason"]) {
+	switch jsonString(final["stopReason"]) {
 	case "end_turn":
 	case "":
 		return nil, classified(Grok, "extract", InvalidOutput, "review envelope is missing stopReason")
@@ -133,9 +123,12 @@ func extractGrokResult(stdout []byte) ([]byte, error) {
 	default:
 		return nil, classified(Grok, "extract", InvalidOutput, "review envelope has an unrecognized incomplete stopReason")
 	}
-	text := jsonString(payload["text"])
-	if strings.TrimSpace(text) == "" {
+	body := text.String()
+	if value, present := final["text"]; present {
+		body = jsonString(value)
+	}
+	if strings.TrimSpace(body) == "" {
 		return nil, classified(Grok, "extract", InvalidOutput, "review envelope text is empty")
 	}
-	return []byte(text), nil
+	return []byte(body), nil
 }

@@ -162,10 +162,6 @@ func nativeContractRequest(t *testing.T, provider string) (reviewer.ReviewReques
 	base := git("rev-parse", "HEAD")
 	git("commit", "--allow-empty", "--no-gpg-sign", "-m", "head")
 	head := git("rev-parse", "HEAD")
-	contextPath := filepath.Join(root, "context.md")
-	if err := os.WriteFile(contextPath, []byte("Review this change."), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	credentialName, credential := "auth.json", `{"auth_mode":"test"}`
 	switch provider {
 	case reviewer.Claude:
@@ -176,7 +172,7 @@ func nativeContractRequest(t *testing.T, provider string) (reviewer.ReviewReques
 	if err := os.WriteFile(filepath.Join(auth, credentialName), []byte(credential), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return reviewer.ReviewRequest{CheckoutPath: checkout, ContextPath: contextPath, BaseCommit: base, HeadCommit: head, OutputPath: filepath.Join(root, "native-output"), Model: "test-model", Reasoning: "high"}, reviewer.Config{AuthSource: auth, Runtime: filepath.Join(root, "runtime")}
+	return reviewer.ReviewRequest{CheckoutPath: checkout, BaseCommit: base, HeadCommit: head, OutputPath: filepath.Join(root, "native-output"), Model: "test-model", Reasoning: "high"}, reviewer.Config{AuthSource: auth, Runtime: filepath.Join(root, "runtime")}
 }
 
 func TestCommitProviderDerivesOutputFromCurrentBytesAndFailure(t *testing.T) {

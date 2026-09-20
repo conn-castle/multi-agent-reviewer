@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,12 +31,6 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 	if err := validateRequest(provider, req); err != nil {
 		return err
 	}
-	contextBody, err := readRegularContext(req.ContextPath)
-	if err != nil {
-		return classified(provider, "request", InvalidRequest, "review context could not be read")
-	}
-	contextHash := sha256Hex(contextBody)
-	zero(contextBody)
 	binary, err := r.resolvedBinary(provider, "agy", "/opt/providers/antigravity/agy")
 	if err != nil {
 		return err
@@ -79,13 +72,10 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		"--output-format", "stream-json",
 		"--disable-slash-commands",
 		"--dangerously-skip-permissions",
-	}
-	args = append(args, addDirArgs(req.ContextPath)...)
-	args = append(args,
 		"--model", req.Model,
 		"--effort", req.Reasoning,
 		"--print-timeout", formatPrintTimeout(printTimeoutFor(ctx)),
-	)
+	}
 	spec := ProcessSpec{
 		Path: binary,
 		Args: args,
@@ -156,7 +146,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 			session == "" || status != "ERROR" || nativeError != antigravityStreamInterrupted {
 			return inv.finish(err)
 		}
-		if err := waitAntigravityContinuation(ctx, req, contextHash); err != nil {
+		if err := waitAntigravityContinuation(ctx, req); err != nil {
 			return inv.finish(err)
 		}
 		conversation = session
@@ -182,7 +172,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 
 const antigravityStreamInterrupted = "The stream was interrupted. Please continue the task you were working on."
 
-func waitAntigravityContinuation(ctx context.Context, req ReviewRequest, contextHash string) error {
+func waitAntigravityContinuation(ctx context.Context, req ReviewRequest) error {
 	// Reserve the same two-second termination margin used by --print-timeout,
 	// at least one second of native execution, and a one-second bounded wait.
 	deadline, ok := ctx.Deadline()
@@ -201,12 +191,6 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest, context
 			return classifyRunError(Antigravity, "continue", ctx.Err())
 		}
 		return classified(Antigravity, "continue", InvalidOutput, "stream interrupted; reviewed checkout changed before continuation")
-	}
-	contextBody, err := readRegularContext(req.ContextPath)
-	unchanged := err == nil && sha256Hex(contextBody) == contextHash
-	zero(contextBody)
-	if !unchanged {
-		return classified(Antigravity, "continue", InvalidOutput, "stream interrupted; review context changed before continuation")
 	}
 	if time.Until(deadline) < 3*time.Second {
 		return classified(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation")
@@ -310,24 +294,6 @@ func antigravityObject(raw []byte) (map[string]json.RawMessage, bool) {
 		result[key] = value
 	}
 	return result, true
-}
-
-// readRegularContext opens path without blocking on a FIFO or other non-file
-// and reads only after the descriptor is a regular file.
-func readRegularContext(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("review context is not a regular file")
-	}
-	return io.ReadAll(f)
 }
 
 func printTimeoutFor(ctx context.Context) time.Duration {

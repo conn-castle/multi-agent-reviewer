@@ -3,9 +3,7 @@ package prepare
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
-	"sort"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -16,7 +14,6 @@ import (
 var requiredInputObjects = []string{
 	"checkout.tar.gz",
 	"diff.patch",
-	"context/README.md",
 }
 
 // RunManifestSchema is the current run-manifest schema version.
@@ -54,25 +51,14 @@ type Manifest struct {
 }
 
 func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDir string) (Manifest, []byte, error) {
-	names, err := listInputFiles(workDir)
-	if err != nil {
-		return Manifest{}, nil, err
-	}
-	artifactsList := make([]Artifact, 0, len(names))
-	for _, rel := range names {
-		if rel == "run-manifest.json" {
-			continue
-		}
-		if err := artifacts.ValidRelativePath(rel); err != nil {
-			return Manifest{}, nil, err
-		}
+	artifactsList := make([]Artifact, 0, len(requiredInputObjects))
+	for _, rel := range requiredInputObjects {
 		size, sum, err := artifacts.HashRegularFile(filepath.Join(workDir, filepath.FromSlash(rel)))
 		if err != nil {
 			return Manifest{}, nil, fmt.Errorf("prepared input could not be hashed")
 		}
 		artifactsList = append(artifactsList, Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
-	sort.Slice(artifactsList, func(i, j int) bool { return artifactsList[i].Path < artifactsList[j].Path })
 	manifest := Manifest{
 		SelectedReviewers: append([]string(nil), req.ReviewerIDs...),
 		Admission:         req.Admission,
@@ -99,37 +85,6 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	return manifest, raw, nil
 }
 
-func listInputFiles(workDir string) ([]string, error) {
-	var names []string
-	err := filepath.Walk(workDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() {
-			if info.Name() == "checkout" && filepath.Dir(path) == workDir {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, err := filepath.Rel(workDir, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("prepared input %s is not a regular file", rel)
-		}
-		names = append(names, rel)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("prepared input could not be listed")
-	}
-	sort.Strings(names)
-	return names, nil
-}
-
-// ValidateStandaloneManifest checks schema, identity, required objects, and unique paths.
 func ValidateStandaloneManifest(got Manifest) error {
 	if err := validateReviewRange(got); err != nil {
 		return err

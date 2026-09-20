@@ -1246,8 +1246,8 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         expect(puts).not.toContain("normalization/");
         expect(reads).toContain("run-manifest.json");
         expect(reads).toContain("checkout.tar.gz");
-        expect(reads).toContain("diff.patch");
-        expect(reads).toContain("context/");
+        expect(reads).not.toContain("diff.patch");
+        expect(reads).not.toContain("context/");
         expect(reads).not.toContain("providers/");
         expect(reads).not.toContain("normalization/");
       }
@@ -1263,7 +1263,10 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     }
     if (id.startsWith("FixtureReviewTask")) {
       expect(puts).toContain("providers/*/review/");
+      expect(reads).toContain("run-manifest.json");
       expect(reads).toContain("checkout.tar.gz");
+      expect(reads).not.toContain("diff.patch");
+      expect(reads).not.toContain("context/");
       expect(reads).not.toContain("providers/");
       expect(secretNames).toEqual([]);
     }

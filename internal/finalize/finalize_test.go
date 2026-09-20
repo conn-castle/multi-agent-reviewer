@@ -691,7 +691,6 @@ func newFixture(t *testing.T) *fixture {
 		PreparedAt:        "2026-09-04T04:00:00Z",
 		Artifacts: []prepare.Artifact{
 			hashArt("checkout.tar.gz", []byte("checkout")),
-			hashArt("context/README.md", []byte("readme\n")),
 			hashArt("diff.patch", fx.diff),
 		},
 	}
@@ -739,7 +738,6 @@ func newFixture(t *testing.T) *fixture {
 
 func (fx *fixture) putAll() {
 	fx.putBytes("checkout.tar.gz", []byte("checkout"))
-	fx.putBytes("context/README.md", []byte("readme\n"))
 	fx.putBytes("diff.patch", fx.diff)
 	runRaw := fx.putJSON("run-manifest.json", fx.run)
 	size, sum := artifacts.HashBytes(runRaw)

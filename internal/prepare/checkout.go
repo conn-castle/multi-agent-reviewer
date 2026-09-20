@@ -19,7 +19,7 @@ const (
 	configReadLimit       = 1 << 16
 )
 
-func materializeCheckout(ctx context.Context, deps Deps, hub githubCLI, req Request, resolved *resolvedPR, dest string) error {
+func materializeCheckout(ctx context.Context, deps Deps, req Request, resolved *resolvedPR, dest string) error {
 	if _, err := deps.git(ctx, dest, "init", "--quiet", "--initial-branch=main"); err != nil {
 		return fmt.Errorf("git checkout could not be initialized")
 	}
@@ -56,7 +56,6 @@ func materializeCheckout(ctx context.Context, deps Deps, hub githubCLI, req Requ
 	if err := verifyPinnedClean(ctx, deps, dest, resolved.HeadCommit); err != nil {
 		return err
 	}
-	_ = hub
 	return nil
 }
 

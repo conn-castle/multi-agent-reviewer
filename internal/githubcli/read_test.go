@@ -24,7 +24,7 @@ func TestRESTReadRecoversTransientFailures(t *testing.T) {
 				}}
 				read := c.Get
 				if paginate {
-					read = c.Slurp
+					read = c.SlurpPages
 				}
 				gotStatus, body, err := read(context.Background(), "repos/acme/widget/rulesets")
 				if err != nil || gotStatus != 200 || calls != 3 || string(body) != `[[{"id":7}]]` {

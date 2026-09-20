@@ -122,19 +122,12 @@ func TestSelectedProviders(t *testing.T) {
 	}
 }
 
-func TestExpectedFindingsAreNotInReviewerContext(t *testing.T) {
+func TestExpectedFindingsAreNotInReviewerCheckout(t *testing.T) {
 	root := repoRoot(t)
 	runDir := t.TempDir()
 	fixture, err := materializeFixture(runDir, filepath.Join(root, "fixtures"))
 	if err != nil {
 		t.Fatal(err)
-	}
-	contextBody, err := os.ReadFile(fixture.ContextPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(contextBody), "Operator-only") || strings.Contains(string(contextBody), "path traversal") {
-		t.Fatal("expected findings leaked into reviewer context")
 	}
 	if _, err := os.Stat(filepath.Join(fixture.RepoDir, "expected-findings.md")); !os.IsNotExist(err) {
 		t.Fatal("expected findings were copied into the fixture repository")
@@ -150,7 +143,6 @@ func TestManifestOmitsStreamsAndRecordsSafeFields(t *testing.T) {
 		BaseCommit:        "aaa",
 		HeadCommit:        "bbb",
 		CheckoutDigest:    "tree",
-		ContextDigest:     "ctx",
 		Model:             "gpt-5.6-luna",
 		Reasoning:         "high",
 		StartedAt:         time.Now().UTC().Format(time.RFC3339),

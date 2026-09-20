@@ -52,23 +52,23 @@ with `hosted-start` after native `hosted-auth` for each selected provider.
 ### Trusted input preparer
 
 One trusted, model-free preparation task runs before the provider map. It uses
-read-only GitHub authority to fetch the reviewed repository and pull-request
-context once, resolves the exact reviewed commits and mechanical diff, removes
-checkout credentials, and uploads one immutable review input plus its manifest
-to S3. Every provider receives the same prepared input.
+read-only GitHub authority to resolve the repository identity and PR commits,
+fetches the pinned Git checkout, produces the mechanical diff, removes checkout
+credentials, and uploads the archive and diff plus an immutable manifest to S3.
+Every provider receives an independent checkout of the same prepared revision.
 
 The workflow sends each reviewer a JSON request (`MAR_CLOUD_REQUEST`) containing
 the bucket, run ID and reviewer/attempt identity, not repository bytes. The
-consumer derives `runs/<run_id>/run-manifest.json`, downloads its listed objects,
-checks their sizes and SHA-256 digests, and extracts `checkout.tar.gz` into its
-local checkout before starting the native reviewer. Context files and the diff
-are separate S3 objects. Branch-protection and ruleset configuration are not
-collected; GitHub enforces those policies independently.
+consumer derives `runs/<run_id>/run-manifest.json`, validates it, and downloads
+only `checkout.tar.gz`, verifying its size and SHA-256 before extraction.
+Normalization separately consumes the mechanical diff for comment placement.
+No supplemental PR context is collected or downloaded, including comments,
+threads, timelines, checks, statuses, linked issues, or branch-policy configuration.
 
-Preparation retries selected transient REST/GraphQL reads and Git fetches at
+Preparation retries selected transient REST reads and Git fetches at
 the operation boundary: at most three attempts with one- and two-second delays,
 cancelled by the enclosing context. Invalid inputs, permission errors and
-unknown failures are not blindly replayed. General GraphQL/REST mutations do
+unknown failures are not blindly replayed. REST mutations do
 not use read retries. Attempt logs retain safe diagnostics and recovery events.
 SDK request retries remain with the SDK; interrupted S3 response bodies can be
 retried into reset buffers or rewindable preparation-input files. Exhausted SDK
@@ -85,36 +85,12 @@ Git metadata required to compare it with the reviewed base. It does not imply
 every remote branch, tag, submodule, or Git LFS object; unsupported repository
 features must fail explicitly rather than produce an incomplete review.
 
-The accompanying context contains all reasonably review-relevant information
-scoped to the pull request and available to the preparer. This includes:
+Preparation keeps only repository identity and exact commits from its two GitHub
+lookups. Request timing and safe diagnostic identities remain observable; raw
+repository/PR snapshots and context-enrichment files are not retained.
 
-- repository identity, description, and default branch;
-- pull-request title, body, author, draft state, labels, milestone, assignees,
-  requested reviewers, refs, and base, head, and merge-base commits;
-- the complete pull-request diff, changed-file and rename information, binary
-  indicators, and commit metadata;
-- existing review summaries, inline comments and their threads, general
-  comments, resolution and outdated state, and clearly attributed human and
-  automated contributions;
-- check runs, commit statuses, summaries, and annotations; and
-- explicitly linked GitHub issues, including their title, body, state, and
-  discussion.
-
-Every time-sensitive item records when it was observed. The reviewed code is
-pinned to exact commits; preparation must not imply that separately fetched
-GitHub resources form an atomic snapshot. The preparer's credentials, unbounded
-raw CI logs, unrelated issues and pull requests, unrelated repositories, and
-administrative data without review value are excluded. Repository and PR
-content can itself contain sensitive material; it remains part of the protected
-review input, and reviewers must not reproduce a literal credential in output.
-
-This handoff is designed for native agents, not as a general application API.
-Prefer ordinary files and a short human-readable entry point that tells the
-reviewer what is available. Source material may be placed in files close to
-the form in which it was retrieved. Add schemas, normalization, or fine-grained
-structure only where deterministic validation or another concrete consumer
-requires them; do not build an elaborate context model merely to help an agent
-read the information.
+The reviewer handoff is the pinned checkout and exact review range. There is no
+generated context README or instruction to read supplemental GitHub files.
 
 Provider tasks receive only short-lived, object-specific access needed to read
 the prepared input and write their own attempt objects. They do not receive
@@ -168,7 +144,6 @@ type Reviewer interface {
 
 type ReviewRequest struct {
 	CheckoutPath    string
-	ContextPath     string
 	BaseCommit      string
 	HeadCommit      string
 	OutputPath      string
@@ -188,6 +163,26 @@ boundary persists the completed immutable objects to S3. Missing, empty,
 non-UTF-8, or otherwise invalid native output is a terminal provider failure
 and is not normalized. A detected credential prevents the output body from
 being persisted and makes the provider attempt terminally failed.
+
+Normalization receives only the selected final review text, never the execution
+transcript. The adapters extract it as follows:
+
+| Provider | Native review text written to `native-output` |
+| --- | --- |
+| Codex | Exact bytes from the validated `--output-last-message` file. Streamed assistant messages are not appended or used as a fallback. |
+| Claude | The nonempty `result` string from the single `type: result`, `subtype: success` event, with `is_error` not true. Assistant and partial events are excluded. |
+| Antigravity | The nonempty `result.response` string from the single successful result event (`result.status: SUCCESS`). Step updates are excluded. A permitted continuation uses only its successful result. |
+| Grok | The terminal envelope's nonempty string `text`, when supplied; only when `text` is absent, concatenated `type: text` event `data` after the last `tool_call` or `tool_call_update`. A single terminal envelope with `stopReason: end_turn` is required. Earlier text is discarded at each tool event; thoughts, tool output, and usage events are excluded. |
+
+Grok's streaming terminal event can omit `text`, so the final response is
+reassembled from its text chunks without changing Markdown or literal escapes.
+An explicitly empty, whitespace-only, null, or non-string terminal `text` fails
+validation even when valid text chunks exist; only an absent field permits chunk
+assembly. An empty assembled response also fails validation.
+Execution stdout, stderr, and configured diagnostics remain independently
+captured and redacted as evidence; excluding progress from normalization does
+not remove it from that evidence. Native instructions, model and effort controls,
+and provider failure/recovery checks are independent of this extraction.
 
 Buffered, streaming, and PTY process execution are internal implementation
 utilities, not optional capabilities on the product interface. Authentication
@@ -224,8 +219,8 @@ also write immutable S3 timing records. Logging continues after an evidence-stor
 failure, which is explicitly reported as incomplete diagnostics. GitHub reads
 include operation/resource identity, duration, outcome, available HTTP/request
 identity, and response byte count/hash. Invalid responses retain contextual
-diagnostics, not raw payloads or credentials. Read-only GraphQL operations are
-named so their timing can be distinguished.
+diagnostics, not raw payloads or credentials. Preparation performs no GraphQL
+context-enrichment requests.
 
 Reviewer orchestration uses the same startup/phase timing path. Correlated
 `review_started` and `review_completion` logs identify the reviewer instance and
@@ -240,6 +235,13 @@ Reviewers are not asked to produce the product's findings schema. Each adapter
 uses the vendor's native review behavior with minimal instructions and retains
 the resulting native output. Schema-constrained generation belongs only to the
 later normalization stage.
+
+Codex selects the review target with native `review --base` in the pinned
+checkout, without supplemental developer instructions. Other reviewers receive
+`Review the pull request changes in git diff BASE...HEAD.` directly in their
+prompt. Claude retains its native `/review` entrypoint and independent intensity.
+No reviewer requires a context README, context-path argument, or extra-directory
+access flags.
 
 ### Normalizer
 
@@ -430,7 +432,7 @@ The external S3 artifact bucket remains outside stack teardown. Retained
 storage continues to incur storage charges. Intentional deletion requires a
 separate explicit decision, not an ordinary deployment or cleanup.
 
-The prepared checkout, diff, and PR-context artifacts are retained with the run
+The prepared checkout and diff are retained with the run
 as its reproducible input history. A future user-directed deletion or retention
 policy may remove a run as a whole; successful publication does not do so.
 
@@ -501,8 +503,6 @@ The initial object layout is:
 runs/{run_id}/
   checkout.tar.gz
   diff.patch
-  context/
-    ... agent-readable PR context files
   run-manifest.json
   providers/{provider}/
     review/{provider_attempt_id}/
@@ -524,7 +524,7 @@ body.
 
 The run manifest binds repository identity, pull request, exact base and head
 commits, selected reviewer instances, versioned configuration, and the size and SHA-256
-digest of the prepared checkout, diff, and context. The preparer writes this
+digest of the prepared checkout and diff. The preparer writes this
 manifest last so it is also the completion marker for run input.
 
 Every attempt prefix is immutable. Producers use conditional object creation,
@@ -736,7 +736,7 @@ code is a reference for these flags, not a runtime dependency.
 An Antigravity review may continue its exact native conversation once when the
 first process exits normally with the observed `ERROR` stream-interruption
 message and matching, valid init/result conversation IDs. It waits one second,
-rechecks checkout integrity and rereads the original context as a regular file,
+rechecks checkout integrity,
 and supplies only a neutral continuation prompt with `--conversation`. Both
 processes share the original task deadline, native home, selected model/effort
 and pinned inputs. Corrupt or ambiguous envelopes, unrecognized stream event
@@ -1089,8 +1089,7 @@ An older admission finishing late cannot replace a newer checkpoint. Preparation
 selects one common native-review range using the previous successful head only
 when it remains an ancestor and the PR base is unchanged. Otherwise all reviewers
 perform a full review with a recorded reason. Model/reasoning changes do not
-invalidate the shared checkpoint. The complete checkout, GitHub context and full
-postable PR diff remain available. Manifests, published bodies and Checks identify
+invalidate the shared checkpoint. The complete checkout and full postable PR diff remain available. Manifests, published bodies and Checks identify
 the shared range; a clean incremental review does not reassess earlier findings.
 Provider types are derived from selected reviewer instances and their frozen
 settings rather than repeated in new `run-manifest.v2` preparation manifests.

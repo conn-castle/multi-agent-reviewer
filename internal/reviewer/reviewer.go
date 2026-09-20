@@ -36,13 +36,12 @@ type Reviewer interface {
 }
 
 // ReviewRequest is the shared input contract. Paths must be absolute: checkout
-// is an existing Git directory pinned to HeadCommit, context is a regular file,
-// and output must not exist but its parent directory must. BaseCommit and
+// is an existing Git directory pinned to HeadCommit, and output must not exist
+// but its parent directory must. BaseCommit and
 // HeadCommit are distinct lowercase SHA-1 IDs. Model and Reasoning are required
 // native selections validated by reviewsettings; ReviewIntensity is Claude-only.
 type ReviewRequest struct {
 	CheckoutPath    string
-	ContextPath     string
 	BaseCommit      string
 	HeadCommit      string
 	OutputPath      string

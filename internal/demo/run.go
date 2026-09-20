@@ -88,10 +88,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{RunDir: runDir}, fmt.Errorf("materialize fixture: %w", err)
 	}
 
-	type identity struct {
-		head, tree, digest string
-	}
-	identities := make([]identity, 0, len(providers))
 	for _, provider := range providers {
 		checkout := filepath.Join(runDir, "providers", provider, "checkout")
 		if err := cloneCheckout(fixture.RepoDir, checkout); err != nil {
@@ -105,18 +101,8 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if err != nil {
 			return Result{RunDir: runDir}, err
 		}
-		contextDigest, err := fileSHA256(fixture.ContextPath)
-		if err != nil {
-			return Result{RunDir: runDir}, err
-		}
-		identities = append(identities, identity{head: head, tree: tree, digest: contextDigest})
-		if head != fixture.HeadCommit || tree != fixture.HeadTree || contextDigest != fixture.ContextDigest {
+		if head != fixture.HeadCommit || tree != fixture.HeadTree {
 			return Result{RunDir: runDir}, fmt.Errorf("%s fixture identity mismatch", provider)
-		}
-	}
-	for i := 1; i < len(identities); i++ {
-		if identities[i] != identities[0] {
-			return Result{RunDir: runDir}, fmt.Errorf("providers received different fixture identities")
 		}
 	}
 
@@ -218,8 +204,7 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 			Provider:          provider,
 			BaseCommit:        fixture.BaseCommit,
 			HeadCommit:        fixture.HeadCommit,
-			CheckoutDigest:    fixture.CheckoutDigest,
-			ContextDigest:     fixture.ContextDigest,
+			CheckoutDigest:    fixture.HeadTree,
 			Model:             selection.Model,
 			Reasoning:         selection.Reasoning,
 			StartedAt:         started.Format(time.RFC3339),
@@ -251,8 +236,6 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 		Image:           containerrun.ImageName(provider),
 		Auth:            auth,
 		Checkout:        checkout,
-		ContextDir:      filepath.Dir(fixture.ContextPath),
-		ContextRel:      filepath.Base(fixture.ContextPath),
 		OutputDir:       outputDir,
 		OutputFile:      "native-output",
 		Base:            fixture.BaseCommit,

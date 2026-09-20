@@ -771,7 +771,7 @@ func TestReconcileRejectsCauseBoundToAnotherRun(t *testing.T) {
 func fixture(t *testing.T) (*memoryStore, Event) {
 	t.Helper()
 	runID, attemptID := "abcdefghijklmnop", "antigravity00001"
-	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 1, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40), SelectedReviewers: []string{"antigravity"}, PreparedAt: "2026-09-12T03:45:00Z", Artifacts: []prepare.Artifact{{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)}, {Path: "context/README.md", SizeBytes: 1, SHA256: strings.Repeat("b", 64)}, {Path: "diff.patch", SizeBytes: 1, SHA256: strings.Repeat("c", 64)}}, Settings: &reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: reviewsettings.Defaults()}}
+	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 1, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40), SelectedReviewers: []string{"antigravity"}, PreparedAt: "2026-09-12T03:45:00Z", Artifacts: []prepare.Artifact{{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("a", 64)}, {Path: "diff.patch", SizeBytes: 1, SHA256: strings.Repeat("c", 64)}}, Settings: &reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: reviewsettings.Defaults()}}
 	raw, err := json.Marshal(run)
 	if err != nil {
 		t.Fatal(err)

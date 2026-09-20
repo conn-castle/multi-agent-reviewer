@@ -44,14 +44,12 @@ organization or account permissions are required):
 | --- | --- | --- |
 | Contents | Read-only | Clone the repository and read commits/files |
 | Pull requests | Read and write | Read PRs/discussions, publish reviews, and add the 👀 reaction to the PR description |
-| Issues | Read and write | Read conversation/linked issues (preparation requests only read access) |
-| Checks | Read and write | Read check context and publish operational review status |
-| Commit statuses | Read-only | Read combined and individual commit statuses |
+| Checks | Read and write | Publish operational review status |
 | Metadata | Read-only (automatic) | Identify the repository |
 
-**Checks and Commit statuses are separate permissions; both are required.**
-Preparation requests a single-repository token with Contents, Pull requests,
-Issues, Checks, and Commit statuses read. Publication requests only Contents read
+Preparation requests a single-repository token with Contents and Pull requests
+read. Supplemental comments, linked issues, checks and commit statuses are not
+fetched for review context. Publication requests only Contents read
 and Pull requests write. The status reporter requests Checks write and Pull
 requests write (required for reactions on PRs). None of these tokens is given to a review agent.
 
@@ -143,7 +141,7 @@ The current `Reviewer` interface fits four subscription-backed adapters:
 - Grok (xAI)
 
 Each adapter writes that provider's exact native review body. Reviewers receive
-the same exact checkout and PR context; they do not receive GitHub, AWS,
+the same pinned checkout and exact review range; they do not receive GitHub, AWS,
 database, sibling, or metered API-key credentials. GitHub publication and
 PostgreSQL access stay in trusted host code.
 

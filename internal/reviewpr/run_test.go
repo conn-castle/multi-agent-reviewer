@@ -26,14 +26,13 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-func TestDockerRunArgsMountsInputWithoutCloudCredentials(t *testing.T) {
+func TestDockerRunArgsMountsCheckoutWithoutContextOrCloudCredentials(t *testing.T) {
 	job := containerrun.Job{
 		Provider:   reviewer.Grok,
 		Name:       "mar-pr-abcdefghijklmnop-grok",
 		Image:      containerrun.ImageName(reviewer.Grok),
 		Auth:       "/tmp/auth",
 		Checkout:   "/tmp/checkout",
-		InputDir:   "/tmp/input",
 		OutputDir:  "/tmp/output",
 		OutputFile: "native-output",
 		Base:       strings.Repeat("a", 40),
@@ -42,16 +41,7 @@ func TestDockerRunArgsMountsInputWithoutCloudCredentials(t *testing.T) {
 		Reasoning:  "low",
 	}
 	args := strings.Join(containerrun.RunArgs(job), "\n")
-	if !strings.Contains(args, "/tmp/input:/input:ro") {
-		t.Fatalf("missing input mount: %s", args)
-	}
-	if strings.Contains(args, "/context:ro") {
-		t.Fatal("legacy context mount was kept")
-	}
-	if !strings.Contains(args, "--context\n/input/context/README.md") && !strings.Contains(args, "/input/context/README.md") {
-		t.Fatalf("context path=%s", args)
-	}
-	for _, leaked := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "/.aws", "MAR_DATABASE_URL", "DATABASE_URL", "PGPASSWORD"} {
+	for _, leaked := range []string{"--context", ":/context", ":/input", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "/.aws", "MAR_DATABASE_URL", "DATABASE_URL", "PGPASSWORD"} {
 		if strings.Contains(args, leaked) {
 			t.Fatalf("leaked %s", leaked)
 		}
@@ -279,7 +269,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 			return writePrepared(t, req)
 		},
 		RunContainer: func(_ context.Context, job containerrun.Job) ([]int, error) {
-			if _, err := os.Stat(filepath.Join(job.InputDir, "diff.patch")); err != nil {
+			if _, err := os.Stat(filepath.Join(job.Checkout, ".git")); err != nil {
 				return nil, err
 			}
 			if job.Provider == reviewer.Claude {
@@ -486,7 +476,7 @@ func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 		},
 		Printer: func(string) {},
 	}
-	corrupt := &corruptAfterUpload{inner: store, key: "runs/abcdefghijklmnop/diff.patch"}
+	corrupt := &corruptAfterUpload{inner: store, key: "runs/abcdefghijklmnop/checkout.tar.gz"}
 	env.Store = corrupt
 	env = withHistory(env)
 	result, err := Run(context.Background(), Options{
@@ -731,13 +721,10 @@ const testDiff = `diff --git a/README b/README
 
 func writePrepared(t *testing.T, req prepare.Request) (prepare.Result, error) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(req.WorkDir, "context"), 0o755); err != nil {
+	if err := os.MkdirAll(req.WorkDir, 0o755); err != nil {
 		return prepare.Result{}, err
 	}
 	if err := os.WriteFile(filepath.Join(req.WorkDir, "diff.patch"), []byte(testDiff), 0o600); err != nil {
-		return prepare.Result{}, err
-	}
-	if err := os.WriteFile(filepath.Join(req.WorkDir, "context", "README.md"), []byte("readme\n"), 0o600); err != nil {
 		return prepare.Result{}, err
 	}
 	checkout := filepath.Join(req.WorkDir, "checkout")
@@ -770,7 +757,7 @@ func writePrepared(t *testing.T, req prepare.Request) (prepare.Result, error) {
 }
 
 func testBuildManifest(req prepare.Request, base, head string) (prepare.Manifest, []byte, error) {
-	files := []string{"checkout.tar.gz", "context/README.md", "diff.patch"}
+	files := []string{"checkout.tar.gz", "diff.patch"}
 	arts := make([]prepare.Artifact, 0, len(files))
 	for _, rel := range files {
 		data, err := os.ReadFile(filepath.Join(req.WorkDir, filepath.FromSlash(rel)))
@@ -1049,6 +1036,57 @@ func TestReadStatusValidatesClassifications(t *testing.T) {
 	})
 }
 
+func TestReviewerDownloadsOnlyCheckoutFromHistoricalManifest(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
+			store := newMemoryStore()
+			body := []byte("verified checkout archive")
+			size, sum := artifacts.HashBytes(body)
+			manifest := prepare.Manifest{
+				SchemaVersion: prepare.RunManifestSchema, RunID: "abcdefghijklmnop",
+				Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 3,
+				BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40),
+				SelectedReviewers: []string{"codex"}, PreparedAt: "2026-09-04T04:00:00Z",
+				Artifacts: []prepare.Artifact{
+					{Path: "checkout.tar.gz", SizeBytes: size, SHA256: sum},
+					{Path: "diff.patch", SizeBytes: 4, SHA256: strings.Repeat("d", 64)},
+					{Path: "context/reviews.json", SizeBytes: 4, SHA256: strings.Repeat("e", 64)},
+				},
+			}
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifestSize, manifestSum := artifacts.HashBytes(raw)
+			// The diff and old context objects are deliberately unavailable. Neither
+			// is a reviewer input; attempting to download either must fail this test.
+			store.objects["runs/abcdefghijklmnop/run-manifest.json"] = raw
+			store.objects["runs/abcdefghijklmnop/checkout.tar.gz"] = body
+			dest := filepath.Join(t.TempDir(), "input")
+			if local {
+				err = stage.ConsumePrepared(context.Background(), store, "bucket", dest, prepare.Result{
+					Owner: "acme", Name: "widget", PullNumber: 3,
+					Manifest: manifest, ManifestBytes: raw, ManifestSize: manifestSize, ManifestSHA256: manifestSum,
+					BaseCommit: manifest.BaseCommit, HeadCommit: manifest.HeadCommit, MergeBase: manifest.MergeBaseCommit,
+				})
+			} else {
+				_, err = stage.ConsumeRun(context.Background(), store, "bucket", dest, manifest.RunID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(dest, "checkout.tar.gz"))
+			if err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("checkout=%q err=%v", got, err)
+			}
+			entries, err := os.ReadDir(dest)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("unexpected materialized input: %v %v", entries, err)
+			}
+		})
+	}
+}
+
 func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 	store := newMemoryStore()
 	runID := "abcdefghijklmnop"
@@ -1064,6 +1102,7 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 		PreparedAt:        time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC).Format(time.RFC3339),
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 12, SHA256: strings.Repeat("c", 64)},
+			{Path: "diff.patch", SizeBytes: 4, SHA256: strings.Repeat("d", 64)},
 		},
 	}
 	rawManifest, err := json.Marshal(manifestData)
@@ -1076,13 +1115,15 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 
 	dest := filepath.Join(t.TempDir(), "consumed-input")
 	prepared := prepare.Result{
+		Owner: "acme", Name: "widget", PullNumber: 7,
+		BaseCommit: manifestData.BaseCommit, MergeBase: manifestData.MergeBaseCommit,
 		Manifest:       manifestData,
 		ManifestBytes:  rawManifest,
 		ManifestSize:   int64(len(rawManifest)),
 		ManifestSHA256: hex.EncodeToString(manifestSum[:]),
 		HeadCommit:     strings.Repeat("b", 40),
 	}
-	_, _, err = stage.ConsumePrepared(context.Background(), store, "bucket", dest, prepared)
+	err = stage.ConsumePrepared(context.Background(), store, "bucket", dest, prepared)
 	if err == nil {
 		t.Fatal("expected consumeRun to fail on missing artifact")
 	}

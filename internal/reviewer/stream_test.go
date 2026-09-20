@@ -21,20 +21,19 @@ func TestGrokStreamingPreservesMarkdownAndLiteralCodeEscapes(t *testing.T) {
 
 func TestClaudeStreamRetainsOriginalTerminalSemantics(t *testing.T) {
 	terminal := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"Original finding.","duration_ms":23}`)
-	want, err := extractClaudeResult(terminal)
-	if err != nil {
-		t.Fatal(err)
-	}
 	stream := append([]byte("{\"type\":\"assistant\",\"message\":{}}\n"), terminal...)
 	got, err := extractClaudeStream(stream)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != string(want) {
+	if string(got) != "Original finding." {
 		t.Fatal("streaming changed final result semantics")
 	}
 	if _, err := extractClaudeStream(append(append(stream, '\n'), terminal...)); err == nil {
 		t.Fatal("multiple final results accepted")
+	}
+	if _, err := extractClaudeStream(append([]byte("{\"type\":42}\n"), terminal...)); Classify(err) != InvalidOutput {
+		t.Fatal("malformed event type before final result accepted")
 	}
 }
 
@@ -44,13 +43,5 @@ func TestClaudeStreamDistinguishesEmptyFromMissingTerminal(t *testing.T) {
 	}
 	if _, err := extractClaudeStream([]byte("{\"type\":\"assistant\",\"message\":{}}\n")); err == nil || !strings.Contains(err.Error(), "native terminal event missing") || !strings.Contains(err.Error(), "execution evidence") {
 		t.Fatalf("missing terminal err=%v", err)
-	}
-}
-
-func TestCodexFindingsBeforeLastMessageRemainAvailable(t *testing.T) {
-	events := []byte("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Important earlier finding.\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"text\":\"not a finding\"}}\n")
-	body := codexReviewTranscript(events, []byte("Review finished."))
-	if !strings.Contains(string(body), "Important earlier finding.") || !strings.Contains(string(body), "Review finished.") || strings.Contains(string(body), "not a finding") {
-		t.Fatalf("lost or substituted native source: %s", body)
 	}
 }

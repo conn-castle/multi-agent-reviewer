@@ -43,7 +43,6 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		"--mcp-config", `{"mcpServers":{}}`,
 		"--strict-mcp-config",
 	}
-	args = append(args, addDirArgs(req.ContextPath)...)
 	extra := append([]EnvAssignment{
 		{Name: "HOME", Value: runtime.Home},
 		{Name: "CLAUDE_CONFIG_DIR", Value: runtime.Auth},
@@ -76,22 +75,25 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 }
 
 func extractClaudeStream(stdout []byte) ([]byte, error) {
-	var terminal []byte
+	var terminal map[string]any
 	for _, line := range bytes.Split(stdout, []byte("\n")) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		var envelope struct {
-			Type string `json:"type"`
-		}
+		var envelope map[string]any
 		if json.Unmarshal(line, &envelope) != nil {
 			return nil, classified(Claude, "extract", InvalidOutput, "invalid native stream event")
 		}
-		if envelope.Type == "result" {
+		if kind := envelope["type"]; kind != nil {
+			if _, ok := kind.(string); !ok {
+				return nil, classified(Claude, "extract", InvalidOutput, "invalid native stream event")
+			}
+		}
+		if jsonString(envelope["type"]) == "result" {
 			if terminal != nil {
 				return nil, classified(Claude, "extract", InvalidOutput, "multiple native result events")
 			}
-			terminal = line
+			terminal = envelope
 		}
 	}
 	if terminal == nil {
@@ -100,24 +102,13 @@ func extractClaudeStream(stdout []byte) ([]byte, error) {
 		}
 		return nil, classified(Claude, "extract", InvalidOutput, "native terminal event missing; consult execution evidence")
 	}
-	return extractClaudeResult(terminal)
-}
-
-func extractClaudeResult(stdout []byte) ([]byte, error) {
-	if len(bytesTrimSpace(stdout)) == 0 {
-		return nil, classified(Claude, "extract", InvalidOutput, "native output is empty")
-	}
-	var payload map[string]any
-	if err := decodeExactlyOneJSON(Claude, "extract", stdout, &payload); err != nil {
-		return nil, err
-	}
-	if jsonString(payload["type"]) != "result" || jsonString(payload["subtype"]) != "success" {
+	if jsonString(terminal["subtype"]) != "success" {
 		return nil, classified(Claude, "extract", InvalidOutput, "review envelope is not a successful result")
 	}
-	if flag, ok := payload["is_error"].(bool); ok && flag {
+	if flag, ok := terminal["is_error"].(bool); ok && flag {
 		return nil, classified(Claude, "extract", InvalidOutput, "review envelope is an error result")
 	}
-	text := jsonString(payload["result"])
+	text := jsonString(terminal["result"])
 	if strings.TrimSpace(text) == "" {
 		return nil, classified(Claude, "extract", InvalidOutput, "review envelope result is empty")
 	}

@@ -13,7 +13,7 @@ import (
 )
 
 // PullIdentity is the small canonical GitHub identity needed before allocating
-// a preparation container. Review context and checkout remain preparation work.
+// a preparation container. Checkout and diff creation remain preparation work.
 type PullIdentity struct {
 	RepositoryID int64  `json:"repository_id"`
 	Head         string `json:"head"`

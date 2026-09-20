@@ -4,18 +4,17 @@ This is the source-file inventory for reviewing instructions one file at a
 time. Paths are repository-relative. Invocation evidence retains executable,
 arguments, and a stdin size/digest with separately retained safe stdin; normalization
 call logs additionally retain the exact instruction, schema, and input.
-Prepared context and the reviewed checkout are immutable run artifacts.
+The reviewed checkout and mechanical diff are immutable run artifacts.
 
 ## Product instructions and native entrypoints
 
 | File | What reaches an agent |
 | --- | --- |
-| `internal/reviewer/validate.go` | `reviewInstruction`: target commit range, context location, read/no-publication boundaries. No findings rubric or output schema. |
-| `internal/reviewer/codex.go` | Native `codex exec review --base`; target/context developer instruction, model/effort, diagnostic transport and runtime isolation flags. |
-| `internal/reviewer/claude.go` | Native `/review` with independent review intensity plus target/context; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
+| `internal/reviewer/validate.go` | `reviewInstruction`: target commit range directly in the review prompt. No findings rubric or output schema. |
+| `internal/reviewer/codex.go` | Native `codex exec review --base`; no supplemental developer instruction, model/effort, diagnostic transport and runtime isolation flags. |
+| `internal/reviewer/claude.go` | Native `/review` with independent review intensity plus the review range; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
 | `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; slash expansion disabled, model/effort and diagnostic flags. No MAR review rubric or findings schema. |
 | `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
-| `internal/prepare/context.go` | `writeREADME`: generated PR-context reading instructions and the source-file index. PR metadata, conversation, reviews, and code are source material, not trusted MAR instructions. |
 | `internal/normalize/instructions/extract.md` | Dedicated extraction agent's purpose and local finding CLI instructions. |
 | `internal/normalize/instructions/group.md` | Duplicate-selection instructions; preserves original representatives and every finding ID. |
 | `internal/normalize/instructions/correct.md` | Same-session correction instructions for grouping JSON, with validator feedback. |
@@ -28,8 +27,8 @@ Prepared context and the reviewed checkout are immutable run artifacts.
 | `internal/normalize/compose.go` | Labeled source/input envelope, including requested provider/model/attempt and availability. |
 | `internal/normalize/pipeline.go` | Materializes per-call instruction/schema/input/output and retains the resolved bytes. |
 
-Composition order is: native vendor behavior → minimal target/context invocation
-→ reviewed repository/context source material. Normalization is separate:
+Composition order is: native vendor behavior → review target invocation
+→ reviewed repository source material. Normalization is separate:
 extraction instructions → original Markdown → local finding tool. Grouping uses
 its separate instructions → retained findings and availability → required JSON schema.
 

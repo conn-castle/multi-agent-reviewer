@@ -198,7 +198,7 @@ func decodeRunManifest(raw []byte) (prepare.Manifest, error) {
 		return prepare.Manifest{}, fail("verify", "run manifest timestamp is invalid")
 	}
 	seen := map[string]struct{}{}
-	hasCheckout, hasDiff, hasContext := false, false, false
+	hasCheckout, hasDiff := false, false
 	for _, art := range run.Artifacts {
 		if artifacts.ValidRelativePath(art.Path) != nil || art.SizeBytes < 0 || !artifacts.ValidSHA256(art.SHA256) {
 			return prepare.Manifest{}, fail("verify", "run manifest artifact metadata is invalid")
@@ -212,11 +212,9 @@ func decodeRunManifest(raw []byte) (prepare.Manifest, error) {
 			hasCheckout = true
 		case "diff.patch":
 			hasDiff = true
-		case "context/README.md":
-			hasContext = true
 		}
 	}
-	if !hasCheckout || !hasDiff || !hasContext {
+	if !hasCheckout || !hasDiff {
 		return prepare.Manifest{}, fail("verify", "run manifest is missing required input")
 	}
 	return run, nil

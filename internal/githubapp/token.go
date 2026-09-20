@@ -71,7 +71,7 @@ func mintFailure(class error) error {
 
 // Mint returns a selected-repository read-only installation token.
 func (c Client) Mint(ctx context.Context, repository, privateKey string) (string, error) {
-	return c.mint(ctx, repository, privateKey, map[string]string{"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "statuses": "read"})
+	return c.mint(ctx, repository, privateKey, map[string]string{"contents": "read", "pull_requests": "read"})
 }
 
 // MintPublication returns a selected-repository token with pull-request write.

@@ -200,8 +200,6 @@ func TestRunArgsMountsAntigravitySecretOnlyWhenPresent(t *testing.T) {
 		Image:      ImageName(reviewer.Codex),
 		Auth:       "/tmp/auth",
 		Checkout:   "/tmp/checkout",
-		ContextDir: "/tmp/context",
-		ContextRel: "pr.md",
 		OutputDir:  "/tmp/output",
 		OutputFile: "native-output",
 		Base:       "aaa",

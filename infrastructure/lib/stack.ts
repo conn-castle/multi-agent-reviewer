@@ -296,8 +296,6 @@ export class ReviewerStack extends cdk.Stack {
           s3ReadPatterns: [
             "runs/*/run-manifest.json",
             "runs/*/checkout.tar.gz",
-            "runs/*/diff.patch",
-            "runs/*/context/*",
           ],
           s3WritePrefix: `runs/*/providers/${provider}/review/`,
           authFs,
@@ -339,12 +337,7 @@ export class ReviewerStack extends cdk.Stack {
       command: ["cloud-stage", "review"],
       securityGroup: modelSg,
       bucket,
-      s3ReadPatterns: [
-        "runs/*/run-manifest.json",
-        "runs/*/checkout.tar.gz",
-        "runs/*/diff.patch",
-        "runs/*/context/*",
-      ],
+      s3ReadPatterns: ["runs/*/run-manifest.json", "runs/*/checkout.tar.gz"],
       s3WritePrefix: "runs/*/providers/*/review/",
     });
     const fixtureReviewTasks = Object.fromEntries(

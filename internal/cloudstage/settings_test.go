@@ -19,10 +19,7 @@ import (
 func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T) {
 	ctx := context.Background()
 	work := t.TempDir()
-	if err := os.Mkdir(filepath.Join(work, "context"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, rel := range []string{"checkout.tar.gz", "diff.patch", "context/README.md"} {
+	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
 		body := []byte("content")
 		if rel == "diff.patch" {
 			body = []byte("diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-old\n+new\n")
@@ -54,7 +51,7 @@ func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T)
 	store := &memStore{objects: map[string][]byte{}}
 	raw, _ := json.Marshal(result.Manifest)
 	put(store, "runs/"+run+"/run-manifest.json", raw)
-	for _, rel := range []string{"checkout.tar.gz", "diff.patch", "context/README.md"} {
+	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
 		body, err := os.ReadFile(filepath.Join(work, rel))
 		if err != nil {
 			t.Fatal(err)

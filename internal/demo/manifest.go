@@ -19,7 +19,6 @@ type Manifest struct {
 	BaseCommit           string `json:"base_commit"`
 	HeadCommit           string `json:"head_commit"`
 	CheckoutDigest       string `json:"checkout_digest"`
-	ContextDigest        string `json:"context_digest"`
 	Model                string `json:"model"`
 	Reasoning            string `json:"reasoning"`
 	StartedAt            string `json:"started_at"`

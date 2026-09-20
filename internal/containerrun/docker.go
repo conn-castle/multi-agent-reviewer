@@ -28,9 +28,6 @@ type Job struct {
 	Auth                 string
 	SecretFile           string
 	Checkout             string
-	ContextDir           string
-	ContextRel           string
-	InputDir             string
 	OutputDir            string
 	OutputFile           string
 	Base                 string
@@ -436,13 +433,6 @@ func RunArgs(job Job) []string {
 	} else {
 		args = append(args, "-v", job.Auth+":/auth")
 	}
-	contextPath := "/context/" + job.ContextRel
-	if job.InputDir != "" {
-		args = append(args, "-v", job.InputDir+":/input:ro")
-		contextPath = "/input/context/README.md"
-	} else {
-		args = append(args, "-v", job.ContextDir+":/context:ro")
-	}
 	args = append(args, "-v", job.OutputDir+":/output")
 	if job.SecretFile != "" {
 		args = append(args, "-v", job.SecretFile+":/antigravity-secret:ro")
@@ -461,7 +451,6 @@ func RunArgs(job Job) []string {
 		"review",
 		"--provider", job.Provider,
 		"--checkout", "/checkout",
-		"--context", contextPath,
 		"--base", job.Base,
 		"--head", job.Head,
 		"--output", "/output/"+job.OutputFile,

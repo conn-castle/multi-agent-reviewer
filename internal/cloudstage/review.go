@@ -71,12 +71,6 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, stage.ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"), nil)
 	}
-	phase = telemetry.Start(ctx, "handoff_input")
-	err = HandOffReadableTree(inputDir)
-	phase(err)
-	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, err, nil)
-	}
 	phase = telemetry.Start(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	phase(err)
@@ -122,7 +116,6 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	phase = telemetry.Start(ctx, "native_review")
 	reviewErr := adapter.Review(ctx, reviewer.ReviewRequest{
 		CheckoutPath:    checkoutDir,
-		ContextPath:     filepath.Join(inputDir, "context", "README.md"),
 		BaseCommit:      loaded.Manifest.ReviewBase(),
 		HeadCommit:      loaded.Manifest.HeadCommit,
 		OutputPath:      outputPath,

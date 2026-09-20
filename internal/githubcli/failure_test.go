@@ -41,18 +41,6 @@ func TestIncludedPaginatedHeadersDoNotChangeJSON(t *testing.T) {
 	}
 }
 
-func TestGraphQLNonzeroExitRetainsEnvelopeDiagnostic(t *testing.T) {
-	cause := &CommandError{Name: "gh", ExitCode: 1}
-	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
-		return []byte(`{"errors":[{"message":"Resource not accessible by integration","type":"FORBIDDEN"}]}`), cause
-	}}
-	_, err := c.GraphQL(context.Background(), []byte(`{"query":"query { viewer { login } }"}`))
-	var request *RequestError
-	if !errors.As(err, &request) || !errors.Is(err, cause) || !strings.Contains(err.Error(), "Resource not accessible") {
-		t.Fatalf("lost envelope cause: %v", err)
-	}
-}
-
 func TestOverflowKeepsOutputLimitWhenHTTPStatusIsPresent(t *testing.T) {
 	raw := []byte("HTTP/2.0 200 OK\r\nX-Github-Request-Id: ABCD:1234\r\n\r\n{\"ok\":true}")
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
@@ -74,15 +62,5 @@ func TestOverflowKeepsOutputLimitWhenDeadlineIsJoined(t *testing.T) {
 	var request *RequestError
 	if !errors.As(err, &request) || request.Transport != "output_limit" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lost truncation under deadline: %v", err)
-	}
-}
-
-func TestDeleteStripsIncludedSuccessHeaders(t *testing.T) {
-	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
-		return []byte("HTTP/2.0 204 No Content\r\nX-Github-Request-Id: safe\r\n\r\n"), nil
-	}}
-	status, body, err := c.Delete(context.Background(), "repos/acme/repo/issues/1")
-	if err != nil || status != 204 || len(body) != 0 {
-		t.Fatalf("header leaked into body: %d %q %v", status, body, err)
 	}
 }

@@ -40,10 +40,6 @@ func validateRequest(provider string, req ReviewRequest) error {
 		return classified(provider, "request", InvalidRequest, "checkout path is required")
 	case !filepath.IsAbs(req.CheckoutPath):
 		return classified(provider, "request", InvalidRequest, "checkout path must be absolute")
-	case req.ContextPath == "":
-		return classified(provider, "request", InvalidRequest, "context path is required")
-	case !filepath.IsAbs(req.ContextPath):
-		return classified(provider, "request", InvalidRequest, "context path must be absolute")
 	case req.OutputPath == "":
 		return classified(provider, "request", InvalidRequest, "output path is required")
 	case !filepath.IsAbs(req.OutputPath):
@@ -61,10 +57,6 @@ func validateRequest(provider string, req ReviewRequest) error {
 	checkout, err := os.Stat(req.CheckoutPath)
 	if err != nil || !checkout.IsDir() {
 		return classified(provider, "request", InvalidRequest, "checkout path must be an existing directory")
-	}
-	contextInfo, err := os.Stat(req.ContextPath)
-	if err != nil || !contextInfo.Mode().IsRegular() {
-		return classified(provider, "request", InvalidRequest, "context path must be an existing regular file")
 	}
 	head, err := checkoutHead(req.CheckoutPath)
 	if err != nil {
@@ -116,30 +108,5 @@ func validCommitID(value string) bool {
 }
 
 func reviewInstruction(req ReviewRequest) string {
-	return "Review the pull-request changes in git diff " + req.BaseCommit + "..." + req.HeadCommit +
-		" in this repository. Read the pull-request context at " + req.ContextPath +
-		". Use the repository and that context only. Make no file changes and do not publish a review."
-}
-
-func extraReadDirs(contextPath string) []string {
-	dir := filepath.Clean(filepath.Dir(contextPath))
-	var dirs []string
-	if filepath.Base(contextPath) == "README.md" && filepath.Base(dir) == "context" {
-		root := filepath.Clean(filepath.Dir(dir))
-		if root != "" && root != "." && root != string(os.PathSeparator) && root != dir {
-			dirs = append(dirs, root)
-		}
-	}
-	if dir != "" && dir != "." && dir != string(os.PathSeparator) {
-		dirs = append(dirs, dir)
-	}
-	return dirs
-}
-
-func addDirArgs(contextPath string) []string {
-	var args []string
-	for _, dir := range extraReadDirs(contextPath) {
-		args = append(args, "--add-dir", dir)
-	}
-	return args
+	return "Review the pull request changes in git diff " + req.BaseCommit + "..." + req.HeadCommit + "."
 }

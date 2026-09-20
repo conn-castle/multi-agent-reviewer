@@ -343,7 +343,7 @@ func (r Request) action() string {
 }
 
 func permissions() map[string]string {
-	return map[string]string{"contents": "read", "pull_requests": "write", "issues": "write", "checks": "write", "statuses": "read"}
+	return map[string]string{"contents": "read", "pull_requests": "write", "checks": "write"}
 }
 
 func (r Request) manifest() map[string]any {

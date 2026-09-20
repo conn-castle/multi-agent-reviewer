@@ -76,6 +76,14 @@ func TestSetupRendersExactNoScriptManifest(t *testing.T) {
 	}
 }
 
+func TestManifestRequestsOnlyCurrentProductPermissions(t *testing.T) {
+	_, _, _, _, req := fixture(t)
+	p := req.manifest()["default_permissions"].(map[string]string)
+	if len(p) != 3 || p["contents"] != "read" || p["pull_requests"] != "write" || p["checks"] != "write" {
+		t.Fatalf("unexpected App permission request: %v", p)
+	}
+}
+
 func TestPersonalManifestUsesDocumentedStateAction(t *testing.T) {
 	h, p, _, state, req := fixture(t)
 	req.Owner, req.OwnerType = "nicholasjconn", "User"

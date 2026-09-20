@@ -316,7 +316,7 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, reviewer.LaunchFailed, "output", "output directory could not be created"))
 	}
 
-	if _, _, err := stage.ConsumePrepared(ctx, env.Store, opts.Bucket, inputDir, prepared); err != nil {
+	if err := stage.ConsumePrepared(ctx, env.Store, opts.Bucket, inputDir, prepared); err != nil {
 		return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"))
 	}
 
@@ -338,7 +338,6 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		Image:           containerrun.ImageName(provider),
 		Auth:            auth,
 		Checkout:        checkoutDir,
-		InputDir:        inputDir,
 		OutputDir:       outputDir,
 		OutputFile:      "native-output",
 		Base:            prepared.BaseCommit,

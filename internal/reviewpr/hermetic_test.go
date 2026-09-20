@@ -135,7 +135,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: job.Provider, Model: job.Model, Reasoning: job.Reasoning, Operation: "review"}); err != nil {
 						return nil, err
 					}
-					return nil, (reviewer.GrokReviewer{Config: cfg}).Review(ctx, reviewer.ReviewRequest{CheckoutPath: job.Checkout, ContextPath: filepath.Join(job.InputDir, "context/README.md"), BaseCommit: job.Base, HeadCommit: job.Head, OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
+					return nil, (reviewer.GrokReviewer{Config: cfg}).Review(ctx, reviewer.ReviewRequest{CheckoutPath: job.Checkout, BaseCommit: job.Base, HeadCommit: job.Head, OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
 				},
 				RunNormalize: func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
 					response, err := os.ReadFile(filepath.Join(corpus, "pr24-"+job.Operation+".json"))
@@ -346,10 +346,7 @@ func (h *hermeticGitHub) run(ctx context.Context, name string, args []string, op
 		if strings.Contains(joined, "viewer") {
 			return []byte(`{"data":{"viewer":{"login":"qualification-bot"}}}`), nil
 		}
-		if !bytes.Contains(opts.Stdin, []byte("reviewThreads")) && !bytes.Contains(opts.Stdin, []byte("closingIssuesReferences")) {
-			return nil, errors.New("unexpected GraphQL query")
-		}
-		return []byte(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]},"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}`), nil
+		return nil, errors.New("unexpected GraphQL query")
 	}
 	path, _, _ := strings.Cut(args[len(args)-1], "?")
 	encode := func(v any) ([]byte, error) { return json.Marshal(v) }
@@ -358,8 +355,6 @@ func (h *hermeticGitHub) run(ctx context.Context, name string, args []string, op
 		return []byte(`{"id":1,"full_name":"acme/widget","default_branch":"main"}`), nil
 	case "repos/acme/widget/pulls/3":
 		return encode(map[string]any{"number": 3, "commits": 1, "title": "fixture", "body": "", "base": map[string]string{"sha": h.base, "ref": "main"}, "head": map[string]string{"sha": h.head, "ref": "feature"}})
-	case "repos/acme/widget/pulls/3/commits":
-		return encode([][]map[string]string{{{"sha": h.head}}})
 	case "repos/acme/widget/pulls/3/reviews":
 		if !slices.Contains(args, "POST") {
 			return encode([][]map[string]any{h.reviews})
@@ -377,14 +372,6 @@ func (h *hermeticGitHub) run(ctx context.Context, name string, args []string, op
 		review := map[string]any{"id": h.id, "html_url": fmt.Sprintf("https://github.com/acme/widget/pull/3#pullrequestreview-%d", h.id), "commit_id": h.head, "user": map[string]string{"login": "qualification-bot"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-09-09T00:00:00Z", "body": h.request.Body}
 		h.reviews = append(h.reviews, review)
 		return encode(review)
-	case "repos/acme/widget/pulls/3/comments", "repos/acme/widget/issues/3/comments", "repos/acme/widget/issues/3/timeline":
-		return []byte(`[[]]`), nil
-	case "repos/acme/widget/commits/" + h.head + "/check-runs":
-		return []byte(`[{"total_count":0,"check_runs":[]}]`), nil
-	case "repos/acme/widget/commits/" + h.head + "/status":
-		return []byte(`{"state":"success","statuses":[]}`), nil
-	case "repos/acme/widget/commits/" + h.head + "/statuses":
-		return []byte(`[[]]`), nil
 	default:
 		return nil, fmt.Errorf("unexpected GitHub request %s", path)
 	}

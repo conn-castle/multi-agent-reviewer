@@ -1,8 +1,6 @@
 package demo
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -18,16 +16,13 @@ const (
 	headBranch         = "fixture-change"
 )
 
-// Fixture is one materialized Git repository plus the reviewer-visible context.
+// Fixture is one materialized Git repository and its pinned review range.
 type Fixture struct {
-	RepoDir        string
-	ContextPath    string
-	BaseCommit     string
-	HeadCommit     string
-	BaseTree       string
-	HeadTree       string
-	ContextDigest  string
-	CheckoutDigest string
+	RepoDir    string
+	BaseCommit string
+	HeadCommit string
+	BaseTree   string
+	HeadTree   string
 }
 
 func materializeFixture(runDir, fixturesRoot string) (Fixture, error) {
@@ -82,27 +77,12 @@ func materializeFixture(runDir, fixturesRoot string) (Fixture, error) {
 		return Fixture{}, err
 	}
 
-	contextDir := filepath.Join(runDir, "context")
-	if err := os.MkdirAll(contextDir, 0o755); err != nil {
-		return Fixture{}, err
-	}
-	contextPath := filepath.Join(contextDir, "pr.md")
-	if err := copyFile(filepath.Join(fixturesRoot, "context", "pr.md"), contextPath); err != nil {
-		return Fixture{}, err
-	}
-	digest, err := fileSHA256(contextPath)
-	if err != nil {
-		return Fixture{}, err
-	}
 	return Fixture{
-		RepoDir:        origin,
-		ContextPath:    contextPath,
-		BaseCommit:     base,
-		HeadCommit:     head,
-		BaseTree:       baseTree,
-		HeadTree:       headTree,
-		ContextDigest:  digest,
-		CheckoutDigest: headTree,
+		RepoDir:    origin,
+		BaseCommit: base,
+		HeadCommit: head,
+		BaseTree:   baseTree,
+		HeadTree:   headTree,
 	}, nil
 }
 
@@ -208,19 +188,6 @@ func copyFile(src, dst string) error {
 		return copyErr
 	}
 	return closeErr
-}
-
-func fileSHA256(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	sum := sha256.New()
-	if _, err := io.Copy(sum, file); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 func newRunID(now time.Time) string {

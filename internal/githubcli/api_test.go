@@ -43,7 +43,7 @@ func TestSlurpAcceptsBracketPairsInsideJSONStrings(t *testing.T) {
 	client := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
 		return body, nil
 	}}
-	_, got, err := client.Slurp(context.Background(), "repos/acme/widget/pulls/3/reviews")
+	_, got, err := client.SlurpPages(context.Background(), "repos/acme/widget/pulls/3/reviews")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestSlurpRejectsConcatenatedDocuments(t *testing.T) {
 	client := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
 		return []byte(`[[{"id":1}]][[{"id":2}]]`), nil
 	}}
-	if _, _, err := client.Slurp(context.Background(), "repos/acme/widget/pulls/3/reviews"); err == nil {
+	if _, _, err := client.SlurpPages(context.Background(), "repos/acme/widget/pulls/3/reviews"); err == nil {
 		t.Fatal("concatenated slurp was accepted")
 	}
 }
@@ -152,65 +152,6 @@ func TestParseDiagnosticAcceptsStringErrors(t *testing.T) {
 	}
 	if strings.Contains(diag.Error(), "ghp_") {
 		t.Fatal("diagnostic echoed a secret-bearing string error")
-	}
-}
-
-func TestGraphQLTreatsHTTP200ErrorsAsFailure(t *testing.T) {
-	client := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
-		return []byte(`{"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Could not add pull request review thread","path":["addPullRequestReviewThread"]}]}`), nil
-	}}
-	_, err := client.GraphQL(context.Background(), []byte(`{"query":"mutation { addPullRequestReviewThread }"}`))
-	var request *RequestError
-	if err == nil || !errors.As(err, &request) || !strings.Contains(err.Error(), "Could not add pull request review thread") {
-		t.Fatalf("err=%v", err)
-	}
-}
-
-func TestGraphQLIncludeHeadersSurviveOnForbidden(t *testing.T) {
-	var gotArgs []string
-	raw := []byte("HTTP/2.0 403 Forbidden\r\nX-Github-Request-Id: gql-456\r\n\r\n{\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Resource not accessible by integration\"}]}")
-	client := Client{Run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-		gotArgs = append([]string(nil), args...)
-		return raw, &CommandError{Name: "gh", ExitCode: 1}
-	}}
-	_, err := client.GraphQL(context.Background(), []byte(`{"query":"query { viewer { login } }"}`))
-	var request *RequestError
-	if !containsArg(gotArgs, "--include") || !errors.As(err, &request) || request.RequestID != "gql-456" || request.Transport != "http" {
-		t.Fatalf("lost GraphQL headers: %v args=%v", err, gotArgs)
-	}
-	if !strings.Contains(err.Error(), "Resource not accessible") {
-		t.Fatalf("lost envelope: %v", err)
-	}
-}
-
-func TestGraphQLHonorsContextBeforeEnvelope(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	envelope := []byte(`{"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Could not add pull request review thread","path":["addPullRequestReviewThread"]}]}`)
-	client := Client{Run: func(ctx context.Context, _ string, _ []string, _ RunOpts) ([]byte, error) {
-		return envelope, ctx.Err()
-	}}
-	_, err := client.GraphQL(ctx, []byte(`{"query":"mutation { addPullRequestReviewThread }"}`))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err=%v", err)
-	}
-	if err != nil && strings.Contains(err.Error(), "Could not add pull request review thread") {
-		t.Fatalf("masked timeout as GraphQL error: %v", err)
-	}
-}
-
-func TestDeleteUsesDeleteMethod(t *testing.T) {
-	var gotArgs []string
-	client := Client{Run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
-		gotArgs = append([]string(nil), args...)
-		return nil, nil
-	}}
-	status, _, err := client.Delete(context.Background(), "repos/acme/widget/pulls/3/reviews/9")
-	if err != nil || status != 204 {
-		t.Fatalf("status=%d err=%v", status, err)
-	}
-	if methodOf(gotArgs) != "DELETE" {
-		t.Fatalf("args=%v", gotArgs)
 	}
 }
 

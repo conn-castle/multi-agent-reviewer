@@ -173,7 +173,6 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		SelectedReviewers: canonicalProviders, PreparedAt: "2026-09-12T03:45:00Z",
 		Artifacts: []prepare.Artifact{
 			{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: sumOf([]byte("x"))},
-			{Path: "context/README.md", SizeBytes: 1, SHA256: sumOf([]byte("r"))},
 			{Path: "diff.patch", SizeBytes: int64(len(diff)), SHA256: sumOf(diff)},
 		},
 	}

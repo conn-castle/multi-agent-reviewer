@@ -70,7 +70,7 @@ func usage() {
   reviewer demo-native --short-timeout-provider <provider> --timeout <duration>
   reviewer review-pr --repo <owner/name> --pr <number> --bucket <bucket> [--providers <provider,...>]
   reviewer finalize --input <request.json>
-  reviewer review --provider --checkout --context --base --head --output --model --reasoning
+  reviewer review --provider --checkout --base --head --output --model --reasoning
   reviewer normalize --input --schema --output --model --reasoning --operation
   reviewer findings add|list|remove|finish
   reviewer cloud-stage prepare|review|normalize|finalize|auth|fixture-prepare
@@ -263,7 +263,6 @@ func runReview(args []string) int {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	provider := fs.String("provider", "", "canonical provider id")
 	checkout := fs.String("checkout", "", "absolute checkout path")
-	contextPath := fs.String("context", "", "absolute context path")
 	base := fs.String("base", "", "base commit")
 	head := fs.String("head", "", "head commit")
 	output := fs.String("output", "", "exclusive native output path")
@@ -284,7 +283,6 @@ func runReview(args []string) int {
 
 	req := reviewer.ReviewRequest{
 		CheckoutPath:    *checkout,
-		ContextPath:     *contextPath,
 		BaseCommit:      *base,
 		HeadCommit:      *head,
 		OutputPath:      *output,

@@ -55,10 +55,7 @@ func TestInitFixtureRepoHonorsContext(t *testing.T) {
 
 func TestFixturePreparedUsesExportedRunManifestSchema(t *testing.T) {
 	workDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(workDir, "context"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, rel := range []string{"checkout.tar.gz", "diff.patch", "context/README.md"} {
+	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
 		if err := os.WriteFile(filepath.Join(workDir, filepath.FromSlash(rel)), []byte("content"), 0o600); err != nil {
 			t.Fatal(err)
 		}

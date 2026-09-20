@@ -35,18 +35,6 @@ func TestInspectNativeFileRejectsFIFOWithoutWaitingForWriter(t *testing.T) {
 	}
 }
 
-func TestExtraReadDirsIncludesPreparedInputRoot(t *testing.T) {
-	got := extraReadDirs("/input/context/README.md")
-	joined := strings.Join(got, ",")
-	if !strings.Contains(joined, "/input") || !strings.Contains(joined, "/input/context") {
-		t.Fatalf("dirs=%v", got)
-	}
-	got = extraReadDirs("/context/pr.md")
-	if strings.Join(got, ",") != "/context" {
-		t.Fatalf("demo dirs=%v", got)
-	}
-}
-
 func TestInspectNativeFileRejectsSymlinkAndCredentials(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "native-output")
