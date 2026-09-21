@@ -123,9 +123,13 @@ func parseConfig(databaseURL string) (*pgxpool.Config, error) {
 
 type dbError struct {
 	pgError *pgconn.PgError
+	message string
 }
 
 func (e *dbError) Error() string {
+	if e.message != "" {
+		return e.message
+	}
 	return "database connection failed"
 }
 
@@ -626,7 +630,7 @@ func databaseError(action string, err error) error {
 		return fmt.Errorf("%s", action)
 	}
 	if pgErr.ConstraintName != "" {
-		return fmt.Errorf("%s (SQLSTATE %s, constraint %s)", action, pgErr.Code, pgErr.ConstraintName)
+		return &dbError{pgError: pgErr, message: fmt.Sprintf("%s (SQLSTATE %s, constraint %s)", action, pgErr.Code, pgErr.ConstraintName)}
 	}
-	return fmt.Errorf("%s (SQLSTATE %s)", action, pgErr.Code)
+	return &dbError{pgError: pgErr, message: fmt.Sprintf("%s (SQLSTATE %s)", action, pgErr.Code)}
 }

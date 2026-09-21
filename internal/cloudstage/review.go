@@ -24,6 +24,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	telemetry.Reviewer(ctx, req.Provider, req.ReviewerKey(), req.ProviderAttemptID)
 	ctx, cancel := withStageTimeout(ctx, reviewer.DefaultTimeout)
 	defer cancel()
 	if req.Fixture {
@@ -108,7 +109,9 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
+	phase = telemetry.Start(ctx, "select_adapter")
 	adapter, err := reviewer.Lookup(req.Provider, cfg)
+	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}

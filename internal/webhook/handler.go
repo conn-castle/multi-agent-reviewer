@@ -297,15 +297,19 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 		return reply(503, "deployment configuration unavailable; redeliver after resolving configuration")
 	}
 	if h.Deployment != nil {
-		done := operation("load_deployment")
+		deploymentOperation := "load_deployment"
+		done := operation(deploymentOperation)
 		snapshot, loadErr := h.Deployment(ctx)
 		if loadErr == nil {
+			done(nil)
+			deploymentOperation = "retain_deployment"
+			done = operation(deploymentOperation)
 			input.Deployment, loadErr = deployment.Retain(ctx, h.Store, h.Bucket, snapshot)
 		}
 		done(loadErr)
 		if loadErr != nil {
 			failure = loadErr
-			fields = append(fields, "operation", "load_deployment", "error_code", safeErrorCode(loadErr))
+			fields = append(fields, "operation", deploymentOperation, "error_code", safeErrorCode(loadErr))
 			return reply(503, "deployment configuration unavailable; redeliver after resolving configuration")
 		}
 	}

@@ -25,6 +25,9 @@ type PipelineWork struct {
 
 // CallRecord is one retained model call in attempt history.
 type CallRecord struct {
+	ReviewerID         string                      `json:"reviewer_id,omitempty"`
+	Provider           string                      `json:"provider,omitempty"`
+	Attempt            string                      `json:"attempt,omitempty"`
 	Turns              []TurnRecord                `json:"turns,omitempty"`
 	QueueMS            *int64                      `json:"queue_ms,omitempty"`
 	ValidationFailure  string                      `json:"validation_failure,omitempty"`

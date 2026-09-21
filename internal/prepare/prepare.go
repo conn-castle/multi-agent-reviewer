@@ -122,10 +122,14 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 			return baseRunner(ctx, name, args, opts)
 		}
 		label := "git"
-		if len(args) > 0 {
-			switch args[0] {
-			case "clone", "fetch", "diff", "rev-parse", "archive":
-				label += "_" + args[0]
+		command := args
+		for len(command) >= 2 && command[0] == "-c" {
+			command = command[2:]
+		}
+		if len(command) > 0 {
+			switch command[0] {
+			case "init", "fetch", "checkout", "diff", "rev-parse", "cat-file", "merge-base", "update-ref", "ls-tree", "grep", "status":
+				label += "_" + command[0]
 			}
 		}
 		end := telemetry.Start(ctx, label)

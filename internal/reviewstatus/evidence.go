@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"time"
 )
 
@@ -18,10 +19,17 @@ func retainControlHistory(ctx context.Context, store artifacts.Store, bucket, ru
 		Previous int64      `json:"previous"`
 		Type     string     `json:"type"`
 		Time     *time.Time `json:"time"`
+		State    string     `json:"state,omitempty"`
 	}
 	events := make([]event, 0, len(history))
 	for _, e := range history {
-		events = append(events, event{e.Id, e.PreviousEventId, string(e.Type), e.Timestamp})
+		name := ""
+		if e.StateEnteredEventDetails != nil {
+			name = aws.ToString(e.StateEnteredEventDetails.Name)
+		} else if e.StateExitedEventDetails != nil {
+			name = aws.ToString(e.StateExitedEventDetails.Name)
+		}
+		events = append(events, event{e.Id, e.PreviousEventId, string(e.Type), e.Timestamp, name})
 	}
 	body, err := json.Marshal(struct {
 		Version string  `json:"version"`
@@ -36,7 +44,7 @@ func retainControlHistory(ctx context.Context, store artifacts.Store, bucket, ru
 	}
 	size, sum := artifacts.HashBytes(body)
 	if err := store.PutImmutable(ctx, bucket, "runs/"+run+"/status/history/"+id+".json", bytes.NewReader(body), size, sum, "application/json"); err != nil {
-		return fmt.Errorf("workflow timing evidence could not be retained")
+		return &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "workflow timing evidence could not be retained", Cause: err}
 	}
 	return nil
 }

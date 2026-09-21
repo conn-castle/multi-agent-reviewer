@@ -27,14 +27,20 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 	if req.SkipGitHub {
 		defer func() { outcome.Publication = "skipped_fixture" }()
 	}
+	ctx = telemetry.Local(ctx, "finalize", req.RunID)
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, finalize.DefaultTimeout)
 	defer cancel()
+	phase := telemetry.Start(ctx, "open_store")
 	store, err := host.loadStore(ctx)
+	phase(err)
 	if err != nil {
 		return finalizerFailed(req, host, err)
 	}
-	if err := req.hydrate(ctx, store); err != nil {
+	phase = telemetry.Start(ctx, "hydrate_input")
+	err = req.hydrate(ctx, store)
+	phase(err)
+	if err != nil {
 		return finalizerFailed(req, host, err)
 	}
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/finalization/timing")
@@ -42,19 +48,23 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 		return finalizerFailed(req, host, err)
 	}
 	defer finishStageTrace(&outcome, &retErr, trace)
+	phase = telemetry.Start(ctx, "resolve_finalization_artifacts")
 	finalReq, err := RequestFromExactKeys(ctx, store, req)
+	phase(err)
 	if err != nil {
 		return finalizerFailed(req, host, err)
 	}
 	dbURL := postgres.URLFromEnv()
 	if dbURL == "" {
+		phase = telemetry.Start(ctx, "database_credentials")
 		secretURL, secretErr := postgres.URLFromSecretEnv()
+		phase(secretErr)
 		if secretErr != nil {
 			return finalizerFailed(req, host, secretErr)
 		}
 		dbURL = secretURL
 	}
-	phase := telemetry.Start(ctx, "database_connect_resume")
+	phase = telemetry.Start(ctx, "database_connect_resume")
 	db, err := postgres.OpenWithResume(ctx, dbURL)
 	phase(err)
 	if err != nil {
@@ -74,7 +84,9 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 			return finalizerFailed(req, host, jsonErr)
 		}
 		var mintErr error
+		phase = telemetry.Start(ctx, "prepare_publisher")
 		publisher, mintErr = publicationPublisher(ctx, host, store, req.Bucket, run, finalReq)
+		phase(mintErr)
 		if mintErr != nil {
 			return finalizerFailed(req, host, mintErr)
 		}
@@ -137,7 +149,7 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Finali
 		}
 		providerRaw, providerSize, providerSHA, err := getExactBytes(ctx, store, req.Bucket, providerKey)
 		if err != nil {
-			return finalize.Request{}, fmt.Errorf("provider completion manifest is missing")
+			return finalize.Request{}, fmt.Errorf("provider completion manifest could not be read: %w", err)
 		}
 		provider, err := manifests.DecodeProviderAttempt(providerRaw)
 		if err != nil {
@@ -167,7 +179,7 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Finali
 		}
 		_, normSize, normSHA, err := getExactBytes(ctx, store, req.Bucket, normKey)
 		if err != nil {
-			return finalize.Request{}, fmt.Errorf("normalization completion manifest was not committed")
+			return finalize.Request{}, fmt.Errorf("normalization completion manifest could not be read: %w", err)
 		}
 		id := manifests.ObjectIdentity{Path: normPath, SizeBytes: normSize, SHA256: normSHA}
 		out.NormalizationAttempt = &id
@@ -205,7 +217,9 @@ func publicationPublisher(ctx context.Context, host Host, store artifacts.Store,
 
 func getExactBytes(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, int64, string, error) {
 	var buf bytes.Buffer
+	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "download_manifest", Resource: key})
 	size, sum, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes)
+	finish(telemetry.Event{ResponseBytes: size, ResponseSHA256: sum}, err)
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -218,7 +232,10 @@ func getObject(ctx context.Context, store artifacts.Store, bucket, runID string,
 		return nil, err
 	}
 	var buf bytes.Buffer
-	if err := store.GetVerified(ctx, bucket, key, &buf, id.SizeBytes, id.SHA256); err != nil {
+	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "verify_manifest_download", Resource: key})
+	err = store.GetVerified(ctx, bucket, key, &buf, id.SizeBytes, id.SHA256)
+	finish(telemetry.Event{}, err)
+	if err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

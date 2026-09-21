@@ -339,7 +339,7 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 			}
 			prompt := argValue(runner.spec.Args, test.promptFlag)
 			if test.provider == Claude {
-				want := "/review low " + req.BaseCommit + "..." + req.HeadCommit + " " + reviewInstruction(req)
+				want := "/review low " + req.BaseCommit + "..." + req.HeadCommit
 				if prompt != want {
 					t.Fatalf("Claude native review target: got %q, want %q", prompt, want)
 				}
@@ -368,6 +368,9 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 			}
 			if containsArg(runner.spec.Args, "--add-dir") || strings.Contains(prompt, "context") || strings.Contains(prompt, "README") {
 				t.Fatalf("obsolete reviewer context dependency: %v", runner.spec.Args)
+			}
+			if containsArg(runner.spec.Args, "--disable-slash-commands") {
+				t.Fatalf("%s must preserve native slash commands", test.provider)
 			}
 			if test.provider != Grok && !containsArg(runner.spec.Args, "--dangerously-skip-permissions") {
 				t.Fatalf("%s must bypass unattended permission prompts", test.provider)
@@ -401,7 +404,7 @@ func TestClaudeReasoningAndReviewIntensityAreIndependent(t *testing.T) {
 				if wantIntensity == "" {
 					wantIntensity = "medium"
 				}
-				wantPrompt := "/review " + wantIntensity + " " + req.BaseCommit + "..." + req.HeadCommit + " " + reviewInstruction(req)
+				wantPrompt := "/review " + wantIntensity + " " + req.BaseCommit + "..." + req.HeadCommit
 				if argValue(runner.spec.Args, "--print") != wantPrompt || argValue(runner.spec.Args, "--effort") != reasoning || argValue(runner.spec.Args, "--model") != "opus" {
 					t.Fatalf("coupled or incorrect controls: %v", runner.spec.Args)
 				}

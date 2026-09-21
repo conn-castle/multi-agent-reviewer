@@ -2,12 +2,14 @@ package finalize
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -49,7 +51,23 @@ type Result struct {
 }
 
 // Run verifies S3 evidence, publishes one review, and records history.
-func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
+func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr error) {
+	started := time.Now()
+	historyRecorded := false
+	defer func() {
+		level := slog.LevelInfo
+		if retErr != nil {
+			level = slog.LevelError
+		}
+		var reviewID int64
+		if result.Publication != nil {
+			reviewID = result.Publication.ReviewID
+		}
+		slog.Log(ctx, level, "finalization_completed", "run_id", req.RunID,
+			"review_classification", result.Classification, "failed", retErr != nil, "failure", reviewer.FailureMessage(retErr),
+			"publication_created", result.Created, "publication_reused", result.Reused, "review_id", reviewID,
+			"history_recorded", historyRecorded, "duration_ms", time.Since(started).Milliseconds())
+	}()
 	deps = deps.defaults()
 	if err := ValidateRequest(req); err != nil {
 		return Result{}, err
@@ -66,7 +84,7 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	result := Result{
+	result = Result{
 		RunID:          req.RunID,
 		Outcome:        terminalOutcome(verified),
 		Classification: terminalClassification(verified),
@@ -76,11 +94,15 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 		if deps.Publisher == nil || verified.Review == nil {
 			return Result{}, fail("request", "publisher is required for a successful review")
 		}
+		phase = telemetry.Start(ctx, "github_publisher_identity")
 		login, err := deps.Publisher.Identity(ctx)
+		phase(err)
 		if err != nil {
 			return Result{}, err
 		}
+		phase = telemetry.Start(ctx, "render_publication")
 		rendered, err := Render(req.RunID, verified.Run.HeadCommit, *verified.Review, verified.Run)
+		phase(err)
 		if err != nil {
 			return Result{}, err
 		}
@@ -135,7 +157,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 		}
 		result.Publication = publication
 	}
+	phase = telemetry.Start(ctx, "build_history_record")
 	rec, err := buildRecord(req, verified, publication, deps.Now())
+	phase(err)
 	if err != nil {
 		return result, err
 	}
@@ -143,8 +167,9 @@ func Run(ctx context.Context, req Request, deps Deps) (Result, error) {
 	err = deps.DB.Record(ctx, rec)
 	phase(err)
 	if err != nil {
-		return result, fail("database", err.Error())
+		return result, failCause("database", "history write failed", err)
 	}
+	historyRecorded = true
 	return result, nil
 }
 

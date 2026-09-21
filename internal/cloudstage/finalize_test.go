@@ -6,9 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type memStore struct {
@@ -174,8 +178,43 @@ func TestRequestFromExactKeysRequiresCommittedNormalizationWhenAProviderSucceede
 	if err == nil {
 		t.Fatal("missing normalization completion succeeded")
 	}
-	if got := err.Error(); got != "normalization completion manifest was not committed" {
+	if got := err.Error(); !strings.Contains(got, "normalization completion manifest could not be read") || errors.Unwrap(err) == nil {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+type finalizationReadFailure struct {
+	*memStore
+	key string
+	err error
+}
+
+func (s finalizationReadFailure) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
+	if key == s.key {
+		return 0, "", s.err
+	}
+	return s.memStore.GetExact(ctx, bucket, key, dest, max)
+}
+func TestFinalizationArtifactFailureRetainsServiceCauseAndIdentity(t *testing.T) {
+	store, _, req := normalizationFinalize(t, "success")
+	for _, path := range []string{req.ProviderAttempts[0].Attempt.Path, req.NormalizationAttempt.Path} {
+		t.Run(path, func(t *testing.T) {
+			key := "runs/" + req.RunID + "/" + path
+			cause := artifacts.ServiceFailure("S3", "GetObject", key, stageServiceError{code: "AccessDenied", status: 403})
+			var logs bytes.Buffer
+			prior := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			defer slog.SetDefault(prior)
+			_, err := RequestFromExactKeys(telemetry.Local(context.Background(), "finalize", req.RunID), finalizationReadFailure{store, key, cause}, FinalizeRequest{RunID: req.RunID, Bucket: req.Bucket, NormalizationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}})
+			if !errors.Is(err, cause) {
+				t.Fatalf("lost service cause: %v", err)
+			}
+			for _, text := range []string{key, "AccessDenied", "request-456", "download_manifest"} {
+				if !strings.Contains(logs.String(), text) {
+					t.Fatalf("missing diagnostic %s: %s", text, logs.String())
+				}
+			}
+		})
 	}
 }
 

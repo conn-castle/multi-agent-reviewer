@@ -1642,9 +1642,17 @@ function reviewDefinition(
   });
   reconciliationGate.when(
     sfn.Condition.jsonata(
-      "{% $count($states.input.provider_results) > 0 and $count($states.input.provider_results[$ = true]) = $count($states.input.providers) %}",
+      "{% $type($states.input.provider_results) = 'array' and $count($states.input.provider_results) > 0 and $count($states.input.provider_results) = $count($states.input.providers) and $count($states.input.provider_results[$ = true]) = $count($states.input.providers) %}",
     ),
-    normalize,
+    reportThen(
+      scope,
+      `${id}ReportJoined`,
+      opts.reporting,
+      normalize,
+      false,
+      false,
+      "passed",
+    ),
   );
   reconciliationGate.otherwise(
     reportThen(
@@ -1653,6 +1661,8 @@ function reviewDefinition(
       opts.reporting,
       unreconciled,
       true,
+      false,
+      "blocked",
     ),
   );
   map.next(reconciliationGate);
@@ -1964,6 +1974,7 @@ function reportThen(
   next: sfn.IChainable,
   failed = false,
   retainResult = false,
+  joinDecision?: "passed" | "blocked",
 ): sfn.IChainable {
   if (!fn) return next;
   const report = new sfn.CustomState(scope, id, {
@@ -1976,6 +1987,14 @@ function reportThen(
         Payload: {
           execution_arn: "{% $states.context.Execution.Id %}",
           failed,
+          ...(joinDecision
+            ? {
+                join: {
+                  decision: joinDecision,
+                  results: "{% $states.input.provider_results %}",
+                },
+              }
+            : {}),
         },
       },
       Output: retainResult

@@ -10,13 +10,15 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/aws/smithy-go"
+	"github.com/aws/aws-lambda-go/lambdacontext"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const admissionPath = "admission.json"
@@ -45,12 +47,20 @@ func admissionInputHash(req PrepareRequest) string {
 // Admit runs in Lambda for both webhook and manual live workflow starts.
 func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
 	started := time.Now()
+	ctx = telemetry.Local(ctx, "admission", stageRunID(raw))
 	operation := "decode_input"
+	phase := telemetry.Start(ctx, operation)
+	step := func(name string) {
+		phase(nil)
+		operation = name
+		phase = telemetry.Start(ctx, operation)
+	}
 	var identity prepare.PullIdentity
 	var a reviewprogress.Admission
 	req, err := DecodeExecutionInput(raw)
 	slog.InfoContext(ctx, "admission_received", "run_id", req.RunID)
 	defer func() {
+		phase(retErr)
 		decision := result.Decision
 		if retErr != nil {
 			decision = "failed"
@@ -60,14 +70,20 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			level = slog.LevelError
 		}
 		attrs := []any{"run_id", req.RunID, "repository", req.Repository, "repository_id", identity.RepositoryID, "pull_number", req.PullNumber, "automatic", req.Automatic, "decision", decision, "operation", operation, "resolved_head", identity.Head, "resolved_base", identity.Base, "admitted_head", a.Head, "admitted_base", a.Base, "ordinal", a.Ordinal, "followups", a.Followups, "duration_ms", time.Since(started).Milliseconds()}
+		if invocation, ok := lambdacontext.FromContext(ctx); ok {
+			attrs = append(attrs, "lambda_request_id", invocation.AwsRequestID)
+		}
+		if result.Handoff.SHA256 != "" {
+			attrs = append(attrs, "handoff_sha256", result.Handoff.SHA256, "handoff_bytes", result.Handoff.SizeBytes)
+		}
 		if retErr != nil {
 			attrs = append(attrs, "error_type", fmt.Sprintf("%T", retErr), "deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
-			var apiErr smithy.APIError
-			if errors.As(retErr, &apiErr) {
-				attrs = append(attrs, "error_code", apiErr.ErrorCode())
-			}
 			if detail, ok := artifacts.ServiceMessage(retErr); ok {
 				attrs = append(attrs, "service_failure", detail)
+			}
+			var request *githubcli.RequestError
+			if errors.As(retErr, &request) {
+				attrs = append(attrs, "github_failure", request.Error())
 			}
 		}
 		slog.Log(ctx, level, "admission_decision", attrs...)
@@ -76,20 +92,21 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, err
 	}
 	host = host.defaults()
-	operation = "load_store"
+	step("load_store")
 	store, err := host.loadStore(ctx)
 	if err != nil {
 		return result, err
 	}
-	operation = "hydrate_input"
+	step("hydrate_input")
 	if err := req.hydrate(ctx, store); err != nil {
 		return result, err
 	}
+	step("validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
 	if err != nil {
 		return result, err
 	}
-	operation = "mint_github_token"
+	step("mint_github_token")
 	token, err := host.mintToken(ctx, owner, name, false)
 	if err != nil {
 		return result, err
@@ -100,11 +117,12 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			return prepare.ResolveIdentity(ctx, nil, "", token, repository, number)
 		}
 	}
-	operation = "resolve_pull_request"
+	step("resolve_pull_request")
 	identity, err = resolve(ctx, token, req.Repository, req.PullNumber)
 	if err != nil {
 		return result, err
 	}
+	step("validate_settings")
 	if req.Settings != nil && req.Settings.RepositoryID != 0 && req.Settings.RepositoryID != identity.RepositoryID {
 		return result, fmt.Errorf("admission repository differs from settings")
 	}
@@ -112,12 +130,12 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if req.Settings != nil {
 		settings = req.Settings.Settings
 	}
-	operation = "load_progress"
+	step("load_progress")
 	progress, err := host.loadProgress(ctx)
 	if err != nil {
 		return result, err
 	}
-	operation = "claim_admission"
+	step("claim_admission")
 	a, err = progress.Admit(ctx, reviewprogress.Request{RepositoryID: identity.RepositoryID, PullNumber: req.PullNumber, RunID: req.RunID, Head: identity.Head, Base: identity.Base, Automatic: req.Automatic, Limit: settings.FollowupLimit()})
 	result.Decision = "accepted"
 	switch {
@@ -128,6 +146,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	case err != nil:
 		return result, err
 	}
+	step("validate_handoff")
 	handoff := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: identity.RepositoryID, Admission: a}
 	if err := validateHandoff(handoff, req, false); err != nil {
 		return result, err
@@ -135,10 +154,11 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if (result.Decision == "accepted" && (a.Rejection != "" || a.Ordinal < 1)) || (result.Decision != "accepted" && a.Rejection != result.Decision) {
 		return result, fmt.Errorf("stored admission decision is inconsistent")
 	}
-	operation = "write_reporting_head"
+	step("write_reporting_head")
 	if err := writeReportingHead(ctx, store, req.Bucket, req.RunID, a.Head); err != nil {
 		return result, err
 	}
+	step("encode_handoff")
 	body, err := json.Marshal(handoff)
 	if err != nil {
 		return result, err
@@ -148,9 +168,12 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, fmt.Errorf("admission handoff exceeds artifact limit")
 	}
 	key := artifacts.RunPrefix(req.RunID) + "/" + admissionPath
-	operation = "write_handoff"
+	step("write_handoff")
 	err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
 	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+		phase(err)
+		operation = "verify_existing_handoff"
+		phase = telemetry.Start(ctx, operation)
 		var existing bytes.Buffer
 		err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum)
 	}
@@ -161,12 +184,15 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	// Reporting already understands this policy artifact; no GitHub check is
 	// created for a review that was never admitted.
 	if result.Decision != "accepted" {
-		operation = "write_policy_result"
+		step("write_policy_result")
 		body = []byte(fmt.Sprintf(`{"duplicate_head":%t,"review_limit_reached":%t}`, result.Decision == "duplicate_head", result.Decision == "review_limit_reached"))
 		size, sum = artifacts.HashBytes(body)
 		key = artifacts.RunPrefix(req.RunID) + "/preparation.json"
 		err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
 		if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+			phase(err)
+			operation = "verify_existing_policy_result"
+			phase = telemetry.Start(ctx, operation)
 			var existing bytes.Buffer
 			err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum)
 		}
@@ -174,7 +200,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			return result, err
 		}
 	}
-	operation = "complete"
+	step("complete")
 	return result, nil
 }
 

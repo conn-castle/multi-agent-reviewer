@@ -10,7 +10,25 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/aws/smithy-go"
 )
+
+type sqlFailure struct{}
+
+func (sqlFailure) Error() string    { return "PRIVATE_DATABASE_DETAIL" }
+func (sqlFailure) SQLState() string { return "23505" }
+func TestDatabaseTimingRetainsCodeNotServerDetail(t *testing.T) {
+	var logs bytes.Buffer
+	prior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(prior)
+	Start(Local(context.Background(), "finalize", "run"), "database_history_write")(sqlFailure{})
+	if !strings.Contains(logs.String(), `"error_code":"23505"`) || strings.Contains(logs.String(), "PRIVATE_DATABASE_DETAIL") {
+		t.Fatal("missing SQLSTATE or unsafe detail")
+	}
+}
 
 func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
 	var logs bytes.Buffer
@@ -35,10 +53,14 @@ func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
 	completed := map[string]Event{}
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
 		var record struct {
-			Event Event `json:"event"`
+			Message string `json:"msg"`
+			Event   Event  `json:"event"`
 		}
 		if err := json.Unmarshal(line, &record); err != nil {
 			t.Fatal(err)
+		}
+		if record.Message != "stage_timing" {
+			continue
 		}
 		if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "prepare" {
 			t.Fatalf("missing identity: %s", line)
@@ -51,6 +73,47 @@ func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
 		if e, ok := completed[name]; !ok || e.Outcome != outcome || e.DurationMS == nil {
 			t.Fatalf("missing %s evidence: %+v", name, completed)
 		}
+	}
+}
+
+func TestFailureTimingsRetainSafeCauseAndInvocationIdentity(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-one"})
+	ctx = Local(ctx, "review", "abcdefghijklmnop")
+	Reviewer(ctx, "claude", "claude-high", "attempt00000001")
+	ctx, trace, err := With(ctx, &testStore{}, "bucket", "run/review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	Start(ctx, "dependency")(errors.Join(context.DeadlineExceeded, &smithy.GenericAPIError{Code: "AccessDenied", Message: "SECRET_PROVIDER_BODY"}))
+	if err := trace.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "SECRET_PROVIDER_BODY") {
+		t.Fatal("secret leaked")
+	}
+	var found bool
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record struct {
+			Event Event `json:"event"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatal(err)
+		}
+		e := record.Event
+		if e.Name != "dependency" || e.Phase != "completed" {
+			continue
+		}
+		found = true
+		if e.RunID != "abcdefghijklmnop" || e.Provider != "claude" || e.ReviewerID != "claude-high" || e.AttemptID != "attempt00000001" || e.InvocationID != "lambda-one" || !e.DeadlineExceeded || e.ErrorCode != "AccessDenied" || e.Outcome != "failed" {
+			t.Fatalf("missing diagnosis: %+v", e)
+		}
+	}
+	if !found {
+		t.Fatal("missing completed dependency")
 	}
 }
 

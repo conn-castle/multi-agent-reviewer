@@ -1,0 +1,89 @@
+package reviewstatus
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+)
+
+func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
+	for _, kind := range []string{"review failure", "artifact failure", "history retention failure", "reaction failure"} {
+		t.Run(kind, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			delete(h.objects, "preparation.json") // Accepted runs need not have a policy artifact.
+			h.r.Evidence = &evidenceStore{objects: map[string][]byte{}}
+			if kind == "artifact failure" {
+				h.r.Read = func(context.Context, string) ([]byte, error) { return nil, errors.New("PRIVATE_RESPONSE") }
+			}
+			if kind == "history retention failure" {
+				h.r.Evidence = &evidenceStore{objects: map[string][]byte{}, fail: true}
+			}
+			if kind == "reaction failure" {
+				h.eyesStatus = 403
+			}
+			var logs bytes.Buffer
+			prior := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			defer slog.SetDefault(prior)
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request"})
+			result, err := h.r.ReportResult(ctx, Event{ExecutionARN: executionARN, Failed: true})
+			if (err == nil) != (kind == "review failure") {
+				t.Fatalf("unexpected reporting error %v", err)
+			}
+			for _, text := range []string{"review_report_completed", "report-request", runID, "describe_execution", "review_report_artifact"} {
+				if !strings.Contains(logs.String(), text) {
+					t.Fatalf("missing diagnostic %s", text)
+				}
+			}
+			if kind != "artifact failure" {
+				for _, text := range []string{"review_report_outcome", "execution_history_page", "github_check_update", "github_trigger_reaction"} {
+					if !strings.Contains(logs.String(), text) {
+						t.Fatalf("missing diagnostic %s", text)
+					}
+				}
+				if result.Conclusion != "failure" {
+					t.Fatalf("wrong failure projection %+v", result)
+				}
+			}
+			if kind == "artifact failure" && !strings.Contains(logs.String(), `"read_failed":true`) {
+				t.Fatal("artifact failure invisible")
+			}
+			if strings.Contains(logs.String(), "PRIVATE_RESPONSE") || strings.Contains(logs.String(), "backend secret payload") {
+				t.Fatal("unsafe logging")
+			}
+			invocationFound, absentFound := false, false
+			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+				var row struct {
+					Event telemetry.Event `json:"event"`
+				}
+				if err := json.Unmarshal(line, &row); err != nil {
+					t.Fatal(err)
+				}
+				e := row.Event
+				if e.Name == "report_invocation" && e.Phase == "completed" {
+					invocationFound = true
+					if e.RunID != runID || e.InvocationID != "report-request" {
+						t.Fatalf("uncorrelated invocation: %+v", e)
+					}
+				}
+				if e.Name == "read_status_artifact" && e.Phase == "completed" && strings.HasSuffix(e.Resource, "/preparation.json") {
+					absentFound = true
+					if e.ResponseSHA256 != "" {
+						t.Fatalf("nonexistent/failed artifact has digest: %+v", e)
+					}
+				}
+			}
+			if !invocationFound || !absentFound {
+				t.Fatal("missing invocation/artifact diagnostic")
+			}
+		})
+	}
+}

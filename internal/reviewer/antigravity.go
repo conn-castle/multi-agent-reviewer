@@ -64,13 +64,10 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 	if nested := filepath.Join(runtime.Auth, "antigravity-cli"); isDir(nested) {
 		appData = nested
 	}
-	// --mode plan has no effect while slash-command expansion is disabled.
-	// Disposable containers plus mutation detection cover residual writes.
 	args := []string{
 		"--log-file", diagnosticPath,
 		"--print", reviewInstruction(req),
 		"--output-format", "stream-json",
-		"--disable-slash-commands",
 		"--dangerously-skip-permissions",
 		"--model", req.Model,
 		"--effort", req.Reasoning,

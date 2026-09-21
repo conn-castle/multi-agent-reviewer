@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // PullIdentity is the small canonical GitHub identity needed before allocating
@@ -20,7 +21,7 @@ type PullIdentity struct {
 	Base         string `json:"base"`
 }
 
-func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, repository string, number int) (PullIdentity, error) {
+func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, repository string, number int) (_ PullIdentity, retErr error) {
 	owner, name, err := ParseRepository(repository)
 	if err != nil || number < 1 {
 		return PullIdentity{}, fmt.Errorf("invalid pull request identity")
@@ -29,6 +30,9 @@ func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, re
 		apiURL = "https://api.github.com"
 	}
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, number)
+	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "github_query", Operation: "GET", Resource: path})
+	var response telemetry.Event
+	defer func() { finish(response, retErr) }()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+path, nil)
 	if err != nil {
 		return PullIdentity{}, fmt.Errorf("invalid GitHub API URL")
@@ -47,6 +51,10 @@ func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, re
 		return PullIdentity{}, githubcli.HTTPFailure("GET", path, 0, nil, nil, err)
 	}
 	defer resp.Body.Close()
+	response.HTTPStatus = resp.StatusCode
+	// Reuse the direct-HTTP diagnostic allowlist, not arbitrary response headers.
+	diagnostic := githubcli.HTTPFailure("GET", path, resp.StatusCode, resp.Header, nil, nil).(*githubcli.RequestError)
+	response.RequestID = diagnostic.RequestID
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return PullIdentity{}, githubcli.HTTPFailure("GET", path, resp.StatusCode, resp.Header, body, nil)

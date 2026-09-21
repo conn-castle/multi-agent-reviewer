@@ -8,6 +8,7 @@ import {
   ImageTarget,
 } from "../lib/stack";
 import { imageParameter, releaseStacks } from "../lib/release";
+import jsonata from "jsonata";
 
 const releaseImages = {
   imageRepositoryName: "mar-images",
@@ -837,6 +838,142 @@ test("status reporting is isolated, event-driven, and cannot fail a review", () 
   )!;
   expect(fixture).toContain("Reconcile");
   expect(fixture).not.toContain("ReportProvider");
+});
+
+test("join reports both decisions without changing the handoff or blocking on telemetry failure", () => {
+  let checked = 0;
+  for (const definition of machineDefinitions(synth()).filter((text) =>
+    text.includes("MachinePrepare"),
+  )) {
+    const states = parseDefinition(definition).States as Record<string, any>;
+    if (!Object.keys(states).some((name) => name.endsWith("Admission")))
+      continue;
+    checked++;
+    const gate = Object.entries(states).find(([name]) =>
+      name.endsWith("ReconciliationGate"),
+    )![1];
+    for (const [target, decision] of [
+      [gate.Choices[0].Next, "passed"],
+      [gate.Default, "blocked"],
+    ]) {
+      const report = states[target];
+      expect(report.Type).toBe("Task");
+      expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
+      expect(report.Arguments.Payload.join).toEqual({
+        decision,
+        results: "{% $states.input.provider_results %}",
+      });
+      expect(report.Arguments.Payload.execution_arn).toBe(
+        "{% $states.context.Execution.Id %}",
+      );
+      expect(report.Output).toBe("{% $states.input %}");
+      expect(report.Catch[0].Next).toBe(report.Next);
+      expect(report.Catch[0].Output).toBe("{% $states.input %}");
+      if (decision === "passed")
+        expect(states[report.Next].Resource).toBe(
+          "arn:aws:states:::ecs:runTask.sync",
+        );
+      else
+        expect(states[report.Next].Error).toBe(
+          "provider_reconciliation_failed",
+        );
+    }
+  }
+  expect(checked).toBe(1);
+});
+
+test("join evaluates real boundary inputs and preserves Normalize handoff", async () => {
+  const definition = machineDefinitions(synth()).find((text) =>
+    text.includes("AdmissionDecision"),
+  )!;
+  const states = parseDefinition(definition).States as Record<string, any>;
+  const gate = Object.entries(states).find(([name]) =>
+    name.endsWith("ReconciliationGate"),
+  )![1];
+  const evaluate = (expression: string, input: unknown) =>
+    jsonata(expression.slice(2, -2)).evaluate({}, { states: { input } });
+  // Outcomes are hand-authored from the boundary contract, not computed from
+  // the condition under test. Failed reviewers with recorded manifests are true.
+  const cases: [string, unknown, number, boolean][] = [
+    ["one recorded", [true], 1, true],
+    [
+      "all recorded including failed reviewer",
+      [true, true, true, true],
+      4,
+      true,
+    ],
+    ["unreconciled", [true, false], 2, false],
+    ["missing result", [true], 2, false],
+    ["extra recorded result", [true, true, true], 2, false],
+    ["extra unrecorded result", [true, true, false], 2, false],
+    ["null result", [true, null], 2, false],
+    ["string result", [true, "true"], 2, false],
+    ["object result", [true, { recorded: true }], 2, false],
+    ["empty", [], 0, false],
+    ["absent", undefined, 2, false],
+    ["scalar true", true, 1, false],
+    ["scalar string", "true", 1, false],
+    ["twenty instances", Array(20).fill(true), 20, true],
+  ];
+  for (const [name, results, count, passed] of cases) {
+    const input = {
+      run_id: "join-boundary",
+      repository: "acme/widgets",
+      pull_number: 7,
+      bucket: "artifacts",
+      provider_results: results,
+      providers: Array.from({ length: count }, (_, i) => ({
+        provider: "claude",
+        reviewer_id: `claude-${i}`,
+        provider_attempt_id: `attempt-${i}`,
+      })),
+      stored_input: { size_bytes: 42, sha256: "a".repeat(64) },
+      normalization_attempt_id: "normalize-attempt",
+    };
+    const actual = await evaluate(gate.Choices[0].Condition, input);
+    expect({ name, passed: actual }).toEqual({ name, passed });
+    // Non-array cases test the gate only. A Map produces an array; malformed
+    // task payloads are rejected by the typed Lambda input, not coerced into
+    // missing results. The reference engine is not an AWS task evaluator.
+    if (!Array.isArray(results)) continue;
+    const report = states[actual ? gate.Choices[0].Next : gate.Default];
+    expect(report.Arguments.Payload.join.decision).toBe(
+      passed ? "passed" : "blocked",
+    );
+    expect(await evaluate(report.Output, input)).toEqual(input);
+    expect(await evaluate(report.Catch[0].Output, input)).toEqual(input);
+    expect(
+      await evaluate(report.Arguments.Payload.join.results, input),
+    ).toEqual(results);
+    if (passed) {
+      expect(states[report.Next].Resource).toBe(
+        "arn:aws:states:::ecs:runTask.sync",
+      );
+      const request = states[
+        report.Next
+      ].Arguments.Overrides.ContainerOverrides[0].Environment.find(
+        (item: any) => item.Name === "MAR_CLOUD_REQUEST",
+      ).Value;
+      for (const stored of [true, false]) {
+        const control = {
+          ...input,
+          stored_input: stored ? input.stored_input : undefined,
+        };
+        expect(JSON.parse(await evaluate(request, control))).toEqual({
+          run_id: input.run_id,
+          repository: input.repository,
+          pull_number: 7,
+          bucket: input.bucket,
+          normalization_attempt_id: input.normalization_attempt_id,
+          providers: stored ? null : input.providers,
+          stored_input: stored ? input.stored_input : null,
+          fixture: false,
+          skip_github: false,
+        });
+      }
+    } else
+      expect(states[report.Next].Error).toBe("provider_reconciliation_failed");
+  }
 });
 
 test("launch reconciliation is isolated, bounded, and owns only diagnostic artifacts", () => {

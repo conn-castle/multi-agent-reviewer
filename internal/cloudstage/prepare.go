@@ -28,7 +28,9 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	phase = telemetry.Start(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
+	phase(err)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}

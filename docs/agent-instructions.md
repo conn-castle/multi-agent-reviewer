@@ -13,7 +13,7 @@ The reviewed checkout and mechanical diff are immutable run artifacts.
 | `internal/reviewer/validate.go` | `reviewInstruction`: target commit range directly in the review prompt. No findings rubric or output schema. |
 | `internal/reviewer/codex.go` | Native `codex exec review --base`; no supplemental developer instruction, model/effort, diagnostic transport and runtime isolation flags. |
 | `internal/reviewer/claude.go` | Native `/review` with independent review intensity plus the review range; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
-| `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; slash expansion disabled, model/effort and diagnostic flags. No MAR review rubric or findings schema. |
+| `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; native slash commands remain available, with model/effort and diagnostic flags. No MAR review rubric or findings schema. |
 | `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
 | `internal/normalize/instructions/extract.md` | Dedicated extraction agent's purpose and local finding CLI instructions. |
 | `internal/normalize/instructions/group.md` | Duplicate-selection instructions; preserves original representatives and every finding ID. |

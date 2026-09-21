@@ -29,6 +29,14 @@ func TestOpenWithResumeStopsWhenDeadlineHasPassed(t *testing.T) {
 	}
 }
 
+func TestDatabaseErrorPreservesSQLStateWithoutServerDetail(t *testing.T) {
+	cause := &pgconn.PgError{Code: "23505", Message: "PRIVATE_DATABASE_DETAIL", Detail: "PRIVATE_ROW"}
+	err := databaseError("record history", cause)
+	if !errors.Is(err, cause) || strings.Contains(err.Error(), "PRIVATE_") {
+		t.Fatalf("lost or unsafe cause: %v", err)
+	}
+}
+
 func TestOpenWithResumeReturnsContextErrorWhenContextAlreadyDone(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()

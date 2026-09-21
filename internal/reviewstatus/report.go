@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -39,8 +41,9 @@ type Reporter struct {
 }
 
 type Event struct {
-	ExecutionARN string `json:"execution_arn"`
-	Failed       bool   `json:"failed,omitempty"`
+	ExecutionARN string           `json:"execution_arn"`
+	Failed       bool             `json:"failed,omitempty"`
+	Join         *JoinObservation `json:"join,omitempty"`
 	Detail       struct {
 		ExecutionARN string `json:"executionArn"`
 	} `json:"detail"`
@@ -62,8 +65,18 @@ type Result struct {
 }
 
 func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
+	ctx = telemetry.Local(ctx, "report", "")
+	started := time.Now()
+	finish := telemetry.Start(ctx, "report_invocation")
 	result := Result{Status: "unknown"}
 	err := r.report(ctx, event, &result)
+	finish(err)
+	level := slog.LevelInfo
+	if err != nil {
+		level = slog.LevelError
+	}
+	slog.Log(ctx, level, "review_report_completed", "run_id", result.RunID, "status", result.Status,
+		"conclusion", result.Conclusion, "reporting_failed", err != nil, "failure", reviewer.FailureMessage(err), "duration_ms", time.Since(started).Milliseconds())
 	return result, err
 }
 
@@ -74,15 +87,26 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	}
 	prefix := r.ExecutionPrefix
 	if prefix == "" || !strings.HasPrefix(arn, prefix) || strings.TrimPrefix(arn, prefix) == "" {
-		return fmt.Errorf("reporting execution is outside the configured workflow")
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "reporting execution is outside the configured workflow"}
 	}
+	phase := telemetry.StartRequest(ctx, telemetry.Event{Name: "describe_execution", Resource: arn})
 	execution, err := r.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
+	phase(telemetry.Event{}, err)
 	if err != nil {
 		return artifacts.ServiceFailure("StepFunctions", "DescribeExecution", arn, err)
 	}
 	req, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(execution.Input)))
 	if err != nil || req.Bucket != r.Bucket {
-		return fmt.Errorf("review execution input is invalid")
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}
+	}
+	result.RunID = req.RunID
+	telemetry.BindRun(ctx, req.RunID)
+	slog.InfoContext(ctx, "review_report_execution", "run_id", req.RunID, "execution_arn", arn, "execution_status", execution.Status, "failure_notification", event.Failed)
+	if event.Join != nil {
+		// Capture before other reporting I/O so a later GitHub or artifact failure
+		// cannot hide the gate decision. This evidence never decides review health.
+		joinErr := r.retainJoin(ctx, arn, req, *event.Join)
+		defer func() { retErr = errors.Join(retErr, joinErr) }()
 	}
 	if r.Evidence != nil {
 		var trace *telemetry.Trace
@@ -95,10 +119,21 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	}
 	owner, name, _ := prepare.ParseRepository(req.Repository) // DecodePrepare validated it.
 	req.Repository = owner + "/" + name
+	readKey := func(key string) ([]byte, error) {
+		finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "read_status_artifact", Resource: key})
+		body, err := r.Read(ctx, key)
+		var response telemetry.Event
+		if body != nil && err == nil {
+			response.ResponseBytes, response.ResponseSHA256 = artifacts.HashBytes(body)
+		}
+		finish(response, err)
+		slog.InfoContext(ctx, "review_report_artifact", "run_id", req.RunID, "key", key, "present", body != nil, "read_failed", err != nil)
+		return body, err
+	}
 	if aws.ToString(execution.Output) == `"duplicate_head"` {
 		return nil
 	}
-	preparation, err := r.Read(ctx, "runs/"+req.RunID+"/preparation.json")
+	preparation, err := readKey("runs/" + req.RunID + "/preparation.json")
 	if err != nil {
 		return err
 	}
@@ -109,7 +144,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 			Limit     bool `json:"review_limit_reached"`
 		}
 		if json.Unmarshal(preparation, &result) != nil {
-			return fmt.Errorf("preparation result is invalid")
+			return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "preparation result is invalid"}
 		}
 		if result.Duplicate {
 			return nil
@@ -128,7 +163,9 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	var history []types.HistoryEvent
 	var next *string
 	for {
+		finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "execution_history_page", Resource: arn})
 		page, err := r.SFN.GetExecutionHistory(ctx, &sfn.GetExecutionHistoryInput{ExecutionArn: aws.String(arn), NextToken: next, MaxResults: 1000, IncludeExecutionData: aws.Bool(false)})
+		finish(telemetry.Event{}, err)
 		if err != nil {
 			return artifacts.ServiceFailure("StepFunctions", "GetExecutionHistory", arn, err)
 		}
@@ -141,7 +178,9 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	states := taskStates(history, req.Providers)
 	var retentionErr error
 	if r.Evidence != nil {
+		finish := telemetry.Start(ctx, "retain_control_history")
 		retentionErr = retainControlHistory(ctx, r.Evidence, r.Bucket, req.RunID, history)
+		finish(retentionErr)
 	}
 	defer func() { retErr = errors.Join(retErr, retentionErr) }()
 	terminal := execution.Status != types.ExecutionStatusRunning || event.Failed
@@ -150,7 +189,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	// An omitted details URL defaults to the App's homepage, which can be an
 	// obsolete installation callback. Keep the Check linked to the actual PR.
 	check.DetailsURL = fmt.Sprintf("https://github.com/%s/pull/%d", req.Repository, req.PullNumber)
-	read := func(path string) ([]byte, error) { return r.Read(ctx, "runs/"+req.RunID+"/"+path) }
+	read := func(path string) ([]byte, error) { return readKey("runs/" + req.RunID + "/" + path) }
 	runRaw, err := read("run-manifest.json")
 	if err != nil {
 		return err
@@ -158,7 +197,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	var run prepare.Manifest
 	if runRaw != nil {
 		if json.Unmarshal(runRaw, &run) != nil || prepare.ValidateStandaloneManifest(run) != nil || run.RunID != req.RunID || run.PullRequest != req.PullNumber || !strings.EqualFold(run.Repository.Owner+"/"+run.Repository.Name, req.Repository) {
-			return fmt.Errorf("review run manifest is invalid")
+			return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "review run manifest is invalid"}
 		}
 		check.Head = run.HeadCommit
 	} else {
@@ -171,7 +210,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 				Head string `json:"head_commit"`
 			}
 			if json.Unmarshal(headRaw, &head) != nil || !validHead(head.Head) {
-				return fmt.Errorf("review head record is invalid")
+				return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "review head record is invalid"}
 			}
 			check.Head = head.Head
 		}
@@ -206,6 +245,11 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	}
 	failures, action := 0, false
 	add := func(label, class string) {
+		level := slog.LevelInfo
+		if class != "success" && class != "pending" && class != "running" && class != "not_started" {
+			level = slog.LevelError
+		}
+		slog.Log(ctx, level, "review_report_outcome", "run_id", req.RunID, "component", label, "classification", class)
 		text := outcomeText(class)
 		fmt.Fprintf(&summary, "- **%s:** %s\n", label, text)
 		if class != "success" && class != "pending" && class != "running" && class != "not_started" {
@@ -331,26 +375,28 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	if retentionErr != nil {
 		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the reporting error for this run.\n"
 	}
-	phase := telemetry.Start(ctx, "github_check_update")
+	checkPhase := telemetry.Start(ctx, "github_check_update")
 	github, err := r.GitHub(ctx, req.Repository)
 	if err != nil {
-		phase(err)
+		checkPhase(err)
 		return err
 	}
 	if check.Head == "" {
 		check.Head, err = github.Head(ctx, req.Repository, req.PullNumber)
 		if err != nil {
-			phase(err)
+			checkPhase(err)
 			return err
 		}
 	}
 	checkErr := github.Upsert(ctx, req.Repository, check)
-	phase(checkErr)
+	checkPhase(checkErr)
 	// Acknowledgment is persistent, not a live-running indicator. Do not react
 	// to a run that failed before producing a prepared review snapshot.
 	var reactionErr error
 	if runRaw != nil {
+		finish := telemetry.Start(ctx, "github_trigger_reaction")
 		reactionErr = github.Eyes(ctx, req.Repository, req.PullNumber)
+		finish(reactionErr)
 	}
 	if checkErr != nil {
 		return checkErr

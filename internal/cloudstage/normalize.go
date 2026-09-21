@@ -23,11 +23,17 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
+	ctx = telemetry.Local(ctx, "normalize", req.RunID)
+	storePhase := telemetry.Start(ctx, "open_store")
 	store, err := host.loadStore(ctx)
+	storePhase(err)
 	if err != nil {
 		return uncommittedNormalize(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
-	if err := req.hydrate(ctx, store); err != nil {
+	hydratePhase := telemetry.Start(ctx, "hydrate_input")
+	err = req.hydrate(ctx, store)
+	hydratePhase(err)
+	if err != nil {
 		return uncommittedNormalize(req, host, reviewer.InvalidRequest, "stored normalization input could not be verified: "+err.Error())
 	}
 	var cancel context.CancelFunc
@@ -54,7 +60,9 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		out := Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}
 		return out, nil
 	}
+	phase = telemetry.Start(ctx, "download_run_manifest")
 	runLoaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
+	phase(err)
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, started, nil, nil, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "s3-download", "run manifest could not be verified"))
 	}

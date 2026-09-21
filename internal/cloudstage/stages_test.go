@@ -265,11 +265,23 @@ func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
 }
 
 func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
+	var logs bytes.Buffer
+	prior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(prior)
 	store := &memStore{objects: map[string][]byte{}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Normalize(context.Background(), raw, Host{Store: store})
 	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	for _, phase := range []string{"open_store", "hydrate_input", "download_provider_results"} {
+		if !strings.Contains(logs.String(), `"name":"`+phase+`"`) {
+			t.Fatalf("missing diagnostic phase %s", phase)
+		}
+	}
+	if !strings.Contains(logs.String(), `"run_id":"abcdefghijklmnop"`) || !strings.Contains(logs.String(), `"outcome":"failed"`) {
+		t.Fatal("missing failure correlation")
 	}
 	for key := range store.objects {
 		if !strings.Contains(key, "/timing/") {

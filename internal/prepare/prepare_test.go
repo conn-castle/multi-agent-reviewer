@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func TestParseRepository(t *testing.T) {
@@ -94,6 +96,10 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 }
 
 func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	origin, base, head := localRepo(t)
 	if err := gitAt(origin, "update-ref", "refs/pull/7/head", head); err != nil {
 		t.Fatal(err)
@@ -107,13 +113,18 @@ func TestPrepareExactCheckoutAndForkPullRef(t *testing.T) {
 		RunID:       "abcdefghijklmnop",
 		WorkDir:     work,
 	}
-	result, err := Prepare(context.Background(), req, Deps{
+	result, err := Prepare(telemetry.Local(context.Background(), "prepare", req.RunID), req, Deps{
 		Run:       githubStub(t, base, head),
 		Now:       func() time.Time { return time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC) },
 		RemoteURL: func(string, string) string { return origin },
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, operation := range []string{"git_fetch", "git_checkout", "git_diff"} {
+		if !strings.Contains(logs.String(), `"name":"`+operation+`","phase":"started"`) || !strings.Contains(logs.String(), `"name":"`+operation+`","phase":"completed"`) {
+			t.Fatalf("missing operation timing %s", operation)
+		}
 	}
 	if result.BaseCommit != base || result.HeadCommit != head || result.MergeBase != base {
 		t.Fatalf("identity %+v", result)

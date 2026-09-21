@@ -83,6 +83,19 @@ server and synthetic credentials to verify recovery from a transient GitHub
 read failure; it does not contact GitHub. Normalization tests run the real dispatch CLI with offline native-provider
 fixtures, including same-conversation correction and detached-worker cancellation.
 Existing unit tests remain valuable for failure injection; they are not replaced.
+The retained extraction boundary suite uses seven native reviews from PRs 22–24
+(Claude, Grok and Antigravity). Audited model choices go through the production
+finding tool and pipeline; assertions require exact source text, finding counts,
+attribution, accounting and final rendering. These are real source inputs with
+controlled model choices, not evidence of live extraction accuracy. Separate
+negative cases verify malformed/missing output, cancellation, native failure,
+credential rejection and clean reviews with no findings.
+
+Infrastructure tests also evaluate the actual synthesized Join JSONata with the
+reference JSONata engine, including invalid shapes and counts, and evaluate the
+unchanged success/error handoff. Run `npm test -- --runInBand` in `infrastructure`.
+This executes the decision expressions, not the AWS Step Functions scheduler.
+JSONata is a development-only test dependency, not a new deployed service.
 The service suite begins one partial-review case with a genuinely absent
 provider completion manifest, runs the trusted pre-start reconciler through the
 real local S3 SDK/service boundary, then verifies three successful siblings are

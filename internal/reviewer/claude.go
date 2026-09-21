@@ -31,7 +31,7 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	runtime := inv.projectedRuntime
 	diagnosticPath := filepath.Join(runtime.Work, "native-debug.log")
 	args := []string{
-		"--print", "/review " + (reviewsettings.Selection{ReviewIntensity: req.ReviewIntensity}).EffectiveReviewIntensity() + " " + req.BaseCommit + "..." + req.HeadCommit + " " + reviewInstruction(req),
+		"--print", "/review " + (reviewsettings.Selection{ReviewIntensity: req.ReviewIntensity}).EffectiveReviewIntensity() + " " + req.BaseCommit + "..." + req.HeadCommit,
 		"--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text",
 		"--debug-file", diagnosticPath,
 		"--dangerously-skip-permissions",

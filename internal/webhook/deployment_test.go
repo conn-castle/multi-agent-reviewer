@@ -1,8 +1,10 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -47,6 +49,8 @@ func testDeployment(context.Context) (deployment.Snapshot, error) {
 func TestDeploymentRetentionFailureStartsNothing(t *testing.T) {
 	starter := &fakeStarter{}
 	h := testHandler(starter)
+	var logs bytes.Buffer
+	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	store := &recordingStore{objects: map[string][]byte{}, putErr: errors.New("storage unavailable")}
 	h.Store = store
 	h.Deployment = func(context.Context) (deployment.Snapshot, error) {
@@ -61,5 +65,8 @@ func TestDeploymentRetentionFailureStartsNothing(t *testing.T) {
 	response, err := h.Handle(context.Background(), signedRequest("synchronize"))
 	if err != nil || response.StatusCode != 503 || len(starter.calls) != 0 || store.puts != 1 || len(store.objects) != 0 {
 		t.Fatalf("retention failure hidden: response=%+v starts=%d puts=%d err=%v", response, len(starter.calls), store.puts, err)
+	}
+	if !strings.Contains(logs.String(), `"operation":"retain_deployment"`) || !strings.Contains(logs.String(), `"operation":"load_deployment","duration_ms":`) {
+		t.Fatalf("cannot distinguish snapshot loading from retention: %s", logs.String())
 	}
 }

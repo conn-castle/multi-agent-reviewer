@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const OpExtract Operation = "extract"
@@ -124,8 +126,7 @@ func validateGroups(findings []SourceFinding, grouping Grouping) error {
 // RunPipeline extracts native prose independently, validates exact source
 // bodies, then performs one duplicate-selection/verdict call. Finding wording
 // is never accepted from the grouping model.
-func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (PipelineResult, error) {
-	result := PipelineResult{}
+func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (result PipelineResult, retErr error) {
 	if n == nil || work.WorkDir == "" || work.Model == "" || work.Reasoning == "" {
 		return result, classified(reviewer.InvalidRequest, "request", "normalizer, work directory and model settings are required")
 	}
@@ -160,6 +161,20 @@ func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (Pipeline
 		go func(i int, source ProviderSource) {
 			defer wg.Done()
 			queued := time.Now()
+			finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "extract_source", Resource: fmt.Sprintf("extract-%d", i), Provider: source.Provider, ReviewerID: source.ReviewerKey(), AttemptID: source.Attempt})
+			defer func() {
+				finish(telemetry.Event{}, items[i].err)
+				level := slog.LevelInfo
+				if items[i].err != nil {
+					level = slog.LevelError
+				}
+				slog.Log(ctx, level, "normalization_extract_completed", "work_dir", work.WorkDir, "source_index", i,
+					"reviewer_id", source.ReviewerKey(), "provider", source.Provider, "attempt", source.Attempt,
+					"source_sha256", sha256Hex(source.Body), "source_bytes", len(source.Body),
+					"classification", reviewer.Classify(items[i].err), "duration_ms", time.Since(queued).Milliseconds(),
+					"failure", reviewer.FailureMessage(items[i].err),
+					"call_count", len(items[i].result.Log), "finding_count", len(items[i].findings))
+			}()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -185,8 +200,12 @@ func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (Pipeline
 				items[i].findings, err = toolFindings(source, raw.Body)
 			}
 			if len(items[i].result.Log) > 0 {
+				items[i].result.Log[0].ReviewerID = source.ReviewerKey()
+				items[i].result.Log[0].Provider = source.Provider
+				items[i].result.Log[0].Attempt = source.Attempt
 				items[i].result.Log[0].QueueMS = &queueMS
 				if err != nil {
+					items[i].result.Log[0].Classification = string(reviewer.Classify(err))
 					items[i].result.Log[0].ValidationFailure = reviewer.FailureMessage(err)
 				}
 			}
@@ -216,6 +235,30 @@ func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (Pipeline
 	for i := range result.Findings {
 		resolveFinding(&result.Findings[i], work.Diff, membership)
 	}
+	groupStarted := time.Now()
+	finishGroup := telemetry.Start(ctx, "group_findings")
+	defer func() {
+		// Native exit success is not success of host validation/rendering.
+		if retErr != nil && len(result.Log) > 0 && result.Log[len(result.Log)-1].Operation == string(OpGroup) {
+			record := &result.Log[len(result.Log)-1]
+			record.Classification = string(reviewer.Classify(retErr))
+			record.ValidationFailure = reviewer.FailureMessage(retErr)
+			encoded, err := encodeCallLog(result.Log)
+			if err == nil {
+				result.LogBytes = encoded
+			} else {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+		finishGroup(retErr)
+		level := slog.LevelInfo
+		if retErr != nil {
+			level = slog.LevelError
+		}
+		slog.Log(ctx, level, "normalization_group_completed", "work_dir", work.WorkDir,
+			"finding_count", len(result.Findings), "group_count", len(result.Groups), "rendered", result.Final != nil,
+			"classification", reviewer.Classify(retErr), "failure", reviewer.FailureMessage(retErr), "duration_ms", time.Since(groupStarted).Milliseconds())
+	}()
 	input, err := findingModelInput(map[string]any{"findings": result.Findings, "providers": providerAvailability(sources)})
 	if err != nil {
 		return result, err

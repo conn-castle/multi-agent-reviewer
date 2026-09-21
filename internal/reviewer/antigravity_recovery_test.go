@@ -141,15 +141,16 @@ func TestAntigravityRecoveryPreservesNativeSessionDeadlineAndEvidence(t *testing
 	if first.Dir != second.Dir || first.Credential != second.Credential || !reflect.DeepEqual(first.ExtraEnv, second.ExtraEnv) {
 		t.Fatal("continuation changed native isolation")
 	}
-	for _, flag := range []string{"--model", "--effort", "--output-format", "--add-dir"} {
+	for _, flag := range []string{"--model", "--effort", "--output-format"} {
 		if argValue(first.Args, flag) != argValue(second.Args, flag) {
 			t.Fatalf("continuation changed %s", flag)
 		}
 	}
-	for _, flag := range []string{"--disable-slash-commands", "--dangerously-skip-permissions"} {
-		if !containsArg(first.Args, flag) || !containsArg(second.Args, flag) {
-			t.Fatalf("continuation lost %s", flag)
-		}
+	if !containsArg(first.Args, "--dangerously-skip-permissions") || !containsArg(second.Args, "--dangerously-skip-permissions") {
+		t.Fatal("continuation must retain unattended execution")
+	}
+	if containsArg(first.Args, "--disable-slash-commands") || containsArg(second.Args, "--disable-slash-commands") {
+		t.Fatal("initial and continued reviews must preserve native slash commands")
 	}
 	firstTimeout, _ := time.ParseDuration(argValue(first.Args, "--print-timeout"))
 	secondTimeout, _ := time.ParseDuration(argValue(second.Args, "--print-timeout"))

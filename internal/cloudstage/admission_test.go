@@ -10,11 +10,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type admissionStore struct {
@@ -53,6 +55,10 @@ func admissionRequest() PrepareRequest {
 }
 
 func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	ctx := context.Background()
 	store := &admissionStore{conflict: artifacts.ErrConditionalConflict}
 	progress := &admissionProgress{}
@@ -72,10 +78,13 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 		t.Fatal("fixed-name admission reference repeats a path", err)
 	}
 	head = strings.Repeat("c", 40)
+	logs.Reset()
 	retry, err := Admit(ctx, raw, host)
 	if err != nil || retry != first {
 		t.Fatalf("retry changed original handoff: %+v %v", retry, err)
 	}
+	assertAdmissionPhase(t, logs.Bytes(), "write_handoff", "failed")
+	assertAdmissionPhase(t, logs.Bytes(), "verify_existing_handoff", "success")
 	req.Admission = &first.Handoff
 	handoff, err := loadAdmission(ctx, store, req)
 	if err != nil || handoff.Admission.Head != strings.Repeat("a", 40) {
@@ -88,9 +97,12 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 	key := artifacts.RunPrefix(req.RunID) + "/admission.json"
 	original := store.objects[key]
 	store.objects[key] = []byte("conflicting-writer")
+	logs.Reset()
 	if _, err := Admit(ctx, raw, host); err == nil {
 		t.Fatal("conditional conflict accepted different handoff bytes")
 	}
+	assertAdmissionPhase(t, logs.Bytes(), "write_handoff", "failed")
+	assertAdmissionPhase(t, logs.Bytes(), "verify_existing_handoff", "failed")
 	store.objects[key] = original
 	for _, mutate := range []func(*PrepareRequest){func(r *PrepareRequest) { r.PullNumber++ }, func(r *PrepareRequest) { r.Automatic = false }, func(r *PrepareRequest) { r.Repository = "acme/other" }, func(r *PrepareRequest) { r.Admission = nil }} {
 		changed := req
@@ -106,6 +118,10 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 }
 
 func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	for _, tc := range []struct {
 		reason string
 		err    error
@@ -120,9 +136,14 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 				return prepare.PullIdentity{RepositoryID: 42, Head: p.saved.Head, Base: p.saved.Base}, nil
 			}}
 			for i := 0; i < 2; i++ {
+				logs.Reset()
 				result, err := Admit(context.Background(), raw, h)
 				if err != nil || result.Decision != tc.reason {
 					t.Fatal(result, err)
+				}
+				if i == 1 {
+					assertAdmissionPhase(t, logs.Bytes(), "write_policy_result", "failed")
+					assertAdmissionPhase(t, logs.Bytes(), "verify_existing_policy_result", "success")
 				}
 				req.Admission = &result.Handoff
 				if _, err := loadAdmission(context.Background(), s, req); err == nil || !strings.Contains(err.Error(), "admission handoff does not match preparation") {
@@ -133,6 +154,28 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 				t.Fatal("reporter policy artifact missing")
 			}
 		})
+	}
+}
+
+func assertAdmissionPhase(t *testing.T, logs []byte, name, outcome string) {
+	t.Helper()
+	var events []telemetry.Event
+	for _, line := range bytes.Split(logs, []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var record struct {
+			Event telemetry.Event `json:"event"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.Event.Name == name && record.Event.Phase == "completed" {
+			events = append(events, record.Event)
+		}
+	}
+	if len(events) != 1 || events[0].Outcome != outcome {
+		t.Fatalf("%s completion: got %+v, want one %s event", name, events, outcome)
 	}
 }
 
@@ -150,6 +193,61 @@ func TestAdmissionFailureLogsSafeDiagnosis(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), want.Message) || !strings.Contains(logs.String(), `"error_code":"AccessDeniedException"`) || !strings.Contains(logs.String(), `"operation":"mint_github_token"`) || !strings.Contains(logs.String(), `"decision":"failed"`) {
 		t.Fatalf("unsafe or unactionable admission log: %s", logs.String())
+	}
+}
+
+func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "accepted", true: "timeout"}[fail], func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			raw, _ := json.Marshal(admissionRequest())
+			host := Host{Store: &admissionStore{}, Progress: &admissionProgress{}, Mint: func(context.Context, string, string, bool) (string, error) {
+				if !strings.Contains(logs.String(), `"name":"mint_github_token","phase":"started"`) || strings.Contains(logs.String(), `"msg":"admission_decision"`) {
+					t.Fatalf("blocked dependency not visible: %s", logs.String())
+				}
+				if fail {
+					return "", context.DeadlineExceeded
+				}
+				return "SENSITIVE_TOKEN", nil
+			}, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
+				return prepare.PullIdentity{RepositoryID: 42, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}, nil
+			}}
+			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "invocation-one"})
+			out, err := Admit(ctx, raw, host)
+			if (err != nil) != fail {
+				t.Fatal(out, err)
+			}
+			if strings.Contains(logs.String(), "SENSITIVE_TOKEN") {
+				t.Fatal("leaked token")
+			}
+			var found bool
+			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+				var r struct {
+					Event      telemetry.Event `json:"event"`
+					Message    string          `json:"msg"`
+					Invocation string          `json:"lambda_request_id"`
+					Hash       string          `json:"handoff_sha256"`
+				}
+				if err := json.Unmarshal(line, &r); err != nil {
+					t.Fatal(err)
+				}
+				if r.Event.Name == "mint_github_token" && r.Event.Phase == "completed" {
+					found = true
+					if r.Event.InvocationID != "invocation-one" || r.Event.DurationMS == nil || r.Event.DeadlineExceeded != fail {
+						t.Fatalf("lost timing/diagnosis: %+v", r.Event)
+					}
+				}
+				if r.Message == "admission_decision" && (r.Invocation != "invocation-one" || !fail && r.Hash != out.Handoff.SHA256) {
+					t.Fatalf("lost invocation/handoff: %s", line)
+				}
+			}
+			if !found {
+				t.Fatal("missing dependency completion")
+			}
+		})
 	}
 }
 

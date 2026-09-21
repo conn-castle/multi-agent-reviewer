@@ -106,7 +106,7 @@ func TestReviewStartupFailureHasCorrelatedTiming(t *testing.T) {
 			Event telemetry.Event `json:"event"`
 		}
 		if json.Unmarshal(line, &record) == nil && record.Event.Name == "initialize_durable_timing" && record.Event.Phase == "completed" {
-			if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "review" || record.Event.Outcome != "failed" {
+			if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "review" || record.Event.Outcome != "failed" || record.Event.Provider != "codex" || record.Event.ReviewerID != "reviewer-one" || record.Event.AttemptID != "providerattempt1" {
 				t.Fatalf("uncorrelated timing: %+v", record.Event)
 			}
 			found = true
