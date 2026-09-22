@@ -434,6 +434,9 @@ func TestRejectStaleSchemaUsesSearchPathRelation(t *testing.T) {
 	if err := rejectStaleSchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "stale") {
 		t.Fatalf("obsolete provider roster schema accepted: %v", err)
 	}
+	if err := rejectStaleSchema(ctx, tx); err == nil || !strings.Contains(err.Error(), "selected_providers") || !strings.Contains(err.Error(), "preserve existing data") || strings.Contains(err.Error(), "container") || strings.Contains(err.Error(), "MAR_DATABASE_URL") {
+		t.Fatalf("stale-schema advice must identify the incompatible shape without assuming local Docker: %v", err)
+	}
 }
 
 func TestRepeatedFinalizationPreservesPublicationAndAttempts(t *testing.T) {

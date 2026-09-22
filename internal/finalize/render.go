@@ -44,7 +44,7 @@ func Render(runID, headCommit string, review normalize.Review, manifests ...prep
 		m := manifests[0]
 		var scope strings.Builder
 		if r := m.ReviewRange; r != nil {
-			fmt.Fprintf(&scope, "%s review `%s...%s` (%s).\n", r.Scope, r.BaseCommit, headCommit, r.Reason)
+			fmt.Fprintf(&scope, "%s review `%s...%s` (range selected before this run: %s).\n", r.Scope, r.BaseCommit, headCommit, r.Reason)
 		}
 		if m.ReviewRange != nil && m.ReviewRange.Scope == "incremental" {
 			scope.WriteString("\nIncremental reviews cover only those changes. Earlier findings are not reassessed or resolved by a clean incremental review.\n\n")

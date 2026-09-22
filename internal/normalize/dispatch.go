@@ -14,6 +14,11 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
+// agentLayerVersion is the only release the offline normalizer may run.
+// AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
+// CI installer, and workspace version file must carry this same release.
+const agentLayerVersion = "0.22.0"
+
 // dispatchConversation uses Agent Layer's released CLI protocol. Agent Layer,
 // not MAR, owns the vendor session identifier and continuation command.
 type dispatchConversation struct {
@@ -377,6 +382,9 @@ func prepareDispatchProject(ctx context.Context, spec reviewer.ProcessSpec) erro
 	initSpec.Args = []string{"init", "--quiet", "--template=", spec.Dir}
 	result, err := (reviewer.NativeRunner{}).Run(ctx, initSpec)
 	defer result.Zero()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil || result.ExitCode != 0 {
 		return classified(reviewer.LaunchFailed, "dispatch-project", "could not initialize isolated Agent Layer workspace")
 	}
@@ -415,7 +423,7 @@ enabled = false
 [warnings]
 noise_mode = "quiet"
 `
-	for name, body := range map[string]string{"config.toml": config, ".env": "", "commands.allow": "", "gitignore.block": "", "version": "0.20.0\n"} {
+	for name, body := range map[string]string{"config.toml": config, ".env": "", "commands.allow": "", "gitignore.block": "", "version": agentLayerVersion + "\n"} {
 		if err := writeDispatchFile(filepath.Join(root, name), []byte(body), spec); err != nil {
 			return err
 		}

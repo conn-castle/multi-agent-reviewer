@@ -231,7 +231,7 @@ func rejectStaleSchema(ctx context.Context, tx pgx.Tx) error {
 		return fmt.Errorf("database schema could not be applied")
 	}
 	if stale {
-		return fmt.Errorf("database schema is stale; point MAR_DATABASE_URL at a fresh database in the existing PostgreSQL container (see docs/agent-layer/COMMANDS.md)")
+		return fmt.Errorf("database schema is stale: legacy provider_reviews table exists; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database")
 	}
 	var missingTerminal bool
 	if err := tx.QueryRow(ctx, `
@@ -252,7 +252,7 @@ SELECT to_regclass('review_runs') IS NOT NULL
 		return fmt.Errorf("database schema could not be applied")
 	}
 	if missingTerminal {
-		return fmt.Errorf("database schema is stale; point MAR_DATABASE_URL at a fresh database in the existing PostgreSQL container (see docs/agent-layer/COMMANDS.md)")
+		return fmt.Errorf("database schema is stale: review_runs lacks github_review_id or retains obsolete selected_providers; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database")
 	}
 	return nil
 }

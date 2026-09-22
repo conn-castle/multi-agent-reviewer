@@ -15,6 +15,15 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
+func TestDispatchProjectPreservesExpiredContext(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := prepareDispatchProject(ctx, reviewer.ProcessSpec{Dir: t.TempDir()})
+	if !errors.Is(err, context.DeadlineExceeded) || reviewer.Classify(err) != reviewer.TimedOut {
+		t.Fatalf("workspace deadline was masked as launch failure: %v", err)
+	}
+}
+
 func TestDispatchMalformedLaunchRecoversNewInvocation(t *testing.T) {
 	for _, failedCommand := range []string{"start", "continue"} {
 		t.Run(failedCommand, func(t *testing.T) {

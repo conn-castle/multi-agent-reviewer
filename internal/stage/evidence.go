@@ -17,7 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-var evidenceName = regexp.MustCompile(`^(?:[0-9]{6}-(?:stdout|stderr|stdin|invocation|diagnostic-[0-9]+|finding-artifact|dispatch-(?:prompt(?:\.txt)?|provider\.(?:stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))|index\.json)$`)
+var evidenceName = regexp.MustCompile(`^(?:[0-9]{6}-(?:stdout|stderr|stdin|invocation|process|diagnostic-[0-9]+|finding-artifact|dispatch-(?:prompt(?:\.txt)?|provider\.(?:stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))|index\.json)$`)
 
 func mirrorPutTimeout(size int64) time.Duration {
 	timeout := 5 * time.Second

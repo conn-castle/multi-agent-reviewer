@@ -36,7 +36,7 @@ func (s *retainedEvidenceStore) PutImmutable(_ context.Context, _, key string, b
 
 func TestMirrorRetainsAgentLayerNormalizationArtifacts(t *testing.T) {
 	dir := t.TempDir()
-	names := []string{"000001-dispatch-prompt", "000002-dispatch-prompt.txt", "000003-dispatch-provider.stdout", "000004-dispatch-provider.stderr", "000005-dispatch-provider.events", "000006-dispatch-result.md", "000007-dispatch-worker.log", "000008-dispatch-dispatch.json", "000009-finding-artifact"}
+	names := []string{"000001-dispatch-prompt", "000002-dispatch-prompt.txt", "000003-dispatch-provider.stdout", "000004-dispatch-provider.stderr", "000005-dispatch-provider.events", "000006-dispatch-result.md", "000007-dispatch-worker.log", "000008-dispatch-dispatch.json", "000009-finding-artifact", "000010-process"}
 	for _, name := range names {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("retained "+name), 0600); err != nil {
 			t.Fatal(err)

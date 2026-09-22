@@ -23,7 +23,7 @@ func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir st
 	if req.Admission == nil {
 		return nil, nil
 	}
-	r := &ReviewRange{Scope: "full", BaseCommit: pr.BaseCommit, Reason: "no successful review"}
+	r := &ReviewRange{Scope: "full", BaseCommit: pr.BaseCommit, Reason: "no prior successful review"}
 	c := req.Admission.Checkpoint
 	switch {
 	case c == nil:

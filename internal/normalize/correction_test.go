@@ -304,7 +304,9 @@ func (f normalizeRunnerFunc) Run(ctx context.Context, spec reviewer.ProcessSpec)
 }
 
 func TestCodexCorrectionOriginalDeadlineExpiresDuringResume(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	// Allow real Git workspace initialization even under parallel race/build
+	// load; the mock resume waits for this same original deadline to expire.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
 		return invalidSelection, session

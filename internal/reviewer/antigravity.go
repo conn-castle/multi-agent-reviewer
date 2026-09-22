@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // AntigravityReviewer invokes `agy --print` and extracts the successful
@@ -70,14 +72,18 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		"--output-format", "stream-json",
 		"--dangerously-skip-permissions",
 		"--model", req.Model,
-		"--effort", req.Reasoning,
 		"--print-timeout", formatPrintTimeout(printTimeoutFor(ctx)),
 	}
+	if reviewsettings.AntigravityModelEffort(req.Model) == "" {
+		args = append(args, "--effort", req.Reasoning)
+	}
 	spec := ProcessSpec{
-		Path: binary,
-		Args: args,
-		Dir:  req.CheckoutPath,
+		antigravityStallTimeout: 2 * time.Minute,
+		Path:                    binary,
+		Args:                    args,
+		Dir:                     req.CheckoutPath,
 		ExtraEnv: append([]EnvAssignment{
+			{Name: "GOTRACEBACK", Value: "all"},
 			{Name: "HOME", Value: runtime.Home},
 			{Name: "JETSKI_APP_DATA_DIR", Value: appData},
 			{Name: "TERM", Value: "dumb"},
@@ -348,8 +354,11 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 			return nil, classified(Antigravity, "extract", InvalidOutput, "result event is invalid")
 		}
 		if jsonRawString(result["status"]) != "SUCCESS" {
-			if jsonRawString(result["status"]) == "ERROR" && jsonRawString(result["error"]) == antigravityStreamInterrupted {
-				return nil, classified(Antigravity, "extract", NativeFailed, antigravityStreamInterrupted)
+			if jsonRawString(result["status"]) == "ERROR" {
+				if jsonRawString(result["error"]) == antigravityStreamInterrupted {
+					return nil, classified(Antigravity, "extract", NativeFailed, antigravityStreamInterrupted)
+				}
+				return nil, classified(Antigravity, "extract", NativeFailed, "native result reported ERROR; consult retained execution evidence")
 			}
 			return nil, classified(Antigravity, "extract", InvalidOutput, "result status is not SUCCESS")
 		}

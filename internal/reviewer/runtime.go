@@ -78,6 +78,10 @@ func ClassifyNativeFailure(provider, phase string, result ProcessResult, runErr 
 
 func classifyNativeFailure(provider, phase string, result ProcessResult, runErr error) error {
 	if runClassified := classifyRunError(provider, phase, runErr); runClassified != nil {
+		if result.stalled {
+			result.zero()
+			return runClassified
+		}
 		if Classify(runClassified) == NativeFailed {
 			if class, message, terminal := classifyProcessFailure(provider, result); terminal {
 				failure := processResultError(provider, phase, class, message, result)

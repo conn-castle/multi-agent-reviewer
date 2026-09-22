@@ -36,9 +36,9 @@ RUN apt-get update \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
-ADD --checksum=sha256:ddd3f0a6d7845b19ed380be3aec2f7279a00fdc0b50918fc92c6adf4398ba027 \
+ADD --checksum=sha256:ea16cc701e4ce62eb079e1d0520a56eb05f1d406fa6a72adda1998f79ff656e0 \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v0.20.0/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v0.22.0/al-linux-amd64 \
     /usr/local/bin/al
 COPY schemas /opt/mar/schemas
 WORKDIR /checkout
@@ -49,20 +49,20 @@ ADD --checksum=sha256:e5bb2084ccf45087bda1c9bffdea0eb15ee67f0b91646106e466714f9d
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
     /etc/ssl/certs/rds-ca-bundle.pem
-ADD --checksum=sha256:afada88676dfccea384e6cc28ae990b3e31bbc55f9d75c4697f902c757fa462b \
-    https://github.com/cli/cli/releases/download/v2.82.1/gh_2.82.1_linux_amd64.tar.gz \
+ADD --checksum=sha256:9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8 \
+    https://github.com/cli/cli/releases/download/v2.101.0/gh_2.101.0_linux_amd64.tar.gz \
     /tmp/gh.tgz
 RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
-    install -m 0555 /tmp/gh_2.82.1_linux_amd64/bin/gh /usr/local/bin/gh; \
-    rm -rf /tmp/gh.tgz /tmp/gh_2.82.1_linux_amd64
+    install -m 0555 /tmp/gh_2.101.0_linux_amd64/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tgz /tmp/gh_2.101.0_linux_amd64
 
 FROM runtime-base AS codex
-ENV MAR_NATIVE_VERSION=codex-0.153.0
+ENV MAR_NATIVE_VERSION=codex-0.155.1
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:856f408ea61b44a381b7d6fb7c82365dfcef649ae2a340fc01282cf63c30cd8a \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.153.0-linux-x64.tgz \
+ADD --checksum=sha256:f110cccdd50b0be8130b84f45b3144ea775c233f1c8bd8226da6ee719d63d206 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.155.1-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -77,21 +77,21 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.259
+ENV MAR_NATIVE_VERSION=claude-2.1.278
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:f7dd62ae415378018cd21dd950eb3bac174ab085830304d3b8b098146bfd47b6 \
+ADD --checksum=sha256:5c4735937844e84f8a93306e841a5b0e12252909b07870f789b190468da147ab \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.259/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.278/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.1.25-6680093607723008
+ENV MAR_NATIVE_VERSION=antigravity-1.2.7-6731160148115456
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:45ab4a99884de17af76565a4ff8d9762d6e960067bd008fde9b050ec8fc9e421 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.1.25-6680093607723008/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:e410dd56d8c213ef12643d3ff5eaaab57a17e05bbf72e9415322f23879fc4a18 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.7-6731160148115456/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -102,12 +102,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/antigravity
 
 FROM runtime-base AS grok
-ENV MAR_NATIVE_VERSION=grok-1.0.5
+ENV MAR_NATIVE_VERSION=grok-1.0.40
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:9ba87444e1819e8f6104adbbf4676a870c204380aa5c3e1c38a926c4ea677238 \
+ADD --checksum=sha256:92c997dfd109c0672d40d5ae6fbd15835d53ffaf12cf9ea124d22aaef3ff23fc \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.5-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.40-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok

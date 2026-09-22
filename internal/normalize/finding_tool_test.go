@@ -23,6 +23,21 @@ func toolEnv(source, state string) func(string) string {
 	}
 }
 
+func TestFindingHelpSucceedsWithoutReadingOrChangingSession(t *testing.T) {
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"help"}, {"add", "--help"}, {"list", "--help"}, {"remove", "--help"}, {"finish", "--help"}} {
+		var output bytes.Buffer
+		getenv := func(string) string { t.Fatal("help accessed session"); return "" }
+		if code := RunFindingTool(args, nil, &output, io.Discard, getenv); code != 0 {
+			t.Fatalf("%v: %s", args, output.String())
+		}
+		for _, flag := range []string{"--kind", "--reason", "--path", "--line", "--old-code", "--quote", "--within", "--id"} {
+			if !strings.Contains(output.String(), flag) {
+				t.Fatalf("help omitted %s", flag)
+			}
+		}
+	}
+}
+
 func TestFindingToolPreservesTextAndRepairsWithoutRegeneration(t *testing.T) {
 	dir := t.TempDir()
 	body := "Introduction.\r\n\r\nFirst issue: unsafe `$(echo nope)`.\r\n```go\r\npanic(\"bad\")\r\n```\r\n\r\nSecond issue — missing cleanup.\r\n"

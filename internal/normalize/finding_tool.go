@@ -51,6 +51,11 @@ func RunFindingTool(args []string, stdin io.Reader, stdout, stderr io.Writer, ge
 }
 
 func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(string) string) error {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") ||
+		len(args) == 2 && (args[1] == "--help" || args[1] == "-h") && (args[0] == "add" || args[0] == "list" || args[0] == "remove" || args[0] == "finish") {
+		_, err := io.WriteString(stdout, findingToolHelp)
+		return err
+	}
 	if len(args) == 0 {
 		return errors.New("use findings add|list|remove|finish; add reads original review text from stdin")
 	}
@@ -102,7 +107,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		quote := fs.String("quote", "", "code quote included in the review")
 		within := fs.String("within", "", "unaccounted passage ID from findings list")
 		if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
-			return errors.New("add accepts --kind finding|context, --reason, --path, --line, --old-code, --quote; send exact review text on stdin")
+			return errors.New("add accepts --kind finding|context, --reason, --path, --line, --old-code, --quote, --within; send exact review text on stdin")
 		}
 		text, err := io.ReadAll(io.LimitReader(stdin, ModelInputLimitBytes+1))
 		if err != nil || len(text) > ModelInputLimitBytes {

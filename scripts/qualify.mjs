@@ -59,7 +59,7 @@ try {
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
     });
     run('vet','go',['vet','./...']);
-    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs']);
+    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs']);
   } else if(mode==='native-corpus') {
     for(const key of ['MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH']) {
       if(!process.env[key]) throw Error('Missing '+key);

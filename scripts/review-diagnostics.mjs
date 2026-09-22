@@ -9,7 +9,7 @@ const digest = body => createHash('sha256').update(body).digest('hex');
 const identity = value => typeof value === 'string' && /^[a-zA-Z0-9_./:+@ -]{1,250}$/.test(value) ? value : undefined;
 const timestamp = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+-]+Z?$/.test(value) ? value : undefined;
 const number = value => Number.isFinite(value) && value >= 0 ? value : undefined;
-const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|diagnostic-\d+|finding-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
+const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|finding-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
 
 export function inspectRun(directory) {
   const root = resolve(directory);
@@ -160,11 +160,26 @@ export function inspectRun(directory) {
           capture.requested_model=identity(obj.requested_model);
           capture.requested_reasoning=identity(obj.requested_reasoning);
           capture.requested_review_intensity=identity(obj.requested_review_intensity);
+          capture.process_diagnostics = { available: false, samples: 0, unavailable: [] };
           if(Array.isArray(obj.invocations)) capture.invocations=obj.invocations.map(inv=>({number:number(inv.number),started:timestamp(inv.started),completed:timestamp(inv.finished),elapsed_ms:number(inv.elapsed_ms),exit_code:Number.isInteger(inv.exit_code)?inv.exit_code:undefined,signal:identity(inv.signal),outcome:identity(inv.outcome),native_status:identity(inv.native_status),conversation_id:identity(inv.conversation_id)}));
           for(const chunk of obj.chunks ?? []) {
             const name=basename(chunk.key);
             if(!evidenceChunkName.test(name)) throw Error('Invalid evidence chunk identity');
             checked(join(dirname(file),name),chunk.bytes,chunk.sha256);
+            if(chunk.stream==='process') {
+              capture.process_diagnostics.available=true;
+              for(const line of readFileSync(join(dirname(file),name),'utf8').trim().split('\n')) {
+                const event=JSON.parse(line);
+                if(event.event==='sample') {
+                  capture.process_diagnostics.samples++;
+                  for(const item of event.unavailable ?? []) {
+                    if(event.after_wait===true && ['native_process_group','native_process_stat'].includes(item)) continue;
+                    const safe=identity(item);
+                    if(safe && !capture.process_diagnostics.unavailable.includes(safe)) capture.process_diagnostics.unavailable.push(safe);
+                  }
+                }
+              }
+            }
             capture.uploads.push({stream:identity(chunk.stream),invocation:number(chunk.invocation),bytes:number(chunk.bytes),queued:timestamp(chunk.time),committed:timestamp(chunk.committed_at),upload_ms:number(chunk.upload_ms)});
           }
           capture.integrity='verified';

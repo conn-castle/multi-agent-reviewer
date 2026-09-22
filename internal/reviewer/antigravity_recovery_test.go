@@ -14,6 +14,21 @@ import (
 
 const recoveryConversation = "7c0b7af6-9405-47a0-a42c-7042fb5b78ee"
 
+func TestAntigravityServiceErrorIsNativeFailureNotMalformedOutput(t *testing.T) {
+	// Observed 1.2.7 result: valid envelope, exit zero, answer-shaped prose,
+	// but a terminal 503. Preserve the failure and do not publish or retry it.
+	process := successfulRecoveryProcess()
+	process.initial = recoveryStream(recoveryConversation, "ERROR", "Incomplete review text.", "API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.")
+	adapter, req, _, _ := recoveryAdapter(t, process)
+	err := adapter.Review(context.Background(), req)
+	if Classify(err) != NativeFailed || len(process.specs) != 1 {
+		t.Fatalf("service error misclassified or retried: %v, invocations=%d", err, len(process.specs))
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("failed native result published answer-shaped prose")
+	}
+}
+
 // The observed 1.1.25 envelope had an init identity, a result identity, an
 // answer-shaped response, ERROR, and this exact interruption diagnostic.
 func recoveryStream(id, status, body, message string) string {
@@ -38,6 +53,7 @@ func recoveryStreamEvents(id, status, body, message string, events ...string) st
 }
 
 type recoveryProcess struct {
+	stallTimeout                                                time.Duration
 	initial, continuation, stderr, continuationStderr, exitCode string
 	hang                                                        string
 	failContinuationLaunch                                      bool
@@ -47,6 +63,9 @@ type recoveryProcess struct {
 }
 
 func (r *recoveryProcess) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+	if r.stallTimeout > 0 {
+		spec.antigravityStallTimeout = r.stallTimeout
+	}
 	r.specs = append(r.specs, spec)
 	deadline, _ := ctx.Deadline()
 	r.deadlines = append(r.deadlines, deadline)
@@ -89,6 +108,7 @@ if [ -z "$conversation" ]; then
   printf '%s' "$AGY_TEST_INITIAL"
   printf '%s' "$AGY_TEST_STDERR" >&2
   if [ "$AGY_TEST_HANG" = initial ]; then sleep 20; fi
+  if [ "$AGY_TEST_HANG" = spin ]; then while :; do :; done; fi
 else
   test -f "$HOME/session-proof" || exit 19
   printf 'continuation native diagnostic\n' > "$diagnostic"

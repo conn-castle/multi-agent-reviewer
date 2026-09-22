@@ -1,0 +1,15 @@
+Usage: reviewer findings <command>
+
+add [--kind finding|context] [--reason TEXT] [--path FILE] [--line NUMBER]
+    [--old-code] [--quote TEXT] [--within ID]
+    Read one exact original review passage from stdin. Default kind: finding.
+    Context requires a reason. --within selects an unaccounted passage from list.
+list
+    Show accepted items, unaccounted passages, and completion status.
+remove --id ID
+    Remove one accepted item before replacing it.
+finish
+    Validate complete coverage and save the completed result.
+
+MAR_FINDINGS_SOURCE and MAR_FINDINGS_STATE identify the normalization session.
+Help does not require a session or modify its files.

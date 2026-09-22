@@ -20,6 +20,9 @@ var correctionInstructionFile string
 //go:embed instructions/correct-tool.md
 var toolCorrectionInstruction string
 
+//go:embed instructions/findings-help.txt
+var findingToolHelp string
+
 // A file-ending newline is editorial, not an added prompt byte. Preserve the
 // existing instruction versions and exact prompt bytes during this relocation.
 var extractionInstruction = strings.TrimSuffix(extractionInstructionFile, "\n")

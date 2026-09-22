@@ -266,7 +266,7 @@ Each turn's output, feedback, classification, and session identity are retained
 in the call history, alongside one native evidence index covering all processes.
 The host still validates source extraction, grouping, and final publication.
 
-Agent Layer v0.20.0 is checksum-pinned in the runtime image. It runs under the
+Agent Layer v0.22.0 is checksum-pinned in the runtime image. It runs under the
 same restricted identity and filtered environment as native tools, in a generated
 call-local project and empty Git repository (required by native Codex), with no
 reviewed PR files, repository instructions, or external MCP servers.

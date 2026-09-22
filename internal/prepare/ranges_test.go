@@ -100,6 +100,9 @@ func TestPreparationUsesCommonCheckpointAndFullPostableDiff(t *testing.T) {
 	if err != nil || frozen.HeadCommit != previous {
 		t.Fatalf("pinned preparation %s %v", frozen.HeadCommit, err)
 	}
+	if frozen.Manifest.ReviewRange.Reason != "no prior successful review" {
+		t.Fatalf("initial scope must describe prior history, not current reviewer results: %+v", frozen.Manifest.ReviewRange)
+	}
 }
 
 func TestSettingsChangesAndNewReviewerKeepCommonCheckpoint(t *testing.T) {

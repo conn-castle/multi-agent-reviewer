@@ -50,7 +50,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 		ExtraEnv: []reviewer.EnvAssignment{
 			{Name: "HOME", Value: home}, {Name: "CODEX_HOME", Value: auth},
 			{Name: "CODEX_DISABLE_AUTO_UPDATE", Value: "1"},
-			{Name: "AL_VERSION", Value: "0.20.0"}, {Name: "AL_NO_NETWORK", Value: "1"},
+			{Name: "AL_VERSION", Value: agentLayerVersion}, {Name: "AL_NO_NETWORK", Value: "1"},
 			{Name: "MAR_FINDINGS_SOURCE", Value: req.InputPath}, {Name: "MAR_FINDINGS_STATE", Value: statePath},
 		}}
 	if err := prepareDispatchProject(ctx, spec); err != nil {

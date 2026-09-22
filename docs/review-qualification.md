@@ -6,6 +6,24 @@ first test of native review, extraction, or GitHub publication.
 
 ## Gates
 
+Native execution evidence includes a `process` stream with start/deadline,
+five-second process-group and cgroup resource samples, stdout/stderr consumption
+counters and delays, host termination signals, and final exit/resource accounting.
+Resource counters describe the container cgroup; they are not exclusively model
+CPU/memory. Missing measurements are explicitly unavailable, not zero. The offline
+diagnostics report separates resource-measurement availability from complete
+retention of emitted output. Earlier runs may have no resource measurements.
+
+Local regressions distinguish native nonzero/signal exits from MAR cancellation
+and exercise blocked output consumption. Opt-in provider-container tests
+`TestContainerResourceDiagnostics` and
+`TestContainerOOMIsDistinguishableFromHostCancellation` exercise real cgroup
+measurements and a child OOM kill under an explicit Docker memory limit.
+These tests do not prove Fargate counter visibility or explain unexposed native
+internals. Abrupt host destruction may lose the final unflushed samples; retained
+ECS lifecycle evidence remains necessary. A complete capture is not a claim that
+every provider-internal failure can be diagnosed.
+
 | Gate | Actual boundaries exercised | Deliberate substitutions / limits |
 | --- | --- | --- |
 | Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real stage loading and controlled normalization with an unchanged nonempty finding, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility. |
@@ -25,7 +43,7 @@ failed provider, missing evidence or wrong model is **not a pass** for that chec
 Do not switch models, weaken assertions or keep retrying until a model produces
 a passing answer. Investigate each failure and retain it.
 
-Local integration requires the pinned Agent Layer executable (v0.20.0) on
+Local integration requires the pinned Agent Layer executable (v0.22.0) on
 `PATH`, as CI installs it—not a version launcher that needs the developer's
 home/cache. Native fixtures deliberately use isolated homes and disable network
 access. A launcher reporting "version is not cached" in that environment is a
@@ -76,7 +94,7 @@ node scripts/qualify.mjs local
 This starts test-only PostgreSQL and LocalStack containers on loopback ports
 15433 and 14566, then runs the full Go suite with PostgreSQL/service integration
 enabled and race detection, vet and Node diagnostics/qualification tests. It does not use cloud credentials.
-The ordinary PR/push Tests workflow installs checksum-pinned Agent Layer v0.20.0
+The ordinary PR/push Tests workflow installs checksum-pinned Agent Layer v0.22.0
 and runs this command, independently of releases. Local runs require that CLI on
 PATH, along with the GitHub CLI. A real `gh` subprocess test uses a local HTTPS
 server and synthetic credentials to verify recovery from a transient GitHub
@@ -226,3 +244,19 @@ The repeated merge-bar extraction error is a model-quality regression case,
 not a proven deterministic parser defect. A passing live sample is not a
 guarantee against recurrence. No model-specific native review instructions or
 summary-heading deletion heuristics are added to conceal this limitation.
+
+## Antigravity renderer stall containment
+
+Antigravity remains enabled. Its native process is stopped when both stdout has
+made no progress for two minutes and the native PID has continuously consumed at
+least 80% of one CPU core during that period. Busy child tools, quiet network
+waits, and missing CPU measurements do not establish this condition. The existing
+overall deadline still bounds those cases.
+
+MAR retains an `antigravity_stall` process event, requests Go diagnostic stacks
+with SIGQUIT, keeps native-log/stderr capture active, and performs bounded
+process-group cleanup. The result is `native_failed`, not successful partial
+output. It is not automatically continued. Other successful reviewers still
+proceed through normalization and publication; the failed reviewer is explicitly
+identified by the existing availability summary. If no reviewer succeeds, the
+run remains failed. This contains the native rendering defect; it does not fix it.

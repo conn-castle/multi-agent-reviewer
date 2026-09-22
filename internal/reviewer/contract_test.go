@@ -385,6 +385,32 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 	}
 }
 
+func TestAntigravityModelEncodesEffortWithoutDuplicateFlag(t *testing.T) {
+	for _, effort := range []string{"low", "medium", "high"} {
+		t.Run(effort, func(t *testing.T) {
+			req, root := testRequest(t)
+			req.Model, req.Reasoning = "gemini-3.8-flash-"+effort, effort
+			auth := filepath.Join(root, "auth")
+			if err := os.Mkdir(auth, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			runner := &captureRunner{stdout: []byte(`{"event":"result","result":{"status":"SUCCESS","response":"native review"}}`)}
+			adapter := testAdapter(t, Antigravity, Config{Binary: "/bin/true", AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Runner: runner})
+			if err := adapter.Review(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if argValue(runner.spec.Args, "--model") != req.Model {
+				t.Fatalf("model selection lost: %v", runner.spec.Args)
+			}
+			for _, arg := range runner.spec.Args {
+				if arg == "--effort" {
+					t.Fatalf("duplicate reasoning selection: %v", runner.spec.Args)
+				}
+			}
+		})
+	}
+}
+
 func TestClaudeReasoningAndReviewIntensityAreIndependent(t *testing.T) {
 	for _, reasoning := range []string{"low", "high"} {
 		for _, intensity := range []string{"", "low", "medium", "high"} {

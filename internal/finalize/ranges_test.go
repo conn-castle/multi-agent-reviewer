@@ -40,6 +40,9 @@ func TestFullAdmittedReviewDoesNotClaimIncrementalScope(t *testing.T) {
 	if !strings.Contains(r.Body, "full review") || strings.Contains(r.Body, "Earlier findings are not reassessed") {
 		t.Fatalf("full review mislabeled as incremental: %s", r.Body)
 	}
+	if !strings.Contains(r.Body, "range selected before this run: no successful review") || !strings.Contains(r.Body, "Looks good.") {
+		t.Fatalf("historical range reason confused with current review outcome: %s", r.Body)
+	}
 }
 
 func TestScopeIsCommonAcrossConfiguredReviewers(t *testing.T) {

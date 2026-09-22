@@ -226,7 +226,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	var summary strings.Builder
 	if runRaw != nil {
 		if scope := run.ReviewRange; scope != nil {
-			fmt.Fprintf(&summary, "%s review `%s...%s` (%s).\n", scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
+			fmt.Fprintf(&summary, "%s review `%s...%s` (range selected before this run: %s).\n", scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
 		}
 		if run.ReviewRange != nil && run.ReviewRange.Scope == "incremental" {
 			summary.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved.\n\n")

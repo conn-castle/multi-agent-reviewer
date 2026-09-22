@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -29,16 +30,17 @@ type Runner interface {
 // ProcessSpec is the native process boundary. Child environments start empty
 // plus a short common/provider allowlist and explicit assignments.
 type ProcessSpec struct {
-	Path            string
-	Args            []string
-	Dir             string
-	ExtraEnv        []EnvAssignment
-	ExtraAllow      []string
-	Limit           int
-	Stdin           []byte
-	Credential      *syscall.Credential
-	Evidence        *EvidenceConfig
-	DiagnosticFiles []string
+	antigravityStallTimeout time.Duration
+	Path                    string
+	Args                    []string
+	Dir                     string
+	ExtraEnv                []EnvAssignment
+	ExtraAllow              []string
+	Limit                   int
+	Stdin                   []byte
+	Credential              *syscall.Credential
+	Evidence                *EvidenceConfig
+	DiagnosticFiles         []string
 	// capture is owned and finalized by the Antigravity review when its two
 	// bounded native invocations share one immutable evidence index.
 	capture *evidenceCapture
@@ -53,6 +55,7 @@ type EnvAssignment struct {
 // ProcessResult is transport-only. Callers must not embed Stdout/Stderr in
 // errors, logs, or manifests.
 type ProcessResult struct {
+	stalled   bool
 	StartedAt time.Time
 	ExitedAt  time.Time
 	ExitCode  int
@@ -164,22 +167,58 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 		cmd.SysProcAttr.Credential = &cred
 	}
 	cmd.WaitDelay = waitHangDelay
-	attachProcessGroupCancel(cmd)
+	diagnostics := newProcessDiagnostics(capture, cmd.Stdout, cmd.Stderr)
+	if diagnostics == nil && spec.antigravityStallTimeout > 0 {
+		diagnostics = &processDiagnostics{stream: io.Discard, started: time.Now(), stdout: &observedOutput{writer: cmd.Stdout}, stderr: &observedOutput{writer: cmd.Stderr}}
+	}
+	if diagnostics != nil {
+		cmd.Stdout, cmd.Stderr = diagnostics.stdout, diagnostics.stderr
+	}
+	attachProcessGroupCancel(cmd, diagnostics)
 
 	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
+		diagnostics.event("launch_failed", map[string]any{"error_type": fmt.Sprintf("%T", err), "errno": int(signalErrno(err)), "cancelled": ctx.Err() != nil})
 		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
 	}
+	deadline, hasDeadline := ctx.Deadline()
+	diagnostics.event("started", map[string]any{"pid": cmd.Process.Pid, "deadline": deadline, "has_deadline": hasDeadline})
 	finishFiles := capture.followFiles(spec.DiagnosticFiles)
+	stalled := false
+	detector := antigravityStall{timeout: spec.antigravityStallTimeout}
+	finishDiagnostics := diagnostics.monitor(cmd.Process.Pid, func(fields map[string]any) {
+		if ctx.Err() != nil || stalled || !detector.observe(time.Now(), cmd.Process.Pid, fields) {
+			return
+		}
+		stalled = true
+		diagnostics.event("antigravity_stall", map[string]any{"pid": cmd.Process.Pid, "silence_threshold_ms": spec.antigravityStallTimeout.Milliseconds(), "minimum_user_cpu_fraction": 0.8})
+		// SIGQUIT asks the native Go runtime for stacks. Keep file followers alive
+		// while it flushes, then use the existing bounded process-group cleanup.
+		err := syscall.Kill(cmd.Process.Pid, syscall.SIGQUIT)
+		signalDiagnostic(diagnostics, cmd.Process.Pid, syscall.SIGQUIT, err)
+		timer := time.NewTimer(terminateGrace)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+		_ = cmd.Cancel()
+	})
 	waitErr := cmd.Wait()
 	exitedAt := time.Now()
+	finishDiagnostics()
 	finishFiles()
 	result := ProcessResult{Stdout: stdout.bytes(), Stderr: stderr.bytes(), StartedAt: startedAt, ExitedAt: exitedAt}
 	if cmd.ProcessState != nil {
 		result.ExitCode, result.Signal = processOutcome(cmd.ProcessState)
 	}
+	diagnostics.exit(ctx, result, cmd.ProcessState, waitErr)
 	if ctx.Err() != nil {
 		return result, ctx.Err()
+	}
+	if stalled {
+		result.stalled = true
+		return result, classified(Antigravity, "print", NativeFailed, "native renderer stalled: no stdout progress with sustained CPU use; diagnostic stacks requested and process stopped")
 	}
 	if stdout.overflow || stderr.overflow {
 		return result, classified("", "process", InvalidOutput, "native transport output exceeded the parsing limit; consult execution evidence")
@@ -198,7 +237,7 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	return ProcessResult{}, classified("", "process", NativeFailed, "native process wait failed")
 }
 
-func attachProcessGroupCancel(cmd *exec.Cmd) {
+func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics) {
 	var once sync.Once
 	var cancelErr error
 	cmd.Cancel = func() error {
@@ -208,6 +247,7 @@ func attachProcessGroupCancel(cmd *exec.Cmd) {
 		pid := cmd.Process.Pid
 		once.Do(func() {
 			cancelErr = syscall.Kill(-pid, syscall.SIGTERM)
+			signalDiagnostic(diagnostics, pid, syscall.SIGTERM, cancelErr)
 			if errors.Is(cancelErr, syscall.ESRCH) {
 				cancelErr = nil
 				return
@@ -223,7 +263,9 @@ func attachProcessGroupCancel(cmd *exec.Cmd) {
 						return
 					}
 				case <-deadline.C:
-					if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
+					err := syscall.Kill(-pid, syscall.SIGKILL)
+					signalDiagnostic(diagnostics, pid, syscall.SIGKILL, err)
+					if err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
 						cancelErr = err
 					}
 					return

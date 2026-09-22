@@ -47,7 +47,7 @@
     <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
     <section class="card" aria-labelledby="followups_heading">
       <h2 id="followups_heading">Automatic follow-up reviews</h2>
-      <p class="muted">Each pull request starts with a full review. Later reviews cover changes since each provider’s last successful review when that history is still applicable. The default is 2 follow-ups: 3 automatic reviews including the initial review. Set 0 to disable automatic follow-ups. Admitted attempts count even if they fail. Explicit review requests bypass the limit and neither consume nor reset this allowance.</p>
+      <p class="muted">Each pull request starts with a full review. Later reviews cover changes since the last reviewed commit when that history is still applicable. All reviewers share that starting point; a commit counts as reviewed when at least one reviewer succeeds. The default is 2 follow-ups: 3 automatic reviews including the initial review. Set 0 to disable automatic follow-ups. Admitted attempts count even if they fail. Explicit review requests bypass the limit and neither consume nor reset this allowance.</p>
       {{if .Settings.Repository.ID}}<span class="badge" id="followups_source">{{if .Settings.FollowupsInherited}}Installation default{{else}}Repository override{{end}}</span><label class="checkbox-label inheritance-control"><input type="checkbox" name="followups_inherit" data-inherit="followups_fields" data-source="followups_source" {{if .Settings.FollowupsInherited}}checked{{end}}> Use installation defaults</label>{{end}}
       <fieldset id="followups_fields">
         <legend class="sr-only">Automatic follow-up limit</legend>

@@ -125,6 +125,17 @@ test('reports verified capture without printing native content',()=>{
   assert.ok(!JSON.stringify(report).includes('private native text'));
 });
 
+test('resource evidence reports measurement gaps without exposing arbitrary event data',()=>{
+  const {root,dir}=fixture();
+  const body=Buffer.from(JSON.stringify({event:'sample',unavailable:['memory.events'],private_text:'DO NOT REPORT'})+'\n');
+  writeFileSync(join(dir,'000001-process'),body);
+  writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',complete:true,chunks:[{stream:'process',key:'native/000001-process',bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}]}));
+  const report=inspectRun(root);
+  assert.deepEqual(report.captures[0].process_diagnostics,{available:true,samples:1,unavailable:['memory.events']});
+  assert.equal(report.captures[0].integrity,'verified');
+  assert.ok(!JSON.stringify(report).includes('DO NOT REPORT'));
+});
+
 test('recovered native interruption stays successful with both invocation diagnostics',()=>{
   const {root,dir}=fixture();
   const chunks=[];
