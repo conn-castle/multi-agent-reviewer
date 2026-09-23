@@ -17,12 +17,13 @@ Commands
 Finding
 
 reviewer findings add <<'JSON'
-{"kind":"finding","start_index":120,"end_index":170,
- "body":"`first` panics on an empty list; check the length.",
- "comment":"### Handle empty lists\n\n`first` panics when the list is empty. Check the length before indexing."}
+{"kind":"finding","start_index":120,"end_index":185,
+ "body":"- [P1] `first` panics on an empty list — internal/list.go:42-42",
+ "comment":"### [P1] Handle empty lists\n\n`first` panics when the list is empty. Check the length before indexing.",
+ "path":"internal/list.go","line":42}
 JSON
 
-  Optional location fields, only when the review states them:
+  Location fields, use whenever the finding passage states them; otherwise omit:
     "path":"internal/list.go"   file the review names
     "line":42                   code line the review names
     "side":"LEFT"               only for deleted or previous code; default RIGHT
@@ -54,8 +55,11 @@ Rules
     that supports each comment.
   - comment: a short Markdown heading, then clear prose describing the issue
     and its consequence. Include the review's proposed fix when it gives one.
-    Keep qualifications, uncertainty and meaningful code examples. Do not
-    invent a fix, severity, evidence or a stronger claim. MAR adds reviewer
+    Keep qualifications, uncertainty, meaningful code examples and any exact
+    source-stated priority label (for example [P1]) in the comment. Copy any
+    source-stated file and line into path and line; a known checkout root such as
+    /work/checkout/ may be included and will be mapped to a repository path.
+    Do not invent a fix, priority, evidence or a stronger claim. MAR adds reviewer
     attribution and location notes; do not add them. Comments must fit one
     GitHub comment and must not contain control characters, credentials or
     "<!-- mar-review".

@@ -152,7 +152,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "const": "source-extraction.v5"
+          "const": "source-extraction.v6"
         }
       }
     },

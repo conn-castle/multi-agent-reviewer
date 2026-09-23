@@ -221,7 +221,7 @@ func TestExtractionSplitsCompoundPassageIntoOverlappingNormalizedFindings(t *tes
 		t.Fatalf("extraction must be one session and never group: %v", n.calls)
 	}
 	call := result.Log[0]
-	if call.ReviewerID != "opus-low" || call.Attempt != "a1" || call.Input != source || call.InstructionVersion != "source-extraction.v5" || call.SchemaVersion != ExtractionSchemaVersion {
+	if call.ReviewerID != "opus-low" || call.Attempt != "a1" || call.Input != source || call.InstructionVersion != "source-extraction.v6" || call.SchemaVersion != ExtractionSchemaVersion {
 		t.Fatalf("call evidence not linked to source: %+v", call)
 	}
 	if call.FindingHelpSHA256 != sha256Hex([]byte(findingToolHelp)) || call.InstructionVersion == call.SchemaVersion {

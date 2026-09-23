@@ -312,7 +312,10 @@ in the prompt. The agent uses the local `reviewer findings` CLI in its isolated
 container. `add` reads one JSON object on stdin: the exact source range as
 zero-based UTF-8 byte offsets with exclusive end, the exact bytes of that range,
 and either a normalized `comment` (findings, with optional reported code
-location) or a `reason` (context). Nothing is trimmed, searched, or repaired;
+location) or a `reason` (context). The extraction instructions tell the agent
+to preserve any priority label, file and line stated in the native review;
+location fields remain optional in the tool, so model behavior determines
+whether that context is supplied. Nothing is trimmed, searched, or repaired;
 exact byte equality is required. `list` shows saved entries and unaccounted
 text; `remove --id` removes an entry for replacement; `finish` checks that the
 union of saved ranges covers all non-whitespace text. Findings may share or
