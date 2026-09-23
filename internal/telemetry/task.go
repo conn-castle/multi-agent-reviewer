@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // Fargate metadata is read by the trusted host, not supplied to native agents.
@@ -42,7 +45,7 @@ func (t *Trace) captureTask(ctx context.Context) error {
 	} // Local and Lambda execution have no ECS metadata.
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "http" || u.Host != "169.254.170.2" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("task timing metadata endpoint is invalid")
+		return failure.New("task timing metadata endpoint is invalid")
 	}
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
 	defer client.CloseIdleConnections()
@@ -54,7 +57,8 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 	body, err := readTaskTiming(readCtx, client, endpoint)
 	stopRead()
 	if err != nil {
-		return errors.New("task timing metadata could not be read")
+		// readTaskTiming authors the specific reason at its root.
+		return err
 	}
 	// Local metadata and the remote S3 write have independent bounded budgets.
 	// Credential discovery/TLS must not spend the metadata request's remainder.
@@ -62,35 +66,45 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 	defer stopWrite()
 	size, sum := artifacts.HashBytes(body)
 	if err := t.store.PutImmutable(writeCtx, t.bucket, t.prefix+"/task.json", bytes.NewReader(body), size, sum, "application/json"); err != nil {
-		return errors.New("task timing metadata could not be retained")
+		// The S3 cause keeps its allowlisted service metadata.
+		return failure.Wrap("task timing metadata could not be retained", err)
 	}
 	return nil
 }
 
+// readTaskTiming returns MAR-authored failures that name which check failed;
+// the metadata response body and transport text never reach the message.
 func readTaskTiming(ctx context.Context, client *http.Client, endpoint string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, failure.Wrap("task timing metadata request could not be built", err)
 	}
 	response, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, failure.Wrap("task timing metadata request failed", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, errors.New("metadata status")
+		return nil, failure.New(fmt.Sprintf("task timing metadata returned HTTP %d", response.StatusCode))
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
-	if err != nil || len(raw) > 1<<20 {
-		return nil, errors.New("metadata size")
+	if err != nil {
+		return nil, failure.Wrap("task timing metadata response could not be read", err)
+	}
+	if len(raw) > 1<<20 {
+		return nil, failure.New("task timing metadata exceeds 1 MiB")
 	}
 	var timing taskTiming
 	if err := json.Unmarshal(raw, &timing); err != nil {
-		return nil, err
+		return nil, failure.Wrap("task timing metadata is not valid JSON", err)
 	}
 	if !strings.HasPrefix(timing.TaskARN, "arn:aws:ecs:") || !strings.Contains(timing.TaskARN, ":task/") {
-		return nil, errors.New("metadata task identity")
+		return nil, failure.New("task timing metadata does not identify an ECS task")
 	}
 	timing.Version = "task-timing.v1"
-	return json.Marshal(timing)
+	body, err := json.Marshal(timing)
+	if err != nil {
+		return nil, failure.Wrap("task timing metadata could not be encoded", err)
+	}
+	return body, nil
 }

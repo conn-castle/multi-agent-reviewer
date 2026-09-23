@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/extraction-launch-evidence.v1.schema.json",
+  "title": "Extraction launch evidence v1",
+  "description": "Trusted orchestration record of an extraction task that ended without committing its manifest. Unsafe causes are withheld.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "recorded_at",
+    "run_id",
+    "provider",
+    "provider_attempt_id",
+    "normalization_attempt_id",
+    "execution_arn",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "extraction-launch-evidence.v1"
+    },
+    "recorded_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "reviewer_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "provider": {
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "grok"
+      ]
+    },
+    "provider_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "normalization_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "execution_arn": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "task_arn": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "cause": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 65536
+    },
+    "cause_withheld": {
+      "const": true
+    }
+  },
+  "not": {
+    "required": [
+      "cause",
+      "cause_withheld"
+    ]
+  }
+}

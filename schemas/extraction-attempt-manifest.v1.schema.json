@@ -1,0 +1,390 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/extraction-attempt-manifest.v1.schema.json",
+  "title": "Per-source extraction attempt manifest v1",
+  "description": "Written last under runs/<run>/extraction/<reviewer-key>/<normalization-attempt>/manifest.json. Object paths are extraction-relative except input, launch_evidence and execution_evidence, which are run-relative.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "provider",
+    "provider_attempt_id",
+    "normalization_attempt_id",
+    "outcome",
+    "classification",
+    "started_at",
+    "completed_at",
+    "elapsed_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "extraction-attempt-manifest.v1"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "reviewer_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "provider": {
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "grok"
+      ]
+    },
+    "provider_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "normalization_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_manifest",
+        "provider_attempt",
+        "source"
+      ],
+      "properties": {
+        "run_manifest": {
+          "$ref": "#/$defs/linkedObject"
+        },
+        "provider_attempt": {
+          "$ref": "#/$defs/linkedObject"
+        },
+        "source": {
+          "$ref": "#/$defs/linkedObject"
+        }
+      }
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reasoning": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outcome": {
+      "enum": [
+        "success",
+        "failed"
+      ]
+    },
+    "classification": {
+      "enum": [
+        "success",
+        "invalid_request",
+        "authentication_required",
+        "launch_failed",
+        "native_failed",
+        "usage_limit",
+        "invalid_output",
+        "credential_detected",
+        "timed_out",
+        "cancelled",
+        "artifact_transfer_failed"
+      ]
+    },
+    "failure": {
+      "type": "string",
+      "maxLength": 2048
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "completed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "elapsed_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "native_exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "native_signal": {
+      "type": "string"
+    },
+    "container_exit_code": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 255
+    },
+    "recorded_by": {
+      "const": "orchestration"
+    },
+    "launch_evidence": {
+      "$ref": "#/$defs/linkedObject"
+    },
+    "instruction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256",
+        "version"
+      ],
+      "properties": {
+        "path": {
+          "const": "instruction"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "version": {
+          "const": "source-extraction.v5"
+        }
+      }
+    },
+    "extraction_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "const": "extraction-output"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "call_log": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "const": "call-log"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "execution_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "complete"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^extraction/.+/index\\.json$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "gap": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "discarded_extraction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "reason"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reason": {
+          "const": "credential_detected"
+        }
+      }
+    }
+  },
+  "dependentRequired": {
+    "model": [
+      "reasoning"
+    ],
+    "reasoning": [
+      "model"
+    ],
+    "recorded_by": [
+      "launch_evidence"
+    ],
+    "launch_evidence": [
+      "recorded_by"
+    ],
+    "input": [
+      "model"
+    ]
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "success"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "required": [
+          "input",
+          "instruction",
+          "extraction_output",
+          "call_log",
+          "execution_evidence"
+        ],
+        "properties": {
+          "classification": {
+            "const": "success"
+          },
+          "discarded_extraction": false,
+          "recorded_by": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "failed"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "classification": {
+            "not": {
+              "const": "success"
+            }
+          },
+          "extraction_output": false
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "recorded_by"
+        ]
+      },
+      "then": {
+        "properties": {
+          "classification": {
+            "enum": ["launch_failed", "timed_out"]
+          },
+          "instruction": false,
+          "call_log": false,
+          "execution_evidence": false,
+          "extraction_output": false,
+          "discarded_extraction": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "classification": {
+            "const": "credential_detected"
+          }
+        },
+        "required": [
+          "classification"
+        ]
+      },
+      "then": {
+        "required": [
+          "discarded_extraction"
+        ]
+      },
+      "else": {
+        "properties": {
+          "discarded_extraction": false
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "linkedObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+          "not": {
+            "pattern": "(^|/)\\.{1,2}(/|$)"
+          }
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}

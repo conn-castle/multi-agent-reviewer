@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -43,15 +44,16 @@ func checkPendingUpdate(ctx context.Context, api cloudFormationAPI, stack *types
 		return nil
 	}
 	u, ok := api.(updateAPI)
+	name := stackLabel(aws.ToString(stack.StackName))
 	if !ok || aws.ToString(stack.ChangeSetId) == "" {
-		return fmt.Errorf("stack %s has an update in progress that this installer cannot identify; wait for it to finish", aws.ToString(stack.StackName))
+		return fail("stack_update_unidentified", fmt.Sprintf("stack %s has an update in progress that this installer cannot identify; wait for it to finish", name), nil)
 	}
 	change, err := u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: stack.ChangeSetId})
 	if err != nil {
-		return fmt.Errorf("inspect active update: %w", err)
+		return awsFailure(ctx, "change_set_inspect_failed", "inspect active update", "CloudFormation", "DescribeChangeSet", name, err)
 	}
 	if change == nil || aws.ToString(change.StackId) != aws.ToString(stack.StackId) || releaseID(&types.Stack{Tags: change.Tags}) != id {
-		return fmt.Errorf("stack %s is updating to another release; wait for that operation before installing", aws.ToString(stack.StackName))
+		return fail("stack_update_other_release", fmt.Sprintf("stack %s is updating to another release; wait for that operation before installing", name), nil)
 	}
 	return nil
 }
@@ -89,26 +91,26 @@ func updateTags(previous []types.Tag, id string) []types.Tag {
 func safeChanges(changes []types.Change, out io.Writer) error {
 	for _, change := range changes {
 		r := change.ResourceChange
-		if r == nil || aws.ToString(r.ResourceType) == "" || aws.ToString(r.LogicalResourceId) == "" {
-			return fmt.Errorf("change set contains an unrecognized resource change; no update executed")
+		if r == nil || !safeName(aws.ToString(r.ResourceType), 256) || !safeName(aws.ToString(r.LogicalResourceId), 256) || !safeName(string(r.Action), 64) {
+			return fail("change_set_unsafe", "change set contains an unrecognized resource change; no update executed", nil)
 		}
 		kind, name := aws.ToString(r.ResourceType), aws.ToString(r.LogicalResourceId)
 		fmt.Fprintf(out, "  %s %s (%s), replacement=%s\n", r.Action, name, kind, r.Replacement)
 		if r.Action != types.ChangeActionAdd && r.Action != types.ChangeActionModify {
-			return fmt.Errorf("update would %s %s; removal/import/indeterminate changes require a separately reviewed migration", r.Action, name)
+			return fail("change_set_unsafe", fmt.Sprintf("update would %s %s; removal/import/indeterminate changes require a separately reviewed migration", r.Action, name), nil)
 		}
 		if kind == "AWS::Lambda::Url" && r.Action == types.ChangeActionModify && !stableFunctionURL(r, changes) {
-			return fmt.Errorf("update could change the Function URL configuration/identity (%s); a separately reviewed migration is required", name)
+			return fail("change_set_unsafe", fmt.Sprintf("update could change the Function URL configuration/identity (%s); a separately reviewed migration is required", name), nil)
 		}
 		protected := kind == "AWS::StepFunctions::StateMachine" || kind == "AWS::CloudFormation::Stack"
 		for _, prefix := range []string{"AWS::S3::", "AWS::ECR::", "AWS::RDS::", "AWS::EFS::", "AWS::DynamoDB::", "AWS::SecretsManager::", "AWS::SSM::"} {
 			protected = protected || strings.HasPrefix(kind, prefix)
 		}
 		if protected && r.Action == types.ChangeActionModify && r.Replacement != types.ReplacementFalse {
-			return fmt.Errorf("update could replace persistent state or a stable endpoint/workflow (%s); a separately reviewed migration is required", name)
+			return fail("change_set_unsafe", fmt.Sprintf("update could replace persistent state or a stable endpoint/workflow (%s); a separately reviewed migration is required", name), nil)
 		}
 		if kind == "AWS::CloudFormation::Stack" {
-			return fmt.Errorf("nested stack changes require a separately reviewed migration")
+			return fail("change_set_unsafe", "nested stack changes require a separately reviewed migration", nil)
 		}
 	}
 	return nil
@@ -147,8 +149,9 @@ func stableFunctionURL(url *types.ResourceChange, changes []types.Change) bool {
 
 func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack, input *cloudformation.CreateStackInput, id string, out io.Writer) error {
 	u, ok := api.(updateAPI)
+	label := stackLabel(aws.ToString(stack.StackName))
 	if !ok || (aws.ToString(input.TemplateBody) == "" && aws.ToString(input.TemplateURL) == "") {
-		return fmt.Errorf("updating %s requires a complete release template and change-set support", aws.ToString(stack.StackName))
+		return fail("update_template_missing", fmt.Sprintf("updating %s requires a complete release template and change-set support", label), nil)
 	}
 	// Stable for a retried plan, different after an intervening stack operation.
 	stamp := aws.ToTime(stack.CreationTime)
@@ -157,6 +160,9 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	}
 	sum := sha256.Sum256([]byte(id + aws.ToString(stack.StackId) + stamp.UTC().Format(time.RFC3339Nano)))
 	name := fmt.Sprintf("mar-%x", sum)
+	planFailure := func(err error) error {
+		return withStack(err, aws.ToString(stack.StackId), name)
+	}
 	_, err := u.CreateChangeSet(ctx, &cloudformation.CreateChangeSetInput{
 		StackName: stack.StackId, ChangeSetName: aws.String(name), ChangeSetType: types.ChangeSetTypeUpdate,
 		Description:  aws.String("mar release " + id),
@@ -165,85 +171,92 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	})
 	var exists *types.AlreadyExistsException
 	if err != nil && !errors.As(err, &exists) {
-		return fmt.Errorf("prepare update for %s (rerun to resume an uncertain request): %w", aws.ToString(stack.StackName), err)
+		return planFailure(awsFailure(ctx, "change_set_create_failed", fmt.Sprintf("prepare update for %s (rerun to resume an uncertain request)", label), "CloudFormation", "CreateChangeSet", name, err))
 	}
 	fmt.Fprintln(out, "Preparing update", aws.ToString(stack.StackName), name)
+	slog.InfoContext(ctx, "stack_update_planning", "stack", label, "stack_id", aws.ToString(stack.StackId), "change_set", name, "release_id", id)
 	var change *cloudformation.DescribeChangeSetOutput
 	for {
 		change, err = u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(name)})
 		if err != nil {
-			return fmt.Errorf("inspect update plan: %w", err)
+			return planFailure(awsFailure(ctx, "change_set_inspect_failed", "inspect update plan", "CloudFormation", "DescribeChangeSet", name, err))
 		}
 		if change == nil {
-			return fmt.Errorf("CloudFormation returned no update plan")
+			return planFailure(fail("change_set_invalid", "CloudFormation returned no update plan", nil))
 		}
 		if change.Status != types.ChangeSetStatusCreatePending && change.Status != types.ChangeSetStatusCreateInProgress {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("local plan wait interrupted; rerun this release to resume: %w", ctx.Err())
+			return planFailure(fail("local_wait_interrupted", "local plan wait interrupted; rerun this release to resume", ctx.Err()))
 		case <-time.After(5 * time.Second):
 		}
 	}
 	if aws.ToString(change.ChangeSetId) == "" {
-		return fmt.Errorf("CloudFormation returned an update plan without an identity")
+		return planFailure(fail("change_set_invalid", "CloudFormation returned an update plan without an identity", nil))
 	}
 	if aws.ToString(change.StackId) != aws.ToString(stack.StackId) || releaseID(&types.Stack{Tags: change.Tags}) != id {
-		return fmt.Errorf("update plan does not match the requested stack/release")
+		return planFailure(fail("change_set_mismatch", "update plan does not match the requested stack/release", nil))
 	}
+	// CloudFormation's plan reason is shown to the operator only; errors and
+	// logs carry the plan status and name instead.
+	reason := aws.ToString(change.StatusReason)
 	if change.Status == types.ChangeSetStatusFailed && change.ExecutionStatus == types.ExecutionStatusUnavailable {
 		// Delete only this unexecuted, identified failed plan. Never delete an
 		// executing change set or a stack. A future retry can recreate the plan.
 		if _, err := u.DeleteChangeSet(ctx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
-			return fmt.Errorf("failed update plan could not be cleared for retry: %w", err)
+			return planFailure(awsFailure(ctx, "change_set_delete_failed", "failed update plan could not be cleared for retry", "CloudFormation", "DeleteChangeSet", name, err))
 		}
-		if strings.Contains(aws.ToString(change.StatusReason), "didn't contain changes") {
+		if strings.Contains(reason, "didn't contain changes") {
 			current, err := findStack(ctx, api, aws.ToString(stack.StackId))
 			if err != nil {
-				return err
+				return planFailure(err)
 			}
 			if current != nil && releaseID(current) == id && (current.StackStatus == types.StackStatusCreateComplete || current.StackStatus == types.StackStatusUpdateComplete || current.StackStatus == types.StackStatusUpdateRollbackComplete) {
 				return nil
 			}
-			return fmt.Errorf("empty update plan did not confirm the requested release; plan cleared for retry, no update executed")
+			return planFailure(fail("change_set_empty_unconfirmed", "empty update plan did not confirm the requested release; plan cleared for retry, no update executed", nil))
 		}
-		return fmt.Errorf("update plan failed and was cleared for retry: %s; no update executed", aws.ToString(change.StatusReason))
+		fmt.Fprintln(out, "Update plan failed:", reason)
+		return planFailure(fail("change_set_failed", "update plan failed and was cleared for retry; no update executed (CloudFormation reason printed above)", nil))
 	}
 	if change.Status == types.ChangeSetStatusCreateComplete && (change.ExecutionStatus == types.ExecutionStatusExecuteInProgress || change.ExecutionStatus == types.ExecutionStatusExecuteComplete) {
 		fmt.Fprintln(out, "Resuming previously started update", aws.ToString(stack.StackName))
 		return nil
 	}
 	if change.Status != types.ChangeSetStatusCreateComplete || change.ExecutionStatus != types.ExecutionStatusAvailable {
-		return fmt.Errorf("update plan is not executable (%s/%s): %s; inspect the current stack operation", change.Status, change.ExecutionStatus, aws.ToString(change.StatusReason))
+		fmt.Fprintln(out, "Update plan is not executable:", reason)
+		return planFailure(fail("change_set_not_executable", fmt.Sprintf("update plan is not executable (%s/%s); inspect the current stack operation", statusLabel(types.StackStatus(change.Status)), statusLabel(types.StackStatus(change.ExecutionStatus))), nil))
 	}
 	changes := append([]types.Change(nil), change.Changes...)
 	for token := change.NextToken; token != nil && *token != ""; {
 		page, err := u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(name), NextToken: token})
 		if err != nil {
-			return fmt.Errorf("could not read the complete update plan: %w", err)
+			return planFailure(awsFailure(ctx, "change_set_inspect_failed", "could not read the complete update plan", "CloudFormation", "DescribeChangeSet", name, err))
 		}
 		if page == nil {
-			return fmt.Errorf("CloudFormation returned an empty update-plan page")
+			return planFailure(fail("change_set_invalid", "CloudFormation returned an empty update-plan page", nil))
 		}
 		changes = append(changes, page.Changes...)
 		token = page.NextToken
 	}
 	if err = safeChanges(changes, out); err != nil {
-		return err
+		return planFailure(err)
 	}
 	// Refuse a plan if another operation changed the base stack while it built.
 	current, err := findStack(ctx, api, aws.ToString(stack.StackId))
 	if err != nil {
-		return err
+		return planFailure(err)
 	}
 	if current == nil || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) {
-		return fmt.Errorf("stack changed while preparing its update; rerun to inspect current state")
+		return planFailure(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
 	}
 	_, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)})
 	if err != nil {
-		return fmt.Errorf("update start was not confirmed; AWS may be updating, rerun to inspect: %w", err)
+		return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "update start was not confirmed; AWS may be updating, rerun to inspect", "CloudFormation", "ExecuteChangeSet", name, err))
 	}
 	fmt.Fprintln(out, "Updating", aws.ToString(stack.StackName))
+	slog.InfoContext(ctx, "stack_update_started", "stack", label, "stack_id", aws.ToString(stack.StackId), "change_set", name, "release_id", id)
 	return nil
 }

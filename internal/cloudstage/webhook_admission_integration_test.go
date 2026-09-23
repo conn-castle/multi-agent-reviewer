@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -244,8 +245,8 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 			t.Setenv("GH_TOKEN", "")
 			input.Admission.SHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 			bad, _ := json.Marshal(input)
-			if _, err := Prepare(ctx, bad, host); err == nil || !strings.Contains(err.Error(), "S3 object runs/"+input.RunID+"/admission.json failed checksum or size verification") {
-				t.Fatalf("preparation must reject tampered handoff integrity: %v", err)
+			if out, err := Prepare(ctx, bad, host); !errors.Is(err, artifacts.ErrIntegrity) || out.Phase != "verify_admission" || out.Message != "admission handoff failed integrity verification" {
+				t.Fatalf("preparation must reject tampered handoff integrity: %+v %v", out, err)
 			}
 		})
 	}

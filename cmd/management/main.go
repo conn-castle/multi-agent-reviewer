@@ -2,43 +2,85 @@ package main
 
 import (
 	"context"
-	"log"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
 
 	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
+// startupError is a fatal startup failure with a stable log reason. Its
+// message is MAR-authored; the cause is kept only for its type.
+type startupError struct {
+	reason, message string
+	cause           error
+}
+
+func (e *startupError) Error() string { return e.message }
+func (e *startupError) Unwrap() error { return e.cause }
+
 func main() {
-	cfg, err := config.LoadDefaultConfig(context.Background())
+	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	h, err := load(context.Background())
 	if err != nil {
-		log.Fatal("management AWS configuration could not be loaded")
+		logStartupFailure(slog.Default(), err)
+		os.Exit(1)
 	}
-	table := os.Getenv("MAR_AUTH_TABLE")
+	lambda.Start(management.FunctionURL(h))
+}
+
+func load(ctx context.Context) (management.Handler, error) {
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return management.Handler{}, &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err}
+	}
+	return newHandler(cfg, os.Getenv)
+}
+
+func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler, error) {
+	table := getenv("MAR_AUTH_TABLE")
 	if table == "" {
-		log.Fatal("management auth table is not configured")
+		return management.Handler{}, &startupError{reason: "auth_table_unset", message: "management auth table is not configured"}
+	}
+	machine := getenv("MAR_CODEX_AUTH_MACHINE")
+	if machine == "" {
+		return management.Handler{}, &startupError{reason: "codex_machine_unset", message: "Codex connection workflow is not configured"}
 	}
 	p := ssm.NewFromConfig(cfg)
 	store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}
-	machine := os.Getenv("MAR_CODEX_AUTH_MACHINE")
-	if machine == "" {
-		log.Fatal("Codex connection workflow is not configured")
-	}
 	machines := map[string]string{}
 	for _, provider := range []string{"codex", "claude", "antigravity", "grok"} {
-		machines[provider] = os.Getenv("MAR_" + strings.ToUpper(provider) + "_AUTH_MACHINE")
+		machines[provider] = getenv("MAR_" + strings.ToUpper(provider) + "_AUTH_MACHINE")
 	}
-	appID, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_APP_ID"), 10, 64)
-	installationID, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
-	h := management.Handler{Store: store, Readiness: githubonboarding.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
+	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)
+	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
+	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
-	lambda.Start(management.FunctionURL(h))
+	return h, nil
+}
+
+func logStartupFailure(logger *slog.Logger, err error) {
+	reason := "startup_failed"
+	attrs := []any{}
+	var startup *startupError
+	if errors.As(err, &startup) {
+		reason = startup.reason
+		attrs = append(attrs, "detail", startup.message)
+		if startup.cause != nil {
+			attrs = append(attrs, "error_type", fmt.Sprintf("%T", startup.cause))
+		}
+	}
+	logger.Error("management_startup_failed", append([]any{"reason", reason}, attrs...)...)
 }

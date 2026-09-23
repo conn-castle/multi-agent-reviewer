@@ -15,7 +15,9 @@ import (
 	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/aws/smithy-go"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -29,6 +31,12 @@ type fakeECS struct {
 	taskArns []string
 	stopped  []string
 	stopErr  error
+	stopCode ecstypes.TaskStopCode
+	// describeErr fails every DescribeTasks call.
+	describeErr error
+	// described counts DescribeTasks calls, so tests can order observation
+	// against other callbacks.
+	described int
 }
 
 func (f *fakeECS) RunTask(_ context.Context, in *ecs.RunTaskInput, _ ...func(*ecs.Options)) (*ecs.RunTaskOutput, error) {
@@ -110,6 +118,10 @@ func (f *fakeECS) ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.O
 }
 
 func (f *fakeECS) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	f.described++
+	if f.describeErr != nil {
+		return nil, f.describeErr
+	}
 	code := f.exitCode
 	status := f.status
 	if status == "" {
@@ -117,6 +129,7 @@ func (f *fakeECS) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...fun
 	}
 	return &ecs.DescribeTasksOutput{Tasks: []ecstypes.Task{{
 		LastStatus: aws.String(status),
+		StopCode:   f.stopCode,
 		Containers: []ecstypes.Container{{ExitCode: code}},
 	}}}, nil
 }
@@ -199,14 +212,14 @@ func TestReadResponseLineRejectsOversizedLine(t *testing.T) {
 }
 
 func TestInspectAuthTaskTreatsMissingExitCodeAsFailure(t *testing.T) {
-	stopped, failed, err := inspectAuthTask(context.Background(), &fakeECS{status: "STOPPED"}, "cluster", "arn:task")
-	if err != nil || !stopped || !failed {
-		t.Fatalf("stopped=%v failed=%v err=%v", stopped, failed, err)
+	state, err := inspectAuthTask(context.Background(), &fakeECS{status: "STOPPED"}, "cluster", "arn:task")
+	if err != nil || !state.stopped || !state.failed {
+		t.Fatalf("state=%+v err=%v", state, err)
 	}
 	zero := int32(0)
-	stopped, failed, err = inspectAuthTask(context.Background(), &fakeECS{status: "STOPPED", exitCode: &zero}, "cluster", "arn:task")
-	if err != nil || !stopped || failed {
-		t.Fatalf("zero exit stopped=%v failed=%v err=%v", stopped, failed, err)
+	state, err = inspectAuthTask(context.Background(), &fakeECS{status: "STOPPED", exitCode: &zero}, "cluster", "arn:task")
+	if err != nil || !state.stopped || state.failed {
+		t.Fatalf("zero exit state=%+v err=%v", state, err)
 	}
 }
 
@@ -271,6 +284,12 @@ func TestAuthenticateDoesNotIgnoreCleanupFailure(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "ABCD") {
 		t.Fatalf("leaked handoff: %v", err)
+	}
+	// The primary cause leads the authored detail and stays in the chain; the
+	// cleanup failure is appended, not substituted.
+	detail := reviewer.FailureMessage(err)
+	if !strings.HasPrefix(detail, "authentication handoff is invalid; cleanup also failed: ") || !errors.Is(err, authhandoff.ErrInvalid) {
+		t.Fatalf("detail=%q err=%v", detail, err)
 	}
 }
 
@@ -382,5 +401,191 @@ func TestObserveAuthCleansUpOnFailure(t *testing.T) {
 	}
 	if len(ssm.values) != 0 {
 		t.Fatalf("leftover %#v", ssm.values)
+	}
+}
+
+type recordingSSM struct {
+	hostedSSM
+	puts []*ssm.PutParameterInput
+}
+
+func (f *recordingSSM) PutParameter(ctx context.Context, in *ssm.PutParameterInput, opts ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	f.puts = append(f.puts, in)
+	return f.hostedSSM.PutParameter(ctx, in, opts...)
+}
+
+func TestAuthenticateClaudeStoresOnlyAValidSetupToken(t *testing.T) {
+	outputs := testAuthOutputs()
+	outputs.ClaudeSetupTokenParameter = "/multi-agent-reviewer/claude/setup-token"
+	valid := "sk-ant-oat01-" + strings.Repeat("a", 40)
+	store := &recordingSSM{hostedSSM: hostedSSM{values: map[string]string{}}}
+	if err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Claude, SetupToken: valid + "\n"}, Clients{SSM: store}, outputs); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.puts) != 1 {
+		t.Fatalf("puts=%d", len(store.puts))
+	}
+	put := store.puts[0]
+	if aws.ToString(put.Name) != outputs.ClaudeSetupTokenParameter || aws.ToString(put.Value) != valid || put.Type != ssmtypes.ParameterTypeSecureString || !aws.ToBool(put.Overwrite) {
+		t.Fatalf("unexpected write: name=%s type=%s overwrite=%v", aws.ToString(put.Name), put.Type, aws.ToBool(put.Overwrite))
+	}
+	for _, token := range []string{"not-a-token", "sk-ant-oat01-short", "sk-ant-api03-" + strings.Repeat("a", 40), valid + "!"} {
+		store := &recordingSSM{hostedSSM: hostedSSM{values: map[string]string{}}}
+		err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Claude, SetupToken: token}, Clients{SSM: store}, outputs)
+		if err == nil || err.Error() != "the Claude setup token is invalid" {
+			t.Fatalf("token %q: err=%v", token, err)
+		}
+		if len(store.puts) != 0 {
+			t.Fatalf("malformed token %q replaced the stored credential", token)
+		}
+	}
+}
+
+func TestAuthenticateClaudeStoreFailureExposesCodeNotSDKText(t *testing.T) {
+	outputs := testAuthOutputs()
+	outputs.ClaudeSetupTokenParameter = "/multi-agent-reviewer/claude/setup-token"
+	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "sensitive SDK text"}
+	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Claude, SetupToken: "sk-ant-oat01-" + strings.Repeat("a", 40)}, Clients{SSM: &failingPutSSM{err: denied}}, outputs)
+	detail, ok := artifacts.ServiceDetails(err)
+	if !ok || detail.Operation != "PutParameter" || detail.Code != "AccessDeniedException" || !errors.Is(err, denied) {
+		t.Fatalf("detail=%+v err=%v", detail, err)
+	}
+	if !strings.HasPrefix(err.Error(), "the Claude setup token could not be stored: ") || !strings.Contains(err.Error(), "code=AccessDeniedException") || strings.Contains(err.Error(), "sensitive SDK text") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+type failingPutSSM struct {
+	hostedSSM
+	err error
+}
+
+func (f *failingPutSSM) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	return nil, f.err
+}
+
+func TestAuthenticateReportsAttemptAndTaskBeforeObserving(t *testing.T) {
+	var attempt, task string
+	api := &fakeECS{status: "STOPPED", exitCode: aws.Int32(0), run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:aws:ecs:us-east-1:1:task/cluster/abc")}}}}
+	var sentAttempt string
+	api.onRun = func(in *ecs.RunTaskInput) {
+		var req struct {
+			AttemptID string `json:"attempt_id"`
+		}
+		if err := json.Unmarshal([]byte(aws.ToString(in.Overrides.ContainerOverrides[0].Environment[0].Value)), &req); err != nil {
+			t.Fatal(err)
+		}
+		sentAttempt = req.AttemptID
+	}
+	calls := 0
+	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard, Progress: func(attemptID, taskARN string) {
+		calls++
+		attempt, task = attemptID, taskARN
+		if api.described != 0 {
+			t.Error("progress was reported after observation began")
+		}
+	}}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || attempt == "" || attempt != sentAttempt || task != "arn:aws:ecs:us-east-1:1:task/cluster/abc" {
+		t.Fatalf("calls=%d attempt=%q sent=%q task=%q", calls, attempt, sentAttempt, task)
+	}
+}
+
+func TestAuthenticateTaskFailureNamesExitAndStopCode(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		exitCode *int32
+		stopCode ecstypes.TaskStopCode
+		want     string
+	}{
+		{"native exit", aws.Int32(1), ecstypes.TaskStopCodeEssentialContainerExited, "hosted auth task failed (exit code 1, stop code EssentialContainerExited)"},
+		{"never started", nil, ecstypes.TaskStopCodeTaskFailedToStart, "hosted auth task failed (exit code unavailable, stop code TaskFailedToStart)"},
+		{"unknown stop code", aws.Int32(137), ecstypes.TaskStopCode("free text from AWS"), "hosted auth task failed (exit code 137, stop code unavailable)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := &fakeECS{status: "STOPPED", exitCode: test.exitCode, stopCode: test.stopCode, run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
+			err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("err=%v want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestAuthenticateRunTaskFailureExposesCodeNotSDKText(t *testing.T) {
+	throttled := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "sensitive SDK text"}
+	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{
+		ECS: &fakeECS{runErr: throttled},
+		SSM: &hostedSSM{values: map[string]string{}},
+	}, testAuthOutputs())
+	detail, ok := artifacts.ServiceDetails(err)
+	if !ok || detail.Service != "ECS" || detail.Operation != "RunTask" || detail.Code != "ThrottlingException" || !errors.Is(err, throttled) {
+		t.Fatalf("detail=%+v err=%v", detail, err)
+	}
+	if !strings.HasPrefix(err.Error(), "hosted auth task could not be started: ") || strings.Contains(err.Error(), "sensitive SDK text") {
+		t.Fatalf("err=%v", err)
+	}
+	// The whole authored line, not only the storage diagnosis, reaches logs.
+	if detail := reviewer.FailureMessage(err); detail != err.Error() || !strings.Contains(detail, "code=ThrottlingException") {
+		t.Fatalf("detail=%q", detail)
+	}
+}
+
+func TestAuthenticateDescribeFailureExposesCodeAndStopsTask(t *testing.T) {
+	throttled := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "sensitive SDK text"}
+	api := &fakeECS{describeErr: throttled, run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
+	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+	detail, ok := artifacts.ServiceDetails(err)
+	if !ok || detail.Service != "ECS" || detail.Operation != "DescribeTasks" || detail.Code != "ThrottlingException" || !errors.Is(err, throttled) {
+		t.Fatalf("detail=%+v err=%v", detail, err)
+	}
+	if !strings.HasPrefix(err.Error(), "hosted auth task could not be described: ") || strings.Contains(err.Error(), "sensitive SDK text") {
+		t.Fatalf("err=%v", err)
+	}
+	if len(api.stopped) != 1 || api.stopped[0] != "arn:task" {
+		t.Fatalf("unobservable task was not stopped: %v", api.stopped)
+	}
+}
+
+// A DescribeTasks call cut short by the auth deadline or an interrupt is
+// reported as that end, not as an ECS service failure.
+func TestAuthenticateReportsDeadlineDuringDescribeAsDeadline(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ctx    func() (context.Context, context.CancelFunc)
+		detail string
+		is     error
+	}{
+		"deadline": {
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			detail: "hosted authentication did not complete within 15m0s",
+			is:     context.DeadlineExceeded,
+		},
+		"interrupt": {
+			ctx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			detail: "hosted authentication was interrupted",
+			is:     context.Canceled,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			// The SDK surfaces a cancelled request as a transport error.
+			api := &fakeECS{describeErr: errors.New("request canceled"), run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
+			err := Authenticate(ctx, AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard}, Clients{ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
+			if !errors.Is(err, tc.is) || reviewer.FailureMessage(err) != tc.detail {
+				t.Fatalf("detail=%q err=%v", reviewer.FailureMessage(err), err)
+			}
+			if len(api.stopped) != 1 {
+				t.Fatalf("task not stopped: %v", api.stopped)
+			}
+		})
 	}
 }

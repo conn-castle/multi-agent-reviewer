@@ -1,21 +1,24 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
+// Normalize groups the verified extractions of exactly the requested branches
+// and commits the published review. It never extracts: a successful native
+// review without a recorded extraction fails the aggregate.
 func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer describeStage("normalize", raw, &outcome, &retErr)
 	host = host.defaults()
@@ -24,142 +27,112 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
 	ctx = telemetry.Local(ctx, "normalize", req.RunID)
+	ctx = logctx.With(ctx, "normalization_attempt_id", req.NormalizationAttemptID)
 	storePhase := telemetry.Start(ctx, "open_store")
 	store, err := host.loadStore(ctx)
 	storePhase(err)
 	if err != nil {
-		return uncommittedNormalize(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
+		return uncommittedNormalize(reviewer.LaunchFailed, "S3 store could not be opened")
 	}
 	hydratePhase := telemetry.Start(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	hydratePhase(err)
 	if err != nil {
-		return uncommittedNormalize(req, host, reviewer.InvalidRequest, "stored normalization input could not be verified: "+err.Error())
+		return uncommittedNormalize(reviewer.InvalidRequest, "stored normalization input could not be verified: "+safeDetail(err))
 	}
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, normalize.DefaultTimeout)
 	defer cancel()
-	started := host.Now()
-	timingPrefix, _ := artifacts.NormalizationPrefix(req.RunID, req.NormalizationAttemptID)
-	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, timingPrefix+"/timing")
+	prefix, _ := artifacts.NormalizationPrefix(req.RunID, req.NormalizationAttemptID)
+	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
 	if err != nil {
-		return uncommittedNormalize(req, host, reviewer.LaunchFailed, "timing identity could not be created")
+		out, failure := uncommittedNormalize(reviewer.LaunchFailed, reviewer.FailureMessage(err))
+		out.DiagnosticsIncomplete = true
+		return out, failure
 	}
 	defer finishStageTrace(&outcome, &retErr, trace)
+	schemas, err := host.Schemas()
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed, Classification: string(reviewer.Classify(err))}, err
+	}
 	selected := make([]stage.ProviderAttemptIdentity, 0, len(req.Providers))
 	for _, item := range req.Providers {
 		selected = append(selected, stage.ProviderAttemptIdentity{Provider: item.Provider, AttemptID: item.ProviderAttemptID, ReviewerID: item.ReviewerID})
 	}
-	phase := telemetry.Start(ctx, "download_provider_results")
-	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, selected)
-	phase(err)
+	// Model settings are the run's frozen synthesis selection; the grouping
+	// stage resolves them from the run manifest before the lazy runtime starts.
+	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "normalization", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex, Operation: string(normalize.OpGroup), RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID})
 	if err != nil {
-		return uncommittedNormalize(req, host, stage.ClassificationArtifactTransfer, providerLoadDiagnostic(err))
+		return Outcome{Status: StatusFinalizerFailed, Classification: string(reviewer.Classify(err))}, err
 	}
-	if stage.AllProvidersFailed(loaded) {
-		out := Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}
-		return out, nil
-	}
-	phase = telemetry.Start(ctx, "download_run_manifest")
-	runLoaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
-	phase(err)
-	if err != nil {
-		return commitNormalize(ctx, host, store, req, started, nil, nil, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "s3-download", "run manifest could not be verified"))
-	}
-	phase = telemetry.Start(ctx, "download_diff")
-	diff, err := loadRunDiff(ctx, store, req.Bucket, req.RunID, runLoaded.Manifest)
-	phase(err)
-	if err != nil {
-		return commitNormalize(ctx, host, store, req, started, nil, nil, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "s3-download", "reviewed diff could not be verified"))
-	}
-	modelInput, err := normalize.ComposeModelInput(stage.ComposeSources(loaded), diff)
-	if err != nil {
-		return commitNormalize(ctx, host, store, req, started, nil, nil, err)
-	}
-	schemas, err := host.Schemas()
-	if err != nil {
-		return commitNormalize(ctx, host, store, req, started, nil, nil, err)
-	}
-	input, err := stage.NormalizationInputFrom(runLoaded.Size, runLoaded.SHA256, runLoaded.Manifest.Artifacts, loaded, modelInput)
-	if err != nil {
-		return commitNormalize(ctx, host, store, req, started, nil, nil, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "input", err.Error()))
-	}
-	selection := containerrun.Defaults[reviewer.Codex]
-	if runLoaded.Manifest.Settings != nil {
-		selection = runLoaded.Manifest.Settings.Settings.Synthesis
-	}
-	work := stage.NormalizationWork{
-		RunID:                  req.RunID,
+	defer cleanup()
+	phase := telemetry.Start(ctx, "group_extractions")
+	result := stage.ExecuteGrouping(ctx, stage.GroupingRequest{
+		Store:                  store,
+		Now:                    host.Now,
 		Bucket:                 req.Bucket,
+		RunID:                  req.RunID,
 		NormalizationAttemptID: req.NormalizationAttemptID,
-		Model:                  selection.Model,
-		Reasoning:              selection.Reasoning,
-		Input:                  input,
-		ModelInput:             modelInput,
-		SchemaBytes:            schemas.Final,
+		Providers:              selected,
 		Schemas:                schemas,
-	}
-	manifest := stage.NewNormalizationManifest(work.RunID, work.NormalizationAttemptID, work.Model, work.Reasoning, &work.Input, started)
-	phase = telemetry.Start(ctx, "upload_configuration")
-	instructionObj, schemaObj, modelObj, cfgErr := stage.PersistNormalizationConfig(ctx, store, work)
-	phase(cfgErr)
-	manifest.Instruction = instructionObj
-	manifest.OutputSchema = schemaObj
-	manifest.ModelInput = modelObj
-	if cfgErr != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "s3-upload", "normalization configuration could not be uploaded"))
-	}
-	if req.Fixture {
-		return fixtureNormalizedResult(ctx, host, store, req, started, work, manifest)
-	}
-	workDir := filepath.Join(WorkRoot, "normalization")
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "private output directory could not be created"))
-	}
-	if err := PrepareNativeRuntime(); err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
-	}
-	cfg, err := StageReviewerConfig(reviewer.Codex)
-	if err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
-	}
-	prefix, err := artifacts.NormalizationPrefix(req.RunID, req.NormalizationAttemptID)
-	if err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
-	}
-	if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex, Model: work.Model, Reasoning: work.Reasoning, Operation: "normalize"}); err != nil {
-		return commitNormalize(ctx, host, store, req, started, &work, &manifest, err)
-	}
-	piped, pipeErr := normalize.RunPipeline(ctx, hostedNormalizer{cfg: cfg}, normalize.PipelineWork{
-		Model:      work.Model,
-		Reasoning:  work.Reasoning,
-		ModelInput: work.ModelInput,
-		Diff:       diff,
-		WorkDir:    workDir,
-		Schemas:    work.Schemas,
+		Normalizer:             n,
+		WorkDir:                workDir,
 	})
-	if len(piped.Log) > 0 {
-		encoded, err := normalize.EncodeCallLog(piped.Log)
-		if err != nil && pipeErr == nil {
-			pipeErr = err
-		} else if err == nil {
-			piped.LogBytes = encoded
+	phase(result.Err)
+	logEndedDeadline(ctx, "normalize", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID)
+	logNormalizationCompletion(ctx, req, result)
+	if result.Skipped {
+		return Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}, nil
+	}
+	if !stage.ManifestCommittedNormalization(result) {
+		out := Outcome{Status: StatusFinalizerFailed, Classification: result.Manifest.Classification}
+		if result.Err != nil {
+			if out.Classification == "" {
+				out.Classification = string(reviewer.Classify(result.Err))
+			}
+			return out, errors.Join(reviewerClass(reviewer.Codex, reviewer.Classification(out.Classification), "launch", stageDiagnostic(result.Err)), result.Err)
 		}
+		return out, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "manifest", "normalization manifest could not be uploaded")
 	}
-	if pipeErr != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, pipeErr)
-	}
-	if piped.Final == nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "output", "normalized output is missing"))
-	}
-	outputPath := filepath.Join(workDir, normalize.OutputFileName)
-	if err := stage.WriteLocalCanonical(outputPath, piped.Final.Canonical); err != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "normalized output could not be written"))
-	}
-	return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, nil)
+	out := Outcome{Status: StatusRecorded, Classification: result.Manifest.Classification}
+	return withFailureDetail(out, result.Err), nil
 }
 
-func providerLoadDiagnostic(err error) string {
+// logNormalizationCompletion records the grouping result as one structured
+// record, like review_completion and extraction_completion. A committed FAILED
+// aggregate (for example a missing extraction or an upload failure outside the
+// model call) and an uncommitted attempt are ERROR.
+func logNormalizationCompletion(ctx context.Context, req NormalizeRequest, result stage.NormalizationResult) {
+	committed := stage.ManifestCommittedNormalization(result)
+	outcome, classification := result.Manifest.Outcome, result.Manifest.Classification
+	switch {
+	case result.Skipped:
+		outcome, classification = "skipped", string(reviewer.NativeFailed)
+	case !committed && classification == "":
+		classification = string(reviewer.Classify(result.Err))
+	}
+	level := slog.LevelInfo
+	if !result.Skipped && (!committed || outcome != "success") {
+		level = slog.LevelError
+	}
+	detail := withFailureDetail(Outcome{}, result.Err)
+	slog.Log(ctx, level, "normalization_completion", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID,
+		"committed", committed, "outcome", outcome, "classification", classification, "phase", detail.Phase, "diagnostic", detail.Message,
+		"provider_count", len(req.Providers), "warning_count", len(result.Warnings))
+}
+
+// safeDetail is the allowlisted service diagnosis when err carries one, else
+// the MAR-authored message; never arbitrary error text.
+func safeDetail(err error) string {
+	if message, ok := artifacts.ServiceMessage(err); ok {
+		return message
+	}
+	return reviewer.FailureMessage(err)
+}
+
+// stageDiagnostic keeps a secret-safe, actionable diagnosis for an
+// uncommitted grouping attempt.
+func stageDiagnostic(err error) string {
 	if message, ok := artifacts.ServiceMessage(err); ok {
 		return message
 	}
@@ -173,14 +146,53 @@ func providerLoadDiagnostic(err error) string {
 			return diagnosis
 		}
 	}
-	return "provider completion manifest could not be verified"
+	var classified *reviewer.Error
+	if errors.As(err, &classified) && classified.Message != "" {
+		return classified.Message
+	}
+	return "normalization manifest could not be committed"
 }
 
+// stageNormalizer returns the model boundary for one extraction or grouping
+// task. Fixture tasks use the deterministic in-process normalizer over the
+// same contracts; hosted tasks prepare the private native runtime lazily, so
+// a zero-finding grouping never starts a model runtime.
+func stageNormalizer(fixture bool, name string, evidence reviewer.EvidenceConfig) (normalize.Normalizer, string, func(), error) {
+	if fixture {
+		root, err := os.MkdirTemp("", "mar-fixture-")
+		if err != nil {
+			return nil, "", nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
+		}
+		return fixtureNormalizer{evidence: evidence}, filepath.Join(root, name), func() { _ = os.RemoveAll(root) }, nil
+	}
+	dir := filepath.Join(taskWorkRoot, name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, "", nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
+	}
+	return &hostedNormalizer{evidence: evidence}, dir, func() {}, nil
+}
+
+// hostedNormalizer runs each model call as the unprivileged native child with
+// a private runtime and evidence prefix per call.
 type hostedNormalizer struct {
-	cfg reviewer.Config
+	evidence reviewer.EvidenceConfig
+	cfg      *reviewer.Config
 }
 
-func (h hostedNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+func (h *hostedNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+	if h.cfg == nil {
+		if err := PrepareNativeRuntime(); err != nil {
+			return err
+		}
+		cfg, err := StageReviewerConfig(reviewer.Codex)
+		if err != nil {
+			return err
+		}
+		if err := cfg.ConfigureEvidence(h.evidence); err != nil {
+			return err
+		}
+		h.cfg = &cfg
+	}
 	inputDir := filepath.Dir(req.InputPath)
 	schemaDir := filepath.Dir(req.SchemaPath)
 	outputDir := filepath.Dir(req.OutputPath)
@@ -190,107 +202,45 @@ func (h hostedNormalizer) Normalize(ctx context.Context, req normalize.Request) 
 	if err := HandOffReadableTree(schemaDir); err != nil {
 		return err
 	}
-	if err := HandOffSearchPath(inputDir, WorkRoot); err != nil {
+	if err := HandOffSearchPath(inputDir, taskWorkRoot); err != nil {
 		return err
 	}
-	if err := HandOffSearchPath(schemaDir, WorkRoot); err != nil {
+	if err := HandOffSearchPath(schemaDir, taskWorkRoot); err != nil {
 		return err
 	}
-	if err := HandOffSearchPath(outputDir, WorkRoot); err != nil {
+	if err := HandOffSearchPath(outputDir, taskWorkRoot); err != nil {
 		return err
 	}
-	cfg := h.cfg
-	callID := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(req.InputPath)))) + "-" + filepath.Base(filepath.Dir(filepath.Dir(req.InputPath)))
-	cfg.Runtime = filepath.Join(RuntimeRoot, callID)
+	cfg := *h.cfg
+	cfg.Runtime = filepath.Join(RuntimeRoot, callID(req))
 	if err := prepareNativeRuntime(cfg.Runtime, "/tmp", NativeUID, NativeGID); err != nil {
 		return err
 	}
 	if cfg.Evidence != nil {
-		e := *cfg.Evidence
-		e.Prefix += "/" + callID
-		e.Operation = string(req.Operation)
-		e.Result = req.Evidence
+		e := callEvidence(*cfg.Evidence, req)
 		cfg.Evidence = &e
 	}
 	return normalize.NewCodex(cfg).Normalize(ctx, req)
 }
 
-func finishHostedNormalization(ctx context.Context, host Host, store artifacts.Store, req NormalizeRequest, started time.Time, work stage.NormalizationWork, manifest stage.NormalizationManifest, piped normalize.PipelineResult, runErr error) (Outcome, error) {
-	phase := telemetry.Start(ctx, "upload_normalization_result")
-	committed := stage.CommitNormalization(ctx, stage.NormalizationCommit{
-		Store:     store,
-		Now:       host.Now,
-		Work:      work,
-		Manifest:  manifest,
-		Started:   started,
-		Inspected: piped.Inspected,
-		Canonical: piped.Final,
-		Draft:     piped.Draft,
-		DraftRaw:  hostedDraftRaw(piped),
-		LogBytes:  piped.LogBytes,
-		RunErr:    runErr,
-	})
-	phase(committed.Err)
-	if !stage.ManifestCommittedNormalization(committed) {
-		out := Outcome{Status: StatusFinalizerFailed, Classification: committed.Manifest.Classification}
-		if committed.Err != nil {
-			return out, committed.Err
-		}
-		return out, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "manifest", "normalization manifest could not be uploaded")
-	}
-	out := Outcome{Status: StatusRecorded, Classification: committed.Manifest.Classification}
-	return withFailureDetail(out, runErr), nil
+// callID names one model call from its task work directory and sequence,
+// for example extraction-call-01.
+func callID(req normalize.Request) string {
+	call := filepath.Dir(filepath.Dir(req.InputPath))
+	return filepath.Base(filepath.Dir(call)) + "-" + filepath.Base(call)
 }
 
-func commitNormalize(ctx context.Context, host Host, store artifacts.Store, req NormalizeRequest, started time.Time, work *stage.NormalizationWork, manifest *stage.NormalizationManifest, runErr error) (Outcome, error) {
-	if work == nil {
-		w := stage.NormalizationWork{
-			RunID:                  req.RunID,
-			Bucket:                 req.Bucket,
-			NormalizationAttemptID: req.NormalizationAttemptID,
-			Model:                  containerrun.Defaults[reviewer.Codex].Model,
-			Reasoning:              containerrun.Defaults[reviewer.Codex].Reasoning,
-		}
-		work = &w
-	}
-	if manifest == nil {
-		m := stage.NewNormalizationManifest(work.RunID, work.NormalizationAttemptID, work.Model, work.Reasoning, nil, started)
-		manifest = &m
-	}
-	return finishHostedNormalization(ctx, host, store, req, started, *work, *manifest, normalize.PipelineResult{}, runErr)
+// callEvidence scopes task evidence to one call and binds the call's model
+// settings, which come from the run's frozen synthesis selection.
+func callEvidence(e reviewer.EvidenceConfig, req normalize.Request) reviewer.EvidenceConfig {
+	e.Prefix += "/" + callID(req)
+	e.Operation = string(req.Operation)
+	e.Model, e.Reasoning = req.Model, req.Reasoning
+	e.Result = req.Evidence
+	return e
 }
 
-func hostedDraftRaw(piped normalize.PipelineResult) *normalize.InspectedRaw {
-	if piped.DraftRaw.SHA256 == "" && piped.DraftRaw.Body == nil && !piped.DraftRaw.CredentialDetected {
-		return piped.Inspected
-	}
-	raw := piped.DraftRaw
-	return &raw
-}
-
-func uncommittedNormalize(req NormalizeRequest, host Host, class reviewer.Classification, message string) (Outcome, error) {
+func uncommittedNormalize(class reviewer.Classification, message string) (Outcome, error) {
 	out := Outcome{Status: StatusFinalizerFailed, Classification: string(class)}
 	return out, reviewerClass(reviewer.Codex, class, "launch", message)
-}
-
-func loadRunDiff(ctx context.Context, store artifacts.Store, bucket, runID string, run stage.ManifestView) ([]byte, error) {
-	for _, art := range run.Artifacts {
-		if art.Path == "diff.patch" {
-			return stageGetDiff(ctx, store, bucket, runID, art.SizeBytes, art.SHA256)
-		}
-	}
-	return nil, reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "diff", "reviewed diff identity is missing")
-}
-
-func stageGetDiff(ctx context.Context, store artifacts.Store, bucket, runID string, size int64, sha string) ([]byte, error) {
-	ident := stage.LinkedObject{Path: "diff.patch", SizeBytes: size, SHA256: sha}
-	key, err := artifacts.RunKey(runID, ident.Path)
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	if err := store.GetVerified(ctx, bucket, key, &buf, ident.SizeBytes, ident.SHA256); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }

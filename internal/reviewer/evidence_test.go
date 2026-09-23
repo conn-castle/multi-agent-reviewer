@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 func TestSuccessfulNativeProcessLogsCaptureFailure(t *testing.T) {
@@ -137,7 +142,7 @@ func readEvidenceIndex(t *testing.T, dir string) EvidenceIndex {
 
 func TestPEMContinuationDoesNotMarkLaterUnrelatedChunkRedacted(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout").(*evidenceStream)
 	_, _ = w.Write([]byte("-----BEGIN PRIVATE KEY-----\n"))
 	c.mu.Lock()
@@ -177,7 +182,7 @@ func TestPEMContinuationDoesNotMarkLaterUnrelatedChunkRedacted(t *testing.T) {
 
 func TestEvidenceRedactsSplitKnownTokensAndPEM(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"synthetic-private-token"}})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"synthetic-private-token"}})
 	w := c.stream("stderr")
 	for _, part := range []string{"diagnosis before synthetic-", "private-token after\n", "-----BEGIN PRIVATE KEY-----\n", "private payload\n", "-----END PRIVATE KEY-----\n", "recoverable error\n"} {
 		_, _ = w.Write([]byte(part))
@@ -215,7 +220,7 @@ func TestEvidenceStorageFailureKeepsNativeSuccess(t *testing.T) {
 
 func TestUnsafeOversizeRecordDoesNotEraseSafeSurroundings(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	_, _ = w.Write([]byte("before\n"))
 	_, _ = w.Write([]byte(strings.Repeat("x", (4<<20)+1) + "\nafter\n"))
@@ -303,5 +308,84 @@ func TestPublicationCredentialScreenDoesNotRejectSecurityFindings(t *testing.T) 
 		if err := cfg.CheckOutput([]byte(body)); Classify(err) != CredentialDetected {
 			t.Fatalf("credential accepted: %v", err)
 		}
+	}
+}
+
+// An evidence gap names the run and branch it belongs to, not only a prefix.
+func TestEvidenceGapRecordCarriesBranchIdentity(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	blocked := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocked, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &EvidenceConfig{Directory: blocked, Prefix: "runs/abcdefghijklmnop/extraction/grok-fast/normalattempt001/evidence", Provider: Codex, Operation: "extract", Result: &EvidenceReference{},
+		RunID: "abcdefghijklmnop", ReviewerID: "grok-fast", AttemptID: "providerattempt1", NormalizationAttemptID: "normalattempt001"}
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", Evidence: cfg})
+	defer result.Zero()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record map[string]any
+		if json.Unmarshal(line, &record) != nil || record["msg"] != "execution_evidence_gap" {
+			continue
+		}
+		found = true
+		for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "reviewer_id": "grok-fast", "attempt_id": "providerattempt1", "normalization_attempt_id": "normalattempt001", "operation": "extract", "provider": "codex"} {
+			if record[key] != want {
+				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing execution_evidence_gap: %s", logs.String())
+	}
+}
+
+// deniedEvidenceStore rejects every upload the way the S3 store does: it logs
+// service_failure with the context the upload received.
+type deniedEvidenceStore struct{ artifacts.Store }
+
+func (deniedEvidenceStore) PutImmutable(ctx context.Context, _, key string, _ io.Reader, _ int64, _, _ string) error {
+	return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, errors.New("denied"))
+}
+
+// Evidence uploads outlive the native deadline but keep the caller's
+// correlation and the branch identity, so a failed chunk or index upload
+// names the run, branch and stage it belongs to.
+func TestEvidenceUploadFailuresCarryCallerAndBranchCorrelation(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx := logctx.With(context.Background(), "stage", "review", "lambda_request_id", "req-1")
+	ref := &EvidenceReference{}
+	cfg := &EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/providers/codex/review/providerattempt1/evidence/native", Provider: Codex, Operation: "review", Result: ref,
+		RunID: "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}
+	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}, Evidence: cfg})
+	defer result.Zero()
+	if err != nil || ref.Complete {
+		t.Fatalf("err=%v ref=%+v", err, ref)
+	}
+	var operations []string
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record map[string]any
+		if json.Unmarshal(line, &record) != nil || record["msg"] != "service_failure" {
+			continue
+		}
+		key, _ := record["key"].(string)
+		operations = append(operations, filepath.Base(key))
+		for k, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "reviewer_id": "codex", "attempt_id": "providerattempt1", "provider": "codex", "stage": "review", "lambda_request_id": "req-1"} {
+			if record[k] != want {
+				t.Fatalf("%s=%v want %v in %v", k, record[k], want, record)
+			}
+		}
+	}
+	if len(operations) < 2 || operations[len(operations)-1] != "index.json" {
+		t.Fatalf("want chunk and index upload failures, got %v: %s", operations, logs.String())
 	}
 }

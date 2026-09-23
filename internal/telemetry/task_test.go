@@ -2,12 +2,16 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 func TestTaskTimingRetainsTimestampsNotOtherMetadata(t *testing.T) {
@@ -50,4 +54,73 @@ func TestTaskMetadataUploadGetsIndependentDeadline(t *testing.T) {
 	if store.contextErr != nil || store.remaining < 4*time.Second || store.remaining > 5*time.Second {
 		t.Fatalf("metadata deadline leaked into upload: %s %v", store.remaining, store.contextErr)
 	}
+}
+
+type failingPutStore struct {
+	testStore
+	err error
+}
+
+func (s *failingPutStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
+	return s.err
+}
+
+// Timing initialization failures are MAR-authored, so a stage reports the
+// specific sentence, and the S3 cause keeps its service metadata.
+func TestTimingInitializationFailuresAreAuthored(t *testing.T) {
+	t.Run("invalid endpoint", func(t *testing.T) {
+		t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "http://PRIVATE-host.example/v4")
+		_, _, err := With(context.Background(), &testStore{}, "bucket", "runs/abcdefghijklmnop/review/timing")
+		if err == nil || err.Error() != "task timing metadata endpoint is invalid" || failure.Message(err) != err.Error() {
+			t.Fatalf("err=%v", err)
+		}
+	})
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		want   string
+	}{
+		"status":   {status: http.StatusInternalServerError, body: "PRIVATE body", want: "task timing metadata returned HTTP 500"},
+		"oversize": {status: http.StatusOK, body: `{"TaskARN":"` + strings.Repeat("P", 1<<20) + `"}`, want: "task timing metadata exceeds 1 MiB"},
+		"json":     {status: http.StatusOK, body: "PRIVATE not json", want: "task timing metadata is not valid JSON"},
+		"identity": {status: http.StatusOK, body: `{"TaskARN":"PRIVATE-arn"}`, want: "task timing metadata does not identify an ECS task"},
+	} {
+		t.Run("unreadable metadata "+name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			trace := Trace{store: &testStore{}, bucket: "bucket", prefix: "run/timing"}
+			err := trace.captureTaskTiming(context.Background(), server.Client(), server.URL)
+			if err == nil || err.Error() != tc.want || failure.Message(err) != tc.want {
+				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+	t.Run("unreachable metadata", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		url := server.URL
+		server.Close()
+		trace := Trace{store: &testStore{}, bucket: "bucket", prefix: "run/timing"}
+		err := trace.captureTaskTiming(context.Background(), http.DefaultClient, url)
+		if err == nil || err.Error() != "task timing metadata request failed" {
+			t.Fatalf("err=%v", err)
+		}
+	})
+	t.Run("unretained metadata", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`))
+		}))
+		defer server.Close()
+		cause := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "run/timing/task.json", errors.New("PRIVATE_SDK_TEXT"))
+		trace := Trace{store: &failingPutStore{err: cause}, bucket: "bucket", prefix: "run/timing"}
+		err := trace.captureTaskTiming(context.Background(), server.Client(), server.URL)
+		if err == nil || err.Error() != "task timing metadata could not be retained" {
+			t.Fatalf("err=%v", err)
+		}
+		if d, ok := artifacts.ServiceDetails(err); !ok || d.Operation != "PutObject" {
+			t.Fatalf("lost S3 service metadata: %+v", d)
+		}
+	})
 }

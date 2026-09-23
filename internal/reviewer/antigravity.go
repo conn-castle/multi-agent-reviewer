@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,7 +42,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 	if err != nil {
 		return err
 	}
-	capture := startEvidence(r.Evidence)
+	capture := startEvidence(ctx, r.Evidence)
 	var overall ProcessResult
 	defer func() {
 		captureErr := capture.finish(overall, reviewErr)
@@ -124,6 +125,12 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		}
 		if ctx.Err() != nil {
 			err = classifyRunError(provider, "print", ctx.Err())
+		}
+		// A continuation reuses the original phases; the invocation number
+		// tells its failure apart from the first invocation's.
+		var failed *Error
+		if errors.As(err, &failed) {
+			failed.Invocation = attempt
 		}
 		if capture != nil {
 			invocation := EvidenceInvocation{
@@ -344,7 +351,7 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		}
 		if kind != "result" {
 			if kind == "error" {
-				return nil, classified(Antigravity, "extract", NativeFailed, "native stream reported an error event")
+				return nil, classifiedReason(Antigravity, "extract", NativeFailed, "native stream reported an error event", "native_stream_error_event")
 			}
 			continue
 		}
@@ -356,9 +363,9 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		if jsonRawString(result["status"]) != "SUCCESS" {
 			if jsonRawString(result["status"]) == "ERROR" {
 				if jsonRawString(result["error"]) == antigravityStreamInterrupted {
-					return nil, classified(Antigravity, "extract", NativeFailed, antigravityStreamInterrupted)
+					return nil, classifiedReason(Antigravity, "extract", NativeFailed, antigravityStreamInterrupted, "native_stream_interrupted")
 				}
-				return nil, classified(Antigravity, "extract", NativeFailed, "native result reported ERROR; consult retained execution evidence")
+				return nil, classifiedReason(Antigravity, "extract", NativeFailed, "native result reported ERROR; consult retained execution evidence", "native_error_result")
 			}
 			return nil, classified(Antigravity, "extract", InvalidOutput, "result status is not SUCCESS")
 		}

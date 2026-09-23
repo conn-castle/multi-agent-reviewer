@@ -8,22 +8,34 @@ import (
 	"time"
 )
 
-// Do makes at most three attempts with one- and two-second delays. Errors passed
-// by the operation must be safe to log (no raw subprocess output or credentials).
+// Attempts is the most attempts Do makes.
+const Attempts = 3
+
+// Do makes at most Attempts attempts with one- and two-second delays. Errors
+// passed by the operation must be safe to log (no raw subprocess output or
+// credentials).
 func Do(ctx context.Context, operation string, run func() error, transient func(error) bool) error {
+	return DoAttempts(ctx, operation, func(bool) error { return run() }, transient)
+}
+
+// DoAttempts is Do for an operation that reports its own failures differently
+// when Do can still repeat it: run receives final=true on the last attempt.
+// A failure of a non-final attempt is repeated only when transient matches it
+// and ctx is still live.
+func DoAttempts(ctx context.Context, operation string, run func(final bool) error, transient func(error) bool) error {
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		started := time.Now()
-		err := run()
+		err := run(attempt == Attempts)
 		if err == nil {
 			if attempt > 1 {
 				slog.InfoContext(ctx, "operation_recovered", "operation", operation, "attempt", attempt)
 			}
 			return nil
 		}
-		again := attempt < 3 && ctx.Err() == nil && transient(err)
+		again := attempt < Attempts && ctx.Err() == nil && transient(err)
 		delay := time.Duration(0)
 		if again {
 			delay = time.Duration(attempt) * time.Second

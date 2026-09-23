@@ -3,7 +3,6 @@ package cloudstage
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -17,7 +16,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -34,18 +36,21 @@ var (
 	deviceCodePattern = regexp.MustCompile(`(?i:one-time code(?:[ \t]+is)?|enter this code|device code|confirm this code in your browser)[ \t]*(?:\([^\r\n]*\))?[: \t\r\n]*([A-Z0-9]{4,16}(?:-[A-Z0-9]{2,12}){0,5})[ \t]*\r?\n`)
 )
 
+// Authenticate runs one provider login task. Every failure returns an
+// auth_failed outcome with a stable classification, phase and MAR-authored
+// message, and logs one ERROR record carrying the same fields.
 func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resultErr error) {
 	req, err := DecodeAuth(raw)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+		return rejectAuthRequest(ctx, err)
 	}
+	// Every record logged with ctx from here on (SSM handoff service
+	// failures, native progress) carries the validated attempt's correlation.
+	ctx = logctx.With(ctx, "provider", req.Provider, "attempt_id", req.AttemptID)
 	started := time.Now()
-	slog.InfoContext(ctx, "provider_auth_progress", "provider", req.Provider, "attempt_id", req.AttemptID, "event", "task_entered", "time_unix_ms", started.UnixMilli())
-	defer func() {
-		slog.InfoContext(ctx, "provider_auth_progress", "provider", req.Provider, "attempt_id", req.AttemptID,
-			"event", "task_finished", "time_unix_ms", time.Now().UnixMilli(), "elapsed_ms", time.Since(started).Milliseconds(),
-			"success", resultErr == nil, "deadline_exceeded", errors.Is(resultErr, context.DeadlineExceeded))
-	}()
+	// provider and attempt_id come from ctx, like every later record.
+	slog.InfoContext(ctx, "provider_auth_progress", "event", "task_entered", "time_unix_ms", started.UnixMilli())
+	defer func() { out, resultErr = finishAuthTask(ctx, req, started, out, resultErr) }()
 	ctx, cancel := withStageTimeout(ctx, hostedAuthDeadline)
 	defer cancel()
 	if req.Provider == reviewer.Claude {
@@ -65,7 +70,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	}
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, fmt.Errorf("AWS credentials or configuration are not available: %w", err)
+		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.LaunchFailed, "aws-config", "AWS credentials or configuration are not available", err)
 	}
 	handoff, err := authhandoff.New(ssm.NewFromConfig(cfg), authhandoff.Binding{
 		Provider:            req.Provider,
@@ -86,6 +91,94 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	}
 	handoff.Progress(ctx, "cleanup_starting")
 	return finishNativeAuth(ctx, req.Provider, authErr, handoff.Cleanup)
+}
+
+// finishAuthTask logs the task_finished lifecycle record. A failure is logged
+// at ERROR with its classification, phase, MAR message and allowlisted AWS
+// metadata, and returns the matching auth_failed outcome.
+func finishAuthTask(ctx context.Context, req AuthRequest, started time.Time, out Outcome, err error) (Outcome, error) {
+	attrs := []any{"provider", req.Provider, "attempt_id", req.AttemptID,
+		"event", "task_finished", "time_unix_ms", time.Now().UnixMilli(), "elapsed_ms", time.Since(started).Milliseconds(),
+		"success", err == nil, "deadline_exceeded", errors.Is(err, context.DeadlineExceeded)}
+	if err == nil {
+		slog.InfoContext(ctx, "provider_auth_progress", attrs...)
+		return out, nil
+	}
+	err = authFailure(req.Provider, err)
+	out = authFailedOutcome(req.Provider, err)
+	attrs = append(attrs, "stage", out.Stage, "status", out.Status, "classification", out.Classification, "phase", out.Phase, "message", out.Message)
+	// A crashed or killed login CLI stays distinguishable from a rejected or
+	// expired approval by its exit code or signal.
+	if out.ExitCode != nil {
+		attrs = append(attrs, "exit_code", *out.ExitCode)
+	}
+	if out.Signal != "" {
+		attrs = append(attrs, "signal", out.Signal)
+	}
+	slog.ErrorContext(ctx, "provider_auth_progress", append(attrs, authFailureAttrs(err)...)...)
+	return out, err
+}
+
+// rejectAuthRequest reports a request that failed decoding or validation.
+// No provider or attempt identity is trusted yet, so none is logged.
+func rejectAuthRequest(ctx context.Context, err error) (Outcome, error) {
+	message := failure.Message(err)
+	if message == "" {
+		message = "auth request is invalid"
+	}
+	err = authClass("", reviewer.InvalidRequest, "request", message, err)
+	out := authFailedOutcome("", err)
+	slog.ErrorContext(ctx, "provider_auth_failed", "reason", "invalid_request", "stage", out.Stage, "status", out.Status,
+		"classification", out.Classification, "phase", out.Phase, "message", out.Message, "error_types", errorTypes(err))
+	return out, err
+}
+
+func authFailedOutcome(provider string, err error) Outcome {
+	out := withFailureDetail(Outcome{Status: "auth_failed", Stage: "auth", Provider: provider}, err)
+	out.Classification = string(reviewer.Classify(err))
+	return out
+}
+
+func authClass(provider string, class reviewer.Classification, phase, message string, cause error) error {
+	return &reviewer.Error{Provider: provider, Classification: class, Phase: phase, Message: message, Cause: cause}
+}
+
+// authFailure gives every auth-task failure a stable classification, phase and
+// MAR-authored message. Native and adapter failures are already classified;
+// deadlines, cancellation and SSM handoff failures are classified here.
+func authFailure(provider string, err error) error {
+	var classified *reviewer.Error
+	if errors.As(err, &classified) {
+		return err
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return authClass(provider, reviewer.TimedOut, "auth", "authentication did not finish before its deadline", err)
+	case errors.Is(err, context.Canceled):
+		return authClass(provider, reviewer.Cancelled, "auth", "authentication was cancelled", err)
+	case errors.Is(err, authhandoff.ErrInvalid):
+		return authClass(provider, reviewer.InvalidRequest, "auth-handoff", "authentication handoff is invalid", err)
+	}
+	message := failure.Message(err)
+	if message == "" {
+		message = "authentication failed"
+	}
+	class, phase := reviewer.NativeFailed, "auth"
+	if _, ok := artifacts.ServiceDetails(err); ok {
+		class, phase = reviewer.ArtifactTransfer, "auth-handoff"
+	}
+	return authClass(provider, class, phase, message, err)
+}
+
+// authFailureAttrs are the allowlisted AWS metadata and Go error types of a
+// failure. SDK error text and native output are never logged.
+func authFailureAttrs(err error) []any {
+	attrs := []any{"error_types", errorTypes(err)}
+	if detail, ok := artifacts.ServiceDetails(err); ok {
+		attrs = append(attrs, "service", detail.Service, "operation", detail.Operation, "error_code", detail.Code,
+			"service_request_id", detail.RequestID, "http_status", detail.HTTPStatus, "transport", detail.Transport)
+	}
+	return attrs
 }
 
 func finishNativeAuth(ctx context.Context, provider string, authErr error, cleanup func(context.Context) error) (Outcome, error) {
@@ -121,18 +214,25 @@ func defaultRunAuthProcess(ctx context.Context, provider, home, auth string, han
 	if provider == reviewer.Antigravity {
 		return runAntigravityAuth(ctx, path, env, handoff, auth, home)
 	}
+	return runDeviceAuth(ctx, provider, path, args, env, home, NativeCredential(), handoff)
+}
+
+// runDeviceAuth runs a device-code login (Codex, Grok) and publishes the
+// approval checkpoint parsed from its output. A nonzero exit keeps the native
+// exit code or signal on the returned error.
+func runDeviceAuth(ctx context.Context, provider, path string, args, env []string, home string, credential *syscall.Credential, handoff *authhandoff.Handoff) error {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = env
 	cmd.Dir = home
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: NativeCredential()}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: credential}
 	cmd.WaitDelay = authWaitHangDelay
 	attachAuthProcessGroupCancel(cmd)
 	stdout := &authObserver{ctx: ctx, provider: provider, handoff: handoff}
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
 	handoff.Progress(ctx, "native_starting")
-	err = cmd.Run()
-	handoff.Progress(ctx, "native_exited")
+	err := cmd.Run()
+	handoff.Progress(ctx, "native_exited", nativeExitAttrs(err)...)
 	if stdout.err != nil {
 		return stdout.err
 	}
@@ -140,9 +240,47 @@ func defaultRunAuthProcess(ctx context.Context, provider, home, auth string, han
 		return ctx.Err()
 	}
 	if err != nil {
-		return reviewerClass(provider, reviewer.AuthenticationRequired, "auth", "native authentication failed")
+		return nativeAuthExit(provider, "native authentication failed", err)
 	}
 	return nil
+}
+
+// nativeExit is the exit code of a login process that exited, or the signal
+// that killed it. Neither is known for a process that could not be waited on.
+func nativeExit(err error) (exitCode *int, signal string) {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ProcessState == nil {
+		return nil, ""
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return nil, status.Signal().String()
+	}
+	code := exitErr.ExitCode()
+	return &code, ""
+}
+
+// nativeExitAttrs are the allowlisted exit_code or signal log attributes of a
+// login process result; a nil result is a clean exit.
+func nativeExitAttrs(err error) []any {
+	if err == nil {
+		return []any{"exit_code", 0}
+	}
+	code, signal := nativeExit(err)
+	switch {
+	case code != nil:
+		return []any{"exit_code", *code}
+	case signal != "":
+		return []any{"signal", signal}
+	}
+	return nil
+}
+
+// nativeAuthExit classifies a login process that ended unsuccessfully as
+// authentication_required, keeping its exit code or signal so a crash or kill
+// can be told apart from a rejected or expired approval.
+func nativeAuthExit(provider, message string, err error) error {
+	code, signal := nativeExit(err)
+	return &reviewer.Error{Provider: provider, Classification: reviewer.AuthenticationRequired, Phase: "auth", Message: message, Cause: err, ExitCode: code, Signal: signal}
 }
 
 func authCommand(provider, home, auth string) (string, []string, []string, error) {
@@ -168,7 +306,7 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 			"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		), nil
 	default:
-		return "", nil, nil, fmt.Errorf("provider is invalid")
+		return "", nil, nil, reviewerClass(provider, reviewer.InvalidRequest, "auth", "provider is invalid")
 	}
 }
 

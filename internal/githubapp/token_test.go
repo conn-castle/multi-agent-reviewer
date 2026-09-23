@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 func TestReportingTokenHasOnlyReportingPermissions(t *testing.T) {
@@ -250,4 +252,77 @@ func testKey(t *testing.T, pkcs8 bool) string {
 		return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: data}))
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+}
+
+// Every mint failure is MAR-authored with its class sentence, so a stage
+// reports the specific problem while errors.Is still matches both sentinels.
+func TestMintFailuresAreAuthoredClassSentences(t *testing.T) {
+	now := time.Date(2026, 8, 23, 20, 0, 0, 0, time.UTC)
+	serve := func(status int, body string) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			w.Write([]byte(body))
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	valid := Config{Owner: "conn-castle", AppID: 1, InstallationID: 2}
+	for _, tc := range []struct {
+		name   string
+		client Client
+		key    string
+		class  error
+	}{
+		{name: "configuration", client: Client{}, key: "private", class: ErrMintConfiguration},
+		{name: "private key", client: Client{Config: valid}, key: "private", class: ErrMintPrivateKey},
+		{name: "oversized response", client: Client{Config: valid, APIURL: serve(http.StatusCreated, strings.Repeat("x", maxResponseBytes+1))}, class: ErrMintTransport},
+		{name: "wrong scope", client: Client{Config: valid, Now: func() time.Time { return now }, APIURL: serve(http.StatusCreated, `{"token":"secret-token","expires_at":"2026-08-23T20:30:00Z","repository_selection":"all","repositories":[{"full_name":"conn-castle/repo"}],"permissions":{"contents":"read","pull_requests":"read"}}`)}, class: ErrMintResponse},
+		{name: "rejected", client: Client{Config: valid, APIURL: serve(http.StatusForbidden, "secret response")}, class: ErrMintStatus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := tc.key
+			if key == "" {
+				key = testKey(t, false)
+			}
+			_, err := tc.client.Mint(context.Background(), "repo", key)
+			if !errors.Is(err, ErrMintFailed) || !errors.Is(err, tc.class) {
+				t.Fatalf("err=%v does not match the mint sentinels", err)
+			}
+			if got := failure.Message(err); got != tc.class.Error() {
+				t.Fatalf("authored message=%q want %q", got, tc.class.Error())
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatalf("external text escaped: %v", err)
+			}
+		})
+	}
+}
+
+// AppJWT failures carry the same authored class sentences as Mint, so the
+// onboarding and readiness callers report the specific problem.
+func TestAppJWTFailuresAreAuthoredClassSentences(t *testing.T) {
+	now := time.Date(2026, 8, 23, 20, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		appID int64
+		key   string
+		class error
+	}{
+		{name: "configuration", appID: 0, key: "private", class: ErrMintConfiguration},
+		{name: "private key", appID: 1, key: "PRIVATE not pem", class: ErrMintPrivateKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := AppJWT(tc.appID, tc.key, now)
+			if !errors.Is(err, ErrMintFailed) || !errors.Is(err, tc.class) || failure.Message(err) != tc.class.Error() {
+				t.Fatalf("err=%v", err)
+			}
+			if strings.Contains(err.Error(), "PRIVATE") {
+				t.Fatalf("external text escaped: %v", err)
+			}
+		})
+	}
+	jwt, err := AppJWT(1, testKey(t, false), now)
+	if err != nil || strings.Count(jwt, ".") != 2 {
+		t.Fatalf("jwt=%q err=%v", jwt, err)
+	}
 }

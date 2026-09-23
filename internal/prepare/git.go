@@ -3,10 +3,12 @@ package prepare
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
@@ -54,7 +56,7 @@ func (d Deps) git(ctx context.Context, dir string, args ...string) (string, erro
 func (d Deps) gitEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	out, err := d.Run(ctx, "git", args, RunOpts{Dir: dir, Env: env})
 	if err != nil {
-		return "", fmt.Errorf("git %s failed", safeGitOp(args))
+		return "", failure.Wrap("git "+safeGitOp(args)+" failed", err)
 	}
 	return string(bytes.TrimRight(out, "\r\n")), nil
 }
@@ -82,6 +84,27 @@ func (d Deps) gitFetch(ctx context.Context, dir, url string, refspecs []string) 
 		}
 		return nil
 	}, transientFetchFailure)
+}
+
+// gitStepFailure is the MAR-authored failure of one snapshot git step. A git
+// failure keeps its command error as the cause, and the message adds the
+// MAR-read diagnosis that separates it from other git failures: output over
+// the command output limit, or git's exit code. It never includes git output.
+// A nil err (the command ran but its result was rejected) keeps message alone.
+func gitStepFailure(message string, err error) error {
+	if err == nil {
+		return failure.New(message)
+	}
+	var command *CommandError
+	if errors.As(err, &command) {
+		switch {
+		case command.StdoutOverflow:
+			return failure.Wrap(message+": git output exceeds the preparation command output limit", err)
+		case command.ExitCode >= 0:
+			return failure.Wrap(fmt.Sprintf("%s (git exit code %d)", message, command.ExitCode), err)
+		}
+	}
+	return failure.Wrap(message, err)
 }
 
 func safeGitOp(args []string) string {

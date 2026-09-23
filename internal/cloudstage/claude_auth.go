@@ -15,8 +15,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/creack/pty"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 const claudeSetupParameter = "/multi-agent-reviewer/claude/setup-token"
@@ -29,7 +32,7 @@ func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
 	}
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, errors.New("Claude authentication AWS configuration is unavailable")
+		return Outcome{Status: StatusFinalizerFailed, Provider: req.Provider}, authClass(reviewer.Claude, reviewer.LaunchFailed, "aws-config", "Claude authentication AWS configuration is unavailable", err)
 	}
 	api := ssm.NewFromConfig(cfg)
 	h, err := authhandoff.New(api, authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResponseParameter: req.ResponseParameter, ResultParameter: req.ResultParameter})
@@ -38,15 +41,23 @@ func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
 	}
 	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + RuntimeRoot + "/home", "CLAUDE_CONFIG_DIR=" + RuntimeRoot + "/claude-login", "LANG=C.UTF-8", "TERM=xterm-256color", "BROWSER=true", "DISABLE_AUTOUPDATER=1"}
 	err = runClaudeAuth(ctx, "/opt/providers/claude/claude", env, RuntimeRoot, NativeCredential(), h, func(ctx context.Context, token string) error {
-		_, err := api.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(claudeSetupParameter), Value: aws.String(token), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(true)})
-		if err != nil {
-			return errors.New("Claude credentials could not be stored; reconnect to retry")
-		}
-		h.Progress(ctx, "credentials_saved")
-		return h.PublishConnected(ctx)
+		return storeClaudeToken(ctx, api, h, token)
 	})
 	h.Progress(ctx, "cleanup_starting")
 	return finishNativeAuth(ctx, req.Provider, err, h.Cleanup)
+}
+
+// storeClaudeToken writes the captured token to its canonical parameter and
+// then confirms the connection. The SSM error code stays in the chain; SDK
+// error text never reaches the returned message.
+func storeClaudeToken(ctx context.Context, api authhandoff.SSMClient, h *authhandoff.Handoff, token string) error {
+	_, err := api.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(claudeSetupParameter), Value: aws.String(token), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(true)})
+	if err != nil {
+		return authClass(reviewer.Claude, reviewer.ArtifactTransfer, "credential-store", "Claude credentials could not be stored; reconnect to retry",
+			artifacts.ServiceFailure(ctx, "SSM", "PutParameter", "claude-setup-token", err))
+	}
+	h.Progress(ctx, "credentials_saved")
+	return h.PublishConnected(ctx)
 }
 
 // Native output is private to this process. Only the approval URL is published;
@@ -70,7 +81,7 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 	}
 	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 4096})
 	if err != nil {
-		return errors.New("Claude sign-in could not start")
+		return authClass(reviewer.Claude, reviewer.LaunchFailed, "auth", "Claude sign-in could not start", err)
 	}
 	defer terminal.Close()
 	h.Progress(ctx, "native_started")
@@ -109,7 +120,7 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 				// setup-token renders its result in an interactive screen. Do not
 				// wait for that screen to exit before persisting the complete token.
 				if ended && processErr != nil {
-					return errors.New("Claude sign-in did not complete; reconnect to retry")
+					return nativeAuthExit(reviewer.Claude, "Claude sign-in did not complete; reconnect to retry", processErr)
 				}
 				cancel()
 				if waited != nil {
@@ -117,36 +128,39 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 					case <-waited:
 						waited = nil
 					case <-time.After(5 * time.Second):
-						return errors.New("Claude sign-in process could not be stopped")
+						return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "Claude sign-in process could not be stopped")
 					}
 				}
 				return save(ctx, token)
 			}
 		}
 		if ended && reads == nil {
-			if processErr != nil || !submitted {
-				return errors.New("Claude sign-in did not complete; reconnect to retry")
+			if processErr != nil {
+				return nativeAuthExit(reviewer.Claude, "Claude sign-in did not complete; reconnect to retry", processErr)
 			}
-			return errors.New("Claude sign-in returned no complete setup-token success screen")
+			if !submitted {
+				return reviewerClass(reviewer.Claude, reviewer.AuthenticationRequired, "auth", "Claude sign-in ended before a code was submitted; reconnect to retry")
+			}
+			return reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude sign-in returned no complete setup-token success screen")
 		}
 		select {
 		case <-ctx.Done():
 			h.Progress(ctx, "native_wait_timed_out_or_cancelled")
 			return ctx.Err()
 		case processErr = <-waited:
-			h.Progress(ctx, "native_exited")
+			h.Progress(ctx, "native_exited", nativeExitAttrs(processErr)...)
 			ended = true
 			waited = nil
 		case item := <-reads:
 			if item.err != nil {
 				if !errors.Is(item.err, io.EOF) && !errors.Is(item.err, syscall.EIO) {
-					return errors.New("Claude sign-in output could not be read")
+					return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "Claude sign-in output could not be read")
 				}
 				reads = nil
 				continue
 			}
 			if len(output)+len(item.body) > 1<<20 {
-				return errors.New("Claude sign-in output exceeded its limit")
+				return reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude sign-in output exceeded its limit")
 			}
 			output = append(output, item.body...)
 			compact := strings.Join(strings.Fields(stripANSI(output)), "")
@@ -176,12 +190,12 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 				return response.err
 			}
 			if !published || !ValidAuthorizationResponse(response.value) {
-				return errors.New("Claude authorization code is invalid")
+				return reviewerClass(reviewer.Claude, reviewer.InvalidRequest, "auth", "Claude authorization code is invalid")
 			}
 			// Ink treats long unframed input as a paste, including trailing Enter.
 			// Bracketed paste separates the code from the submit key.
 			if _, err := io.WriteString(terminal, "\x1b[200~"+response.value+"\x1b[201~\r"); err != nil {
-				return errors.New("Claude authorization code could not be submitted")
+				return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "Claude authorization code could not be submitted")
 			}
 			submitted = true
 			h.Progress(ctx, "response_written_to_native")
@@ -196,7 +210,7 @@ func claudeAuthResult(output []byte) (string, error) {
 	plain := stripANSI(output)
 	compact := strings.Join(strings.Fields(plain), "")
 	if strings.Contains(compact, "OAutherror:") {
-		return "", errors.New("Claude rejected the sign-in code; reconnect and paste the full code, including the # suffix")
+		return "", reviewerClass(reviewer.Claude, reviewer.AuthenticationRequired, "auth", "Claude rejected the sign-in code; reconnect and paste the full code, including the # suffix")
 	}
 	start := strings.Index(compact, "Long-livedauthenticationtokencreatedsuccessfully!")
 	if start < 0 {
@@ -209,11 +223,11 @@ func claudeAuthResult(output []byte) (string, error) {
 	}
 	tokens := claudeTokenPattern.FindAllString(frame[:end], -1)
 	if len(tokens) == 0 {
-		return "", errors.New("Claude success screen contained no setup token")
+		return "", reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude success screen contained no setup token")
 	}
 	for _, other := range tokens {
 		if other != tokens[0] {
-			return "", errors.New("Claude sign-in returned conflicting tokens")
+			return "", reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude sign-in returned conflicting tokens")
 		}
 	}
 	return tokens[0], nil

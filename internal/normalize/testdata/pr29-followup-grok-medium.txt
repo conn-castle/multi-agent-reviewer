@@ -1,0 +1,47 @@
+The change is correct. `Admit` used to complete `write_handoff` / `write_policy_result` as success whenever a retry reused an existing object, because `step()` always finishes the previous phase with `nil`.
+
+## What changed
+
+On `ErrAlreadyExists` / `ErrConditionalConflict`, the write phase is now completed with that error, then a new phase starts for `verify_existing_handoff` / `verify_existing_policy_result`. Control flow is unchanged: conflict still falls through to `GetVerified`, and the overall admission can still succeed.
+
+That matches the telemetry contract elsewhere: `phase(err)` records outcome from the actual error, not from later recovery.
+
+Tests now lock the interesting cases:
+
+- retry reuse: write `failed`, verify `success`
+- mismatched retained bytes: both `failed`
+- durable skip retry: policy write `failed`, verify `success`
+
+## Why this is right
+
+`step` is:
+
+```53:57:internal/cloudstage/admission.go
+	step := func(name string) {
+		phase(nil)
+		operation = name
+		phase = telemetry.Start(ctx, operation)
+	}
+```
+
+Calling `step("verify_existing_handoff")` after a conflict was a diagnostic lie. A successful retry looked like a successful first write. Failed reuse was also attributed only to verify, with the write looking clean.
+
+Passing the conflict into `phase(err)` is safe: `telemetry.Start` records type/code/deadline flags, not raw error text.
+
+Phase handoff on both success and failure is consistent:
+
+- conflict + verify OK → `step("complete")` finishes verify as success
+- conflict + verify fail → defer finishes verify as failed
+- no double-complete of the write phase
+
+## Nits
+
+**`step()` can reintroduce the bug.** Both sites now inline the same three lines because `step` cannot carry a previous error. A small `advance(name, prev error)` (with `step` as `advance(name, nil)`) would make the next conflict path harder to get wrong.
+
+**Skip-path coverage is thinner than the handoff path.** `TestAdmissionSkipsAreDurableAndCannotPrepare` asserts policy reuse on the second call, not the handoff write/verify on that same retry, and there is still no mismatched-`preparation.json` case. Behavior is the same as the handoff path; only the assertions are uneven.
+
+**`assertAdmissionPhase` is a bit looser than the older admission log test.** It unmarshals every line and only checks name/outcome. Fine here, but requiring `msg == "stage_timing"` and a non-nil `duration_ms` would match `TestAdmissionLogsInFlightDependencyAndCorrelatedResult`.
+
+Out of scope for this diff: `writeReportingHead` still swallows a matching conflict and the `write_reporting_head` phase is recorded as success. Same class of diagnostic gap, different helper.
+
+No functional or safety issues in the diff. The tests target the regression this commit is for.

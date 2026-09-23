@@ -15,16 +15,18 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
-	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 func TestDockerNormalizerRejectsInvalidAttemptIdentity(t *testing.T) {
 	d := &dockerNormalizer{
-		runID:   "bad",
-		attempt: "normalize0000001",
+		runID:    "bad",
+		evidence: "normalization/normalize0000001/evidence",
 		run: func(context.Context, containerrun.NormalizeJob) ([]int, error) {
 			t.Fatal("container must not start with invalid evidence prefix")
 			return nil, nil
@@ -36,6 +38,44 @@ func TestDockerNormalizerRejectsInvalidAttemptIdentity(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "invalid attempt identity") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestDockerNormalizerNamesEvidenceMirrorCause(t *testing.T) {
+	logs := captureLogs(t)
+	store := newMemoryStore()
+	store.failContains = "/evidence/"
+	d := &dockerNormalizer{
+		store:    store,
+		bucket:   "mar-dev-bucket",
+		runID:    "abcdefghijklmnop",
+		evidence: "normalization/normalize0000001/evidence",
+		name:     "pr",
+		run: func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
+			if err := os.MkdirAll(filepath.Join(job.OutputDir, "evidence"), 0o700); err != nil {
+				return nil, err
+			}
+			return nil, os.WriteFile(filepath.Join(job.OutputDir, "evidence", "index.json"), []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`), 0o600)
+		},
+	}
+	callDir := t.TempDir()
+	evidence := &reviewer.EvidenceReference{}
+	// The caller's correlation names the normalization attempt the call serves.
+	ctx := logctx.With(context.Background(), "normalization_attempt_id", "normalize0000001")
+	if err := d.Normalize(ctx, normalize.Request{
+		Evidence:   evidence,
+		InputPath:  filepath.Join(callDir, "input", "model-input"),
+		SchemaPath: filepath.Join(callDir, "schema", "schema.json"),
+		OutputPath: filepath.Join(callDir, "output", "normalized-output"),
+	}); err != nil {
+		t.Fatalf("evidence mirror failure replaced a successful normalizer: %v", err)
+	}
+	if evidence.Complete || evidence.Gap != "local evidence mirror failed: local execution evidence upload failed" {
+		t.Fatalf("evidence=%+v", evidence)
+	}
+	record := logRecord(t, logs, "evidence_mirror_failed")
+	if record["level"] != "WARN" || record["detail"] != "local execution evidence upload failed" || record["run_id"] != "abcdefghijklmnop" || record["container"] == "" || record["normalization_attempt_id"] != "normalize0000001" {
+		t.Fatalf("record=%v", record)
 	}
 }
 
@@ -67,7 +107,7 @@ func TestRunBuildsCodexImageForNormalizer(t *testing.T) {
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, writeApprovedNormalized)
-	env.BuildImages = func(_ context.Context, _ string, providers []string) error {
+	env.BuildImages = func(_ context.Context, _, _ string, providers []string) error {
 		built = append([]string(nil), providers...)
 		return nil
 	}
@@ -134,14 +174,17 @@ func TestAllFailedProvidersSkipNormalizationAndStillFinalize(t *testing.T) {
 	}
 }
 
-func TestNormalizationFailureIsRecordedWithoutPublication(t *testing.T) {
+func TestGroupingFailureIsRecordedWithoutPublication(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex, reviewer.Grok)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001", "grokattempt00000"}
 	var printed []string
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
-	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
+	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		if job.Operation == string(normalize.OpExtract) {
+			return writeApprovedNormalized(ctx, job)
+		}
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), []byte("{"), 0o600)
 	})
 	env.Printer = func(line string) { printed = append(printed, line) }
@@ -153,7 +196,12 @@ func TestNormalizationFailureIsRecordedWithoutPublication(t *testing.T) {
 		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
 	}
 	if err != nil || result.Failed {
-		t.Fatalf("recorded normalization failure failed the aggregate: err=%v failed=%v", err, result.Failed)
+		t.Fatalf("recorded grouping failure failed the aggregate: err=%v failed=%v", err, result.Failed)
+	}
+	for _, attempt := range result.Attempts {
+		if attempt.ExtractionStatus != manifests.ExtractionRecorded {
+			t.Fatalf("%s extraction=%s err=%v", attempt.Provider, attempt.ExtractionStatus, attempt.Extraction.Err)
+		}
 	}
 	if result.Normalization == nil || reviewer.Classify(result.Normalization.Err) != reviewer.InvalidOutput {
 		t.Fatalf("normalization=%+v", result.Normalization)
@@ -172,11 +220,250 @@ func TestNormalizationFailureIsRecordedWithoutPublication(t *testing.T) {
 		t.Fatalf("failed normalization was published: %+v", result.Finalization)
 	}
 	store := env.Store.(*memoryStore)
-	manifestKey := "runs/abcdefghijklmnop/normalization/" + result.Normalization.AttemptID + "/manifest.json"
-	validateStoredNormalizationManifest(t, store.objects[manifestKey])
+	decodeStored(t, store, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json", manifests.DecodeNormalizationAttempt)
 	summary := strings.Join(printed, "\n")
-	if !strings.Contains(summary, "codex") || !strings.Contains(summary, "native-output") {
+	if !strings.Contains(summary, "codex") || !strings.Contains(summary, "native-output") || !strings.Contains(summary, "recorded") {
 		t.Fatalf("successful artifacts missing from summary:\n%s", summary)
+	}
+}
+
+// Extraction starts as soon as a branch's native manifest commits. The slow
+// sibling is held until the fast branch's extraction container has started,
+// so a hidden all-reviewers barrier deadlocks into this test's timeout.
+func TestExtractionStartsBeforeSlowSiblingFinishes(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex, reviewer.Grok)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001", "grokattempt00000"}
+	fastExtracting := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var extractJobs []containerrun.NormalizeJob
+	var events []string
+	record := func(event string) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}
+	groupCalls := 0
+	env := successEnv(t, root, ids, func(ctx context.Context, job containerrun.Job) ([]int, error) {
+		if job.Provider == reviewer.Grok {
+			select {
+			case <-fastExtracting:
+			case <-time.After(10 * time.Second):
+				t.Error("slow sibling review finished before the fast branch was extracted")
+			}
+		}
+		record("review-done:" + job.Provider)
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte(job.Provider+" review\n"), 0o600)
+	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		if job.Operation == string(normalize.OpGroup) {
+			mu.Lock()
+			groupCalls++
+			mu.Unlock()
+			record("group")
+			return writeApprovedNormalized(ctx, job)
+		}
+		input, err := os.ReadFile(filepath.Join(job.InputDir, job.InputFile))
+		if err != nil {
+			return nil, err
+		}
+		provider := strings.TrimSuffix(strings.TrimSuffix(string(input), "\n"), " review")
+		mu.Lock()
+		extractJobs = append(extractJobs, job)
+		mu.Unlock()
+		record("extract:" + provider)
+		if provider == reviewer.Codex {
+			once.Do(func() { close(fastExtracting) })
+		}
+		return writeApprovedNormalized(ctx, job)
+	})
+	db := env.Database.(*testDatabase)
+	result, err := Run(context.Background(), Options{
+		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex, reviewer.Grok},
+	}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err != nil || result.Failed {
+		t.Fatalf("err=%v failed=%v", err, result.Failed)
+	}
+	order := strings.Join(events, ",")
+	if !strings.Contains(order, "extract:grok") || strings.Index(order, "extract:codex") > strings.Index(order, "review-done:grok") {
+		t.Fatalf("fast branch waited for the slow sibling: %s", order)
+	}
+	if !strings.HasSuffix(order, ",group") || groupCalls != 1 {
+		t.Fatalf("grouping must run once after every branch: %s", order)
+	}
+	if len(extractJobs) != 2 {
+		t.Fatalf("extract jobs=%d", len(extractJobs))
+	}
+	a, b := extractJobs[0], extractJobs[1]
+	if a.Name == b.Name || a.InputDir == b.InputDir || a.OutputDir == b.OutputDir || a.SchemaDir == b.SchemaDir {
+		t.Fatalf("extractions shared private state:\n%+v\n%+v", a, b)
+	}
+	for _, attempt := range result.Attempts {
+		if attempt.ExtractionStatus != manifests.ExtractionRecorded || !stage.ExtractionCommitted(attempt.Extraction) {
+			t.Fatalf("%s extraction=%s err=%v", attempt.Provider, attempt.ExtractionStatus, attempt.Extraction.Err)
+		}
+		if len(attempt.Extraction.Findings) != 1 || !strings.Contains(attempt.Extraction.Findings[0].Text, attempt.Provider+" review") {
+			t.Fatalf("%s extraction findings=%+v", attempt.Provider, attempt.Extraction.Findings)
+		}
+	}
+	if result.Normalization == nil || result.Normalization.Review == nil || len(db.records) != 1 || result.Finalization == nil || result.Finalization.Publication == nil {
+		t.Fatalf("expected one grouped publication: norm=%+v records=%d fin=%+v", result.Normalization, len(db.records), result.Finalization)
+	}
+	for _, want := range []string{"codex review", "grok review", "2 of 2 reviewers completed."} {
+		if !strings.Contains(result.Normalization.Review.OverallMarkdown, want) {
+			t.Fatalf("published review lost %q: %s", want, result.Normalization.Review.OverallMarkdown)
+		}
+	}
+	store := env.Store.(*memoryStore)
+	for _, key := range []string{reviewer.Codex, reviewer.Grok} {
+		m := decodeStored(t, store, "runs/abcdefghijklmnop/extraction/"+key+"/aggregatenorm000/manifest.json", manifests.DecodeExtractionAttempt)
+		if m.Outcome != "success" || m.ExecutionEvidence == nil || !strings.HasPrefix(m.ExecutionEvidence.Path, "extraction/"+key+"/aggregatenorm000/evidence/") {
+			t.Fatalf("%s extraction manifest=%+v", key, m)
+		}
+	}
+	norm := decodeStored(t, store, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json", manifests.DecodeNormalizationAttempt)
+	if norm.Input == nil || len(norm.Input.Providers) != 2 {
+		t.Fatalf("grouping input=%+v", norm.Input)
+	}
+	for _, p := range norm.Input.Providers {
+		ext := result.Attempts[0].Extraction
+		if p.Provider == reviewer.Grok {
+			ext = result.Attempts[1].Extraction
+		}
+		if p.Extraction == nil || p.Extraction.Path != ext.ManifestPath || p.Extraction.SHA256 != ext.ManifestSHA256 {
+			t.Fatalf("%s grouping did not bind the committed extraction: %+v want %s", p.Provider, p.Extraction, ext.ManifestPath)
+		}
+	}
+}
+
+// A failed extraction is terminal for its branch, never zero findings: the
+// sibling still extracts, grouping is not called, and nothing is published.
+func TestExtractionFailureBlocksPublicationAndKeepsSibling(t *testing.T) {
+	for name, failure := range map[string]struct {
+		extract func(containerrun.NormalizeJob) ([]int, error)
+		class   reviewer.Classification
+	}{
+		"invalid-output": {func(job containerrun.NormalizeJob) ([]int, error) {
+			return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), []byte(`{"version":"source-extraction.v4"}`), 0o600)
+		}, reviewer.InvalidOutput},
+		"container-launch": {func(containerrun.NormalizeJob) ([]int, error) {
+			return nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "docker-run", "normalizer container could not start")
+		}, reviewer.LaunchFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			setupRepo(t, root, reviewer.Codex, reviewer.Grok)
+			ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001", "grokattempt00000"}
+			groupCalled := false
+			env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+				return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte(job.Provider+" review\n"), 0o600)
+			}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+				if job.Operation == string(normalize.OpGroup) {
+					groupCalled = true
+					return writeApprovedNormalized(ctx, job)
+				}
+				if strings.HasPrefix(job.Name, "mar-extract-codex-") {
+					return failure.extract(job)
+				}
+				return writeApprovedNormalized(ctx, job)
+			})
+			var printed []string
+			env.Printer = func(line string) { printed = append(printed, line) }
+			result, err := Run(context.Background(), Options{
+				RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+				Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex, reviewer.Grok},
+			}, env)
+			if result.RunDir != "" {
+				t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+			}
+			if err != nil || result.Failed {
+				t.Fatalf("committed extraction failure was not a recorded outcome: err=%v failed=%v", err, result.Failed)
+			}
+			codex, grok := result.Attempts[0], result.Attempts[1]
+			if codex.Manifest.Outcome != "success" || codex.ExtractionStatus != manifests.ExtractionFailed || !stage.ExtractionCommitted(codex.Extraction) {
+				t.Fatalf("codex native=%s extraction=%s committed=%v", codex.Manifest.Outcome, codex.ExtractionStatus, stage.ExtractionCommitted(codex.Extraction))
+			}
+			if got := reviewer.Classify(codex.Extraction.Err); got != failure.class || codex.Extraction.Manifest.Classification != string(failure.class) {
+				t.Fatalf("extraction class=%s manifest=%s err=%v", got, codex.Extraction.Manifest.Classification, codex.Extraction.Err)
+			}
+			if grok.ExtractionStatus != manifests.ExtractionRecorded {
+				t.Fatalf("sibling extraction=%s err=%v", grok.ExtractionStatus, grok.Extraction.Err)
+			}
+			if groupCalled {
+				t.Fatal("grouping ran without every successful review's extraction")
+			}
+			if result.Normalization == nil || result.Normalization.Manifest.Outcome != "failed" || result.Normalization.Review != nil || result.Preview != "" {
+				t.Fatalf("normalization=%+v", result.Normalization)
+			}
+			if result.Finalization == nil || result.Finalization.Publication != nil {
+				t.Fatalf("partial extraction was published: %+v", result.Finalization)
+			}
+			store := env.Store.(*memoryStore)
+			m := decodeStored(t, store, "runs/abcdefghijklmnop/extraction/codex/aggregatenorm000/manifest.json", manifests.DecodeExtractionAttempt)
+			if m.Outcome != "failed" || m.ExtractionOutput != nil {
+				t.Fatalf("stored codex extraction=%+v", m)
+			}
+			decodeStored(t, store, "runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json", manifests.DecodeNormalizationAttempt)
+			var row []string
+			for _, line := range printed {
+				if fields := strings.Fields(line); len(fields) > 0 && fields[0] == reviewer.Codex {
+					row = fields
+				}
+			}
+			if len(row) < 2 || row[len(row)-2] != string(manifests.ExtractionFailed) || row[len(row)-1] != string(failure.class) {
+				t.Fatalf("summary hid the extraction failure:\n%s", strings.Join(printed, "\n"))
+			}
+		})
+	}
+}
+
+// Fidelity warnings are advisory: the selected comment publishes unchanged
+// and the warning stays visible by finding identity only.
+func TestFidelityWarningPublishesAndIsReported(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+	reason := "The comment drops the source's condition."
+	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("Maybe a panic when empty.\n"), 0o600)
+	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		if job.Operation == string(normalize.OpExtract) {
+			return nil, writeFindingToolFixture(job, map[string]any{"comment": "### Panic\n\nThis always panics."})
+		}
+		input, err := os.ReadFile(filepath.Join(job.InputDir, job.InputFile))
+		if err != nil {
+			return nil, err
+		}
+		return nil, writeGroupingFixture(job, input, []normalize.FidelityWarning{{FindingID: "codex-entry-1", Reason: reason}})
+	})
+	var printed []string
+	env.Printer = func(line string) { printed = append(printed, line) }
+	result, err := Run(context.Background(), Options{
+		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
+	}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err != nil || result.Failed {
+		t.Fatalf("advisory warning failed the run: err=%v", err)
+	}
+	if result.Finalization == nil || result.Finalization.Publication == nil || result.Normalization.Review == nil {
+		t.Fatalf("warning blocked publication: %+v", result.Finalization)
+	}
+	if !strings.Contains(result.Normalization.Review.OverallMarkdown, "### Panic\n\nThis always panics.") {
+		t.Fatalf("selected comment was not published unchanged: %s", result.Normalization.Review.OverallMarkdown)
+	}
+	if len(result.Normalization.Warnings) != 1 || result.Normalization.Warnings[0].FindingID != "codex-entry-1" || !result.Normalization.Warnings[0].Selected {
+		t.Fatalf("warnings=%+v", result.Normalization.Warnings)
+	}
+	summary := strings.Join(printed, "\n")
+	if !strings.Contains(summary, "fidelity-warnings: codex-entry-1") || strings.Contains(summary, reason) {
+		t.Fatalf("summary must name the finding without the protected reason:\n%s", summary)
 	}
 }
 
@@ -224,7 +511,7 @@ func TestOffDiffFindingIsRoutedToOverallBody(t *testing.T) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("Specific finding."), 0o600)
 	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
 		if job.Operation == string(normalize.OpExtract) {
-			return nil, writeFindingToolFixture(job, []string{"add", "--path", "README", "--line", "99"})
+			return nil, writeFindingToolFixture(job, map[string]any{"comment": "### Specific\n\nSpecific finding.", "path": "README", "line": 99, "side": "RIGHT"})
 		}
 		return writeApprovedNormalized(context.Background(), job)
 	})
@@ -263,7 +550,7 @@ func TestOffDiffFindingIsRoutedToOverallBody(t *testing.T) {
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if got := renderPreview(result.RunID, result.Prepared.HeadCommit, stored); got != result.Preview {
+	if got, err := renderPreview(result.RunID, result.Prepared.HeadCommit, stored); err != nil || got != result.Preview {
 		t.Fatalf("preview diverged from stored canonical result\nwant: %s\ngot: %s", got, result.Preview)
 	}
 	if !strings.Contains(result.Preview, finalize.MarkerLine(result.RunID)) {
@@ -275,10 +562,13 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
-	secret := `{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[]}`
+	secret := `{"groups":[],"warnings":[{"finding_id":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","reason":"x"}]}`
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
-	}, func(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
+	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		if job.Operation == string(normalize.OpExtract) {
+			return writeApprovedNormalized(ctx, job)
+		}
 		return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), []byte(secret), 0o600)
 	})
 	result, err := Run(context.Background(), Options{
@@ -303,17 +593,20 @@ func TestNormalizationCredentialIsDiscarded(t *testing.T) {
 	if _, exists := store.objects[prefix+"normalized-output"]; exists {
 		t.Fatal("rejected normalized body was uploaded")
 	}
-	if string(store.objects[prefix+"instruction"]) != normalize.Instruction {
-		t.Fatal("credential rejection dropped the retained instruction")
+	instruction, _, err := normalize.InstructionFor(normalize.OpGroup)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(store.objects[prefix+"output-schema"]) == 0 {
-		t.Fatal("credential rejection dropped the retained output schema")
+	if string(store.objects[prefix+"instruction"]) != instruction {
+		t.Fatal("credential rejection dropped the retained grouping instruction")
 	}
-	if bytes.Contains(store.objects["runs/abcdefghijklmnop/normalization/aggregatenorm000/manifest.json"], []byte("sk-ant-")) {
-		t.Fatal("manifest leaked a credential")
+	for key, body := range store.objects {
+		if strings.HasPrefix(key, prefix) && bytes.Contains(body, []byte("sk-ant-")) {
+			t.Fatalf("%s leaked a credential", key)
+		}
 	}
-	if result.Preview != "" {
-		t.Fatal("rejected content was previewed")
+	if result.Preview != "" || (result.Finalization != nil && result.Finalization.Publication != nil) {
+		t.Fatal("rejected content was previewed or published")
 	}
 }
 
@@ -324,10 +617,7 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	inner := newMemoryStore()
 	ordered := &orderStore{inner: inner}
 	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
-		if err := os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
 	}, writeApprovedNormalized)
 	env.Store = ordered
 	result, err := Run(context.Background(), Options{
@@ -344,69 +634,101 @@ func TestNormalizationArtifactsLinkIdentitiesAndUploadOrder(t *testing.T) {
 	if string(inner.objects[nativeKey]) != "useful review\n" {
 		t.Fatalf("native output changed: %q", inner.objects[nativeKey])
 	}
-	joined := strings.Join(ordered.keys, "\n")
-	nativeAt := strings.Index(joined, nativeKey)
-	reviewManifestAt := strings.Index(joined, nativeKey[:len(nativeKey)-len("native-output")]+"manifest.json")
+	extPrefix := "runs/abcdefghijklmnop/extraction/codex/aggregatenorm000/"
 	normPrefix := "runs/abcdefghijklmnop/normalization/aggregatenorm000/"
-	instructionKey := normPrefix + "instruction"
-	schemaKey := normPrefix + "output-schema"
-	callLog := normPrefix + "call-log"
-	normOut := normPrefix + "normalized-output"
-	normMan := normPrefix + "manifest.json"
-	instructionAt := strings.Index(joined, instructionKey)
-	schemaAt := strings.Index(joined, schemaKey)
-	logAt := strings.Index(joined, callLog)
-	normOutAt := strings.Index(joined, normOut)
-	normManAt := strings.Index(joined, normMan)
-	modelInputKey := normPrefix + "model-input"
-	modelInputAt := strings.Index(joined, modelInputKey)
-	if nativeAt < 0 || reviewManifestAt <= nativeAt || instructionAt <= reviewManifestAt || schemaAt <= instructionAt || modelInputAt <= schemaAt || logAt <= modelInputAt || normOutAt <= logAt || normManAt <= normOutAt {
-		t.Fatalf("upload order=%v", ordered.keys)
+	order := []string{
+		nativeKey,
+		"runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json",
+		extPrefix + "extraction-output",
+		extPrefix + "manifest.json",
+		normPrefix + "normalized-output",
+		normPrefix + "manifest.json",
 	}
-	if string(inner.objects[instructionKey]) != normalize.Instruction {
-		t.Fatalf("persisted instruction diverged from Codex adapter bytes")
+	at := -1
+	for _, key := range order {
+		i := ordered.index(key)
+		if i <= at {
+			t.Fatalf("%s uploaded out of order: %v", key, ordered.keys)
+		}
+		at = i
 	}
-	schemaPath := filepath.Join(root, "schemas", normalize.SchemaFileName)
-	wantSchema, err := os.ReadFile(schemaPath)
+	for _, key := range ordered.keys {
+		if strings.HasPrefix(key, extPrefix) && key != extPrefix+"manifest.json" && ordered.index(key) > ordered.index(extPrefix+"manifest.json") {
+			t.Fatalf("extraction object %s followed its manifest", key)
+		}
+		if strings.HasPrefix(key, normPrefix) && key != normPrefix+"manifest.json" && ordered.index(key) > ordered.index(normPrefix+"manifest.json") {
+			t.Fatalf("normalization object %s followed its manifest", key)
+		}
+		if strings.HasPrefix(key, extPrefix) && strings.HasSuffix(key, "native-output") {
+			t.Fatal("extraction copied the canonical native source")
+		}
+	}
+	for _, obsolete := range []string{"model-input", "draft-output"} {
+		if _, ok := inner.objects[normPrefix+obsolete]; ok {
+			t.Fatalf("obsolete aggregate object %s was written", obsolete)
+		}
+	}
+	ext := decodeStored(t, inner, extPrefix+"manifest.json", manifests.DecodeExtractionAttempt)
+	if ext.Input == nil || ext.Input.Source.Path != "providers/codex/review/codexattempt0001/native-output" || ext.Input.ProviderAttempt.Path != "providers/codex/review/codexattempt0001/manifest.json" {
+		t.Fatalf("extraction input linkage=%+v", ext.Input)
+	}
+	extInstruction, extVersion, err := normalize.InstructionFor(normalize.OpExtract)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(inner.objects[schemaKey], wantSchema) {
-		t.Fatal("persisted schema diverged from the bytes used by the attempt")
+	if ext.Instruction == nil || ext.Instruction.Version != extVersion || string(inner.objects[extPrefix+"instruction"]) != extInstruction {
+		t.Fatalf("extraction instruction identity=%+v", ext.Instruction)
 	}
-	var manifest NormalizationManifest
-	if err := json.Unmarshal(inner.objects[normMan], &manifest); err != nil {
+	norm := decodeStored(t, inner, normPrefix+"manifest.json", manifests.DecodeNormalizationAttempt)
+	if norm.Input == nil || norm.Input.Diff.Path != "diff.patch" || len(norm.Input.Providers) != 1 {
+		t.Fatalf("input linkage=%+v", norm.Input)
+	}
+	link := norm.Input.Providers[0].Extraction
+	if link == nil || link.Path != "extraction/codex/aggregatenorm000/manifest.json" || link.SHA256 != result.Attempts[0].Extraction.ManifestSHA256 {
+		t.Fatalf("grouping extraction link=%+v", link)
+	}
+	if norm.NormalizedOutput == nil || norm.CallLog == nil || norm.Warnings == nil {
+		t.Fatalf("output identity=%+v", norm)
+	}
+	groupInstruction, groupVersion, err := normalize.InstructionFor(normalize.OpGroup)
+	if err != nil {
 		t.Fatal(err)
 	}
-	validateStoredNormalizationManifest(t, inner.objects[normMan])
-	if manifest.Input == nil || manifest.Input.Diff.Path != "diff.patch" || len(manifest.Input.Providers) != 1 || manifest.Input.Providers[0].NativeOutput == nil {
-		t.Fatalf("input linkage=%+v", manifest.Input)
+	if norm.Instruction == nil || norm.Instruction.Version != groupVersion || string(inner.objects[normPrefix+"instruction"]) != groupInstruction {
+		t.Fatalf("instruction identity=%+v", norm.Instruction)
 	}
-	if manifest.NormalizedOutput == nil || manifest.RawModelOutputSHA256 == "" || manifest.DraftOutput != nil || manifest.CallLog == nil {
-		t.Fatalf("output identity=%+v", manifest)
+	wantSchema, err := os.ReadFile(filepath.Join(root, "schemas", normalize.SchemaFileName))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if manifest.Instruction == nil || manifest.Instruction.Path != "instruction" || manifest.Instruction.Version != normalize.InstructionVersion || manifest.Instruction.SHA256 == "" {
-		t.Fatalf("instruction identity=%+v", manifest.Instruction)
-	}
-	if manifest.OutputSchema == nil || manifest.OutputSchema.Path != "output-schema" || manifest.OutputSchema.Version != normalize.SchemaVersion || manifest.OutputSchema.SHA256 == "" {
-		t.Fatalf("schema identity=%+v", manifest.OutputSchema)
+	if norm.OutputSchema == nil || norm.OutputSchema.Version != normalize.SchemaVersion || !bytes.Equal(inner.objects[normPrefix+"output-schema"], wantSchema) {
+		t.Fatalf("schema identity=%+v", norm.OutputSchema)
 	}
 }
 
-func validateStoredNormalizationManifest(t *testing.T, raw []byte) {
+// decodeStored strictly revalidates a stored manifest with the runtime decoder.
+func decodeStored[T any](t *testing.T, store *memoryStore, key string, decode func([]byte) (T, error)) T {
 	t.Helper()
-	compiler := jsonschema.NewCompiler()
-	schema := compileSchema(t, compiler, filepath.Join(repoRoot(t), "schemas", "normalization-attempt-manifest.v6.schema.json"))
-	if err := validateJSON(schema, raw); err != nil {
-		t.Fatalf("stored normalization manifest: %v\n%s", err, raw)
+	store.mu.Lock()
+	raw, ok := store.objects[key]
+	store.mu.Unlock()
+	if !ok {
+		t.Fatalf("missing %s", key)
 	}
+	m, err := decode(raw)
+	if err != nil {
+		t.Fatalf("stored %s: %v\n%s", key, err, raw)
+	}
+	return m
 }
 
-func TestIndependentReviewAndNormalizeDeadlines(t *testing.T) {
+func TestIndependentReviewExtractionAndGroupingDeadlines(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
-	var reviewRemain, normRemain time.Duration
+	var reviewRemain time.Duration
+	var mu sync.Mutex
+	stageRemain := map[string]time.Duration{}
 	env := successEnv(t, root, ids, func(ctx context.Context, job containerrun.Job) ([]int, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok {
@@ -419,10 +741,12 @@ func TestIndependentReviewAndNormalizeDeadlines(t *testing.T) {
 	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok {
-			t.Error("normalize context has no deadline")
+			t.Errorf("%s context has no deadline", job.Operation)
 			return nil, nil
 		}
-		normRemain = time.Until(deadline)
+		mu.Lock()
+		stageRemain[job.Operation] = time.Until(deadline)
+		mu.Unlock()
 		return writeApprovedNormalized(ctx, job)
 	})
 	result, err := Run(context.Background(), Options{
@@ -439,15 +763,59 @@ func TestIndependentReviewAndNormalizeDeadlines(t *testing.T) {
 	if reviewRemain > time.Second {
 		t.Fatalf("review budget=%s", reviewRemain)
 	}
-	if normRemain < 10*time.Second {
-		t.Fatalf("normalize inherited the review deadline: review=%s normalize=%s", reviewRemain, normRemain)
+	for _, op := range []normalize.Operation{normalize.OpExtract, normalize.OpGroup} {
+		if remain := stageRemain[string(op)]; remain < normalize.DefaultTimeout-time.Minute {
+			t.Fatalf("%s did not get its own deadline: review=%s %s=%s", op, reviewRemain, op, remain)
+		}
+	}
+}
+
+// An extraction whose manifest cannot be committed has no durable outcome:
+// the run fails loudly and grouping records the missing extraction.
+func TestUncommittedExtractionFailsRun(t *testing.T) {
+	logs := captureLogs(t)
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+	}, writeApprovedNormalized)
+	store := env.Store.(*memoryStore)
+	store.failKey = "runs/abcdefghijklmnop/extraction/codex/aggregatenorm000/manifest.json"
+	result, err := Run(context.Background(), Options{
+		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
+		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex},
+	}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err == nil || !result.Failed || reviewer.Classify(err) != ClassificationArtifactTransfer {
+		t.Fatalf("uncommitted extraction did not fail the run: err=%v failed=%v", err, result.Failed)
+	}
+	codex := result.Attempts[0]
+	if codex.ExtractionStatus != manifests.ExtractionFailed || stage.ExtractionCommitted(codex.Extraction) {
+		t.Fatalf("extraction=%s committed=%v", codex.ExtractionStatus, stage.ExtractionCommitted(codex.Extraction))
+	}
+	if result.Normalization == nil || result.Normalization.Manifest.Outcome != "failed" || !strings.Contains(result.Normalization.Manifest.Failure, "no committed extraction") {
+		t.Fatalf("grouping did not record the missing extraction: %+v", result.Normalization)
+	}
+	if result.Finalization == nil || result.Finalization.Publication != nil {
+		t.Fatalf("missing extraction was published: %+v", result.Finalization)
+	}
+	provider := logRecord(t, logs, "review_pr_provider_completed")
+	if provider["level"] != "WARN" || provider["provider"] != reviewer.Codex || provider["extraction"] != string(manifests.ExtractionFailed) || provider["extraction_classification"] != string(ClassificationArtifactTransfer) {
+		t.Fatalf("provider record=%v", provider)
+	}
+	completed := logRecord(t, logs, "review_pr_completed")
+	if completed["level"] != "ERROR" || completed["failed"] != true || completed["run_id"] != "abcdefghijklmnop" || completed["classification"] != string(ClassificationArtifactTransfer) || completed["phase"] == "" || completed["detail"] == "" {
+		t.Fatalf("completion record=%v", completed)
 	}
 }
 
 func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 	runID := "abcdefghijklmnop"
 	head := strings.Repeat("b", 40)
-	got := renderPreview(runID, head, normalize.Review{
+	got, err := renderPreview(runID, head, normalize.Review{
 		Event:           normalize.EventRequestChanges,
 		OverallMarkdown: "Please fix the widget.",
 		InlineComments: []normalize.InlineComment{{
@@ -457,6 +825,9 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 			Side: normalize.SideRight,
 		}},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{"multi-agent review preview", "event: COMMENT", "Please fix the widget.", `"README" RIGHT:1`, "Rename this.", "# Multi-agent review", finalize.MarkerLine(runID)} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %s", want, got)
@@ -465,10 +836,13 @@ func TestPreviewRendersCanonicalEventAndComments(t *testing.T) {
 }
 
 func TestPreviewOmitsFileCommentSection(t *testing.T) {
-	got := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{
+	got, err := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{
 		Event:           normalize.EventRequestChanges,
 		OverallMarkdown: "Check previous navigation in ReviewDetail.",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(got, "file comments:") {
 		t.Fatalf("preview still renders file comments: %s", got)
 	}
@@ -478,15 +852,38 @@ func TestPreviewOmitsFileCommentSection(t *testing.T) {
 }
 
 func TestPreviewQuotesControlCharactersInPath(t *testing.T) {
-	got := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{
+	got, err := renderPreview("abcdefghijklmnop", strings.Repeat("b", 40), normalize.Review{
 		Event:           normalize.EventApprove,
 		OverallMarkdown: "Looks good.",
 		InlineComments: []normalize.InlineComment{{
 			Body: "Check this.", Path: "odd\nname.go", Line: 1, Side: normalize.SideRight,
 		}},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(got, "odd\nname.go") || !strings.Contains(got, `"odd\nname.go"`) {
 		t.Fatalf("path was not escaped: %q", got)
+	}
+}
+
+func TestPreviewReportsRenderFailure(t *testing.T) {
+	logs := captureLogs(t)
+	review := normalize.Review{Event: normalize.EventApprove, OverallMarkdown: "Looks good."}
+	_, renderErr := renderPreview("abcdefghijklmnop", "not-a-commit", review)
+	if renderErr == nil {
+		t.Fatal("invalid head rendered")
+	}
+	detail := reviewer.FailureMessage(renderErr)
+	if !strings.Contains(detail, "review commit is invalid") {
+		t.Fatalf("render failure is not MAR-authored: %q", detail)
+	}
+	if got := previewOrReason("abcdefghijklmnop", "aggregatenorm000", "not-a-commit", review); got != "preview unavailable: "+detail {
+		t.Fatalf("preview=%q", got)
+	}
+	record := logRecord(t, logs, "preview_render_failed")
+	if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["normalization_attempt_id"] != "aggregatenorm000" || record["detail"] != detail {
+		t.Fatalf("record=%v", record)
 	}
 }
 
@@ -576,7 +973,7 @@ func successEnv(t *testing.T, root string, ids []string, run func(context.Contex
 			return id, nil
 		},
 		GitHubAuth:  func(context.Context) error { return nil },
-		BuildImages: func(context.Context, string, []string) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
@@ -590,7 +987,19 @@ func successEnv(t *testing.T, root string, ids []string, run func(context.Contex
 
 type orderStore struct {
 	inner *memoryStore
+	mu    sync.Mutex
 	keys  []string
+}
+
+func (o *orderStore) index(key string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for i, k := range o.keys {
+		if k == key {
+			return i
+		}
+	}
+	return -1
 }
 
 func (o *orderStore) HeadBucket(ctx context.Context, bucket string) error {
@@ -600,7 +1009,9 @@ func (o *orderStore) HeadBucket(ctx context.Context, bucket string) error {
 func (o *orderStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error {
 	err := o.inner.PutImmutable(ctx, bucket, key, body, size, sha256hex, contentType)
 	if err == nil {
+		o.mu.Lock()
 		o.keys = append(o.keys, key)
+		o.mu.Unlock()
 	}
 	return err
 }

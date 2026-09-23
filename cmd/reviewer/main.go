@@ -12,15 +12,20 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -30,9 +35,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) < 2 || os.Args[1] != "findings" {
+		// Structured diagnostics go to stderr; stdout stays reserved for
+		// machine or human output. The findings tool's stderr is read by the
+		// model and stays plain.
+		slog.SetDefault(logctx.NewJSONLogger(os.Stderr))
+	}
 	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
+		os.Exit(commandInvalid("", usageFailure("missing_command", "a command is required; run 'reviewer help' for usage")))
 	}
 	switch os.Args[1] {
 	case "findings":
@@ -56,16 +66,15 @@ func main() {
 	case "hosted-fixture":
 		os.Exit(runHostedFixture(os.Args[2:]))
 	case "-h", "--help", "help":
-		usage()
+		usage(os.Stdout)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
-		usage()
-		os.Exit(2)
+		// The operator's text is not echoed; the detail names the fix.
+		os.Exit(commandInvalid("", usageFailure("unknown_command", "the command is not recognized; run 'reviewer help' for usage")))
 	}
 }
 
-func usage() {
-	fmt.Fprintf(os.Stderr, `Usage:
+func usage(w io.Writer) {
+	fmt.Fprintf(w, `Usage:
   reviewer demo-native [--providers <provider,...>]
   reviewer demo-native --short-timeout-provider <provider> --timeout <duration>
   reviewer review-pr --repo <owner/name> --pr <number> --bucket <bucket> [--providers <provider,...>]
@@ -73,36 +82,107 @@ func usage() {
   reviewer review --provider --checkout --base --head --output --model --reasoning
   reviewer normalize --input --schema --output --model --reasoning --operation
   reviewer findings add|list|remove|finish
-  reviewer cloud-stage prepare|review|normalize|finalize|auth|fixture-prepare
+  reviewer cloud-stage prepare|review|extract|normalize|finalize|auth|fixture-prepare
   reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>]
   reviewer hosted-auth --provider <provider>
-  reviewer hosted-fixture [--providers <provider,...>] [--expect-finalizer-failure] [--launch-failed-provider <provider>]
+  reviewer hosted-fixture [--providers <provider,...>] [--expect-unreconciled-failure] [--launch-failed-provider <provider>]
 `)
+}
+
+// invalidUsage is a MAR-authored command-line error with a stable reason:
+// missing_command, unknown_command, flag_parse_failed, missing_required_flag
+// or invalid_flags.
+type invalidUsage struct {
+	reason  string
+	message string
+}
+
+func (e *invalidUsage) Error() string    { return e.message }
+func (e *invalidUsage) AuthoredFailure() {}
+
+func usageFailure(reason, message string) error {
+	return &invalidUsage{reason: reason, message: message}
+}
+
+// errHelpShown reports that -h printed the command's flags; it is not a failure.
+var errHelpShown = errors.New("help shown")
+
+// parseFlags parses args with the flag package's own text output discarded,
+// so a parse failure becomes one command_invalid record rather than plain
+// stderr text. -h prints the command's flags on stdout.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	fs.SetOutput(io.Discard)
+	err := fs.Parse(args)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Fprintf(os.Stdout, "Usage of reviewer %s:\n", fs.Name())
+		fs.SetOutput(os.Stdout)
+		fs.PrintDefaults()
+		return errHelpShown
+	default:
+		// The flag package's text echoes the operator's input; only the
+		// MAR-authored message is logged.
+		return usageFailure("flag_parse_failed", "the flags could not be parsed; run 'reviewer "+fs.Name()+" -h' for the accepted flags")
+	}
+}
+
+// commandInvalid logs one command_invalid record for a command-line error and
+// returns exit status 2. Help output (errHelpShown) returns 0 without a record.
+func commandInvalid(command string, err error) int {
+	if errors.Is(err, errHelpShown) {
+		return 0
+	}
+	reason := "invalid_flags"
+	var usage *invalidUsage
+	if errors.As(err, &usage) {
+		reason = usage.reason
+	}
+	attrs := []any{"reason", reason, "detail", reviewer.FailureMessage(err)}
+	if command != "" {
+		attrs = append([]any{"command", command}, attrs...)
+	}
+	slog.Error("command_invalid", attrs...)
+	return 2
+}
+
+// workingDirectory returns the current directory as a MAR-authored failure
+// when it cannot be determined.
+func workingDirectory() (string, error) {
+	root, err := os.Getwd()
+	if err != nil {
+		return "", failure.Wrap("the working directory could not be determined", err)
+	}
+	return root, nil
 }
 
 func runDemo(args []string) int {
 	opts, err := parseDemoOptions(args)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return commandInvalid("demo-native", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	root, err := os.Getwd()
+	root, err := workingDirectory()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		slog.Error("demo_native_failed", append([]any{"reason", "working_directory_unavailable"}, failureAttrs(err)...)...)
 		return 1
 	}
 	opts.RepoRoot = root
 	result, err := demo.Run(ctx, opts)
-	if result.RunDir != "" && err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "run directory:", result.RunDir)
-		return 1
-	}
+	return demoExit(result, err)
+}
+
+// demoExit logs demo_native_failed, with the run's stable reason, only for a
+// run that ended before completion; a completed run already recorded its
+// failure, once, in demo_native_completed.
+func demoExit(result demo.Result, err error) int {
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if !result.Completed {
+			slog.Error("demo_native_failed", append([]any{"reason", earlyReason(result.Reason), "run_id", result.RunID, "run_dir", result.RunDir}, failureAttrs(err)...)...)
+		}
 		return 1
 	}
 	return result.ExitCode()
@@ -113,7 +193,7 @@ func parseDemoOptions(args []string) (demo.Options, error) {
 	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
 	shortProvider := fs.String("short-timeout-provider", "", "run only this provider with a short timeout")
 	timeout := fs.Duration("timeout", 0, "timeout used with --short-timeout-provider")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return demo.Options{}, err
 	}
 	providersSet := false
@@ -123,17 +203,17 @@ func parseDemoOptions(args []string) (demo.Options, error) {
 		}
 	})
 	if *shortProvider == "" && *timeout != 0 {
-		return demo.Options{}, errors.New("--timeout requires --short-timeout-provider")
+		return demo.Options{}, usageFailure("invalid_flags", "--timeout requires --short-timeout-provider")
 	}
 	if *shortProvider != "" && providersSet {
-		return demo.Options{}, errors.New("--providers cannot be combined with --short-timeout-provider")
+		return demo.Options{}, usageFailure("invalid_flags", "--providers cannot be combined with --short-timeout-provider")
 	}
 	var selected []string
 	if providersSet {
 		selected = strings.Split(*providers, ",")
 	}
 	if *shortProvider != "" && *timeout <= 0 {
-		return demo.Options{}, errors.New("--short-timeout-provider requires --timeout")
+		return demo.Options{}, usageFailure("missing_required_flag", "--short-timeout-provider requires --timeout")
 	}
 	return demo.Options{
 		Providers:            selected,
@@ -145,28 +225,41 @@ func parseDemoOptions(args []string) (demo.Options, error) {
 func runReviewPR(args []string) int {
 	opts, err := parseReviewPROptions(args)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return commandInvalid("review-pr", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	root, err := os.Getwd()
+	root, err := workingDirectory()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		slog.Error("review_pr_failed", append([]any{"reason", "working_directory_unavailable"}, failureAttrs(err)...)...)
 		return 1
 	}
 	opts.RepoRoot = root
 	result, err := reviewpr.Run(ctx, opts, reviewpr.Env{})
-	if result.RunDir != "" && err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "run directory:", result.RunDir)
-		return 1
-	}
+	return reviewPRExit(result, err)
+}
+
+// reviewPRExit logs review_pr_failed, with the run's stable reason, only for
+// a run that ended before completion; a completed run already recorded its
+// failure, once, in review_pr_completed.
+func reviewPRExit(result reviewpr.Result, err error) int {
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if !result.Completed {
+			slog.Error("review_pr_failed", append([]any{"reason", earlyReason(result.Reason), "run_id", result.RunID, "run_dir", result.RunDir}, failureAttrs(err)...)...)
+		}
 		return 1
 	}
 	return result.ExitCode()
+}
+
+// earlyReason is the stable reason of a run that ended before completion.
+// Every early return names its reason; "unclassified" marks a missing one
+// instead of dropping the field.
+func earlyReason(reason string) string {
+	if reason == "" {
+		return "unclassified"
+	}
+	return reason
 }
 
 func parseReviewPROptions(args []string) (reviewpr.Options, error) {
@@ -175,7 +268,7 @@ func parseReviewPROptions(args []string) (reviewpr.Options, error) {
 	pr := fs.Int("pr", 0, "pull request number")
 	bucket := fs.String("bucket", "", "pre-provisioned development S3 bucket")
 	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return reviewpr.Options{}, err
 	}
 	providersSet := false
@@ -189,13 +282,13 @@ func parseReviewPROptions(args []string) (reviewpr.Options, error) {
 		selected = strings.Split(*providers, ",")
 	}
 	if strings.TrimSpace(*repo) == "" {
-		return reviewpr.Options{}, errors.New("--repo is required")
+		return reviewpr.Options{}, usageFailure("missing_required_flag", "--repo is required")
 	}
 	if *pr < 1 {
-		return reviewpr.Options{}, errors.New("--pr is required")
+		return reviewpr.Options{}, usageFailure("missing_required_flag", "--pr is required")
 	}
 	if strings.TrimSpace(*bucket) == "" {
-		return reviewpr.Options{}, errors.New("--bucket is required")
+		return reviewpr.Options{}, usageFailure("missing_required_flag", "--bucket is required")
 	}
 	return reviewpr.Options{
 		Repository: *repo,
@@ -205,56 +298,106 @@ func parseReviewPROptions(args []string) (reviewpr.Options, error) {
 	}, nil
 }
 
+// finalizeDB is the finalizer's history database with its connection closer.
+type finalizeDB interface {
+	finalize.Database
+	Close()
+}
+
+// finalizeDeps are the external boundaries of the finalize retry command.
+type finalizeDeps struct {
+	LoadStore    func(context.Context) (artifacts.Store, error)
+	OpenDB       func(context.Context) (finalizeDB, error)
+	NewPublisher func() finalize.Publisher
+	// Timeout bounds the whole attempt, as review-pr and the hosted stage do.
+	Timeout time.Duration
+}
+
 func runFinalize(args []string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return finalizeCommand(ctx, args, os.Stdout, finalizeDeps{
+		LoadStore: func(ctx context.Context) (artifacts.Store, error) {
+			store, _, err := artifacts.LoadDefault(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return store, nil
+		},
+		OpenDB: func(ctx context.Context) (finalizeDB, error) {
+			db, err := postgres.Open(ctx, postgres.URLFromEnv())
+			if err != nil {
+				return nil, err
+			}
+			return db, nil
+		},
+		NewPublisher: func() finalize.Publisher { return finalize.NewGitHubPublisher(githubcli.Run) },
+		Timeout:      finalize.DefaultTimeout,
+	})
+}
+
+// finalizeCommand retries one finalization from a finalize.json request. Every
+// failure is one finalize_failed record with a stable reason; the result is
+// printed to out.
+func finalizeCommand(ctx context.Context, args []string, out io.Writer, deps finalizeDeps) int {
 	fs := flag.NewFlagSet("finalize", flag.ContinueOnError)
 	input := fs.String("input", "", "path to a finalize.json request")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlags(fs, args); err != nil {
+		return commandInvalid("finalize", err)
 	}
 	if strings.TrimSpace(*input) == "" {
-		fmt.Fprintln(os.Stderr, "--input is required")
-		return 2
+		return commandInvalid("finalize", usageFailure("missing_required_flag", "--input is required"))
 	}
 	raw, err := os.ReadFile(*input)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "finalization request could not be read")
+		reason, detail := "request_unreadable", "finalization request could not be read"
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			reason, detail = "request_not_found", "finalization request not found"
+		case errors.Is(err, os.ErrPermission):
+			reason, detail = "request_permission_denied", "finalization request not readable"
+		}
+		slog.Error("finalize_failed", "reason", reason, "detail", detail)
 		return 1
 	}
 	req, err := finalize.DecodeRequest(raw)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		slog.Error("finalize_failed", append([]any{"reason", "request_invalid"}, failureAttrs(err)...)...)
 		return 1
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	store, _, err := artifacts.LoadDefault(ctx)
+	// Every record logged with ctx (finalizer, S3, GitHub) carries the run.
+	ctx = logctx.With(ctx, "run_id", req.RunID)
+	// The retry path has the same bound as review-pr and the hosted stage, so
+	// a hung GitHub or PostgreSQL call cannot hold it forever.
+	ctx, cancel := context.WithTimeout(ctx, deps.Timeout)
+	defer cancel()
+	store, err := deps.LoadStore(ctx)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		slog.ErrorContext(ctx, "finalize_failed", append([]any{"reason", "artifact_store_unavailable"}, failureAttrs(err)...)...)
 		return 1
 	}
-	db, err := postgres.Open(ctx, postgres.URLFromEnv())
+	db, err := deps.OpenDB(ctx)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		slog.ErrorContext(ctx, "finalize_failed", append([]any{"reason", "database_unavailable"}, failureAttrs(err)...)...)
 		return 1
 	}
 	defer db.Close()
-	pub := finalize.NewGitHubPublisher(githubcli.Run)
-	result, err := finalize.Run(ctx, req, finalize.Deps{Store: store, DB: db, Publisher: pub})
+	result, err := finalize.Run(ctx, req, finalize.Deps{Store: store, DB: db, Publisher: deps.NewPublisher()})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		slog.ErrorContext(ctx, "finalize_failed", append([]any{"reason", "finalization_failed"}, failureAttrs(err)...)...)
 		return 1
 	}
-	fmt.Printf("run: %s\n", result.RunID)
-	fmt.Printf("outcome: %s\n", result.Outcome)
+	fmt.Fprintf(out, "run: %s\n", result.RunID)
+	fmt.Fprintf(out, "outcome: %s\n", result.Outcome)
 	if result.Classification != "" {
-		fmt.Printf("classification: %s\n", result.Classification)
+		fmt.Fprintf(out, "classification: %s\n", result.Classification)
 	}
 	if result.Publication != nil {
 		status := "published"
 		if result.Reused {
 			status = "reused"
 		}
-		fmt.Printf("github: %s %d %s\n", status, result.Publication.ReviewID, result.Publication.URL)
+		fmt.Fprintf(out, "github: %s %d %s\n", status, result.Publication.ReviewID, result.Publication.URL)
 	}
 	return 0
 }
@@ -269,8 +412,8 @@ func runReview(args []string) int {
 	model := fs.String("model", "", "native model")
 	reasoning := fs.String("reasoning", "", "native reasoning")
 	reviewIntensity := fs.String("review-intensity", "", "Claude review intensity: low, medium (default), high; independent of reasoning")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlags(fs, args); err != nil {
+		return commandInvalid("review", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -295,31 +438,35 @@ func runReview(args []string) int {
 	if *provider == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "" {
 		token, err := reviewer.LoadClaudeSetupToken(os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE"))
 		if err != nil {
-			writeStatus(statusPath, "review", err)
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return reviewFailed(statusPath, *provider, err)
 		}
 		cfg.ClaudeOAuthToken = token
 	}
 	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *provider, Model: *model, Reasoning: *reasoning, ReviewIntensity: *reviewIntensity, Operation: "review"})
 	if err != nil {
-		writeStatus(statusPath, "review", err)
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return reviewFailed(statusPath, *provider, err)
 	}
 	adapter, err := reviewer.Lookup(*provider, cfg)
 	if err != nil {
-		writeStatus(statusPath, "review", err)
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return reviewFailed(statusPath, *provider, err)
 	}
-	err = adapter.Review(ctx, req)
-	writeStatus(statusPath, "review", err)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	if err := adapter.Review(ctx, req); err != nil {
+		return reviewFailed(statusPath, *provider, err)
 	}
+	writeStatus(statusPath, "review", nil)
 	return 0
+}
+
+// reviewFailed writes the structured status.json and logs one review_failed
+// record; the error chain itself is never printed.
+func reviewFailed(statusPath, provider string, err error) int {
+	writeStatus(statusPath, "review", err)
+	attrs := failureAttrs(err)
+	if slices.Contains(reviewer.IDs, provider) {
+		attrs = append([]any{"provider", provider}, attrs...)
+	}
+	slog.Error("review_failed", attrs...)
+	return 1
 }
 
 func runNormalize(args []string) int {
@@ -329,9 +476,9 @@ func runNormalize(args []string) int {
 	output := fs.String("output", "", "exclusive normalized output path")
 	model := fs.String("model", "", "normalizer model")
 	reasoning := fs.String("reasoning", "", "normalizer reasoning")
-	operation := fs.String("operation", "", "draft, disposition, or reconcile")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	operation := fs.String("operation", "", "extract or group")
+	if err := parseFlags(fs, args); err != nil {
+		return commandInvalid("normalize", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -358,7 +505,11 @@ func runNormalize(args []string) int {
 	}
 	writeStatus(statusPath, "normalize", err)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		attrs := failureAttrs(err)
+		if op := normalize.Operation(*operation); op == normalize.OpExtract || op == normalize.OpGroup {
+			attrs = append([]any{"operation", *operation}, attrs...)
+		}
+		slog.Error("normalize_failed", attrs...)
 		return 1
 	}
 	return 0
@@ -391,11 +542,13 @@ func writeStatus(path, phase string, err error) {
 	}
 	data, marshalErr := json.MarshalIndent(status, "", "  ")
 	if marshalErr != nil {
-		fmt.Fprintln(os.Stderr, "reviewer status could not be encoded; primary classification="+string(status.Classification))
+		slog.Error("reviewer_status_unwritten", "reason", "encode_failed", "phase", phase, "classification", string(status.Classification),
+			"detail", "reviewer status could not be encoded")
 		return
 	}
 	if writeErr := os.WriteFile(path, append(data, '\n'), 0o600); writeErr != nil {
-		fmt.Fprintln(os.Stderr, "reviewer status could not be written; check output-directory permissions and capacity; primary classification="+string(status.Classification))
+		slog.Error("reviewer_status_unwritten", "reason", "write_failed", "phase", phase, "classification", string(status.Classification),
+			"detail", "reviewer status could not be written; check output-directory permissions and capacity", "error_types", errorTypes(writeErr))
 	}
 }
 
@@ -408,18 +561,17 @@ type reviewStatus struct {
 	Signal          string                  `json:"signal,omitempty"`
 }
 
+// runCloudStage writes only the outcome JSON to stdout. Every diagnostic,
+// including the classified stage_failure record, is a JSON log on stderr
+// (installed by main); the error chain itself is never printed.
 func runCloudStage(args []string) int {
-	// Keep machine-readable outcome stdout separate from CloudWatch diagnostics.
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
-	defer slog.SetDefault(previous)
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "cloud-stage command is required")
+		slog.Error("stage_command_invalid", "reason", "missing_command")
 		return 2
 	}
 	raw, err := cloudstage.RequestFromEnv()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		slog.Error("stage_request_invalid", append([]any{"stage", args[0]}, failureAttrs(err)...)...)
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -430,6 +582,8 @@ func runCloudStage(args []string) int {
 		out, err = cloudstage.Prepare(ctx, raw, cloudstage.Host{})
 	case "review":
 		out, err = cloudstage.Review(ctx, raw, cloudstage.Host{})
+	case "extract":
+		out, err = cloudstage.Extract(ctx, raw, cloudstage.Host{})
 	case "normalize":
 		out, err = cloudstage.Normalize(ctx, raw, cloudstage.Host{})
 	case "finalize":
@@ -439,28 +593,61 @@ func runCloudStage(args []string) int {
 	case "fixture-prepare":
 		out, err = cloudstage.FixturePrepare(ctx, raw, cloudstage.Host{})
 	default:
-		fmt.Fprintf(os.Stderr, "unknown cloud-stage command %q\n", args[0])
+		slog.Error("stage_command_invalid", "reason", "unknown_command")
 		return 2
 	}
 	if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
-		fmt.Fprintln(os.Stderr, "stage outcome could not be written")
+		slog.Error("stage_outcome_write_failed", "stage", args[0], "status", out.Status)
 		return 1
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0
 }
 
+// hostedFailed logs one hosted_command_failed record: the command, a stable
+// reason, the MAR-authored detail and any allowlisted AWS metadata. Records
+// logged with ctx also carry its correlation (execution_arn, run_id).
+func hostedFailed(ctx context.Context, command, reason string, err error, attrs ...any) int {
+	base := append([]any{"command", command, "reason", reason}, attrs...)
+	slog.ErrorContext(ctx, "hosted_command_failed", append(base, failureAttrs(err)...)...)
+	return 1
+}
+
+// hostedSetup loads the AWS clients and the hosted operational configuration,
+// logging a hosted_command_failed record for either failure.
+func hostedSetup(ctx context.Context, command string) (hosted.Clients, hosted.Outputs, bool) {
+	clients, err := hosted.LoadClients(ctx)
+	if err != nil {
+		hostedFailed(ctx, command, "aws_config_unavailable", err)
+		return hosted.Clients{}, hosted.Outputs{}, false
+	}
+	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
+	if err != nil {
+		hostedFailed(ctx, command, "hosted_outputs_unavailable", err)
+		return hosted.Clients{}, hosted.Outputs{}, false
+	}
+	return clients, outputs, true
+}
+
 func runHostedStart(args []string) int {
-	fs := flag.NewFlagSet("hosted-start", flag.ContinueOnError)
+	const command = "hosted-start"
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	repo := fs.String("repo", "", "GitHub repository as owner/name")
 	pr := fs.Int("pr", 0, "pull request number")
 	bucket := fs.String("bucket", "", "artifact bucket (defaults to the deployed bucket)")
 	providers := fs.String("providers", "", "comma-separated providers to run (default: reviewers enabled for this repository)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlags(fs, args); err != nil {
+		return commandInvalid(command, err)
+	}
+	// Missing required flags are usage errors, reported before any AWS or
+	// GitHub call.
+	if strings.TrimSpace(*repo) == "" {
+		return commandInvalid(command, usageFailure("missing_required_flag", "--repo is required"))
+	}
+	if *pr < 1 {
+		return commandInvalid(command, usageFailure("missing_required_flag", "--pr is required"))
 	}
 	providersSet := false
 	fs.Visit(func(item *flag.Flag) {
@@ -474,48 +661,62 @@ func runHostedStart(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	clients, err := hosted.LoadClients(ctx)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	clients, outputs, ok := hostedSetup(ctx, command)
+	if !ok {
 		return 1
 	}
 	settings, err := hostedSettings(ctx, clients, outputs, *repo)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return hostedFailed(ctx, command, "settings_unavailable", err)
 	}
-	arn, err := hosted.Start(ctx, hosted.StartOptions{
+	return startHostedReview(ctx, clients, outputs, hosted.StartOptions{
 		Settings:   settings,
 		Repository: *repo,
 		PullNumber: *pr,
 		Providers:  selected,
 		Bucket:     *bucket,
 		Stdout:     os.Stdout,
-	}, clients, outputs)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	})
+}
+
+// startHostedReview starts the hosted review and waits for its outcome,
+// returning the process exit status.
+func startHostedReview(ctx context.Context, clients hosted.Clients, outputs hosted.Outputs, opts hosted.StartOptions) int {
+	const command = "hosted-start"
+	started, err := hosted.Start(ctx, opts, clients, outputs)
+	if errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+		// An invalid roster the owner must fix in review settings; nothing
+		// was retained or started.
+		return hostedFailed(ctx, command, "too_many_reviewers", err, "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
 	}
-	result, err := hosted.Wait(ctx, clients.SFN, arn)
+	if err != nil {
+		// A failure after the run ID was minted keeps its correlation.
+		return hostedFailed(logctx.With(ctx, "run_id", started.RunID), command, "start_failed", err)
+	}
+	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
+	slog.InfoContext(ctx, "hosted_review_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
+	result, err := hosted.Wait(ctx, clients.SFN, started.ARN)
 	fmt.Fprintln(os.Stdout, "review status:", result.Status)
+	if result.Error != "" {
+		// The Step Functions error name only; Cause can hold raw task text.
+		fmt.Fprintln(os.Stdout, "review error:", stepFunctionsName(result.Error))
+	}
 	if result.Output != "" {
 		fmt.Fprintln(os.Stdout, "review outcome:", result.Output)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		reason := "execution_unobserved"
+		if result.Failed() {
+			reason = "execution_failed"
+		}
+		return hostedFailed(ctx, command, reason, err, "status", stepFunctionsName(result.Status), "error", stepFunctionsName(result.Error))
 	}
 	return 0
 }
 
 func hostedSettings(ctx context.Context, clients hosted.Clients, outputs hosted.Outputs, repository string) (*reviewsettings.Snapshot, error) {
 	if outputs.SettingsTable == "" {
-		return nil, fmt.Errorf("update this installation before configuring a hosted review")
+		return nil, failure.New("update this installation before configuring a hosted review")
 	}
 	owner, name, err := prepare.ParseRepository(repository)
 	if err != nil {
@@ -536,35 +737,41 @@ func hostedSettings(ctx context.Context, clients hosted.Clients, outputs hosted.
 func githubRepositoryID(ctx context.Context, owner, name string, get func(context.Context, string) (int, []byte, error)) (int64, error) {
 	status, body, err := get(ctx, "repos/"+owner+"/"+name)
 	if status == 404 {
-		return 0, fmt.Errorf("repository is not accessible")
+		return 0, failure.New("repository is not accessible; check the repository name and that gh is signed in with access to it")
 	}
 	if err != nil || status != 200 {
-		return 0, fmt.Errorf("GitHub repository identity could not be read")
+		return 0, failure.Wrap("GitHub repository identity could not be read; check gh authentication and retry", err)
 	}
 	var payload struct {
 		ID       int64  `json:"id"`
 		FullName string `json:"full_name"`
 	}
 	if json.Unmarshal(body, &payload) != nil || payload.ID < 1 {
-		return 0, fmt.Errorf("GitHub repository identity could not be read")
+		return 0, failure.New("GitHub repository identity could not be read; GitHub returned an unexpected response")
 	}
 	gotOwner, gotName, parseErr := prepare.ParseRepository(payload.FullName)
 	if parseErr != nil || !strings.EqualFold(gotOwner, owner) || !strings.EqualFold(gotName, name) {
-		return 0, fmt.Errorf("GitHub repository identity could not be read")
+		return 0, failure.New("GitHub repository identity could not be read; GitHub returned a different repository")
 	}
 	return payload.ID, nil
 }
 
 func runHostedAuth(args []string) int {
-	fs := flag.NewFlagSet("hosted-auth", flag.ContinueOnError)
+	const command = "hosted-auth"
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	provider := fs.String("provider", "", "canonical provider id")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlags(fs, args); err != nil {
+		return commandInvalid(command, err)
 	}
+	if strings.TrimSpace(*provider) == "" {
+		return commandInvalid(command, usageFailure("missing_required_flag", "--provider is required"))
+	}
+	background := context.Background()
 	providerID, err := hostedAuthProvider(*provider)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+		// An unknown --provider value is a command-line error like any other
+		// invalid flag: command_invalid, exit 2, before any AWS call.
+		return commandInvalid(command, usageFailure("invalid_flags", reviewer.FailureMessage(err)))
 	}
 	token := ""
 	if providerID == reviewer.Claude {
@@ -572,32 +779,45 @@ func runHostedAuth(args []string) int {
 		// wait. A submitted line does not require the operator to send EOF.
 		token, err = readClaudeSetupToken(os.Stdin)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return hostedFailed(background, command, "setup_token_unreadable", err, "provider", providerID)
+		}
+		// Reject a malformed token before any AWS call; hosted.Authenticate
+		// enforces the same check before it overwrites the stored token.
+		if !reviewer.ValidClaudeSetupToken(token) {
+			return hostedFailed(background, command, "setup_token_invalid",
+				failure.New("the Claude setup token is invalid; run claude setup-token and paste the sk-ant-oat01- token it prints"), "provider", providerID)
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(background, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	clients, err := hosted.LoadClients(ctx)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	clients, outputs, ok := hostedSetup(ctx, command)
+	if !ok {
 		return 1
 	}
-	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
+	var attemptID, taskARN string
 	if err := hosted.Authenticate(ctx, hosted.AuthOptions{
 		Provider:       providerID,
 		SetupToken:     token,
 		Stdout:         os.Stdout,
 		ResponseReader: os.Stdin,
+		Progress: func(attempt, task string) {
+			attemptID, taskARN = attempt, task
+			authStarted(ctx, providerID, attempt, task)
+		},
 	}, clients, outputs); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		attrs := []any{"provider", providerID}
+		if attemptID != "" {
+			attrs = append(attrs, "attempt_id", attemptID, "task_arn", taskARN)
+		}
+		return hostedFailed(ctx, command, "authentication_failed", err, attrs...)
 	}
 	return 0
+}
+
+// authStarted records the started auth task, so the operator can find its
+// provider_auth_progress records and task log stream.
+func authStarted(ctx context.Context, provider, attemptID, taskARN string) {
+	slog.InfoContext(ctx, "hosted_auth_started", "provider", provider, "attempt_id", attemptID, "task_arn", taskARN)
 }
 
 func hostedAuthProvider(raw string) (string, error) {
@@ -611,22 +831,26 @@ func hostedAuthProvider(raw string) (string, error) {
 func readClaudeSetupToken(r io.Reader) (string, error) {
 	line, err := bufio.NewReader(io.LimitReader(r, 4098)).ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("Claude setup token could not be read")
+		return "", failure.Wrap("the Claude setup token could not be read from stdin", err)
 	}
 	line = strings.TrimRight(line, "\r\n")
-	if len(line) > 4096 || strings.TrimSpace(line) == "" {
-		return "", fmt.Errorf("Claude setup token is missing or exceeds the size limit")
+	if strings.TrimSpace(line) == "" {
+		return "", failure.New("the Claude setup token is missing; paste it on stdin")
+	}
+	if len(line) > 4096 {
+		return "", failure.New("the Claude setup token exceeds the 4096-byte size limit")
 	}
 	return line, nil
 }
 
 func runHostedFixture(args []string) int {
-	fs := flag.NewFlagSet("hosted-fixture", flag.ContinueOnError)
+	const command = "hosted-fixture"
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
-	expectFinalizerFailure := fs.Bool("expect-finalizer-failure", false, "prove finalizer-failure aggregation")
+	expectUnreconciledFailure := fs.Bool("expect-unreconciled-failure", false, "prove that an uncommitted Grok branch fails the execution with provider_reconciliation_failed while its siblings commit")
 	launchFailedProvider := fs.String("launch-failed-provider", "", "exercise a true pre-start image-pull failure for one selected provider")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlags(fs, args); err != nil {
+		return commandInvalid(command, err)
 	}
 	providersSet := false
 	fs.Visit(func(item *flag.Flag) {
@@ -640,48 +864,126 @@ func runHostedFixture(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	clients, err := hosted.LoadClients(ctx)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	clients, outputs, ok := hostedSetup(ctx, command)
+	if !ok {
 		return 1
 	}
-	outputs, err := hosted.LoadOutputs(ctx, clients.SSM)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	opts := hosted.StartOptions{
+		Repository:                "acme/widget",
+		PullNumber:                1,
+		Providers:                 selected,
+		Fixture:                   true,
+		ExpectUnreconciledFailure: *expectUnreconciledFailure,
+		LaunchFailedProvider:      *launchFailedProvider,
+		Stdout:                    os.Stdout,
 	}
-	arn, err := hosted.Start(ctx, hosted.StartOptions{
-		Repository:             "acme/widget",
-		PullNumber:             1,
-		Providers:              selected,
-		Fixture:                true,
-		ExpectFinalizerFailure: *expectFinalizerFailure,
-		LaunchFailedProvider:   *launchFailedProvider,
-		Stdout:                 os.Stdout,
-	}, clients, outputs)
+	started, err := hosted.Start(ctx, opts, clients, outputs)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		// A failure after the run ID was minted keeps its correlation.
+		return hostedFailed(logctx.With(ctx, "run_id", started.RunID), command, "start_failed", err)
 	}
-	result, err := hosted.Wait(ctx, clients.SFN, arn)
-	if *expectFinalizerFailure {
-		if !result.ProvedFinalizerFailure() {
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-			}
-			fmt.Fprintln(os.Stderr, "finalizer-failure aggregation was not proved")
-			fmt.Fprintln(os.Stderr, "status:", result.Status)
-			return 1
+	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
+	slog.InfoContext(ctx, "hosted_fixture_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
+	verify := func(ctx context.Context, result hosted.WaitResult) error {
+		return hosted.VerifyFixture(ctx, clients.Store, started, result, opts)
+	}
+	return fixtureVerdict(ctx, clients.SFN, verify, started, opts.ExpectUnreconciledFailure, os.Stdout)
+}
+
+// fixtureVerdict waits for a started fixture execution and passes only when
+// its committed artifacts verify. An execution status alone is not a verdict.
+// Every outcome line names the terminal status, the Step Functions error name
+// and the execution; Cause, which can hold raw task text, is never printed.
+func fixtureVerdict(ctx context.Context, api hosted.SFNAPI, verify func(context.Context, hosted.WaitResult) error, started hosted.Started, expectUnreconciled bool, out io.Writer) int {
+	result, waitErr := hosted.Wait(ctx, api, started.ARN)
+	status := fmt.Sprintf("fixture status: %s error: %s execution: %s", stepFunctionsName(result.Status), stepFunctionsName(result.Error), started.ARN)
+	fail := func(reason, verdict string, err error) int {
+		fmt.Fprintln(out, status)
+		fmt.Fprintln(out, verdict)
+		attrs := []any{"reason", reason, "execution_arn", started.ARN, "run_id", started.RunID, "status", stepFunctionsName(result.Status), "error", stepFunctionsName(result.Error)}
+		if err != nil {
+			attrs = append(attrs, failureAttrs(err)...)
 		}
-		fmt.Println("fixture status:", result.Status)
-		fmt.Println("proved finalizer-failure aggregation")
-		return 0
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "status:", result.Status)
+		slog.ErrorContext(ctx, "hosted_fixture_failed", attrs...)
 		return 1
 	}
-	fmt.Println("fixture status:", result.Status)
+	if waitErr != nil && !result.Failed() {
+		return fail("execution_unobserved", "fixture execution could not be observed to completion: "+reviewer.FailureMessage(waitErr), waitErr)
+	}
+	if expectUnreconciled && !result.ProvedUnreconciledFailure() {
+		return fail("unreconciled_failure_not_proved", "unreconciled-failure aggregation was not proved", nil)
+	}
+	if !expectUnreconciled && result.Failed() {
+		return fail("execution_failed", "fixture execution did not succeed", nil)
+	}
+	if err := verify(ctx, result); err != nil {
+		return fail("verification_failed", "fixture verification failed: "+reviewer.FailureMessage(err), err)
+	}
+	fmt.Fprintln(out, status)
+	if expectUnreconciled {
+		fmt.Fprintln(out, "proved unreconciled-failure aggregation; sibling manifests are committed")
+	} else {
+		fmt.Fprintln(out, "fixture verified: provider and normalization manifests match the injected outcomes")
+	}
 	return 0
+}
+
+var stepFunctionsToken = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+// stepFunctionsName prints a Step Functions status or error name only in its
+// documented shape; anything else is external text and is withheld.
+func stepFunctionsName(value string) string {
+	switch {
+	case value == "":
+		return "none"
+	case stepFunctionsToken.MatchString(value):
+		return value
+	default:
+		return "unrecognized"
+	}
+}
+
+// failureAttrs describes a terminal failure without its raw error text: the
+// MAR-authored detail, the classification and phase when the error carries
+// them, the allowlisted AWS metadata of a service failure (the same keys as
+// mar_command_failed), and the error type chain.
+func failureAttrs(err error) []any {
+	attrs := []any{"detail", reviewer.FailureMessage(err), "error_types", errorTypes(err)}
+	var classified *reviewer.Error
+	var finalizeErr *finalize.Error
+	switch {
+	case errors.As(err, &classified):
+		attrs = append(attrs, "classification", string(classified.Classification), "phase", classified.Phase)
+	case errors.As(err, &finalizeErr):
+		attrs = append(attrs, "phase", finalizeErr.Phase)
+	}
+	if d, ok := artifacts.ServiceDetails(err); ok {
+		attrs = append(attrs, "aws_service", d.Service, "aws_operation", d.Operation, "error_code", d.Code,
+			"service_request_id", d.RequestID, "http_status", d.HTTPStatus, "transport", d.Transport)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		attrs = append(attrs, "deadline_exceeded", true)
+	}
+	return attrs
+}
+
+// errorTypes lists at most eight %T names from err's wrap tree.
+func errorTypes(err error) []string {
+	var types []string
+	queue := []error{err}
+	for len(queue) > 0 && len(types) < 8 {
+		current := queue[0]
+		queue = queue[1:]
+		if current == nil {
+			continue
+		}
+		types = append(types, fmt.Sprintf("%T", current))
+		switch wrapped := current.(type) {
+		case interface{ Unwrap() []error }:
+			queue = append(queue, wrapped.Unwrap()...)
+		case interface{ Unwrap() error }:
+			queue = append(queue, wrapped.Unwrap())
+		}
+	}
+	return types
 }

@@ -51,23 +51,24 @@ while [ "$#" -gt 0 ]; do
 done
 prompt=$(cat)
 if [ "$resume" = true ]; then
-  case "$prompt" in *'reviewer findings list'*) ;; *) exit 7;; esac
+  case "$prompt" in *'reviewer findings'*) ;; *) exit 7;; esac
   reviewer findings list >&2
-  if [ ! -f "$MAR_FINDINGS_STATE" ]; then printf 'First issue.\n' | reviewer findings add >&2; fi
-  printf 'Second issue.\n' | reviewer findings add >&2
+  if [ ! -f "$MAR_FINDINGS_STATE" ]; then printf '%s\n' @FIRST@ | reviewer findings add >&2; fi
+  printf '%s\n' '{"kind":"finding","start_index":13,"end_index":26,"body":"Second issue.","comment":"### Second issue\n\nSecond issue."}' | reviewer findings add >&2
   sleep 2
   reviewer findings finish >&2
 else
-  if printf 'Invented text\n' | reviewer findings add >&2; then exit 6; fi
-  printf 'First issue.\n' | reviewer findings add >&2
+  if printf '%s\n' '{"kind":"finding","start_index":0,"end_index":13,"body":"Invented text","comment":"### Invented\n\nInvented."}' | reviewer findings add >&2; then exit 6; fi
+  printf '%s\n' @FIRST@ | reviewer findings add >&2
 fi
 printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Chat prose is not the artifact."}}'
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 `
 	if empty {
-		fixture = strings.Replace(fixture, "  printf 'First issue.\\n' | reviewer findings add >&2\nfi", "  :\nfi", 1)
+		fixture = strings.Replace(fixture, "  printf '%s\\n' @FIRST@ | reviewer findings add >&2\nfi", "  :\nfi", 1)
 	}
+	fixture = strings.ReplaceAll(fixture, "@FIRST@", `'{"kind":"finding","start_index":0,"end_index":12,"body":"First issue.","comment":"### First issue\n\nFirst issue."}'`)
 	providerBinary := writeFile(t, dir, "codex", fixture)
 	cfg.Binary = ""
 	if err := os.Chmod(providerBinary, 0700); err != nil {
@@ -84,8 +85,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 	if err != nil {
 		t.Fatal(err)
 	}
-	findings, err := toolFindings(ProviderSource{Provider: "codex", Body: []byte("First issue.\nSecond issue.\n")}, raw)
-	if err != nil || len(findings) != 2 {
+	findings, err := ValidateExtraction(ProviderSource{Provider: "codex", Body: []byte("First issue.\nSecond issue.\n")}, raw)
+	if err != nil || len(findings) != 2 || findings[0].Text != "First issue." || findings[1].Comment != "### Second issue\n\nSecond issue." {
 		t.Fatalf("%v %v", findings, err)
 	}
 	turns := readTurns(t, req.OutputPath)

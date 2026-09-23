@@ -27,13 +27,14 @@ prescribing architecture or future structure.
 - [`internal/management/`](internal/management/) — GitHub sign-in, username access grants, sessions, and embedded access page
 - [`internal/install/`](internal/install/) — Release validation, account checks, image copying, and CloudFormation installation
 - [`scripts/package-release.mjs`](scripts/package-release.mjs) — Versioned binary archives with embedded release assets and checksums
+- [`scripts/package-release-privacy.mjs`](scripts/package-release-privacy.mjs) — Release package privacy gate run before and after image pushes
 - [`cmd/reviewer/main.go`](cmd/reviewer/main.go) — `review-pr`, `finalize`,
   `demo-native`, `hosted-start`, `hosted-auth`, `hosted-fixture`, `cloud-stage`, and the in-container
   `review` and `normalize` subcommands
 - [`internal/reviewer/`](internal/reviewer/) — `Reviewer` interface, request and
   output validation, native process runner, and four provider adapters
 - [`internal/normalize/`](internal/normalize/) — `Normalizer` interface, Codex
-  adapter, source-preserving extraction, duplicate selection, diff placement, and JSON
+  adapter, source-linked extraction and normalization, duplicate selection, diff placement, and JSON
   contract validation
 - [`internal/prepare/`](internal/prepare/) — trusted GitHub PR snapshot
   preparation, checkout sanitization, and archive packing
@@ -42,10 +43,11 @@ prescribing architecture or future structure.
 - [`internal/reviewpr/`](internal/reviewpr/) — `review-pr` orchestration,
   review preview, and run-scoped finalization
 - [`internal/stage/`](internal/stage/) — shared immutable S3 consume/commit
-  logic for provider and aggregate normalization attempts
+  logic for provider, per-reviewer extraction, and grouping attempts
 - [`internal/cloudstage/`](internal/cloudstage/) — production prepare, review,
-  normalize, finalize, auth, and fixture-prepare container entrypoints
-- [`internal/hosted/`](internal/hosted/) — live/fixture starters, native login,
+  extract, normalize (grouping), finalize, auth, and fixture-prepare container entrypoints
+- [`internal/hosted/`](internal/hosted/) — live/fixture starters, fixture
+  verdict verification against committed artifacts, native login,
   overlapping-execution preflight, and hosted outputs contract
 - [`internal/authhandoff/`](internal/authhandoff/) — encrypted, attempt-scoped
   SSM checkpoint/response transport for hosted native login
@@ -61,6 +63,10 @@ prescribing architecture or future structure.
   runner used by preparation and publication
 - [`internal/manifests/`](internal/manifests/) — shared attempt-manifest types
   and strict decode/validation
+- [`internal/failure/`](internal/failure/) — MAR-authored failure messages that
+  are safe for logs and stage outcomes
+- [`internal/logctx/`](internal/logctx/) — JSON `slog` handler that adds
+  context-carried correlation IDs to every record
 - [`compose.yaml`](compose.yaml) — local PostgreSQL service
 - [`compose.qualification.yaml`](compose.qualification.yaml) — isolated test-only PostgreSQL and S3 emulator
 - [`scripts/qualify.mjs`](scripts/qualify.mjs) — candidate qualification commands and retained result reports

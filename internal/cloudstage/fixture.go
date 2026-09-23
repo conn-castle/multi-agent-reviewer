@@ -4,80 +4,120 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
-func FixturePrepare(ctx context.Context, raw []byte, host Host) (Outcome, error) {
-	host = host.defaults()
-	req, err := DecodePrepare(raw)
-	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	ctx, cancel := withStageTimeout(ctx, 30*time.Minute)
+// FixturePrepare builds and uploads a deterministic one-commit snapshot for
+// the fixture workflow. It reports failures through the same stage_failure
+// record and phase timing as Prepare; a failure is never a finalizer failure.
+func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
+	defer describeStage("fixture-prepare", raw, &outcome, &retErr)
+	ctx = telemetry.Local(ctx, "fixture-prepare", stageRunID(raw))
+	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
-	store, err := host.loadStore(ctx)
+	defer func() {
+		if retErr != nil {
+			logEndedDeadline(ctx, "fixture-prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
+		}
+	}()
+	host = host.defaults()
+	phase := telemetry.Start(ctx, "decode_request")
+	req, err := DecodePrepare(raw)
+	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+		return preparationFailed("decode_request", err)
 	}
-	if err := req.hydrate(ctx, store); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	workDir := filepath.Join(WorkRoot, "prepare")
-	checkout := filepath.Join(workDir, "git")
-	head, err := initFixtureRepo(ctx, checkout)
-	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	if err := prepare.PackCheckout(checkout, filepath.Join(workDir, "checkout.tar.gz")); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
-	if err := os.WriteFile(filepath.Join(workDir, "diff.patch"), []byte("diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n"), 0o600); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
-	}
+	phase = telemetry.Start(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
+	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+		return preparationFailed("validate_repository", err)
 	}
+	phase = telemetry.Start(ctx, "load_artifact_store")
+	store, err := host.loadStore(ctx)
+	phase(err)
+	if err != nil {
+		return preparationFailed("load_artifact_store", err)
+	}
+	phase = telemetry.Start(ctx, "load_execution_input")
+	err = req.hydrate(ctx, store)
+	phase(err)
+	if err != nil {
+		return preparationFailed("load_execution_input", err)
+	}
+	phase = telemetry.Start(ctx, "create_workspace")
+	workDir, err := createPrepareWorkDir(prepareWorkRoot)
+	phase(err)
+	if err != nil {
+		return preparationFailed("create_workspace", err)
+	}
+	phase = telemetry.Start(ctx, "init_fixture_repo")
+	head, err := initFixtureRepo(ctx, filepath.Join(workDir, "git"))
+	phase(err)
+	if err != nil {
+		return preparationFailed("init_fixture_repo", err)
+	}
+	phase = telemetry.Start(ctx, "pack_checkout")
+	err = prepare.PackCheckout(filepath.Join(workDir, "git"), filepath.Join(workDir, "checkout.tar.gz"))
+	phase(err)
+	if err != nil {
+		return preparationFailed("pack_checkout", err)
+	}
+	phase = telemetry.Start(ctx, "write_diff")
+	err = os.WriteFile(filepath.Join(workDir, "diff.patch"), []byte(fixtureDiff), 0o600)
+	if err != nil {
+		err = failure.Wrap("fixture diff could not be written", err)
+	}
+	phase(err)
+	if err != nil {
+		return preparationFailed("write_diff", err)
+	}
+	phase = telemetry.Start(ctx, "build_manifest")
 	prepared, err := fixturePrepared(req, workDir, owner, name, head, host.Now())
+	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+		return preparationFailed("build_manifest", err)
 	}
-	if err := stage.UploadRun(ctx, store, req.Bucket, prepared, workDir); err != nil {
-		return Outcome{Status: StatusFinalizerFailed}, err
+	phase = telemetry.Start(ctx, "upload_run")
+	err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	phase(err)
+	if err != nil {
+		return preparationFailed("upload_run", err)
 	}
 	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	return out, nil
 }
 
-func fixtureReview(ctx context.Context, req ReviewRequest, host Host) (Outcome, error) {
-	if req.ProductOutcome == "launch_failed" {
-		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(reviewer.LaunchFailed)}
-		return out, fmt.Errorf("launch_failed fixture must not reach the review container")
-	}
+const fixtureDiff = "diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n"
+
+func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store artifacts.Store, started time.Time) (Outcome, error) {
 	if req.ProductOutcome == "uncommitted" {
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(stage.ClassificationArtifactTransfer)}
-		return out, fmt.Errorf("completion manifest was not committed")
+		return out, failure.New("completion manifest was not committed")
 	}
-	store, err := host.loadStore(ctx)
-	if err != nil {
-		return uncommittedReview(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
-	}
-	started := host.Now()
+	phase := telemetry.Start(ctx, "download_run_manifest")
 	loaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
+	phase(err)
 	if err != nil {
 		return uncommittedReview(req, host, stage.ClassificationArtifactTransfer, "run manifest could not be verified")
 	}
+	phase = telemetry.Start(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
+	phase(err)
 	if err != nil {
 		return uncommittedReview(req, host, reviewer.LaunchFailed, err.Error())
 	}
@@ -91,7 +131,7 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host) (Outcome, 
 	if req.ProductOutcome == "native_failed" {
 		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.NativeFailed, "review", "fixture native failure"), nil)
 	}
-	body := []byte("fixture native review for " + req.Provider + "\n")
+	body := []byte(fixtureNativeReview)
 	_, sum := artifacts.HashBytes(body)
 	inspected := reviewer.InspectedOutput{
 		Classification: reviewer.Success,
@@ -101,36 +141,145 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host) (Outcome, 
 	return commitReview(ctx, host, store, req, started, &manifest, nil, &inspected)
 }
 
-func fixtureCanonicalReview() (normalize.CanonicalResult, error) {
-	raw, err := json.Marshal(normalize.Review{
-		OverallMarkdown: "fixture review",
-		Event:           normalize.EventComment,
-		InlineComments:  []normalize.InlineComment{},
-	})
-	if err != nil {
-		return normalize.CanonicalResult{}, err
-	}
-	return normalize.Canonicalize(raw)
+// fixtureNativeReview is deterministic native prose containing one concern
+// and one positive check. Identical prose from several reviewers exercises
+// duplicate grouping and attribution.
+const fixtureNativeReview = "README now reads \"repo fixture\"; confirm the fixture wording is intentional.\n\nChecked the rest of the diff; no other issues were found.\n"
+
+// fixtureNormalizer replaces only the model: it drives the real finding tool
+// over the source and returns schema-valid grouping, so fixture runs exercise
+// the production extraction, validation, storage and rendering contracts.
+// Each call retains real execution evidence (its result snapshot) under the
+// same per-call prefix as a hosted model call.
+type fixtureNormalizer struct {
+	evidence reviewer.EvidenceConfig
 }
 
-func fixtureNormalizedResult(ctx context.Context, host Host, store artifacts.Store, req NormalizeRequest, started time.Time, work stage.NormalizationWork, manifest stage.NormalizationManifest) (Outcome, error) {
-	canonical, err := fixtureCanonicalReview()
+func (f fixtureNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var err error
+	switch req.Operation {
+	case normalize.OpExtract:
+		err = fixtureExtract(req)
+	case normalize.OpGroup:
+		err = fixtureGroup(req)
+	default:
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture normalizer does not support operation "+string(req.Operation))
+	}
+	cfg := reviewer.Config{}
+	evidence := callEvidence(f.evidence, req)
+	if configErr := cfg.ConfigureEvidence(evidence); configErr != nil {
+		return reviewer.WithSecondary(err, configErr)
+	}
+	sequence := cfg.NewProcessSequence(ctx)
+	if output, readErr := os.ReadFile(req.OutputPath); readErr == nil {
+		sequence.Snapshot("fixture-output", output)
+	} else if err == nil {
+		sequence.EvidenceGap("fixture output is missing")
+	}
+	return sequence.Finish(err)
+}
+
+// fixtureExtract records the first paragraph as a finding and every later
+// paragraph as context, then finishes through the finding tool CLI contract.
+func fixtureExtract(req normalize.Request) error {
+	source, err := os.ReadFile(req.InputPath)
 	if err != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, normalize.PipelineResult{}, err)
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture source could not be read")
 	}
-	_, sum := artifacts.HashBytes(canonical.Canonical)
-	logBytes, err := normalize.EncodeCallLog(nil)
+	statePath := filepath.Join(filepath.Dir(req.OutputPath), "findings.json")
+	env := map[string]string{"MAR_FINDINGS_SOURCE": req.InputPath, "MAR_FINDINGS_STATE": statePath}
+	tool := func(args []string, entry any) error {
+		var stdin bytes.Buffer
+		if entry != nil {
+			if err := json.NewEncoder(&stdin).Encode(entry); err != nil {
+				return err
+			}
+		}
+		var stdout bytes.Buffer
+		if normalize.RunFindingTool(args, &stdin, &stdout, io.Discard, func(name string) string { return env[name] }) != 0 {
+			return reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "fixture", "fixture finding tool rejected "+args[0]+": "+strings.TrimSpace(stdout.String()))
+		}
+		return nil
+	}
+	for i, p := range paragraphs(source) {
+		body := string(source[p[0]:p[1]])
+		entry := map[string]any{"kind": "context", "start_index": p[0], "end_index": p[1], "body": body, "reason": "Fixture positive check."}
+		if i == 0 {
+			entry = map[string]any{"kind": "finding", "start_index": p[0], "end_index": p[1], "body": body, "comment": "### Fixture finding\n\n" + body}
+		}
+		if err := tool([]string{"add"}, entry); err != nil {
+			return err
+		}
+	}
+	if err := tool([]string{"finish"}, nil); err != nil {
+		return err
+	}
+	state, err := os.ReadFile(statePath)
 	if err != nil {
-		return finishHostedNormalization(ctx, host, store, req, started, work, manifest, normalize.PipelineResult{}, err)
+		return reviewerClass(reviewer.Codex, reviewer.InvalidOutput, "fixture", "fixture extraction state is missing")
 	}
-	piped := normalize.PipelineResult{
-		Final:     &canonical,
-		Draft:     &canonical,
-		DraftRaw:  normalize.InspectedRaw{SHA256: sum, Body: canonical.Canonical},
-		Inspected: &normalize.InspectedRaw{SHA256: sum, Body: canonical.Canonical},
-		LogBytes:  logBytes,
+	return os.WriteFile(req.OutputPath, state, 0o600)
+}
+
+// paragraphs returns byte ranges of maximal runs of nonblank lines, excluding
+// the final line terminator.
+func paragraphs(source []byte) [][2]int {
+	var out [][2]int
+	start := -1
+	for offset := 0; offset < len(source); {
+		end := bytes.IndexByte(source[offset:], '\n')
+		if end < 0 {
+			end = len(source)
+		} else {
+			end += offset
+		}
+		blank := len(bytes.TrimSpace(source[offset:end])) == 0
+		if !blank && start < 0 {
+			start = offset
+		}
+		if blank && start >= 0 {
+			out = append(out, [2]int{start, offset - 1})
+			start = -1
+		}
+		offset = end + 1
 	}
-	return finishHostedNormalization(ctx, host, store, req, started, work, manifest, piped, nil)
+	if start >= 0 {
+		out = append(out, [2]int{start, len(bytes.TrimRight(source, "\n"))})
+	}
+	return out
+}
+
+// fixtureGroup groups findings whose normalized comments are identical and
+// selects the first member, returning the production grouping schema.
+func fixtureGroup(req normalize.Request) error {
+	raw, err := os.ReadFile(req.InputPath)
+	if err != nil {
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture grouping input could not be read")
+	}
+	var input struct {
+		Findings []normalize.SourceFinding `json:"findings"`
+	}
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture grouping input is invalid")
+	}
+	grouping := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
+	index := map[string]int{}
+	for _, f := range input.Findings {
+		if i, ok := index[f.Comment]; ok {
+			grouping.Groups[i].Members = append(grouping.Groups[i].Members, f.ID)
+			continue
+		}
+		index[f.Comment] = len(grouping.Groups)
+		grouping.Groups = append(grouping.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Fixture: identical normalized comment."})
+	}
+	out, err := json.Marshal(grouping)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(req.OutputPath, out, 0o600)
 }
 
 func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now time.Time) (prepare.Result, error) {
@@ -138,7 +287,7 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
 		size, sum, err := artifacts.HashRegularFile(filepath.Join(workDir, filepath.FromSlash(rel)))
 		if err != nil {
-			return prepare.Result{}, err
+			return prepare.Result{}, failure.Wrap("fixture input "+rel+" could not be hashed", err)
 		}
 		artifactsList = append(artifactsList, prepare.Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
@@ -160,12 +309,12 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 	}
 	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return prepare.Result{}, err
+		return prepare.Result{}, failure.Wrap("fixture run manifest could not be encoded", err)
 	}
 	raw = append(raw, '\n')
 	size, sum := artifacts.HashBytes(raw)
 	if err := os.WriteFile(filepath.Join(workDir, "run-manifest.json"), raw, 0o600); err != nil {
-		return prepare.Result{}, err
+		return prepare.Result{}, failure.Wrap("fixture run manifest could not be written", err)
 	}
 	return prepare.Result{
 		Owner:          owner,
@@ -184,12 +333,14 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 	}, nil
 }
 
+// initFixtureRepo commits the fixture README. Git output is never copied into
+// the error: failures carry a MAR message naming the git operation.
 func initFixtureRepo(ctx context.Context, dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
+		return "", failure.Wrap("fixture repository directory could not be created", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "README"), []byte("repo fixture\n"), 0o644); err != nil {
-		return "", err
+		return "", failure.Wrap("fixture README could not be written", err)
 	}
 	run := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "git", args...)
@@ -203,9 +354,12 @@ func initFixtureRepo(ctx context.Context, dir string) (string, error) {
 			"GIT_COMMITTER_NAME=Fixture",
 			"GIT_COMMITTER_EMAIL=fixture@example.test",
 		}
-		out, err := cmd.CombinedOutput()
+		out, err := cmd.Output()
 		if err != nil {
-			return "", fmt.Errorf("git %v: %v\n%s", args, err, out)
+			if ctx.Err() != nil {
+				err = errors.Join(ctx.Err(), err)
+			}
+			return "", failure.Wrap("fixture git "+args[0]+" failed", err)
 		}
 		return string(bytes.TrimSpace(out)), nil
 	}

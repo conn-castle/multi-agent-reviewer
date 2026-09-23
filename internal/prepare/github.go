@@ -3,9 +3,11 @@ package prepare
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 )
 
@@ -18,34 +20,44 @@ type resolvedPR struct {
 	MergeBase    string
 }
 
+// githubReadFailure authors message and appends the request's allowlisted
+// diagnostics (endpoint, status, request ID), which githubcli already screens.
+func githubReadFailure(message string, err error) error {
+	var request *githubcli.RequestError
+	if errors.As(err, &request) {
+		message += ": " + request.Error()
+	}
+	return failure.Wrap(message, err)
+}
+
 func resolvePullRequest(ctx context.Context, hub githubcli.Client, owner, name string, number int) (resolvedPR, error) {
 	status, repoBody, err := hub.Get(ctx, fmt.Sprintf("repos/%s/%s", owner, name))
 	if err != nil {
 		if status == 404 {
-			return resolvedPR{}, fmt.Errorf("GitHub repository %s/%s was not found: %w", owner, name, err)
+			return resolvedPR{}, githubReadFailure(fmt.Sprintf("GitHub repository %s/%s was not found", owner, name), err)
 		}
 		if status == 401 || status == 403 {
-			return resolvedPR{}, fmt.Errorf("GitHub authentication is required: %w", err)
+			return resolvedPR{}, githubReadFailure("GitHub authentication is required", err)
 		}
 		return resolvedPR{}, err
 	}
 	status, pullBody, err := hub.Get(ctx, fmt.Sprintf("repos/%s/%s/pulls/%d", owner, name, number))
 	if err != nil {
 		if status == 404 {
-			return resolvedPR{}, fmt.Errorf("GitHub pull request %s/%s#%d was not found: %w", owner, name, number, err)
+			return resolvedPR{}, githubReadFailure(fmt.Sprintf("GitHub pull request %s/%s#%d was not found", owner, name, number), err)
 		}
 		if status == 401 || status == 403 {
-			return resolvedPR{}, fmt.Errorf("GitHub authentication is required: %w", err)
+			return resolvedPR{}, githubReadFailure("GitHub authentication is required", err)
 		}
 		return resolvedPR{}, err
 	}
 
 	var repo map[string]any
 	invalidRepo := func(reason string) error {
-		return githubcli.InvalidResponse("GET", fmt.Sprintf("repos/%s/%s", owner, name), repoBody, reason)
+		return githubcli.InvalidResponseContext(ctx, "GET", fmt.Sprintf("repos/%s/%s", owner, name), repoBody, reason)
 	}
 	invalidPull := func(reason string) error {
-		return githubcli.InvalidResponse("GET", fmt.Sprintf("repos/%s/%s/pulls/%d", owner, name, number), pullBody, reason)
+		return githubcli.InvalidResponseContext(ctx, "GET", fmt.Sprintf("repos/%s/%s/pulls/%d", owner, name, number), pullBody, reason)
 	}
 	if err := json.Unmarshal(repoBody, &repo); err != nil {
 		return resolvedPR{}, invalidRepo("GitHub repository response was not a JSON object")

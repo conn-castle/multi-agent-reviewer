@@ -13,15 +13,23 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const admissionPath = "admission.json"
+
+// admissionDeadlineReserve ends admission work this long before the Lambda
+// deadline, so a stalled dependency (SSM, GitHub, DynamoDB, S3) still ends in
+// an admission_decision record naming the operation instead of a Lambda
+// timeout with no record. The launch reconciler reserves the same margin.
+const admissionDeadlineReserve = 5 * time.Second
 
 // AdmissionHandoff is immutable, run-bound, and consumed by preparation only
 // after its byte identity has been verified. Coverage stays outside SFN payloads.
@@ -48,6 +56,11 @@ func admissionInputHash(req PrepareRequest) string {
 func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
 	started := time.Now()
 	ctx = telemetry.Local(ctx, "admission", stageRunID(raw))
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadlineCause(ctx, deadline.Add(-admissionDeadlineReserve), errStageDeadline)
+		defer cancel()
+	}
 	operation := "decode_input"
 	phase := telemetry.Start(ctx, operation)
 	step := func(name string) {
@@ -60,6 +73,12 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	req, err := DecodeExecutionInput(raw)
 	slog.InfoContext(ctx, "admission_received", "run_id", req.RunID)
 	defer func() {
+		// Work ended by admission's own deadline is named, not reported as an
+		// opaque context error; the record's operation names the stalled step.
+		stageDeadline := retErr != nil && errors.Is(context.Cause(ctx), errStageDeadline)
+		if stageDeadline {
+			retErr = failure.Wrap("admission did not finish before its deadline", retErr)
+		}
 		phase(retErr)
 		decision := result.Decision
 		if retErr != nil {
@@ -77,7 +96,11 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			attrs = append(attrs, "handoff_sha256", result.Handoff.SHA256, "handoff_bytes", result.Handoff.SizeBytes)
 		}
 		if retErr != nil {
-			attrs = append(attrs, "error_type", fmt.Sprintf("%T", retErr), "deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
+			attrs = append(attrs, "detail", reviewer.FailureMessage(retErr), "error_type", fmt.Sprintf("%T", retErr), "error_types", errorTypes(retErr),
+				"deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
+			if stageDeadline {
+				attrs = append(attrs, "deadline", "stage_deadline")
+			}
 			if detail, ok := artifacts.ServiceMessage(retErr); ok {
 				attrs = append(attrs, "service_failure", detail)
 			}
@@ -124,7 +147,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	}
 	step("validate_settings")
 	if req.Settings != nil && req.Settings.RepositoryID != 0 && req.Settings.RepositoryID != identity.RepositoryID {
-		return result, fmt.Errorf("admission repository differs from settings")
+		return result, failure.New("admission repository differs from settings")
 	}
 	settings := reviewsettings.Defaults()
 	if req.Settings != nil {
@@ -152,7 +175,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, err
 	}
 	if (result.Decision == "accepted" && (a.Rejection != "" || a.Ordinal < 1)) || (result.Decision != "accepted" && a.Rejection != result.Decision) {
-		return result, fmt.Errorf("stored admission decision is inconsistent")
+		return result, failure.New("stored admission decision is inconsistent")
 	}
 	step("write_reporting_head")
 	if err := writeReportingHead(ctx, store, req.Bucket, req.RunID, a.Head); err != nil {
@@ -161,11 +184,11 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	step("encode_handoff")
 	body, err := json.Marshal(handoff)
 	if err != nil {
-		return result, err
+		return result, failure.Wrap("admission handoff could not be encoded", err)
 	}
 	size, sum := artifacts.HashBytes(body)
 	if size > artifacts.MaxManifestBytes {
-		return result, fmt.Errorf("admission handoff exceeds artifact limit")
+		return result, failure.New("admission handoff exceeds artifact limit")
 	}
 	key := artifacts.RunPrefix(req.RunID) + "/" + admissionPath
 	step("write_handoff")
@@ -175,7 +198,9 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		operation = "verify_existing_handoff"
 		phase = telemetry.Start(ctx, operation)
 		var existing bytes.Buffer
-		err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum)
+		if err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum); err != nil {
+			return result, existingObjectFailure("existing admission handoff", err)
+		}
 	}
 	if err != nil {
 		return result, err
@@ -194,7 +219,9 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			operation = "verify_existing_policy_result"
 			phase = telemetry.Start(ctx, operation)
 			var existing bytes.Buffer
-			err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum)
+			if err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum); err != nil {
+				return result, existingObjectFailure("existing policy result", err)
+			}
 		}
 		if err != nil {
 			return result, err
@@ -204,10 +231,20 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	return result, nil
 }
 
+// existingObjectFailure reports why a retained object could not be reused
+// after a conditional write conflict: its bytes differ from this decision
+// (ErrIntegrity), or it could not be read.
+func existingObjectFailure(what string, err error) error {
+	if errors.Is(err, artifacts.ErrIntegrity) {
+		return failure.Wrap(what+" differs from this decision", err)
+	}
+	return failure.Wrap(what+" could not be verified", err)
+}
+
 func validateHandoff(h AdmissionHandoff, req PrepareRequest, accepted bool) error {
 	a := h.Admission
 	if h.Schema != "admission.v1" || h.InputSHA256 != admissionInputHash(req) || h.RepositoryID < 1 || a.RunID != req.RunID || a.Automatic != req.Automatic || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base || (accepted && (a.Rejection != "" || a.Ordinal < 1)) {
-		return fmt.Errorf("admission handoff does not match preparation")
+		return failure.New("admission handoff does not match preparation")
 	}
 	return nil
 }
@@ -224,14 +261,17 @@ func loadAdmission(ctx context.Context, store artifacts.Store, req PrepareReques
 	var h AdmissionHandoff
 	ref := req.Admission
 	if ref == nil || ref.SizeBytes < 1 || ref.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(ref.SHA256) {
-		return h, fmt.Errorf("verified admission handoff is required")
+		return h, failure.New("verified admission handoff is required")
 	}
 	var body bytes.Buffer
 	if err := store.GetVerified(ctx, req.Bucket, artifacts.RunPrefix(req.RunID)+"/"+admissionPath, &body, ref.SizeBytes, ref.SHA256); err != nil {
-		return h, err
+		if errors.Is(err, artifacts.ErrIntegrity) {
+			return h, failure.Wrap("admission handoff failed integrity verification", err)
+		}
+		return h, failure.Wrap("admission handoff could not be verified", err)
 	}
 	if err := manifests.DecodeJSON(body.Bytes(), &h); err != nil {
-		return h, err
+		return h, failure.Wrap("admission handoff is invalid", err)
 	}
 	return h, validateHandoff(h, req, true)
 }

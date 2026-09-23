@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -51,12 +50,17 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 			{Name: "HOME", Value: home}, {Name: "CODEX_HOME", Value: auth},
 			{Name: "CODEX_DISABLE_AUTO_UPDATE", Value: "1"},
 			{Name: "AL_VERSION", Value: agentLayerVersion}, {Name: "AL_NO_NETWORK", Value: "1"},
-			{Name: "MAR_FINDINGS_SOURCE", Value: req.InputPath}, {Name: "MAR_FINDINGS_STATE", Value: statePath},
 		}}
+	if req.Operation == OpExtract {
+		// The prompt names this variable; the source stays an absolute file
+		// path and its bytes never enter the prompt.
+		spec.ExtraEnv = append(spec.ExtraEnv, reviewer.EnvAssignment{Name: "MAR_FINDINGS_SOURCE", Value: req.InputPath},
+			reviewer.EnvAssignment{Name: "MAR_FINDINGS_STATE", Value: statePath})
+	}
 	if err := prepareDispatchProject(ctx, spec); err != nil {
 		return err
 	}
-	sequence := n.Config.NewProcessSequence()
+	sequence := n.Config.NewProcessSequence(ctx)
 	defer func() { returnedErr = sequence.Finish(returnedErr) }()
 	dispatch := &dispatchConversation{spec: spec, sequence: sequence}
 	defer func() { returnedErr = reviewer.WithSecondary(returnedErr, dispatch.close()) }()
@@ -72,18 +76,15 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 		}
 		turn := TurnRecord{Number: attempt, Started: time.Now().UTC()}
 		if attempt > 1 {
-			prompt = correctionPrompt(validationErr)
-			if req.Operation == OpExtract {
-				prompt = []byte(strings.ReplaceAll(toolCorrectionInstruction, "{{validation_failure}}", reviewer.FailureMessage(validationErr)))
-			}
+			prompt = correctionPrompt(req.Operation, validationErr)
 			turn.Feedback = string(prompt)
 		}
 		observation, runErr := dispatch.turn(ctx, req, prompt, attempt)
 		if runErr != nil {
 			runErr = reviewer.WithSecondary(runErr, dispatch.close())
 		}
-		turn.SessionID, turn.InvocationID = dispatch.handle, dispatch.invocation
 		evidenceErr := dispatch.retainArtifacts()
+		turn.SessionID, turn.InvocationID, turn.ProviderSessionID = dispatch.handle, dispatch.invocation, dispatch.turnProviderSession
 		runErr = reviewer.WithSecondary(runErr, evidenceErr)
 		if runErr == nil && observation.State != "completed" {
 			runErr = classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")

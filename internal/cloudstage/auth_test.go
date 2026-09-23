@@ -1,8 +1,12 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,8 +21,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -306,7 +312,7 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 				return nativeErr
 			}
 			result, err := Authenticate(context.Background(), request, Host{})
-			if !errors.Is(err, nativeErr) || result.Status != StatusFinalizerFailed {
+			if !errors.Is(err, nativeErr) || result.Status != "auth_failed" || result.Stage != "auth" {
 				t.Fatalf("native failure lost: outcome=%+v err=%v", result, err)
 			}
 			body, err := os.ReadFile(filepath.Join(source, "auth.json"))
@@ -436,5 +442,186 @@ func TestAntigravityAuthRunsInteractivePTYAndPublishesAtomicToken(t *testing.T) 
 	}
 	if digest, err := antigravityTokenDigest(shared); err != nil || digest == "" {
 		t.Fatalf("digest=%q err=%v", digest, err)
+	}
+}
+
+// captureAuthLogs installs the production JSON handler into a buffer and
+// returns a function that decodes the emitted records.
+func captureAuthLogs(t *testing.T) func() []map[string]any {
+	t.Helper()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return func() []map[string]any {
+		var records []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var record map[string]any
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatalf("log line is not JSON: %q", line)
+			}
+			records = append(records, record)
+		}
+		return records
+	}
+}
+
+func authEvent(records []map[string]any, event string) map[string]any {
+	for _, record := range records {
+		if record["event"] == event {
+			return record
+		}
+	}
+	return nil
+}
+
+func TestAuthenticateFailureReportsClassifiedOutcomeAndErrorLog(t *testing.T) {
+	records := captureAuthLogs(t)
+	oldMount := durableAuthMount
+	durableAuthMount = filepath.Join(t.TempDir(), "missing")
+	t.Cleanup(func() { durableAuthMount = oldMount })
+	request := []byte(`{"provider":"grok","attempt_id":"grokattempt00001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/grokattempt00001/checkpoint"}`)
+	out, err := Authenticate(context.Background(), request, Host{})
+	if err == nil {
+		t.Fatal("missing durable auth source was accepted")
+	}
+	want := Outcome{Status: "auth_failed", Stage: "auth", Provider: "grok", Classification: "authentication_required", Phase: "auth-source", Message: "subscription auth source is absent"}
+	if out.Status != want.Status || out.Stage != want.Stage || out.Provider != want.Provider || out.Classification != want.Classification || out.Phase != want.Phase || out.Message != want.Message {
+		t.Fatalf("outcome=%+v", out)
+	}
+	var encoded map[string]any
+	if json.Unmarshal(EncodeOutcome(out), &encoded) != nil || encoded["classification"] != "authentication_required" || encoded["stage"] != "auth" {
+		t.Fatalf("stdout outcome lost the classification: %s", EncodeOutcome(out))
+	}
+	logs := records()
+	// The validated attempt's correlation is bound to the task context, so
+	// every record logged with it (including SSM service failures) carries it.
+	entered := authEvent(logs, "task_entered")
+	if entered == nil || entered["level"] != "INFO" || entered["provider"] != "grok" || entered["attempt_id"] != "grokattempt00001" {
+		t.Fatalf("task_entered=%v", entered)
+	}
+	finished := authEvent(logs, "task_finished")
+	if finished == nil {
+		t.Fatalf("task_finished missing: %v", logs)
+	}
+	for key, value := range map[string]any{
+		"level": "ERROR", "msg": "provider_auth_progress", "provider": "grok", "attempt_id": "grokattempt00001",
+		"success": false, "deadline_exceeded": false, "stage": "auth", "status": "auth_failed",
+		"classification": "authentication_required", "phase": "auth-source", "message": "subscription auth source is absent",
+	} {
+		if finished[key] != value {
+			t.Fatalf("task_finished %s=%v want %v: %v", key, finished[key], value, finished)
+		}
+	}
+	if strings.Contains(fmt.Sprint(logs), "0123456789abcdef0123456789abcdef") {
+		t.Fatal("handoff id was logged")
+	}
+}
+
+func TestAuthenticateRejectsInvalidRequestWithStructuredEvent(t *testing.T) {
+	records := captureAuthLogs(t)
+	request := []byte(`{"provider":"grok","attempt_id":"grokattempt00001","handoff_id":"not-a-private-handoff","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/grokattempt00001/checkpoint"}`)
+	out, err := Authenticate(context.Background(), request, Host{})
+	if reviewer.Classify(err) != reviewer.InvalidRequest {
+		t.Fatalf("err=%v", err)
+	}
+	// The specific MAR-authored validation reason survives to the outcome.
+	if out.Status != "auth_failed" || out.Stage != "auth" || out.Classification != "invalid_request" || out.Phase != "request" || out.Message != "handoff id is invalid" || out.Provider != "" {
+		t.Fatalf("outcome=%+v", out)
+	}
+	logs := records()
+	if len(logs) != 1 {
+		t.Fatalf("records=%v", logs)
+	}
+	record := logs[0]
+	if record["level"] != "ERROR" || record["msg"] != "provider_auth_failed" || record["reason"] != "invalid_request" ||
+		record["classification"] != "invalid_request" || record["phase"] != "request" || record["message"] != "handoff id is invalid" || record["status"] != "auth_failed" {
+		t.Fatalf("record=%v", record)
+	}
+	// Identity from a rejected request is untrusted and is not logged.
+	if _, ok := record["provider"]; ok {
+		t.Fatalf("untrusted provider was logged: %v", record)
+	}
+	if _, ok := record["attempt_id"]; ok {
+		t.Fatalf("untrusted attempt id was logged: %v", record)
+	}
+	if strings.Contains(fmt.Sprint(logs), "not-a-private-handoff") || strings.Contains(out.Message, "not-a-private-handoff") {
+		t.Fatal("raw request content was reported")
+	}
+
+	// An unknown provider is reported specifically, without repeating the raw input.
+	records = captureAuthLogs(t)
+	out, _ = Authenticate(context.Background(), []byte(`{"provider":"raw-provider-text","attempt_id":"grokattempt00001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/grokattempt00001/checkpoint"}`), Host{})
+	if out.Classification != "invalid_request" || out.Message != "provider selection names an unknown provider; use codex, claude, antigravity, grok" || strings.Contains(out.Message, "raw-provider-text") {
+		t.Fatalf("outcome=%+v", out)
+	}
+	if strings.Contains(fmt.Sprint(records()), "raw-provider-text") {
+		t.Fatal("raw provider text was logged")
+	}
+}
+
+func TestFinishAuthTaskReportsHandoffServiceFailure(t *testing.T) {
+	records := captureAuthLogs(t)
+	const sdkText = "User arn:aws:iam::123456789012:user/private is not authorized"
+	h, err := authhandoff.New(&authSSM{putErr: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: sdkText}}, authhandoff.Binding{
+		Provider: "codex", AttemptID: "codexattempt0001", HandoffID: "0123456789abcdef0123456789abcdef",
+		CheckpointParameter: "/multi-agent-reviewer/auth-handoff/codexattempt0001/checkpoint",
+		ResultParameter:     "/multi-agent-reviewer/auth-handoff/codexattempt0001/result",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishErr := h.PublishConnected(context.Background())
+	if publishErr == nil {
+		t.Fatal("denied result publication succeeded")
+	}
+	req := AuthRequest{Provider: "codex", AttemptID: "codexattempt0001"}
+	out, err := finishAuthTask(context.Background(), req, time.Now(), Outcome{Status: StatusFinalizerFailed, Provider: "codex"}, publishErr)
+	if !errors.Is(err, publishErr) || out.Status != "auth_failed" || out.Classification != "artifact_transfer_failed" || out.Phase != "auth-handoff" || out.Message != "saved connection could not be confirmed" {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	finished := authEvent(records(), "task_finished")
+	for key, value := range map[string]any{
+		"level": "ERROR", "provider": "codex", "attempt_id": "codexattempt0001", "classification": "artifact_transfer_failed",
+		"phase": "auth-handoff", "message": "saved connection could not be confirmed",
+		"service": "SSM", "operation": "PutParameter", "error_code": "AccessDeniedException", "transport": "service",
+	} {
+		if finished[key] != value {
+			t.Fatalf("task_finished %s=%v want %v: %v", key, finished[key], value, finished)
+		}
+	}
+	if _, ok := finished["service_request_id"]; !ok {
+		t.Fatalf("service_request_id missing: %v", finished)
+	}
+	if strings.Contains(fmt.Sprint(finished), "not authorized") {
+		t.Fatal("SDK error text was logged")
+	}
+}
+
+func TestFinishAuthTaskClassifiesDeadlineAndSuccess(t *testing.T) {
+	records := captureAuthLogs(t)
+	req := AuthRequest{Provider: "codex", AttemptID: "codexattempt0001"}
+	out, err := finishAuthTask(context.Background(), req, time.Now(), Outcome{}, context.DeadlineExceeded)
+	if !errors.Is(err, context.DeadlineExceeded) || out.Classification != "timed_out" || out.Message != "authentication did not finish before its deadline" {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if finished := authEvent(records(), "task_finished"); finished["level"] != "ERROR" || finished["deadline_exceeded"] != true || finished["classification"] != "timed_out" {
+		t.Fatalf("task_finished=%v", finished)
+	}
+	records = captureAuthLogs(t)
+	success := Outcome{Status: StatusRecorded, Provider: "codex", Classification: "success"}
+	out, err = finishAuthTask(context.Background(), req, time.Now(), success, nil)
+	if err != nil || out != success {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	finished := authEvent(records(), "task_finished")
+	if finished["level"] != "INFO" || finished["success"] != true {
+		t.Fatalf("task_finished=%v", finished)
+	}
+	if _, ok := finished["classification"]; ok {
+		t.Fatalf("successful task logged failure fields: %v", finished)
 	}
 }

@@ -5,10 +5,10 @@ review context, artifact strategy, terminal state, local runtime, database,
 normalization, GitHub publication, infrastructure definition, and likely AWS
 compute target are selected. Deferred product behavior remains to be designed
 when scheduled. Local implementation currently covers trusted preparation, S3
-handoff, the four native reviewers, one run-scoped Codex normalization, one
-trusted finalization, local Compose PostgreSQL, one GitHub review, and
-explicit Docker stage entrypoints for prepare, review, normalize,
-finalize, and auth. The TypeScript CDK app defines the existing
+handoff, the four native reviewers, per-reviewer Codex extraction, one
+run-scoped Codex grouping, one trusted finalization, local Compose PostgreSQL, one GitHub review, and
+explicit Docker stage entrypoints for prepare, review, extract, normalize
+(grouping), finalize, and auth. The TypeScript CDK app defines the existing
 MultiAgentReviewer deployment, including VPC, Fargate tasks, Standard Step
 Functions, Aurora, EFS, and auth task definitions. Hosted fixture start,
 native hosted authentication, live `hosted-start`, and signed GitHub-triggered
@@ -34,14 +34,18 @@ are separate operational steps.
 ```text
 PR -> trusted preparer -> immutable checkout + diff in S3
                               |
-                              +-> Codex runner --------+
-                              +-> Claude runner -------+-> one Codex normalizer -> one trusted finalizer -> one GitHub review
-                              +-> Antigravity runner --+
-                              +-> Grok runner ---------+
+                              +-> Codex runner -------> extract --+
+                              +-> Claude runner ------> extract --+-> one Codex grouping -> one trusted finalizer -> one GitHub review
+                              +-> Antigravity runner -> extract --+
+                              +-> Grok runner --------> extract --+
 ```
 
-The orchestrator starts independent provider reviews, waits for all of them,
-then runs one run-scoped Codex normalization and one trusted finalizer. Local
+Each reviewer instance is one bounded branch: native review, reconciliation of
+its native outcome, then extraction of that review's findings. Extraction starts
+as soon as its own review finishes; it never waits for other reviewers. After
+every branch ends, one run-scoped Codex grouping selects among the extracted
+findings and one trusted finalizer publishes. Waiting for all branches is
+workflow control flow, not a separate processing stage. Local
 development uses a small workflow driver against those stage contracts. A
 Standard Step Functions execution is the AWS orchestrator. The credential-free
 fixture machine is started with `hosted-fixture`. Live reviews are started
@@ -106,10 +110,12 @@ configure additional authorized repository checkouts is a backlog feature.
 The orchestrator:
 
 - creates a review run for an exact base and head commit;
-- starts the selected provider runners independently and waits for all of them;
+- starts the selected reviewer branches (review, then extraction) independently
+  and waits for all of them;
 - tracks stage outcomes and actionable failures;
 - passes immutable artifact references between stages; and
-- invokes one run-scoped normalization and one trusted finalization after the provider Map.
+- invokes one run-scoped grouping normalization and one trusted finalization
+  after the reviewer Map.
 
 Stage-level application contracts must not contain execution infrastructure
 identifiers such as ECS task ARNs, IAM role ARNs, or Step Functions envelopes.
@@ -248,10 +254,24 @@ access flags.
 Native reviewers keep their vendor-owned behavior and prose. MAR never asks
 them to emit its findings schema. Structured extraction happens afterward.
 
-The shared hosted/local pipeline extracts each available source independently
-(with at most two concurrent calls in isolated native runtimes), then makes one
-duplicate-selection and summary call. The existing Synthesis model/effort
-settings control these calls. Extraction does not repeatedly receive the diff.
+Normalization has two operations with separate instructions, deadlines, task
+roles and durable artifacts. Hosted and local runs share the same stage
+functions and contracts (`stage.PrepareExtraction`, `normalize.RunExtraction`,
+`stage.CommitExtraction`, `stage.ExecuteGrouping`):
+
+- **Extraction**, one per successful native review, runs in its reviewer's
+  branch as soon as that review is reconciled. One agent conversation per source
+  both locates each finding's exact source passage and writes one normalized
+  comment for it. Extraction never receives the diff or other reviewers' output.
+- **Grouping**, once per run after every branch ends, groups equivalent findings
+  and selects one existing normalized comment per group. It cannot rewrite text.
+
+The existing Synthesis model/effort settings control both operations. Each
+extraction task has its own private runtime and session; hosted parallelism is
+bounded only by the reviewer Map concurrency, with no aggregate extraction queue.
+A failed native review is not extracted. An empty or missing native file is
+invalid input, not a review without findings; nonempty prose with no concerns
+extracts successfully with zero findings.
 
 Before each normalization container closes, the adapter validates the response
 against the retained Markdown or finding IDs. Invalid results receive
@@ -261,10 +281,11 @@ command. MAR waits on each exact invocation UUID and requires confirmed worker
 termination before accepting output or continuing. Each call retains its private
 runtime across corrections; missing, invalid, or changed dispatch identities fail
 without creating a replacement session. Corrections share the original timeout
-and the bounded call-history budget. Exhaustion is a failed normalization.
-Each turn's output, feedback, classification, and session identity are retained
-in the call history, alongside one native evidence index covering all processes.
-The host still validates source extraction, grouping, and final publication.
+and the bounded call-history budget. Exhaustion is a failed extraction or
+grouping. Each turn's output, feedback, classification, and session identity are
+retained in the call history, alongside one native evidence index covering all
+processes. The host still validates source extraction, grouping, and final
+publication.
 
 Agent Layer v0.22.0 is checksum-pinned in the runtime image. It runs under the
 same restricted identity and filtered environment as native tools, in a generated
@@ -285,39 +306,65 @@ format corrections through the same conversation. Live diagnostic streams and
 final `dispatch-*` artifact snapshots intentionally overlap: final snapshots
 retain bytes written during cancellation after live following stops.
 
-Extraction reads the original native Markdown and uses the local `reviewer findings`
-CLI in its isolated container. `add` accepts exact original text on stdin, plus
-optional reported code locations; `list` shows saved items and unaccounted text;
-`remove` corrects saved items; `finish` checks completion. Rejected submissions
-return an actionable JSON error and nonzero exit without changing accepted items.
-Code resolves unique source matches, sorts positions, and accounts for whitespace.
-Every non-whitespace passage must be identified as a finding or explicitly explained
-as context. The tool saves a `source-extraction.v3` artifact; the agent's final
-response is retained evidence, not the extraction handoff. Missing completion is
-fed back to the exact session with saved items intact. The host revalidates the
-artifact against its original source, slices the original bytes, attaches
-provider/model/attempt identity, and checks publication locations. The model
-neither counts source lines nor supplies attribution. Byte coverage is not proof
-of semantic completeness: the model can still misclassify prose, so all decisions
-and source text remain inspectable. Tool commands and responses are retained in
-native execution evidence; per-turn finding artifacts are retained in call history.
+Extraction reads the immutable native Markdown file named by
+`$MAR_FINDINGS_SOURCE`; neither the source text nor a transformed copy is placed
+in the prompt. The agent uses the local `reviewer findings` CLI in its isolated
+container. `add` reads one JSON object on stdin: the exact source range as
+zero-based UTF-8 byte offsets with exclusive end, the exact bytes of that range,
+and either a normalized `comment` (findings, with optional reported code
+location) or a `reason` (context). Nothing is trimmed, searched, or repaired;
+exact byte equality is required. `list` shows saved entries and unaccounted
+text; `remove --id` removes an entry for replacement; `finish` checks that the
+union of saved ranges covers all non-whitespace text. Findings may share or
+overlap source ranges, so one compound native comment can yield several
+findings; context may not overlap a finding or other context. Entry IDs are
+opaque host-generated counters, never derived from offsets or wording. Comments
+are validated when added (UTF-8, control characters, the publication marker,
+credentials, and publication size with room for host attribution). Rejected
+submissions return actionable JSON errors and exit nonzero without changing
+accepted entries. The complete contract is in `reviewer findings --help`, whose
+content hash is retained with the instruction hashes.
 
-The combining model returns a complete disjoint partition of finding IDs,
-one original representative per group, a selection rationale, and an advisory
-summary with event `COMMENT`. It cannot provide
-replacement finding wording or dismiss findings. Ambiguous overlaps stay
-separate. The host validates every ID before accepting the result.
+The tool saves a `source-extraction.v4` document; the agent's final response is
+retained evidence, not the extraction handoff. Missing completion is fed back to
+the exact session with saved entries intact. The host revalidates the document
+against its original source, materializes each finding's original text from the
+verified immutable bytes and range, attaches reviewer-instance and
+provider/model/attempt identity, and commits the extraction manifest last. The
+model neither counts source lines nor supplies attribution. Byte validation
+proves provenance, not faithful rewriting or complete classification: all
+decisions and source text remain inspectable.
 
-Rendering preserves the representative's original comment, labels the primary
-provider/model, and lists other providers that found the same issue. General
-comments receive the same attribution. The immutable reviewed diff determines
-postable locations. A unique exact quoted code line or quoted function call
-can establish a correction on the same file/side; the original location and
-a visible correction note remain. Unverified or unchanged locations stay
-general with a placement explanation. Known container checkout prefixes
-(`/work/checkout/` and `/checkout/`) are removed only for verified location
-lookup; original metadata remains in the inventory. Invalid location metadata
-does not discard an otherwise valid source comment. No per-outside-finding model calls occur.
+Grouping receives every verified finding with both its original text and its
+normalized comment. It returns `duplicate-selection.v2` JSON: groups with
+member IDs, one existing representative, and a rationale, plus advisory
+fidelity warnings. Every finding ID appears exactly once; ambiguous overlaps
+stay separate. The model supplies no review event or summary prose. A warning
+names a finding whose normalized comment may change the source's meaning; it is
+a model judgment, not a verified defect, and it never blocks or changes
+publication. Warnings are retained with run, reviewer-instance, finding, and
+published-group identities in a protected artifact; operational logs contain
+identifiers and classification only. An empty warning list is not proof of
+fidelity. Unknown warning IDs or invalid groups remain invalid output. With zero
+findings, no grouping model call is made; a single finding still gets the call
+so the same advisory check applies.
+
+The host renders the published review deterministically. The overall body
+starts with a factual lead from verified reviewer outcomes, for example
+`4 of 5 reviewers completed. 7 findings consolidated into 5 comments (3 inline,
+2 general).` or `4 of 4 reviewers completed. No findings were reported.`,
+followed by one `<reviewer> unavailable (<classification>).` line per
+unavailable reviewer. Each group publishes its representative's normalized
+comment unchanged, with the representative reviewer first and other
+contributing reviewers as also-found-by attribution. The representative's
+comment and its resolved location are selected as one unit. The immutable
+reviewed diff determines postable locations. A unique exact quoted code line or
+quoted function call can establish a correction on the same file/side; the
+original location and a visible correction note remain. Unverified or unchanged
+locations stay general with a placement explanation. Known container checkout
+prefixes (`/work/checkout/` and `/checkout/`) are removed only for verified
+location lookup; original metadata remains in the inventory. Invalid location
+metadata does not discard an otherwise valid finding.
 
 One GitHub review contains the complete result. MAR's conservative limits
 (65,535 UTF-8 bytes for the overall body, independently for each inline body,
@@ -325,51 +372,75 @@ and 100 inline comments) are local guardrails, not claimed GitHub API limits.
 Overflow fails explicitly with retained evidence; there is no truncation or
 continuation publisher.
 
-The published JSON stays `normalized-review.v3`. New attempts use
-`normalization-attempt-manifest.v6` and `normalization-instruction.v6`;
-the released v5 attempt/instruction pair remains readable without rewriting
-old artifacts or fabricating missing telemetry. The new pipeline has no draft,
-disposition, or reconciliation step. Legacy schemas are retained for history.
+The published JSON stays `normalized-review.v3`. New extraction attempts use
+`extraction-attempt-manifest.v1`; new grouping attempts use
+`normalization-attempt-manifest.v7`, which links each successful reviewer's
+committed extraction manifest and a `fidelity-warnings.v1` artifact and has no
+composed model input or draft. Released v5/v6 aggregate attempts, which
+extracted and grouped in one task from a composed model input, remain readable
+without rewriting old artifacts or fabricating missing telemetry. Legacy
+schemas are retained for history.
 
 Exact safe inputs, instructions, schemas, outputs, call timings, source
-provenance, and grouping decisions are retained in the call log. Native
+provenance, and grouping decisions are retained in the call logs. Native
 execution streams are captured separately while each process runs; see
 [review evidence](review-evidence.md) for security, completeness, and timing
 boundaries and the [instruction inventory](agent-instructions.md).
 
 The Codex normalizer has no reviewed checkout, other-provider credentials,
-database secret, or GitHub write authority. Native source bodies are bounded
-at 1 MiB, the diff at 8 MiB, the encoded aggregate input at 13 MiB, and the
-retained call log at 32 MiB. Exceeding a limit fails explicitly. If every
-provider fails, normalization is skipped; a missing completion manifest is
-an explicit handoff failure.
+database secret, or GitHub write authority. Extraction reads only its run
+manifest, provider manifest, and native source and writes only its own
+extraction prefix; grouping reads committed extractions and the diff and writes
+only its normalization prefix. Native source bodies are bounded at 1 MiB, the
+diff at 8 MiB, extraction documents at 1 MiB, and each retained call log at
+32 MiB. Exceeding a limit fails explicitly.
+
+A failed extraction of a successful native review is terminal and retained with
+its diagnosis; sibling branches still finish, and grouping then commits a failed
+aggregate rather than silently dropping that review's findings. If every
+provider fails, normalization is skipped; a missing completion manifest is an
+explicit handoff failure. Missing extraction output is never interpreted as zero
+findings.
 
 ### Finalizer and publisher
 
 The finalizer/publisher is trusted, deterministic application code invoked once
-per run after the provider Map and the one normalization task. Locally it runs
+per run after the reviewer Map and the one grouping task. Locally it runs
 in the review-pr driver. The selected AWS shape is a short-lived Fargate task.
 It:
 
 - records the run, every provider attempt, and the optional normalization
   attempt in one PostgreSQL transaction;
-- revalidates the stored canonical schema and scans for credentials before any
-  GitHub write;
-- creates at most one GitHub review against the exact reviewed head commit
-  containing the overall body, specified inline comments, and the normalized
-  review event, with sequential retry deduplication, even if the pull request
-  has since advanced;
+- revalidates every consumed manifest and object identity before any GitHub
+  write: run, provider attempts, grouping, each linked extraction (run manifest,
+  provider attempt, native source, reviewer instance, normalization attempt,
+  model selection, instruction, call log, execution evidence and extraction
+  document revalidated against the native bytes), and the fidelity warnings,
+  each linked to a verified finding and extraction;
+- revalidates the stored canonical schema and scans for credentials;
+- creates at most one `COMMENT` GitHub review against the exact reviewed head
+  commit containing the host-rendered overall body and inline comments, with
+  sequential retry deduplication, even if the pull request has since advanced;
   and
 - records returned GitHub identities and publication outcomes.
 
-A missing selected provider completion manifest is an infrastructure failure
-and fails the workflow as `finalizer_failed` rather than pretending that
-provider failed. A committed normalization failure is a recorded run outcome
-with no GitHub publication. Finalizer failure is the only workflow-level
-failure after the provider Map.
+A branch whose native outcome cannot be reconciled, such as a missing
+completion manifest, is an infrastructure failure rather than a failed
+provider: the reconciliation gate after the Map fails the workflow as
+`provider_reconciliation_failed` before grouping. A missing manifest found by
+the finalizer fails the workflow as `finalizer_failed`. A committed
+normalization failure is a recorded run outcome with no GitHub publication.
+These two errors are the only workflow-level failures after the provider Map.
 
 The normalizer host validates the JSON contract. The finalizer verifies the
-stored result without interpreting or changing comment locations. Preview and
+stored result without rewriting it or changing comment locations. For v7 it
+requires a `COMMENT` review whose body names every verified unavailable
+reviewer; a mismatch fails verification instead of being repaired. Released
+v5/v6 results had a model-authored summary, so the finalizer still appends any
+missing verified availability line to those. Fidelity warnings are counted in
+the finalization log and never change the outcome or the publication. A
+missing, mismatched, or corrupt mandatory identity fails finalization; it is
+never reinterpreted as an empty extraction. Preview and
 publication use the same rendered inline/general contract. Publication is one
 REST create of the overall body, inline comments, and review event. Submitted
 reviews are recovered by publisher identity, exact-commit, and the run marker.
@@ -446,7 +517,8 @@ milestone.
 
 ### Minimal review state machine
 
-One Standard Step Functions `Map` state runs only the provider review tasks.
+One Standard Step Functions `Map` state runs one branch per reviewer instance:
+native review, native-outcome reconciliation, then extraction.
 The schedule contains one item per stable reviewer instance, not one item per
 provider. An ordered `reviewer_instances` settings list permits repeated providers
 and identical selections. Provider identity selects credentials and image; reviewer
@@ -455,13 +527,59 @@ output paths. Incremental coverage belongs to the PR as a whole: changing or
 adding a reviewer does not create a separate catch-up range.
 The full settings/schedule descriptor is stored immutably at
 `runs/<run-id>/execution-input.json`; stages verify its size and checksum before
-using it. Step Functions retains the compact schedule and boolean branch results,
-with bounded concurrency 40. Real storage and workflow payload limits fail
-explicitly before reviewers start; MAR does not impose a fixed roster count.
+using it. Step Functions retains the compact schedule and typed branch results
+(reviewer identity, native reconciliation, and extraction status `recorded`,
+`failed`, or `skipped_native_failure`), with bounded concurrency 40.
+At most 10 reviewer instances can be enabled per repository
+(`reviewsettings.MaxEnabledReviewers`); more is an invalid configuration.
+Saving settings enforces it for the installation defaults and every
+repository's effective settings that resolve; an override that no longer
+resolves against the defaults is skipped on save and refused by the webhook
+(503) when that repository is reviewed. Stored documents are read without the limit,
+so settings saved before it existed still load and can be fixed, and review
+execution enforces it before any work: the webhook checks the resolved
+settings before retaining the deployment snapshot or storing input, and
+`hosted.NewExecutionInput`, `EncodeExecution`, and `ReuseStoredExecution`
+refuse an over-limit roster (including a previously stored input) with an
+error matching `reviewsettings.ErrTooManyReviewers`. The deployment snapshot
+rejects a `provider_concurrency` below the limit, so the Map (concurrency 40)
+always runs every reviewer in one wave.
+The 256 KiB workflow-state check remains a guard: it reserves, for each
+reviewer, its worst-case typed branch result (identity, `unreconciled`,
+`skipped_native_failure`, and 128-byte `extraction_report_error` and
+`unreconciled_error` names), plus 1 KiB for `admission_result`, `admission`,
+and `review_result`. Ten reviewers with the longest (64-character) IDs and
+worst-case results fit; an input over the quota is rejected before it is
+stored, rather than overflowing workflow state after every review has run.
 
-It does not contain four copied provider branches, and it does not normalize or
+The review workflow deadline is 5 h (18,000 s). It must exceed the
+worst sequential stage path so the reconciliation gate and reporting run
+before Step Functions ends the execution as `TIMED_OUT`. The template test sums,
+on the success path, every task timeout, the maximum backoff of every retrier,
+and a full rerun for each retry that can follow work: the finalizer's reruns,
+one full review, one reconciler budget with its reruns for each of the three
+launch attempts, and the report states' reruns. Only Lambda invocation
+throttling (routine for the reporting Lambda at reserved concurrency 1) and
+the ECS RunTask API errors count as pre-start retries that add only their
+backoff. `Lambda.ServiceException`, `Lambda.AWSLambdaException`, and
+`Lambda.SdkClientException` count as full reruns, because Lambda can raise
+them after the function ran (for example when the invoke response is lost).
+The extraction-report state also retries `ReportFailed.artifact_transfer_failed`
+and `ReportFailed.service` twice in total (10 s, then 20 s, with full jitter),
+so an S3 outage or Step Functions throttling that outlasts the reporter's
+in-process retries gets spaced reruns before the branch is recorded with
+`extraction_report_error`; no other `ReportFailed.*` class is retried. The
+state passes `retries_remaining` (2 minus the state's retry count) so the
+reporter logs a failure that will be rerun at WARN.
+Relaunch follows only a proven pre-start failure, so it adds a reconciler
+budget and the failed launch, not another review deadline. ECS decides how long
+a failed launch takes, so the test assumes 300 s for each of the two. The bound
+assumes one Map wave, which the 10-reviewer limit and the Map concurrency of 40
+guarantee.
+
+The state machine does not contain four copied provider branches, and it does not group or
 finalize inside the Map. The Map retains the run envelope and compact branch
-completion flags, not repeated copies of each branch's input:
+results, not repeated copies of each branch's input:
 
 ```text
 prepare once
@@ -469,19 +587,31 @@ Map selected reviewer instances
   consume prepared input
   run provider task
     task error -> catch and continue so siblings finish
-after every provider ends
-  one run-scoped Codex normalization
+  reconcile the native outcome
+  unreconciled -> extraction skipped_native_failure
+  run extraction task (a failed native review commits no extraction)
+    task error -> record extraction launch failure with task ARN and cause
+  derive extraction status from verified artifacts
+after every branch ends
+  any branch unreconciled -> report, then fail the execution as
+    provider_reconciliation_failed
+  one run-scoped Codex grouping
     task error -> finalizer
   one trusted finalizer
     exhausted retries -> fail the execution as finalizer_failed
   otherwise -> succeed
 ```
 
-Provider and normalizer failures are product outcomes when the trusted
-finalizer records them successfully. They do not fail sibling providers. A
-missing selected provider completion manifest, or a finalizer that exhausts
-its retries, is an infrastructure failure and fails the workflow as
-`finalizer_failed`.
+Extraction failures are recorded by the reporting path, never by the native
+provider reconciler, which keeps its own result. Orchestration success does not
+mask a failed extraction: grouping commits a failed aggregate when a successful
+native review lacks a recorded extraction.
+
+Provider, extraction, and normalizer failures are product outcomes when the trusted
+finalizer records them successfully. They do not fail sibling providers. An
+unreconciled branch fails the workflow as `provider_reconciliation_failed`
+after every sibling finishes; a finalizer that exhausts its retries fails it as
+`finalizer_failed`. Both are infrastructure failures.
 
 Preparation failure is separately labeled `prepare_failed`. The success output
 identifies orchestration completion, not a successful review; inspect the retained
@@ -490,7 +620,8 @@ otherwise-valid findings against its pinned head even after PR updates or merge.
 There is no stale-run cancellation or current-head publication gate.
 
 All provider attempt IDs and one normalization attempt ID are minted before
-the state machine starts. Provider and normalizer task states do not use
+the state machine starts; extraction attempts are addressed by reviewer and
+normalization attempt. Provider, extraction, and grouping task states do not use
 automatic Step Functions retries initially: repeating a model invocation can
 charge or produce output twice, and an immutable attempt prefix cannot be
 reused safely. The deterministic finalizer may retry with the same input.
@@ -508,19 +639,32 @@ runs/{run_id}/
     review/{provider_attempt_id}/
       native-output
       manifest.json
+  extraction/{reviewer}/{normalization_attempt_id}/
+    instruction
+    extraction-output
+    call-log
+    launch-evidence          (orchestration launch failure only)
+    evidence/{call}/index.json
+    manifest.json
   normalization/{normalization_attempt_id}/
     instruction
     output-schema
-    model-input
     normalized-output
+    call-log
+    warnings
+    evidence/...
     manifest.json
 ```
 
-Each normalization attempt retains the exact versioned static instruction,
-output-schema, and composed model-input bytes it used. The manifest links the
-run, reviewed diff, composed model input, and every provider attempt. Successful
-provider entries also link their retained native output; failed entries have no
-body.
+`{reviewer}` is the reviewer instance ID, or the provider for provider-keyed
+runs. Each extraction manifest links the run manifest, provider attempt
+manifest, and native source it consumed, and the versioned instruction,
+extraction document, call log, and execution evidence it produced. Native prose
+stays canonical in its provider prefix; extraction never copies it. Each
+grouping manifest links the run, reviewed diff, and every provider attempt.
+Successful provider entries also link their retained native output and
+committed extraction manifest; failed entries have neither. Released v5/v6
+grouping attempts instead retained a composed `model-input`.
 
 The run manifest binds repository identity, pull request, exact base and head
 commits, selected reviewer instances, versioned configuration, and the size and SHA-256
@@ -536,6 +680,27 @@ outcome, safe tool and execution metadata, and the size and SHA-256 digest of
 each produced object. Exit status zero without a valid manifest is a failed
 attempt. Conversely, a finalizer can retain and classify a complete, verified
 artifact even if a later surrounding task reports failure.
+
+Preparation is granted exact object keys, not the whole run prefix. It may
+write and read back only `checkout.tar.gz`, `diff.patch`, `run-manifest.json`,
+and `preparation.json` under its run, plus write-only phase timing under
+`preparation/timing/`; it also reads `execution-input.json`, `admission.json`,
+and `deployments/*.json`. Fixture preparation has the same written keys without
+`preparation.json` or timing, and reads only `execution-input.json`.
+`head.json` is written by the admission Lambda, not preparation. Both roles'
+`s3:ListBucket` is conditioned to their written keys, for the exact-key probe
+below.
+
+Under a conditioned `s3:ListBucket`, S3 answers a read of an absent readable
+key with 403, not 404. MAR treats a 404 as absent and resolves a 403 with a
+`ListObjectsV2` probe using the exact key as prefix. A denied or failed probe is
+a failure, never absence. This applies to verified-write recovery after a lost
+`PutObject` response, provider and extraction manifest loads, extraction
+launch-failure recording, and every reporting read. Reporting and extraction
+launch-failure recording probe before reading, because absence is normal there.
+Elsewhere absence is itself a failure, so the first 403 read is logged as a
+`service_failure` before the probe resolves it; the resulting error names the
+missing object.
 
 The artifact-transfer boundary attempts to upload available output and a
 failure manifest after normal failure or termination. Locally, this is the
@@ -586,8 +751,9 @@ On every publishable invocation, the finalizer:
 1. validates the immutable S3 manifests, objects, sizes, checksums, and schema;
 2. returns successfully without a GitHub write when PostgreSQL already records a
    GitHub review ID for the run;
-3. paginates GitHub's raw review bodies, restricted to the configured publisher
-   identity, looking for a deterministic hidden run marker;
+3. paginates GitHub's raw review bodies for a deterministic hidden run marker,
+   reusing only a submitted review from the configured publisher and failing
+   explicitly if another publisher submitted the same marker;
 4. reuses the matching review or creates one review against the reviewed commit
    when no marker exists; and
 5. records the run, every attempt, run-scoped normalization outcome, and GitHub
@@ -648,8 +814,10 @@ do not receive database access.
 ## Local-First Boundary
 
 Docker Compose defines the local PostgreSQL instance. A thin local driver
-starts provider reviews concurrently against credential-free containers, waits
-for all of them, then normalizes once and finalizes once.
+starts reviewer branches concurrently against credential-free containers. Each
+branch extracts its own committed native review as soon as that review ends,
+using the same stage functions as hosted runs. The driver waits for every
+branch, then groups once and finalizes once.
 
 The local driver reports provider and normalizer failures explicitly but treats
 them as recorded product outcomes when trusted finalization succeeds. It fails
@@ -674,20 +842,47 @@ Functions supplies its terminal ECS failure cause to that trusted boundary.
 Pre-start proof is either an identity-matched `TaskFailedToStart` record with
 no task/container start or exit evidence, including `AmazonECS.Unknown` when
 that is the integration error name, or a validated ECS `RunTask` `Failures`
-list. Those can be retried, at most twice. Bare `ECS.ServerException` and
+list. A proven pre-start failure is retried, at most twice, only when it is a
+placement failure (a `RESOURCE:` Failures reason) or an image-pull failure
+(`CannotPullContainerError`) whose immediate ECR `DescribeImages` probe does not
+prove the digest absent. Bare `ECS.ServerException` and
 `ECS.AmazonECSException` causes — plaintext or JSON API envelopes without task
 or Failures identity — also consume remaining outer launches and do not commit
 a `launch_failed` outcome. Oversized causes, JSON scalars, malformed object or
 array text, and a Failures or task document that fails pre-start or identity
 checks stay unreconciled. Each launch with proof is
 retained with allowlisted task metadata or failure reasons and an immediate ECR
-`DescribeImages` probe. If all three launches fail before start with proof, the
-reconciler immutably commits a `provider-attempt-manifest.v3` failure with
-`recorded_by: orchestration` and a separate `launch_evidence` reference.
+`DescribeImages` probe. The reconciler immutably commits a
+`provider-attempt-manifest.v3` failure with `recorded_by: orchestration` and a
+separate `launch_evidence` reference at the first proven non-retryable attempt
+(reason `not_retryable`, for example an image the probe reports `not_found` or
+a non-capacity `RunTask` Failures reason) or when the third launch also fails
+with proof (reason `final_attempt`).
 Started, malformed, denied, uncertain, or conflicting outcomes remain
-infrastructure failures. The provider Map waits for siblings, then prevents
-normalization when any branch is unreconciled. The Map item drops the raw ECS
+infrastructure failures. The reviewer Map waits for siblings, then prevents
+grouping when any branch is unreconciled. A caught extraction task failure is a
+separate record: the reporting path verifies its identity against the run and
+provider manifests and commits `launch-evidence` and a failed
+`extraction-attempt-manifest.v1` with `recorded_by: orchestration`, never a
+native provider outcome. The Map item drops the raw ECS
 cause after the reconciler returns; retained evidence lives in S3.
+
+The reconciler task retries only `ReconciliationTransient`, the Lambda
+function timeout `Sandbox.Timedout`, and Lambda invocation errors; reruns are
+idempotent. The handler returns `ReconciliationTransient` for a retryable S3
+failure (5xx, throttling, request timeout, a 409 `ConditionalRequestConflict`,
+DNS or timeout transport, or a connection that produced no response) and for
+work cut off by its own deadline, 5 s before the Lambda timeout, so a hung
+storage call is retried with its failure record retained. `Sandbox.Timedout`
+is only a backstop. Denials, validation failures, and every other classified
+failure are deterministic, so the branch ends unreconciled without another
+invocation. An unreconciled branch result
+carries `unreconciled_error`, the Step Functions error name only (for example
+`ReconciliationTransient`, `States.Timeout`, `InvalidReconciliationResult`, or
+`unknown_provider` when the failure has none), which reporting copies into the
+join record. Deploy the review-status image that accepts this field before the
+state machine that emits it; an older reporting image records those join
+instances as invalid.
 
 Artifact storage is the deliberate non-local dependency: development uses real
 Amazon S3 rather than a filesystem adapter or third-party S3 emulator. This
@@ -862,7 +1057,9 @@ The production target is:
 
 - one trusted repository-preparation Fargate task for each review run;
 - one standalone ECS Fargate task for each provider attempt;
-- one standalone ECS Fargate task for each normalization attempt;
+- one standalone ECS Fargate task for each extraction of a successful native
+  review;
+- one standalone ECS Fargate task for each grouping (normalization) attempt;
 - one short-lived trusted finalizer/publisher Fargate task for each review run;
   and
 - one small AWS Step Functions Standard workflow to orchestrate those branches.
@@ -896,7 +1093,8 @@ hosted 1-vCPU, 2-GiB task envelope, adjusted for Claude's current published
 | Claude reviewer | 1 | 4 GiB | 20 GiB |
 | Antigravity reviewer | 1 | 2 GiB | 20 GiB |
 | Grok reviewer | 1 | 2 GiB | 20 GiB |
-| Codex normalizer (provisional) | 0.5 | 2 GiB | 20 GiB |
+| Codex extraction, per reviewer (provisional) | 0.5 | 2 GiB | 20 GiB |
+| Codex grouping (provisional) | 0.5 | 2 GiB | 20 GiB |
 | Trusted finalizer/publisher | 0.25 | 0.5 GiB | 20 GiB |
 
 These are starting allocations, not asserted minimum requirements. Fargate's
@@ -948,6 +1146,9 @@ or cause every task to start an interactive login. Do not log credential values.
 The CDK declares one encrypted EFS file system, per-provider access points, and
 auth task definitions. `hosted-auth` starts those tasks and `cloud-stage auth`
 runs native login. Fixture tasks do not mount EFS or receive provider secrets.
+The file-system policy refuses anonymous (non-IAM) NFS clients, so every mount
+needs IAM `ClientMount`, which each task role holds only for its provider's
+access point.
 
 EFS is mounted at `/var/lib/mar/auth`, accessible to the unprivileged native
 child through a root-owned traversable parent. Native homes remain task-local:
@@ -961,8 +1162,18 @@ token refresh remotely or silently swallowed an internal error.
 
 Authentication lifecycle logs correlate provider and attempt ID with millisecond
 timestamps: task entry, approval readiness, response storage and receipt, native
-input delivery/result, credential persistence, cleanup start, and task completion.
-Task completion includes duration and success/deadline flags. Logs never include
+input delivery/result, the login process's exit (`native_exited`, with
+`exit_code` or `signal`), credential persistence, cleanup start, and task
+completion. Task completion includes duration and success/deadline flags. A
+failed task logs its `task_finished` record at ERROR with stage `auth`, status
+`auth_failed`, classification, phase, the MAR-authored message, the login
+process's `exit_code` or `signal` when known (so a crashed or killed login CLI
+is distinguishable from a rejected or expired approval), error types, and
+allowlisted AWS metadata for AWS causes; the stage outcome is `auth_failed`.
+A Claude login that exits before a code was submitted reports "Claude sign-in
+ended before a code was submitted; reconnect to retry". A request
+rejected before task entry logs ERROR `provider_auth_failed` with
+`reason=invalid_request` and no provider or attempt. Logs never include
 approval URLs, codes, tokens, handoff IDs, or raw terminal output. Compare these
 with Step Functions timestamps to separate task startup, user approval, native
 processing, and AWS completion reporting. Device-flow providers do not expose the
@@ -1017,8 +1228,9 @@ still write directly to shared credentials and never copy a snapshot back.
 Other providers retain the private-home/shared-credential login layout.
 Neither review start nor login rejects an active review. Interactive
 `hosted-auth` retains a best-effort check against another interactive auth task;
-this is not an atomic lock or a concurrency guarantee. The Codex normalizer
-follows its run's reviewers, but can overlap other runs' Codex invocations.
+this is not an atomic lock or a concurrency guarantee. Codex extraction tasks
+of one run overlap each other, that run's still-running reviewers, and other
+runs' Codex invocations on the shared credential.
 
 ### Automatic GitHub triggers
 
@@ -1037,6 +1249,40 @@ emit start/completion records and elapsed time. Lambda invocation IDs connect
 these records to runtime timeout/crash reports even if no terminal decision can
 be written. A missing completion identifies the in-flight operation, not the
 underlying service's root cause. Raw SDK messages are not logged.
+`webhook_operation_completed` and `webhook_decision` carry `detail`, the
+MAR-authored message naming the failed check or step (for example "existing
+execution input does not match this delivery" or "execution input could not be
+stored"). A rejected or ignored delivery names its check with `code`:
+`signature_missing`, `signature_prefix_missing`, `signature_not_hex`, or
+`signature_mismatch` for the HMAC check, and `pull_request_not_open` (with
+`pull_request_state`), `pull_number_invalid`, or `repository_id_invalid` for the
+event. A failure without an earlier operation names it with `operation`:
+`validate_configuration` (detail "state machine ARN is not configured" or
+"artifact bucket name is invalid") or `create_execution_input`. Once review
+settings resolve, the decision records `settings_revision`,
+`enabled_reviewers` (enabled reviewer instances), and `enabled_providers`
+(distinct enabled providers). `error_code` is the AWS error code
+only after token screening, otherwise `unavailable`. Records carry the Lambda
+request and delivery correlation (`lambda_request_id`, `delivery_id`,
+`delivery_sha256`), and so do the `service_failure` records logged with that
+context. A receiver that cannot start logs ERROR `webhook_startup_failed` with
+`reason` `aws_config_unavailable`, `installation_config_invalid`, or
+`deployment_parameter_invalid`. When stored review input cannot be reused or
+stored because storage is unavailable, denied, timed out, or cancelled, the
+reply is 503 and asks for redelivery after resolving storage access. When MAR
+rejects the input (origin mismatch, invalid stored input, payload quota, or an
+invalid deployment snapshot), the reply is 500 and points to the decision's
+`detail`. When the repository's settings enable more than 10 reviewers, no
+workflow starts: the reply is 422 with a plain-text message. When the webhook
+resolved the current settings, it asks the owner to disable or remove
+reviewers in review settings and then redeliver. When a redelivery reuses a
+stored input over the limit, which cannot change, it says the input is refused
+on every redelivery and asks the owner to fix the settings and trigger a new
+delivery (push a commit or reopen the pull request). The decision logs
+`decision` `rejected` at ERROR (only the owner can fix it) with `code` `too_many_reviewers`,
+`max_enabled_reviewers`, the `detail` naming the count and the limit, and
+`operation` `resolve_settings` (with `enabled_reviewers`) or
+`reuse_execution_input` (a previously stored input over the limit).
 Webhook operational logs are retained for 30 days. Missing reviews are investigated
 using GitHub delivery history and these logs; there is no scheduled delivery
 reconciliation service or separate delivery ledger. Expired evidence cannot be
@@ -1064,6 +1310,10 @@ created for that trigger. Neither limit nor duplicate-head exits launch Fargate.
 Status reporting waits for the preparation result before opening a check.
 Admitted failures still report explicitly;
 silence is not a successful review of the current head.
+Admission's own work ends 5 s before the Lambda deadline, so a stalled step fails
+with "admission did not finish before its deadline" (the Lambda error and the
+`admission_decision` detail, with `deadline=stage_deadline` and the stalled
+`operation`) instead of a Lambda timeout.
 Admission retries reuse their original commits, shared checkpoint and outcome. This does
 not promise that all preparation artifacts can be recreated after partial
 immutable uploads. Admitted runs finish their pinned heads after newer pushes.
@@ -1115,7 +1365,8 @@ image digests and repository, task-definition identities, task CPU/memory and
 timeouts, Lambda memory/timeouts/concurrency, and workflow timeout, reviewer
 concurrency and Fargate platform selection. The snapshot contains no credential
 values, environment dump or secret payloads. Missing or invalid configuration
-fails the new-run path explicitly; content integrity is verified when retained
+(including a reviewer concurrency below the 10-reviewer limit, which would
+break the one-wave deadline bound) fails the new-run path explicitly; content integrity is verified when retained
 and when the stored run input is consumed.
 
 This is **configured deployment provenance**, not a claim that mutable AWS
@@ -1147,13 +1398,23 @@ using its private VPC address to reach Aurora.
 The trusted preparer uses temporary outbound access to GitHub and S3, then
 terminates before any provider task begins.
 
-Each native provider review and normalization has a 30-minute hard limit,
+Each native provider review, extraction, and grouping has its own 30-minute
+hard application limit,
 enforced by the runner host in this increment. The later graceful-finalization
 feature will attempt a provider-specific finalization request at 25 minutes
 without changing that hard deadline. AWS task-stop grace is only an
 infrastructure backstop and does not implement either application behavior.
 The 25-minute request is deferred and must be proven against each provider's
 native session behavior.
+
+Preparation, including the hosted fixture's preparation, has a 12-minute
+in-process deadline, below its 900-second Step Functions task timeout. The task
+clock starts before Fargate provisioning and image pull (about 46 s cold), so
+the remaining 3 minutes cover startup and the writes after the deadline. The
+stage deadline therefore ends slow work before task cancellation does, and
+`stage_deadline_ended_work` records `deadline=stage_deadline` (or
+`task_canceled`) with the run ID and failing phase. The whole review workflow
+has the 5 h deadline described under the minimal review state machine.
 
 ## Trust and Data Boundaries
 
@@ -1198,22 +1459,29 @@ bounded content.
 The selected structure is:
 
 - provider runner container: native review only;
-- isolated normalizer execution: model-assisted conversion to the common
-  schema, with trusted host validation that preserves comment locations; and
+- isolated per-review extraction: one model conversation that selects exact
+  source passages and writes one normalized comment per finding, with trusted
+  host validation of every source range;
+- isolated grouping: model-assisted selection among existing normalized
+  comments, with deterministic host rendering that preserves the selected
+  comment and its location; and
 - trusted finalizer/publisher task: deterministic database ingestion,
   revalidation, and GitHub publication.
 
-Each completed native review is retained before normalization begins. The
-workflow waits for every selected provider to commit a terminal attempt, then
-runs one aggregate normalization and one finalization. A normalization failure
-can therefore be retried without repeating provider reviews or reconstructing
-their execution environments. A slow provider delays the combined review, but
-provider failures do not prevent successful sibling results from being
-normalized.
+Each completed native review is retained before its extraction begins.
+Extraction runs in that reviewer's branch without waiting for other reviewers,
+which removes the all-reviewers barrier before extraction but not ECS startup
+time; total runtime is not guaranteed to be shorter for every run. The workflow
+waits for every branch, then runs one grouping and one finalization. Extraction
+and grouping artifacts are immutable, so a failure can be diagnosed without
+repeating provider reviews or reconstructing their execution environments. A
+slow provider delays the combined review, but provider failures do not prevent
+successful sibling results from being extracted and grouped.
 
-This adds one aggregate execution launch and artifact handoff after the
-provider Map. That cost is accepted for one consistent normalization contract,
-narrower credential exposure, full raw history, and simpler provider runners.
+One task per source adds billed task launches and overlapping use of the shared
+Codex credential. That cost is accepted for independent per-review progress,
+narrower credential and storage permissions, full raw history, and simpler
+provider runners.
 
 ## GitHub Operational Status
 
@@ -1225,13 +1493,20 @@ with no recorded snapshot is labeled explicitly as not having reviewed the
 current head. Successful duplicate-head suppression produces no additional Check.
 
 The workflow invokes reporting after preparation, after each provider finishes,
-after normalization, and after finalization (including caught failures). Reporting
+after each extraction, after grouping, and after finalization (including caught
+failures). Reporting
 does not grant GitHub or AWS write access to native agents. Its GitHub token is
 single-repository Checks write and Pull requests write (required for reactions
 on PRs; Issues write alone does not suffice). The reporting token has no Contents
 permission. GitHub does not offer a reaction-only PR permission. Its AWS
-permissions read only the live workflow's execution history, completion metadata,
-and App private key; it cannot read native output bodies or write review artifacts.
+permissions read the live workflow's execution history, completion metadata, and
+App private key. To derive each branch's extraction status from verified
+artifacts, it also reads provider manifests, native output, and extraction
+artifacts, and it can create only an extraction `launch-evidence` object and
+failed extraction manifest for a caught extraction task failure. It cannot write
+other review artifacts. Its `s3:ListBucket` is conditioned to exactly the keys
+it reads, so it can prove an object absent without enumerating other keys. Fidelity warnings are shown as nonblocking run
+diagnostics without changing the review outcome.
 
 Only reporting invocations are serialized, using Lambda reserved concurrency one.
 Each invocation reloads canonical state and finds the Check by App identity, head,
@@ -1259,7 +1534,8 @@ with two reserved concurrency slots. It remains reachable while review connectio
 parameters are unset, but is locked until an AWS-authorized installer completes
 the GitHub App Manifest flow and configures OAuth credentials and the initial owner. The management
 Lambda can read its OAuth/deployment parameters and access its DynamoDB auth
-table. It can start and describe the four dedicated provider connection workflows,
+table, except the `review-progress` partition, which an explicit IAM deny
+excludes. It can start and describe the four dedicated provider connection workflows,
 read/delete their UI-specific handoff parameters, and write authorization responses
 for Claude and Antigravity. It reads the GitHub App private key to verify current
 installation permissions and discover repositories using a metadata-only token.
@@ -1285,14 +1561,98 @@ AWS-authorized CLI copies the PEM, OAuth client secret, and webhook secret direc
 to SSM SecureString, validates the App and installation, and updates only the two
 CloudFormation GitHub ID parameters while preserving every other parameter.
 
-The AWS-only `mar access configure` command remains a recovery path for adopting
-an existing App. `--replace` resets all access to a new owner/configuration
+The AWS-only `mar access configure` command recovers management sign-in only; it
+does not connect or adopt an App for reviews, and MAR has no adopt command
+(see [GitHub connection recovery](installation.md#github-connection-recovery)).
+`--replace` resets all access to a new owner/configuration
 generation. The current origin comes from a separate deployed
 SSM output to avoid a Function URL dependency cycle and stale secret copies.
 Additional administrators are added through username lookup and confirmation.
 All admitted users have management permissions; teams and automatic organization
 membership/departure enforcement are not implemented. See the
 [installation guide](installation.md#management-sign-in-and-access) for setup and limits.
+
+Management responses separate client outcomes from dependency failures:
+
+| Outcome | Status |
+| --- | --- |
+| Stale provider connection response | 409 |
+| Stale or no-longer-offered connection start or retry | 303 redirect to the connection page |
+| Invalid or expired authorization response, including a code pasted for a device-approval provider | 400 |
+| Access lookup for an unknown user, invalid username, or non-user account | 400 |
+| Sign-in callback where GitHub rejects the OAuth code or the account is not a user | 400 |
+| Sign-in rejected for this installation's OAuth configuration (`incorrect_client_credentials`, `redirect_uri_mismatch`, `application_suspended`) | 400 |
+| Any other GitHub 4xx during sign-in (`github_sign_in_rejected`) | 502 |
+| Any failed GitHub API call (any error status, invalid response, or transport failure), including settings repository-access checks | 502 |
+| Other dependency and readiness failures (AWS, incomplete repository list, invalid repository metadata, empty token, suspended installation, invalid App key) | 503 |
+
+The Lambda writes JSON records whose message is a stable event name.
+Dependency failures log ERROR `management_operation_failed`; client and
+security outcomes (for example CSRF mismatch, a stale response, sign-in
+required, an unknown page, or a rejected settings revision) log WARN
+`management_request_rejected`. An OAuth configuration rejection stays 400 but
+logs ERROR `management_operation_failed` with reason
+`oauth_configuration_rejected`, because every sign-in fails until an operator
+repairs it. A start that changes nothing logs INFO `connection_start_noop`
+with `provider`, `attempt_id`, and reason `attempt_stale`, `start_not_offered`,
+`start_race_lost` (a concurrent submit recorded its own attempt first), or
+`execution_already_exists`; a repeated response logs INFO
+`connection_respond_noop` with reason `response_already_submitted`. A settings
+save that the document's own validation refuses is a 400 with WARN
+`management_request_rejected` and reason `settings_invalid`,
+`too_many_reviewers` (with `max_enabled_reviewers`), or `settings_too_large`.
+The page shows the specific validation message and keeps the submitted rows;
+the log's `detail` is the fixed sentinel, because a validation message can
+quote submitted values. A roster refusal names the scope over the limit (the
+installation defaults, or the repository by name and ID), the count, and the
+limit. When that scope is not the one being saved (for example a repository
+saved before the limit existed), the page
+says to fix that scope first instead of "Check the values below". For
+`settings_too_large` the page asks the administrator to remove unused
+repository overrides to stay under the 350 KiB limit. The reviewer summary
+shows "N of 10 enabled". A branding path logs
+WARN `brand_request_rejected` (`method_not_allowed`, 405) or ERROR
+`brand_asset_unavailable` (`asset_read_failed` or `asset_marker_missing`, 500).
+
+A GitHub readiness failure (workspace, repository list, or repository access
+check) is logged at the level of its state, with `readiness_reason` set to the
+readiness check's category: INFO `management_readiness_not_ready` while GitHub
+is not yet connected (`setup_incomplete`); WARN `management_readiness_not_ready`
+when the GitHub owner must change the installation (`installation_unavailable`,
+`installation_scope_invalid`, `installation_permissions`), the repository list
+changed while being read (`repository_list_changed`), or MAR is waiting on an
+external service (`github_unavailable`, `github_rate_limited`, or
+`credentials_unreadable` because Parameter Store throttled, failed with a 5xx,
+timed out, or could not be resolved); and ERROR `management_operation_failed`
+for a broken state that needs operator action (missing, invalid, or denied App
+credentials, or a rejected or invalid GitHub request). A verified installation
+whose repository list is not usable logs WARN `management_readiness_not_ready`
+with `repositories_listed`, `repositories_total`, and `readiness_reason`
+`no_repositories` (no repository chosen), `list_incomplete` (the check ran out
+of time; reload), or `list_truncated` (more than 1,000 repositories; only the
+first 1,000 are listed). An action on a repository missing from a truncated
+list is refused with 503 and WARN reason `repository_list_truncated`, and asks
+the owner to limit the App to fewer repositories; one missing from a list that
+timed out logs ERROR `repository_list_incomplete` and asks for a retry. Until
+`mar github connect` completes, every page except the `/github/` setup pages
+returns 503 "locked" and logs INFO
+`management_setup_incomplete` (reason `config_missing`). The page shows the state's MAR-authored message followed by its
+unblocking step, for example running `mar github connect`, unsuspending or
+reinstalling the App, choosing repository access or approving pending
+permissions in the App's installation settings (with a link to them), reloading
+the page, or retrying shortly. It never shows GitHub or SDK text. Records carry `reason`,
+`response_status`, and a MAR-authored `detail` when one exists (a rejected
+settings submission logs only its reason, because validation text can quote
+submitted values), plus the available correlation (`request_id`,
+`lambda_request_id`, actor, subject, repository, provider, `action`,
+`attempt_id`) and allowlisted AWS or GitHub metadata (`error_code`,
+`service_request_id`, `http_status`, `transport`, `github_operation`,
+`github_status`, `github_request_id`, `github_error`). Normal lifecycle events log INFO, for
+example `management_access_granted`, `management_access_removed`,
+`management_access_remove_noop`, `management_sign_in_succeeded`,
+`review_settings_saved`, `connection_started`, and
+`connection_response_submitted`. Startup failures log
+`management_startup_failed`.
 
 ### Native provider connections
 
@@ -1365,8 +1725,10 @@ Use the source timestamps, not CloudWatch ingestion time:
 | Credential completion | Task `response_received` to `connection_confirmed` |
 | Cleanup | `connection_confirmed` to `task_finished`, then ECS/workflow stop |
 
-Workflow start/stop values and application `time_unix_ms` are epoch milliseconds;
-ECS times are ISO timestamps. Application `elapsed_ms` is local to the process's
+Each timing log message is one JSON object whose `event` is `AuthTaskTiming` or
+`AuthWorkflowTiming`, followed by those allowlisted fields; every value is a string and
+an absent field is `""`. Workflow start/stop values and application
+`time_unix_ms` are epoch milliseconds; ECS times are ISO timestamps. Application `elapsed_ms` is local to the process's
 handoff initialization, so use absolute timestamps to compare processes. Missing
 fields are unknown, not zero. Source timestamps can overlap and event delivery can
 be delayed, duplicated, or missing; deduplicate by task/status or execution/status
@@ -1398,18 +1760,20 @@ not a source of truth for this repository.
 ## First Implementation Milestone
 
 The repository currently delivers trusted GitHub pull-request preparation, S3
-artifact handoff, the four isolated provider adapters, one run-scoped Codex
-normalization, one trusted finalization, local Compose PostgreSQL, one GitHub
+artifact handoff, the four isolated provider adapters, per-reviewer Codex
+extraction, one run-scoped Codex grouping, one trusted finalization, local Compose PostgreSQL, one GitHub
 review, the TypeScript CDK definition of the MultiAgentReviewer stack, and a
 deterministic hosted fixture. `review-pr` prepares one exact credential-free
 snapshot, stores it immutably in a development S3 bucket, runs selected
-provider containers against independently verified copies of that input, waits
-for every provider, synthesizes one review, records the run in PostgreSQL, and
+provider containers against independently verified copies of that input,
+extracts each successful review as soon as it ends, waits for every branch,
+groups once into one host-rendered review, records the run in PostgreSQL, and
 publishes at most one GitHub review. `reviewer cloud-stage` exposes the same
-prepare, review, normalize, finalize, and auth contracts as explicit Docker
+prepare, review, extract, normalize (grouping), finalize, and auth contracts as
+explicit Docker
 entrypoints, plus `fixture-prepare` for the hosted fixture. `hosted-fixture`
 starts the credential-free fixture state machine: four parallel trusted review
-attempts, one aggregate Canonicalize/finalize, synthetic GitHub identity, and
+and deterministic extraction branches, one deterministic grouping and finalize, synthetic GitHub identity, and
 no provider secrets. `hosted-auth` logs a provider in through its native CLI
 and `hosted-start` starts the live review machine with no fixture product
 outcomes. Local `demo-native` and `review-pr` project the same credential-only
@@ -1419,7 +1783,8 @@ fixture-based `demo-native` command remains as a cheap native-only diagnostic.
 When complete, the first milestone targets the entire local product loop with
 all four providers plus hosted live authentication: a CLI-triggered real GitHub
 pull request is prepared once, reviewed independently by every provider through
-the shared review boundary, normalized once, validated, published as at most
+the shared review boundary, extracted per review, grouped once, validated,
+published as at most
 one combined GitHub review, and recorded in PostgreSQL/Aurora while all
 complete artifacts remain in S3. Compute scales to zero. Detailed delivery
 plans and completion checklists are kept as ephemeral working artifacts under

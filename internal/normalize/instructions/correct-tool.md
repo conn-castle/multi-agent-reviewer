@@ -1,4 +1,4 @@
-The finding tool has not produced a valid completed result:
+Extraction is incomplete or invalid:
 {{validation_failure}}
 
-Continue with the same native review. Run `reviewer findings list` to see accepted items and remaining text. Correct rejected submissions or remove and replace incorrect items, then run `reviewer findings finish`. Your final chat response does not save findings.
+Continue using `reviewer findings` in the same session. Accepted entries remain saved. Correct the reported problem and run `reviewer findings finish`.

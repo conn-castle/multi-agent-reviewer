@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 )
 
@@ -45,7 +46,7 @@ func (g GitHub) request(ctx context.Context, method, path string, body, result a
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("GitHub reporting request could not be encoded")
+			return failure.New("GitHub reporting request could not be encoded")
 		}
 		reader = bytes.NewReader(raw)
 	}
@@ -55,7 +56,7 @@ func (g GitHub) request(ctx context.Context, method, path string, body, result a
 	}
 	req, err := http.NewRequestWithContext(ctx, method, base+path, reader)
 	if err != nil {
-		return fmt.Errorf("GitHub reporting URL is invalid")
+		return failure.New("GitHub reporting URL is invalid")
 	}
 	req.Header.Set("Authorization", "Bearer "+g.Token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -80,7 +81,7 @@ func (g GitHub) request(ctx context.Context, method, path string, body, result a
 	}
 	if result != nil {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(result); err != nil {
-			return fmt.Errorf("GitHub reporting response is invalid")
+			return failure.New("GitHub reporting response is invalid")
 		}
 	}
 	return nil
@@ -133,7 +134,7 @@ func (g GitHub) Head(ctx context.Context, repository string, pr int) (string, er
 		return "", err
 	}
 	if !validHead(result.Head.SHA) {
-		return "", fmt.Errorf("GitHub PR head is invalid")
+		return "", failure.New("GitHub PR head is invalid")
 	}
 	return result.Head.SHA, nil
 }

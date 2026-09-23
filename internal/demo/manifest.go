@@ -21,12 +21,15 @@ type Manifest struct {
 	CheckoutDigest       string `json:"checkout_digest"`
 	Model                string `json:"model"`
 	Reasoning            string `json:"reasoning"`
+	ReviewIntensity      string `json:"review_intensity,omitempty"`
 	StartedAt            string `json:"started_at"`
 	CompletedAt          string `json:"completed_at"`
 	Elapsed              string `json:"elapsed"`
 	Termination          string `json:"termination"`
 	NativeExitCode       *int   `json:"native_exit_code,omitempty"`
 	NativeSignal         string `json:"native_signal,omitempty"`
+	FailurePhase         string `json:"failure_phase,omitempty"`
+	Failure              string `json:"failure,omitempty"`
 	CheckoutIntegrity    string `json:"checkout_integrity"`
 	ArtifactRelativePath string `json:"artifact_relative_path,omitempty"`
 	ArtifactSizeBytes    int64  `json:"artifact_size_bytes,omitempty"`

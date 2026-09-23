@@ -6,18 +6,23 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 func TestValidBucketAndPaths(t *testing.T) {
@@ -28,8 +33,8 @@ func TestValidBucketAndPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{"/abs", "a/../b", "../x", "a//b", "a/./b", "", "run-manifest.json/../x"} {
-		if err := ValidRelativePath(bad); err == nil {
-			t.Fatalf("accepted %q", bad)
+		if err := ValidRelativePath(bad); err == nil || failure.Message(err) != "artifact path is invalid" {
+			t.Fatalf("accepted %q or unauthored failure: %v", bad, err)
 		}
 	}
 	if !ValidID("abcdefghijklmnop") || ValidID("short") || ValidID("ABCDEFGHIJKLMNOP") {
@@ -49,8 +54,8 @@ func TestValidBucketAndPaths(t *testing.T) {
 	if key != "runs/abcdefghijklmnop/normalization/normalize0000001/normalized-output" {
 		t.Fatalf("key=%s", key)
 	}
-	if _, err := NormalizationPrefix("abcdefghijklmnop", "bad"); err == nil {
-		t.Fatal("invalid attempt id was accepted")
+	if _, err := NormalizationPrefix("abcdefghijklmnop", "bad"); err == nil || failure.Message(err) != "attempt identity is invalid" {
+		t.Fatalf("invalid attempt id was accepted or unauthored: %v", err)
 	}
 }
 
@@ -100,7 +105,7 @@ func TestPutImmutableCollisionIsExplicit(t *testing.T) {
 	if strings.Contains(err.Error(), "PreconditionFailed") || strings.Contains(err.Error(), "AKIA") {
 		t.Fatalf("leaked AWS detail: %v", err)
 	}
-	if strings.Contains(logs(), "failed:") {
+	if strings.Contains(logs(), "service_failure") {
 		t.Fatalf("logged normal collision: %s", logs())
 	}
 }
@@ -118,17 +123,207 @@ func TestConditionalConflictHasSecretSafeTypedError(t *testing.T) {
 	if !errors.Is(err, ErrConditionalConflict) || strings.Contains(err.Error(), "sensitive-detail") {
 		t.Fatalf("err=%v", err)
 	}
-	if strings.Contains(logs(), "failed:") {
+	// The retryable 409 keeps its service identity so callers can classify it.
+	if d, ok := ServiceDetails(err); !ok || d.Service != "S3" || d.Operation != "PutObject" || d.Code != "ConditionalRequestConflict" {
+		t.Fatalf("conflict lost its service diagnosis: %+v %v", d, ok)
+	}
+	if strings.Contains(logs(), "service_failure") {
 		t.Fatalf("logged normal conflict: %s", logs())
 	}
 }
 
+// stallingS3 blocks each read until the caller's context ends, as a hung S3
+// response does, then fails the way the configured stage would.
+type stallingS3 struct {
+	*memoryS3
+	bodyStall bool
+}
+
+func (s stallingS3) GetObject(ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if !s.bodyStall {
+		<-ctx.Done()
+		return nil, fmt.Errorf("operation error S3: GetObject: %w", ctx.Err())
+	}
+	out, err := s.memoryS3.GetObject(ctx, in, opts...)
+	if err != nil {
+		return nil, err
+	}
+	out.Body = io.NopCloser(stallingReader{ctx})
+	return out, nil
+}
+
+type stallingReader struct{ ctx context.Context }
+
+// Read reports what net/http reports for an aborted body: not the context error.
+func (r stallingReader) Read([]byte) (int, error) {
+	<-r.ctx.Done()
+	return 0, errors.New("net/http: request canceled")
+}
+
+// A read that ends at the caller's deadline is a diagnosable storage timeout,
+// never a bare context error, and still matches context.DeadlineExceeded.
+func TestReadsEndingAtDeadlineAreStorageTimeouts(t *testing.T) {
+	key := "runs/abcdefghijklmnop/run-manifest.json"
+	body := []byte("manifest")
+	size, sum := HashBytes(body)
+	for _, tc := range []struct {
+		name string
+		read func(context.Context, *S3) error
+		body bool
+		op   string
+	}{
+		{name: "exact read without response", op: "GetObject", read: func(ctx context.Context, s *S3) error {
+			_, _, err := s.GetExact(ctx, "mar-dev-bucket", key, io.Discard, MaxManifestBytes)
+			return err
+		}},
+		{name: "exact read with stalled body", body: true, op: "GetObject", read: func(ctx context.Context, s *S3) error {
+			_, _, err := s.GetExact(ctx, "mar-dev-bucket", key, io.Discard, MaxManifestBytes)
+			return err
+		}},
+		{name: "verified read with stalled body", body: true, op: "ReadObject", read: func(ctx context.Context, s *S3) error {
+			return s.GetVerified(ctx, "mar-dev-bucket", key, io.Discard, size, sum)
+		}},
+		{name: "exact read after deadline", op: "GetObject", read: func(_ context.Context, s *S3) error {
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancel()
+			_, _, err := s.GetExact(ctx, "mar-dev-bucket", key, io.Discard, MaxManifestBytes)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			store := &S3{Client: stallingS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, bodyStall: tc.body}}
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			err := tc.read(ctx, store)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("deadline is not reachable: %v", err)
+			}
+			d, ok := ServiceDetails(err)
+			if !ok || d.Service != "S3" || d.Operation != tc.op || d.Transport != "timeout" {
+				t.Fatalf("deadline lost its storage diagnosis: %+v %v %v", d, ok, err)
+			}
+			if !strings.Contains(logs(), `"transport":"timeout"`) || strings.Contains(logs(), "request canceled") {
+				t.Fatalf("timeout was not logged safely: %s", logs())
+			}
+		})
+	}
+}
+
+// captureLogs installs the production JSON logger into a buffer.
 func captureLogs(t *testing.T) func() string {
 	t.Helper()
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	return buf.String
+}
+
+func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, level string
+		status            int
+	}{
+		{name: "denied", code: "AccessDenied", status: 403, level: "ERROR"},
+		{name: "missing", code: "NoSuchKey", status: 404, level: "WARN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			err := ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/run-manifest.json", fmt.Errorf("wrapped: %w", diagnosticAPIError{code: tc.code, status: tc.status, request: "req-1"}))
+			var record map[string]any
+			if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(logs())), &record); decodeErr != nil {
+				t.Fatalf("service failure is not one JSON record: %v %q", decodeErr, logs())
+			}
+			for key, want := range map[string]any{"level": tc.level, "msg": "service_failure", "service": "S3", "operation": "GetObject", "key": "runs/abcdefghijklmnop/run-manifest.json", "error_code": tc.code, "http_status": float64(tc.status), "service_request_id": "req-1", "transport": "service"} {
+				if record[key] != want {
+					t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+				}
+			}
+			types, _ := record["cause_types"].([]any)
+			if len(types) != 2 || types[0] != "*fmt.wrapError" || types[1] != "artifacts.diagnosticAPIError" {
+				t.Fatalf("cause_types=%v", record["cause_types"])
+			}
+			if strings.Contains(logs(), "sensitive") || strings.Contains(logs(), "wrapped:") {
+				t.Fatalf("logged raw service text: %s", logs())
+			}
+			if message, ok := ServiceMessage(err); !ok || !strings.Contains(message, "code="+tc.code) {
+				t.Fatalf("returned diagnosis changed: %q", message)
+			}
+		})
+	}
+}
+
+func decodeServiceFailure(t *testing.T, logs string) map[string]any {
+	t.Helper()
+	var record map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logs)), &record); err != nil || record["msg"] != "service_failure" {
+		t.Fatalf("want one service_failure record: %v %q", err, logs)
+	}
+	return record
+}
+
+func TestStoreServiceFailureCarriesCallerCorrelation(t *testing.T) {
+	logs := captureLogs(t)
+	store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: diagnosticAPIError{code: "AccessDenied", status: 403, request: "req-1"}}}
+	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "lambda_request_id", "lambda-req-1")
+
+	if _, err := store.ExactObjectExists(ctx, "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json"); err == nil {
+		t.Fatal("denied listing reported success")
+	}
+
+	record := decodeServiceFailure(t, logs())
+	for key, want := range map[string]any{"level": "ERROR", "operation": "ListObjectsV2", "error_code": "AccessDenied", "run_id": "abcdefghijklmnop", "lambda_request_id": "lambda-req-1"} {
+		if record[key] != want {
+			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+		}
+	}
+	if _, ok := record["expected_failure"]; ok {
+		t.Fatalf("unhinted failure marked expected: %v", record)
+	}
+}
+
+func TestExpectedFailureOnlyLowersMatchingServiceFailures(t *testing.T) {
+	// A caller that retries only server-side failures passes this predicate.
+	serverSide := func(err error) bool {
+		d, ok := ServiceDetails(err)
+		return ok && d.HTTPStatus >= 500
+	}
+	for _, tc := range []struct {
+		name, code, level string
+		status            int
+		hint              slog.Level
+		match             func(error) bool
+		expected          bool
+	}{
+		{name: "retrying caller lowers throttling to warn", code: "SlowDown", status: 503, hint: slog.LevelWarn, level: "WARN", expected: true},
+		{name: "hint never raises not-found", code: "NoSuchKey", status: 404, hint: slog.LevelError, level: "WARN"},
+		{name: "matching failure is lowered", code: "InternalError", status: 500, hint: slog.LevelWarn, match: serverSide, level: "WARN", expected: true},
+		{name: "unmatched denial stays error", code: "AccessDenied", status: 403, hint: slog.LevelWarn, match: serverSide, level: "ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: diagnosticAPIError{code: tc.code, status: tc.status, request: "req-1"}}}
+			ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
+			if tc.match == nil {
+				ctx = WithExpectedFailureLevel(ctx, tc.hint)
+			} else {
+				ctx = WithExpectedFailure(ctx, tc.hint, tc.match)
+			}
+
+			if _, err := store.ExactObjectExists(ctx, "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json"); err == nil {
+				t.Fatal("failed listing reported success")
+			}
+
+			record := decodeServiceFailure(t, logs())
+			if record["level"] != tc.level || record["run_id"] != "abcdefghijklmnop" || record["error_code"] != tc.code {
+				t.Fatalf("record = %v", record)
+			}
+			if got, _ := record["expected_failure"].(bool); got != tc.expected {
+				t.Fatalf("expected_failure=%v want %v in %v", record["expected_failure"], tc.expected, record)
+			}
+		})
+	}
 }
 
 func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
@@ -138,8 +333,13 @@ func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
 	store := &S3{Client: fake}
 	var buf bytes.Buffer
 	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/diff.patch", &buf, int64(len(body)), hexSum)
-	if err == nil || !strings.Contains(err.Error(), "checksum") {
+	// The mismatch is a MAR-authored failure that callers can match, so
+	// stages report it instead of an opaque "stage failed".
+	if !errors.Is(err, ErrIntegrity) || failure.Message(err) != "S3 object runs/abcdefghijklmnop/diff.patch failed checksum or size verification" || err.Error() != failure.Message(err) {
 		t.Fatalf("corrupt err=%v", err)
+	}
+	if err := store.GetVerified(context.Background(), "mar-dev-bucket", "/invalid", &buf, 1, hexSum); failure.Message(err) != "S3 download of /invalid failed" {
+		t.Fatalf("invalid request err=%v", err)
 	}
 	err = store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/missing.patch", &buf, 1, hexSum)
 	if err == nil || !strings.Contains(err.Error(), "missing") {
@@ -228,6 +428,38 @@ func TestHeadBucketHidesAWSDetails(t *testing.T) {
 	}
 }
 
+func TestStoreSetupFailuresAreAuthored(t *testing.T) {
+	config := t.TempDir() + "/config"
+	if err := os.WriteFile(config, []byte("[profile present]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", config)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", config)
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+	t.Setenv("AWS_PROFILE", "absent")
+	_, _, missingProfile := LoadDefault(context.Background())
+	t.Setenv("AWS_PROFILE", "present")
+	_, _, missingRegion := LoadDefault(context.Background())
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{missingProfile, "AWS credentials or configuration are not available"},
+		{missingRegion, "AWS Region is not configured"},
+		{(&S3{}).HeadBucket(context.Background(), "AB"), "S3 bucket name is invalid"},
+		{(*S3)(nil).HeadBucket(context.Background(), "mar-dev-bucket"), `S3 bucket "mar-dev-bucket" is not accessible`},
+	}
+	for _, c := range cases {
+		if got := failure.Message(c.err); got != c.want {
+			t.Errorf("failure.Message(%v) = %q, want %q", c.err, got, c.want)
+		}
+	}
+	if errors.Unwrap(missingProfile) == nil {
+		t.Error("configuration failure dropped its cause")
+	}
+}
+
 func TestHashRegularFileStreamsAndRejectsSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/blob"
@@ -264,6 +496,18 @@ func TestGetVerifiedStopsAfterExpectedSize(t *testing.T) {
 	}
 	if buf.Len() > 5 {
 		t.Fatalf("wrote %d unbounded bytes", buf.Len())
+	}
+}
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestNewIDFailureIsAuthoredAndKeepsCause(t *testing.T) {
+	cause := errors.New("PRIVATE_ENTROPY_FAILURE")
+	_, err := newID(failingReader{err: cause})
+	if failure.Message(err) != "could not mint an identifier" || err.Error() != "could not mint an identifier" || !errors.Is(err, cause) {
+		t.Fatalf("err=%v", err)
 	}
 }
 

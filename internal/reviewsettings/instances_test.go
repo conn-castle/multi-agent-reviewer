@@ -12,7 +12,7 @@ func TestRepeatedReviewerInstancesRoundTripAndOverride(t *testing.T) {
 	d.Defaults.Reviewers = nil
 	d.Defaults.Instances = []Instance{}
 	for i := 0; i < 20; i++ {
-		d.Defaults.Instances = append(d.Defaults.Instances, Instance{ID: fmt.Sprintf("claude-%d", i), Label: "Opus high", Provider: "claude", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
+		d.Defaults.Instances = append(d.Defaults.Instances, Instance{ID: fmt.Sprintf("claude-%d", i), Label: "Opus high", Provider: "claude", Reviewer: Reviewer{Enabled: i < MaxEnabledReviewers, Selection: Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
 	}
 	if err := d.Validate(); err != nil {
 		t.Fatal(err)

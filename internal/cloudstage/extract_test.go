@@ -1,0 +1,345 @@
+package cloudstage
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+)
+
+const (
+	fixtureRunID = "abcdefghijklmnop"
+	fixtureNorm  = "normalattempt001"
+)
+
+// useTaskWorkRoot retargets hosted model-call directories to a test directory.
+func useTaskWorkRoot(t *testing.T) {
+	t.Helper()
+	previous := taskWorkRoot
+	taskWorkRoot = t.TempDir()
+	t.Cleanup(func() { taskWorkRoot = previous })
+}
+
+func repoSchemas() (normalize.OperationSchemas, error) {
+	return normalize.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
+}
+
+// fixtureRun commits a prepared run whose frozen settings select every given
+// provider and a synthesis model distinct from every review model.
+func fixtureRun(t *testing.T, providers ...string) (*memStore, []ProviderWork) {
+	t.Helper()
+	work := t.TempDir()
+	diff := []byte("diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n")
+	if err := os.WriteFile(filepath.Join(work, "checkout.tar.gz"), []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "diff.patch"), diff, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var selected []ProviderWork
+	d := reviewsettings.Empty()
+	for name, item := range d.Defaults.Reviewers {
+		item.Enabled = false
+		d.Defaults.Reviewers[name] = item
+	}
+	for i, provider := range providers {
+		selected = append(selected, ProviderWork{Provider: provider, ReviewerID: provider, ProviderAttemptID: provider + strings.Repeat("0", 15-len(provider)) + string(rune('1'+i))})
+		item := d.Defaults.Reviewers[provider]
+		item.Enabled = true
+		d.Defaults.Reviewers[provider] = item
+	}
+	d.Defaults.Synthesis = reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}
+	snapshot, err := d.Resolve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := PrepareRequest{RunID: fixtureRunID, PullNumber: 1, Providers: selected, Settings: &snapshot}
+	result, err := fixturePrepared(req, work, "acme", "widget", strings.Repeat("a", 40), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memStore{objects: map[string][]byte{}}
+	put(store, "runs/"+fixtureRunID+"/run-manifest.json", result.ManifestBytes)
+	put(store, "runs/"+fixtureRunID+"/checkout.tar.gz", []byte("content"))
+	put(store, "runs/"+fixtureRunID+"/diff.patch", diff)
+	return store, selected
+}
+
+func runStage(t *testing.T, stage func(context.Context, []byte, Host) (Outcome, error), store *memStore, req any) (Outcome, error) {
+	t.Helper()
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stage(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
+}
+
+func reviewBranch(t *testing.T, store *memStore, p ProviderWork, productOutcome string) {
+	t.Helper()
+	out, err := runStage(t, Review, store, ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, ProductOutcome: productOutcome, Fixture: true})
+	if err != nil || out.Status != StatusRecorded {
+		t.Fatalf("review %s: %+v %v", p.ReviewerID, out, err)
+	}
+}
+
+func extractRequest(p ProviderWork) ExtractRequest {
+	return ExtractRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: fixtureNorm, Fixture: true}
+}
+
+func extractionManifest(t *testing.T, store *memStore, key string) (manifests.ExtractionAttempt, bool) {
+	t.Helper()
+	raw, ok := store.objects["runs/"+fixtureRunID+"/"+manifests.ExtractionAttemptPath(key, fixtureNorm)]
+	if !ok {
+		return manifests.ExtractionAttempt{}, false
+	}
+	m, err := manifests.DecodeExtractionAttempt(raw)
+	if err != nil {
+		t.Fatalf("extraction manifest is invalid: %v", err)
+	}
+	return m, true
+}
+
+func normalizationManifest(t *testing.T, store *memStore) manifests.NormalizationAttempt {
+	t.Helper()
+	m, err := manifests.DecodeNormalizationAttempt(store.objects["runs/"+fixtureRunID+"/"+manifests.NormalizationAttemptPath(fixtureNorm)])
+	if err != nil {
+		t.Fatalf("normalization manifest is invalid: %v", err)
+	}
+	return m
+}
+
+func TestFixtureBranchExtractsBeforeSiblingReviewsAndGroupingPublishesOnce(t *testing.T) {
+	store, providers := fixtureRun(t, "codex", "claude")
+	codex, claude := providers[0], providers[1]
+	reviewBranch(t, store, codex, "")
+	// Codex extracts while Claude has not reviewed yet: no all-reviewer barrier.
+	out, err := runStage(t, Extract, store, extractRequest(codex))
+	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
+		t.Fatalf("extract: %+v %v", out, err)
+	}
+	m, ok := extractionManifest(t, store, "codex")
+	if !ok || m.Outcome != "success" || m.Model != "synthesis-model" || m.Reasoning != "medium" || m.ExecutionEvidence == nil {
+		t.Fatalf("extraction manifest: %+v", m)
+	}
+	native := store.objects["runs/"+fixtureRunID+"/providers/codex/review/"+codex.ProviderAttemptID+"/native-output"]
+	if string(native) != fixtureNativeReview {
+		t.Fatalf("native fixture: %q", native)
+	}
+	for key, body := range store.objects {
+		if strings.Contains(key, "/extraction/") && bytes.Equal(body, native) {
+			t.Fatalf("extraction stored a second copy of the source: %s", key)
+		}
+	}
+	reviewBranch(t, store, claude, "")
+	if out, err := runStage(t, Extract, store, extractRequest(claude)); err != nil || out.Status != StatusRecorded {
+		t.Fatalf("extract claude: %+v %v", out, err)
+	}
+	records := captureStageLogs(t)
+	out, err = runStage(t, Normalize, store, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
+	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
+		t.Fatalf("normalize: %+v %v", out, err)
+	}
+	if record := onlyRecord(t, records(), "normalization_completion"); record["level"] != "INFO" || record["committed"] != true || record["outcome"] != "success" {
+		t.Fatalf("normalization_completion=%v", record)
+	}
+	norm := normalizationManifest(t, store)
+	if norm.Outcome != "success" || norm.Model != "synthesis-model" || norm.NormalizedOutput == nil {
+		t.Fatalf("normalization manifest: %+v", norm)
+	}
+	for _, p := range norm.Input.Providers {
+		if p.Extraction == nil {
+			t.Fatalf("grouping did not link extraction for %s", p.ReviewerKey())
+		}
+	}
+	published, err := normalize.Revalidate(store.objects["runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/"+norm.NormalizedOutput.Path])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(published)
+	if published.Event != normalize.EventComment || strings.Count(string(body), "Fixture finding") != 1 || !strings.Contains(published.OverallMarkdown, "2 of 2 reviewers completed") {
+		t.Fatalf("duplicate findings were not published once: %s", body)
+	}
+	if !strings.Contains(published.OverallMarkdown, "Codex") || !strings.Contains(published.OverallMarkdown, "Also found by Claude") {
+		t.Fatalf("attribution lost a reviewer: %s", body)
+	}
+	if strings.Contains(string(body), "no other issues were found") {
+		t.Fatalf("context passage was published as a finding: %s", body)
+	}
+}
+
+func TestExtractSkipsFailedNativeWithoutWriting(t *testing.T) {
+	store, providers := fixtureRun(t, "codex", "claude")
+	reviewBranch(t, store, providers[0], "native_failed")
+	out, err := runStage(t, Extract, store, extractRequest(providers[0]))
+	if err != nil || out.Status != StatusNoop || out.Classification != string(manifests.ExtractionSkippedNativeFailure) {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if _, ok := extractionManifest(t, store, "codex"); ok {
+		t.Fatal("skipped extraction wrote a manifest")
+	}
+	// The sibling's successful review still publishes; the failed native is
+	// reported unavailable rather than silently counted as zero findings.
+	reviewBranch(t, store, providers[1], "")
+	if out, err := runStage(t, Extract, store, extractRequest(providers[1])); err != nil || out.Status != StatusRecorded {
+		t.Fatalf("extract: %+v %v", out, err)
+	}
+	out, err = runStage(t, Normalize, store, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
+	if err != nil || out.Classification != string(reviewer.Success) {
+		t.Fatalf("normalize: %+v %v", out, err)
+	}
+	norm := normalizationManifest(t, store)
+	published, err := normalize.Revalidate(store.objects["runs/"+fixtureRunID+"/normalization/"+fixtureNorm+"/"+norm.NormalizedOutput.Path])
+	if err != nil || !strings.Contains(published.OverallMarkdown, "1 of 2 reviewers completed") || !strings.Contains(published.OverallMarkdown, "unavailable") {
+		t.Fatalf("published=%+v err=%v", published, err)
+	}
+}
+
+func TestNormalizeFailsWhenSuccessfulNativeLacksExtraction(t *testing.T) {
+	store, providers := fixtureRun(t, "codex", "claude")
+	for _, p := range providers {
+		reviewBranch(t, store, p, "")
+	}
+	if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusRecorded {
+		t.Fatalf("extract: %+v %v", out, err)
+	}
+	records := captureStageLogs(t)
+	out, err := runStage(t, Normalize, store, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
+	if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
+		t.Fatalf("missing extraction did not fail the aggregate: %+v %v", out, err)
+	}
+	norm := normalizationManifest(t, store)
+	if norm.Outcome != "failed" || norm.NormalizedOutput != nil || !strings.Contains(norm.Failure, "claude") {
+		t.Fatalf("normalization manifest: %+v", norm)
+	}
+	// A committed FAILED aggregate outside the model call is an ERROR
+	// completion that names the extraction problem.
+	record := onlyRecord(t, records(), "normalization_completion")
+	for key, want := range map[string]any{"level": "ERROR", "run_id": fixtureRunID, "normalization_attempt_id": fixtureNorm, "committed": true, "outcome": "failed", "classification": norm.Classification, "phase": "extraction", "provider_count": float64(2)} {
+		if record[key] != want {
+			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+		}
+	}
+	if diagnostic, _ := record["diagnostic"].(string); !strings.Contains(diagnostic, "reviewer claude") {
+		t.Fatalf("diagnostic=%q", diagnostic)
+	}
+}
+
+func TestExtractCommitsFailedManifestForUnverifiableSource(t *testing.T) {
+	for name, corrupt := range map[string]func(*memStore, ProviderWork){
+		"replaced native source": func(store *memStore, p ProviderWork) {
+			store.objects["runs/"+fixtureRunID+"/providers/codex/review/"+p.ProviderAttemptID+"/native-output"] = []byte("replaced native review\n")
+		},
+		"missing provider completion": func(store *memStore, p ProviderWork) {
+			delete(store.objects, "runs/"+fixtureRunID+"/"+manifests.ProviderAttemptPath("codex", p.ProviderAttemptID))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, providers := fixtureRun(t, "codex")
+			reviewBranch(t, store, providers[0], "")
+			corrupt(store, providers[0])
+			out, err := runStage(t, Extract, store, extractRequest(providers[0]))
+			if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
+				t.Fatalf("outcome=%+v err=%v", out, err)
+			}
+			m, ok := extractionManifest(t, store, "codex")
+			if !ok || m.Outcome != "failed" || m.ExtractionOutput != nil || m.Failure == "" {
+				t.Fatalf("failed extraction evidence: %+v", m)
+			}
+		})
+	}
+}
+
+func TestExtractWithoutDurableStorageFailsLoudly(t *testing.T) {
+	store := &failStore{err: errors.New("PRIVATE_STORAGE_ERROR")}
+	raw, _ := json.Marshal(extractRequest(ProviderWork{Provider: "codex", ReviewerID: "codex", ProviderAttemptID: "codexattempt0001"}))
+	out, err := Extract(context.Background(), raw, Host{Store: store})
+	if err == nil || out.Status != "extract_failed" || out.Stage != "extract" || out.RunID != fixtureRunID {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if strings.Contains(string(EncodeOutcome(out)), "PRIVATE_") {
+		t.Fatalf("unsafe outcome: %s", EncodeOutcome(out))
+	}
+}
+
+func TestDecodeExtractAcceptsIdentitiesOnly(t *testing.T) {
+	valid := `{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","reviewer_id":"claude-medium","provider":"claude","provider_attempt_id":"a000000000000001","normalization_attempt_id":"n000000000000001"}`
+	req, err := DecodeExtract([]byte(valid))
+	if err != nil || req.Identity().ReviewerKey() != "claude-medium" || req.Fixture {
+		t.Fatalf("req=%+v err=%v", req, err)
+	}
+	for name, raw := range map[string]string{
+		"source body":           strings.TrimSuffix(valid, "}") + `,"body":"native review"}`,
+		"model override":        strings.TrimSuffix(valid, "}") + `,"model":"other"}`,
+		"missing normalization": strings.Replace(valid, `,"normalization_attempt_id":"n000000000000001"`, "", 1),
+		"invalid reviewer":      strings.Replace(valid, `claude-medium`, `Claude Medium`, 1),
+		"unknown provider":      strings.Replace(valid, `"provider":"claude"`, `"provider":"other"`, 1),
+		"invalid bucket":        strings.Replace(valid, `mar-dev-bucket`, `Invalid_Bucket`, 1),
+	} {
+		if _, err := DecodeExtract([]byte(raw)); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+func TestCanceledExtractionCommitsFailureAndNamesEndingDeadline(t *testing.T) {
+	store, providers := fixtureRun(t, "codex")
+	reviewBranch(t, store, providers[0], "")
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	// Orchestration stopping the task cancels the stage context (SIGTERM).
+	ctx, cancel := context.WithCancel(context.Background())
+	raw, _ := json.Marshal(extractRequest(providers[0]))
+	out, err := Extract(ctx, raw, Host{Store: cancelAfterSourceRead{store, cancel}})
+	if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if m, ok := extractionManifest(t, store, "codex"); !ok || m.Outcome != "failed" || m.Input == nil {
+		t.Fatalf("canceled extraction lost evidence: %+v", m)
+	}
+	if !strings.Contains(logs.String(), `"msg":"stage_deadline_ended_work"`) || !strings.Contains(logs.String(), `"deadline":"task_canceled"`) {
+		t.Fatalf("ending deadline was not logged: %s", logs.String())
+	}
+}
+
+// cancelAfterSourceRead cancels the stage once the native source is read,
+// as orchestration stopping the task would.
+type cancelAfterSourceRead struct {
+	*memStore
+	cancel context.CancelFunc
+}
+
+func (s cancelAfterSourceRead) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha string) error {
+	err := s.memStore.GetVerified(ctx, bucket, key, dest, size, sha)
+	if strings.HasSuffix(key, "/native-output") {
+		s.cancel()
+	}
+	return err
+}
+
+func TestStageDeadlineIsDistinguishedFromTaskCancellation(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx, cancel := withStageTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	logEndedDeadline(ctx, "extract")
+	if !strings.Contains(logs.String(), `"deadline":"stage_deadline"`) {
+		t.Fatalf("stage deadline was not identified: %s", logs.String())
+	}
+}

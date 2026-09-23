@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 type observedEvidenceStore struct {
@@ -43,7 +44,7 @@ func TestMirrorRetainsAgentLayerNormalizationArtifacts(t *testing.T) {
 		}
 	}
 	store := &retainedEvidenceStore{objects: map[string]string{}}
-	if err := MirrorEvidence(store, "bucket", "evidence", dir)(); err != nil {
+	if err := MirrorEvidence(context.Background(), store, "bucket", "evidence", dir)(); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range names {
@@ -69,7 +70,7 @@ func TestMirrorFinalVerificationDetectsSameMetadataMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &observedEvidenceStore{uploaded: make(chan struct{})}
-	finish := MirrorEvidence(store, "bucket", "runs/run/evidence", dir)
+	finish := MirrorEvidence(context.Background(), store, "bucket", "runs/run/evidence", dir)
 	select {
 	case <-store.uploaded:
 	case <-time.After(3 * time.Second):
@@ -94,7 +95,7 @@ func TestMirrorStdinUsesSizeScaledUploadDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &deadlineStore{}
-	if err := MirrorEvidence(store, "bucket", "evidence", dir)(); err != nil {
+	if err := MirrorEvidence(context.Background(), store, "bucket", "evidence", dir)(); err != nil {
 		t.Fatal(err)
 	}
 	if store.timeout < 6*time.Second || store.timeout > 8*time.Second {
@@ -140,10 +141,44 @@ func TestMirrorEvidenceRejectsUnsafeFilesAndStorageFailure(t *testing.T) {
 			if kind == "storage" {
 				store.failContains = "evidence"
 			}
-			finish := MirrorEvidence(store, "bucket", "evidence", dir)
+			finish := MirrorEvidence(context.Background(), store, "bucket", "evidence", dir)
 			if err := finish(); err == nil {
 				t.Fatal("unsafe or unretained evidence reported success")
 			}
 		})
 	}
+}
+
+// Mirror uploads outlive the caller's cancellation but keep its correlation:
+// a denied chunk upload's service_failure record names the caller's run.
+func TestMirrorEvidenceUploadFailureCarriesCallerCorrelation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "000001-stdout"), []byte("safe native output\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(logctx.With(context.Background(), "run_id", testRun, "provider", "codex"))
+	store := liveUploadStore{putFailureStore{memStore: newMemStore(), suffix: "-stdout"}, t}
+	record := serviceFailureRecord(t, func() {
+		finish := MirrorEvidence(ctx, store, testBucket, "runs/"+testRun+"/evidence", dir)
+		cancel()
+		if err := finish(); err == nil || err.Error() != "local execution evidence upload failed" {
+			t.Fatalf("denied evidence upload error = %v", err)
+		}
+	})
+	if record["level"] != "ERROR" || record["run_id"] != testRun || record["provider"] != "codex" || record["operation"] != "PutObject" {
+		t.Fatalf("service_failure = %v", record)
+	}
+}
+
+// liveUploadStore fails the test when an upload runs under a cancelled context.
+type liveUploadStore struct {
+	putFailureStore
+	t *testing.T
+}
+
+func (s liveUploadStore) PutImmutable(ctx context.Context, bucket, key string, r io.Reader, size int64, sum, contentType string) error {
+	if ctx.Err() != nil {
+		s.t.Errorf("evidence upload ran under a cancelled context: %v", ctx.Err())
+	}
+	return s.putFailureStore.PutImmutable(ctx, bucket, key, r, size, sum, contentType)
 }

@@ -1,14 +1,15 @@
 # Container stages
 
 The `cloud-stage` command runs one stage, then exits. It does not schedule the
-next stage. Run preparation once, reviews concurrently, normalization after all
-review containers finish, and finalization last. Stage artifacts are immutable
+next stage. Run preparation once; reviews concurrently, each followed by its own
+extraction as soon as it ends; grouping (`normalize`) after every review and
+extraction finishes; and finalization last. Stage artifacts are immutable
 S3 objects; containers need no shared checkout or output volume.
 
 ## Runtime requirements
 
 Build `trusted` for preparation/publication and the corresponding provider
-target for reviews; normalization currently uses the `codex` target. All targets
+target for reviews; extraction and grouping use the `codex` target. All targets
 come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
 
 The stage parent runs as root. Review/normalization children run as UID/GID
@@ -80,6 +81,7 @@ Repository identity for downstream work comes from the verified run manifest.
 | --- | --- |
 | `prepare` | `run_id`, `repository` (`owner/name`), `pull_number`, `bucket`, `normalization_attempt_id`, `providers` |
 | `review` | `run_id`, `bucket`, `provider`, `provider_attempt_id` |
+| `extract` | `run_id`, `bucket`, `provider`, `provider_attempt_id`, `normalization_attempt_id`; optional `reviewer_id` (as in the review request) |
 | `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers` |
 | `fixture-prepare` | same required fields as `prepare` |
 | `auth` | `provider`, `attempt_id`, `handoff_id`, `checkpoint_parameter`; Antigravity also sends `response_parameter` |
@@ -89,16 +91,19 @@ Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
 `native_failed`, `uncommitted`, or `launch_failed`. The last value is hosted
 workflow control for a dedicated task definition with a nonexistent digest and
 never reaches the container request. `product_outcome` is rejected unless
-`fixture` is true. Fixture normalize/finalize requests must set `fixture`.
-`skip_github` is allowed only on those fixture normalize and finalize
+`fixture` is true. Fixture extract/normalize/finalize requests must set `fixture`.
+`skip_github` is allowed only on fixture normalize and finalize
 requests, not on fixture review or `fixture-prepare`. Unknown fields remain
 rejected. Use the same run ID, bucket, and selected attempts across stages.
 Downstream requests may carry `repository` and `pull_number`, but these do not
 override verified S3 identity. Hosted native models and reasoning use the settings
 snapshot in the verified run manifest; synthesis has its own Codex selection.
 Legacy runs without a snapshot and credential-free fixtures use the documented
-low-cost development defaults. Fixture normalize canonicalizes a
-synthetic `normalized-review.v3` document instead of invoking a model.
+low-cost development defaults. The extract request carries identities only; the
+source, model, and paths come from verified S3 artifacts. `normalize` only
+groups committed extractions and never extracts. Fixture extraction and grouping
+replace only the model: they drive the real `reviewer findings` tool, extraction
+commit, grouping validation, and host renderer deterministically.
 
 Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review
 request and AWS credentials already in the shell environment. `MAR_STAGE_AUTH_DIR`
@@ -120,18 +125,36 @@ docker run --rm --read-only --security-opt no-new-privileges \
 
 Once a valid stage command starts, stdout contains one JSON outcome. `recorded`
 means the stage committed its result, not necessarily that the model succeeded;
-check `classification`. Normalization's `noop` means all selected reviews failed,
-so there is nothing to normalize. Preparation's `noop` with `duplicate_head`
+check `classification`. Extraction's `recorded` covers both a verified
+extraction and a committed failed extraction manifest; its `noop` means the
+native review failed, so there is no source to extract. A manifest that could not
+be committed exits nonzero, and the hosted workflow records the caught task
+failure as a failed extraction. Normalization's `noop` means all selected
+reviews failed, so there is nothing to group. When a successful review lacks a
+verified extraction, grouping commits a failed normalization instead of
+publishing without its findings. Preparation's `noop` with `duplicate_head`
 means another run already claimed that PR head. Preparation also writes
 `runs/<run_id>/preparation.json`; the hosted workflow reads its decision before
 launching any reviewers. Infrastructure/uncommitted-handoff failures exit nonzero.
-Invalid CLI usage also exits nonzero. Errors are written to stderr without
-native output or credentials. Preparation and native work have a 30-minute
-deadline; finalization uses its existing shorter deadline.
+Invalid CLI usage also exits nonzero. Errors are written to stderr as JSON
+records without native output or credentials. A failed stage logs one ERROR
+`stage_failure` record and reports status `<stage>_failed` (for example
+`fixture-prepare_failed`; finalization reports `finalizer_failed`), carrying the MAR-authored message and, for
+preparation, fixture preparation, and finalization, the failing phase. A stage
+that completed but could not store its own timing evidence still succeeds
+(exit 0) with `diagnostics_incomplete=true` and an ERROR
+`stage_timing_storage_failed` record; see
+[operational logs](review-evidence.md#operational-logs). Native review, extraction, and
+grouping each have a 30-minute deadline. Preparation and fixture preparation
+have a 12-minute deadline, leaving about 3 minutes of their 900-second hosted
+task timeout for Fargate provisioning, image pull, and the writes after the
+deadline, and finalization has a 2-minute deadline.
 
-Finalization verifies S3 evidence, records PostgreSQL history, and publishes at
-most one GitHub review. Retry it with the same request to reuse the publication.
-Missing completion manifests are errors, not successful empty reviews. The sole
+Finalization verifies S3 evidence, including every linked extraction and the
+fidelity warnings, records PostgreSQL history, and publishes at most one
+`COMMENT` GitHub review exactly as grouping rendered it. Retry it with the same request to reuse the publication.
+Missing completion or extraction manifests are errors, not successful empty
+reviews. The sole
 automatic repair is an externally proven pre-start task failure; it never
 creates native output or native execution evidence.
 

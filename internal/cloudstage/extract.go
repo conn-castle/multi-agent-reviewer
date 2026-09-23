@@ -1,0 +1,122 @@
+package cloudstage
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+)
+
+// Extract runs one branch's extraction task after its native review. A
+// committed failed native review is skipped without writing: its status is
+// derived from the provider manifest. Every other outcome commits an
+// extraction manifest, or exits nonzero so orchestration records the failure.
+func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
+	defer describeStage("extract", raw, &outcome, &retErr)
+	ctx = telemetry.Local(ctx, "extract", stageRunID(raw))
+	host = host.defaults()
+	phase := telemetry.Start(ctx, "decode_request")
+	req, err := DecodeExtract(raw)
+	phase(err)
+	if err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
+	id := req.Identity()
+	// Records logged under ctx (service_failure, retries) name the branch:
+	// its reviewer key, provider attempt and normalization attempt.
+	ctx = telemetry.Reviewer(ctx, req.Provider, id.ReviewerKey(), req.ProviderAttemptID)
+	ctx = logctx.With(ctx, "normalization_attempt_id", req.NormalizationAttemptID)
+	ctx, cancel := withStageTimeout(ctx, normalize.DefaultTimeout)
+	defer cancel()
+	phase = telemetry.Start(ctx, "open_store")
+	store, err := host.loadStore(ctx)
+	phase(err)
+	if err != nil {
+		return uncommittedExtract(req, reviewer.LaunchFailed, "S3 store could not be opened")
+	}
+	prefix, err := artifacts.ExtractionPrefix(req.RunID, id.ReviewerKey(), req.NormalizationAttemptID)
+	if err != nil {
+		return uncommittedExtract(req, reviewer.InvalidRequest, "invalid extraction identity")
+	}
+	phase = telemetry.Start(ctx, "initialize_durable_timing")
+	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
+	phase(err)
+	if err != nil {
+		out, failure := uncommittedExtract(req, reviewer.LaunchFailed, reviewer.FailureMessage(err))
+		out.DiagnosticsIncomplete = true
+		return out, failure
+	}
+	defer finishStageTrace(&outcome, &retErr, trace)
+	started := host.Now()
+	phase = telemetry.Start(ctx, "check_native_outcome")
+	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, []stage.ProviderAttemptIdentity{{Provider: req.Provider, AttemptID: req.ProviderAttemptID, ReviewerID: req.ReviewerID}})
+	phase(err)
+	// An unverifiable provider attempt is not a native failure: preparation
+	// below classifies it and commits a failed extraction manifest.
+	if err == nil && stage.AllProvidersFailed(loaded) {
+		slog.InfoContext(ctx, "extraction_skipped", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "status", manifests.ExtractionSkippedNativeFailure)
+		return Outcome{Status: StatusNoop, Provider: req.Provider, Classification: string(manifests.ExtractionSkippedNativeFailure)}, nil
+	}
+	phase = telemetry.Start(ctx, "prepare_extraction")
+	work, err := stage.PrepareExtraction(ctx, store, req.Bucket, id)
+	phase(err)
+	if err != nil {
+		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)
+	}
+	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "extraction", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex, Model: work.Model, Reasoning: work.Reasoning, Operation: string(normalize.OpExtract), RunID: req.RunID, ReviewerID: id.ReviewerKey(), AttemptID: req.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID})
+	if err != nil {
+		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)
+	}
+	defer cleanup()
+	phase = telemetry.Start(ctx, "extract_source")
+	result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID}, work.Source)
+	phase(runErr)
+	logEndedDeadline(ctx, "extract", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
+	return commitExtract(ctx, host, store, req, work, started, result, runErr)
+}
+
+func commitExtract(ctx context.Context, host Host, store artifacts.Store, req ExtractRequest, work stage.ExtractionWork, started time.Time, result normalize.PipelineResult, runErr error) (Outcome, error) {
+	phase := telemetry.Start(ctx, "commit_extraction")
+	committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: store, Now: host.Now, Work: work, Started: started, Result: result, RunErr: runErr})
+	var commitErr error
+	if !stage.ExtractionCommitted(committed) {
+		commitErr = committed.Err
+	}
+	phase(commitErr)
+	manifest := committed.Manifest
+	capture, gap := "not_started", ""
+	if e := manifest.ExecutionEvidence; e != nil {
+		capture, gap = "complete", e.Gap
+		if !e.Complete {
+			capture = "incomplete"
+		}
+	}
+	level := slog.LevelInfo
+	if committed.Status != manifests.ExtractionRecorded || capture == "incomplete" {
+		level = slog.LevelError
+	}
+	slog.Log(ctx, level, "extraction_completion", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerID, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID,
+		"committed", stage.ExtractionCommitted(committed), "status", committed.Status, "classification", manifest.Classification, "diagnostic", reviewer.FailureMessage(committed.Err),
+		"call_count", len(result.Log), "finding_count", len(committed.Findings), "evidence_status", capture, "evidence_gap", gap)
+	if !stage.ExtractionCommitted(committed) {
+		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: manifest.Classification}
+		if committed.Err != nil {
+			return out, committed.Err
+		}
+		return out, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "manifest", "extraction manifest could not be uploaded")
+	}
+	out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: manifest.Classification}
+	return withFailureDetail(out, committed.Err), nil
+}
+
+func uncommittedExtract(req ExtractRequest, class reviewer.Classification, message string) (Outcome, error) {
+	out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(class)}
+	return out, reviewerClass(reviewer.Codex, class, "launch", message)
+}

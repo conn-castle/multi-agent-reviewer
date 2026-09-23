@@ -2,13 +2,14 @@ package postgres
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // SecretJSONEnv is the injected Aurora secret JSON used by hosted finalizers.
@@ -33,14 +34,14 @@ const DefaultRDSCAPath = "/etc/ssl/certs/rds-ca-bundle.pem"
 func URLFromSecret(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", fmt.Errorf("database secret is not configured")
+		return "", failure.New("database secret is not configured")
 	}
 	var secret secretFields
 	if err := json.Unmarshal([]byte(raw), &secret); err != nil {
-		return "", fmt.Errorf("database secret is invalid")
+		return "", failure.New("database secret is invalid")
 	}
 	if secret.Username == "" || secret.Password == "" || secret.Host == "" || secret.DBName == "" {
-		return "", fmt.Errorf("database secret is invalid")
+		return "", failure.New("database secret is invalid")
 	}
 	port, err := secretPort(secret.Port)
 	if err != nil {
@@ -70,16 +71,16 @@ func secretPort(value any) (string, error) {
 		}
 		n, err := strconv.Atoi(port)
 		if err != nil || n < 1 || n > 65535 {
-			return "", fmt.Errorf("database secret is invalid")
+			return "", failure.New("database secret is invalid")
 		}
 		return strconv.Itoa(n), nil
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v > 65535 {
-			return "", fmt.Errorf("database secret is invalid")
+			return "", failure.New("database secret is invalid")
 		}
 		return strconv.Itoa(int(v)), nil
 	default:
-		return "", fmt.Errorf("database secret is invalid")
+		return "", failure.New("database secret is invalid")
 	}
 }
 

@@ -1,0 +1,67 @@
+The change set is a coherent hardening of two things: independent native-review inputs, and diagnostics that can actually be correlated after a failure. The join-gate count check and the telemetry/identity work look like real bugfixes. A few boundary and diagnostic issues should be fixed or explicitly accepted before merge.
+
+## Overall
+
+The join condition now requires `provider_results` to be an array whose length matches `providers` *and* whose values are all `true`. That closes a real hole: `[true, true, false]` with two providers used to pass because `$count($states.input.provider_results[$ = true])` still equaled the provider count. Join reporting is correctly fail-open (Catch keeps `$states.input`, `failed: false` on the passed path so the Check stays in progress). Secret handling is careful: SQLSTATE without server `Detail`, GitHub request IDs from an allowlist, no review bodies in operational logs.
+
+I could not run tests here (`go` is not on PATH).
+
+## Findings
+
+### 1. Antigravity slash commands are now loaded from the reviewed checkout
+
+`internal/reviewer/antigravity.go` drops `--disable-slash-commands` while keeping `--dangerously-skip-permissions` and `Dir: req.CheckoutPath`. Tests now *require* the flag to be absent.
+
+That is broader than the new decision, which is about PR descriptions and discussion, not vendor/workspace command loading. Typical agent CLIs load project slash commands from the workspace. A PR under review can add those files, and this process will execute them unattended with permission prompts skipped.
+
+Disposable containers and post-run mutation detection do not prevent the first execution of a repo-supplied command (network, credential files, unexpected tool use). If the intent is only vendor built-in `/review`, that is not what this flag controls.
+
+**Ask:** Keep slash expansion disabled, or isolate command discovery from the reviewed tree (vendor builtins only). Do not treat “native slash commands remain available” as equivalent to “load whatever the PR added.”
+
+### 2. Admission conflict retries are recorded as successful writes
+
+`step()` always completes the previous span with `nil`:
+
+```53:57:internal/cloudstage/admission.go
+	step := func(name string) {
+		phase(nil)
+		operation = name
+		phase = telemetry.Start(ctx, operation)
+	}
+```
+
+On `ErrAlreadyExists` / `ErrConditionalConflict`, `step("verify_existing_handoff")` therefore marks `write_handoff` (and the policy-result write) as success even though `PutImmutable` failed. The interesting outcome is on the *next* span, so a retry that then fails `GetVerified` looks like “write succeeded, verify failed.”
+
+Complete the write span with the actual error (or a distinct outcome) before starting verify.
+
+### 3. Join payload is not defined-safe on AWS
+
+Passed/blocked reports both send `results: "{% $states.input.provider_results %}"`. AWS Step Functions JSONata cannot encode `undefined` and raises `States.QueryEvaluationError` for a missing field. The new tests skip non-array cases for payload evaluation and use the npm engine, not the AWS evaluator.
+
+After a normal Map, `provider_results` should exist. If it does not, argument evaluation fails *before* the Lambda runs. Task Catch may still send the run to `provider_reconciliation_failed`, but you lose join evidence and the failure mode is a query error rather than an unreconciled join.
+
+Use a defined fallback, e.g. `$exists(...) ? $states.input.provider_results : []`.
+
+### 4. `internal/reviewstatus/evidence.go` is not gofmt-clean
+
+Stdlib (`time`) is imported after third-party packages. `gofmt` will rewrite this; any format check will fail.
+
+## Residual / not blocking
+
+- **Claude `/review`:** Dropping the extra `reviewInstruction` sentence is consistent with native `/review` plus the range. The range is still in the prompt (`/review {intensity} {base}...{head}`). Residual only if vendor `/review` ignores that trailing range; the contract tests now encode the new shape.
+- **“Optional access” in the decision:** The code stops MAR from *supplying* PR narrative (no `--add-dir`, no description in the prompt). It does not stop a native tool from fetching discussion itself. If “including optional access” means a hard isolation guarantee, that is not implemented here.
+- **SQLSTATE in production:** Telemetry extracts `SQLState()` via `errors.As` on the unwrap chain (`*finalize.Error` → `*postgres.dbError` → `*pgconn.PgError`). `dbError` itself does not implement `SQLState()`; tests use a fake type, not this wrap path. Worth one test through `failCause` + `databaseError`.
+- **Extraction replay suite:** Honest about not proving live model accuracy. It does lock audited fixtures and host accounting.
+
+## What looks solid
+
+- Join length check; malformed/extra/missing results blocked.
+- Join evidence classifies `true`/`false`/other without logging raw payloads; IAM `runs/*/status/` covers `status/join/`.
+- Telemetry identity (run, invocation, reviewer, attempt) copied across `With()`, with `BindRun` for reporting.
+- `safeIdentifier` on error codes; smithy messages and SQL `Detail` stay out of logs.
+- Git labels skip `-c` pairs so `git_fetch` is actually `fetch`, not `-c`.
+- Webhook `load_deployment` vs `retain_deployment` is distinguishable.
+- Grouping validation failure is written back onto the last `OpGroup` call log so native success is not stored as host success.
+- Finalize history-write wraps the typed cause instead of stringifying it away.
+
+I would not merge until (1) is decided explicitly. (2) and (4) are straightforward fixes. (3) is cheap insurance.

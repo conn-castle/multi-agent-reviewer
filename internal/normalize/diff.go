@@ -2,7 +2,6 @@ package normalize
 
 import (
 	"bytes"
-	"fmt"
 
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -120,8 +119,4 @@ func githubChangedPath(file *gitdiff.File) string {
 		return file.NewName
 	}
 	return file.OldName
-}
-
-func findingID(index int) string {
-	return fmt.Sprintf("f%d", index+1)
 }

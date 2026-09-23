@@ -1,0 +1,167 @@
+package reviewprogress
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+)
+
+// fakeAPI serves items by sort key and fails the configured operations.
+type fakeAPI struct {
+	items               map[string]string
+	getErr, writeErr    error
+	gets, transactCalls int
+}
+
+func (f *fakeAPI) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	f.gets++
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	sk := in.Key["sk"].(*types.AttributeValueMemberS).Value
+	data, ok := f.items[sk]
+	if !ok {
+		return &dynamodb.GetItemOutput{}, nil
+	}
+	return &dynamodb.GetItemOutput{Item: map[string]types.AttributeValue{"data": &types.AttributeValueMemberS{Value: data}}}, nil
+}
+
+func (f *fakeAPI) TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	f.transactCalls++
+	return nil, f.writeErr
+}
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+func admissionRequest() Request {
+	return Request{RepositoryID: 1, PullNumber: 2, RunID: "abcdefghijklmnop", Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Automatic: true, Limit: 2}
+}
+
+// DynamoDB failures return MAR-authored text (the Lambda error message and
+// Step Functions cause) with allowlisted service metadata, and log one
+// correlated service_failure record without the SDK message.
+func TestProgressServiceFailuresAreAuthoredAndSafe(t *testing.T) {
+	secret := &smithy.GenericAPIError{Code: "ProvisionedThroughputExceededException", Message: "PRIVATE_SDK_TEXT"}
+	for _, tc := range []struct {
+		name, message, operation string
+		api                      *fakeAPI
+	}{
+		{name: "read", message: "review progress could not be read", operation: "GetItem", api: &fakeAPI{getErr: secret}},
+		{name: "admit", message: "review admission could not be saved", operation: "TransactWriteItems", api: &fakeAPI{writeErr: secret}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
+			_, err := DynamoStore{API: tc.api, Table: "mar-progress"}.Admit(ctx, admissionRequest())
+			if err == nil || err.Error() != tc.message || failure.Message(err) != tc.message || !errors.Is(err, ErrStorage) || errors.Is(err, ErrBusy) {
+				t.Fatalf("err=%v", err)
+			}
+			d, ok := artifacts.ServiceDetails(err)
+			if !ok || d.Service != "DynamoDB" || d.Operation != tc.operation || d.Code != "ProvisionedThroughputExceededException" {
+				t.Fatalf("service details=%+v ok=%v", d, ok)
+			}
+			var record map[string]any
+			if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record); err != nil {
+				t.Fatalf("want one JSON record: %q", logs.String())
+			}
+			if record["msg"] != "service_failure" || record["level"] != "ERROR" || record["operation"] != tc.operation || record["key"] != "mar-progress" || record["run_id"] != "abcdefghijklmnop" {
+				t.Fatalf("record=%v", record)
+			}
+			if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
+				t.Fatalf("logged raw SDK text: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestProgressCompletionWriteFailureIsAuthored(t *testing.T) {
+	captureLogs(t)
+	admitted := Admission{RunID: "abcdefghijklmnop", Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}
+	raw, _ := json.Marshal(admitted)
+	api := &fakeAPI{items: map[string]string{"1/2/run/abcdefghijklmnop": string(raw), "1/2/state": `{"revision":1,"ordinal":1}`}, writeErr: &smithy.GenericAPIError{Code: "InternalServerError", Message: "PRIVATE_SDK_TEXT"}}
+	err := DynamoStore{API: api, Table: "mar-progress"}.Complete(context.Background(), 1, 2, admitted)
+	if err == nil || err.Error() != "review checkpoint could not be saved" || !errors.Is(err, ErrStorage) || errors.Is(err, ErrNoMatchingAdmission) {
+		t.Fatalf("err=%v", err)
+	}
+	if d, ok := artifacts.ServiceDetails(err); !ok || d.Code != "InternalServerError" {
+		t.Fatalf("service details=%+v", d)
+	}
+}
+
+func TestAdmitGivesUpAfter32Conflicts(t *testing.T) {
+	api := &fakeAPI{items: map[string]string{}, writeErr: &types.TransactionConflictException{Message: aws.String("PRIVATE_SDK_TEXT")}}
+	_, err := DynamoStore{API: api, Table: "mar-progress"}.Admit(context.Background(), admissionRequest())
+	if api.transactCalls != 32 || err == nil || err.Error() != "review admission remained busy; retry preparation" || !errors.Is(err, ErrBusy) || errors.Is(err, ErrStorage) {
+		t.Fatalf("calls=%d err=%v", api.transactCalls, err)
+	}
+}
+
+func TestCompleteGivesUpAfter32ConflictsAsBusy(t *testing.T) {
+	admitted := Admission{RunID: "abcdefghijklmnop", Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}
+	raw, _ := json.Marshal(admitted)
+	api := &fakeAPI{items: map[string]string{"1/2/run/abcdefghijklmnop": string(raw), "1/2/state": `{"revision":1,"ordinal":1}`}, writeErr: &types.TransactionConflictException{Message: aws.String("PRIVATE_SDK_TEXT")}}
+	err := DynamoStore{API: api, Table: "mar-progress"}.Complete(context.Background(), 1, 2, admitted)
+	if api.transactCalls != 32 || err == nil || err.Error() != "review checkpoint remained busy; retry finalization" || !errors.Is(err, ErrBusy) {
+		t.Fatalf("calls=%d err=%v", api.transactCalls, err)
+	}
+}
+
+// A completion is refused as ErrNoMatchingAdmission, distinct from a storage
+// failure, when its run was never admitted, was rejected, or admitted
+// different commits.
+func TestCompleteWithoutMatchingAdmission(t *testing.T) {
+	admitted := Admission{RunID: "abcdefghijklmnop", Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}
+	rejected := admitted
+	rejected.Rejection = "duplicate_head"
+	other := admitted
+	other.Head = strings.Repeat("c", 40)
+	for name, stored := range map[string]*Admission{"missing": nil, "rejected": &rejected, "different head": &other} {
+		t.Run(name, func(t *testing.T) {
+			items := map[string]string{}
+			if stored != nil {
+				raw, _ := json.Marshal(stored)
+				items["1/2/run/abcdefghijklmnop"] = string(raw)
+			}
+			api := &fakeAPI{items: items}
+			err := DynamoStore{API: api, Table: "mar-progress"}.Complete(context.Background(), 1, 2, admitted)
+			if !errors.Is(err, ErrNoMatchingAdmission) || errors.Is(err, ErrStorage) || failure.Message(err) != "review completion has no matching admission" || api.transactCalls != 0 {
+				t.Fatalf("err=%v writes=%d", err, api.transactCalls)
+			}
+		})
+	}
+}
+
+func TestAdmitRejectsInvalidStoredProgress(t *testing.T) {
+	for _, tc := range []struct{ name, data, message string }{
+		{name: "unknown outcome", data: `{"rejection":"bogus","run_id":"abcdefghijklmnop"}`, message: "stored review admission outcome is invalid"},
+		{name: "not JSON", data: `PRIVATE_NOT_JSON`, message: "review progress data is invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &fakeAPI{items: map[string]string{"1/2/run/abcdefghijklmnop": tc.data}}
+			_, err := DynamoStore{API: api, Table: "mar-progress"}.Admit(context.Background(), admissionRequest())
+			if err == nil || err.Error() != tc.message || errors.Is(err, ErrDuplicate) || errors.Is(err, ErrLimit) {
+				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+}

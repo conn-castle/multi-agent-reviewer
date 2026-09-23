@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 type response struct {
@@ -38,36 +40,49 @@ func (w *response) Write(b []byte) (int, error) {
 }
 
 // FunctionURL adapts only AWS's documented HTTP payload; callback origins never
-// come from request headers or the event domain name.
+// come from request headers or the event domain name. Every record logged with
+// the request's context, by management or a dependency, carries the Function
+// URL request_id and the Lambda lambda_request_id (logctx).
 func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
 	return func(ctx context.Context, event events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-		bad := events.LambdaFunctionURLResponse{StatusCode: 400, Body: "Invalid request", Headers: map[string]string{"Cache-Control": "no-store"}}
+		fields := []any{"request_id", event.RequestContext.RequestID}
+		if invocation, ok := lambdacontext.FromContext(ctx); ok {
+			fields = append(fields, "lambda_request_id", invocation.AwsRequestID)
+		}
+		ctx = logctx.With(ctx, fields...)
+		bad := func(reason string) (events.LambdaFunctionURLResponse, error) {
+			rejected(ctx, 400, reason)
+			return events.LambdaFunctionURLResponse{StatusCode: 400, Body: "Invalid request", Headers: map[string]string{"Cache-Control": "no-store"}}, nil
+		}
 		limit := int(requestBodyLimit(event.RawPath))
 		encodedLimit := limit
 		if event.IsBase64Encoded {
 			encodedLimit = base64.StdEncoding.EncodedLen(limit)
 		}
-		if len(event.Body) > encodedLimit || len(event.RawQueryString) > 4096 || !strings.HasPrefix(event.RawPath, "/") || strings.ContainsAny(event.RawPath, "?#\r\n") {
-			return bad, nil
+		if len(event.Body) > encodedLimit || len(event.RawQueryString) > 4096 {
+			return bad("request_too_large")
+		}
+		if !strings.HasPrefix(event.RawPath, "/") || strings.ContainsAny(event.RawPath, "?#\r\n") {
+			return bad("request_path_invalid")
 		}
 		body := []byte(event.Body)
 		if event.IsBase64Encoded {
 			var err error
 			body, err = base64.StdEncoding.DecodeString(event.Body)
 			if err != nil {
-				return bad, nil
+				return bad("request_body_invalid")
 			}
 		}
 		target := "https://management.invalid" + event.RawPath
 		if len(body) > limit {
-			return bad, nil
+			return bad("request_too_large")
 		}
 		if event.RawQueryString != "" {
 			target += "?" + event.RawQueryString
 		}
 		r, err := http.NewRequestWithContext(ctx, event.RequestContext.HTTP.Method, target, bytes.NewReader(body))
 		if err != nil {
-			return bad, nil
+			return bad("request_invalid")
 		}
 		if ip := event.RequestContext.HTTP.SourceIP; ip != "" {
 			r.RemoteAddr = ip

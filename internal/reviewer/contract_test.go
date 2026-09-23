@@ -304,15 +304,18 @@ func TestAdaptersExtractNativeBodies(t *testing.T) {
 }
 
 func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *testing.T) {
+	// Each adapter disables its CLI's runtime self-update: release policy
+	// ships only the pinned, qualified CLI.
 	tests := []struct {
-		provider      string
-		stdout        string
-		promptFlag    string
-		reasoningFlag string
+		provider           string
+		stdout             string
+		promptFlag         string
+		reasoningFlag      string
+		wantEnv, wantValue string
 	}{
-		{Claude, `{"type":"result","subtype":"success","is_error":false,"result":"native review"}`, "--print", "--effort"},
-		{Antigravity, `{"event":"result","result":{"status":"SUCCESS","response":"native review"}}`, "--print", "--effort"},
-		{Grok, `{"stopReason":"end_turn","text":"native review"}`, "--single", "--reasoning-effort"},
+		{Claude, `{"type":"result","subtype":"success","is_error":false,"result":"native review"}`, "--print", "--effort", "DISABLE_AUTOUPDATER", "1"},
+		{Antigravity, `{"event":"result","result":{"status":"SUCCESS","response":"native review"}}`, "--print", "--effort", "AGY_CLI_DISABLE_AUTO_UPDATE", "true"},
+		{Grok, `{"stopReason":"end_turn","text":"native review"}`, "--single", "--reasoning-effort", "GROK_DISABLE_AUTOUPDATER", "true"},
 	}
 	for _, test := range tests {
 		test := test
@@ -354,6 +357,9 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 			}
 			if runner.spec.Dir != req.CheckoutPath {
 				t.Fatalf("%s working directory=%q", test.provider, runner.spec.Dir)
+			}
+			if got := envValue(runner.spec, test.wantEnv); got != test.wantValue {
+				t.Fatalf("%s %s=%q, want %q", test.provider, test.wantEnv, got, test.wantValue)
 			}
 			if test.provider == Grok {
 				if got := argValue(runner.spec.Args, "--permission-mode"); got != "bypassPermissions" {
@@ -739,6 +745,32 @@ func TestClassifyProcessFailureMakesAuthAndSandboxFailuresActionable(t *testing.
 	}
 }
 
+func TestNativeReviewTextDoesNotBecomeAuthenticationFailure(t *testing.T) {
+	for _, review := range []string{
+		`{"type":"text","data":"Users cannot sign in after this change."}`,
+		`{"type":"text","data":"The design in auth.go needs another state."}`,
+		`{"type":"text","data":"The sign-in button is not accessible."}`,
+	} {
+		err := ClassifyNativeFailure(Grok, "single", ProcessResult{
+			ExitCode: 1,
+			Stdout:   []byte(review),
+			Stderr:   []byte("native process stopped unexpectedly"),
+		}, nil)
+		if got := Classify(err); got != NativeFailed {
+			t.Fatalf("review %q classified as %s: %v", review, got, err)
+		}
+	}
+	// Even a diagnostic must contain the whole phrase, not the middle of a
+	// word such as "design in".
+	err := ClassifyNativeFailure(Grok, "single", ProcessResult{
+		ExitCode: 1,
+		Stderr:   []byte("failed while checking the design in auth.go"),
+	}, nil)
+	if got := Classify(err); got != NativeFailed {
+		t.Fatalf("diagnostic classified as %s: %v", got, err)
+	}
+}
+
 func TestReviewRespectsCancellation(t *testing.T) {
 	bin := buildFakeCLI(t)
 	req, root := testRequest(t)
@@ -876,5 +908,35 @@ func TestGrokTerminalReviewSelection(t *testing.T) {
 				t.Fatalf("review = %q, error = %v", body, err)
 			}
 		})
+	}
+}
+
+// Codex runs the configured model and reasoning, ignores user configuration,
+// keeps no session and never self-updates.
+func TestCodexCommandContractIncludesSelectionsAndIsolation(t *testing.T) {
+	req, root := testRequest(t)
+	req.Model, req.Reasoning = "provider-model", "xhigh"
+	auth := filepath.Join(root, "auth")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingRunner{body: []byte("codex native review")}
+	adapter := testAdapter(t, Codex, Config{Binary: "/bin/true", AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Runner: runner})
+	if err := adapter.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if got := argValue(runner.spec.Args, "--model"); got != req.Model {
+		t.Fatalf("model=%q", got)
+	}
+	if !containsAdjacentArgs(runner.spec.Args, "-c", "model_reasoning_effort="+tomlQuoted(req.Reasoning)) {
+		t.Fatalf("reasoning selection missing: %v", runner.spec.Args)
+	}
+	for _, flag := range []string{"--ignore-user-config", "--ephemeral"} {
+		if !containsArg(runner.spec.Args, flag) {
+			t.Fatalf("missing isolation flag %s: %v", flag, runner.spec.Args)
+		}
+	}
+	if got := envValue(runner.spec, "CODEX_DISABLE_AUTO_UPDATE"); got != "1" {
+		t.Fatalf("CODEX_DISABLE_AUTO_UPDATE=%q", got)
 	}
 }

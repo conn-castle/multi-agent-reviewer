@@ -61,7 +61,6 @@ func NewProviderManifest(runID, provider, attemptID, model, reasoning, runSHA st
 }
 
 func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
-	_ = ctx
 	if req.Inspected != nil && req.Inspected.Body != nil {
 		defer zero(req.Inspected.Body)
 	}
@@ -69,7 +68,7 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 	if req.Now != nil {
 		completed = req.Now()
 	}
-	uploadCtx, cancelUpload := context.WithTimeout(context.Background(), 30*time.Second)
+	uploadCtx, cancelUpload := commitContext(ctx)
 	defer cancelUpload()
 	manifest := req.Manifest
 	// Completion fields are derived from this invocation, never inherited from
@@ -120,7 +119,7 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 	manifest.CompletedAt = completed.Format(time.RFC3339)
 	manifest.ElapsedMS = elapsedMS(req.Started, completed)
 	manifest.Classification = string(class)
-	manifest.Failure = reviewer.FailureMessage(runErr)
+	manifest.Failure = reviewer.FailureSummary(runErr)
 	manifest.Outcome = outcomeOf(class)
 	if manifest.CheckoutIntegrity == "" {
 		manifest.CheckoutIntegrity = "unknown"

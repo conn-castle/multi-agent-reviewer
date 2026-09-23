@@ -52,7 +52,8 @@ const updateSummary = () => {
   syncAntigravityVariant();
   const count = [...form.querySelectorAll("[data-reviewer-enabled]")].filter(input => input.checked).length;
   const inherited = document.getElementById("reviewers_inherit")?.checked;
-  document.getElementById("reviewer-summary").textContent = inherited ? "Using installation reviewer list" : `${count} enabled`;
+  const summary = document.getElementById("reviewer-summary");
+  summary.textContent = inherited ? "Using installation reviewer list" : `${count} of ${summary.dataset.max} enabled`;
   for (const row of form.querySelectorAll('[data-reviewer-id]')) {
     row.hidden = !!inherited;
     row.querySelector("fieldset").disabled = !!inherited;

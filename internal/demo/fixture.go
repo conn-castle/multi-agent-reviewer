@@ -1,12 +1,15 @@
 package demo
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 const (
@@ -28,51 +31,51 @@ type Fixture struct {
 func materializeFixture(runDir, fixturesRoot string) (Fixture, error) {
 	origin := filepath.Join(runDir, "source.git")
 	if err := os.MkdirAll(origin, 0o755); err != nil {
+		return Fixture{}, failure.Wrap("fixture repository directory could not be created", err)
+	}
+	if err := git(runDir, origin, "init", "-b", "main"); err != nil {
 		return Fixture{}, err
 	}
-	if err := git(origin, "init", "-b", "main"); err != nil {
+	if err := git(runDir, origin, "config", "user.name", fixtureAuthorName); err != nil {
 		return Fixture{}, err
 	}
-	if err := git(origin, "config", "user.name", fixtureAuthorName); err != nil {
-		return Fixture{}, err
-	}
-	if err := git(origin, "config", "user.email", fixtureAuthorEmail); err != nil {
+	if err := git(runDir, origin, "config", "user.email", fixtureAuthorEmail); err != nil {
 		return Fixture{}, err
 	}
 	if err := copyTree(filepath.Join(fixturesRoot, "base"), origin); err != nil {
+		return Fixture{}, failure.Wrap("fixture base files could not be copied", err)
+	}
+	if err := git(runDir, origin, "add", "-A"); err != nil {
 		return Fixture{}, err
 	}
-	if err := git(origin, "add", "-A"); err != nil {
+	if err := git(runDir, origin, "commit", "--no-gpg-sign", "-m", "fixture base"); err != nil {
 		return Fixture{}, err
 	}
-	if err := git(origin, "commit", "--no-gpg-sign", "-m", "fixture base"); err != nil {
-		return Fixture{}, err
-	}
-	base, err := gitOutput(origin, "rev-parse", "HEAD")
+	base, err := gitOutput(runDir, origin, "rev-parse", "HEAD")
 	if err != nil {
 		return Fixture{}, err
 	}
-	baseTree, err := gitOutput(origin, "rev-parse", "HEAD^{tree}")
+	baseTree, err := gitOutput(runDir, origin, "rev-parse", "HEAD^{tree}")
 	if err != nil {
 		return Fixture{}, err
 	}
-	if err := git(origin, "checkout", "-b", headBranch); err != nil {
+	if err := git(runDir, origin, "checkout", "-b", headBranch); err != nil {
 		return Fixture{}, err
 	}
 	if err := copyTree(filepath.Join(fixturesRoot, "head"), origin); err != nil {
+		return Fixture{}, failure.Wrap("fixture head files could not be copied", err)
+	}
+	if err := git(runDir, origin, "add", "-A"); err != nil {
 		return Fixture{}, err
 	}
-	if err := git(origin, "add", "-A"); err != nil {
+	if err := git(runDir, origin, "commit", "--no-gpg-sign", "-m", "fixture change"); err != nil {
 		return Fixture{}, err
 	}
-	if err := git(origin, "commit", "--no-gpg-sign", "-m", "fixture change"); err != nil {
-		return Fixture{}, err
-	}
-	head, err := gitOutput(origin, "rev-parse", "HEAD")
+	head, err := gitOutput(runDir, origin, "rev-parse", "HEAD")
 	if err != nil {
 		return Fixture{}, err
 	}
-	headTree, err := gitOutput(origin, "rev-parse", "HEAD^{tree}")
+	headTree, err := gitOutput(runDir, origin, "rev-parse", "HEAD^{tree}")
 	if err != nil {
 		return Fixture{}, err
 	}
@@ -86,26 +89,26 @@ func materializeFixture(runDir, fixturesRoot string) (Fixture, error) {
 	}, nil
 }
 
-func cloneCheckout(origin, dest string) error {
+func cloneCheckout(logDir, origin, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return failure.Wrap("checkout directory could not be created", err)
+	}
+	if err := git(logDir, "", "clone", "--no-hardlinks", "--quiet", origin, dest); err != nil {
 		return err
 	}
-	if err := git("", "clone", "--no-hardlinks", "--quiet", origin, dest); err != nil {
-		return err
-	}
-	return git(dest, "checkout", "--quiet", headBranch)
+	return git(logDir, dest, "checkout", "--quiet", headBranch)
 }
 
-func checkoutIntegrity(dir, wantHead, wantTree string) (string, error) {
-	status, err := gitOutput(dir, "status", "--porcelain", "--untracked-files=all", "--ignored")
+func checkoutIntegrity(logDir, dir, wantHead, wantTree string) (string, error) {
+	status, err := gitOutput(logDir, dir, "status", "--porcelain", "--untracked-files=all", "--ignored")
 	if err != nil {
 		return "unknown", err
 	}
-	head, err := gitOutput(dir, "rev-parse", "HEAD")
+	head, err := gitOutput(logDir, dir, "rev-parse", "HEAD")
 	if err != nil {
 		return "unknown", err
 	}
-	tree, err := gitOutput(dir, "rev-parse", "HEAD^{tree}")
+	tree, err := gitOutput(logDir, dir, "rev-parse", "HEAD^{tree}")
 	if err != nil {
 		return "unknown", err
 	}
@@ -115,12 +118,15 @@ func checkoutIntegrity(dir, wantHead, wantTree string) (string, error) {
 	return "mutated", nil
 }
 
-func git(dir string, args ...string) error {
-	_, err := gitOutput(dir, args...)
+func git(logDir, dir string, args ...string) error {
+	_, err := gitOutput(logDir, dir, args...)
 	return err
 }
 
-func gitOutput(dir string, args ...string) (string, error) {
+// gitOutput runs one fixture git command. A failure's combined output is
+// retained as a private git-*.log file in logDir; the returned MAR-authored
+// error names that file and never contains git's text.
+func gitOutput(logDir, dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -137,9 +143,34 @@ func gitOutput(dir string, args ...string) (string, error) {
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git %v: %w", args, err)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return "", failure.Wrap("git "+args[0]+" could not run", err)
+		}
+		code := exitErr.ExitCode()
+		path, logErr := retainGitOutput(logDir, out)
+		if logErr != nil {
+			return "", failure.Wrap(fmt.Sprintf("git %s failed (exit %d); its output could not be retained", args[0], code), err)
+		}
+		return "", failure.Wrap(fmt.Sprintf("git %s failed (exit %d); see %s", args[0], code, path), err)
 	}
 	return string(bytesTrimNL(out)), nil
+}
+
+func retainGitOutput(logDir string, out []byte) (string, error) {
+	file, err := os.CreateTemp(logDir, "git-*.log")
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := file.Write(out)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	return file.Name(), nil
 }
 
 func bytesTrimNL(b []byte) []byte {

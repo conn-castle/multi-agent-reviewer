@@ -16,6 +16,9 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 type key struct{}
@@ -29,6 +32,10 @@ type Trace struct {
 	runID, stage                    string
 	invocationID                    string
 	provider, reviewerID, attemptID string
+	// ctx holds the values (not the cancellation) of the context With
+	// received, for the completion event Finish records without a caller
+	// context.
+	ctx context.Context
 }
 type Event struct {
 	Version          string    `json:"version"`
@@ -51,6 +58,7 @@ type Event struct {
 	ReviewerID       string    `json:"reviewer_id,omitempty"`
 	AttemptID        string    `json:"attempt_id,omitempty"`
 	ErrorType        string    `json:"error_type,omitempty"`
+	Message          string    `json:"message,omitempty"`
 	ErrorCode        string    `json:"error_code,omitempty"`
 	DeadlineExceeded bool      `json:"deadline_exceeded,omitempty"`
 	Cancelled        bool      `json:"cancelled,omitempty"`
@@ -58,31 +66,39 @@ type Event struct {
 
 // Local starts structured log evidence before storage is available. Production
 // container logs are retained by CloudWatch; no S3 availability is assumed.
+// The returned context also carries run_id, stage and lambda_request_id as
+// logctx correlation attributes for every record logged with it.
 func Local(ctx context.Context, stage, runID string) context.Context {
 	t := &Trace{start: time.Now(), stage: stage, runID: runID}
 	if invocation, ok := lambdacontext.FromContext(ctx); ok {
 		t.invocationID = invocation.AwsRequestID
 	}
+	ctx = logctx.With(ctx, "run_id", runID, "stage", stage, "lambda_request_id", t.invocationID)
 	return context.WithValue(ctx, key{}, t)
 }
 
 // BindRun attaches the validated run once a reporting invocation resolves it.
 // Existing spans retain the same clock and receive the identity on completion.
-func BindRun(ctx context.Context, runID string) {
+// Records logged with the returned context carry run_id.
+func BindRun(ctx context.Context, runID string) context.Context {
 	if t, _ := ctx.Value(key{}).(*Trace); t != nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		t.runID = runID
 	}
+	return logctx.With(ctx, "run_id", runID)
 }
 
 // Reviewer binds the validated instance identity before any reviewer I/O.
-func Reviewer(ctx context.Context, provider, reviewerID, attemptID string) {
+// Records logged with the returned context carry provider, reviewer_id and
+// attempt_id.
+func Reviewer(ctx context.Context, provider, reviewerID, attemptID string) context.Context {
 	if t, _ := ctx.Value(key{}).(*Trace); t != nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		t.provider, t.reviewerID, t.attemptID = provider, reviewerID, attemptID
 	}
+	return logctx.With(ctx, "provider", provider, "reviewer_id", reviewerID, "attempt_id", attemptID)
 }
 
 // With creates a unique stage attempt so finalization retries cannot overwrite
@@ -90,9 +106,9 @@ func Reviewer(ctx context.Context, provider, reviewerID, attemptID string) {
 func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (context.Context, *Trace, error) {
 	id, err := artifacts.NewID()
 	if err != nil {
-		return ctx, nil, err
+		return ctx, nil, failure.Wrap("timing identity could not be created", err)
 	}
-	t := &Trace{store: store, bucket: bucket, prefix: prefix + "/" + id, start: time.Now()}
+	t := &Trace{store: store, bucket: bucket, prefix: prefix + "/" + id, start: time.Now(), ctx: context.WithoutCancel(ctx)}
 	if prior, _ := ctx.Value(key{}).(*Trace); prior != nil {
 		prior.mu.Lock()
 		t.start, t.runID, t.stage = prior.start, prior.runID, prior.stage
@@ -112,8 +128,8 @@ func Start(ctx context.Context, name string) func(error) {
 }
 
 // StartRequest accepts only caller-projected safe metadata, never raw command
-// arguments, request bodies or error text. The same identity appears on both
-// timing events; completion may add response metadata.
+// arguments, request bodies or unauthored error text. The same identity appears
+// on both timing events; completion may add response metadata.
 func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	t, _ := ctx.Value(key{}).(*Trace)
 	if t == nil {
@@ -121,7 +137,7 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	}
 	start := time.Now()
 	identity.Phase = "started"
-	t.record(identity)
+	t.record(ctx, identity)
 	return func(response Event, err error) {
 		duration := time.Since(start).Milliseconds()
 		outcome := "success"
@@ -133,6 +149,12 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 		identity.ResponseSHA256, identity.ResponseBytes = response.ResponseSHA256, response.ResponseBytes
 		if err != nil {
 			identity.ErrorType = fmt.Sprintf("%T", err)
+			// Only MAR-authored, credential-screened text is retained; an
+			// unauthored failure is identified by its type alone.
+			var authored reviewer.AuthoredFailure
+			if errors.As(err, &authored) {
+				identity.Message = reviewer.FailureMessage(err)
+			}
 			identity.DeadlineExceeded, identity.Cancelled = errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled)
 			var apiErr smithy.APIError
 			if errors.As(err, &apiErr) && safeIdentifier(apiErr.ErrorCode()) {
@@ -151,11 +173,15 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 				identity.HTTPStatus = status.HTTPStatusCode()
 			}
 		}
-		t.record(identity)
+		t.record(ctx, identity)
 	}
 }
 
-func (t *Trace) record(event Event) {
+// record logs event and retains it. Its records and upload use ctx's values
+// plus the trace's own identity, so a storage failure is correlated even
+// when ctx has none, but not ctx's cancellation: timing evidence of a stage
+// that ran out of time is still retained.
+func (t *Trace) record(ctx context.Context, event Event) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.seq++
@@ -175,25 +201,30 @@ func (t *Trace) record(event Event) {
 	}
 	body, err := json.Marshal(event)
 	if err != nil {
-		t.err = err
+		t.err = failure.Wrap("stage timing event could not be encoded", err)
 		return
 	}
 	// Keep logging even if the evidence store fails; subsequent phase boundaries
 	// must not disappear along with the first S3 write failure.
-	slog.Info("stage_timing", "event", json.RawMessage(body), "prefix", t.prefix)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = logctx.With(context.WithoutCancel(ctx), "run_id", t.runID, "stage", t.stage, "lambda_request_id", t.invocationID,
+		"provider", t.provider, "reviewer_id", t.reviewerID, "attempt_id", t.attemptID)
+	slog.InfoContext(ctx, "stage_timing", "event", json.RawMessage(body), "prefix", t.prefix)
 	if t.store == nil || t.err != nil {
 		return
 	}
 	size, sum := artifacts.HashBytes(body)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := t.store.PutImmutable(ctx, t.bucket, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), bytes.NewReader(body), size, sum, "application/json"); err != nil {
-		t.err = errors.New("stage timing evidence could not be retained")
+		t.err = failure.Wrap("stage timing evidence could not be retained", err)
 		attrs := []any{"run_id", t.runID, "stage", t.stage, "prefix", t.prefix, "sequence", t.seq, "error_type", fmt.Sprintf("%T", err)}
 		if detail, ok := artifacts.ServiceMessage(err); ok {
 			attrs = append(attrs, "service_failure", detail)
 		}
-		slog.Error("stage_timing_storage_failed", attrs...)
+		slog.ErrorContext(ctx, "stage_timing_storage_failed", attrs...)
 	}
 }
 
@@ -210,7 +241,7 @@ func safeIdentifier(s string) bool {
 }
 
 func (t *Trace) Finish() error {
-	t.record(Event{Name: "stage", Phase: "completed"})
+	t.record(t.ctx, Event{Name: "stage", Phase: "completed"})
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.err

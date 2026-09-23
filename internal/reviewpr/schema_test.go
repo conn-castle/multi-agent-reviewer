@@ -234,7 +234,8 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 			t.Fatalf("valid relative path %q: %v", path, err)
 		}
 	}
-	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v6.schema.json"))
+	normSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "normalization-attempt-manifest.v7.schema.json"))
+	extractionSchema := compileSchema(t, compiler, filepath.Join(root, "schemas", "extraction-attempt-manifest.v1.schema.json"))
 	reviewRaw, err := json.Marshal(normalize.Review{
 		OverallMarkdown: "Looks good.",
 		Event:           normalize.EventApprove,
@@ -280,19 +281,100 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 	}
 
 	native := LinkedObject{Path: "providers/codex/review/codexattempt0001/native-output", SizeBytes: 12, SHA256: strings.Repeat("c", 64)}
+	providerManifest := LinkedObject{Path: "providers/codex/review/codexattempt0001/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)}
+	runManifest := LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)}
+	_, extractVersion, err := normalize.InstructionFor(normalize.OpExtract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, groupVersion, err := normalize.InstructionFor(normalize.OpGroup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extractionSuccess := manifests.ExtractionAttempt{
+		SchemaVersion:          manifests.ExtractionAttemptSchema,
+		RunID:                  "abcdefghijklmnop",
+		Provider:               reviewer.Codex,
+		ProviderAttemptID:      "codexattempt0001",
+		NormalizationAttemptID: "aggregatenorm000",
+		Input:                  &manifests.ExtractionInput{RunManifest: runManifest, ProviderAttempt: providerManifest, Source: native},
+		Model:                  "gpt-5.6-luna",
+		Reasoning:              "low",
+		Outcome:                "success",
+		Classification:         "success",
+		StartedAt:              "2026-09-04T03:00:00Z",
+		CompletedAt:            "2026-09-04T03:01:00Z",
+		ElapsedMS:              1000,
+		Instruction:            &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: extractVersion},
+		ExtractionOutput:       &RetainedObject{Path: "extraction-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
+		CallLog:                &RetainedObject{Path: "call-log", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
+		ExecutionEvidence:      &reviewer.EvidenceReference{Path: "extraction/codex/aggregatenorm000/evidence/call-01/index.json", SizeBytes: 12, SHA256: strings.Repeat("e", 64), Complete: true},
+	}
+	extractionManifests := map[string]func(*manifests.ExtractionAttempt){
+		"success": func(*manifests.ExtractionAttempt) {},
+		"failed after input": func(m *manifests.ExtractionAttempt) {
+			m.Outcome, m.Classification, m.ExtractionOutput = "failed", "invalid_output", nil
+		},
+		"failed before input": func(m *manifests.ExtractionAttempt) {
+			*m = manifests.ExtractionAttempt{SchemaVersion: m.SchemaVersion, RunID: m.RunID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, NormalizationAttemptID: m.NormalizationAttemptID,
+				Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: m.StartedAt, CompletedAt: m.CompletedAt, ElapsedMS: m.ElapsedMS}
+		},
+	}
+	for name, mutate := range extractionManifests {
+		m := extractionSuccess
+		mutate(&m)
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manifests.DecodeExtractionAttempt(raw); err != nil {
+			t.Fatalf("runtime rejected %s extraction: %v", name, err)
+		}
+		if err := validateJSON(extractionSchema, raw); err != nil {
+			t.Fatalf("schema rejected %s extraction: %v", name, err)
+		}
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"success without output":   func(m map[string]any) { delete(m, "extraction_output") },
+		"success without evidence": func(m map[string]any) { delete(m, "execution_evidence") },
+		"failed with output":       func(m map[string]any) { m["outcome"], m["classification"] = "failed", "invalid_output" },
+		"copied native source":     func(m map[string]any) { m["native_output"] = map[string]any{"path": "native-output"} },
+	} {
+		raw, err := json.Marshal(extractionSuccess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatal(err)
+		}
+		mutate(obj)
+		bad, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manifests.DecodeExtractionAttempt(bad); err == nil {
+			t.Fatalf("runtime accepted %s extraction", name)
+		}
+		if err := validateJSON(extractionSchema, bad); err == nil {
+			t.Fatalf("schema accepted %s extraction", name)
+		}
+	}
+
+	extraction := LinkedObject{Path: "extraction/codex/aggregatenorm000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("6", 64)}
 	normSuccess, err := stage.EncodeNormalization(NormalizationManifest{
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
 		NormalizationAttemptID: "aggregatenorm000",
 		Input: &NormalizationInput{
-			RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)},
+			RunManifest: runManifest,
 			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 0, SHA256: strings.Repeat("d", 64)},
-			ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 			Providers: []manifests.NormalizationProviderInput{{
 				Provider:          reviewer.Codex,
 				ProviderAttemptID: "codexattempt0001",
-				AttemptManifest:   LinkedObject{Path: "providers/codex/review/codexattempt0001/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
+				AttemptManifest:   providerManifest,
 				NativeOutput:      &native,
+				Extraction:        &extraction,
 			}},
 		},
 		Model:                "gpt-5.6-luna",
@@ -303,111 +385,82 @@ func TestManifestsMatchLanguageNeutralSchemas(t *testing.T) {
 		CompletedAt:          "2026-09-04T03:01:00Z",
 		ElapsedMS:            1000,
 		RawModelOutputSHA256: strings.Repeat("e", 64),
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: normalize.InstructionVersion},
+		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: groupVersion},
 		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: normalize.SchemaVersion},
-		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 		NormalizedOutput:     &RetainedObject{Path: "normalized-output", SizeBytes: 12, SHA256: strings.Repeat("f", 64)},
-		DraftOutput:          &RetainedObject{Path: "draft-output", SizeBytes: 12, SHA256: strings.Repeat("a", 64)},
 		CallLog:              &RetainedObject{Path: "call-log", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
+		Warnings:             &RetainedObject{Path: "warnings", SizeBytes: 12, SHA256: strings.Repeat("5", 64)},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := manifests.DecodeNormalizationAttempt(normSuccess); err != nil {
+		t.Fatalf("runtime rejected success normalization: %v", err)
 	}
 	if err := validateJSON(normSchema, normSuccess); err != nil {
 		t.Fatalf("success normalization: %v", err)
 	}
-	var successWithoutInstruction map[string]any
-	if err := json.Unmarshal(normSuccess, &successWithoutInstruction); err != nil {
-		t.Fatal(err)
-	}
-	delete(successWithoutInstruction, "instruction")
-	missingInstruction, err := json.Marshal(successWithoutInstruction)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateJSON(normSchema, missingInstruction); err == nil {
-		t.Fatal("success normalization omitted instruction identity")
-	}
-	var failedNormWithOutput map[string]any
-	if err := json.Unmarshal(normSuccess, &failedNormWithOutput); err != nil {
-		t.Fatal(err)
-	}
-	failedNormWithOutput["outcome"] = "failed"
-	failedNormWithOutput["classification"] = "invalid_output"
-	invalidNorm, err := json.Marshal(failedNormWithOutput)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateJSON(normSchema, invalidNorm); err == nil {
-		t.Fatal("failed normalization retained normalized output")
+	for name, mutate := range map[string]func(map[string]any){
+		"missing instruction": func(m map[string]any) { delete(m, "instruction") },
+		"missing warnings":    func(m map[string]any) { delete(m, "warnings") },
+		"failed with output":  func(m map[string]any) { m["outcome"], m["classification"] = "failed", "invalid_output" },
+		"composed model input": func(m map[string]any) {
+			m["model_input"] = map[string]any{"path": "model-input", "size_bytes": 12, "sha256": strings.Repeat("7", 64)}
+		},
+		"successful native without extraction": func(m map[string]any) {
+			delete(m["input"].(map[string]any)["providers"].([]any)[0].(map[string]any), "extraction")
+		},
+	} {
+		var obj map[string]any
+		if err := json.Unmarshal(normSuccess, &obj); err != nil {
+			t.Fatal(err)
+		}
+		mutate(obj)
+		bad, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manifests.DecodeNormalizationAttempt(bad); err == nil {
+			t.Fatalf("runtime accepted normalization with %s", name)
+		}
+		if err := validateJSON(normSchema, bad); err == nil {
+			t.Fatalf("schema accepted normalization with %s", name)
+		}
 	}
 
-	failedInvalidJSON, err := stage.EncodeNormalization(NormalizationManifest{
+	// A failed extraction blocks grouping before any model call: the
+	// committed failure keeps its input linkage but has no call log.
+	blocked, err := stage.EncodeNormalization(NormalizationManifest{
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  "abcdefghijklmnop",
 		NormalizationAttemptID: "aggregatenorm000",
 		Input: &NormalizationInput{
-			RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: 12, SHA256: strings.Repeat("a", 64)},
+			RunManifest: runManifest,
 			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 12, SHA256: strings.Repeat("d", 64)},
-			ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
 			Providers: []manifests.NormalizationProviderInput{{
-				Provider:          reviewer.Grok,
-				ProviderAttemptID: "grokattempt00000",
-				AttemptManifest:   LinkedObject{Path: "providers/grok/review/grokattempt00000/manifest.json", SizeBytes: 12, SHA256: strings.Repeat("b", 64)},
+				Provider:          reviewer.Codex,
+				ProviderAttemptID: "codexattempt0001",
+				AttemptManifest:   providerManifest,
+				NativeOutput:      &native,
 			}},
 		},
-		Model:                "gpt-5.6-luna",
-		Reasoning:            "low",
-		Outcome:              "failed",
-		Classification:       "invalid_output",
-		StartedAt:            "2026-09-04T03:00:00Z",
-		CompletedAt:          "2026-09-04T03:01:00Z",
-		ElapsedMS:            1000,
-		RawModelOutputSHA256: strings.Repeat("e", 64),
-		Instruction:          &VersionedObject{Path: "instruction", SizeBytes: 12, SHA256: strings.Repeat("9", 64), Version: normalize.InstructionVersion},
-		OutputSchema:         &VersionedObject{Path: "output-schema", SizeBytes: 12, SHA256: strings.Repeat("8", 64), Version: normalize.SchemaVersion},
-		ModelInput:           &RetainedObject{Path: "model-input", SizeBytes: 12, SHA256: strings.Repeat("7", 64)},
+		Model:          "gpt-5.6-luna",
+		Reasoning:      "low",
+		Outcome:        "failed",
+		Classification: "invalid_output",
+		Failure:        "reviewer codex extraction failed (invalid_output)",
+		StartedAt:      "2026-09-04T03:00:00Z",
+		CompletedAt:    "2026-09-04T03:01:00Z",
+		ElapsedMS:      1000,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateJSON(normSchema, failedInvalidJSON); err != nil {
-		t.Fatalf("failed invalid JSON normalization: %v", err)
+	if _, err := manifests.DecodeNormalizationAttempt(blocked); err != nil {
+		t.Fatalf("runtime rejected extraction-blocked normalization: %v", err)
 	}
-
-	var invalidDiscardedOnInvalidOutput map[string]any
-	if err := json.Unmarshal(failedInvalidJSON, &invalidDiscardedOnInvalidOutput); err != nil {
-		t.Fatal(err)
-	}
-	invalidDiscardedOnInvalidOutput["discarded_normalized_output"] = map[string]any{
-		"sha256": strings.Repeat("2", 64),
-		"reason": "credential_detected",
-	}
-	badDiscardedRaw, err := json.Marshal(invalidDiscardedOnInvalidOutput)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateJSON(normSchema, badDiscardedRaw); err == nil {
-		t.Fatal("noncredential failure allowed discarded_normalized_output")
-	}
-
-	failureBeforeInput, err := stage.EncodeNormalization(NormalizationManifest{
-		SchemaVersion:          normalizationManifestSchema,
-		RunID:                  "abcdefghijklmnop",
-		NormalizationAttemptID: "aggregatenorm000",
-		Model:                  "gpt-5.6-luna",
-		Reasoning:              "low",
-		Outcome:                "failed",
-		Classification:         "artifact_transfer_failed",
-		StartedAt:              "2026-09-04T03:00:00Z",
-		CompletedAt:            "2026-09-04T03:01:00Z",
-		ElapsedMS:              1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateJSON(normSchema, failureBeforeInput); err != nil {
-		t.Fatalf("failure before input identity: %v", err)
+	if err := validateJSON(normSchema, blocked); err != nil {
+		t.Fatalf("extraction-blocked normalization: %v", err)
 	}
 }
 

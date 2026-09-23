@@ -11,7 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 func TestClaudeNativeTokenCapture(t *testing.T) {
@@ -21,13 +25,13 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 	for _, test := range []struct {
 		name, output, exit string
 		saveErr            bool
-		wantErr            bool
+		wantClass          reviewer.Classification
 	}{
-		{"success-stays-interactive", success, "sleep 30", false, false},
-		{"no-token", "no token", "0", false, true},
-		{"native-failure", token, "1", false, true},
-		{"store-failure", success, "sleep 30", true, true},
-		{"rejected-stays-interactive", "OAuth error: Invalid code. Please make sure the full code was copied", "sleep 30", false, true},
+		{"success-stays-interactive", success, "sleep 30", false, reviewer.Success},
+		{"no-token", "no token", "0", false, reviewer.InvalidOutput},
+		{"native-failure", token, "1", false, reviewer.AuthenticationRequired},
+		{"store-failure", success, "sleep 30", true, reviewer.ArtifactTransfer},
+		{"rejected-stays-interactive", "OAuth error: Invalid code. Please make sure the full code was copied", "sleep 30", false, reviewer.AuthenticationRequired},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -54,10 +58,10 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 			done := make(chan error, 1)
 			saved := ""
 			go func() {
-				done <- runClaudeAuth(ctx, path, []string{"PATH=/usr/bin:/bin"}, root, nil, h, func(_ context.Context, value string) error {
+				done <- runClaudeAuth(ctx, path, []string{"PATH=/usr/bin:/bin"}, root, nil, h, func(ctx context.Context, value string) error {
 					saved = value
 					if test.saveErr {
-						return errors.New("storage unavailable")
+						return storeClaudeToken(ctx, &authSSM{putErr: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "synthetic SDK text"}}, h, value)
 					}
 					return nil
 				})
@@ -88,8 +92,14 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 			if errors.Is(err, context.DeadlineExceeded) {
 				t.Fatal("native result was ignored until timeout")
 			}
-			if (err != nil) != test.wantErr {
-				t.Fatalf("error=%v", err)
+			// Each distinct failure keeps its own stable classification.
+			if got := reviewer.Classify(err); got != test.wantClass {
+				t.Fatalf("classification=%s want %s: %v", got, test.wantClass, err)
+			}
+			if test.saveErr {
+				if detail, ok := artifacts.ServiceDetails(err); !ok || detail.Code != "ThrottlingException" || strings.Contains(err.Error(), "synthetic SDK text") {
+					t.Fatalf("store failure lost its service code or leaked SDK text: %v", err)
+				}
 			}
 			if err == nil && saved != token {
 				t.Fatal("wrong token stored")

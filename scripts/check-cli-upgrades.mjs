@@ -1,4 +1,7 @@
 // Read-only freshness gate. Dockerfile remains the source of pinned versions.
+// Every result is one JSON line on stderr. msg is a stable event name, reason
+// separates current, stale, lookup and metadata problems, and GitHub Actions
+// identifiers correlate each line with its run, commit and PR.
 import {readFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 
@@ -12,22 +15,36 @@ export const sources = {
   gh: 'https://api.github.com/repos/cli/cli/releases/latest',
 };
 
-function version(value) {
-  if (typeof value !== 'string' || !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(value)) throw Error('Invalid upstream or pinned version');
-  return value;
+// Gate errors carry MAR-authored text and allowlisted metadata only; upstream
+// bodies and Node network messages never reach the log.
+function gateError(message, fields) {
+  return Object.assign(Error(message), fields);
+}
+
+function failureFields(error) {
+  return {
+    reason: error.reason ?? 'unexpected_error', detail: error.message,
+    http_status: error.http_status, host: error.host, code: error.code,
+    error_type: error.reason ? undefined : error.name,
+  };
+}
+
+function isVersion(value) {
+  return typeof value === 'string' && /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(value);
 }
 
 export function pinnedVersions(dockerfile) {
   const pins = {};
+  const pin = (name, matches) => {
+    if (matches.length !== 1) throw gateError(`Expected one ${name} pin in Dockerfile`, {reason:'invalid_pin'});
+    if (!isVersion(matches[0][1])) throw gateError(`Invalid pinned ${name} version`, {reason:'invalid_pin'});
+    pins[name] = matches[0][1];
+  };
   for (const name of ['codex','claude','antigravity','grok']) {
-    const matches = [...dockerfile.matchAll(new RegExp(`^ENV MAR_NATIVE_VERSION=${name}-(\\S+)$`, 'gm'))];
-    if (matches.length !== 1) throw Error(`Expected one ${name} pin in Dockerfile`);
-    pins[name] = version(matches[0][1]);
+    pin(name, [...dockerfile.matchAll(new RegExp(`^ENV MAR_NATIVE_VERSION=${name}-(\\S+)$`, 'gm'))]);
   }
   for (const [name, repo] of [['al','conn-castle/agent-layer'],['gh','cli/cli']]) {
-    const matches = [...dockerfile.matchAll(new RegExp(`https://github.com/${repo}/releases/download/v([^/]+)/`, 'g'))];
-    if (matches.length !== 1) throw Error(`Expected one ${name} download pin in Dockerfile`);
-    pins[name] = version(matches[0][1]);
+    pin(name, [...dockerfile.matchAll(new RegExp(`https://github.com/${repo}/releases/download/v([^/]+)/`, 'g'))]);
   }
   // Check the installed artifact matches the reported native version, too.
   const artifacts = {
@@ -37,35 +54,43 @@ export function pinnedVersions(dockerfile) {
     grok: `https://x.ai/cli/grok-${pins.grok}-linux-x86_64`,
   };
   for (const [name,url] of Object.entries(artifacts)) {
-    if (!dockerfile.split(/\s+/).includes(url)) throw Error(`${name} download does not match its reported version`);
+    if (!dockerfile.split(/\s+/).includes(url)) throw gateError(`${name} download does not match its reported version`, {reason:'pin_mismatch'});
   }
   return pins;
 }
 
 export function latestVersion(name, text) {
-  if (name === 'codex') return version(JSON.parse(text).version);
-  if (name === 'al' || name === 'gh') {
-    const release = JSON.parse(text);
-    if (release.draft || release.prerelease) throw Error('Expected a published non-prerelease');
-    return version(release.tag_name?.replace(/^v/, ''));
+  const invalid = message => gateError(message ?? `Invalid ${name} release metadata`, {reason:'invalid_metadata'});
+  let latest;
+  if (name === 'claude' || name === 'grok') {
+    latest = text.trim();
+  } else {
+    let data;
+    try { data = JSON.parse(text); } catch { throw invalid(); }
+    if (data === null || typeof data !== 'object') throw invalid();
+    if (name === 'codex') latest = data.version;
+    if (name === 'al' || name === 'gh') {
+      if (data.draft || data.prerelease) throw invalid(`Expected a published non-prerelease ${name} release`);
+      latest = typeof data.tag_name === 'string' ? data.tag_name.replace(/^v/, '') : undefined;
+    }
+    if (name === 'antigravity') {
+      const match = /^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-cli\/([^/]+)\/linux-x64\/cli_linux_x64\.tar\.gz$/.exec(typeof data.url === 'string' ? data.url : '');
+      if (!match || !isVersion(data.version) || !match[1].startsWith(data.version + '-')) throw invalid('Invalid Antigravity release manifest');
+      latest = match[1]; // Include build ID: same semantic version may be rebuilt.
+    }
   }
-  if (name === 'antigravity') {
-    const manifest = JSON.parse(text);
-    const match = /^https:\/\/storage.googleapis.com\/antigravity-public\/antigravity-cli\/([^/]+)\/linux-x64\/cli_linux_x64.tar.gz$/.exec(manifest.url);
-    if (!match || !match[1].startsWith(version(manifest.version) + '-')) throw Error('Invalid Antigravity release manifest');
-    return version(match[1]); // Include build ID: same semantic version may be rebuilt.
-  }
-  return version(text.trim());
+  if (!isVersion(latest)) throw invalid();
+  return latest;
 }
 
 export async function checkFreshness(dockerfile, read) {
   const pins = pinnedVersions(dockerfile);
-  return Promise.all(Object.entries(sources).map(async ([name,url]) => {
+  return Promise.all(Object.entries(sources).map(async ([cli,url]) => {
     try {
-      const latest = latestVersion(name, await read(url));
-      return {name, pinned:pins[name], latest, ok:pins[name] === latest};
+      const latest = latestVersion(cli, await read(url));
+      return {cli, pinned:pins[cli], latest, reason:pins[cli] === latest ? 'current' : 'stale'};
     } catch (error) {
-      return {name, pinned:pins[name], ok:false, error:error.message};
+      return {cli, pinned:pins[cli], ...failureFields(error)};
     }
   }));
 }
@@ -74,46 +99,97 @@ export function hasBypass(pr) {
   return Array.isArray(pr.labels) && pr.labels.some(label => label.name === bypassLabel);
 }
 
+// Returns the PR and commit that supply an applied human waiver, or null.
 export async function approvedBypass(event, env, json) {
   const repo = env.GITHUB_REPOSITORY;
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '')) throw Error('Missing repository identity');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '')) throw gateError('Missing repository identity', {reason:'invalid_event'});
   const api = `https://api.github.com/repos/${repo}`;
   if (env.GITHUB_EVENT_NAME === 'pull_request') {
-    if (!Number.isSafeInteger(event.number)) throw Error('Missing PR number');
+    if (!Number.isSafeInteger(event.number)) throw gateError('Missing PR number', {reason:'invalid_event'});
     const pr = await json(`${api}/pulls/${event.number}`);
-    if (pr.head.sha !== event.pull_request.head.sha) throw Error('PR changed during this check; rerun on the current head');
-    return hasBypass(pr);
+    if (typeof pr?.head?.sha !== 'string') throw gateError('Invalid PR response', {reason:'invalid_metadata', host:'api.github.com'});
+    if (pr.head.sha !== event.pull_request?.head?.sha) throw gateError('PR changed during this check; rerun on the current head', {reason:'pr_head_changed'});
+    return hasBypass(pr) ? {pr:event.number, sha:pr.head.sha} : null;
   }
-  if (env.GITHUB_EVENT_NAME !== 'push' || !env.GITHUB_REF?.startsWith('refs/tags/v')) throw Error('Unsupported gate event');
+  if (env.GITHUB_EVENT_NAME === 'push' && env.GITHUB_REF?.startsWith('refs/heads/')) return null;
+  if (env.GITHUB_EVENT_NAME !== 'push' || !env.GITHUB_REF?.startsWith('refs/tags/v')) throw gateError('Unsupported gate event', {reason:'unsupported_event'});
   // A tag cannot inherit an exception from an unrelated or unmerged PR.
   for (let page=1; ; page++) {
     const pulls = await json(`${api}/commits/${env.GITHUB_SHA}/pulls?per_page=100&page=${page}`);
-    if (!Array.isArray(pulls)) throw Error('Invalid associated PR response');
+    if (!Array.isArray(pulls)) throw gateError('Invalid associated PR response', {reason:'invalid_metadata', host:'api.github.com'});
     for (const pr of pulls) {
-      if (pr.merged_at && pr.merge_commit_sha === env.GITHUB_SHA && pr.base.repo.full_name === repo && hasBypass(pr)) return true;
+      if (pr?.merged_at && pr.merge_commit_sha === env.GITHUB_SHA && pr.base?.repo?.full_name === repo && hasBypass(pr)) return {pr:pr.number, sha:env.GITHUB_SHA};
     }
-    if (pulls.length < 100) return false;
+    if (pulls.length < 100) return null;
   }
 }
 
-async function main() {
-  const read = async url => {
+// GH_TOKEN is sent only to api.github.com; each request has a 30 s budget.
+function makeRead(env, fetchImpl) {
+  return async url => {
+    const host = new URL(url).hostname;
     const headers = {'Accept':'application/json'};
-    if (new URL(url).hostname === 'api.github.com' && process.env.GH_TOKEN) headers.Authorization = `Bearer ${process.env.GH_TOKEN}`;
-    const response = await fetch(url, {headers, signal:AbortSignal.timeout(30_000)});
-    if (!response.ok) throw Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
-    return response.text();
+    if (host === 'api.github.com' && env.GH_TOKEN) headers.Authorization = `Bearer ${env.GH_TOKEN}`;
+    const lookupFailed = error => gateError(`Lookup failed for ${host}`, {
+      reason: error?.name === 'TimeoutError' ? 'lookup_timeout' : 'lookup_network', host,
+      code: typeof error?.cause?.code === 'string' && /^[A-Z0-9_]+$/.test(error.cause.code) ? error.cause.code : undefined,
+    });
+    let response;
+    try { response = await fetchImpl(url, {headers, signal:AbortSignal.timeout(30_000)}); } catch (error) { throw lookupFailed(error); }
+    if (!response.ok) throw gateError(`HTTP ${response.status} from ${host}`, {reason:'lookup_http', http_status:response.status, host});
+    try { return await response.text(); } catch (error) { throw lookupFailed(error); }
   };
-  if (process.env.GITHUB_EVENT_PATH) {
-    const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
-    if (await approvedBypass(event, process.env, async url => JSON.parse(await read(url)))) {
-      console.log(`CLI freshness waived by ${bypassLabel}. Other checks remain required.`);
-      return;
-    }
-  }
-  const results = await checkFreshness(readFileSync(new URL('../docker/Dockerfile',import.meta.url),'utf8'), read);
-  for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'} ${r.name}: pinned ${r.pinned}; upstream ${r.latest ?? r.error}`);
-  if (results.some(r => !r.ok)) throw Error(`Update CLI pins and checksums, then qualify the new images. Only a human may apply ${bypassLabel} to waive freshness.`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(error => { console.error(error.message); process.exitCode=1; });
+// Freshness always runs first so every result is logged, even when a waiver
+// applies. A waiver covers stale and unverified CLIs, never Dockerfile pin errors.
+export async function main({
+  env = process.env, fetchImpl = globalThis.fetch,
+  readFile = file => readFileSync(file, 'utf8'), write = line => process.stderr.write(line + '\n'),
+} = {}) {
+  let context = {run_id:env.GITHUB_RUN_ID, run_attempt:env.GITHUB_RUN_ATTEMPT, event:env.GITHUB_EVENT_NAME, ref:env.GITHUB_REF, sha:env.GITHUB_SHA};
+  const log = (level, msg, fields) => write(JSON.stringify({level, msg, ...context, ...fields}));
+  try {
+    let event = {};
+    if (env.GITHUB_EVENT_PATH) {
+      try { event = JSON.parse(readFile(env.GITHUB_EVENT_PATH)); } catch { event = null; }
+      if (event === null || typeof event !== 'object') throw gateError('Cannot read the GitHub event payload', {reason:'invalid_event'});
+      context = {...context, pr:Number.isSafeInteger(event.number) ? event.number : undefined, head_sha:event.pull_request?.head?.sha};
+    }
+    const read = makeRead(env, fetchImpl);
+    const results = await checkFreshness(readFile(new URL('../docker/Dockerfile', import.meta.url)), read);
+    for (const result of results) log(result.reason === 'current' ? 'INFO' : 'WARN', 'cli_freshness', result);
+    const failing = results.filter(result => result.reason !== 'current');
+    if (failing.length === 0) {
+      log('INFO', 'cli_freshness_passed', {checked:results.length});
+      return 0;
+    }
+    const summary = {
+      stale: failing.filter(result => result.reason === 'stale').map(result => result.cli),
+      unverified: failing.filter(result => result.reason !== 'stale').map(result => result.cli),
+    };
+    let waiver = null;
+    if (env.GITHUB_EVENT_PATH) {
+      try {
+        waiver = await approvedBypass(event, env, async url => {
+          const text = await read(url);
+          try { return JSON.parse(text); } catch { throw gateError('Invalid GitHub API response', {reason:'invalid_metadata', host:'api.github.com'}); }
+        });
+      } catch (error) {
+        log('ERROR', 'cli_bypass_lookup_failed', {...failureFields(error), ...summary});
+        return 1;
+      }
+    }
+    if (waiver) {
+      log('WARN', 'cli_freshness_waived', {label:bypassLabel, waiver_pr:waiver.pr, waiver_sha:waiver.sha, ...summary, detail:'Only CLI freshness is waived; other checks remain required.'});
+      return 0;
+    }
+    log('ERROR', 'cli_freshness_failed', {reason:'not_current', ...summary, detail:`Update CLI pins and checksums, then qualify the new images. Only a human may apply ${bypassLabel} to waive freshness.`});
+    return 1;
+  } catch (error) {
+    log('ERROR', 'cli_freshness_failed', failureFields(error));
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main();

@@ -37,50 +37,79 @@ func (qualificationECR) DescribeImages(_ context.Context, in *ecr.DescribeImages
 	return &ecr.DescribeImagesOutput{ImageDetails: []ecrtypes.ImageDetail{{ImageDigest: in.ImageIds[0].ImageDigest}}}, nil
 }
 
-type qualificationNormalizer struct{}
+// qualificationNormalizer replaces only the model. Extraction drives the real
+// finding tool; grouping keeps every finding separate and flags the Codex
+// finding, so the real stages retain a nonblocking fidelity warning. Each call
+// retains real execution evidence under its stage's evidence prefix.
+type qualificationNormalizer struct {
+	evidence reviewer.EvidenceConfig
+}
 
-func (qualificationNormalizer) Normalize(_ context.Context, req normalize.Request) error {
+func (q qualificationNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+	err := qualificationCall(req)
+	cfg := reviewer.Config{}
+	evidence := q.evidence
+	evidence.Prefix += "/" + string(req.Operation)
+	evidence.Operation, evidence.Model, evidence.Reasoning, evidence.Result = string(req.Operation), req.Model, req.Reasoning, req.Evidence
+	if configErr := cfg.ConfigureEvidence(evidence); configErr != nil {
+		return reviewer.WithSecondary(err, configErr)
+	}
+	sequence := cfg.NewProcessSequence(ctx)
+	if output, readErr := os.ReadFile(req.OutputPath); readErr == nil {
+		sequence.Snapshot("qualification-output", output)
+	} else if err == nil {
+		sequence.EvidenceGap("qualification output is missing")
+	}
+	return sequence.Finish(err)
+}
+
+func qualificationCall(req normalize.Request) error {
 	input, err := os.ReadFile(req.InputPath)
 	if err != nil {
 		return err
 	}
-	var output any
 	if req.Operation == normalize.OpExtract {
+		state := filepath.Join(filepath.Dir(req.OutputPath), "findings.json")
 		env := func(key string) string {
-			if key == "MAR_FINDINGS_SOURCE" {
-				return req.InputPath
-			}
-			if key == "MAR_FINDINGS_STATE" {
-				return req.OutputPath
-			}
-			return ""
+			return map[string]string{"MAR_FINDINGS_SOURCE": req.InputPath, "MAR_FINDINGS_STATE": state}[key]
 		}
+		body := strings.TrimRight(string(input), "\n")
+		entry, _ := json.Marshal(map[string]any{"kind": "finding", "start_index": 0, "end_index": len(body), "body": body, "comment": qualificationComment(body)})
 		var result strings.Builder
-		if normalize.RunFindingTool([]string{"add"}, strings.NewReader(string(input)), &result, &result, env) != 0 {
+		if normalize.RunFindingTool([]string{"add"}, bytes.NewReader(entry), &result, &result, env) != 0 {
 			return fmt.Errorf("add: %s", result.String())
 		}
 		if normalize.RunFindingTool([]string{"finish"}, strings.NewReader(""), &result, &result, env) != 0 {
 			return fmt.Errorf("finish: %s", result.String())
 		}
-		return nil
-	} else {
-		var payload struct {
-			Findings []normalize.SourceFinding `json:"findings"`
-		}
-		if err := json.Unmarshal(input, &payload); err != nil {
+		raw, err := os.ReadFile(state)
+		if err != nil {
 			return err
 		}
-		groups := make([]normalize.FindingGroup, 0, len(payload.Findings))
-		for _, finding := range payload.Findings {
-			groups = append(groups, normalize.FindingGroup{Members: []string{finding.ID}, Representative: finding.ID, Rationale: "Distinct connected finding."})
-		}
-		output = normalize.Grouping{Event: normalize.EventComment, OverallMarkdown: "Connected normalization completed.", Groups: groups}
+		return os.WriteFile(req.OutputPath, raw, 0o600)
 	}
-	raw, err := json.Marshal(output)
+	var payload struct {
+		Findings []normalize.SourceFinding `json:"findings"`
+	}
+	if err := json.Unmarshal(input, &payload); err != nil {
+		return err
+	}
+	grouping := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
+	for _, finding := range payload.Findings {
+		grouping.Groups = append(grouping.Groups, normalize.FindingGroup{Members: []string{finding.ID}, Representative: finding.ID, Rationale: "Distinct connected finding."})
+		if finding.Provider == reviewer.Codex {
+			grouping.Warnings = append(grouping.Warnings, normalize.FidelityWarning{FindingID: finding.ID, Reason: "Qualification: flagged to prove warnings never block publication."})
+		}
+	}
+	raw, err := json.Marshal(grouping)
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(req.OutputPath, raw, 0o600)
+}
+
+func qualificationComment(body string) string {
+	return "### Connected finding\n\n" + body
 }
 
 type partialPublisher struct {
@@ -199,6 +228,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	runRaw, _ := json.Marshal(run)
 	runRaw = append(runRaw, '\n')
 	putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/run-manifest.json", runRaw)
+	putQualificationObject(t, ctx, store, bucket, "runs/"+runID+"/diff.patch", diff)
 	runSize, runSHA := artifacts.HashBytes(runRaw)
 
 	digest := "sha256:" + strings.Repeat("d", 64)
@@ -271,46 +301,44 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		}
 		selected = append(selected, stage.ProviderAttemptIdentity{Provider: provider, AttemptID: ids[reviewerID], ReviewerID: selectedID})
 	}
-	loaded, err := stage.LoadProviderAttempts(ctx, store, bucket, runID, selected)
-	if err != nil {
-		t.Fatal(err)
-	}
-	modelInput, err := normalize.ComposeModelInput(stage.ComposeSources(loaded), diff)
-	if err != nil {
-		t.Fatal(err)
-	}
 	normID, _ := artifacts.NewID()
 	schemas, err := normalize.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := stage.NormalizationInputFrom(runSize, runSHA, run.Artifacts, loaded, modelInput)
-	if err != nil {
-		t.Fatal(err)
-	}
 	started := time.Date(2026, 9, 12, 3, 48, 0, 0, time.UTC)
-	work := stage.NormalizationWork{RunID: runID, Bucket: bucket, NormalizationAttemptID: normID, Model: "fixture", Reasoning: "deterministic", Input: input, ModelInput: modelInput, SchemaBytes: schemas.Final, Schemas: schemas}
-	manifest := stage.NewNormalizationManifest(runID, normID, work.Model, work.Reasoning, &input, started)
-	instruction, schema, modelObject, err := stage.PersistNormalizationConfig(ctx, store, work)
-	if err != nil {
-		t.Fatal(err)
+	now := func() time.Time { return started.Add(time.Minute) }
+	for _, item := range selected {
+		if item.Provider == reviewer.Antigravity {
+			continue
+		}
+		id := stage.ExtractionIdentity{RunID: runID, ReviewerID: item.ReviewerID, Provider: item.Provider, ProviderAttemptID: item.AttemptID, NormalizationAttemptID: normID}
+		work, err := stage.PrepareExtraction(ctx, store, bucket, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix, _ := artifacts.ExtractionPrefix(runID, id.ReviewerKey(), normID)
+		n := qualificationNormalizer{evidence: reviewer.EvidenceConfig{Store: store, Bucket: bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex}}
+		result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir(), Schemas: schemas}, work.Source)
+		committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: store, Now: now, Work: work, Started: started, Result: result, RunErr: runErr})
+		if committed.Err != nil || committed.Status != manifests.ExtractionRecorded {
+			t.Fatalf("real extraction commit failed: %+v", committed)
+		}
 	}
-	manifest.Instruction, manifest.OutputSchema, manifest.ModelInput = instruction, schema, modelObject
-	pipeline, err := normalize.RunPipeline(ctx, qualificationNormalizer{}, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, ModelInput: modelInput, Diff: diff, WorkDir: t.TempDir(), Schemas: schemas})
-	if err != nil {
-		t.Fatal(err)
-	}
-	logBytes, err := normalize.EncodeCallLog(pipeline.Log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	committed := stage.CommitNormalization(ctx, stage.NormalizationCommit{Store: store, Now: func() time.Time { return started.Add(time.Minute) }, Work: work, Manifest: manifest, Started: started, Inspected: pipeline.Inspected, Canonical: pipeline.Final, Draft: pipeline.Draft, DraftRaw: &pipeline.DraftRaw, LogBytes: logBytes})
+	grouping := qualificationNormalizer{evidence: reviewer.EvidenceConfig{Store: store, Bucket: bucket, Prefix: artifacts.RunPrefix(runID) + "/normalization/" + normID + "/evidence", Provider: reviewer.Codex}}
+	committed := stage.ExecuteGrouping(ctx, stage.GroupingRequest{Store: store, Now: now, Bucket: bucket, RunID: runID, NormalizationAttemptID: normID, Providers: selected, Schemas: schemas, Normalizer: grouping, WorkDir: t.TempDir()})
 	if committed.Err != nil || committed.Manifest.Outcome != "success" {
-		t.Fatalf("real normalization commit failed: %+v", committed)
+		t.Fatalf("real grouping commit failed: %+v", committed)
 	}
-	refs := make([]ProviderAttemptRef, 0, len(loaded))
-	for _, provider := range loaded {
-		refs = append(refs, ProviderAttemptRef{Provider: provider.Provider, ReviewerID: provider.Manifest.ReviewerID, Attempt: manifests.ObjectIdentity{Path: provider.ManifestPath, SizeBytes: provider.ManifestSize, SHA256: provider.ManifestSHA256}})
+	refs := make([]ProviderAttemptRef, 0, len(selected))
+	for _, item := range selected {
+		path := manifests.ProviderAttemptPath(item.Provider, item.AttemptID)
+		var raw bytes.Buffer
+		size, sum, err := store.GetExact(ctx, bucket, "runs/"+runID+"/"+path, &raw, artifacts.MaxManifestBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, ProviderAttemptRef{Provider: item.Provider, ReviewerID: item.ReviewerID, Attempt: manifests.ObjectIdentity{Path: path, SizeBytes: size, SHA256: sum}})
 	}
 	normPath := manifests.NormalizationAttemptPath(normID)
 	req := Request{Bucket: bucket, RunID: runID, RunManifest: manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: runSize, SHA256: runSHA}, ProviderAttempts: refs, NormalizationAttempt: &manifests.ObjectIdentity{Path: normPath, SizeBytes: committed.ManifestSize, SHA256: committed.ManifestSHA256}}
@@ -323,7 +351,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !first.Created || !second.Reused || pub.creates != 1 {
+	if !first.Created || !second.Reused || pub.creates != 1 || first.FidelityWarnings != 1 || second.FidelityWarnings != 1 {
 		t.Fatalf("publication first=%+v second=%+v creates=%d", first, second, pub.creates)
 	}
 	unavailable := "Antigravity · gemini-3.8-flash-low unavailable (launch_failed)."
@@ -333,8 +361,8 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if !strings.Contains(pub.body, unavailable) {
 		t.Fatalf("failed provider is not visible: %s", pub.body)
 	}
-	if !strings.Contains(pub.body, "Surviving connected finding.\n") {
-		t.Fatalf("real normalization rewrote or dropped the surviving finding: %s", pub.body)
+	if !strings.Contains(pub.body, qualificationComment("Surviving connected finding.")) {
+		t.Fatalf("real normalization rewrote or dropped the flagged surviving finding: %s", pub.body)
 	}
 }
 

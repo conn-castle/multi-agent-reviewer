@@ -2,9 +2,10 @@ package artifacts
 
 import (
 	"crypto/rand"
-	"fmt"
 	"io"
 	"regexp"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 const (
@@ -23,7 +24,7 @@ func NewID() (string, error) {
 func newID(r io.Reader) (string, error) {
 	buf := make([]byte, IDLength)
 	if _, err := io.ReadFull(r, buf); err != nil {
-		return "", fmt.Errorf("could not mint an identifier")
+		return "", failure.Wrap("could not mint an identifier", err)
 	}
 	out := make([]byte, IDLength)
 	for i, b := range buf {

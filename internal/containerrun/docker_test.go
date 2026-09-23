@@ -141,16 +141,6 @@ func TestSharedJobAuthAllowsEmptyExistingAntigravityStore(t *testing.T) {
 	}
 }
 
-func TestProjectAntigravitySecretSkipsWhenScriptMissing(t *testing.T) {
-	path, cleanup, err := ProjectAntigravitySecret(context.Background(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if path != "" || cleanup != nil {
-		t.Fatal("missing projector script must not create a secret file")
-	}
-}
-
 func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
 	rawArgs := NormalizeArgs(NormalizeJob{
 		Provider:   reviewer.Grok,
@@ -249,7 +239,7 @@ func TestStopAndRemoveNamedContainer(t *testing.T) {
 	if err != nil {
 		t.Skipf("could not start test container: %s", out)
 	}
-	t.Cleanup(func() { StopAndRemove(context.Background(), name) })
+	t.Cleanup(func() { _ = StopAndRemove(context.Background(), name) })
 	pids := ContainerHostPIDs(context.Background(), name)
 	if len(pids) == 0 {
 		t.Fatal("container host PIDs were not captured")
@@ -261,7 +251,9 @@ func TestStopAndRemoveNamedContainer(t *testing.T) {
 	if absentBefore {
 		t.Fatal("running container was reported absent")
 	}
-	StopAndRemove(context.Background(), name)
+	if err := StopAndRemove(context.Background(), name); err != nil {
+		t.Fatalf("StopAndRemove did not confirm removal: %v", err)
+	}
 	absentAfter, err := ContainerAbsent(context.Background(), name)
 	if err != nil {
 		t.Fatalf("ContainerAbsent after stop error: %v", err)
@@ -282,6 +274,7 @@ func TestContainerAbsentDistinguishesExplicitNotFound(t *testing.T) {
 		timeout    time.Duration
 		wantAbsent bool
 		wantErrSub string
+		leak       string
 		wantCtxErr error
 	}{
 		{
@@ -307,21 +300,24 @@ func TestContainerAbsentDistinguishesExplicitNotFound(t *testing.T) {
 			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\" >&2\n  exit 1\nfi\nexit 1\n",
 			container:  "any-container",
 			wantAbsent: false,
-			wantErrSub: "Cannot connect to the Docker daemon",
+			wantErrSub: "docker inspect of any-container failed (docker exit 1)",
+			leak:       "Cannot connect to the Docker daemon",
 		},
 		{
 			name:       "transport connection error",
 			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"error during connect: Get http://docker:2375: dial tcp: connection refused\" >&2\n  exit 1\nfi\nexit 1\n",
 			container:  "any-container",
 			wantAbsent: false,
-			wantErrSub: "connection refused",
+			wantErrSub: "docker inspect of any-container failed (docker exit 1)",
+			leak:       "connection refused",
 		},
 		{
 			name:       "unrecognized exit error",
 			script:     "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then\n  echo \"generic failure\" >&2\n  exit 1\nfi\nexit 1\n",
 			container:  "any-container",
 			wantAbsent: false,
-			wantErrSub: "generic failure",
+			wantErrSub: "docker inspect of any-container failed (docker exit 1)",
+			leak:       "generic failure",
 		},
 		{
 			name:       "proof context timeout",
@@ -362,6 +358,10 @@ func TestContainerAbsentDistinguishesExplicitNotFound(t *testing.T) {
 			if tt.wantErrSub != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErrSub) {
 					t.Fatalf("expected error containing %q, got %v", tt.wantErrSub, err)
+				}
+				// Docker's own output never reaches the error.
+				if tt.leak != "" && strings.Contains(err.Error(), tt.leak) {
+					t.Fatalf("docker output leaked: %v", err)
 				}
 			} else if tt.wantCtxErr != nil {
 				if !errors.Is(err, tt.wantCtxErr) {

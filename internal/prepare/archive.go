@@ -3,27 +3,28 @@ package prepare
 import (
 	"archive/tar"
 	"compress/gzip"
-	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // PackCheckout writes a gzip tar of checkout without following links.
 func PackCheckout(checkout, dest string) error {
 	absCheckout, err := filepath.Abs(checkout)
 	if err != nil {
-		return fmt.Errorf("checkout archive could not be created")
+		return failure.New("checkout archive could not be created")
 	}
 	if err := validatePackedLinks(absCheckout); err != nil {
 		return err
 	}
 	file, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return fmt.Errorf("checkout archive could not be created")
+		return failure.New("checkout archive could not be created")
 	}
 	success := false
 	defer func() {
@@ -74,7 +75,7 @@ func PackCheckout(checkout, dest string) error {
 			return tw.WriteHeader(header)
 		case 0:
 			if !lstat.Mode().IsRegular() {
-				return fmt.Errorf("checkout contains an unsupported file type")
+				return failure.New("checkout contains an unsupported file type")
 			}
 			if err := tw.WriteHeader(header); err != nil {
 				return err
@@ -94,22 +95,22 @@ func PackCheckout(checkout, dest string) error {
 			header.Typeflag = tar.TypeDir
 			return tw.WriteHeader(header)
 		default:
-			return fmt.Errorf("checkout contains an unsupported file type")
+			return failure.New("checkout contains an unsupported file type")
 		}
 	})
 	if err != nil {
 		_ = tw.Close()
 		_ = gz.Close()
-		return fmt.Errorf("checkout archive could not be created")
+		return failure.New("checkout archive could not be created")
 	}
 	if err := tw.Close(); err != nil {
-		return fmt.Errorf("checkout archive could not be created")
+		return failure.New("checkout archive could not be created")
 	}
 	if err := gz.Close(); err != nil {
-		return fmt.Errorf("checkout archive could not be created")
+		return failure.New("checkout archive could not be created")
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("checkout archive could not be created")
+		return failure.New("checkout archive could not be created")
 	}
 	success = true
 	return nil
@@ -118,16 +119,16 @@ func PackCheckout(checkout, dest string) error {
 // ExtractCheckout extracts archive into dest with path and link-target checks.
 func ExtractCheckout(archive, dest string) error {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return fmt.Errorf("checkout archive could not be extracted")
+		return failure.New("checkout archive could not be extracted")
 	}
 	file, err := os.Open(archive)
 	if err != nil {
-		return fmt.Errorf("checkout archive could not be extracted")
+		return failure.New("checkout archive could not be extracted")
 	}
 	defer file.Close()
 	gz, err := gzip.NewReader(file)
 	if err != nil {
-		return fmt.Errorf("checkout archive could not be extracted")
+		return failure.New("checkout archive could not be extracted")
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
@@ -137,7 +138,7 @@ func ExtractCheckout(archive, dest string) error {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("checkout archive could not be extracted")
+			return failure.New("checkout archive could not be extracted")
 		}
 		name := path.Clean(header.Name)
 		if err := validArchiveName(name); err != nil {
@@ -145,39 +146,39 @@ func ExtractCheckout(archive, dest string) error {
 		}
 		target := filepath.Join(dest, filepath.FromSlash(name))
 		if !withinRoot(dest, target) {
-			return fmt.Errorf("checkout archive contained an unsafe path")
+			return failure.New("checkout archive contained an unsafe path")
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(target, 0o755); err != nil {
-				return fmt.Errorf("checkout archive could not be extracted")
+				return failure.New("checkout archive could not be extracted")
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return fmt.Errorf("checkout archive could not be extracted")
+				return failure.New("checkout archive could not be extracted")
 			}
 			perm := (os.FileMode(header.Mode) & 0o777) | 0o600
 			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
 			if err != nil {
-				return fmt.Errorf("checkout archive could not be extracted")
+				return failure.New("checkout archive could not be extracted")
 			}
 			_, copyErr := io.Copy(out, tr)
 			closeErr := out.Close()
 			if copyErr != nil || closeErr != nil {
-				return fmt.Errorf("checkout archive could not be extracted")
+				return failure.New("checkout archive could not be extracted")
 			}
 		case tar.TypeSymlink:
 			if err := validLinkTarget(name, header.Linkname); err != nil {
 				return err
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return fmt.Errorf("checkout archive could not be extracted")
+				return failure.New("checkout archive could not be extracted")
 			}
 			if err := os.Symlink(header.Linkname, target); err != nil {
-				return fmt.Errorf("checkout archive could not be extracted")
+				return failure.New("checkout archive could not be extracted")
 			}
 		default:
-			return fmt.Errorf("checkout archive contained an unsupported file type")
+			return failure.New("checkout archive contained an unsupported file type")
 		}
 	}
 }
@@ -209,17 +210,17 @@ func validatePackedLinks(root string) error {
 func validArchiveName(name string) error {
 	name = strings.TrimSuffix(name, "/")
 	if name == "" || name == "." || strings.HasPrefix(name, "/") || strings.Contains(name, "\\") {
-		return fmt.Errorf("checkout archive contained an unsafe path")
+		return failure.New("checkout archive contained an unsafe path")
 	}
 	if path.Clean(name) != name && path.Clean(name)+"/" != name {
 		cleaned := strings.TrimSuffix(path.Clean(name), "/")
 		if cleaned != strings.TrimSuffix(name, "/") {
-			return fmt.Errorf("checkout archive contained an unsafe path")
+			return failure.New("checkout archive contained an unsafe path")
 		}
 	}
 	for _, segment := range strings.Split(strings.TrimSuffix(name, "/"), "/") {
 		if segment == "" || segment == "." || segment == ".." {
-			return fmt.Errorf("checkout archive contained an unsafe path")
+			return failure.New("checkout archive contained an unsafe path")
 		}
 	}
 	return nil
@@ -227,12 +228,12 @@ func validArchiveName(name string) error {
 
 func validLinkTarget(entryName, target string) error {
 	if target == "" || strings.HasPrefix(target, "/") {
-		return fmt.Errorf("checkout archive contained an unsafe link")
+		return failure.New("checkout archive contained an unsafe link")
 	}
 	dir := path.Dir(entryName)
 	resolved := path.Clean(path.Join(dir, target))
 	if resolved == ".." || strings.HasPrefix(resolved, "../") {
-		return fmt.Errorf("checkout archive contained an unsafe link")
+		return failure.New("checkout archive contained an unsafe link")
 	}
 	return nil
 }

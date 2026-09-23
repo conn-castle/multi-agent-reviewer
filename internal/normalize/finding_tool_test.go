@@ -9,6 +9,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 func toolEnv(source, state string) func(string) string {
@@ -23,176 +26,515 @@ func toolEnv(source, state string) func(string) string {
 	}
 }
 
-func TestFindingHelpSucceedsWithoutReadingOrChangingSession(t *testing.T) {
+// toolSession drives the CLI exactly as an agent does: one process-like call
+// per command, sharing only the MAR-provided source and state files.
+type toolSession struct {
+	t             *testing.T
+	body          string
+	source, state string
+}
+
+func newToolSession(t *testing.T, body string) *toolSession {
+	dir := t.TempDir()
+	return &toolSession{t: t, body: body, source: writeFile(t, dir, "source.md", body), state: filepath.Join(dir, "findings.json")}
+}
+
+func (s *toolSession) run(stdin string, args ...string) (int, map[string]any) {
+	s.t.Helper()
+	var out bytes.Buffer
+	code := RunFindingTool(args, strings.NewReader(stdin), &out, io.Discard, toolEnv(s.source, s.state))
+	var response map[string]any
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil {
+		s.t.Fatalf("%v: output is not one JSON object: %q", args, out.String())
+	}
+	return code, response
+}
+
+func (s *toolSession) ok(stdin string, args ...string) map[string]any {
+	s.t.Helper()
+	code, response := s.run(stdin, args...)
+	if code != 0 || response["ok"] != true {
+		s.t.Fatalf("%v %s: %v", args, stdin, response)
+	}
+	return response
+}
+
+// fail requires a structured rejection that leaves saved state untouched.
+func (s *toolSession) fail(constraint, stdin string, args ...string) map[string]any {
+	s.t.Helper()
+	before, _ := os.ReadFile(s.state)
+	code, response := s.run(stdin, args...)
+	if code == 0 || response["ok"] != false || response["constraint"] != constraint || response["error"] == "" {
+		s.t.Fatalf("%v %q: want %s rejection, got code %d %v", args, stdin, constraint, code, response)
+	}
+	if after, _ := os.ReadFile(s.state); !bytes.Equal(before, after) {
+		s.t.Fatalf("%v %q: rejected submission changed saved state", args, stdin)
+	}
+	return response
+}
+
+func (s *toolSession) add(entry map[string]any) string {
+	s.t.Helper()
+	return s.ok(entryJSON(s.t, entry), "add")["id"].(string)
+}
+
+func (s *toolSession) result(source ProviderSource) ([]SourceFinding, error) {
+	s.t.Helper()
+	raw, err := os.ReadFile(s.state)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	source.Body = []byte(s.body)
+	return ValidateExtraction(source, raw)
+}
+
+// span returns the byte range of text within body, failing if it is absent.
+func (s *toolSession) span(text string) (int, int) {
+	s.t.Helper()
+	at := strings.Index(s.body, text)
+	if at < 0 {
+		s.t.Fatalf("test source lacks %q", text)
+	}
+	return at, at + len(text)
+}
+
+func (s *toolSession) finding(text, comment string) map[string]any {
+	start, end := s.span(text)
+	return map[string]any{"kind": "finding", "start_index": start, "end_index": end, "body": text, "comment": comment}
+}
+
+func (s *toolSession) context(text, reason string) map[string]any {
+	start, end := s.span(text)
+	return map[string]any{"kind": "context", "start_index": start, "end_index": end, "body": text, "reason": reason}
+}
+
+func entryJSON(t *testing.T, entry map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw) + "\n"
+}
+
+func with(entry map[string]any, key string, value any) map[string]any {
+	out := map[string]any{}
+	for k, v := range entry {
+		out[k] = v
+	}
+	if value == nil {
+		delete(out, key)
+	} else {
+		out[key] = value
+	}
+	return out
+}
+
+func TestFindingHelpIsCompleteWithoutSession(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"-h"}, {"help"}, {"add", "--help"}, {"list", "--help"}, {"remove", "--help"}, {"finish", "--help"}} {
 		var output bytes.Buffer
 		getenv := func(string) string { t.Fatal("help accessed session"); return "" }
 		if code := RunFindingTool(args, nil, &output, io.Discard, getenv); code != 0 {
 			t.Fatalf("%v: %s", args, output.String())
 		}
-		for _, flag := range []string{"--kind", "--reason", "--path", "--line", "--old-code", "--quote", "--within", "--id"} {
-			if !strings.Contains(output.String(), flag) {
-				t.Fatalf("help omitted %s", flag)
+		for _, term := range []string{"add", "list", "remove --id", "finish", `"kind"`, `"start_index"`, `"end_index"`, `"body"`, `"comment"`, `"reason"`, `"path"`, `"line"`, `"side"`, `"quote"`, "UTF-8 byte", "exclusive", "overlap", "context", "proposed fix"} {
+			if !strings.Contains(output.String(), term) {
+				t.Fatalf("%v: help omits %s", args, term)
 			}
 		}
 	}
 }
 
-func TestFindingToolPreservesTextAndRepairsWithoutRegeneration(t *testing.T) {
-	dir := t.TempDir()
-	body := "Introduction.\r\n\r\nFirst issue: unsafe `$(echo nope)`.\r\n```go\r\npanic(\"bad\")\r\n```\r\n\r\nSecond issue — missing cleanup.\r\n"
-	source := writeFile(t, dir, "source.md", body)
-	state := filepath.Join(dir, "findings.json")
-	call := func(want int, text string, args ...string) string {
-		t.Helper()
-		var out bytes.Buffer
-		got := RunFindingTool(args, strings.NewReader(text), &out, io.Discard, toolEnv(source, state))
-		if got != want {
-			t.Fatalf("%v: code %d, want %d: %s", args, got, want, out.String())
+// The help examples are the agent's only schema reference, so they must be
+// accepted verbatim when pasted as the documented heredoc.
+func TestFindingHelpExamplesAreAccepted(t *testing.T) {
+	var examples []string
+	for _, part := range strings.Split(findingToolHelp, "reviewer findings add <<'JSON'\n")[1:] {
+		example, _, found := strings.Cut(part, "\nJSON\n")
+		if !found {
+			t.Fatal("help example lacks an unindented heredoc terminator")
 		}
-		return out.String()
+		examples = append(examples, example+"\n")
 	}
-	call(1, "rewritten finding", "add")
-	call(0, "Second issue — missing cleanup.\r\n", "add")
-	before, _ := os.ReadFile(state)
-	call(0, "Second issue — missing cleanup.\r\n", "add")
-	after, _ := os.ReadFile(state)
-	if !bytes.Equal(before, after) {
-		t.Fatal("idempotent retry changed accepted state")
+	if len(examples) != 2 {
+		t.Fatalf("help examples: %d", len(examples))
 	}
-	call(1, "Second issue — missing cleanup.\r\n", "add", "--path", "other.go")
-	call(1, "", "finish")
-	remaining := call(0, "", "list")
-	if !strings.Contains(remaining, "Introduction.") {
-		t.Fatal("remaining source absent")
+	type example struct {
+		Start   int    `json:"start_index"`
+		End     int    `json:"end_index"`
+		Body    string `json:"body"`
+		Comment string `json:"comment"`
 	}
-	call(0, "First issue: unsafe `$(echo nope)`.\r\n```go\r\npanic(\"bad\")\r\n```\r\n", "add")
-	call(1, "Introduction.", "add", "--kind", "context")
-	call(0, "Introduction.", "add", "--kind", "context", "--reason", "Introductory prose")
-	call(0, "", "finish")
-	raw, _ := os.ReadFile(state)
-	findings, err := toolFindings(ProviderSource{Provider: "claude", Model: "selected", Attempt: "attempt-1", Body: []byte(body)}, raw)
-	if err != nil || len(findings) != 2 {
-		t.Fatalf("%+v %v", findings, err)
-	}
-	if !strings.HasPrefix(findings[0].Text, "First issue:") || findings[1].Text != "Second issue — missing cleanup.\r\n" {
-		t.Fatal("original bytes or source ordering lost")
-	}
-	if findings[0].Provider != "claude" || findings[0].Attempt != "attempt-1" {
-		t.Fatal("host provenance lost")
-	}
-	var doc FindingDocument
-	json.Unmarshal(raw, &doc)
-	call(0, "", "remove", "--id", doc.Selections[0].ID)
-	raw, _ = os.ReadFile(state)
-	if _, err := toolFindings(ProviderSource{Provider: "claude", Body: []byte(body)}, raw); err == nil {
-		t.Fatal("editing a finished result left it publishable")
-	}
-}
-
-func TestFindingToolRejectsAmbiguityAndHostRejectsForgery(t *testing.T) {
-	dir := t.TempDir()
-	source := writeFile(t, dir, "source.md", "Repeated. Repeated.")
-	state := filepath.Join(dir, "findings.json")
-	var out bytes.Buffer
-	if RunFindingTool([]string{"add"}, strings.NewReader("Repeated."), &out, io.Discard, toolEnv(source, state)) == 0 || !strings.Contains(out.String(), "2 places") {
-		t.Fatal("ambiguous text accepted or error not visible")
-	}
-	doc := FindingDocument{Version: findingDocumentVersion, SourceSHA256: sha256Hex([]byte("Repeated. Repeated.")), Complete: true, Selections: []FindingSelection{{ID: "text-0-9", Start: 0, End: 9, Kind: "finding"}}}
-	if _, err := validateFindingDocument([]byte("Repeated. Repeated."), doc, true); err == nil {
-		t.Fatal("forged completion hid remaining finding")
-	}
-	doc.SourceSHA256 = "wrong"
-	if _, err := validateFindingDocument([]byte("Repeated. Repeated."), doc, true); err == nil {
-		t.Fatal("source mutation accepted")
-	}
-}
-
-func TestFindingToolRepeatedSeparatorsUseListedPassageIDs(t *testing.T) {
-	dir := t.TempDir()
-	source := writeFile(t, dir, "source.md", "First.\n---\nSecond.\n---\nSummary.")
-	state := filepath.Join(dir, "findings.json")
-	call := func(text string, args ...string) string {
-		t.Helper()
-		var out bytes.Buffer
-		if RunFindingTool(args, strings.NewReader(text), &out, io.Discard, toolEnv(source, state)) != 0 {
-			t.Fatalf("%v: %s", args, out.String())
-		}
-		return out.String()
-	}
-	for _, text := range []string{"First.", "Second.", "Summary."} {
-		call(text, "add")
-	}
-	for i := 0; i < 2; i++ {
-		var listing struct {
-			Unaccounted []findingGap `json:"unaccounted"`
-		}
-		if err := json.Unmarshal([]byte(call("", "list")), &listing); err != nil {
+	var decoded []example
+	for _, raw := range examples {
+		var v example
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
 			t.Fatal(err)
 		}
-		call("---", "add", "--kind", "context", "--reason", "Section separator", "--within", listing.Unaccounted[0].ID)
+		decoded = append(decoded, v)
 	}
-	call("", "finish")
-	raw, _ := os.ReadFile(state)
-	findings, err := toolFindings(ProviderSource{Provider: "grok", Body: []byte("First.\n---\nSecond.\n---\nSummary.")}, raw)
-	if err != nil || len(findings) != 3 || findings[0].Text != "First." {
+	source := []byte(strings.Repeat(" ", decoded[0].End))
+	for _, v := range decoded {
+		for len(source) < v.End {
+			source = append(source, ' ')
+		}
+		copy(source[v.Start:v.End], v.Body)
+	}
+	s := newToolSession(t, string(source))
+	for _, example := range examples {
+		s.ok(example, "add")
+	}
+	s.ok("", "finish")
+	findings, err := s.result(ProviderSource{Provider: "codex"})
+	if err != nil || len(findings) != 1 || findings[0].Text != decoded[0].Body || findings[0].Comment != decoded[0].Comment {
 		t.Fatalf("%+v %v", findings, err)
 	}
 }
 
-func TestFindingToolHeredocNewlineMatchesScopedGap(t *testing.T) {
-	dir := t.TempDir()
-	source := writeFile(t, dir, "source.md", "The defect is here.\nKeep this.\nThe defect is here.")
-	state := filepath.Join(dir, "findings.json")
-	call := func(want int, text string, args ...string) string {
-		t.Helper()
-		var out bytes.Buffer
-		got := RunFindingTool(args, strings.NewReader(text), &out, io.Discard, toolEnv(source, state))
-		if got != want {
-			t.Fatalf("%v: code %d, want %d: %s", args, got, want, out.String())
+func TestFindingToolUsesExactUTF8ByteRanges(t *testing.T) {
+	intro := "Résumé ✓ looks fine."
+	issue := "Échec: `x()`\tpanics — fix it.\r\n"
+	s := newToolSession(t, intro+"\r\n\r\n"+issue+"\r\n")
+	start, end := s.span(issue)
+	runeStart := utf8.RuneCountInString(s.body[:start])
+	// Character offsets are not byte offsets once non-ASCII text precedes.
+	s.fail("body", entryJSON(t, map[string]any{"kind": "finding", "start_index": runeStart, "end_index": runeStart + len(issue), "body": issue, "comment": "### Panic\n\nIt panics."}), "add")
+	// No trimming: the CRLF is part of the requested range.
+	s.fail("body", entryJSON(t, map[string]any{"kind": "finding", "start_index": start, "end_index": end, "body": strings.TrimSuffix(issue, "\r\n"), "comment": "### Panic\n\nIt panics."}), "add")
+	// A range may not begin inside the two-byte "É".
+	s.fail("range", entryJSON(t, map[string]any{"kind": "finding", "start_index": start + 1, "end_index": end, "body": issue[1:], "comment": "### Panic\n\nIt panics."}), "add")
+	s.fail("range", entryJSON(t, map[string]any{"kind": "finding", "start_index": start, "end_index": start + 1, "body": issue[:1], "comment": "### Panic\n\nIt panics."}), "add")
+	id := s.add(s.finding(issue, "### `x()` panics\n\n`x()` panics; fix it."))
+	s.add(s.context(intro, "Positive check."))
+	s.ok("", "finish")
+	findings, err := s.result(ProviderSource{Provider: "claude", ReviewerID: "claude-low", Model: "opus", Attempt: "attempt-1"})
+	if err != nil || len(findings) != 1 {
+		t.Fatalf("%+v %v", findings, err)
+	}
+	f := findings[0]
+	if f.Text != issue || f.Start != start || f.End != end || f.Comment != "### `x()` panics\n\n`x()` panics; fix it." || f.ID != "claude-low-"+id {
+		t.Fatalf("original bytes, range, comment or identity lost: %+v", f)
+	}
+	if f.ReviewerID != "claude-low" || f.Provider != "claude" || f.Model != "opus" || f.Attempt != "attempt-1" || f.SourceSHA256 != sha256Hex([]byte(s.body)) {
+		t.Fatalf("host provenance lost: %+v", f)
+	}
+}
+
+func TestFindingToolDistinctFindingsShareNestAndOverlapRanges(t *testing.T) {
+	compound := "The cache is never invalidated and the lock is held across I/O."
+	s := newToolSession(t, "Intro.\n\n"+compound+"\nSee `load()` for both.\n\nTrailing note that matters.\n")
+	cache := s.add(s.finding(compound, "### Invalidate the cache\n\nStale entries are served forever."))
+	second := s.ok(entryJSON(t, s.finding(compound, "### Release the lock before I/O\n\nHolding it blocks other callers.")), "add")
+	lock := second["id"].(string)
+	if lock == cache || second["unchanged"] != false || !equalIDs(second["same_range"], cache) {
+		t.Fatalf("same-range distinct finding not separately identified: %v", second)
+	}
+	before, _ := os.ReadFile(s.state)
+	repeat := s.ok(entryJSON(t, s.finding(compound, "### Release the lock before I/O\n\nHolding it blocks other callers.")), "add")
+	if after, _ := os.ReadFile(s.state); repeat["id"] != lock || repeat["unchanged"] != true || !bytes.Equal(before, after) {
+		t.Fatalf("exact repeat was not idempotent: %v", repeat)
+	}
+	located := s.add(with(s.finding(compound, "### Release the lock before I/O\n\nHolding it blocks other callers."), "path", "cache.go"))
+	nested := s.add(s.finding("the lock is held", "### Lock scope\n\nThe lock is held too long."))
+	partial := s.add(s.finding("I/O.\nSee `load()`", "### See load\n\n`load()` shows the I/O under the lock."))
+	if len(map[string]bool{cache: true, lock: true, located: true, nested: true, partial: true}) != 5 {
+		t.Fatal("entry IDs collided")
+	}
+	listing := s.ok("", "list")
+	var gaps []string
+	for _, gap := range listing["uncovered"].([]any) {
+		gaps = append(gaps, strings.TrimSpace(gap.(map[string]any)["text"].(string)))
+	}
+	// Union coverage: the nested range ends before its container, which
+	// must not reopen "across " (covered only by the container) as a gap.
+	if strings.Join(gaps, "|") != "Intro.|for both.\n\nTrailing note that matters." {
+		t.Fatalf("uncovered text: %q", gaps)
+	}
+	s.fail("coverage", "", "finish")
+	s.add(s.context("Intro.", "Introduction."))
+	s.add(s.finding(" for both.", "### Both issues share load\n\nBoth concerns are visible in `load()`."))
+	s.add(s.context("Trailing note that matters.", "Closing remark."))
+	s.ok("", "finish")
+	findings, err := s.result(ProviderSource{Provider: "grok", ReviewerID: "grok-high"})
+	if err != nil || len(findings) != 6 {
+		t.Fatalf("%d findings: %v", len(findings), err)
+	}
+	comments := map[string]string{}
+	for _, f := range findings {
+		if f.Text != s.body[f.Start:f.End] {
+			t.Fatalf("finding text is not its source range: %+v", f)
 		}
-		return out.String()
+		comments[f.ID] = f.Comment
 	}
-	call(0, "Keep this.\n", "add", "--kind", "context", "--reason", "Separator")
-	var listing struct {
-		Unaccounted []findingGap `json:"unaccounted"`
+	if comments["grok-high-"+cache] == comments["grok-high-"+lock] || len(comments) != 6 {
+		t.Fatalf("distinct same-range findings merged: %v", comments)
 	}
-	if err := json.Unmarshal([]byte(call(0, "", "list")), &listing); err != nil || len(listing.Unaccounted) < 2 {
-		t.Fatalf("listing=%+v err=%v", listing, err)
+}
+
+func equalIDs(value any, want ...string) bool {
+	got, _ := value.([]any)
+	if len(got) != len(want) {
+		return false
 	}
-	gap := listing.Unaccounted[len(listing.Unaccounted)-1]
-	if got := call(0, "The defect is here.\n", "add", "--within", gap.ID); !strings.Contains(got, "text-") {
-		t.Fatalf("scoped heredoc rejected: %s", got)
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestFindingToolContextConflictsAreSymmetric(t *testing.T) {
+	praise, issue := "Looks good overall.", "But the retry loop never exits."
+	s := newToolSession(t, praise+"\n"+issue+"\n")
+	finding := s.add(s.finding(issue, "### Retry loop never exits\n\nIt spins forever."))
+	whole := strings.TrimSuffix(s.body, "\n")
+	if got := s.fail("context_conflict", entryJSON(t, s.context(whole, "Summary.")), "add"); !equalIDs(got["conflicts"], finding) {
+		t.Fatalf("context over finding did not name it: %v", got)
+	}
+	context := s.add(s.context(praise, "Positive check."))
+	if got := s.fail("context_conflict", entryJSON(t, s.context("good overall.\nBut", "Overlap.")), "add"); !equalIDs(got["conflicts"], finding, context) {
+		t.Fatalf("context over context and finding: %v", got)
+	}
+	for _, text := range []string{whole, "overall"} {
+		got := s.fail("context_conflict", entryJSON(t, s.finding(text, "### Concern\n\nConcern.")), "add")
+		if !equalIDs(got["conflicts"], context) || !strings.Contains(got["error"].(string), "remove --id") {
+			t.Fatalf("finding over context did not name it with a fix: %v", got)
+		}
+	}
+	s.ok("", "remove", "--id", context)
+	s.add(s.finding(whole, "### Overall\n\nThe retry loop undermines otherwise good work."))
+	s.ok("", "finish")
+}
+
+func TestFindingToolRejectsInvalidSubmissionsAtomically(t *testing.T) {
+	issue := "The handler leaks `conn` on error."
+	s := newToolSession(t, "Intro.\n"+issue+"\n")
+	s.add(s.context("Intro.", "Introduction."))
+	good := s.finding(issue, "### Close the connection\n\nThe handler leaks `conn` on error.")
+	start, end := s.span(issue)
+	credential := "sk-ant-api03-" + strings.Repeat("A", 24)
+	valid := entryJSON(t, good)
+	cases := []struct {
+		name, constraint, stdin string
+		args                    []string
+	}{
+		{"not JSON", "input", "kind=finding", nil},
+		{"array", "input", "[]", nil},
+		{"trailing document", "input", strings.TrimSpace(valid) + "\n{}", nil},
+		{"trailing text", "input", strings.TrimSpace(valid) + " x", nil},
+		{"duplicate key", "input", `{"kind":"finding","kind":"context"}`, nil},
+		{"unknown field", "input", entryJSON(t, with(good, "severity", "high")), nil},
+		{"null", "input", strings.Replace(valid, `"comment":`, `"path":null,"comment":`, 1), nil},
+		{"fraction", "input", strings.Replace(valid, `"start_index":`+itoa(start), `"start_index":`+itoa(start)+".0", 1), nil},
+		{"exponent", "input", strings.Replace(valid, `"end_index":`+itoa(end), `"end_index":1e2`, 1), nil},
+		{"string index", "input", strings.Replace(valid, `"start_index":`+itoa(start), `"start_index":"`+itoa(start)+`"`, 1), nil},
+		{"overflow", "input", strings.Replace(valid, `"end_index":`+itoa(end), `"end_index":99999999999999999999`, 1), nil},
+		{"missing body", "input", entryJSON(t, with(good, "body", nil)), nil},
+		{"missing kind", "input", entryJSON(t, with(good, "kind", nil)), nil},
+		{"empty body", "input", entryJSON(t, with(good, "body", "")), nil},
+		{"zero line", "input", entryJSON(t, with(with(good, "path", "a.go"), "line", 0)), nil},
+		{"invalid UTF-8", "input", "{\"kind\":\"finding\",\"body\":\"\xff\"}", nil},
+		{"oversized", "input", strings.Repeat(" ", ModelInputLimitBytes+1), nil},
+		{"arguments", "usage", valid, []string{"add", "--kind", "context"}},
+		{"negative", "range", entryJSON(t, with(good, "start_index", -1)), nil},
+		{"empty range", "range", entryJSON(t, with(good, "end_index", start)), nil},
+		{"past end", "range", entryJSON(t, with(good, "end_index", len(s.body)+1)), nil},
+		{"whitespace", "range", entryJSON(t, map[string]any{"kind": "context", "start_index": end, "end_index": end + 1, "body": "\n", "reason": "Space."}), nil},
+		{"wrong body", "body", entryJSON(t, with(good, "body", "The handler leaks `conn` on errors")), nil},
+		{"kind", "kind", entryJSON(t, with(good, "kind", "issue")), nil},
+		{"no comment", "comment", entryJSON(t, with(good, "comment", nil)), nil},
+		{"blank comment", "comment", entryJSON(t, with(good, "comment", " \n")), nil},
+		{"control comment", "comment", entryJSON(t, with(good, "comment", "### Bell\n\n\u0007")), nil},
+		{"marker comment", "comment", entryJSON(t, with(good, "comment", "### X\n\n"+MarkerSentinel+" -->")), nil},
+		{"huge comment", "comment", entryJSON(t, with(good, "comment", strings.Repeat("a", findingCommentLimitBytes+1))), nil},
+		{"credential comment", "credential", entryJSON(t, with(good, "comment", "### Leak\n\n"+credential)), nil},
+		{"credential path", "credential", entryJSON(t, with(good, "path", credential)), nil},
+		{"finding reason", "fields", entryJSON(t, with(good, "reason", "Because.")), nil},
+		{"context comment", "fields", entryJSON(t, with(with(good, "kind", "context"), "reason", "Why.")), nil},
+		{"context location", "fields", entryJSON(t, with(with(with(good, "kind", "context"), "comment", nil), "path", "a.go")), nil},
+		{"context without reason", "reason", entryJSON(t, with(with(good, "kind", "context"), "comment", nil)), nil},
+		{"line without path", "location", entryJSON(t, with(good, "line", 3)), nil},
+		{"bad side", "location", entryJSON(t, with(with(good, "path", "a.go"), "side", "UP")), nil},
+		{"quote outside body", "location", entryJSON(t, with(with(good, "path", "a.go"), "quote", "defer conn.Close()")), nil},
+		{"multi-line quote", "location", entryJSON(t, with(with(good, "path", "a.go"), "quote", "on error.\n")), nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := tc.args
+			if args == nil {
+				args = []string{"add"}
+			}
+			s.t = t
+			s.fail(tc.constraint, tc.stdin, args...)
+		})
+	}
+	s.t = t
+	if entries := s.ok("", "list")["entries"].([]any); len(entries) != 1 {
+		t.Fatalf("rejections changed accepted entries: %v", entries)
+	}
+	s.add(with(with(with(good, "path", "handler.go"), "line", 12), "quote", "`conn`"))
+	s.ok("", "finish")
+	findings, err := s.result(ProviderSource{Provider: "codex"})
+	if err != nil || len(findings) != 1 || findings[0].Side != SideRight || findings[0].Path != "handler.go" || findings[0].Line != 12 || findings[0].Quote != "`conn`" {
+		t.Fatalf("location semantics changed: %+v %v", findings, err)
+	}
+}
+
+func itoa(n int) string {
+	raw, _ := json.Marshal(n)
+	return string(raw)
+}
+
+func TestFindingToolRemovalKeepsIDsStableAcrossContinuation(t *testing.T) {
+	first, second := "A: first issue.", "B: second issue."
+	s := newToolSession(t, first+"\n"+second+"\n")
+	a := s.add(s.finding(first, "### First\n\nFirst issue."))
+	b := s.add(s.finding(second, "### Second\n\nSecond issue."))
+	b2 := s.add(s.finding(second, "### Second, restated\n\nA distinct concern in the same passage."))
+	s.ok("", "finish")
+	// A continuation turn is a new process reading the same saved state.
+	listing := s.ok("", "list")
+	var ids []string
+	for _, entry := range listing["entries"].([]any) {
+		ids = append(ids, entry.(map[string]any)["id"].(string))
+	}
+	if listing["complete"] != true || strings.Join(ids, ",") != strings.Join([]string{a, b, b2}, ",") {
+		t.Fatalf("continuation changed accepted state: %v", listing)
+	}
+	s.ok("", "remove", "--id", b)
+	if _, err := s.result(ProviderSource{Provider: "codex"}); err == nil {
+		t.Fatal("editing a finished result left it publishable")
+	}
+	// The removed entry's range remains covered by its same-range sibling.
+	s.ok("", "finish")
+	s.ok("", "remove", "--id", a)
+	s.fail("coverage", "", "finish")
+	s.fail("not_found", "", "remove", "--id", a)
+	replacement := s.add(s.finding(first, "### First, corrected\n\nFirst issue."))
+	if replacement == a || replacement == b {
+		t.Fatalf("removed ID %s reused", replacement)
+	}
+	s.ok("", "finish")
+	raw, _ := os.ReadFile(s.state)
+	var ids2 [][]string
+	for _, reviewerID := range []string{"codex-a", "codex-b"} {
+		findings, err := ValidateExtraction(ProviderSource{Provider: "codex", ReviewerID: reviewerID, Body: []byte(s.body)}, raw)
+		if err != nil || len(findings) != 2 {
+			t.Fatalf("%+v %v", findings, err)
+		}
+		ids2 = append(ids2, []string{findings[0].ID, findings[1].ID})
+		if findings[0].Comment != "### First, corrected\n\nFirst issue." || findings[0].ReviewerID != reviewerID {
+			t.Fatalf("replacement or reviewer identity lost: %+v", findings[0])
+		}
+	}
+	if ids2[0][0] != "codex-a-"+replacement || ids2[1][1] != "codex-b-"+b2 {
+		t.Fatalf("finding IDs are not reviewer instance plus entry ID: %v", ids2)
+	}
+}
+
+func TestValidateExtractionRejectsCorruptedResults(t *testing.T) {
+	praise, issue := "Tests pass.", "The parser drops the last token."
+	s := newToolSession(t, praise+"\n"+issue+"\n")
+	s.add(s.context(praise, "Positive check."))
+	s.add(with(s.finding(issue, "### Last token dropped\n\nThe parser drops it."), "path", "parse.go"))
+	s.ok("", "finish")
+	valid, _ := os.ReadFile(s.state)
+	source := ProviderSource{Provider: "codex", Body: []byte(s.body)}
+	if findings, err := ValidateExtraction(source, valid); err != nil || len(findings) != 1 {
+		t.Fatalf("valid result rejected: %v", err)
+	}
+	mutate := func(edit func(*FindingDocument)) []byte {
+		var doc FindingDocument
+		if err := json.Unmarshal(valid, &doc); err != nil {
+			t.Fatal(err)
+		}
+		edit(&doc)
+		raw, _ := json.Marshal(doc)
+		return raw
+	}
+	start, _ := s.span(issue)
+	for name, raw := range map[string][]byte{
+		"old version":          mutate(func(d *FindingDocument) { d.Version = "source-extraction.v3" }),
+		"other source":         mutate(func(d *FindingDocument) { d.SourceSHA256 = sha256Hex([]byte("other")) }),
+		"incomplete":           mutate(func(d *FindingDocument) { d.Complete = false }),
+		"counter behind IDs":   mutate(func(d *FindingDocument) { d.NextID = 2 }),
+		"offset-derived ID":    mutate(func(d *FindingDocument) { d.Selections[1].ID = "text-12-44" }),
+		"repeated ID":          mutate(func(d *FindingDocument) { d.Selections[1].ID = d.Selections[0].ID }),
+		"range past source":    mutate(func(d *FindingDocument) { d.Selections[1].End = len(s.body) + 1 }),
+		"context over finding": mutate(func(d *FindingDocument) { d.Selections[0].End = start + 3 }),
+		"uncovered text":       mutate(func(d *FindingDocument) { d.Selections = d.Selections[1:] }),
+		"missing comment":      mutate(func(d *FindingDocument) { d.Selections[1].Comment = "" }),
+		"marker comment":       mutate(func(d *FindingDocument) { d.Selections[1].Comment = MarkerSentinel }),
+		"missing side":         mutate(func(d *FindingDocument) { d.Selections[1].Side = "" }),
+		"unknown field":        bytes.Replace(valid, []byte(`"complete":`), []byte(`"extra":1,"complete":`), 1),
+		"trailing data":        append(append([]byte(nil), valid...), []byte(" {}")...),
+	} {
+		if _, err := ValidateExtraction(source, raw); reviewer.Classify(err) != reviewer.InvalidOutput {
+			t.Errorf("%s: corrupted result accepted or misclassified: %v", name, err)
+		}
+	}
+	leaked := mutate(func(d *FindingDocument) { d.Selections[0].Reason = "sk-ant-api03-" + strings.Repeat("A", 24) })
+	if _, err := ValidateExtraction(source, leaked); reviewer.Classify(err) != reviewer.CredentialDetected {
+		t.Fatalf("credential-bearing result accepted: %v", err)
+	}
+	// The CLI refuses to build on corrupted saved state rather than repairing it.
+	corrupt := mutate(func(d *FindingDocument) { d.Selections[1].ID = d.Selections[0].ID })
+	if err := os.WriteFile(s.state, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.fail("state", "", "finish")
+	s.fail("state", entryJSON(t, s.finding(issue, "### Another\n\nAnother concern.")), "add")
+}
+
+func TestFindingToolZeroFindingsAndEmptySource(t *testing.T) {
+	s := newToolSession(t, "No issues found. Tests pass.\n")
+	s.add(s.context("No issues found. Tests pass.", "The review reports no concerns."))
+	if got := s.ok("", "finish"); got["findings"] != float64(0) {
+		t.Fatalf("finish: %v", got)
+	}
+	findings, err := s.result(ProviderSource{Provider: "claude"})
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("zero-finding review not valid: %+v %v", findings, err)
+	}
+	for _, body := range []string{"", " \n\t\n"} {
+		empty := newToolSession(t, body)
+		empty.fail("session", "", "list")
+		if _, err := ValidateExtraction(ProviderSource{Provider: "claude", Body: []byte(body)}, []byte(`{}`)); reviewer.Classify(err) != reviewer.InvalidRequest {
+			t.Fatalf("empty native review %q treated as a result: %v", body, err)
+		}
 	}
 }
 
 func TestFindingToolConcurrentAdds(t *testing.T) {
-	dir := t.TempDir()
-	source := writeFile(t, dir, "source.md", "First issue.\nSecond issue.")
-	state := filepath.Join(dir, "findings.json")
+	s := newToolSession(t, "First issue.\nSecond issue.")
 	var wg sync.WaitGroup
 	for _, text := range []string{"First issue.", "Second issue."} {
+		stdin := entryJSON(t, s.finding(text, "### Issue\n\n"+text))
 		wg.Add(1)
-		go func(text string) {
+		go func() {
 			defer wg.Done()
-			if RunFindingTool([]string{"add"}, strings.NewReader(text), io.Discard, io.Discard, toolEnv(source, state)) != 0 {
+			if RunFindingTool([]string{"add"}, strings.NewReader(stdin), io.Discard, io.Discard, toolEnv(s.source, s.state)) != 0 {
 				t.Error("concurrent add failed")
 			}
-		}(text)
+		}()
 	}
 	wg.Wait()
-	if RunFindingTool([]string{"finish"}, strings.NewReader(""), io.Discard, io.Discard, toolEnv(source, state)) != 0 {
-		t.Fatal("lost concurrent accepted item")
+	if got := s.ok("", "finish"); got["findings"] != float64(2) {
+		t.Fatalf("lost concurrent accepted entry: %v", got)
 	}
 }
 
+// saveTestFinding records the whole native review as one finding, standing in
+// for an extraction agent in tests of the surrounding pipeline.
 func saveTestFinding(sourcePath, statePath string) error {
 	body, err := os.ReadFile(sourcePath)
 	if err != nil {
 		return err
 	}
+	entry, _ := json.Marshal(map[string]any{"kind": "finding", "start_index": 0, "end_index": len(body), "body": string(body), "comment": "### Finding\n\nThe native review reports this issue."})
 	var out bytes.Buffer
-	if RunFindingTool([]string{"add"}, bytes.NewReader(body), &out, io.Discard, toolEnv(sourcePath, statePath)) != 0 {
+	if RunFindingTool([]string{"add"}, bytes.NewReader(entry), &out, io.Discard, toolEnv(sourcePath, statePath)) != 0 {
 		return &testToolError{out.String()}
 	}
 	if RunFindingTool([]string{"finish"}, strings.NewReader(""), &out, io.Discard, toolEnv(sourcePath, statePath)) != 0 {

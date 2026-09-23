@@ -7,12 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const Parameter = "/multi-agent-reviewer/hosted/deployment"
@@ -53,28 +54,43 @@ type Workflow struct {
 func Decode(body []byte) (Snapshot, error) {
 	var snapshot Snapshot
 	if err := manifests.DecodeJSON(body, &snapshot); err != nil {
-		return snapshot, fmt.Errorf("deployment snapshot JSON is invalid")
+		return snapshot, failure.New("deployment snapshot JSON is invalid")
 	}
 	return snapshot, snapshot.Validate()
 }
 
+// Validate names the first rejected rule. The messages are fixed MAR text, so
+// callers can log them as the specific cause.
 func (s Snapshot) Validate() error {
-	if s.SchemaVersion != 1 || s.ImageRepository == "" || len(s.Images) == 0 || len(s.Tasks) == 0 || len(s.Functions) == 0 || s.Workflow.TimeoutSeconds < 1 || s.Workflow.ProviderConcurrency < 1 || s.Workflow.PlatformVersion == "" {
-		return fmt.Errorf("deployment snapshot configuration is incomplete")
+	if s.SchemaVersion != 1 {
+		return failure.New("deployment snapshot schema version is unsupported")
+	}
+	if s.ImageRepository == "" || len(s.Images) == 0 || len(s.Tasks) == 0 || len(s.Functions) == 0 || s.Workflow.TimeoutSeconds < 1 || s.Workflow.ProviderConcurrency < 1 || s.Workflow.PlatformVersion == "" {
+		return failure.New("deployment snapshot configuration is incomplete")
+	}
+	// The workflow deadline assumes the review Map runs every enabled
+	// reviewer in one wave.
+	if s.Workflow.ProviderConcurrency < reviewsettings.MaxEnabledReviewers {
+		return failure.New("deployment snapshot provider concurrency is below the enabled-reviewer limit")
 	}
 	for _, digest := range s.Images {
 		if !strings.HasPrefix(digest, "sha256:") || !artifacts.ValidSHA256(strings.TrimPrefix(digest, "sha256:")) {
-			return fmt.Errorf("deployment snapshot image digest is invalid")
+			return failure.New("deployment snapshot image digest is invalid")
 		}
 	}
 	for _, task := range s.Tasks {
-		if !taskDefinitionARN.MatchString(task.Definition) || s.Images[task.Image] == "" || task.CPU < 1 || task.MemoryMiB < 1 || task.TimeoutSeconds < 1 {
-			return fmt.Errorf("deployment snapshot task configuration is invalid")
+		switch {
+		case !taskDefinitionARN.MatchString(task.Definition):
+			return failure.New("deployment snapshot task definition ARN is invalid")
+		case s.Images[task.Image] == "":
+			return failure.New("deployment snapshot task image is not a configured image")
+		case task.CPU < 1 || task.MemoryMiB < 1 || task.TimeoutSeconds < 1:
+			return failure.New("deployment snapshot task resources are invalid")
 		}
 	}
 	for _, function := range s.Functions {
 		if function.MemoryMiB < 1 || function.TimeoutSeconds < 1 || (function.ReservedConcurrency != nil && *function.ReservedConcurrency < 0) {
-			return fmt.Errorf("deployment snapshot function configuration is invalid")
+			return failure.New("deployment snapshot function configuration is invalid")
 		}
 	}
 	return nil
@@ -82,7 +98,7 @@ func (s Snapshot) Validate() error {
 
 func Key(ref manifests.FixedObjectIdentity) (string, error) {
 	if ref.SizeBytes < 1 || ref.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(ref.SHA256) {
-		return "", fmt.Errorf("deployment snapshot reference is invalid")
+		return "", failure.New("deployment snapshot reference is invalid")
 	}
 	return "deployments/" + ref.SHA256 + ".json", nil
 }
@@ -92,11 +108,11 @@ func Retain(ctx context.Context, store artifacts.Store, bucket string, snapshot 
 		return nil, err
 	}
 	if store == nil {
-		return nil, fmt.Errorf("deployment snapshot requires immutable storage")
+		return nil, failure.New("deployment snapshot requires immutable storage")
 	}
 	body, err := json.Marshal(snapshot)
 	if err != nil {
-		return nil, err
+		return nil, failure.Wrap("deployment snapshot could not be encoded", err)
 	}
 	size, sum := artifacts.HashBytes(body)
 	ref := manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
@@ -106,7 +122,7 @@ func Retain(ctx context.Context, store artifacts.Store, bucket string, snapshot 
 	}
 	err = store.PutImmutable(ctx, bucket, key, bytes.NewReader(body), size, sum, "application/json")
 	if err != nil && !errors.Is(err, artifacts.ErrAlreadyExists) && !errors.Is(err, artifacts.ErrConditionalConflict) {
-		return nil, fmt.Errorf("deployment snapshot could not be retained: %w", err)
+		return nil, failure.Wrap("deployment snapshot could not be retained", err)
 	}
 	// Verify even a successful write, and never accept an existing object merely
 	// because its key contains the expected digest.
@@ -122,11 +138,11 @@ func Load(ctx context.Context, store artifacts.Store, bucket string, ref manifes
 		return Snapshot{}, err
 	}
 	if store == nil {
-		return Snapshot{}, fmt.Errorf("deployment snapshot storage is unavailable")
+		return Snapshot{}, failure.New("deployment snapshot storage is unavailable")
 	}
 	var body bytes.Buffer
 	if err := store.GetVerified(ctx, bucket, key, &body, ref.SizeBytes, ref.SHA256); err != nil {
-		return Snapshot{}, fmt.Errorf("deployment snapshot could not be verified: %w", err)
+		return Snapshot{}, failure.Wrap("deployment snapshot could not be verified", err)
 	}
 	return Decode(body.Bytes())
 }

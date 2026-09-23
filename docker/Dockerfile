@@ -58,11 +58,11 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.101.0_linux_amd64
 
 FROM runtime-base AS codex
-ENV MAR_NATIVE_VERSION=codex-0.155.1
+ENV MAR_NATIVE_VERSION=codex-0.156.1
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:f110cccdd50b0be8130b84f45b3144ea775c233f1c8bd8226da6ee719d63d206 \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.155.1-linux-x64.tgz \
+ADD --checksum=sha256:ded9840babeb511e79738ae708044ae489fbce50db7002b943b3195cf5ae6a25 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.156.1-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -77,21 +77,21 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.278
+ENV MAR_NATIVE_VERSION=claude-2.1.280
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:5c4735937844e84f8a93306e841a5b0e12252909b07870f789b190468da147ab \
+ADD --checksum=sha256:1e08503dbdf3c2cb0d706d32f3408277388d1c76ef108673e8fe42c1b322925b \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.278/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.280/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.2.7-6731160148115456
+ENV MAR_NATIVE_VERSION=antigravity-1.2.9-5905287731871744
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:e410dd56d8c213ef12643d3ff5eaaab57a17e05bbf72e9415322f23879fc4a18 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.7-6731160148115456/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:d9850373f3df866011024a961fa9740cc4adaac060eebe9c70fbf263ac6b2624 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.9-5905287731871744/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -102,12 +102,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/antigravity
 
 FROM runtime-base AS grok
-ENV MAR_NATIVE_VERSION=grok-1.0.40
+ENV MAR_NATIVE_VERSION=grok-1.0.41
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:92c997dfd109c0672d40d5ae6fbd15835d53ffaf12cf9ea124d22aaef3ff23fc \
+ADD --checksum=sha256:9ce03ed23e16ea01072b4496263d6213a27899e1e3e107f008d36edf82e70407 \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.40-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.41-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok

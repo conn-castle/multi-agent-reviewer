@@ -66,6 +66,7 @@ func TestLocalServicesFinalization(t *testing.T) {
 				t.Fatal(err)
 			}
 			fx.run.RunID, fx.provider.RunID, fx.norm.RunID = fx.runID, fx.runID, fx.runID
+			fx.extraction.RunID, fx.warnings.RunID = fx.runID, fx.runID
 			fx.store.objects = map[string][]byte{}
 			if failure {
 				fx.provider.Outcome = "failed"

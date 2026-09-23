@@ -72,11 +72,15 @@ func TestConfiguredRunRetainsReviewerAndSeparateSynthesisSelection(t *testing.T)
 	if provider.Model != "review-model" || provider.Reasoning != "high" {
 		t.Fatal(provider)
 	}
+	raw, _ = json.Marshal(ExtractRequest{RunID: run, Bucket: "mar-dev-bucket", Provider: "codex", ProviderAttemptID: attempt, NormalizationAttemptID: norm, Fixture: true})
+	if out, err = Extract(ctx, raw, Host{Store: store}); err != nil || out.Classification != "success" {
+		t.Fatal(out, err)
+	}
 	raw, _ = json.Marshal(NormalizeRequest{RunID: run, Bucket: "mar-dev-bucket", NormalizationAttemptID: norm, Providers: req.Providers, Fixture: true})
 	out, err = Normalize(ctx, raw, Host{Store: store, Schemas: func() (normalize.OperationSchemas, error) {
 		return normalize.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
 	}})
-	if err != nil || out.Status != StatusRecorded {
+	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 		t.Fatal(out, err)
 	}
 	var normalized manifests.NormalizationAttempt

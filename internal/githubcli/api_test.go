@@ -3,9 +3,15 @@ package githubcli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 func TestPostSendsJSONOnStdin(t *testing.T) {
@@ -23,10 +29,11 @@ func TestPostSendsJSONOnStdin(t *testing.T) {
 		return []byte(`{"id":1}`), nil
 	}}
 	payload := []byte(`{"event":"COMMENT"}`)
-	status, body, err := client.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", payload)
-	if err != nil || status == 0 {
-		t.Fatalf("status=%d err=%v", status, err)
+	resp, err := client.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", payload)
+	if err != nil || resp.Status != 201 {
+		t.Fatalf("status=%d err=%v", resp.Status, err)
 	}
+	body := resp.Body
 	if !containsArg(gotArgs, "--input") || !containsArg(gotArgs, "-") || !containsArg(gotArgs, "--method") || !containsArg(gotArgs, "POST") {
 		t.Fatalf("args=%v", gotArgs)
 	}
@@ -132,26 +139,55 @@ func TestViewerLoginRejectsMissingIdentity(t *testing.T) {
 	}
 }
 
-func TestParseDiagnosticAllowlistsFields(t *testing.T) {
+func TestParseDiagnosticKeepsTokensButNeverGitHubText(t *testing.T) {
 	diag := ParseDiagnostic(422, []byte(`{"message":"Cannot approve your own pull request","errors":[{"resource":"PullRequestReview","field":"event","code":"invalid","message":"secret ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}`))
-	if !strings.Contains(diag.Error(), "Cannot approve your own pull request") {
-		t.Fatalf("diag=%s", diag.Error())
-	}
-	if diag.Resource != "PullRequestReview" || diag.Field != "event" || diag.Code != "invalid" {
+	if diag.Resource != "PullRequestReview" || diag.Field != "event" || diag.Code != "invalid" || diag.Reason != "" || diag.Message != "GitHub request failed" {
 		t.Fatalf("diag=%+v", diag)
 	}
-	if strings.Contains(diag.Error(), "ghp_") {
-		t.Fatal("diagnostic echoed arbitrary error text")
+	if got := diag.Error(); got != "GitHub request failed (PullRequestReview event invalid)" {
+		t.Fatalf("diag=%s", got)
 	}
 }
 
-func TestParseDiagnosticAcceptsStringErrors(t *testing.T) {
-	diag := ParseDiagnostic(422, []byte(`{"message":"Validation Failed","errors":["Line could not be resolved","token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]}`))
-	if !strings.Contains(diag.Error(), "Line could not be resolved") || !strings.Contains(diag.Error(), "HTTP 422") {
-		t.Fatalf("diag=%s", diag.Error())
+// GitHub's own message text never survives; a known actionable message is
+// reported as a stable github_reason with a MAR-authored message.
+func TestParseDiagnosticMapsKnownGitHubMessagesToReason(t *testing.T) {
+	for _, tc := range []struct {
+		status        int
+		body          string
+		reason, text  string
+		forbiddenText string
+	}{
+		{422, `{"message":"Validation Failed","errors":["Line could not be resolved","token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]}`, "review_line_unresolved", "GitHub could not resolve a review comment line in the pull request diff (HTTP 422; github_reason=review_line_unresolved)", "Line could not be resolved"},
+		{422, `{"message":"Unprocessable Entity","errors":[{"resource":"PullRequestReviewComment","field":"line","code":"invalid","message":"pull_request_review_thread.line must be part of the diff"}]}`, "review_line_unresolved", "GitHub could not resolve a review comment line in the pull request diff (PullRequestReviewComment line invalid; github_reason=review_line_unresolved)", "must be part"},
+		{403, `{"message":"Resource not accessible by integration"}`, "integration_permission_missing", "GitHub App installation lacks permission for this resource (HTTP 403; github_reason=integration_permission_missing)", "Resource not accessible"},
+		{401, `{"message":"Bad credentials"}`, "bad_credentials", "GitHub rejected the credentials (HTTP 401; github_reason=bad_credentials)", "Bad credentials"},
+		{403, `{"message":"API rate limit exceeded for installation ID 1."}`, "rate_limited", "GitHub API rate limit exceeded (HTTP 403; github_reason=rate_limited)", "installation ID"},
+		{403, `{"message":"You have exceeded a secondary rate limit."}`, "secondary_rate_limited", "GitHub secondary rate limit exceeded (HTTP 403; github_reason=secondary_rate_limited)", "You have"},
+		{404, `{"message":"Not Found"}`, "not_found", "GitHub resource was not found (HTTP 404; github_reason=not_found)", "Not Found"},
+		{422, `{"message":"Some new GitHub wording"}`, "", "GitHub request failed (HTTP 422)", "wording"},
+	} {
+		diag := ParseDiagnostic(tc.status, []byte(tc.body))
+		if diag.Reason != tc.reason || diag.Error() != tc.text || strings.Contains(diag.Error(), tc.forbiddenText) || strings.Contains(diag.Error(), "ghp_") {
+			t.Errorf("%s: reason=%q error=%q", tc.body, diag.Reason, diag.Error())
+		}
 	}
-	if strings.Contains(diag.Error(), "ghp_") {
-		t.Fatal("diagnostic echoed a secret-bearing string error")
+}
+
+// A reason reaches RequestError text, so stage outcomes and logs that report
+// the request error name the actionable cause without GitHub's wording.
+func TestRequestErrorCarriesGitHubReason(t *testing.T) {
+	raw := []byte("HTTP/2.0 403 Forbidden\r\nX-Github-Request-Id: gql-9\r\n\r\n{\"message\":\"Resource not accessible by integration\"}")
+	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return raw, &CommandError{Name: "gh", ExitCode: 1, Stdout: raw}
+	}}
+	_, err := c.Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`))
+	var request *RequestError
+	if !errors.As(err, &request) || request.Diagnostic.Reason != "integration_permission_missing" || request.RequestID != "gql-9" {
+		t.Fatalf("request=%+v err=%v", request, err)
+	}
+	if !strings.Contains(err.Error(), "github_reason=integration_permission_missing") || strings.Contains(err.Error(), "Resource not accessible") {
+		t.Fatalf("err=%v", err)
 	}
 }
 
@@ -186,4 +222,81 @@ func containsEnv(env []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestSuccessStatusComesFromIncludedFrame(t *testing.T) {
+	respond := func(raw string) Client {
+		return Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) { return []byte(raw), nil }}
+	}
+	status, body, err := respond("HTTP/2.0 203 Non-Authoritative Information\r\nX-Github-Request-Id: get-1\r\n\r\n{\"id\":1}").Get(context.Background(), "repos/acme/widget")
+	if err != nil || status != 203 || string(body) != `{"id":1}` {
+		t.Fatalf("GET status=%d body=%s err=%v", status, body, err)
+	}
+	status, _, err = respond("[HTTP/2.0 200 OK\r\nX-Github-Request-Id: page-1\r\n\r\n[{\"id\":1}],HTTP/2.0 203 Non-Authoritative Information\r\nX-Github-Request-Id: page-2\r\n\r\n[{\"id\":2}]]").SlurpPages(context.Background(), "repos/acme/widget/pulls/3/reviews")
+	if err != nil || status != 203 {
+		t.Fatalf("paginated status=%d err=%v", status, err)
+	}
+	// GitHub answers review creation with 200; the hardcoded 201 is only the
+	// fallback for runners that return no --include frame.
+	resp, err := respond("HTTP/2.0 200 OK\r\nX-Github-Request-Id: post-1\r\n\r\n{\"id\":1}").Post(context.Background(), "repos/acme/widget/pulls/3/reviews", []byte(`{}`))
+	if err != nil || resp.Status != 200 || string(resp.Body) != `{"id":1}` {
+		t.Fatalf("POST status=%d body=%s err=%v", resp.Status, resp.Body, err)
+	}
+	status, _, err = respond(`{"id":1}`).Get(context.Background(), "repos/acme/widget")
+	if err != nil || status != 200 {
+		t.Fatalf("frameless GET status=%d err=%v", status, err)
+	}
+}
+
+func TestPostInvalidKeepsRequestIdentity(t *testing.T) {
+	body := `{"id":"PRIVATE_NOT_A_NUMBER"}`
+	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return []byte("HTTP/2.0 200 OK\r\nX-Github-Request-Id: post-accepted\r\n\r\n" + body), nil
+	}}
+	resp, err := c.Post(context.Background(), "repos/acme/widget/pulls/3/reviews?private=1", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	err = resp.Invalid(logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "stage", "finalize"), "GitHub review identity is invalid")
+	var record struct {
+		Level      string `json:"level"`
+		Msg        string `json:"msg"`
+		Operation  string `json:"operation"`
+		Endpoint   string `json:"endpoint"`
+		RequestID  string `json:"request_id"`
+		HTTPStatus int    `json:"http_status"`
+		Diagnostic string `json:"diagnostic"`
+		RunID      string `json:"run_id"`
+		Stage      string `json:"stage"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record) != nil || record.Level != "WARN" || record.Msg != "github_invalid_response" ||
+		record.RunID != "abcdefghijklmnop" || record.Stage != "finalize" ||
+		record.Operation != "POST" || record.Endpoint != "repos/acme/widget/pulls/3/reviews" || record.RequestID != "post-accepted" || record.HTTPStatus != 200 ||
+		!strings.Contains(record.Diagnostic, "GitHub review identity is invalid") || strings.Contains(logs.String(), "PRIVATE_") {
+		t.Fatalf("invalid-response record: %s", logs.String())
+	}
+	var request *RequestError
+	if !errors.As(err, &request) || request.RequestID != "post-accepted" || request.Diagnostic.Status != 200 ||
+		request.Operation != "POST" || request.Endpoint != "repos/acme/widget/pulls/3/reviews" || request.Transport != "response_validation" ||
+		request.ResponseSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(body))) || request.ResponseBytes != len(body) {
+		t.Fatalf("invalid POST response lost request identity: %+v", request)
+	}
+	if !strings.Contains(err.Error(), "GitHub review identity is invalid") || strings.Contains(err.Error(), "PRIVATE_") || strings.Contains(err.Error(), "private=1") {
+		t.Fatalf("unsafe or unspecific diagnostic: %v", err)
+	}
+}
+
+func TestViewerLoginInvalidBodyKeepsRequestIdentity(t *testing.T) {
+	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
+		return []byte("HTTP/2.0 200 OK\r\nX-Github-Request-Id: gql-invalid\r\n\r\n{\"data\":{\"viewer\":{\"login\":\"has space\"}}}"), nil
+	}}
+	_, err := c.ViewerLogin(context.Background())
+	var request *RequestError
+	if !errors.As(err, &request) || request.RequestID != "gql-invalid" || request.Diagnostic.Status != 200 || !strings.Contains(err.Error(), "identity is invalid") {
+		t.Fatalf("invalid GraphQL identity lost request identity: %v", err)
+	}
 }

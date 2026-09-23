@@ -1,0 +1,17 @@
+I reviewed `43c0d3e...1c2d250` (41 files, mostly telemetry/diagnostics hardening plus a new Step Functions join-evidence path). Working tree is clean, so the range diff was the whole scope.
+
+**Findings (1)**
+
+- `internal/reviewer/antigravity.go:67` — `--disable-slash-commands` removed, re-enabling native slash-command expansion for an agent that runs with `--dangerously-skip-permissions` inside the attacker-controlled PR checkout (`Dir: req.CheckoutPath`). PR-authored command definitions become reachable by the reviewer. This is documented as intentional (docs/agent-instructions.md, contract_test.go asserts the flag is absent), so it is flagged for confirmation of the threat-model decision rather than as an accidental regression. PLAUSIBLE, low severity.
+
+**Areas I checked and found correct** (worth recording, since several looked risky at first):
+
+- `infrastructure/lib/stack.ts:1645` — the new `$type(...) = 'array'` guard on `provider_results` does *not* break single-provider runs. jsonata's `evaluateStep` last-step shortcut returns the raw array when a final path step yields exactly one array value, so `[true]` stays an array while a scalar `true` is a boolean; this is exactly what the new `test/stack.test.ts` cases (`"one recorded"` vs `"scalar true"`) distinguish.
+- `ReportJoined` insertion is safe: `Output: "{% $states.input %}"` preserves the Normalize handoff, `addCatch(next)` prevents a reporting failure from blocking the review, and `ReportJoined` does not collide with `stageName`'s suffix matching.
+- `internal/reviewstatus/join.go` — `req.Providers` (from the original execution input) stays index-aligned with the Map's `provider_results`; `providers` is never rewritten mid-workflow. IAM grant `runs/*/status/` covers the new `status/join/` prefix.
+- `internal/telemetry/trace.go` — `BindRun`/`Reviewer`/`With` all take `Trace.mu`; `record` is mutex-guarded, so the concurrent `StartRequest` calls from the normalize extraction goroutines are safe. Ordering in `report.go` (`BindRun` before `telemetry.With`) is correct.
+- Phase-accounting refactors in `admission.go`, `cloudstage/{prepare,review,normalize,finalize}.go`, `finalize/finalize.go` and `webhook/handler.go`: every started phase is closed exactly once on all return paths; the `step()` closure correctly captures the reassignable `phase` variable.
+- `internal/prepare/prepare.go` `-c key=value` stripping correctly labels `git -c … fetch/checkout`; the new subcommand list matches the commands actually executed (no `clone`/`archive` remain).
+- `internal/postgres/postgres.go` — `databaseError` now returning `*dbError` makes `errors.As(err, &pgErr)` succeed for query errors, but no caller branches on that (`isRetryableDatabaseError` is only used on the open path), and the rendered message text is unchanged.
+- `internal/prepare/identity.go` — the `githubcli.HTTPFailure(...).(*githubcli.RequestError)` assertion on the success path cannot panic (`HTTPFailure` always returns `*RequestError`) and has no side effects.
+- `internal/normalize/findings.go` — the new group-phase `defer` only rewrites the last call record when it is the `group` record, and `result.LogBytes` is re-encoded after the merge, so the added `CallRecord` fields are not lost.

@@ -1,11 +1,12 @@
 package artifacts
 
 import (
-	"fmt"
 	"path"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 const (
@@ -16,21 +17,21 @@ const (
 // ValidRelativePath accepts a clean, slash-separated relative artifact path.
 func ValidRelativePath(value string) error {
 	if value == "" || len(value) > maxRelativeLength || !utf8.ValidString(value) {
-		return fmt.Errorf("artifact path is invalid")
+		return failure.New("artifact path is invalid")
 	}
 	if strings.Contains(value, "\\") || strings.HasPrefix(value, "/") {
-		return fmt.Errorf("artifact path is invalid")
+		return failure.New("artifact path is invalid")
 	}
 	if path.Clean(value) != value || value == "." || value == ".." || strings.HasPrefix(value, "../") {
-		return fmt.Errorf("artifact path is invalid")
+		return failure.New("artifact path is invalid")
 	}
 	for _, segment := range strings.Split(value, "/") {
 		if segment == "" || segment == "." || segment == ".." {
-			return fmt.Errorf("artifact path is invalid")
+			return failure.New("artifact path is invalid")
 		}
 		for _, r := range segment {
 			if r < 32 || r == 127 || unicode.Is(unicode.Cc, r) {
-				return fmt.Errorf("artifact path is invalid")
+				return failure.New("artifact path is invalid")
 			}
 		}
 	}
@@ -45,26 +46,26 @@ func RunPrefix(runID string) string {
 // RunKey joins a run prefix with a validated relative artifact path.
 func RunKey(runID, relative string) (string, error) {
 	if !ValidID(runID) {
-		return "", fmt.Errorf("run id is invalid")
+		return "", failure.New("run id is invalid")
 	}
 	return joinArtifactKey(RunPrefix(runID), relative)
 }
 
 func attemptSectionPrefix(runID, provider, attemptID, section string) (string, error) {
 	if !ValidID(runID) || !ValidID(attemptID) {
-		return "", fmt.Errorf("attempt identity is invalid")
+		return "", failure.New("attempt identity is invalid")
 	}
 	switch provider {
 	case "codex", "claude", "antigravity", "grok":
 	default:
-		return "", fmt.Errorf("provider is invalid")
+		return "", failure.New("provider is invalid")
 	}
 	return RunPrefix(runID) + "/providers/" + provider + "/" + section + "/" + attemptID, nil
 }
 
 func normalizationPrefix(runID, attemptID string) (string, error) {
 	if !ValidID(runID) || !ValidID(attemptID) {
-		return "", fmt.Errorf("attempt identity is invalid")
+		return "", failure.New("attempt identity is invalid")
 	}
 	return RunPrefix(runID) + "/normalization/" + attemptID, nil
 }
@@ -75,7 +76,7 @@ func joinArtifactKey(prefix, relative string) (string, error) {
 	}
 	key := prefix + "/" + relative
 	if len(key) > maxKeyLength {
-		return "", fmt.Errorf("artifact path is invalid")
+		return "", failure.New("artifact path is invalid")
 	}
 	return key, nil
 }
@@ -106,6 +107,29 @@ func NormalizationKey(runID, attemptID, relative string) (string, error) {
 		return "", err
 	}
 	return joinArtifactKey(prefix, relative)
+}
+
+// ExtractionPrefix is the S3 key prefix for one reviewer's per-source
+// extraction within a run-scoped normalization attempt. It is distinct from
+// the provider-writable review prefix and the grouping normalization prefix.
+func ExtractionPrefix(runID, reviewerKey, normalizationAttemptID string) (string, error) {
+	if !ValidID(runID) || !ValidID(normalizationAttemptID) || !validSegment(reviewerKey) {
+		return "", failure.New("extraction identity is invalid")
+	}
+	return RunPrefix(runID) + "/extraction/" + reviewerKey + "/" + normalizationAttemptID, nil
+}
+
+// ExtractionKey joins an extraction prefix with a validated relative path.
+func ExtractionKey(runID, reviewerKey, normalizationAttemptID, relative string) (string, error) {
+	prefix, err := ExtractionPrefix(runID, reviewerKey, normalizationAttemptID)
+	if err != nil {
+		return "", err
+	}
+	return joinArtifactKey(prefix, relative)
+}
+
+func validSegment(value string) bool {
+	return !strings.Contains(value, "/") && ValidRelativePath(value) == nil
 }
 
 // ManifestKey is the run completion marker.

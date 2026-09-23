@@ -19,6 +19,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -26,16 +28,30 @@ import (
 )
 
 type StartOptions struct {
-	Automatic              bool
-	Settings               *reviewsettings.Snapshot
-	Repository             string
-	PullNumber             int
-	Providers              []string
+	Automatic  bool
+	Settings   *reviewsettings.Snapshot
+	Repository string
+	PullNumber int
+	Providers  []string
+	Bucket     string
+	Fixture    bool
+	// ExpectUnreconciledFailure injects an uncommitted Grok branch. The
+	// reconciler cannot prove its outcome, so the fixture execution must fail
+	// with provider_reconciliation_failed before normalization.
+	ExpectUnreconciledFailure bool
+	LaunchFailedProvider      string
+	Stdout                    io.Writer
+}
+
+// Started identifies a started execution and the work it was given, so the
+// caller can verify committed artifacts after Wait.
+type Started struct {
+	ARN                    string
+	RunID                  string
 	Bucket                 string
+	NormalizationAttemptID string
+	Providers              []cloudstage.ProviderWork
 	Fixture                bool
-	ExpectFinalizerFailure bool
-	LaunchFailedProvider   string
-	Stdout                 io.Writer
 }
 
 type ExecutionInput struct {
@@ -51,9 +67,13 @@ type ExecutionInput struct {
 	Providers              []cloudstage.ProviderWork      `json:"providers"`
 }
 
-func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (string, error) {
+// Start stores the execution input and starts the hosted review or fixture
+// execution. A failure after the run ID is minted returns a Started with only
+// RunID set, so the caller's failure record is correlated with the run's
+// service failure records.
+func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (Started, error) {
 	if !opts.Fixture && outputs.SettingsTable != "" && opts.Settings == nil {
-		return "", fmt.Errorf("resolve repository settings before starting a hosted review")
+		return Started{}, failure.New("resolve repository settings before starting a hosted review")
 	}
 	if opts.Bucket == "" {
 		opts.Bucket = outputs.Bucket
@@ -65,7 +85,7 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 		opts.Repository = "acme/widget"
 	}
 	if err := validateStart(opts, outputs); err != nil {
-		return "", err
+		return Started{}, err
 	}
 	machine := outputs.StateMachineArn
 	if opts.Fixture {
@@ -73,23 +93,27 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	}
 	input, err := NewExecutionInput(opts)
 	if err != nil {
-		return "", err
+		return Started{}, err
 	}
+	// Service failure records from here on carry the run's correlation, and
+	// every failure returns the run ID so the caller's record carries it too.
+	ctx = logctx.With(ctx, "run_id", input.RunID)
+	minted := Started{RunID: input.RunID}
 	if !opts.Fixture && outputs.DeploymentParameter != "" {
 		snapshot, err := LoadDeployment(ctx, clients.SSM, outputs.DeploymentParameter)
 		if err != nil {
-			return "", err
+			return minted, err
 		}
 		input.Deployment, err = deployment.Retain(ctx, clients.Store, input.Bucket, snapshot)
 		if err != nil {
-			return "", err
+			return minted, err
 		}
 	} else if !opts.Fixture {
-		return "", fmt.Errorf("hosted deployment snapshot parameter is missing")
+		return minted, failure.New("hosted deployment snapshot parameter is missing")
 	}
 	raw, err := EncodeExecution(ctx, input, clients.Store)
 	if err != nil {
-		return "", fmt.Errorf("execution input could not be stored or encoded: %w", err)
+		return minted, failure.Wrap("execution input could not be stored or encoded: "+reviewer.FailureMessage(err), err)
 	}
 	if opts.Stdout != nil {
 		if opts.Fixture {
@@ -105,30 +129,53 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 		Input:           aws.String(string(raw)),
 	})
 	if err != nil {
-		return "", fmt.Errorf("hosted review execution could not be started")
+		return minted, serviceFailure(ctx, "hosted execution could not be started", "StepFunctions", "StartExecution", machine, err)
 	}
 	arn := aws.ToString(out.ExecutionArn)
 	if opts.Stdout != nil {
 		fmt.Fprintln(opts.Stdout, "execution:", arn)
 		fmt.Fprintln(opts.Stdout, "run id:", input.RunID)
 	}
-	return arn, nil
+	return Started{
+		ARN:                    arn,
+		RunID:                  input.RunID,
+		Bucket:                 input.Bucket,
+		NormalizationAttemptID: input.NormalizationAttemptID,
+		Providers:              input.Providers,
+		Fixture:                opts.Fixture,
+	}, nil
+}
+
+// serviceFailure keeps a fixed MAR message and appends only the allowlisted
+// AWS metadata (error code, HTTP status, request ID, transport) rendered by
+// artifacts.ServiceFailure. SDK error text is never rendered; the SDK error
+// stays reachable through errors.Is/As.
+func serviceFailure(ctx context.Context, message, service, operation, resource string, err error) error {
+	sf := artifacts.ServiceFailure(ctx, service, operation, resource, err)
+	detail, _ := artifacts.ServiceMessage(sf)
+	return failure.Wrap(message+": "+detail, sf)
 }
 
 func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
-	if opts.ExpectFinalizerFailure && opts.LaunchFailedProvider != "" {
-		return ExecutionInput{}, fmt.Errorf("launch-failed and finalizer-failure fixtures are mutually exclusive")
+	if opts.ExpectUnreconciledFailure && opts.LaunchFailedProvider != "" {
+		return ExecutionInput{}, failure.New("launch-failed and unreconciled-failure fixtures are mutually exclusive")
 	}
 	if opts.Settings != nil {
 		if err := opts.Settings.Validate(); err != nil {
 			return ExecutionInput{}, err
 		}
+		// Refused before any ID is minted or anything is retained or started;
+		// the error matches reviewsettings.ErrTooManyReviewers. Settings saved
+		// before the limit existed still load, so this is checked here too.
+		if err := opts.Settings.Settings.ValidateRoster(); err != nil {
+			return ExecutionInput{}, err
+		}
 		if opts.Fixture {
-			return ExecutionInput{}, fmt.Errorf("fixture execution cannot use live review settings")
+			return ExecutionInput{}, failure.New("fixture execution cannot use live review settings")
 		}
 		allowed := opts.Settings.Settings.Enabled()
 		if len(allowed) == 0 {
-			return ExecutionInput{}, fmt.Errorf("all reviewers are disabled for this repository")
+			return ExecutionInput{}, failure.New("all reviewers are disabled for this repository")
 		}
 		if len(opts.Providers) == 0 {
 			opts.Providers = allowed
@@ -142,15 +189,18 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		allowed := opts.Settings.Settings.Enabled()
 		for _, p := range providers {
 			if !slices.Contains(allowed, p) {
-				return ExecutionInput{}, fmt.Errorf("%s is disabled in repository settings", p)
+				return ExecutionInput{}, failure.New(p + " is disabled in repository settings")
 			}
 		}
 	}
-	if opts.ExpectFinalizerFailure && !slices.Contains(providers, reviewer.Grok) {
-		return ExecutionInput{}, fmt.Errorf("finalizer-failure fixture requires grok in the selected providers")
+	if opts.ExpectUnreconciledFailure && !opts.Fixture {
+		return ExecutionInput{}, failure.New("unreconciled-failure proof requires a fixture execution")
+	}
+	if opts.ExpectUnreconciledFailure && !slices.Contains(providers, reviewer.Grok) {
+		return ExecutionInput{}, failure.New("unreconciled-failure fixture requires grok in the selected providers")
 	}
 	if opts.LaunchFailedProvider != "" && (!opts.Fixture || !slices.Contains(providers, opts.LaunchFailedProvider)) {
-		return ExecutionInput{}, fmt.Errorf("launch-failed fixture provider must be selected")
+		return ExecutionInput{}, failure.New("launch-failed fixture provider must be selected")
 	}
 	runID, err := artifacts.NewID()
 	if err != nil {
@@ -185,7 +235,7 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 			ProviderAttemptID: providerAttempt,
 		}
 		if opts.Fixture {
-			item.ProductOutcome = fixtureOutcome(provider, opts.ExpectFinalizerFailure, opts.LaunchFailedProvider)
+			item.ProductOutcome = fixtureOutcome(provider, opts.ExpectUnreconciledFailure, opts.LaunchFailedProvider)
 		}
 		work = append(work, item)
 	}
@@ -201,11 +251,11 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 	}, nil
 }
 
-func fixtureOutcome(provider string, expectFinalizerFailure bool, launchFailedProvider string) string {
+func fixtureOutcome(provider string, expectUnreconciledFailure bool, launchFailedProvider string) string {
 	if provider == launchFailedProvider {
 		return "launch_failed"
 	}
-	if expectFinalizerFailure && provider == reviewer.Grok {
+	if expectUnreconciledFailure && provider == reviewer.Grok {
 		return "uncommitted"
 	}
 	if provider == reviewer.Claude {
@@ -225,8 +275,11 @@ func (r WaitResult) Failed() bool {
 	return r.Status == string(types.ExecutionStatusFailed) || r.Status == string(types.ExecutionStatusTimedOut) || r.Status == string(types.ExecutionStatusAborted)
 }
 
-func (r WaitResult) ProvedFinalizerFailure() bool {
-	return r.Failed() && r.Error == "finalizer_failed"
+// ProvedUnreconciledFailure reports the terminal error the unreconciled-failure
+// fixture must produce. Only the Step Functions error name is trusted; Cause
+// is free text and never proves an outcome.
+func (r WaitResult) ProvedUnreconciledFailure() bool {
+	return r.Failed() && r.Error == "provider_reconciliation_failed"
 }
 
 func rejectActiveAuth(ctx context.Context, api ECSAPI, outputs Outputs) error {
@@ -234,7 +287,7 @@ func rejectActiveAuth(ctx context.Context, api ECSAPI, outputs Outputs) error {
 		return nil
 	}
 	if api == nil || outputs.ClusterName == "" {
-		return fmt.Errorf("hosted auth configuration is invalid")
+		return failure.New("hosted auth configuration is invalid")
 	}
 	for _, task := range outputs.Auth {
 		family, err := taskDefinitionFamily(task.TaskDefinition)
@@ -248,10 +301,10 @@ func rejectActiveAuth(ctx context.Context, api ECSAPI, outputs Outputs) error {
 			MaxResults:    aws.Int32(1),
 		})
 		if err != nil {
-			return fmt.Errorf("hosted auth tasks could not be listed")
+			return serviceFailure(ctx, "hosted auth tasks could not be listed", "ECS", "ListTasks", family, err)
 		}
 		if len(out.TaskArns) > 0 {
-			return fmt.Errorf("hosted authentication is already running")
+			return failure.New("hosted authentication is already running")
 		}
 	}
 	return nil
@@ -266,7 +319,7 @@ func taskDefinitionFamily(arn string) (string, error) {
 		name = name[:colon]
 	}
 	if strings.TrimSpace(name) == "" {
-		return "", fmt.Errorf("hosted auth task definition is invalid")
+		return "", failure.New("hosted auth task definition is invalid")
 	}
 	return name, nil
 }
@@ -276,23 +329,23 @@ func validateStart(opts StartOptions, outputs Outputs) error {
 		return err
 	}
 	if opts.PullNumber < 1 {
-		return fmt.Errorf("pull request number is required")
+		return failure.New("pull request number is required")
 	}
 	bucket := opts.Bucket
 	if bucket == "" {
 		bucket = outputs.Bucket
 	}
 	if !artifacts.ValidBucket(bucket) {
-		return fmt.Errorf("S3 bucket name is invalid")
+		return failure.New("S3 bucket name is invalid")
 	}
 	if opts.Fixture {
 		if outputs.FixtureStateMachineArn == "" {
-			return fmt.Errorf("fixture state machine is not configured")
+			return failure.New("fixture state machine is not configured")
 		}
 		return nil
 	}
 	if outputs.StateMachineArn == "" {
-		return fmt.Errorf("live state machine is not configured")
+		return failure.New("live state machine is not configured")
 	}
 	return nil
 }
@@ -304,7 +357,7 @@ func Wait(ctx context.Context, api SFNAPI, arn string) (WaitResult, error) {
 			if ctx.Err() != nil {
 				return WaitResult{}, ctx.Err()
 			}
-			return WaitResult{}, fmt.Errorf("hosted execution could not be described: %w", err)
+			return WaitResult{}, serviceFailure(ctx, "hosted execution could not be described", "StepFunctions", "DescribeExecution", arn, err)
 		}
 		result := WaitResult{
 			Status: string(out.Status),
@@ -316,7 +369,7 @@ func Wait(ctx context.Context, api SFNAPI, arn string) (WaitResult, error) {
 		case types.ExecutionStatusSucceeded:
 			return result, nil
 		case types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
-			return result, fmt.Errorf("hosted execution %s", strings.ToLower(string(out.Status)))
+			return result, failure.New("hosted execution " + strings.ToLower(string(out.Status)))
 		}
 		select {
 		case <-ctx.Done():
@@ -329,7 +382,7 @@ func Wait(ctx context.Context, api SFNAPI, arn string) (WaitResult, error) {
 func NewHandoffID() (string, error) {
 	buf := make([]byte, 16)
 	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
-		return "", fmt.Errorf("handoff id could not be minted")
+		return "", failure.New("handoff id could not be minted")
 	}
 	return hex.EncodeToString(buf), nil
 }

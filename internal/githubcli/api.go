@@ -43,82 +43,111 @@ func apiArgs(extra ...string) []string {
 	return append(args, extra...)
 }
 
-// Get fetches one GitHub REST resource.
+// Get fetches one GitHub REST resource. A successful read reports the status
+// of the included response frame, or 200 when the runner returned a plain body.
 func (c Client) Get(ctx context.Context, path string) (int, []byte, error) {
 	path, err := SafeAPIPath(path)
 	if err != nil {
 		return 0, nil, err
 	}
-	out, err := c.read(ctx, "GET", path, apiArgs("--include", path))
+	resp, err := c.read(ctx, "GET", path, apiArgs("--include", path))
 	if err != nil {
-		status := StatusFromError(err, out)
-		if status == 0 {
-			status = 1
-		}
-		body, _ := responseBody(out)
-		return status, body, err
+		return failedStatus(resp, err), resp.body, err
 	}
-	body, _ := responseBody(out)
-	return 200, body, nil
+	return resp.statusOr(200), resp.body, nil
 }
 
-// SlurpPages paginates a collection at 100 items per page.
+// SlurpPages paginates a collection at 100 items per page. A successful read
+// reports the last page's included status, or 200 without an included frame.
 func (c Client) SlurpPages(ctx context.Context, path string) (int, []byte, error) {
 	path, err := SafeAPIPath(path)
 	if err != nil {
 		return 0, nil, err
 	}
 	args := []string{"--method", "GET", "-F", "per_page=100", "--include", "--paginate", "--slurp", path}
-	out, err := c.read(ctx, "GET/paginate", path, apiArgs(args...))
+	resp, err := c.read(ctx, "GET/paginate", path, apiArgs(args...))
 	if err != nil {
-		status := StatusFromError(err, out)
-		if status == 0 {
-			status = 1
-		}
-		body, _ := responseBody(out)
-		return status, body, err
+		return failedStatus(resp, err), resp.body, err
 	}
-	out, _ = responseBody(out)
 	var pages []json.RawMessage
-	if json.Unmarshal(bytes.TrimSpace(out), &pages) != nil {
-		return 200, nil, InvalidResponse("GET/paginate", path, out, "GitHub collection was not a complete JSON document")
+	if json.Unmarshal(bytes.TrimSpace(resp.body), &pages) != nil {
+		return resp.statusOr(200), nil, invalidResponse(ctx, "GET/paginate", path, resp, "GitHub collection was not a complete JSON document")
 	}
-	return 200, out, nil
+	return resp.statusOr(200), resp.body, nil
 }
 
-// Post sends JSON on stdin to a GitHub REST path.
-func (c Client) Post(ctx context.Context, path string, payload []byte) (int, []byte, error) {
+// failedStatus is the HTTP status of a failed request, or 1 when none is known.
+func failedStatus(resp response, err error) int {
+	var status int
+	var request *RequestError
+	if errors.As(err, &request) {
+		status = request.Diagnostic.Status
+	} else {
+		status = resp.failureStatus(err)
+	}
+	if status == 0 {
+		return 1
+	}
+	return status
+}
+
+// Response is one GitHub REST POST response: the included status (or 201),
+// the body without headers, and the parsed frame so a caller that rejects the
+// body can still report the request identity.
+type Response struct {
+	Status int
+	Body   []byte
+
+	path  string
+	frame response
+}
+
+// Invalid reports that GitHub accepted the request but its body failed the
+// caller's validation. reason must be a trusted MAR message, never decoder or
+// API text. The error keeps the request ID, HTTP status and response digest;
+// the github_invalid_response record is logged with ctx for correlation.
+func (r Response) Invalid(ctx context.Context, reason string) error {
+	return invalidResponse(ctx, "POST", r.path, r.frame, reason)
+}
+
+// Post sends JSON on stdin to a GitHub REST path. Writes are never replayed:
+// a lost response must be reconciled by the caller.
+func (c Client) Post(ctx context.Context, path string, payload []byte) (Response, error) {
 	path, err := SafeAPIPath(path)
 	if err != nil {
-		return 0, nil, err
+		return Response{}, err
 	}
 	if len(payload) == 0 {
-		return 0, nil, fmt.Errorf("GitHub request for %s failed", path)
+		return Response{}, fmt.Errorf("GitHub request for %s failed", path)
 	}
+	finish := requestTiming(ctx, "POST", path)
 	out, err := c.invoke(ctx, apiArgs("--include", "--method", "POST", "--input", "-", path), payload)
+	resp := parseResponse(out)
+	result := Response{Status: resp.statusOr(201), Body: resp.body, path: path, frame: resp}
 	if err != nil {
-		status := StatusFromError(err, out)
-		if status == 0 {
-			status = 1
-		}
-		body, _ := responseBody(out)
-		return status, body, requestFailure("POST", path, err, out)
+		failure := requestFailure("POST", path, err, resp)
+		finish(resp, failure)
+		result.Status = failedStatus(resp, failure)
+		return result, failure
 	}
-	body, _ := responseBody(out)
-	return 201, body, nil
+	finish(resp, nil)
+	return result, nil
 }
 
 // ViewerLogin returns the authenticated GitHub actor login. GraphQL's viewer
 // supports both user credentials and GitHub App installation tokens.
 func (c Client) ViewerLogin(ctx context.Context) (string, error) {
+	const operation, endpoint = "POST/viewer", "graphql"
+	finish := requestTiming(ctx, operation, endpoint)
 	out, err := c.invoke(ctx, apiArgs("--include", "graphql", "-f", "query=query { viewer { login } }"), nil)
-	body, _ := responseBody(out)
+	resp := parseResponse(out)
 	if err != nil {
-		status := StatusFromError(err, out)
-		if status == 401 || status == 403 {
-			return "", fmt.Errorf("GitHub authentication is required: %w", requestFailure("POST/viewer", "graphql", err, out))
+		failure := requestFailure(operation, endpoint, err, resp)
+		finish(resp, failure)
+		if status := failure.Diagnostic.Status; status == 401 || status == 403 {
+			return "", fmt.Errorf("GitHub authentication is required: %w", failure)
 		}
-		return "", requestFailure("POST/viewer", "graphql", err, out)
+		return "", failure
 	}
 	var result struct {
 		Data struct {
@@ -127,12 +156,17 @@ func (c Client) ViewerLogin(ctx context.Context) (string, error) {
 			} `json:"viewer"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil || strings.TrimSpace(result.Data.Viewer.Login) == "" {
-		return "", fmt.Errorf("GitHub authenticated actor identity is missing")
+	if err := json.Unmarshal(resp.body, &result); err != nil || strings.TrimSpace(result.Data.Viewer.Login) == "" {
+		err = invalidResponse(ctx, operation, endpoint, resp, "GitHub authenticated actor identity is missing")
+		finish(resp, err)
+		return "", err
 	}
 	if !validLogin(result.Data.Viewer.Login) {
-		return "", fmt.Errorf("GitHub authenticated actor identity is invalid")
+		err = invalidResponse(ctx, operation, endpoint, resp, "GitHub authenticated actor identity is invalid")
+		finish(resp, err)
+		return "", err
 	}
+	finish(resp, nil)
 	return result.Data.Viewer.Login, nil
 }
 
@@ -162,22 +196,6 @@ func SafeAPIPath(path string) (string, error) {
 		}
 	}
 	return path, nil
-}
-
-// StatusFromError extracts an HTTP status from a secret-safe command failure.
-func StatusFromError(err error, out []byte) int {
-	if _, headers := responseBody(out); headers != nil {
-		if status, e := strconv.Atoi(headers.Get("X-Mar-HTTP-Status")); e == nil {
-			return status
-		}
-	}
-	var ce *CommandError
-	blob := append([]byte{}, out...)
-	if errors.As(err, &ce) {
-		blob = append(blob, ce.Stderr...)
-		blob = append(blob, ce.Stdout...)
-	}
-	return statusFromOutput(blob)
 }
 
 func statusFromOutput(out []byte) int {
@@ -243,10 +261,13 @@ func FlattenSlurp(body []byte) ([]json.RawMessage, error) {
 	return items, nil
 }
 
-// Diagnostic is an allowlisted, bounded GitHub API error.
+// Diagnostic is an allowlisted, bounded GitHub API error. Message is always
+// MAR-authored: GitHub's own message text is never retained. A recognized
+// actionable GitHub message is kept only as the stable Reason slug.
 type Diagnostic struct {
 	Status   int
 	Message  string
+	Reason   string
 	Resource string
 	Field    string
 	Code     string
@@ -257,19 +278,45 @@ func (d Diagnostic) Error() string {
 	if msg == "" {
 		msg = "GitHub request failed"
 	}
+	var details []string
 	if d.Resource != "" || d.Field != "" || d.Code != "" {
-		return fmt.Sprintf("%s (%s %s %s)", msg, d.Resource, d.Field, d.Code)
+		details = append(details, fmt.Sprintf("%s %s %s", d.Resource, d.Field, d.Code))
+	} else if d.Status > 0 {
+		details = append(details, fmt.Sprintf("HTTP %d", d.Status))
 	}
-	if d.Status > 0 {
-		return fmt.Sprintf("%s (HTTP %d)", msg, d.Status)
+	if d.Reason != "" {
+		details = append(details, "github_reason="+d.Reason)
 	}
-	return msg
+	if len(details) == 0 {
+		return msg
+	}
+	return msg + " (" + strings.Join(details, "; ") + ")"
 }
 
-const maxDiagnosticRunes = 200
+// githubReasons maps the few actionable GitHub error messages to a stable
+// slug and a MAR-authored message, most specific first. Matching is on
+// lower-cased substrings of the message and string errors; nothing else from
+// the response survives.
+var githubReasons = []struct {
+	match   []string
+	reason  string
+	message string
+}{
+	{[]string{"line could not be resolved", "must be part of the diff"}, "review_line_unresolved", "GitHub could not resolve a review comment line in the pull request diff"},
+	{[]string{"secondary rate limit"}, "secondary_rate_limited", "GitHub secondary rate limit exceeded"},
+	{[]string{"rate limit exceeded"}, "rate_limited", "GitHub API rate limit exceeded"},
+	{[]string{"resource not accessible by integration"}, "integration_permission_missing", "GitHub App installation lacks permission for this resource"},
+	{[]string{"resource not accessible"}, "resource_not_accessible", "GitHub credential lacks permission for this resource"},
+	{[]string{"bad credentials"}, "bad_credentials", "GitHub rejected the credentials"},
+	{[]string{"requires authentication"}, "authentication_required", "GitHub requires authentication"},
+	{[]string{"not found"}, "not_found", "GitHub resource was not found"},
+	{[]string{"validation failed"}, "validation_failed", "GitHub rejected the request as invalid"},
+}
 
-// ParseDiagnostic extracts allowlisted GitHub error fields. Arbitrary response
-// text is never returned. Object and string error arrays are both accepted.
+// ParseDiagnostic extracts allowlisted GitHub error fields. GitHub's message
+// text is never returned: a recognized message becomes Reason with a
+// MAR-authored Message, and object errors keep only their bounded
+// resource/field/code tokens.
 func ParseDiagnostic(status int, body []byte) Diagnostic {
 	diag := Diagnostic{Status: status, Message: "GitHub request failed"}
 	var parsed struct {
@@ -279,54 +326,44 @@ func ParseDiagnostic(status int, body []byte) Diagnostic {
 	if json.Unmarshal(body, &parsed) != nil {
 		return diag
 	}
-	if msg := safeDiagText(parsed.Message, maxDiagnosticRunes); msg != "" {
-		diag.Message = msg
-	}
-	errors := bytes.TrimSpace(parsed.Errors)
-	if len(errors) == 0 {
-		return diag
-	}
+	texts := []string{parsed.Message}
+	errs := bytes.TrimSpace(parsed.Errors)
 	var objects []struct {
 		Resource string `json:"resource"`
 		Field    string `json:"field"`
 		Code     string `json:"code"`
+		Message  string `json:"message"`
 	}
-	if json.Unmarshal(errors, &objects) == nil && len(objects) > 0 {
+	var msgs []string
+	if len(errs) > 0 && json.Unmarshal(errs, &objects) == nil && len(objects) > 0 {
 		diag.Resource = clipToken(objects[0].Resource, 64)
 		diag.Field = clipToken(objects[0].Field, 64)
 		diag.Code = clipToken(objects[0].Code, 64)
-		return diag
+		texts = append(texts, objects[0].Message)
+	} else if len(errs) > 0 && json.Unmarshal(errs, &msgs) == nil {
+		texts = append(texts, msgs...)
 	}
-	var msgs []string
-	if json.Unmarshal(errors, &msgs) == nil && len(msgs) > 0 {
-		if extra := safeDiagText(msgs[0], maxDiagnosticRunes); extra != "" {
-			if diag.Message == "GitHub request failed" {
-				diag.Message = extra
-			} else if extra != diag.Message {
-				diag.Message = clipRunes(diag.Message+": "+extra, maxDiagnosticRunes)
-			}
-		}
-	}
+	diag.Reason, diag.Message = githubReason(texts, diag.Message)
 	return diag
 }
 
-func safeDiagText(value string, limit int) string {
-	if !utf8.ValidString(value) || reviewer.ContainsCredential([]byte(value)) {
-		return ""
+func githubReason(texts []string, fallback string) (string, string) {
+	lower := make([]string, 0, len(texts))
+	for _, text := range texts {
+		if utf8.ValidString(text) {
+			lower = append(lower, strings.ToLower(text))
+		}
 	}
-	return clipRunes(value, limit)
-}
-
-func clipRunes(value string, limit int) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
+	for _, known := range githubReasons {
+		for _, text := range lower {
+			for _, match := range known.match {
+				if strings.Contains(text, match) {
+					return known.reason, known.message
+				}
+			}
+		}
 	}
-	runes := []rune(value)
-	if len(runes) > limit {
-		return string(runes[:limit])
-	}
-	return value
+	return "", fallback
 }
 
 func clipToken(value string, limit int) string {

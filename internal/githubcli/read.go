@@ -10,29 +10,21 @@ import (
 
 // Only REST reads are replayed. Writes may have succeeded before their response
 // was lost, so their callers must reconcile instead of using this retry loop.
-func (c Client) read(ctx context.Context, operation, path string, args []string) ([]byte, error) {
-	var out []byte
+func (c Client) read(ctx context.Context, operation, path string, args []string) (response, error) {
+	var resp response
 	err := retry.Do(ctx, "github_read", func() error {
 		finish := requestTiming(ctx, operation, path)
-		var err error
-		out, err = c.invoke(ctx, args, nil)
-		if err == nil {
-			body, _ := responseBody(out)
-			if !json.Valid(body) {
-				err = InvalidResponse(operation, path, out, "GitHub response was not valid JSON")
-			}
-		}
-		finish(out, err)
+		out, err := c.invoke(ctx, args, nil)
+		resp = parseResponse(out)
 		if err != nil {
-			var invalid *RequestError
-			if errors.As(err, &invalid) {
-				return err
-			}
-			return requestFailure(operation, path, err, out)
+			err = requestFailure(operation, path, err, resp)
+		} else if !json.Valid(resp.body) {
+			err = invalidResponse(ctx, operation, path, resp, "GitHub response was not valid JSON")
 		}
-		return nil
+		finish(resp, err)
+		return err
 	}, transientRequestFailure)
-	return out, err
+	return resp, err
 }
 
 func transientRequestFailure(err error) bool {

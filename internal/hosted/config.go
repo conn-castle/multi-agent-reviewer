@@ -3,7 +3,6 @@ package hosted
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -71,10 +71,12 @@ type ECSAPI interface {
 func LoadClients(ctx context.Context) (Clients, error) {
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		return Clients{}, fmt.Errorf("AWS configuration could not be loaded: %w", err)
+		// The SDK text can name profiles and file paths; only the MAR
+		// message is rendered, and the cause stays reachable.
+		return Clients{}, failure.Wrap("AWS configuration could not be loaded; check AWS_PROFILE and the shared AWS config and credentials files", err)
 	}
 	if strings.TrimSpace(cfg.Region) == "" {
-		return Clients{}, fmt.Errorf("AWS region is not configured")
+		return Clients{}, failure.New("AWS region is not configured; set AWS_REGION or the profile's region")
 	}
 	return Clients{
 		Store:  &artifacts.S3{Client: s3.NewFromConfig(cfg)},
@@ -87,8 +89,11 @@ func LoadClients(ctx context.Context) (Clients, error) {
 
 func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 	out, err := api.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(OutputsParameter)})
-	if err != nil || out.Parameter == nil || out.Parameter.Value == nil {
-		return Outputs{}, fmt.Errorf("hosted operational configuration could not be read")
+	if err != nil {
+		return Outputs{}, serviceFailure(ctx, "hosted operational configuration could not be read", "SSM", "GetParameter", OutputsParameter, err)
+	}
+	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
+		return Outputs{}, failure.New("hosted operational configuration could not be read")
 	}
 	var decoded struct {
 		DeploymentParameter       string              `json:"deploymentParameter"`
@@ -104,12 +109,12 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		Auth                      map[string]AuthTask `json:"auth"`
 	}
 	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.StateMachineArn == "" || decoded.FixtureStateMachineArn == "" || decoded.Bucket == "" {
-		return Outputs{}, fmt.Errorf("hosted operational configuration is invalid")
+		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
 	appID, appErr := parseGitHubID(decoded.GitHubAppID)
 	installationID, installationErr := parseGitHubID(decoded.GitHubInstallationID)
 	if appErr != nil || installationErr != nil {
-		return Outputs{}, fmt.Errorf("hosted operational configuration is invalid")
+		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
 	return Outputs{
 		DeploymentParameter:       decoded.DeploymentParameter,
@@ -128,14 +133,14 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 
 func LoadDeployment(ctx context.Context, api SSMAPI, parameter string) (deployment.Snapshot, error) {
 	if api == nil || parameter != deployment.Parameter {
-		return deployment.Snapshot{}, fmt.Errorf("deployment snapshot parameter configuration is invalid")
+		return deployment.Snapshot{}, failure.New("deployment snapshot parameter configuration is invalid")
 	}
 	out, err := api.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(parameter)})
 	if err != nil {
-		return deployment.Snapshot{}, artifacts.ServiceFailure("SSM", "GetParameter", parameter, err)
+		return deployment.Snapshot{}, serviceFailure(ctx, "deployment snapshot could not be read", "SSM", "GetParameter", parameter, err)
 	}
 	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
-		return deployment.Snapshot{}, fmt.Errorf("deployment snapshot configuration could not be read")
+		return deployment.Snapshot{}, failure.New("deployment snapshot configuration could not be read")
 	}
 	return deployment.Decode([]byte(*out.Parameter.Value))
 }
@@ -150,7 +155,7 @@ func parseGitHubID(raw json.RawMessage) (int64, error) {
 	}
 	var s string
 	if json.Unmarshal(raw, &s) != nil {
-		return 0, fmt.Errorf("invalid")
+		return 0, failure.New("invalid")
 	}
 	s = strings.TrimSpace(s)
 	if s == "" {

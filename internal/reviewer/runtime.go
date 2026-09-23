@@ -2,8 +2,11 @@ package reviewer
 
 import (
 	"os"
+	"regexp"
 	"strings"
 )
+
+var authFailureDiagnostic = regexp.MustCompile(`(?i)\b(?:authentication required|not logged in|not authenticated|not signed in|login required|sign in|sign-in|unauthenticated|please log in|please login|logged out)\b`)
 
 type projectedRuntime struct {
 	Root string
@@ -84,12 +87,12 @@ func classifyNativeFailure(provider, phase string, result ProcessResult, runErr 
 		}
 		if Classify(runClassified) == NativeFailed {
 			if class, message, terminal := classifyProcessFailure(provider, result); terminal {
-				failure := processResultError(provider, phase, class, message, result)
+				failure := withReason(processResultError(provider, phase, class, message, result), processFailureReason(class))
 				result.zero()
 				return failure
 			}
 			if result.ExitCode != 0 || result.Signal != "" {
-				failure := processResultError(provider, phase, NativeFailed, "native process exited nonzero", result)
+				failure := withReason(processResultError(provider, phase, NativeFailed, "native process exited nonzero", result), "native_exit_nonzero")
 				result.zero()
 				return failure
 			}
@@ -99,36 +102,46 @@ func classifyNativeFailure(provider, phase string, result ProcessResult, runErr 
 	}
 	if result.Signal != "" || result.ExitCode != 0 {
 		if class, message, terminal := classifyProcessFailure(provider, result); terminal {
-			failure := processResultError(provider, phase, class, message, result)
+			failure := withReason(processResultError(provider, phase, class, message, result), processFailureReason(class))
 			result.zero()
 			return failure
 		}
-		failure := processResultError(provider, phase, NativeFailed, "native process exited nonzero", result)
+		failure := withReason(processResultError(provider, phase, NativeFailed, "native process exited nonzero", result), "native_exit_nonzero")
 		result.zero()
 		return failure
 	}
 	return nil
 }
 
-func classifyProcessFailure(provider string, result ProcessResult) (Classification, string, bool) {
-	text := strings.ToLower(string(result.Stdout) + "\n" + string(result.Stderr))
-	for _, marker := range []string{
-		"authentication required",
-		"not logged in",
-		"not authenticated",
-		"not signed in",
-		"login required",
-		"sign in",
-		"sign-in",
-		"unauthenticated",
-		"please log in",
-		"please login",
-		"logged out",
-	} {
-		if strings.Contains(text, marker) {
-			return AuthenticationRequired, "subscription authentication is required", true
-		}
+// processFailureReason is the stable slug of a terminal diagnosis recognized
+// in native process output.
+func processFailureReason(class Classification) string {
+	switch class {
+	case AuthenticationRequired:
+		return "native_authentication_required"
+	case LaunchFailed:
+		return "native_sandbox_start_failed"
+	case UsageLimit:
+		return "native_usage_limit"
 	}
+	return ""
+}
+
+func withReason(err error, reason string) error {
+	if typed, ok := err.(*Error); ok {
+		typed.Reason = reason
+	}
+	return err
+}
+
+func classifyProcessFailure(provider string, result ProcessResult) (Classification, string, bool) {
+	// Native stdout can contain the review itself, including comments about
+	// login code. Only process diagnostics can establish an auth failure.
+	stderr := string(result.Stderr)
+	if authFailureDiagnostic.MatchString(stderr) {
+		return AuthenticationRequired, "subscription authentication is required", true
+	}
+	text := strings.ToLower(stderr)
 	if strings.Contains(text, "sandbox could not enforce") || strings.Contains(text, "bwrap exec failed") {
 		return LaunchFailed, "native sandbox could not start", true
 	}

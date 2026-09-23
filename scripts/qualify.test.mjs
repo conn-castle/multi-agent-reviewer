@@ -1,22 +1,106 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {readFileSync, mkdtempSync, mkdirSync} from 'node:fs';
+import {copyFileSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
 import {resolve, join} from 'node:path';
 
-test('unreadable native settings retain a terminal failure report without invoking providers',()=>{
-  const root=resolve(import.meta.dirname,'..');
+const root=resolve(import.meta.dirname,'..');
+const gitPath=spawnSync('sh',['-c','command -v git'],{encoding:'utf8'}).stdout.trim();
+
+// Each case runs a copy of qualify.mjs in its own Git repository with a PATH
+// holding only git and the stubs it names, so steps never touch this checkout
+// and an absent stub is a real spawn failure.
+function candidate(stubs) {
   mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
   const work=mkdtempSync(join(root,'.agent-layer/tmp/qualification-script-test-'));
-  const result=spawnSync(process.execPath,['scripts/qualify.mjs','native-containers'],{
-    cwd:root,encoding:'utf8',env:{...process.env,MAR_QUALIFICATION_SETTINGS:join(work,'missing.json')},
-  });
-  assert.equal(result.status,1);
+  const repo=join(work,'repo'), bin=join(work,'bin');
+  mkdirSync(join(repo,'scripts'),{recursive:true});
+  mkdirSync(bin);
+  copyFileSync(join(root,'scripts/qualify.mjs'),join(repo,'scripts/qualify.mjs'));
+  assert.equal(spawnSync(gitPath,['init','-q'],{cwd:repo}).status,0);
+  symlinkSync(gitPath,join(bin,'git'));
+  for(const [name,body] of Object.entries(stubs)) writeFileSync(join(bin,name),'#!/bin/sh\n'+body+'\n',{mode:0o755});
+  return {repo,bin};
+}
+
+function qualify({repo,bin},mode,env={}) {
+  const result=spawnSync(process.execPath,[join(repo,'scripts/qualify.mjs'),mode],{cwd:repo,encoding:'utf8',env:{...process.env,PATH:bin,...env}});
   const directory=result.stdout.match(/^Qualification evidence: (.+)$/m)?.[1];
   assert.ok(directory,'must print the retained report directory');
-  const report=JSON.parse(readFileSync(join(directory,'report.json'),'utf8'));
+  return {result,directory,report:JSON.parse(readFileSync(join(directory,'report.json'),'utf8'))};
+}
+
+test('unreadable native settings retain a terminal failure report without invoking providers',()=>{
+  const repo=candidate({});
+  const {result,report}=qualify(repo,'native-containers',{MAR_QUALIFICATION_SETTINGS:join(repo.repo,'missing.json')});
+  assert.equal(result.status,1);
   assert.equal(report.status,'failed');
   assert.ok(report.completed);
   assert.deepEqual(report.steps,[],'must not start native or service work');
+  assert.equal(report.failure.reason,'missing_prerequisite');
   assert.ok(!result.stderr.includes('at Object.'),'must use the handled failure path');
+});
+
+test('a missing prerequisite is reported by reason before any step',()=>{
+  const repo=candidate({});
+  const {result,report}=qualify(repo,'native-e2e',{MAR_QUALIFICATION_REPOSITORY:''});
+  assert.equal(result.status,1);
+  assert.deepEqual(report.steps,[]);
+  assert.deepEqual(report.failure,{reason:'missing_prerequisite',message:'Missing MAR_QUALIFICATION_REPOSITORY'});
+});
+
+test('a failed local step records its exit and step_failed',()=>{
+  const repo=candidate({docker:'exit 1'});
+  const {result,report}=qualify(repo,'local');
+  assert.equal(result.status,1);
+  assert.equal(report.status,'failed');
+  assert.equal(report.steps.length,1);
+  assert.equal(report.steps[0].name,'services');
+  assert.equal(report.steps[0].exit,1);
+  assert.equal(report.failure.reason,'step_failed');
+});
+
+test('a command that cannot start is a spawn_error, not a step failure',()=>{
+  const repo=candidate({docker:'exit 0'});
+  const {result,report}=qualify(repo,'local');
+  assert.equal(result.status,1);
+  const go=report.steps.find(step=>step.name==='go');
+  assert.equal(go.error,'ENOENT');
+  assert.equal(go.exit,null);
+  assert.equal(report.failure.reason,'spawn_error');
+});
+
+test('a candidate change during qualification is candidate_changed',()=>{
+  const repo=candidate({docker:': > scripts/changed-during-qualification.mjs',go:'exit 0',node:'exit 0'});
+  const {result,report}=qualify(repo,'local');
+  assert.equal(result.status,1);
+  assert.ok(report.steps.every(step=>step.exit===0));
+  assert.equal(report.failure.reason,'candidate_changed');
+});
+
+test('skipped Go tests are recorded, not hidden inside a pass',()=>{
+  const events=[
+    {Action:'run',Package:'example/pkg',Test:'TestNeedsDocker'},
+    {Action:'skip',Package:'example/pkg',Test:'TestNeedsDocker'},
+    {Action:'skip',Package:'example/empty'},
+    {Action:'pass',Package:'example/pkg',Test:'TestPlain'},
+  ].map(event=>"'"+JSON.stringify(event)+"'").join(' ');
+  // printf is a shell builtin; the stub PATH holds no other tools.
+  const repo=candidate({docker:'exit 0',node:'exit 0',go:'if [ "$1" = test ]; then printf \'%s\\n\' '+events+'; fi\nexit 0'});
+  const {result,directory,report}=qualify(repo,'local');
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(report.status,'passed');
+  assert.equal(report.failure,undefined);
+  const go=report.steps.find(step=>step.name==='go');
+  assert.deepEqual(go.skipped,[{package:'example/pkg',test:'TestNeedsDocker'}]);
+  assert.ok(readFileSync(join(directory,'go.log'),'utf8').includes('"Action":"skip"'),'raw go test -json output is retained');
+});
+
+test('local qualification runs every script test file',()=>{
+  const repo=candidate({docker:'exit 0',go:'exit 0',node:'printf \'%s\\n\' "$@" > "${0%/*}/node-args"'});
+  const {result}=qualify(repo,'local');
+  assert.equal(result.status,0,result.stderr);
+  const ran=readFileSync(join(repo.bin,'node-args'),'utf8').trim().split('\n').filter(arg=>arg!=='--test').sort();
+  const expected=readdirSync(join(root,'scripts')).filter(name=>name.endsWith('.test.mjs')).map(name=>'scripts/'+name).sort();
+  assert.deepEqual(ran,expected);
 });

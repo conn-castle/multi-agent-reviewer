@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -23,10 +27,10 @@ func TestFailureDetailKeepsSafeDiagnosisOnly(t *testing.T) {
 		t.Fatal("unclassified error was exposed")
 	}
 	out = withFailureDetail(Outcome{Status: StatusFinalizerFailed}, &finalize.Error{Phase: "github", Message: "GitHub review rejected"})
-	if out.Phase != "github" || out.Message != "GitHub review rejected" {
+	if out.Phase != "github" || out.Message != "finalizer github: GitHub review rejected" {
 		t.Fatalf("lost finalizer phase: %+v", out)
 	}
-	service := artifacts.ServiceFailure("S3", "PutObject", "runs/abcdefghijklmnop/head.json", context.DeadlineExceeded)
+	service := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/head.json", context.DeadlineExceeded)
 	out = withFailureDetail(Outcome{Status: StatusRecorded}, service)
 	if message, ok := artifacts.ServiceMessage(service); !ok || out.Message != message {
 		t.Fatalf("lost service diagnosis: %+v", out)
@@ -78,8 +82,8 @@ func TestDecodePrepareRejectsDisabledAndUnknownReviewers(t *testing.T) {
 	if err == nil || err.Error() != "selected reviewer codex is disabled" {
 		t.Fatalf("disabled reviewer: %v", err)
 	}
-	_, err = DecodePrepare(encode([]ProviderWork{{Provider: "unknown", ProviderAttemptID: "codexattempt0001"}}, &s))
-	if err == nil || !strings.Contains(err.Error(), `unknown provider "unknown"`) {
+	_, err = DecodePrepare(encode([]ProviderWork{{Provider: "raw-provider-text", ProviderAttemptID: "codexattempt0001"}}, &s))
+	if err == nil || reviewer.FailureMessage(err) != "provider work names an unknown provider; use codex, claude, antigravity, grok" || strings.Contains(err.Error(), "raw-provider-text") {
 		t.Fatalf("unknown provider: %v", err)
 	}
 }
@@ -201,5 +205,38 @@ func TestSecretSafeRequestErrors(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "ghs_") {
 		t.Fatalf("secret leaked: %v", err)
+	}
+}
+
+// A finalizer failure keeps its authored cause: the database SQLSTATE or the
+// GitHub request identity survives next to the finalizer's reason, in both
+// the stage outcome and the stage_failure record.
+func TestStageFailureKeepsFinalizerCauseDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		phase string
+		want  []string
+	}{
+		{name: "database", phase: "database", err: &finalize.Error{Phase: "database", Message: "history write failed", Cause: failure.New("insert review history (SQLSTATE 23505, constraint review_history_pkey)")},
+			want: []string{"history write failed", "SQLSTATE 23505", "review_history_pkey"}},
+		{name: "github", phase: "github", err: fmt.Errorf("finalize: %w", &finalize.Error{Phase: "github", Message: "GitHub review rejected", Cause: githubcli.HTTPFailure("POST", "repos/acme/widget/pulls/3/reviews", 422, http.Header{"X-Github-Request-Id": []string{"trace-123"}}, nil, errors.New("PRIVATE response"))}),
+			want: []string{"GitHub review rejected", "http_status=422", "request_id=trace-123"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			runErr := tc.err
+			out := Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}
+			describeStage("finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			record := onlyRecord(t, records(), "stage_failure")
+			for _, want := range tc.want {
+				if !strings.Contains(out.Message, want) || !strings.Contains(fmt.Sprint(record["message"]), want) {
+					t.Fatalf("missing %q: outcome=%+v record=%v", want, out, record)
+				}
+			}
+			if out.Phase != tc.phase || strings.Contains(out.Message, "PRIVATE") {
+				t.Fatalf("outcome=%+v", out)
+			}
+		})
 	}
 }

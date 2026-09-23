@@ -1,58 +1,148 @@
 #!/usr/bin/env node
 // Build release binaries from already-published, digest-pinned images.
 // This command never uploads artifacts or accesses an AWS account.
+// A failure is one JSON line on stderr: msg release_package_failed, a stable
+// reason, and a MAR-authored detail. Build tools keep their own output.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 
-const { values } = parseArgs({ options: {
-  version: { type: "string" }, images: { type: "string" }, out: { type: "string" },
-} });
-if (!/^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(values.version ?? "") || !values.images || !values.out) {
-  throw new Error("Usage: node scripts/package-release.mjs --version vX.Y.Z --images images.json --out <new-directory>");
+// The single list of release image targets; release.yml and the package
+// privacy gate read it from here. checkImageParameters ties it to the stack.
+export const targets = ["trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status", "management"];
+const usage = "Usage: node scripts/package-release.mjs --version vX.Y.Z --images images.json --out <new-directory>";
+const imageReference = /^ghcr\.io\/[a-z0-9/_.-]+@sha256:[a-f0-9]{64}$/;
+
+function failure(reason, detail, fields = {}) {
+  return Object.assign(new Error(detail), { reason, fields });
 }
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const out = path.resolve(values.out);
-const targets = ["trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status", "management"];
-const images = JSON.parse(fs.readFileSync(values.images, "utf8"));
-if (Object.keys(images).sort().join() !== [...targets].sort().join() ||
-    targets.some(target => !/^ghcr\.io\/[a-z0-9/_.-]+@sha256:[a-f0-9]{64}$/.test(images[target]))) {
-  throw new Error(`images.json must contain exactly ${targets.length} digest-pinned GHCR references`);
+
+// Runs a build tool with its own output inherited; a failure names the step.
+function run(reason, detail, command, args, options) {
+  try {
+    execFileSync(command, args, options);
+  } catch (error) {
+    throw failure(reason, detail, { exit_code: error.status ?? undefined, signal: error.signal ?? undefined, code: error.code });
+  }
 }
-fs.mkdirSync(path.dirname(out), { recursive: true });
-fs.mkdirSync(out); // Refuse to overwrite an earlier release build.
-const assembly = path.join(out, "assembly");
-execFileSync(process.execPath, ["node_modules/aws-cdk/bin/cdk", "synth", "MarAssets", "MultiAgentReviewer", "--output", assembly,
-  "--no-version-reporting", "--no-path-metadata", "--no-asset-metadata", "--lookups", "false", "--quiet"], {
-  cwd: path.join(root, "infrastructure"), stdio: "inherit",
-});
-const bundle = {
-  version: values.version, images,
-  assets_template: JSON.parse(fs.readFileSync(path.join(assembly, "MarAssets.template.json"), "utf8")),
-  application_template: JSON.parse(fs.readFileSync(path.join(assembly, "MultiAgentReviewer.template.json"), "utf8")),
-};
-const source = fs.mkdtempSync(path.join(out, "build-"));
-for (const entry of ["go.mod", "go.sum", "internal", "cmd/mar"]) {
-  fs.cpSync(path.join(root, entry), path.join(source, entry), { recursive: true });
+
+// Mirrors imageParameter in infrastructure/lib/release.ts and the installer's
+// CloudFormation parameter names: review-status -> ReviewStatusDigest.
+function imageParameter(target) {
+  return target.split("-").map(part => part[0].toUpperCase() + part.slice(1)).join("") + "Digest";
 }
-const raw = JSON.stringify(bundle);
-fs.writeFileSync(path.join(source, "internal/install/assets/release.json"), raw);
-fs.writeFileSync(path.join(out, "release.json"), raw);
-const checksums = [];
-for (const platform of ["linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"]) {
-  const [GOOS, GOARCH] = platform.split("/");
-  const dir = path.join(out, `${GOOS}-${GOARCH}`);
-  fs.mkdirSync(dir);
-  execFileSync("go", ["build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", "-o", path.join(dir, "mar"), "./cmd/mar"], {
-    cwd: source, env: { ...process.env, CGO_ENABLED: "0", GOOS, GOARCH }, stdio: "inherit",
+
+function parseOptions(args) {
+  let values;
+  try {
+    ({ values } = parseArgs({ args, options: {
+      version: { type: "string" }, images: { type: "string" }, out: { type: "string" },
+    } }));
+  } catch {
+    throw failure("usage", usage);
+  }
+  if (!/^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(values.version ?? "") || !values.images || !values.out) {
+    throw failure("usage", usage);
+  }
+  return values;
+}
+
+// Names every missing, extra and malformed target instead of one generic error.
+function parseImages(text) {
+  let images;
+  try { images = JSON.parse(text); } catch { throw failure("invalid_images", "images.json is not valid JSON"); }
+  if (images === null || typeof images !== "object" || Array.isArray(images)) {
+    throw failure("invalid_images", "images.json must be a JSON object mapping each target to an image reference");
+  }
+  const missing = targets.filter(target => !Object.hasOwn(images, target));
+  const extra = Object.keys(images).filter(key => !targets.includes(key));
+  const invalid = targets.filter(target => Object.hasOwn(images, target) &&
+    !(typeof images[target] === "string" && imageReference.test(images[target])));
+  if (missing.length || extra.length || invalid.length) {
+    throw failure("invalid_images", `images.json invalid: missing=[${missing}] extra=[${extra}] invalid=[${invalid}]; each of the ${targets.length} targets needs a digest-pinned GHCR reference`);
+  }
+  return images;
+}
+
+// The installer supplies one digest parameter per release target. A stack
+// target without a release image would otherwise fail only at install time.
+export function checkImageParameters(template) {
+  const actual = Object.keys(template?.Parameters ?? {}).filter(name => name.endsWith("Digest"));
+  const expected = targets.map(imageParameter);
+  const missing = expected.filter(name => !actual.includes(name));
+  const extra = actual.filter(name => !expected.includes(name));
+  if (missing.length || extra.length) {
+    throw failure("template_parameters_mismatch", `Application template image parameters differ from release targets: missing=[${missing}] extra=[${extra}]`);
+  }
+}
+
+function main(args) {
+  const values = parseOptions(args);
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const out = path.resolve(values.out);
+  let text;
+  try { text = fs.readFileSync(values.images, "utf8"); } catch (error) {
+    throw failure("images_unreadable", "images.json could not be read", { code: error.code });
+  }
+  const images = parseImages(text);
+  if (fs.existsSync(out)) throw failure("output_exists", `Release output ${out} already exists; choose a new directory`);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.mkdirSync(out); // Refuse to overwrite an earlier release build.
+  const assembly = path.join(out, "assembly");
+  run("cdk_synth_failed", "CDK synthesis of the release templates failed", process.execPath, ["node_modules/aws-cdk/bin/cdk", "synth",
+    "MarAssets", "MultiAgentReviewer", "--output", assembly,
+    "--no-version-reporting", "--no-path-metadata", "--no-asset-metadata", "--lookups", "false", "--quiet"], {
+    cwd: path.join(root, "infrastructure"), stdio: "inherit",
   });
-  const archive = `mar_${values.version}_${GOOS}_${GOARCH}.tar.gz`;
-  execFileSync("tar", ["-czf", path.join(out, archive), "-C", dir, "mar"]);
-  checksums.push(`${createHash("sha256").update(fs.readFileSync(path.join(out, archive))).digest("hex")}  ${archive}`);
+  const bundle = {
+    version: values.version, images,
+    assets_template: JSON.parse(fs.readFileSync(path.join(assembly, "MarAssets.template.json"), "utf8")),
+    application_template: JSON.parse(fs.readFileSync(path.join(assembly, "MultiAgentReviewer.template.json"), "utf8")),
+  };
+  checkImageParameters(bundle.application_template);
+  const source = fs.mkdtempSync(path.join(out, "build-"));
+  for (const entry of ["go.mod", "go.sum", "internal", "cmd/mar"]) {
+    fs.cpSync(path.join(root, entry), path.join(source, entry), { recursive: true });
+  }
+  const raw = JSON.stringify(bundle);
+  fs.writeFileSync(path.join(source, "internal/install/assets/release.json"), raw);
+  fs.writeFileSync(path.join(out, "release.json"), raw);
+  const checksums = [];
+  for (const platform of ["linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"]) {
+    const [GOOS, GOARCH] = platform.split("/");
+    const dir = path.join(out, `${GOOS}-${GOARCH}`);
+    fs.mkdirSync(dir);
+    run("go_build_failed", `mar could not be built for ${GOOS}/${GOARCH}`, "go",
+      ["build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", "-o", path.join(dir, "mar"), "./cmd/mar"], {
+        cwd: source, env: { ...process.env, CGO_ENABLED: "0", GOOS, GOARCH }, stdio: "inherit",
+      });
+    const archive = `mar_${values.version}_${GOOS}_${GOARCH}.tar.gz`;
+    run("archive_failed", `${archive} could not be created`, "tar", ["-czf", path.join(out, archive), "-C", dir, "mar"], { stdio: "inherit" });
+    checksums.push(`${createHash("sha256").update(fs.readFileSync(path.join(out, archive))).digest("hex")}  ${archive}`);
+  }
+  checksums.push(`${createHash("sha256").update(raw).digest("hex")}  release.json`);
+  fs.writeFileSync(path.join(out, "checksums.txt"), checksums.join("\n") + "\n");
+  console.log(`Release archives and checksums: ${out}`);
 }
-checksums.push(`${createHash("sha256").update(raw).digest("hex")}  release.json`);
-fs.writeFileSync(path.join(out, "checksums.txt"), checksums.join("\n") + "\n");
-console.log(`Release archives and checksums: ${out}`);
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    main(process.argv.slice(2));
+  } catch (error) {
+    const env = process.env;
+    // Only MAR-authored detail is logged; an unexpected error is named by type.
+    const known = typeof error?.reason === "string";
+    console.error(JSON.stringify({
+      level: "ERROR", msg: "release_package_failed",
+      run_id: env.GITHUB_RUN_ID, run_attempt: env.GITHUB_RUN_ATTEMPT, ref: env.GITHUB_REF, sha: env.GITHUB_SHA,
+      reason: known ? error.reason : "unexpected_error",
+      detail: known ? error.message : "Release packaging failed unexpectedly",
+      error_type: known ? undefined : error?.name, code: known ? undefined : error?.code,
+      ...(known ? error.fields : {}),
+    }));
+    process.exitCode = 1;
+  }
+}

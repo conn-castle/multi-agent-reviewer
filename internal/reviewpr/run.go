@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,8 +13,10 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -22,6 +25,8 @@ import (
 )
 
 // Env is the injectable host, S3, and container boundary for review-pr.
+// BuildImages receives the repository root, the run directory that retains
+// failed build logs, and the providers to build.
 type Env struct {
 	Store         artifacts.Store
 	Region        string
@@ -29,10 +34,10 @@ type Env struct {
 	NewID         func() (string, error)
 	Prepare       func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
 	GitHubAuth    func(context.Context) error
-	BuildImages   func(context.Context, string, []string) error
+	BuildImages   func(context.Context, string, string, []string) error
 	RunContainer  func(context.Context, containerrun.Job) ([]int, error)
 	RunNormalize  func(context.Context, containerrun.NormalizeJob) ([]int, error)
-	ProjectSecret func(context.Context, string) (string, func(), error)
+	ProjectSecret func(context.Context, string) (containerrun.SecretProjection, error)
 	Printer       func(string)
 	Database      finalize.Database
 	Publisher     finalize.Publisher
@@ -53,16 +58,29 @@ type Result struct {
 	Finalization  *finalize.Result
 	FinalizerErr  error
 	Failed        bool
+	// Reason is the stable snake_case reason of a run that ended before
+	// completion (a preflight, preparation, upload or image-build failure),
+	// so the caller's failure record differentiates it without parsing the
+	// detail. It is empty for a completed run, whose review_pr_completed
+	// record carries its own reason.
+	Reason string
+	// Completed is true when Run reached its end and logged
+	// review_pr_completed, which already records any failure; the caller must
+	// not log that failure a second time.
+	Completed bool
 }
 
-// ProviderAttempt is one selected provider's terminal result.
+// ProviderAttempt is one selected provider's terminal branch result: the
+// native outcome and, separately, its extraction outcome.
 type ProviderAttempt struct {
-	Provider       string
-	AttemptID      string
-	Manifest       AttemptManifest
-	ManifestSHA256 string
-	ManifestSize   int64
-	Err            error
+	Provider         string
+	AttemptID        string
+	Manifest         AttemptManifest
+	ManifestSHA256   string
+	ManifestSize     int64
+	Err              error
+	ExtractionStatus manifests.ExtractionStatus
+	Extraction       stage.ExtractionResult
 }
 
 func (r Result) ExitCode() int {
@@ -108,49 +126,49 @@ func (e Env) defaults() Env {
 func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	env = env.defaults()
 	if err := validateOptions(&opts); err != nil {
-		return Result{}, err
+		return Result{Reason: "options_invalid"}, err
 	}
 	if opts.RepoRoot == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return Result{}, err
+			return Result{Reason: "working_directory_unavailable"}, failure.Wrap("the working directory could not be determined", err)
 		}
 		opts.RepoRoot = wd
 	}
 	owner, name, err := prepare.ParseRepository(opts.Repository)
 	if err != nil {
-		return Result{}, err
+		return Result{Reason: "options_invalid"}, err
 	}
 
 	if err := env.GitHubAuth(ctx); err != nil {
-		return Result{}, err
+		return Result{Reason: "github_auth_unavailable"}, err
 	}
 	if env.Store == nil {
 		store, region, err := artifacts.LoadDefault(ctx)
 		if err != nil {
-			return Result{}, err
+			return Result{Reason: "aws_config_unavailable"}, err
 		}
 		env.Store = store
 		env.Region = region
 	}
 	if env.Region == "" {
-		return Result{}, fmt.Errorf("AWS Region is not configured")
+		return Result{Reason: "aws_region_missing"}, failure.New("AWS Region is not configured")
 	}
 	if err := env.Store.HeadBucket(ctx, opts.Bucket); err != nil {
-		return Result{}, err
+		return Result{Reason: "bucket_unavailable"}, err
 	}
 	if err := requireCodexAuth(opts.RepoRoot); err != nil {
-		return Result{}, err
+		return Result{Reason: "codex_auth_missing"}, err
 	}
 	schemas, err := loadNormalizeSchemas(opts.RepoRoot)
 	if err != nil {
-		return Result{}, err
+		return Result{Reason: "schemas_unavailable"}, err
 	}
 	var closeDB func()
 	if env.Database == nil {
 		db, err := postgres.Open(ctx, postgres.URLFromEnv())
 		if err != nil {
-			return Result{}, err
+			return Result{Reason: "database_unavailable"}, err
 		}
 		env.Database = db
 		closeDB = db.Close
@@ -161,32 +179,35 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if env.Publisher == nil {
 		pub := finalize.NewGitHubPublisher(githubcli.Run)
 		if _, err := pub.Identity(ctx); err != nil {
-			return Result{}, err
+			return Result{Reason: "publisher_identity_unavailable"}, err
 		}
 		env.Publisher = pub
 	} else if _, err := env.Publisher.Identity(ctx); err != nil {
-		return Result{}, err
+		return Result{Reason: "publisher_identity_unavailable"}, err
 	}
 
 	runID, err := env.NewID()
 	if err != nil || !artifacts.ValidID(runID) {
-		return Result{}, fmt.Errorf("run id could not be minted")
+		return Result{Reason: "id_unavailable"}, failure.New("run id could not be minted")
 	}
 	normAttemptID, err := env.NewID()
 	if err != nil || !artifacts.ValidID(normAttemptID) {
-		return Result{}, fmt.Errorf("normalization attempt id could not be minted")
+		return Result{Reason: "id_unavailable"}, failure.New("normalization attempt id could not be minted")
 	}
 	providerIDs := make([]string, len(opts.Providers))
 	for i := range opts.Providers {
 		id, err := env.NewID()
 		if err != nil || !artifacts.ValidID(id) {
-			return Result{}, fmt.Errorf("attempt id could not be minted")
+			return Result{Reason: "id_unavailable"}, failure.New("attempt id could not be minted")
 		}
 		providerIDs[i] = id
 	}
+	// Every record logged with ctx from here on (S3 service failures, image
+	// builds, container failures) carries the run's correlation.
+	ctx = logctx.With(ctx, "run_id", runID)
 	runDir := filepath.Join(opts.RepoRoot, ".agent-layer", "tmp", "review-pr-"+runID)
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		return Result{}, fmt.Errorf("run directory could not be created")
+		return Result{RunID: runID, Reason: "run_directory_unavailable"}, failure.Wrap("run directory could not be created", err)
 	}
 	agg := Result{RunID: runID, RunDir: runDir, Bucket: opts.Bucket, Prefix: artifacts.RunPrefix(runID), Region: env.Region}
 	env.Printer("run id: " + runID)
@@ -202,52 +223,78 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		WorkDir:     runDir,
 	}, prepare.Deps{})
 	if err != nil {
-		agg.Failed = true
+		agg.Failed, agg.Reason = true, "prepare_failed"
 		return agg, err
 	}
 	agg.Prepared = prepared
 	if err := stage.UploadRun(ctx, env.Store, opts.Bucket, prepared, runDir); err != nil {
-		agg.Failed = true
+		agg.Failed, agg.Reason = true, "upload_failed"
 		return agg, err
 	}
 
-	if err := env.BuildImages(ctx, opts.RepoRoot, withNormalizerImage(opts.Providers)); err != nil {
+	if err := env.BuildImages(ctx, opts.RepoRoot, runDir, withNormalizerImage(opts.Providers)); err != nil {
 		agg.Failed = true
 		if ctx.Err() != nil {
+			agg.Reason = "interrupted"
 			return agg, ctx.Err()
 		}
+		agg.Reason = "image_build_failed"
 		return agg, err
 	}
 
+	// Each branch extracts its own committed native review immediately; the
+	// only barrier is before the single grouping.
 	attempts := make([]ProviderAttempt, len(opts.Providers))
 	var wg sync.WaitGroup
 	for i, provider := range opts.Providers {
 		wg.Add(1)
 		go func(i int, provider, attemptID string) {
 			defer wg.Done()
+			ctx := logctx.With(ctx, "provider", provider, "attempt_id", attemptID)
 			reviewCtx, cancelReview := context.WithTimeout(ctx, opts.Timeout)
-			attempts[i] = runProvider(reviewCtx, opts, env, agg, prepared, provider, attemptID)
+			attempt := runProvider(reviewCtx, opts, env, agg, prepared, provider, attemptID)
 			cancelReview()
+			attempt.ExtractionStatus = manifests.ExtractionSkippedNativeFailure
+			if providerCommitted(attempt) && attempt.Manifest.Outcome == "success" {
+				extractCtx := logctx.With(ctx, "reviewer_id", attempt.Manifest.ReviewerID, "normalization_attempt_id", normAttemptID)
+				attempt.Extraction = runExtraction(extractCtx, opts, env, runDir, schemas, stage.ExtractionIdentity{
+					RunID:                  runID,
+					ReviewerID:             attempt.Manifest.ReviewerID,
+					Provider:               provider,
+					ProviderAttemptID:      attemptID,
+					NormalizationAttemptID: normAttemptID,
+				})
+				attempt.ExtractionStatus = attempt.Extraction.Status
+			}
+			logProviderCompleted(runID, attempt)
+			attempts[i] = attempt
 		}(i, provider, providerIDs[i])
 	}
 	wg.Wait()
 	agg.Attempts = attempts
 
-	norm := startNormalization(ctx, opts, env, agg, schemas, normAttemptID)
+	norm := runGrouping(logctx.With(ctx, "normalization_attempt_id", normAttemptID), opts, env, agg, schemas, normAttemptID)
 	if !norm.Skipped {
 		agg.Normalization = &norm
 		if norm.Review != nil {
-			agg.Preview = renderPreview(agg.RunID, prepared.HeadCommit, *norm.Review)
+			agg.Preview = previewOrReason(agg.RunID, norm.AttemptID, prepared.HeadCommit, *norm.Review)
 		}
 	}
 	finalizeRun(ctx, opts, env, &agg)
 
 	var firstErr error
+	firstReason := ""
 	for _, attempt := range attempts {
-		if !stage.ManifestCommitted(stage.ProviderResult{Manifest: attempt.Manifest, ManifestSHA256: attempt.ManifestSHA256, ManifestSize: attempt.ManifestSize}) {
+		if !providerCommitted(attempt) {
 			agg.Failed = true
 			if firstErr == nil {
-				firstErr = attempt.Err
+				firstErr, firstReason = attempt.Err, "provider_uncommitted"
+			}
+		}
+		if attempt.ExtractionStatus != manifests.ExtractionSkippedNativeFailure && !stage.ExtractionCommitted(attempt.Extraction) {
+			agg.Failed = true
+			if firstErr == nil {
+				firstErr, firstReason = attempt.Extraction.Err, "extraction_uncommitted"
 			}
 		}
 	}
@@ -260,21 +307,27 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	}) && !allCommittedProvidersFailed(attempts) {
 		agg.Failed = true
 		if firstErr == nil {
-			firstErr = norm.Err
+			firstErr, firstReason = norm.Err, "normalization_uncommitted"
 		}
 	}
 	if agg.FinalizerErr != nil {
 		agg.Failed = true
 		if firstErr == nil {
-			firstErr = agg.FinalizerErr
+			firstErr, firstReason = agg.FinalizerErr, "finalization_failed"
 		}
 	}
 	printPreviews(env.Printer, agg)
 	printSummary(env.Printer, agg)
+	agg.Completed = true
+	logRunCompleted(agg, firstReason, firstErr)
 	if agg.Failed {
 		return agg, firstErr
 	}
 	return agg, nil
+}
+
+func providerCommitted(attempt ProviderAttempt) bool {
+	return stage.ManifestCommitted(stage.ProviderResult{Manifest: attempt.Manifest, ManifestSHA256: attempt.ManifestSHA256, ManifestSize: attempt.ManifestSize})
 }
 
 func allCommittedProvidersFailed(attempts []ProviderAttempt) bool {
@@ -282,7 +335,7 @@ func allCommittedProvidersFailed(attempts []ProviderAttempt) bool {
 		return false
 	}
 	for _, attempt := range attempts {
-		if !stage.ManifestCommitted(stage.ProviderResult{Manifest: attempt.Manifest, ManifestSHA256: attempt.ManifestSHA256, ManifestSize: attempt.ManifestSize}) {
+		if !providerCommitted(attempt) {
 			return false
 		}
 		if attempt.Manifest.Outcome != "failed" {
@@ -302,15 +355,17 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	checkoutDir := filepath.Join(base, "checkout")
 	outputDir := filepath.Join(base, "output")
 	attempt := ProviderAttempt{Provider: provider, AttemptID: attemptID}
-	selection := containerrun.Defaults[provider]
+	selection, label := containerrun.Defaults[provider], ""
 	if prepared.Manifest.Settings != nil {
 		instance, ok := prepared.Manifest.Settings.Settings.FindInstance(provider)
 		if !ok {
 			return failedAttempt(provider, attemptID, started, env.Now(), reviewer.InvalidRequest, "selected reviewer instance is missing")
 		}
-		selection = instance.Selection
+		selection, label = instance.Selection, instance.Label
 	}
 	manifest := stage.NewProviderManifest(agg.RunID, provider, attemptID, selection.Model, selection.Reasoning, prepared.ManifestSHA256, prepared.ManifestSize, started)
+	// Record the configuration that ran, as the hosted review stage does.
+	manifest.ReviewIntensity, manifest.ReviewerLabel = selection.ReviewIntensity, label
 
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, reviewer.LaunchFailed, "output", "output directory could not be created"))
@@ -349,8 +404,10 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 	if provider == reviewer.Claude {
 		job.ClaudeSetupTokenFile = os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE")
 	}
+	var secret containerrun.SecretProjection
 	if provider == reviewer.Antigravity {
-		secret, cleanup, secretErr := env.ProjectSecret(ctx, opts.RepoRoot)
+		var secretErr error
+		secret, secretErr = env.ProjectSecret(ctx, opts.RepoRoot)
 		if secretErr != nil {
 			class := reviewer.LaunchFailed
 			if errors.Is(secretErr, context.DeadlineExceeded) || errors.Is(secretErr, context.Canceled) {
@@ -358,23 +415,26 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 			}
 			return finishAttempt(ctx, env, opts, attempt, manifest, started, nil, reviewerClass(provider, class, "auth-source", "subscription secret could not be projected"))
 		}
-		if cleanup != nil {
-			defer cleanup()
+		secret.LogUnavailable("run_id", agg.RunID, "attempt_id", attemptID)
+		if secret.Cleanup != nil {
+			defer secret.Cleanup()
 		}
-		job.SecretFile = secret
+		job.SecretFile = secret.Path
 	}
 
 	prefix, err := artifacts.AttemptPrefix(agg.RunID, provider, attemptID)
 	if err != nil {
 		return failedAttempt(provider, attemptID, started, env.Now(), reviewer.InvalidRequest, "invalid attempt identity")
 	}
-	finishEvidence := stage.MirrorEvidence(env.Store, opts.Bucket, prefix+"/evidence/native", filepath.Join(outputDir, "evidence"))
+	finishEvidence := stage.MirrorEvidence(ctx, env.Store, opts.Bucket, prefix+"/evidence/native", filepath.Join(outputDir, "evidence"))
 	_, runErr := env.RunContainer(ctx, job)
 	containerFailed := runErr != nil
 	manifest.ExecutionEvidence = reviewer.LocalEvidenceReference(filepath.Join(outputDir, "evidence"), strings.TrimPrefix(prefix, artifacts.RunPrefix(agg.RunID)+"/")+"/evidence/native/index.json")
 	if evidenceErr := finishEvidence(); evidenceErr != nil {
+		// Mirror failures are fixed MAR messages naming the specific cause.
+		slog.WarnContext(ctx, "evidence_mirror_failed", "run_id", agg.RunID, "provider", provider, "attempt_id", attemptID, "detail", evidenceErr.Error())
 		manifest.ExecutionEvidence.Complete = false
-		manifest.ExecutionEvidence.Gap = "local evidence mirror failed"
+		manifest.ExecutionEvidence.Gap = "local evidence mirror failed: " + evidenceErr.Error()
 		if containerFailed {
 			runErr = reviewer.WithSecondary(runErr, reviewerClass(provider, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
 		}
@@ -397,11 +457,11 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 			return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, reviewerClass(provider, class, "docker-wait", runErr.Error()))
 		}
 		if containerFailed {
-			if statusErr := readStatus(outputDir, provider); statusErr != nil {
-				return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, reviewer.WithSecondary(statusErr, runErr))
+			if statusErr := containerrun.ReadStatusFile(outputDir, provider, false); statusErr != nil {
+				return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, secret.ExplainAuthFailure(provider, reviewer.WithSecondary(statusErr, runErr)))
 			}
 		}
-		return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, classifyRunFailure(provider, runErr))
+		return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, secret.ExplainAuthFailure(provider, classifyRunFailure(provider, runErr)))
 	}
 	if inspectErr != nil {
 		return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, inspectErr)
@@ -422,6 +482,77 @@ func runProvider(ctx context.Context, opts Options, env Env, agg Result, prepare
 		return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, reviewerClass(provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"))
 	}
 	return finishAttempt(ctx, env, opts, attempt, manifest, started, &inspected, nil)
+}
+
+// logProviderCompleted emits one structured record per provider branch so a
+// local run can be correlated and each failure told apart without the table.
+func logProviderCompleted(runID string, attempt ProviderAttempt) {
+	attrs := []any{
+		"run_id", runID,
+		"provider", attempt.Provider,
+		"attempt_id", attempt.AttemptID,
+		"outcome", attempt.Manifest.Outcome,
+		"classification", attempt.Manifest.Classification,
+		"committed", providerCommitted(attempt),
+		"extraction", string(attempt.ExtractionStatus),
+	}
+	if attempt.Err != nil {
+		attrs = append(attrs, "phase", failurePhase(attempt.Err), "detail", reviewer.FailureMessage(attempt.Err))
+	}
+	if attempt.Extraction.Err != nil {
+		attrs = append(attrs, "extraction_classification", string(reviewer.Classify(attempt.Extraction.Err)), "extraction_detail", reviewer.FailureMessage(attempt.Extraction.Err))
+	}
+	if attempt.Err != nil || !providerCommitted(attempt) || attempt.Extraction.Err != nil {
+		slog.Warn("review_pr_provider_completed", attrs...)
+		return
+	}
+	slog.Info("review_pr_provider_completed", attrs...)
+}
+
+// logRunCompleted records the aggregate result and the first failure: which
+// stage failed (reason), its phase and detail, and its reviewer classification
+// when it has one.
+func logRunCompleted(agg Result, reason string, firstErr error) {
+	attrs := []any{"run_id", agg.RunID, "failed", agg.Failed, "run_dir", agg.RunDir, "publication", publicationSummary(agg)}
+	if agg.Normalization != nil {
+		attrs = append(attrs, "normalization_attempt_id", agg.Normalization.AttemptID)
+	}
+	if !agg.Failed {
+		slog.Info("review_pr_completed", attrs...)
+		return
+	}
+	if class, ok := failureClassification(firstErr); ok {
+		attrs = append(attrs, "classification", string(class))
+	}
+	attrs = append(attrs, "reason", reason)
+	attrs = append(attrs, "phase", failurePhase(firstErr), "detail", reviewer.FailureMessage(firstErr))
+	slog.Error("review_pr_completed", attrs...)
+}
+
+// failureClassification is the reviewer classification of a provider,
+// extraction or normalization failure, or of a deadline or cancellation.
+// Any other failure (a finalizer error) has no reviewer classification;
+// reviewer.Classify would mislabel it native_failed.
+func failureClassification(err error) (reviewer.Classification, bool) {
+	var classified *reviewer.Error
+	if errors.As(err, &classified) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return reviewer.Classify(err), true
+	}
+	return "", false
+}
+
+// failurePhase is the recorded phase of a classified reviewer or finalizer
+// failure, or "" when the error carries none.
+func failurePhase(err error) string {
+	var classified *reviewer.Error
+	if errors.As(err, &classified) {
+		return classified.Phase
+	}
+	var finalizeErr *finalize.Error
+	if errors.As(err, &finalizeErr) {
+		return finalizeErr.Phase
+	}
+	return ""
 }
 
 func finishAttempt(ctx context.Context, env Env, opts Options, attempt ProviderAttempt, manifest AttemptManifest, started time.Time, inspected *reviewer.InspectedOutput, runErr error) ProviderAttempt {
@@ -482,6 +613,11 @@ func finalizeRun(ctx context.Context, opts Options, env Env, agg *Result) {
 	})
 	if err != nil {
 		agg.FinalizerErr = err
+		if result.Created || result.Reused {
+			// GitHub holds this run's review even though finalization failed;
+			// keep that fact for the summary.
+			agg.Finalization = &result
+		}
 		return
 	}
 	agg.Finalization = &result

@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 type fetchFailure struct {
@@ -69,4 +71,15 @@ func transientFetchFailure(err error) bool {
 		return e.status == 500 || e.status == 502 || e.status == 503 || e.status == 504
 	}
 	return false
+}
+
+// fetchFailed reports a failed pinned fetch with the transport diagnosis,
+// which is built from allowlisted fields and never from Git output.
+func fetchFailed(err error) error {
+	message := "git fetch of the reviewed commits failed"
+	var fetch *fetchFailure
+	if errors.As(err, &fetch) {
+		message += ": " + fetch.Error()
+	}
+	return failure.Wrap(message, err)
 }

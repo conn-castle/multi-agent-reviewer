@@ -1,0 +1,215 @@
+// Test bridge: decode synthesized workflow payloads with the real reporting
+// API types so TypeScript mocks cannot conceal a Go wire mismatch.
+//
+// With no argument it decodes an extraction report Payload and prints the
+// branch result reporting would return with the decoded retries_remaining. With "join" it decodes a join report Payload
+// and each branch result, then prints the decoded decision and results.
+// "outputs" decodes the HostedOutputs parameter value through
+// hosted.LoadOutputs, and "deployment" decodes the deployment snapshot through
+// deployment.Decode; each prints the decoded value. "keys" prints the S3 keys
+// the Go code reads and probes, built with the production path builders, so
+// jest can bind each role's IAM key patterns to the real layout.
+// "report-errors" prints the Lambda error names of the reporter's
+// transient failures.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+)
+
+func main() {
+	var err error
+	switch {
+	case len(os.Args) == 1:
+		err = extraction(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "join":
+		err = join(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "outputs":
+		err = outputs(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "deployment":
+		err = snapshot(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "keys":
+		err = keys(os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "report-errors":
+		// cmd/review-status lambdaError names a failure
+		// ReportFailed.<reviewer classification>.
+		err = json.NewEncoder(os.Stdout).Encode(map[string]string{
+			"artifact_transfer": "ReportFailed." + string(reviewer.ArtifactTransfer),
+			"service":           "ReportFailed." + reviewstatus.ServiceFailureClass,
+		})
+	default:
+		err = fmt.Errorf("usage: reportcontract [join|outputs|deployment|keys|report-errors]")
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func strict(r io.Reader, v any) error {
+	decoder := json.NewDecoder(r)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return err
+	}
+	if decoder.More() {
+		return fmt.Errorf("trailing JSON value")
+	}
+	return nil
+}
+
+func extraction(in io.Reader, out io.Writer) error {
+	var event reviewstatus.Event
+	if err := strict(in, &event); err != nil {
+		return err
+	}
+	if event.Extraction == nil {
+		return fmt.Errorf("extraction report has no extraction request")
+	}
+	request := *event.Extraction
+	status := manifests.ExtractionRecorded
+	if request.TaskFailure != nil {
+		status = manifests.ExtractionFailed
+	}
+	branch := reviewstatus.BranchResult{
+		ReviewerID: request.ReviewerID, Provider: request.Provider,
+		ProviderAttemptID: request.ProviderAttemptID,
+		Reconciliation:    reviewstatus.ReconciliationRecorded, Extraction: status,
+	}
+	return json.NewEncoder(out).Encode(struct {
+		ExecutionARN     string                    `json:"execution_arn"`
+		RetriesRemaining *int                      `json:"retries_remaining"`
+		Branch           reviewstatus.BranchResult `json:"branch"`
+	}{event.ExecutionARN, event.RetriesRemaining, branch})
+}
+
+func join(in io.Reader, out io.Writer) error {
+	var event reviewstatus.Event
+	if err := strict(in, &event); err != nil {
+		return err
+	}
+	if event.Join == nil {
+		return fmt.Errorf("join report has no join observation")
+	}
+	results := make([]reviewstatus.BranchResult, 0, len(event.Join.Results))
+	for i, raw := range event.Join.Results {
+		var branch reviewstatus.BranchResult
+		if err := strict(bytes.NewReader(raw), &branch); err != nil {
+			return fmt.Errorf("join result %d: %w", i, err)
+		}
+		results = append(results, branch)
+	}
+	return json.NewEncoder(out).Encode(struct {
+		ExecutionARN string                      `json:"execution_arn"`
+		Failed       bool                        `json:"failed"`
+		Decision     string                      `json:"decision"`
+		Results      []reviewstatus.BranchResult `json:"results"`
+	}{event.ExecutionARN, event.Failed, event.Join.Decision, results})
+}
+
+// parameterValue serves one SSM parameter value, as the deployed stack would.
+type parameterValue struct {
+	hosted.SSMAPI
+	name, value string
+}
+
+func (p parameterValue) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if aws.ToString(in.Name) != p.name {
+		return nil, fmt.Errorf("unexpected parameter %q", aws.ToString(in.Name))
+	}
+	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(p.value)}}, nil
+}
+
+func outputs(in io.Reader, out io.Writer) error {
+	value, err := io.ReadAll(in)
+	if err != nil {
+		return err
+	}
+	decoded, err := hosted.LoadOutputs(context.Background(), parameterValue{name: hosted.OutputsParameter, value: string(value)})
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(decoded)
+}
+
+func snapshot(in io.Reader, out io.Writer) error {
+	value, err := io.ReadAll(in)
+	if err != nil {
+		return err
+	}
+	decoded, err := deployment.Decode(value)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(decoded)
+}
+
+// keys prints one example of every S3 key a hosted role reads or probes, by
+// name. Keys come from the production builders and validators wherever the Go
+// code has one; the remaining run-relative names are literals in the Go code
+// and are joined through artifacts.RunKey so the run layout is still bound.
+func keys(out io.Writer) error {
+	const (
+		run, attempt, norm = "r000000000000001", "a000000000000001", "n000000000000001"
+		provider           = "codex"
+	)
+	reviewerKey := manifests.ReviewerKey(provider, "")
+	launchEvidence := strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "evidence/launch/0.json"
+	if _, err := manifests.ProviderLaunchAttempt(launchEvidence, provider, attempt); err != nil {
+		return err
+	}
+	relative := map[string]string{
+		"run_manifest":               "run-manifest.json",
+		"stored_input":               cloudstage.StoredInputPath,
+		"admission":                  "admission.json",
+		"head":                       "head.json",
+		"preparation":                "preparation.json",
+		"checkout":                   "checkout.tar.gz",
+		"diff":                       "diff.patch",
+		"provider_manifest":          manifests.ProviderAttemptPath(provider, attempt),
+		"native_output":              manifests.ProviderOutputPath(provider, attempt),
+		"provider_launch_evidence":   launchEvidence,
+		"extraction_manifest":        manifests.ExtractionAttemptPath(reviewerKey, norm),
+		"extraction_instruction":     manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionInstructionName),
+		"extraction_output":          manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionOutputName),
+		"extraction_call_log":        manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionCallLogName),
+		"extraction_launch_evidence": manifests.ExtractionPath(reviewerKey, norm, manifests.ExtractionLaunchEvidenceName),
+		"extraction_evidence_index":  manifests.ExtractionPath(reviewerKey, norm, "evidence/"+attempt+"/index.json"),
+		"normalization_manifest":     manifests.NormalizationAttemptPath(norm),
+		"normalization_warnings":     manifests.NormalizationWarningsPath(norm),
+	}
+	result := map[string]string{}
+	for name, path := range relative {
+		key, err := artifacts.RunKey(run, path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		result[name] = key
+	}
+	manifestKey, err := artifacts.ManifestKey(run)
+	if err != nil || manifestKey != result["run_manifest"] {
+		return fmt.Errorf("run manifest key differs from artifacts.ManifestKey")
+	}
+	result["deployment"], err = deployment.Key(manifests.FixedObjectIdentity{SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(result)
+}

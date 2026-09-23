@@ -2,9 +2,9 @@ package reviewer
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -110,11 +110,12 @@ func Map(cfg Config) map[string]Reviewer {
 func Lookup(provider string, cfg Config) (Reviewer, error) {
 	reviewer, ok := Map(cfg)[provider]
 	if !ok {
+		// provider is caller input; it is never repeated in the failure.
 		return nil, &Error{
-			Provider:       provider,
 			Classification: InvalidRequest,
 			Phase:          "select",
-			Message:        fmt.Sprintf("unknown provider %q", provider),
+			Reason:         "provider_unknown",
+			Message:        "unknown provider; use " + strings.Join(IDs, ", "),
 		}
 	}
 	return reviewer, nil

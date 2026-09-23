@@ -4,23 +4,113 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"strings"
 
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
 // Store errors expose service codes and request identities, never service error
 // messages (which can echo credentials or payloads). Log at the boundary so a
 // later stage wrapper or the failing evidence store cannot erase the diagnosis.
-func storageFailure(operation, key string, err error) error {
-	return ServiceFailure("S3", operation, key, err)
+// The structured service_failure record carries only the allowlisted metadata;
+// an authoritative not-found is WARN (often an expected absence), every other
+// service failure is ERROR unless the caller set WithExpectedFailure.
+func storageFailure(ctx context.Context, operation, key string, err error) error {
+	return ServiceFailure(ctx, "S3", operation, key, err)
 }
 
-// ServiceFailure exposes only allowlisted SDK metadata at a trusted boundary.
-// It is also used by reporting, whose reads do not pass through the S3 Store.
-func ServiceFailure(service, operation, key string, err error) error {
+type expectedFailureKey struct{}
+
+type expectedFailure struct {
+	level slog.Level
+	match func(error) bool
+	// outer is the hint ctx already carried; a nested hint adds to it.
+	outer *expectedFailure
+}
+
+// WithExpectedFailure lets a caller that handles some service failures as an
+// expected, recoverable outcome (for example ones it will retry) lower the
+// level of the matching service_failure records logged under ctx. match
+// receives the service failure as ServiceFailure returns it, so
+// ServiceDetails and errors.Is/As work on it; a failure match rejects keeps
+// its own level, so a deterministic denial the caller will not retry stays
+// ERROR. A nil match accepts every failure. The hint adds to any hint ctx
+// already carries, never replacing it: a failure is lowered to the lowest
+// level among the hints that match it. The hint never raises a level (an
+// authoritative not-found stays at most WARN), and a lowered record carries
+// expected_failure=true. Callers set it only for attempts they will retry, so
+// a final failure stays ERROR.
+func WithExpectedFailure(ctx context.Context, level slog.Level, match func(error) bool) context.Context {
+	hint := &expectedFailure{level: level, match: match}
+	if outer, ok := ctx.Value(expectedFailureKey{}).(*expectedFailure); ok {
+		hint.outer = outer
+	}
+	return context.WithValue(ctx, expectedFailureKey{}, hint)
+}
+
+// WithExpectedFailureLevel is WithExpectedFailure for a caller that retries
+// every service failure.
+func WithExpectedFailureLevel(ctx context.Context, level slog.Level) context.Context {
+	return WithExpectedFailure(ctx, level, nil)
+}
+
+// expectedLevel is the lowest level below level that a hint in ctx assigns
+// to failure.
+func expectedLevel(ctx context.Context, failure error, level slog.Level) (slog.Level, bool) {
+	hint, _ := ctx.Value(expectedFailureKey{}).(*expectedFailure)
+	lowered := false
+	for ; hint != nil; hint = hint.outer {
+		if hint.level < level && (hint.match == nil || hint.match(failure)) {
+			level, lowered = hint.level, true
+		}
+	}
+	return level, lowered
+}
+
+// retried runs an S3 operation under retry.DoAttempts. A service failure of
+// an attempt Do will repeat (a non-final attempt whose failure transient
+// matches while ctx is live) is expected, so its service_failure record is
+// WARN with expected_failure=true instead of an ERROR for an operation that
+// may still succeed. The final attempt runs under the caller's ctx
+// unchanged, so it keeps any hint the caller set and otherwise stays ERROR.
+func retried(ctx context.Context, operation string, run func(context.Context) error, transient func(error) bool) error {
+	return retry.DoAttempts(ctx, operation, func(final bool) error {
+		if final {
+			return run(ctx)
+		}
+		return run(WithExpectedFailure(ctx, slog.LevelWarn, func(err error) bool {
+			return ctx.Err() == nil && transient(err)
+		}))
+	}, transient)
+}
+
+// ServiceFailure exposes only allowlisted SDK metadata at a trusted boundary
+// and logs it as service_failure with ctx, so the record carries the caller's
+// correlation attributes (see internal/logctx). It is also used by reporting,
+// whose reads do not pass through the S3 Store.
+func ServiceFailure(ctx context.Context, service, operation, key string, err error) error {
+	failure := newServiceFailure(service, operation, key, err)
+	d := failure.diagnostic
+	level := slog.LevelError
+	if IsNotFound(err) {
+		level = slog.LevelWarn
+	}
+	attrs := []any{"service", d.Service, "operation", d.Operation, "key", key,
+		"error_code", d.Code, "http_status", d.HTTPStatus, "service_request_id", d.RequestID, "transport", d.Transport, "cause_types", failure.causes}
+	if lowered, ok := expectedLevel(ctx, failure, level); ok {
+		level = lowered
+		attrs = append(attrs, "expected_failure", true)
+	}
+	slog.Log(ctx, level, "service_failure", attrs...)
+	return failure
+}
+
+// newServiceFailure builds the allowlisted diagnosis without logging it, for
+// outcomes the caller handles as normal control flow (a conditional conflict).
+func newServiceFailure(service, operation, key string, err error) *storageError {
 	code, request, transport := "unavailable", "unavailable", "service"
 	status := 0
 	var api smithy.APIError
@@ -53,11 +143,25 @@ func ServiceFailure(service, operation, key string, err error) error {
 		causes = append(causes, fmt.Sprintf("%T", cause))
 	}
 	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
-	log.Print(message)
-	return &storageError{message: message, cause: err, diagnostic: ServiceDiagnostic{
+	return &storageError{message: message, cause: err, causes: causes, diagnostic: ServiceDiagnostic{
 		Service: service, Operation: operation, Code: code, HTTPStatus: status,
 		RequestID: request, Transport: transport,
 	}}
+}
+
+// contextFailure reports a read that ended because ctx expired as a storage
+// timeout (or cancellation) with its service metadata, while errors.Is still
+// matches the context error. err is the operation's failure, if any.
+func contextFailure(ctx context.Context, operation, key string, err error) error {
+	ctxErr := ctx.Err()
+	if _, ok := ServiceDetails(err); ok && errors.Is(err, ctxErr) {
+		return err
+	}
+	cause := ctxErr
+	if err != nil && !errors.Is(err, ctxErr) {
+		cause = errors.Join(ctxErr, err)
+	}
+	return storageFailure(ctx, operation, key, cause)
 }
 
 // ServiceDiagnostic is the allowlisted portion of an SDK/service failure.
@@ -73,6 +177,7 @@ type ServiceDiagnostic struct {
 type storageError struct {
 	message    string
 	cause      error
+	causes     []string
 	diagnostic ServiceDiagnostic
 }
 
@@ -112,6 +217,50 @@ func IsNotFound(err error) bool {
 	var httpStatus interface{ HTTPStatusCode() int }
 	return errors.As(err, &httpStatus) && httpStatus.HTTPStatusCode() == 404
 }
+
+// exactExistence is the optional exact-key listing probe (S3.ExactObjectExists).
+type exactExistence interface {
+	ExactObjectExists(ctx context.Context, bucket, key string) (bool, error)
+}
+
+// ProbeExists runs the store's exact-key listing probe when it has one, so a
+// caller that expects absence on its normal path can check before reading and
+// avoid logging a 403 read failure for an object that simply does not exist.
+// probed is false when the store has no probe; the caller then reads and uses
+// Absent. A probe error is returned: denial is never evidence of absence.
+func ProbeExists(ctx context.Context, store Store, bucket, key string) (found, probed bool, err error) {
+	probe, ok := store.(exactExistence)
+	if !ok {
+		return false, false, nil
+	}
+	found, err = probe.ExactObjectExists(ctx, bucket, key)
+	return found, true, err
+}
+
+// Absent reports whether readErr, returned by reading key, means the object
+// does not exist. An S3 not-found is authoritative. When s3:ListBucket is
+// conditioned on s3:prefix, S3 answers a read of an absent key with 403, so a
+// 403 is resolved by the store's exact-key listing probe when it has one. A
+// failed probe is returned as an error: denial is never evidence of absence.
+// Without a probe, a 403 is not absence.
+func Absent(ctx context.Context, store Store, bucket, key string, readErr error) (bool, error) {
+	if readErr == nil {
+		return false, nil
+	}
+	if IsNotFound(readErr) {
+		return true, nil
+	}
+	var status interface{ HTTPStatusCode() int }
+	if !errors.As(readErr, &status) || status.HTTPStatusCode() != 403 {
+		return false, nil
+	}
+	found, probed, err := ProbeExists(ctx, store, bucket, key)
+	if !probed || err != nil {
+		return false, err
+	}
+	return !found, nil
+}
+
 func safeServiceToken(s string) string {
 	if len(s) == 0 || len(s) > 128 || strings.IndexFunc(s, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-:/+", r))

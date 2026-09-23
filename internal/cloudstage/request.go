@@ -9,12 +9,14 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 const (
@@ -54,6 +56,18 @@ type ReviewRequest struct {
 	ProviderAttemptID string `json:"provider_attempt_id"`
 	ProductOutcome    string `json:"product_outcome,omitempty"`
 	Fixture           bool   `json:"fixture,omitempty"`
+}
+
+// ExtractRequest identifies one branch's extraction. It carries identities
+// only: the source, model and reasoning come from committed run artifacts.
+type ExtractRequest struct {
+	RunID                  string `json:"run_id"`
+	Bucket                 string `json:"bucket"`
+	ReviewerID             string `json:"reviewer_id,omitempty"`
+	Provider               string `json:"provider"`
+	ProviderAttemptID      string `json:"provider_attempt_id"`
+	NormalizationAttemptID string `json:"normalization_attempt_id"`
+	Fixture                bool   `json:"fixture,omitempty"`
 }
 
 type NormalizeRequest struct {
@@ -106,20 +120,25 @@ type Outcome struct {
 }
 
 // withFailureDetail retains only the adapter's secret-safe diagnosis, never
-// native streams or arbitrary underlying error strings.
+// native streams or arbitrary underlying error strings. A MAR-authored failure
+// (internal/failure) keeps its fixed message; any other error is reported as
+// "stage failed" and identified in stage_failure by its error types. A phase
+// the stage already recorded is kept unless a classified error names its own.
 func withFailureDetail(out Outcome, err error) Outcome {
 	if err == nil {
 		return out
 	}
 	var classified *reviewer.Error
 	if errors.As(err, &classified) {
-		out.Phase, out.Message = classified.Phase, classified.Message
+		out.Phase, out.Message = phaseOr(classified.Phase, out.Phase), classified.Message
 		out.ExitCode, out.Signal = classified.ExitCode, classified.Signal
 		return out
 	}
 	var finalizer *finalize.Error
 	if errors.As(err, &finalizer) {
-		out.Phase, out.Message = finalizer.Phase, finalizer.Message
+		// The full credential-screened finalizer text keeps the authored cause
+		// (for example a SQLSTATE or GitHub request detail) with its reason.
+		out.Phase, out.Message = phaseOr(finalizer.Phase, out.Phase), reviewer.FailureMessage(finalizer)
 		return out
 	}
 	if message, ok := artifacts.ServiceMessage(err); ok {
@@ -131,8 +150,20 @@ func withFailureDetail(out Outcome, err error) Outcome {
 		out.Message = githubFailure.Error()
 		return out
 	}
+	var authored reviewer.AuthoredFailure
+	if errors.As(err, &authored) {
+		out.Message = reviewer.FailureMessage(err)
+		return out
+	}
 	out.Message = "stage failed"
 	return out
+}
+
+func phaseOr(named, recorded string) string {
+	if named != "" {
+		return named
+	}
+	return recorded
 }
 
 const (
@@ -143,10 +174,10 @@ const (
 
 func LoadRequest(raw []byte, dest any) error {
 	if int64(len(raw)) > maxRequestBytes {
-		return fmt.Errorf("cloud request exceeds size limit")
+		return failure.New("cloud request exceeds size limit")
 	}
 	if err := manifests.DecodeJSON(raw, dest); err != nil {
-		return fmt.Errorf("cloud request is invalid")
+		return failure.New("cloud request is invalid")
 	}
 	return nil
 }
@@ -154,7 +185,7 @@ func LoadRequest(raw []byte, dest any) error {
 func RequestFromEnv() ([]byte, error) {
 	raw := strings.TrimSpace(os.Getenv(RequestEnv))
 	if raw == "" {
-		return nil, fmt.Errorf("cloud request is missing")
+		return nil, failure.New("cloud request is missing")
 	}
 	return []byte(raw), nil
 }
@@ -177,6 +208,17 @@ func DecodeReview(raw []byte) (ReviewRequest, error) {
 	}
 	if err := validateReview(req); err != nil {
 		return ReviewRequest{}, err
+	}
+	return req, nil
+}
+
+func DecodeExtract(raw []byte) (ExtractRequest, error) {
+	var req ExtractRequest
+	if err := LoadRequest(raw, &req); err != nil {
+		return ExtractRequest{}, err
+	}
+	if err := validateExtract(req); err != nil {
+		return ExtractRequest{}, err
 	}
 	return req, nil
 }
@@ -229,19 +271,19 @@ func validatePrepare(req PrepareRequest) error {
 		}
 	}
 	if !artifacts.ValidID(req.RunID) {
-		return fmt.Errorf("run id is invalid")
+		return failure.New("run id is invalid")
 	}
 	if !artifacts.ValidID(req.NormalizationAttemptID) {
-		return fmt.Errorf("attempt identity is invalid")
+		return failure.New("attempt identity is invalid")
 	}
 	if _, _, err := prepare.ParseRepository(req.Repository); err != nil {
 		return err
 	}
 	if req.PullNumber < 1 {
-		return fmt.Errorf("pull request number is invalid")
+		return failure.New("pull request number is invalid")
 	}
 	if !artifacts.ValidBucket(req.Bucket) {
-		return fmt.Errorf("S3 bucket name is invalid")
+		return failure.New("S3 bucket name is invalid")
 	}
 	if err := validateProviderWork(req.Providers); err != nil {
 		return err
@@ -252,7 +294,7 @@ func validatePrepare(req PrepareRequest) error {
 	for _, p := range req.Providers {
 		item, ok := req.Settings.Settings.FindInstance(p.ReviewerKey())
 		if !ok || item.Provider != p.Provider || !item.Enabled {
-			return fmt.Errorf("selected reviewer %s is disabled", p.Provider)
+			return failure.New(fmt.Sprintf("selected reviewer %s is disabled", p.Provider))
 		}
 	}
 	return nil
@@ -260,13 +302,13 @@ func validatePrepare(req PrepareRequest) error {
 
 func validateReview(req ReviewRequest) error {
 	if !reviewsettings.ValidInstanceID(req.ReviewerKey()) {
-		return fmt.Errorf("reviewer instance identity is invalid")
+		return failure.New("reviewer instance identity is invalid")
 	}
 	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.ProviderAttemptID) {
-		return fmt.Errorf("attempt identity is invalid")
+		return failure.New("attempt identity is invalid")
 	}
 	if !artifacts.ValidBucket(req.Bucket) {
-		return fmt.Errorf("S3 bucket name is invalid")
+		return failure.New("S3 bucket name is invalid")
 	}
 	if _, err := reviewer.SelectIDs([]string{req.Provider}); err != nil {
 		return err
@@ -277,15 +319,29 @@ func validateReview(req ReviewRequest) error {
 	return requireFixtureMode(req.Fixture, false, req.ProductOutcome)
 }
 
+func validateExtract(req ExtractRequest) error {
+	if !artifacts.ValidBucket(req.Bucket) {
+		return failure.New("S3 bucket name is invalid")
+	}
+	if !reviewsettings.ValidInstanceID(req.Identity().ReviewerKey()) || !reviewsettings.Known(req.Provider) {
+		return failure.New("reviewer instance identity is invalid")
+	}
+	return req.Identity().Validate()
+}
+
+func (r ExtractRequest) Identity() stage.ExtractionIdentity {
+	return stage.ExtractionIdentity{RunID: r.RunID, ReviewerID: r.ReviewerID, Provider: r.Provider, ProviderAttemptID: r.ProviderAttemptID, NormalizationAttemptID: r.NormalizationAttemptID}
+}
+
 func validateNormalize(req NormalizeRequest) error {
 	if req.StoredInput != nil {
 		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
 	}
 	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
-		return fmt.Errorf("attempt identity is invalid")
+		return failure.New("attempt identity is invalid")
 	}
 	if !artifacts.ValidBucket(req.Bucket) {
-		return fmt.Errorf("S3 bucket name is invalid")
+		return failure.New("S3 bucket name is invalid")
 	}
 	if err := validateProviderWork(req.Providers); err != nil {
 		return err
@@ -298,10 +354,10 @@ func validateFinalize(req FinalizeRequest) error {
 		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
 	}
 	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.NormalizationAttemptID) {
-		return fmt.Errorf("attempt identity is invalid")
+		return failure.New("attempt identity is invalid")
 	}
 	if !artifacts.ValidBucket(req.Bucket) {
-		return fmt.Errorf("S3 bucket name is invalid")
+		return failure.New("S3 bucket name is invalid")
 	}
 	if err := validateProviderWork(req.Providers); err != nil {
 		return err
@@ -314,45 +370,46 @@ func validateAuth(req AuthRequest) error {
 		return err
 	}
 	if !artifacts.ValidID(req.AttemptID) {
-		return fmt.Errorf("attempt identity is invalid")
+		return failure.New("attempt identity is invalid")
 	}
 	if !validHandoffID(req.HandoffID) {
-		return fmt.Errorf("handoff id is invalid")
+		return failure.New("handoff id is invalid")
 	}
 	if !validHandoffParameter(req.CheckpointParameter) {
-		return fmt.Errorf("checkpoint parameter is invalid")
+		return failure.New("checkpoint parameter is invalid")
 	}
 	if (req.Provider == reviewer.Antigravity || req.Provider == reviewer.Claude) && req.ResponseParameter == "" {
-		return fmt.Errorf("authorization requires a response parameter")
+		return failure.New("authorization requires a response parameter")
 	}
 	if req.ResponseParameter != "" && !validHandoffParameter(req.ResponseParameter) {
-		return fmt.Errorf("response parameter is invalid")
+		return failure.New("response parameter is invalid")
 	}
 	if req.ResultParameter != "" && (req.ResultParameter != strings.TrimSuffix(req.CheckpointParameter, "/checkpoint")+"/result" || !strings.HasSuffix(req.CheckpointParameter, "/checkpoint")) {
-		return fmt.Errorf("result parameter must belong to the same handoff")
+		return failure.New("result parameter must belong to the same handoff")
 	}
 	return nil
 }
 
 func validateProviderWork(providers []ProviderWork) error {
 	if len(providers) == 0 {
-		return fmt.Errorf("provider selection is required")
+		return failure.New("provider selection is required")
 	}
 	seen := map[string]bool{}
 	attempts := map[string]bool{}
 	for _, item := range providers {
 		if !reviewsettings.ValidInstanceID(item.ReviewerKey()) {
-			return fmt.Errorf("reviewer instance identity is invalid")
+			return failure.New("reviewer instance identity is invalid")
 		}
 		if !reviewsettings.Known(item.Provider) {
-			return fmt.Errorf("unknown provider %q", item.Provider)
+			// The value is request input; it is never repeated.
+			return failure.New("provider work names an unknown provider; use " + strings.Join(reviewer.IDs, ", "))
 		}
 		if seen[item.ReviewerKey()] || attempts[item.ProviderAttemptID] {
-			return fmt.Errorf("reviewer instance and attempt identities must be unique")
+			return failure.New("reviewer instance and attempt identities must be unique")
 		}
 		seen[item.ReviewerKey()], attempts[item.ProviderAttemptID] = true, true
 		if !artifacts.ValidID(item.ProviderAttemptID) {
-			return fmt.Errorf("attempt identity is invalid")
+			return failure.New("attempt identity is invalid")
 		}
 		if err := validProductOutcome(item.ProductOutcome); err != nil {
 			return err
@@ -379,7 +436,7 @@ func validProductOutcome(value string) error {
 	case "", "success", "native_failed", "uncommitted", "launch_failed":
 		return nil
 	default:
-		return fmt.Errorf("product outcome is invalid")
+		return failure.New("product outcome is invalid")
 	}
 }
 
@@ -394,10 +451,10 @@ func providerProductOutcome(providers []ProviderWork) string {
 
 func requireFixtureMode(fixture, skipGitHub bool, productOutcome string) error {
 	if skipGitHub && !fixture {
-		return fmt.Errorf("GitHub publication skip requires fixture mode")
+		return failure.New("GitHub publication skip requires fixture mode")
 	}
 	if productOutcome != "" && !fixture {
-		return fmt.Errorf("product outcome requires fixture mode")
+		return failure.New("product outcome requires fixture mode")
 	}
 	return nil
 }

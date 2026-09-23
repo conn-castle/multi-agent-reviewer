@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,45 +15,190 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
+// buildReviewer compiles the production binary for executable-boundary tests.
+func buildReviewer(t *testing.T) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "reviewer")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}
-	cmd := exec.Command(bin, "cloud-stage", "review")
-	cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err == nil {
-		t.Fatal("invalid request succeeded")
-	}
-	var outcome map[string]any
-	if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &outcome) != nil || outcome["status"] != "review_failed" {
-		t.Fatalf("outcome stdout polluted: %s", stdout.String())
-	}
-	found := false
-	for _, line := range bytes.Split(stderr.Bytes(), []byte("\n")) {
-		var record struct {
-			Message string `json:"msg"`
-			Event   struct {
-				RunID   string `json:"run_id"`
-				Stage   string `json:"stage"`
-				Name    string `json:"name"`
-				Outcome string `json:"outcome"`
-			} `json:"event"`
+	return bin
+}
+
+// jsonRecords parses every stderr line and fails on any non-JSON line.
+func jsonRecords(t *testing.T, stderr []byte) []map[string]any {
+	t.Helper()
+	var records []map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(stderr), []byte("\n")) {
+		if len(line) == 0 {
+			continue
 		}
-		if json.Unmarshal(line, &record) == nil && record.Message == "stage_timing" && record.Event.Name == "decode_request" && record.Event.Outcome == "failed" {
-			if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != "review" {
-				t.Fatal("lost log correlation")
+		var record map[string]any
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatalf("stderr line is not a JSON record: %q", line)
+		}
+		records = append(records, record)
+	}
+	return records
+}
+
+func findRecord(t *testing.T, records []map[string]any, msg string) map[string]any {
+	t.Helper()
+	for _, record := range records {
+		if record["msg"] == msg {
+			return record
+		}
+	}
+	t.Fatalf("no %s record in %v", msg, records)
+	return nil
+}
+
+// captureLogs installs the production JSON handler into a buffer.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&buf))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
+	bin := buildReviewer(t)
+	for _, stage := range []string{"review", "extract"} {
+		t.Run(stage, func(t *testing.T) {
+			cmd := exec.Command(bin, "cloud-stage", stage)
+			cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"run_id":"abcdefghijklmnop"}`)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err == nil {
+				t.Fatal("invalid request succeeded")
 			}
-			found = true
-		}
+			var outcome map[string]any
+			if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &outcome) != nil || outcome["status"] != stage+"_failed" || outcome["stage"] != stage {
+				t.Fatalf("outcome stdout polluted: %s", stdout.String())
+			}
+			found := false
+			for _, line := range bytes.Split(stderr.Bytes(), []byte("\n")) {
+				var record struct {
+					Message string `json:"msg"`
+					Event   struct {
+						RunID   string `json:"run_id"`
+						Stage   string `json:"stage"`
+						Name    string `json:"name"`
+						Outcome string `json:"outcome"`
+					} `json:"event"`
+				}
+				if json.Unmarshal(line, &record) == nil && record.Message == "stage_timing" && record.Event.Name == "decode_request" && record.Event.Outcome == "failed" {
+					if record.Event.RunID != "abcdefghijklmnop" || record.Event.Stage != stage {
+						t.Fatal("lost log correlation")
+					}
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("production stderr lacks structured timing: %s", stderr.String())
+			}
+			// The raw error chain is no longer printed next to the records.
+			jsonRecords(t, stderr.Bytes())
+		})
 	}
-	if !found {
-		t.Fatalf("production stderr lacks structured timing: %s", stderr.String())
+}
+
+func TestReviewPRExecutableReportsPreflightFailureAsJSON(t *testing.T) {
+	bin := buildReviewer(t)
+	for name, tc := range map[string]struct {
+		args   []string
+		detail string
+		reason string
+	}{
+		// No gh on PATH: the GitHub preflight fails before any AWS or Docker work.
+		"missing gh": {detail: "gh is not installed", reason: "github_auth_unavailable"},
+		// The operator's selection is not repeated, but the failure stays specific.
+		"invalid provider selection": {args: []string{"--providers", "codex,not-a-provider"}, detail: "provider selection names an unknown provider; use codex, claude, antigravity, grok", reason: "options_invalid"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(bin, append([]string{"review-pr", "--repo", "acme/widget", "--pr", "1", "--bucket", "mar-dev-bucket"}, tc.args...)...)
+			cmd.Dir = t.TempDir()
+			cmd.Env = []string{"PATH=" + t.TempDir(), "HOME=" + t.TempDir()}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err == nil {
+				t.Fatal("review-pr succeeded")
+			}
+			record := findRecord(t, jsonRecords(t, stderr.Bytes()), "review_pr_failed")
+			if record["level"] != "ERROR" || record["detail"] != tc.detail || record["reason"] != tc.reason {
+				t.Fatalf("record=%v", record)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("preflight failure wrote stdout: %s", stdout.String())
+			}
+		})
+	}
+}
+
+// A run that reached completion already logged its failure once in
+// review_pr_completed; only a run that ended early gets review_pr_failed.
+func TestReviewPRLogsOneFailureRecordPerRun(t *testing.T) {
+	cause := failure.New("finalization failed")
+	logs := captureLogs(t)
+	if code := reviewPRExit(reviewpr.Result{RunID: "abcdefghijklmnop", Failed: true, Completed: true}, cause); code != 1 {
+		t.Fatalf("exit=%d", code)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("completed failure logged again: %s", logs.String())
+	}
+	if code := reviewPRExit(reviewpr.Result{RunID: "abcdefghijklmnop", Failed: true, Reason: "upload_failed"}, cause); code != 1 {
+		t.Fatalf("exit=%d", code)
+	}
+	records := jsonRecords(t, logs.Bytes())
+	if len(records) != 1 || records[0]["msg"] != "review_pr_failed" || records[0]["level"] != "ERROR" || records[0]["run_id"] != "abcdefghijklmnop" ||
+		records[0]["reason"] != "upload_failed" || records[0]["detail"] != "finalization failed" {
+		t.Fatalf("records=%v", records)
+	}
+}
+
+// A completed demo already logged its failure in demo_native_completed; only a
+// run that ended early gets demo_native_failed, with its run ID.
+func TestDemoLogsOneFailureRecordPerRun(t *testing.T) {
+	cause := failure.New("cancellation proof failed")
+	logs := captureLogs(t)
+	if code := demoExit(demo.Result{RunID: "20260923T000000Z-abcd", Failed: true, Completed: true}, cause); code != 1 || logs.Len() != 0 {
+		t.Fatalf("exit=%d logs=%s", code, logs.String())
+	}
+	if code := demoExit(demo.Result{RunID: "20260923T000000Z-abcd", RunDir: "/tmp/run", Reason: "image_build_failed"}, cause); code != 1 {
+		t.Fatalf("exit=%d", code)
+	}
+	records := jsonRecords(t, logs.Bytes())
+	if len(records) != 1 || records[0]["msg"] != "demo_native_failed" || records[0]["run_id"] != "20260923T000000Z-abcd" ||
+		records[0]["reason"] != "image_build_failed" || records[0]["detail"] != "cancellation proof failed" {
+		t.Fatalf("records=%v", records)
+	}
+}
+
+func TestDemoNativeReportsInvalidSelectionAsJSON(t *testing.T) {
+	logs := captureLogs(t)
+	if code := runDemo([]string{"--short-timeout-provider", "not-a-provider", "--timeout", "1s"}); code != 1 {
+		t.Fatalf("exit=%d", code)
+	}
+	record := findRecord(t, jsonRecords(t, logs.Bytes()), "demo_native_failed")
+	if record["level"] != "ERROR" || record["reason"] != "options_invalid" || record["detail"] != "short-timeout provider is not a known provider (codex, claude, antigravity, grok)" {
+		t.Fatalf("record=%v", record)
 	}
 }
 
@@ -104,14 +251,55 @@ func TestParseDemoOptionsDistinguishesUnsetAndEmptyProviders(t *testing.T) {
 	}
 }
 
-func TestParseDemoOptionsRejectsConflictingModes(t *testing.T) {
-	_, err := parseDemoOptions([]string{
-		"--providers", "",
-		"--short-timeout-provider", "grok",
-		"--timeout", "8s",
-	})
-	if err == nil {
-		t.Fatal("explicit provider selection was combined with short-timeout mode")
+func TestDemoNativeReportsInvalidFlagsAsCommandInvalid(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args           []string
+		reason, detail string
+	}{
+		"conflicting modes": {args: []string{"--providers", "", "--short-timeout-provider", "grok", "--timeout", "8s"},
+			reason: "invalid_flags", detail: "--providers cannot be combined with --short-timeout-provider"},
+		"timeout without provider": {args: []string{"--timeout", "8s"}, reason: "invalid_flags", detail: "--timeout requires --short-timeout-provider"},
+		"provider without timeout": {args: []string{"--short-timeout-provider", "grok"}, reason: "missing_required_flag", detail: "--short-timeout-provider requires --timeout"},
+		"unparseable duration":     {args: []string{"--timeout", "private-operator-text"}, reason: "flag_parse_failed", detail: "the flags could not be parsed; run 'reviewer demo-native -h' for the accepted flags"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			if code := runDemo(tc.args); code != 2 {
+				t.Fatalf("exit=%d", code)
+			}
+			record := findRecord(t, jsonRecords(t, logs.Bytes()), "command_invalid")
+			if record["level"] != "ERROR" || record["command"] != "demo-native" || record["reason"] != tc.reason || record["detail"] != tc.detail {
+				t.Fatalf("record=%v", record)
+			}
+			if strings.Contains(logs.String(), "private-operator-text") {
+				t.Fatal("operator flag text was echoed")
+			}
+		})
+	}
+}
+
+func TestReviewPRReportsFlagErrorsAsCommandInvalid(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args           []string
+		reason, detail string
+	}{
+		"unknown flag":   {args: []string{"--private-unknown-flag"}, reason: "flag_parse_failed", detail: "the flags could not be parsed; run 'reviewer review-pr -h' for the accepted flags"},
+		"missing bucket": {args: []string{"--repo", "acme/widget", "--pr", "1"}, reason: "missing_required_flag", detail: "--bucket is required"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			if code := runReviewPR(tc.args); code != 2 {
+				t.Fatalf("exit=%d", code)
+			}
+			records := jsonRecords(t, logs.Bytes())
+			record := findRecord(t, records, "command_invalid")
+			if len(records) != 1 || record["level"] != "ERROR" || record["command"] != "review-pr" || record["reason"] != tc.reason || record["detail"] != tc.detail {
+				t.Fatalf("records=%v", records)
+			}
+			if strings.Contains(logs.String(), "private-unknown-flag") {
+				t.Fatal("operator flag text was echoed")
+			}
+		})
 	}
 }
 
@@ -135,18 +323,58 @@ func TestParseReviewPROptionsRequiresRepoPRBucket(t *testing.T) {
 }
 
 func TestParseFinalizeRequiresInput(t *testing.T) {
+	logs := captureLogs(t)
 	if code := runFinalize(nil); code != 2 {
 		t.Fatalf("missing input exit=%d", code)
+	}
+	record := findRecord(t, jsonRecords(t, logs.Bytes()), "command_invalid")
+	if record["level"] != "ERROR" || record["command"] != "finalize" || record["reason"] != "missing_required_flag" || record["detail"] != "--input is required" {
+		t.Fatalf("record=%v", record)
+	}
+}
+
+func TestFinalizeNamesWhyTheRequestCannotBeRead(t *testing.T) {
+	dir := t.TempDir()
+	unreadable := filepath.Join(dir, "finalize.json")
+	if err := os.WriteFile(unreadable, []byte("{}"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct{ path, reason, detail string }{
+		"missing": {filepath.Join(dir, "missing.json"), "request_not_found", "finalization request not found"},
+	}
+	if os.Geteuid() != 0 {
+		cases["unreadable"] = struct{ path, reason, detail string }{unreadable, "request_permission_denied", "finalization request not readable"}
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			if code := runFinalize([]string{"--input", tc.path}); code != 1 {
+				t.Fatalf("exit=%d", code)
+			}
+			record := findRecord(t, jsonRecords(t, logs.Bytes()), "finalize_failed")
+			if record["level"] != "ERROR" || record["reason"] != tc.reason || record["detail"] != tc.detail {
+				t.Fatalf("record=%v", record)
+			}
+		})
 	}
 }
 
 func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
+	logs := captureLogs(t)
 	if code := runCloudStage(nil); code != 2 {
 		t.Fatalf("missing command exit=%d", code)
 	}
+	if record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_command_invalid"); record["level"] != "ERROR" || record["reason"] != "missing_command" {
+		t.Fatalf("record=%v", record)
+	}
+	logs.Reset()
 	t.Setenv("MAR_CLOUD_REQUEST", "")
 	if code := runCloudStage([]string{"prepare"}); code != 2 {
 		t.Fatalf("missing request exit=%d", code)
+	}
+	record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_request_invalid")
+	if record["level"] != "ERROR" || record["stage"] != "prepare" || record["detail"] == "" || record["detail"] == "execution failed; inspect correlated stage diagnostics" {
+		t.Fatalf("record=%v", record)
 	}
 	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop"}`)
 	if code := runCloudStage([]string{"auth"}); code != 1 {
@@ -155,8 +383,12 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	if code := runCloudStage([]string{"fixture-prepare"}); code != 1 {
 		t.Fatalf("invalid fixture request exit=%d", code)
 	}
+	logs.Reset()
 	if code := runCloudStage([]string{"unknown-stage"}); code != 2 {
 		t.Fatalf("unknown command exit=%d", code)
+	}
+	if record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_command_invalid"); record["reason"] != "unknown_command" {
+		t.Fatalf("record=%v", record)
 	}
 }
 
@@ -231,20 +463,258 @@ func TestWriteStatusUsesSuppliedPhaseForUnclassifiedErrors(t *testing.T) {
 }
 
 func TestStatusWriteFailureIsVisibleWithoutLeakingPrimaryError(t *testing.T) {
+	logs := captureLogs(t)
+	writeStatus(filepath.Join(t.TempDir(), "missing", "status.json"), "review", errors.New("private raw payload"))
+	record := findRecord(t, jsonRecords(t, logs.Bytes()), "reviewer_status_unwritten")
+	if record["level"] != "ERROR" || record["reason"] != "write_failed" || record["phase"] != "review" || record["classification"] != "native_failed" ||
+		!strings.Contains(record["detail"].(string), "status could not be written") {
+		t.Fatalf("record=%v", record)
+	}
+	if strings.Contains(logs.String(), "private raw payload") {
+		t.Fatalf("primary error leaked: %s", logs.String())
+	}
+}
+
+func TestHostedAuthRejectsMalformedClaudeTokenBeforeAWS(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := os.Stderr
-	os.Stderr = w
-	defer func() { os.Stderr = previous; r.Close(); w.Close() }()
-	writeStatus(filepath.Join(t.TempDir(), "missing", "status.json"), "review", errors.New("private raw payload"))
+	previous := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = previous; r.Close() })
+	if _, err := w.WriteString("not-a-token\n"); err != nil {
+		t.Fatal(err)
+	}
 	w.Close()
-	body, err := io.ReadAll(r)
+	// An unusable AWS configuration proves the rejection precedes AWS calls:
+	// reaching LoadClients would log a different reason.
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "missing"))
+	logs := captureLogs(t)
+	if code := runHostedAuth([]string{"--provider", reviewer.Claude}); code != 1 {
+		t.Fatalf("exit=%d", code)
+	}
+	records := jsonRecords(t, logs.Bytes())
+	record := findRecord(t, records, "hosted_command_failed")
+	if len(records) != 1 || record["level"] != "ERROR" || record["command"] != "hosted-auth" || record["reason"] != "setup_token_invalid" || record["provider"] != reviewer.Claude ||
+		!strings.HasPrefix(record["detail"].(string), "the Claude setup token is invalid") {
+		t.Fatalf("records=%v", records)
+	}
+	if strings.Contains(logs.String(), "not-a-token") {
+		t.Fatalf("token was logged: %s", logs.String())
+	}
+}
+
+// A missing required hosted flag is a usage error named before any AWS or
+// GitHub call; reaching LoadClients would log hosted_command_failed instead.
+func TestHostedCommandsReportMissingRequiredFlagsAsCommandInvalid(t *testing.T) {
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "missing"))
+	for _, tc := range []struct {
+		name   string
+		run    func([]string) int
+		args   []string
+		detail string
+	}{
+		{"hosted-start without repo", runHostedStart, []string{"--pr", "1"}, "--repo is required"},
+		{"hosted-start without pr", runHostedStart, []string{"--repo", "acme/widget"}, "--pr is required"},
+		{"hosted-auth without provider", runHostedAuth, nil, "--provider is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			if code := tc.run(tc.args); code != 2 {
+				t.Fatalf("exit=%d", code)
+			}
+			records := jsonRecords(t, logs.Bytes())
+			record := findRecord(t, records, "command_invalid")
+			if len(records) != 1 || record["level"] != "ERROR" || record["reason"] != "missing_required_flag" || record["detail"] != tc.detail {
+				t.Fatalf("records=%v", records)
+			}
+		})
+	}
+}
+
+// Stored settings that enable more reviewers than the limit fail hosted-start
+// with its own reason and the MAR-authored limit message, before any AWS call:
+// the empty Clients would panic on first use.
+func TestHostedStartRefusesTooManyReviewersWithTheLimitMessage(t *testing.T) {
+	d := reviewsettings.Empty()
+	d.Defaults.Reviewers = nil
+	for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
+		d.Defaults.Instances = append(d.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%d", i), Label: "Codex", Provider: reviewer.Codex, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.5", Reasoning: "high"}}})
+	}
+	snapshot, err := d.Resolve(42)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), "status could not be written") || strings.Contains(string(body), "private raw payload") {
-		t.Fatalf("unsafe or missing status failure: %s", body)
+	logs := captureLogs(t)
+	var stdout bytes.Buffer
+	code := startHostedReview(context.Background(), hosted.Clients{}, hosted.Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"},
+		hosted.StartOptions{Settings: &snapshot, Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Stdout: &stdout})
+	if code != 1 || stdout.Len() != 0 {
+		t.Fatalf("exit=%d stdout=%q", code, stdout.String())
 	}
+	records := jsonRecords(t, logs.Bytes())
+	record := findRecord(t, records, "hosted_command_failed")
+	if len(records) != 1 || record["level"] != "ERROR" || record["command"] != "hosted-start" || record["reason"] != "too_many_reviewers" ||
+		record["max_enabled_reviewers"] != float64(reviewsettings.MaxEnabledReviewers) ||
+		record["detail"] != "11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in review settings" {
+		t.Fatalf("records=%v", records)
+	}
+}
+
+// A start failure after the run ID is minted is logged with that run ID, so
+// the operator can join it with the run's service failure records.
+func TestHostedStartFailureCarriesTheMintedRunID(t *testing.T) {
+	logs := captureLogs(t)
+	var stdout bytes.Buffer
+	// No deployment snapshot parameter: Start fails after minting the run ID
+	// and before any AWS call.
+	code := startHostedReview(context.Background(), hosted.Clients{}, hosted.Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"},
+		hosted.StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Stdout: &stdout})
+	if code != 1 {
+		t.Fatalf("exit=%d", code)
+	}
+	records := jsonRecords(t, logs.Bytes())
+	record := findRecord(t, records, "hosted_command_failed")
+	runID, _ := record["run_id"].(string)
+	if len(records) != 1 || record["reason"] != "start_failed" || !artifacts.ValidID(runID) ||
+		record["detail"] != "hosted deployment snapshot parameter is missing" {
+		t.Fatalf("records=%v", records)
+	}
+}
+
+func TestHostedAuthRejectsUnknownProviderAsStructuredRecord(t *testing.T) {
+	logs := captureLogs(t)
+	if code := runHostedAuth([]string{"--provider", "private-provider-text"}); code != 2 {
+		t.Fatalf("exit=%d", code)
+	}
+	// An invalid --provider value is a command-line error, reported like any
+	// other invalid flag.
+	records := jsonRecords(t, logs.Bytes())
+	record := findRecord(t, records, "command_invalid")
+	if len(records) != 1 || record["level"] != "ERROR" || record["command"] != "hosted-auth" || record["reason"] != "invalid_flags" ||
+		record["detail"] != "provider selection names an unknown provider; use codex, claude, antigravity, grok" {
+		t.Fatalf("records=%v", records)
+	}
+	if strings.Contains(logs.String(), "private-provider-text") {
+		t.Fatal("operator text was logged")
+	}
+}
+
+func TestAuthStartedIsOneStructuredRecord(t *testing.T) {
+	logs := captureLogs(t)
+	authStarted(context.Background(), reviewer.Codex, "0123456789abcdef", "arn:aws:ecs:us-east-1:123456789012:task/mar/abc")
+	records := jsonRecords(t, logs.Bytes())
+	if len(records) != 1 {
+		t.Fatalf("records=%v", records)
+	}
+	record := records[0]
+	if record["level"] != "INFO" || record["msg"] != "hosted_auth_started" || record["provider"] != reviewer.Codex || record["attempt_id"] != "0123456789abcdef" || record["task_arn"] != "arn:aws:ecs:us-east-1:123456789012:task/mar/abc" {
+		t.Fatalf("record=%v", record)
+	}
+}
+
+type fixtureSFN struct {
+	hosted.SFNAPI
+	out *sfn.DescribeExecutionOutput
+	err error
+}
+
+func (f fixtureSFN) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+	return f.out, f.err
+}
+
+func execution(status sfntypes.ExecutionStatus, errorName string) fixtureSFN {
+	return fixtureSFN{out: &sfn.DescribeExecutionOutput{Status: status, Error: aws.String(errorName), Cause: aws.String(`{"raw":"private task cause"}`)}}
+}
+
+func TestFixtureVerdictRequiresVerifiedArtifacts(t *testing.T) {
+	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:fixture:abcdefghijklmnop", RunID: "abcdefghijklmnop", Fixture: true}
+	cases := []struct {
+		name       string
+		api        fixtureSFN
+		expect     bool
+		verifyErr  error
+		wantCode   int
+		wantVerify bool
+		wantLines  []string
+		wantReason string
+	}{
+		{name: "succeeded and verified", api: execution(sfntypes.ExecutionStatusSucceeded, ""), wantCode: 0, wantVerify: true,
+			wantLines: []string{"fixture status: SUCCEEDED error: none execution: " + started.ARN, "fixture verified"}},
+		{name: "succeeded but artifacts disagree", api: execution(sfntypes.ExecutionStatusSucceeded, ""), verifyErr: failure.New("fixture normalization failed"), wantCode: 1, wantVerify: true,
+			wantLines: []string{"fixture status: SUCCEEDED", "fixture verification failed: fixture normalization failed"}, wantReason: "verification_failed"},
+		{name: "failed shows the terminal error", api: execution(sfntypes.ExecutionStatusFailed, "finalizer_failed"), wantCode: 1,
+			wantLines: []string{"fixture status: FAILED error: finalizer_failed execution: " + started.ARN}, wantReason: "execution_failed"},
+		{name: "unreconciled failure proved", api: execution(sfntypes.ExecutionStatusFailed, "provider_reconciliation_failed"), expect: true, wantCode: 0, wantVerify: true,
+			wantLines: []string{"fixture status: FAILED error: provider_reconciliation_failed", "proved unreconciled-failure aggregation"}},
+		{name: "unreconciled failure proved but a sibling is missing", api: execution(sfntypes.ExecutionStatusFailed, "provider_reconciliation_failed"), expect: true, verifyErr: failure.New("fixture provider manifest is missing: codex"), wantCode: 1, wantVerify: true,
+			wantLines: []string{"fixture verification failed: fixture provider manifest is missing: codex"}, wantReason: "verification_failed"},
+		{name: "a different failure does not prove unreconciled aggregation", api: execution(sfntypes.ExecutionStatusFailed, "finalizer_failed"), expect: true, wantCode: 1,
+			wantLines: []string{"fixture status: FAILED error: finalizer_failed", "unreconciled-failure aggregation was not proved"}, wantReason: "unreconciled_failure_not_proved"},
+		{name: "unobserved execution", api: fixtureSFN{err: errors.New("describe failed")}, wantCode: 1,
+			wantLines: []string{"fixture execution could not be observed to completion"}, wantReason: "execution_unobserved"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			verified := false
+			verify := func(context.Context, hosted.WaitResult) error {
+				verified = true
+				return tc.verifyErr
+			}
+			var out bytes.Buffer
+			code := fixtureVerdict(context.Background(), tc.api, verify, started, tc.expect, &out)
+			if code != tc.wantCode || verified != tc.wantVerify {
+				t.Fatalf("code=%d verified=%t out=%s", code, verified, out.String())
+			}
+			for _, want := range tc.wantLines {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("missing %q in %s", want, out.String())
+				}
+			}
+			if strings.Contains(out.String()+logs.String(), "private task cause") {
+				t.Fatal("Step Functions cause was printed")
+			}
+			if tc.wantReason != "" {
+				record := findRecord(t, jsonRecords(t, logs.Bytes()), "hosted_fixture_failed")
+				if record["level"] != "ERROR" || record["reason"] != tc.wantReason || record["execution_arn"] != started.ARN || record["run_id"] != started.RunID {
+					t.Fatalf("record=%v", record)
+				}
+			}
+		})
+	}
+}
+
+func TestFixtureVerdictUsesCommittedArtifactVerification(t *testing.T) {
+	// The production verifier refuses a proved unreconciled failure whose
+	// sibling manifests cannot be read.
+	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:fixture:abcdefghijklmnop", RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", NormalizationAttemptID: "normattempt00001", Fixture: true,
+		Providers: []cloudstage.ProviderWork{{Provider: reviewer.Codex, ReviewerID: reviewer.Codex, ProviderAttemptID: "codexattempt0001", ProductOutcome: "success"}, {Provider: reviewer.Grok, ReviewerID: reviewer.Grok, ProviderAttemptID: "grokattempt00001", ProductOutcome: "uncommitted"}}}
+	opts := hosted.StartOptions{Fixture: true, ExpectUnreconciledFailure: true}
+	verify := func(ctx context.Context, result hosted.WaitResult) error {
+		return hosted.VerifyFixture(ctx, emptyStore{}, started, result, opts)
+	}
+	var out bytes.Buffer
+	captureLogs(t)
+	if code := fixtureVerdict(context.Background(), execution(sfntypes.ExecutionStatusFailed, "provider_reconciliation_failed"), verify, started, true, &out); code != 1 {
+		t.Fatalf("missing sibling manifest passed: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "fixture verification failed: fixture provider manifest") || !strings.Contains(out.String(), reviewer.Codex) {
+		t.Fatalf("out=%s", out.String())
+	}
+}
+
+// emptyStore holds no objects; every read fails.
+type emptyStore struct{}
+
+func (emptyStore) HeadBucket(context.Context, string) error { return nil }
+func (emptyStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
+	return errors.New("read-only store")
+}
+func (emptyStore) GetVerified(context.Context, string, string, io.Writer, int64, string) error {
+	return errors.New("object not found")
+}
+func (emptyStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
+	return 0, "", errors.New("object not found")
 }

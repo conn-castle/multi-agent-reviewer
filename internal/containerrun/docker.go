@@ -1,10 +1,10 @@
 package containerrun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/user"
@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -58,21 +59,42 @@ const (
 	providerImagePlatform = "linux/amd64"
 	// CleanupTimeout bounds Docker stop/remove after a provider job ends.
 	CleanupTimeout = 5 * time.Second
+	// containerLogTailLines and containerLogMaxBytes bound the retained
+	// container log captured after a nonzero exit.
+	containerLogTailLines = "200"
+	containerLogMaxBytes  = 256 << 10
 )
 
 // ExitError is a secret-safe nonzero container exit observed by Docker.
+// OOMKilled is Docker's recorded out-of-memory kill for the container.
 type ExitError struct {
-	Code int
+	Code      int
+	OOMKilled bool
 }
 
 func (e *ExitError) Error() string {
 	if e == nil {
 		return "provider container exited nonzero"
 	}
+	if e.OOMKilled {
+		return fmt.Sprintf("provider container exited with code %d (out of memory)", e.Code)
+	}
 	return fmt.Sprintf("provider container exited with code %d", e.Code)
 }
 
 func (e *ExitError) AuthoredFailure() {}
+
+// CleanupError reports that Docker did not confirm a container's removal.
+// Reason is "present" (Docker still lists it) or "inspect_failed".
+type CleanupError struct {
+	Reason string
+}
+
+func (e *CleanupError) Error() string {
+	return "container cleanup was not confirmed (" + e.Reason + ")"
+}
+
+func (e *CleanupError) AuthoredFailure() {}
 
 func dockerCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "docker", args...)
@@ -80,12 +102,18 @@ func dockerCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func cleanupContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), CleanupTimeout)
+// cleanupContext bounds Docker cleanup after parent ends. It keeps parent's
+// values, so cleanup records still carry the caller's logctx correlation
+// (run_id, attempt IDs), but not its cancellation.
+func cleanupContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), CleanupTimeout)
 }
 
-// BuildImages builds the selected provider images.
-func BuildImages(ctx context.Context, repoRoot string, providers []string) error {
+// BuildImages builds the selected provider images. A failed build's combined
+// Docker output is retained in logDir/image-build-<provider>.log; the returned
+// error names that file and never contains Docker's text. Failure records are
+// logged with ctx, so they carry the caller's logctx correlation (run_id).
+func BuildImages(ctx context.Context, repoRoot, logDir string, providers []string) error {
 	for _, provider := range providers {
 		cmd := dockerCommand(ctx, "build",
 			"--platform", providerImagePlatform,
@@ -100,10 +128,34 @@ func BuildImages(ctx context.Context, repoRoot string, providers []string) error
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("build %s image: %w\n%s", provider, err, strings.TrimSpace(string(out)))
+			exit := dockerExitText(err)
+			path := filepath.Join(logDir, "image-build-"+provider+".log")
+			if writeErr := os.WriteFile(path, out, 0o600); writeErr != nil {
+				slog.ErrorContext(ctx, "image_build_failed", "provider", provider, "docker_exit", dockerExitCode(err), "reason", "build_log_unwritable")
+				return failure.Wrap(fmt.Sprintf("build %s image failed (%s); the build log could not be written", provider, exit), err)
+			}
+			slog.ErrorContext(ctx, "image_build_failed", "provider", provider, "docker_exit", dockerExitCode(err), "log_path", path)
+			return failure.Wrap(fmt.Sprintf("build %s image failed (%s); see %s", provider, exit, path), err)
 		}
 	}
 	return nil
+}
+
+// dockerExitCode is the Docker CLI exit status, or -1 when the CLI did not run
+// to completion (for example, the binary is missing).
+func dockerExitCode(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+func dockerExitText(err error) string {
+	if code := dockerExitCode(err); code >= 0 {
+		return fmt.Sprintf("docker exit %d", code)
+	}
+	return "docker could not run"
 }
 
 // Run starts and waits for one provider container.
@@ -113,14 +165,14 @@ func Run(ctx context.Context, job Job) ([]int, error) {
 		if err != nil || !filepath.IsAbs(job.ClaudeSetupTokenFile) || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || strings.ContainsAny(job.ClaudeSetupTokenFile, ":\n\r") {
 			return nil, reviewerClass(reviewer.AuthenticationRequired, job.Provider, "auth-source", "Claude setup-token file must be a private regular file")
 		}
-		return runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
+		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job))
 	}
 	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
 	}
 	job.Auth = shared
-	return runNamedContainer(ctx, job.Name, job.Provider, "provider container could not start", RunArgs(job))
+	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job))
 }
 
 // RunNormalize starts and waits for one normalizer container.
@@ -130,7 +182,7 @@ func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
 		return nil, err
 	}
 	job.Auth = shared
-	return runNamedContainer(ctx, job.Name, job.Provider, "normalizer container could not start", NormalizeArgs(job))
+	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", NormalizeArgs(job))
 }
 
 // sharedJobAuth imports credentials once into a dedicated product store. Never
@@ -205,34 +257,46 @@ func agentLayerTmp() (string, error) {
 	}
 }
 
-func runNamedContainer(ctx context.Context, name, provider, launchMessage string, args []string) ([]int, error) {
+// runNamedContainer starts one detached container and waits for it. Every
+// failure is classified and logged by reason; Docker's own output is never
+// returned. After a nonzero exit, the container's tail log is retained next to
+// outputDir (outside the container's mounts) before the container is removed.
+// Every record is logged with ctx, so it carries the caller's logctx
+// correlation (run_id, attempt_id or normalization_attempt_id).
+func runNamedContainer(ctx context.Context, name, provider, outputDir, launchMessage string, args []string) ([]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	start := dockerCommand(ctx, args...)
 	out, err := start.CombinedOutput()
 	if err != nil {
-		cleanupCtx, cancelCleanup := cleanupContext()
-		StopAndRemove(cleanupCtx, name)
+		cleanupCtx, cancelCleanup := cleanupContext(ctx)
+		cleanupErr := cleanupContainer(cleanupCtx, name, provider)
 		cancelCleanup()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, reviewerClass(reviewer.LaunchFailed, provider, "docker-run", launchMessage)
+		reason := launchReason(out, err)
+		slog.ErrorContext(ctx, "container_launch_failed", "container", name, "provider", provider, "reason", reason, "docker_exit", dockerExitCode(err))
+		launchErr := reviewerClass(reviewer.LaunchFailed, provider, "docker-run", launchMessage+" ("+reason+", "+dockerExitText(err)+")")
+		return nil, withCleanup(launchErr, cleanupErr)
 	}
-	_ = bytes.TrimSpace(out)
 
 	waitDone := make(chan error, 1)
 	go func() {
-		cmd := dockerCommand(ctx, "wait", name)
-		waitOut, waitErr := cmd.CombinedOutput()
+		// Only stdout carries the exit code; Docker's text is never retained.
+		waitOut, waitErr := dockerCommand(ctx, "wait", name).Output()
 		if waitErr != nil {
-			waitDone <- waitErr
+			if ctx.Err() == nil {
+				slog.ErrorContext(ctx, "container_wait_failed", "container", name, "provider", provider, "reason", "docker_wait_failed", "docker_exit", dockerExitCode(waitErr))
+			}
+			waitDone <- reviewerClass(reviewer.LaunchFailed, provider, "docker-wait", "docker wait failed ("+dockerExitText(waitErr)+")")
 			return
 		}
 		code, convErr := strconv.Atoi(strings.TrimSpace(string(waitOut)))
 		if convErr != nil {
-			waitDone <- convErr
+			slog.ErrorContext(ctx, "container_wait_failed", "container", name, "provider", provider, "reason", "no_exit_code")
+			waitDone <- reviewerClass(reviewer.LaunchFailed, provider, "docker-wait", "docker wait returned no exit code")
 			return
 		}
 		if code != 0 {
@@ -244,20 +308,25 @@ func runNamedContainer(ctx context.Context, name, provider, launchMessage string
 
 	select {
 	case err := <-waitDone:
-		cleanupCtx, cancelCleanup := cleanupContext()
-		defer cancelCleanup()
 		if ctx.Err() != nil {
+			cleanupCtx, cancelCleanup := cleanupContext(ctx)
+			defer cancelCleanup()
 			pids := ContainerHostPIDs(cleanupCtx, name)
-			StopAndRemove(cleanupCtx, name)
+			_ = cleanupContainer(cleanupCtx, name, provider)
 			return pids, ctx.Err()
 		}
-		StopAndRemove(cleanupCtx, name)
-		return nil, err
+		var exit *ExitError
+		if errors.As(err, &exit) {
+			recordContainerExit(ctx, name, provider, outputDir, exit)
+		}
+		cleanupCtx, cancelCleanup := cleanupContext(ctx)
+		defer cancelCleanup()
+		return nil, withCleanup(err, cleanupContainer(cleanupCtx, name, provider))
 	case <-ctx.Done():
-		cleanupCtx, cancelCleanup := cleanupContext()
+		cleanupCtx, cancelCleanup := cleanupContext(ctx)
 		defer cancelCleanup()
 		pids := ContainerHostPIDs(cleanupCtx, name)
-		StopAndRemove(cleanupCtx, name)
+		_ = cleanupContainer(cleanupCtx, name, provider)
 		select {
 		case <-waitDone:
 		case <-cleanupCtx.Done():
@@ -266,11 +335,123 @@ func runNamedContainer(ctx context.Context, name, provider, launchMessage string
 	}
 }
 
-// StopAndRemove force-stops a named container.
-func StopAndRemove(ctx context.Context, name string) {
+// launchReason maps a failed docker run onto a bounded reason using fixed
+// Docker message substrings, as ContainerAbsent does.
+func launchReason(out []byte, err error) string {
+	if dockerExitCode(err) < 0 {
+		return "docker_unavailable"
+	}
+	text := strings.ToLower(string(out))
+	switch {
+	case strings.Contains(text, "unable to find image"), strings.Contains(text, "pull access denied"):
+		return "image_missing"
+	case strings.Contains(text, "cannot connect to the docker daemon"):
+		return "daemon_unreachable"
+	case strings.Contains(text, "is already in use"):
+		return "name_conflict"
+	default:
+		return "docker_run_failed"
+	}
+}
+
+// cleanupContainer removes a job container and reports an unconfirmed removal
+// as a classified, logged failure.
+func cleanupContainer(ctx context.Context, name, provider string) error {
+	err := StopAndRemove(ctx, name)
+	var cleanup *CleanupError
+	if !errors.As(err, &cleanup) {
+		return nil
+	}
+	slog.WarnContext(ctx, "container_cleanup_unconfirmed", "container", name, "provider", provider, "reason", cleanup.Reason)
+	return reviewerClass(reviewer.LaunchFailed, provider, "docker-cleanup", cleanup.Error())
+}
+
+// withCleanup keeps an unconfirmed cleanup as a secondary diagnostic of a
+// classified failure. A successful or unclassified container result keeps its
+// own shape; the cleanup failure is still logged by cleanupContainer.
+func withCleanup(primary, cleanup error) error {
+	var classified *reviewer.Error
+	if cleanup == nil || !errors.As(primary, &classified) {
+		return primary
+	}
+	return reviewer.WithSecondary(primary, cleanup)
+}
+
+// recordContainerExit captures Docker's exit state and the container's tail
+// log before removal. The log is credential-screened and written next to
+// outputDir, never inside a directory the container could have prepared.
+func recordContainerExit(parent context.Context, name, provider, outputDir string, exit *ExitError) {
+	ctx, cancel := cleanupContext(parent)
+	defer cancel()
+	stateInspected := false
+	if state, err := dockerCommand(ctx, "inspect", "-f", "{{.State.OOMKilled}}|{{.State.ExitCode}}", name).Output(); err == nil {
+		oom, _, ok := strings.Cut(strings.TrimSpace(string(state)), "|")
+		stateInspected = ok
+		exit.OOMKilled = ok && oom == "true"
+	}
+	if outputDir == "" {
+		slog.ErrorContext(ctx, "container_exited_without_status", "container", name, "provider", provider, "exit_code", exit.Code, "oom_killed", exit.OOMKilled, "state_inspected", stateInspected, "log_path", "", "log_withheld", false)
+		return
+	}
+	logPath := ""
+	logWithheld := false
+	// A failed docker logs call yields Docker's own text, not the container's,
+	// so nothing is retained for it.
+	if logs, err := dockerCommand(ctx, "logs", "--tail", containerLogTailLines, name).CombinedOutput(); err != nil {
+		slog.WarnContext(ctx, "container_log_unavailable", "container", name, "provider", provider, "reason", "docker_logs_failed", "docker_exit", dockerExitCode(err))
+	} else {
+		if len(logs) > containerLogMaxBytes {
+			logs = logs[len(logs)-containerLogMaxBytes:]
+		}
+		if !reviewer.SafeDiagnostic(logs) {
+			logs = []byte("container log withheld: it did not pass the credential screen\n")
+			logWithheld = true
+		}
+		path := filepath.Join(filepath.Dir(outputDir), "container.log")
+		if err := writeNewPrivateFile(path, logs); err != nil {
+			slog.WarnContext(ctx, "container_log_unavailable", "container", name, "provider", provider, "reason", "log_unwritable")
+		} else {
+			logPath = path
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(outputDir, "status.json")); os.IsNotExist(err) {
+		slog.ErrorContext(ctx, "container_exited_without_status", "container", name, "provider", provider, "exit_code", exit.Code, "oom_killed", exit.OOMKilled, "state_inspected", stateInspected, "log_path", logPath, "log_withheld", logWithheld)
+	}
+}
+
+// writeNewPrivateFile replaces path with a new 0600 file without following a
+// symlink at path.
+func writeNewPrivateFile(path string, body []byte) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(body)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
+// StopAndRemove force-stops and removes a named container, then asks Docker
+// to confirm it is gone. A nil error means Docker confirmed its absence; a
+// *CleanupError names why it was not confirmed.
+func StopAndRemove(ctx context.Context, name string) error {
 	_ = dockerCommand(ctx, "stop", "-t", "2", name).Run()
 	_ = dockerCommand(ctx, "kill", name).Run()
 	_ = dockerCommand(ctx, "rm", "-f", name).Run()
+	absent, err := ContainerAbsent(ctx, name)
+	if err != nil {
+		return &CleanupError{Reason: "inspect_failed"}
+	}
+	if !absent {
+		return &CleanupError{Reason: "present"}
+	}
+	return nil
 }
 
 // ContainerHostPIDs lists host PIDs observed in a named container.
@@ -356,7 +537,7 @@ func HostProcessesGone(pids []int) bool {
 // it returns (false, err).
 func ContainerAbsent(ctx context.Context, name string) (bool, error) {
 	if strings.TrimSpace(name) == "" {
-		return false, errors.New("container name is empty")
+		return false, failure.New("container name is empty")
 	}
 	cmd := dockerCommand(ctx, "inspect", name)
 	out, err := cmd.CombinedOutput()
@@ -373,11 +554,8 @@ func ContainerAbsent(ctx context.Context, name string) (bool, error) {
 			return true, nil
 		}
 	}
-	trimmed := strings.TrimSpace(string(out))
-	if trimmed != "" {
-		return false, fmt.Errorf("docker inspect %s: %w: %s", name, err, trimmed)
-	}
-	return false, fmt.Errorf("docker inspect %s: %w", name, err)
+	// Docker's own output is never retained in the error.
+	return false, failure.Wrap("docker inspect of "+name+" failed ("+dockerExitText(err)+")", err)
 }
 
 func containerPID(ctx context.Context, name string) int {

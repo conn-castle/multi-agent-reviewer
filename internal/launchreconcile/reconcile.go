@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +19,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	marfailure "github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -33,6 +36,10 @@ const (
 	maxLaunchTry   = manifests.MaxLaunchAttempt
 	probeTimeout   = 3 * time.Second
 	probeAttempts  = 2
+	// deadlineReserve ends the handler's work this long before the Lambda
+	// deadline, so a hung storage call returns ReconciliationTransient (and its
+	// failure record is retained) instead of the sandbox timing out unretried.
+	deadlineReserve = 5 * time.Second
 )
 
 type Event struct {
@@ -53,6 +60,10 @@ type Event struct {
 	ImageDigest            string `json:"image_digest"`
 	LaunchAttempt          int    `json:"launch_attempt"`
 	Fixture                bool   `json:"fixture,omitempty"`
+	// RetriesRemaining is how many more times the workflow will retry this
+	// invocation after a ReconciliationTransient. Absent means unknown and is
+	// treated as the final attempt, so a terminal failure is never under-logged.
+	RetriesRemaining *int `json:"retries_remaining,omitempty"`
 }
 
 type Result struct {
@@ -231,27 +242,116 @@ type ecrProbe struct {
 	HTTPStatus int    `json:"http_status,omitempty"`
 }
 
+// reconciliationFailure classifies one reconciliation failure. Phase and Code
+// are stable slugs; Detail is MAR-authored constant text, never the wrapped
+// cause, so it is safe to log as the specific problem.
 type reconciliationFailure struct {
-	Phase string
-	Code  string
-	Err   error
+	Phase  string
+	Code   string
+	Detail string
+	Err    error
 }
 
-func (e *reconciliationFailure) Error() string { return e.Err.Error() }
+func (e *reconciliationFailure) Error() string {
+	if e.Err == nil {
+		return e.Detail
+	}
+	return e.Detail + ": " + e.Err.Error()
+}
 func (e *reconciliationFailure) Unwrap() error { return e.Err }
 
-func failure(phase, code string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return &reconciliationFailure{Phase: phase, Code: code, Err: err}
+func failure(phase, code, detail string, cause error) error {
+	return &reconciliationFailure{Phase: phase, Code: code, Detail: detail, Err: cause}
 }
 
+// ReconciliationTransient is the only error the Step Functions reconciler
+// task retries (besides Lambda service errors): a retryable S3 storage failure.
+// Lambda reports the type name as the errorType, so HandleRaw returns it
+// unwrapped. Error() is MAR-authored text and allowlisted service metadata
+// only, because Lambda copies it into the Step Functions Cause.
+type ReconciliationTransient struct {
+	Phase  string
+	Code   string
+	Detail string
+	// Reason is retryable_storage_failure or handler_deadline.
+	Reason  string
+	Service artifacts.ServiceDiagnostic
+	cause   error
+}
+
+func (e *ReconciliationTransient) Error() string {
+	d := e.Service
+	return fmt.Sprintf("%s (phase=%s code=%s reason=%s service=%s operation=%s service_code=%s http_status=%d request_id=%s transport=%s)", e.Detail, e.Phase, e.Code, e.Reason, d.Service, d.Operation, d.Code, d.HTTPStatus, d.RequestID, d.Transport)
+}
+func (e *ReconciliationTransient) Unwrap() error { return e.cause }
+
+// transient returns the retryable form of err when its cause is an S3 service
+// failure that can succeed on a later invocation even after the SDK spent its
+// own retries: a 5xx, throttling, timeout or conditional-write conflict
+// response, or a transport failure (timeout, DNS, or a connection that never
+// produced a response). Transport "service" alone is not retryable: it is the
+// default for every service response, including denials. Denials, validation
+// and content failures are deterministic. work is the handler's context: a
+// failure caused by its reserved deadline expiring is retryable whatever
+// operation was in flight.
+func transient(work context.Context, err error) (*ReconciliationTransient, bool) {
+	d, ok := artifacts.ServiceDetails(err)
+	if errors.Is(work.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+		if !ok {
+			d = artifacts.ServiceDiagnostic{Service: "unavailable", Operation: "unavailable", Code: "unavailable", RequestID: "unavailable", Transport: "timeout"}
+		}
+		return newTransient(err, "handler_deadline", d), true
+	}
+	if !ok || d.Service != "S3" {
+		return nil, false
+	}
+	var connection *smithyhttp.RequestSendError
+	retryable := d.HTTPStatus >= 500 || d.Transport == "timeout" || d.Transport == "dns" ||
+		d.Transport == "service" && d.HTTPStatus == 0 && errors.As(err, &connection)
+	switch d.Code {
+	case "SlowDown", "Throttling", "ThrottlingException", "RequestTimeout", "InternalError", "ServiceUnavailable", "ConditionalRequestConflict":
+		retryable = true
+	}
+	if !retryable {
+		return nil, false
+	}
+	return newTransient(err, "retryable_storage_failure", d), true
+}
+
+func newTransient(err error, reason string, d artifacts.ServiceDiagnostic) *ReconciliationTransient {
+	t := &ReconciliationTransient{Phase: "reconciliation", Code: "reconciliation_failed", Detail: "launch reconciliation failed", Reason: reason, Service: d, cause: err}
+	var classified *reconciliationFailure
+	if errors.As(err, &classified) {
+		t.Phase, t.Code, t.Detail = classified.Phase, classified.Code, classified.Detail
+	}
+	return t
+}
+
+// workContext bounds the handler's work to deadlineReserve before the Lambda
+// deadline, leaving time to retain the failure record and return the typed
+// error. Without a deadline (direct callers) it only adds cancellation.
+func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, deadline.Add(-deadlineReserve))
+	}
+	return context.WithCancel(ctx)
+}
+
+// outcome explains a successful reconciliation for its log record. Reason is a
+// stable slug; probe is the retained ECR probe when launch evidence exists.
+type outcome struct {
+	reason string
+	probe  *ecrProbe
+}
+
+// retainedFailure is provider-reconciliation-failure.v2: v1 plus the
+// MAR-authored detail and the reviewer instance, as in the log record.
 type retainedFailure struct {
 	SchemaVersion     string                      `json:"schema_version"`
 	WorkflowError     string                      `json:"workflow_error"`
 	RecordedAt        string                      `json:"recorded_at"`
 	RunID             string                      `json:"run_id,omitempty"`
+	ReviewerID        string                      `json:"reviewer_id,omitempty"`
 	Provider          string                      `json:"provider,omitempty"`
 	ProviderAttemptID string                      `json:"provider_attempt_id,omitempty"`
 	LaunchAttempt     int                         `json:"launch_attempt"`
@@ -260,50 +360,117 @@ type retainedFailure struct {
 	Path              string                      `json:"path,omitempty"`
 	Phase             string                      `json:"phase"`
 	Code              string                      `json:"code"`
+	Detail            string                      `json:"detail"`
 	Service           artifacts.ServiceDiagnostic `json:"service"`
 }
 
 // HandleRaw rejects unknown invocation fields before interpreting the trusted
-// Step Functions failure payload.
+// Step Functions failure payload. Every invocation emits one structured log
+// record: provider_launch_reconciliation on success, otherwise
+// provider_reconciliation_failure. Retryable storage failures, and work cut
+// off by the reserved handler deadline, are returned as an unwrapped
+// *ReconciliationTransient; every other failure is deterministic.
 func (r Reconciler) HandleRaw(ctx context.Context, raw json.RawMessage) (Result, error) {
 	var event Event
 	if err := manifests.DecodeJSON(raw, &event); err != nil {
-		err = failure("request", "invalid_request", fmt.Errorf("launch reconciliation request is invalid"))
-		r.recordFailure(ctx, Event{}, err)
+		identity, detail := rejectedRequest(raw)
+		err = failure("request", "invalid_request", detail, nil)
+		r.recordFailure(ctx, identity, err, nil)
 		return Result{}, err
 	}
-	result, err := r.Handle(ctx, event)
-	if err != nil {
-		r.recordFailure(ctx, event, err)
+	// Records logged by shared code (service_failure) join this invocation.
+	// Only screened identifiers are attached; handle validates the event.
+	ctx = logctx.With(ctx, "run_id", safeID(event.RunID), "reviewer_id", safeReviewer(event), "provider", safeProvider(event.Provider),
+		"provider_attempt_id", safeID(event.ProviderAttemptID), "launch_attempt", event.LaunchAttempt, "execution_arn", safeExecution(event.ExecutionARN))
+	if id, ok := lambdaRequestID(ctx); ok {
+		ctx = logctx.With(ctx, "lambda_request_id", id)
 	}
-	return result, err
+	work, cancel := workContext(ctx)
+	defer cancel()
+	if event.RetriesRemaining != nil && *event.RetriesRemaining > 0 {
+		// A storage failure the workflow will retry logs its service_failure
+		// at WARN, matching the WARN provider_reconciliation_failure; the
+		// final attempt and deterministic failures (denials) stay ERROR.
+		deadline := work
+		work = artifacts.WithExpectedFailure(work, slog.LevelWarn, func(err error) bool {
+			_, retryable := transient(deadline, err)
+			return retryable
+		})
+	}
+	result, done, err := r.handle(work, event)
+	if err != nil {
+		t, retryable := transient(work, err)
+		// The failure record uses ctx: work may already have expired.
+		r.recordFailure(ctx, event, err, t)
+		if retryable {
+			return Result{}, t
+		}
+		return result, err
+	}
+	logOutcome(ctx, event, result, done)
+	return result, nil
+}
+
+// rejectedRequest leniently recovers the identity fields of a request that
+// failed strict decoding, so its failure record stays correlated (recordFailure
+// screens every field), and names the decode problem class without its text.
+func rejectedRequest(raw []byte) (Event, string) {
+	var identity Event
+	if len(raw) > artifacts.MaxManifestBytes {
+		return Event{}, "launch reconciliation request exceeds the size limit"
+	}
+	err := json.Unmarshal(raw, &identity)
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &typeErr) && typeErr.Field != "":
+		return identity, "launch reconciliation request has a field of the wrong type"
+	case err != nil:
+		return Event{}, "launch reconciliation request is not one JSON object"
+	default:
+		return identity, "launch reconciliation request has an unknown field"
+	}
 }
 
 func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
+	result, _, err := r.handle(ctx, event)
+	return result, err
+}
+
+func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, error) {
 	if err := validateEvent(event); err != nil {
-		return Result{}, failure("request", "invalid_event", err)
+		return Result{}, outcome{}, err
 	}
 	loaded, err := stage.LoadRunManifest(ctx, r.Store, event.Bucket, event.RunID)
 	if err != nil {
-		return Result{}, failure("canonical_run", "run_manifest_read_failed", fmt.Errorf("canonical run manifest could not be verified: %w", err))
+		// A storage failure may be transient; a manifest that was read but
+		// failed validation is deterministic and names the failed check.
+		if _, service := artifacts.ServiceDetails(err); service || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return Result{}, outcome{}, failure("canonical_run", "run_manifest_read_failed", "canonical run manifest could not be verified", err)
+		}
+		detail := marfailure.Message(err)
+		if detail == "" {
+			detail = "canonical run manifest is invalid"
+		}
+		// The cause is not kept: its text is not guaranteed MAR-authored.
+		return Result{}, outcome{}, failure("canonical_run", "run_manifest_invalid", detail, nil)
 	}
 	if !contains(loaded.Manifest.ReviewerIDs(), manifests.ReviewerKey(event.Provider, event.ReviewerID)) {
-		return Result{}, failure("canonical_run", "unselected_provider", fmt.Errorf("provider is not selected by the canonical run manifest"))
+		return Result{}, outcome{}, failure("canonical_run", "unselected_provider", "provider is not selected by the canonical run manifest", nil)
 	}
 	if loaded.Manifest.Settings != nil {
 		item, ok := loaded.Manifest.Settings.Settings.FindInstance(manifests.ReviewerKey(event.Provider, event.ReviewerID))
 		if !ok || item.Provider != event.Provider {
-			return Result{}, failure("canonical_run", "provider_mismatch", fmt.Errorf("reviewer provider differs from frozen run settings"))
+			return Result{}, outcome{}, failure("canonical_run", "provider_mismatch", "reviewer provider differs from frozen run settings", nil)
 		}
 	}
 	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
 	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, manifestKey); err != nil {
-		return Result{}, failure("provider_manifest_existence", "existence_check_failed", fmt.Errorf("provider completion existence check failed: %w", err))
+		return Result{}, outcome{}, failure("provider_manifest_existence", "existence_check_failed", "provider completion existence check failed", err)
 	} else if found {
 		m, decodeErr := manifests.DecodeProviderAttempt(existing)
 		model, reasoning, selectionErr := selection(loaded.Manifest, manifests.ReviewerKey(event.Provider, event.ReviewerID))
 		if decodeErr == nil && m.ReviewerKey() != manifests.ReviewerKey(event.Provider, event.ReviewerID) {
-			return Result{}, failure("provider_manifest_validation", "invalid_existing_manifest", fmt.Errorf("existing completion belongs to another reviewer instance"))
+			return Result{}, outcome{}, failure("provider_manifest_validation", "invalid_existing_manifest", "existing completion belongs to another reviewer instance", nil)
 		}
 		// Before consuming the snapshot, the host cannot assert its digest or
 		// frozen model selection. Such a failed completion is still canonical.
@@ -311,44 +478,54 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 			m.Input.RunManifestSHA256 == loaded.SHA256 && m.Input.RunManifestSizeBytes == loaded.Size &&
 			m.Model == model && m.Reasoning == reasoning)
 		if decodeErr != nil || selectionErr != nil || m.RunID != event.RunID || m.Provider != event.Provider || m.ProviderAttemptID != event.ProviderAttemptID || !snapshotMatches {
-			return Result{}, failure("provider_manifest_validation", "invalid_existing_manifest", fmt.Errorf("existing provider completion manifest is invalid"))
+			return Result{}, outcome{}, failure("provider_manifest_validation", "invalid_existing_manifest", "existing provider completion manifest is invalid", nil)
 		}
 		if m.RecordedBy == "orchestration" {
 			if err := verifyLaunchReference(ctx, r.Store, event.Bucket, event.RunID, m); err != nil {
-				return Result{}, err
+				return Result{}, outcome{}, err
 			}
 		}
 		_, sum := artifacts.HashBytes(existing)
-		return Result{Status: "recorded", LaunchAttempt: event.LaunchAttempt, ManifestSHA256: sum}, nil
+		return Result{Status: "recorded", LaunchAttempt: event.LaunchAttempt, ManifestSHA256: sum}, outcome{reason: "existing_completion"}, nil
 	}
 	// A committed native outcome is canonical even when its process exited
 	// unsuccessfully. Pre-start proof is required only to retry or create an
 	// orchestration outcome for an absent completion marker.
 	cause, failures, err := authoritativeCause(event)
 	if err != nil {
-		if retryableLaunchAPIError(event) && event.LaunchAttempt < maxLaunchTry {
-			return Result{Status: "retry", LaunchAttempt: event.LaunchAttempt + 1}, nil
+		if retryableLaunchAPIError(event) {
+			if event.LaunchAttempt < maxLaunchTry {
+				return Result{Status: "retry", LaunchAttempt: event.LaunchAttempt + 1}, outcome{reason: "bare_ecs_api_error"}, nil
+			}
+			// No task or placement evidence exists, so no launch_failed outcome
+			// can be proven; the branch stays unreconciled.
+			return Result{}, outcome{}, failure("launch_evidence", "launch_api_retries_exhausted", "ECS RunTask API failure persisted through the final launch attempt", nil)
 		}
-		return Result{}, failure("launch_evidence", "invalid_launch_cause", err)
+		return Result{}, outcome{}, err
 	}
 	now := r.now()
 	evidencePath := "providers/" + event.Provider + "/review/" + event.ProviderAttemptID + "/evidence/launch/" + strconv.Itoa(event.LaunchAttempt) + ".json"
 	evidenceKey, _ := artifacts.RunKey(event.RunID, evidencePath)
 	evidenceRaw, err := r.loadOrCreateEvidence(ctx, event, cause, failures, now, evidenceKey)
 	if err != nil {
-		return Result{}, err
+		return Result{}, outcome{}, err
 	}
 	evidenceSize, evidenceSHA := artifacts.HashBytes(evidenceRaw)
 	var retained launchEvidence
 	if err := manifests.DecodeJSON(evidenceRaw, &retained); err != nil {
-		return Result{}, failure("launch_evidence_validation", "invalid_retained_evidence", fmt.Errorf("retained launch evidence is invalid"))
+		return Result{}, outcome{}, failure("launch_evidence_validation", "invalid_retained_evidence", "retained launch evidence is invalid", nil)
 	}
 	if retained.Retryable && event.LaunchAttempt < maxLaunchTry {
-		return Result{Status: "retry", LaunchAttempt: event.LaunchAttempt + 1, EvidencePath: evidencePath}, nil
+		_, _, retryCode := retryDecision(cause, failures, retained.ECRProbe)
+		return Result{Status: "retry", LaunchAttempt: event.LaunchAttempt + 1, EvidencePath: evidencePath}, outcome{reason: retryCode, probe: &retained.ECRProbe}, nil
+	}
+	done := outcome{reason: "not_retryable", probe: &retained.ECRProbe}
+	if retained.Retryable {
+		done.reason = "final_attempt"
 	}
 	model, reasoning, err := selection(loaded.Manifest, manifests.ReviewerKey(event.Provider, event.ReviewerID))
 	if err != nil {
-		return Result{}, err
+		return Result{}, outcome{}, failure("canonical_run", "selection_failed", "frozen reviewer selection could not be resolved", err)
 	}
 	started, stopped := now, now
 	if len(failures) == 0 {
@@ -370,50 +547,110 @@ func (r Reconciler) Handle(ctx context.Context, event Event) (Result, error) {
 	}
 	manifestRaw, err := stage.EncodeAttempt(manifest)
 	if err != nil {
-		return Result{}, err
-	}
-	if _, err := manifests.DecodeProviderAttempt(manifestRaw); err != nil {
-		return Result{}, fmt.Errorf("orchestration provider manifest is invalid: %w", err)
+		return Result{}, outcome{}, failure("provider_manifest_encoding", "encoding_failed", "orchestration provider manifest could not be encoded", err)
 	}
 	if err := putCanonical(ctx, r.Store, event.Bucket, manifestKey, manifestRaw, "application/json"); err != nil {
-		return Result{}, failure("provider_manifest_persistence", "manifest_write_failed", fmt.Errorf("provider launch outcome could not be committed: %w", err))
+		return Result{}, outcome{}, err
 	}
 	_, manifestSHA := artifacts.HashBytes(manifestRaw)
-	return Result{Status: "recorded", LaunchAttempt: event.LaunchAttempt, EvidencePath: evidencePath, ManifestSHA256: manifestSHA}, nil
+	return Result{Status: "recorded", LaunchAttempt: event.LaunchAttempt, EvidencePath: evidencePath, ManifestSHA256: manifestSHA}, done, nil
 }
 
-func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error) {
-	phase, code := "reconciliation", "reconciliation_failed"
+// logOutcome records why a validated invocation retried or recorded. A newly
+// committed launch_failed outcome is a degraded result and logs at WARN.
+func logOutcome(ctx context.Context, event Event, result Result, done outcome) {
+	level := slog.LevelInfo
+	if result.Status == "recorded" && done.reason != "existing_completion" {
+		level = slog.LevelWarn
+	}
+	attrs := []any{"status", result.Status, "reason", done.reason, "run_id", event.RunID,
+		"reviewer_id", manifests.ReviewerKey(event.Provider, event.ReviewerID), "provider", event.Provider,
+		"provider_attempt_id", event.ProviderAttemptID, "launch_attempt", event.LaunchAttempt,
+		"execution_arn", event.ExecutionARN, "workflow_error", diagnosticOrUnavailable(event.Error, 128)}
+	if id, ok := lambdaRequestID(ctx); ok {
+		attrs = append(attrs, "lambda_request_id", id)
+	}
+	if result.Status == "retry" {
+		attrs = append(attrs, "next_launch_attempt", result.LaunchAttempt)
+	}
+	if result.EvidencePath != "" {
+		attrs = append(attrs, "evidence_path", result.EvidencePath)
+	}
+	if result.ManifestSHA256 != "" {
+		attrs = append(attrs, "manifest_sha256", result.ManifestSHA256)
+	}
+	if done.probe != nil {
+		attrs = append(attrs, slog.Any("ecr_probe", *done.probe))
+	}
+	slog.Log(ctx, level, "provider_launch_reconciliation", attrs...)
+}
+
+func lambdaRequestID(ctx context.Context) (string, bool) {
+	if lc, ok := lambdacontext.FromContext(ctx); ok && safeCorrelation(lc.AwsRequestID) {
+		return lc.AwsRequestID, true
+	}
+	return "", false
+}
+
+// recordFailure logs and retains one failed invocation. t is the retryable
+// form of runErr, or nil when the failure is deterministic. A retryable
+// failure the workflow will retry again is WARN; a deterministic failure, or
+// a retryable one on the final (or unknown) attempt, is ERROR.
+func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error, t *ReconciliationTransient) {
+	phase, code, detail := "reconciliation", "reconciliation_failed", "launch reconciliation failed"
 	var classified *reconciliationFailure
 	if errors.As(runErr, &classified) {
-		phase, code = classified.Phase, classified.Code
+		phase, code, detail = classified.Phase, classified.Code, classified.Detail
 	}
 	correlation := "unavailable"
-	if lc, ok := lambdacontext.FromContext(ctx); ok && safeCorrelation(lc.AwsRequestID) {
-		correlation = lc.AwsRequestID
+	requestID, fromLambda := lambdaRequestID(ctx)
+	if fromLambda {
+		correlation = requestID
 	} else if generated, err := artifacts.NewID(); err == nil {
 		correlation = generated
 	}
 	service, ok := artifacts.ServiceDetails(runErr)
-	if !ok {
+	if t != nil {
+		service = t.Service
+	} else if !ok {
 		service = artifacts.ServiceDiagnostic{Service: "unavailable", Operation: "unavailable", Code: "unavailable", RequestID: "unavailable", Transport: "unavailable"}
 	}
+	retryable := t != nil
+	level := slog.LevelError
+	if retryable && event.RetriesRemaining != nil && *event.RetriesRemaining > 0 {
+		level = slog.LevelWarn
+	}
 	record := retainedFailure{
-		SchemaVersion: "provider-reconciliation-failure.v1", RecordedAt: r.now().Format(time.RFC3339Nano),
+		SchemaVersion: "provider-reconciliation-failure.v2", RecordedAt: r.now().Format(time.RFC3339Nano),
 		WorkflowError: diagnosticOrUnavailable(event.Error, 128),
 		RunID:         safeID(event.RunID), Provider: safeProvider(event.Provider), ProviderAttemptID: safeID(event.ProviderAttemptID),
 		LaunchAttempt: event.LaunchAttempt, ExecutionARN: safeExecution(event.ExecutionARN), CorrelationID: correlation,
-		Phase: phase, Code: code, Service: service,
+		ReviewerID: safeReviewer(event), Phase: phase, Code: code, Detail: detail, Service: service,
 	}
 	if record.RunID != "" && record.Provider != "" && record.ProviderAttemptID != "" && correlation != "unavailable" && record.LaunchAttempt >= 0 && record.LaunchAttempt <= maxLaunchTry {
 		record.Path = "providers/" + record.Provider + "/review/" + record.ProviderAttemptID + "/evidence/reconciliation-failures/" + strconv.Itoa(record.LaunchAttempt) + "-" + correlation + ".json"
 	}
+	attrs := []any{"run_id", record.RunID, "reviewer_id", safeReviewer(event), "provider", record.Provider,
+		"provider_attempt_id", record.ProviderAttemptID, "launch_attempt", record.LaunchAttempt,
+		"execution_arn", record.ExecutionARN, "correlation_id", correlation, "workflow_error", record.WorkflowError}
+	if fromLambda {
+		attrs = append(attrs, "lambda_request_id", requestID)
+	}
+	if event.RetriesRemaining != nil {
+		attrs = append(attrs, "retries_remaining", *event.RetriesRemaining)
+	}
 	body, marshalErr := json.Marshal(record)
 	if marshalErr != nil {
-		log.Print(`{"event":"provider_reconciliation_failure","phase":"diagnostic_encoding","code":"encoding_failed"}`)
+		slog.ErrorContext(ctx, "provider_reconciliation_failure", append(attrs, "phase", "diagnostic_encoding", "code", "encoding_failed",
+			"detail", "reconciliation failure diagnostic could not be encoded", "original_phase", phase, "original_code", code)...)
 		return
 	}
-	log.Print(string(append([]byte(`{"event":"provider_reconciliation_failure","diagnostic":`), append(body, '}')...)))
+	failureAttrs := append(attrs, "phase", phase, "code", code, "detail", detail,
+		"retryable", retryable, "path", record.Path, slog.Any("service", service))
+	if retryable {
+		failureAttrs = append(failureAttrs, "reason", t.Reason)
+	}
+	slog.Log(ctx, level, "provider_reconciliation_failure", failureAttrs...)
 	if record.Path == "" || r.Store == nil || !artifacts.ValidBucket(event.Bucket) {
 		return
 	}
@@ -427,21 +664,9 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 		if !found {
 			persistence = artifacts.ServiceDiagnostic{Service: "unavailable", Operation: "unavailable", Code: "unavailable", RequestID: "unavailable", Transport: "unavailable"}
 		}
-		line, _ := json.Marshal(struct {
-			Event             string                      `json:"event"`
-			RunID             string                      `json:"run_id"`
-			Provider          string                      `json:"provider"`
-			ProviderAttemptID string                      `json:"provider_attempt_id"`
-			Attempt           int                         `json:"launch_attempt"`
-			ExecutionARN      string                      `json:"execution_arn"`
-			CorrelationID     string                      `json:"correlation_id"`
-			Phase             string                      `json:"phase"`
-			Code              string                      `json:"code"`
-			OriginalPhase     string                      `json:"original_phase"`
-			OriginalCode      string                      `json:"original_code"`
-			Service           artifacts.ServiceDiagnostic `json:"service"`
-		}{"provider_reconciliation_diagnostic_persistence_failed", record.RunID, record.Provider, record.ProviderAttemptID, record.LaunchAttempt, record.ExecutionARN, correlation, "diagnostic_persistence", "write_failed", phase, code, persistence})
-		log.Print(string(line))
+		slog.ErrorContext(ctx, "provider_reconciliation_diagnostic_persistence_failed", append(attrs, "phase", "diagnostic_persistence", "code", "write_failed",
+			"detail", "reconciliation failure diagnostic could not be retained", "original_phase", phase, "original_code", code,
+			"path", record.Path, "error_type", fmt.Sprintf("%T", err), slog.Any("service", persistence))...)
 	}
 }
 
@@ -473,6 +698,15 @@ func safeExecution(value string) string {
 	return ""
 }
 
+// safeReviewer is the event's reviewer key only when every part is valid.
+func safeReviewer(e Event) string {
+	provider := safeProvider(e.Provider)
+	if provider == "" || e.ReviewerID != "" && !reviewsettings.ValidInstanceID(e.ReviewerID) {
+		return ""
+	}
+	return manifests.ReviewerKey(provider, e.ReviewerID)
+}
+
 func safeCorrelation(value string) bool {
 	return value != "" && len(value) <= 128 && strings.IndexFunc(value, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
@@ -481,17 +715,17 @@ func safeCorrelation(value string) bool {
 
 func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause taskCause, failures []ecsFailure, now time.Time, key string) ([]byte, error) {
 	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, key); err != nil {
-		return nil, failure("launch_evidence_existence", "existence_check_failed", fmt.Errorf("launch evidence existence check failed: %w", err))
+		return nil, failure("launch_evidence_existence", "existence_check_failed", "launch evidence existence check failed", err)
 	} else if found {
-		if err := validateExistingEvidence(existing, event, cause, failures); err != nil {
-			return nil, failure("launch_evidence_validation", "invalid_existing_evidence", err)
+		if problem := existingEvidenceProblem(existing, event, cause, failures); problem != "" {
+			return nil, failure("launch_evidence_validation", "invalid_existing_evidence", problem, nil)
 		}
 		return existing, nil
 	}
 	evidence := makeEvidence(event, cause, failures, r.probe(ctx, event, now), now)
 	raw, err := json.MarshalIndent(evidence, "", "  ")
 	if err != nil {
-		return nil, failure("launch_evidence_encoding", "encoding_failed", fmt.Errorf("launch evidence could not be encoded"))
+		return nil, failure("launch_evidence_encoding", "encoding_failed", "launch evidence could not be encoded", nil)
 	}
 	raw = append(raw, '\n')
 	size, sum := artifacts.HashBytes(raw)
@@ -500,52 +734,56 @@ func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause
 		return raw, nil
 	}
 	if !errors.Is(err, artifacts.ErrAlreadyExists) {
-		return nil, failure("launch_evidence_persistence", "evidence_write_failed", fmt.Errorf("launch evidence could not be retained: %w", err))
+		return nil, failure("launch_evidence_persistence", "evidence_write_failed", "launch evidence could not be retained", err)
 	}
 	existing, found, readErr := readExisting(ctx, r.Store, event.Bucket, key)
 	if readErr != nil || !found {
-		return nil, failure("launch_evidence_persistence", "conflict_verification_failed", fmt.Errorf("launch evidence conflict could not be verified"))
+		return nil, failure("launch_evidence_persistence", "conflict_verification_failed", "launch evidence conflict could not be verified", readErr)
 	}
-	if err := validateExistingEvidence(existing, event, cause, failures); err != nil {
-		return nil, failure("launch_evidence_validation", "conflicting_existing_evidence", err)
+	if problem := existingEvidenceProblem(existing, event, cause, failures); problem != "" {
+		return nil, failure("launch_evidence_validation", "conflicting_existing_evidence", problem, nil)
 	}
 	return existing, nil
 }
 
-func validateExistingEvidence(raw []byte, event Event, cause taskCause, failures []ecsFailure) error {
+// existingEvidenceProblem returns "" when retained evidence matches this
+// terminal task, otherwise a MAR-authored description of the mismatch.
+func existingEvidenceProblem(raw []byte, event Event, cause taskCause, failures []ecsFailure) string {
+	const conflict = "existing launch evidence conflicts with the terminal task"
 	var evidence launchEvidence
 	if err := manifests.DecodeJSON(raw, &evidence); err != nil {
-		return fmt.Errorf("existing launch evidence is invalid")
+		return "existing launch evidence is invalid"
 	}
-	retryable, retryReason := retryDecision(cause, failures, evidence.ECRProbe)
+	retryable, retryReason, _ := retryDecision(cause, failures, evidence.ECRProbe)
 	if evidence.SchemaVersion != evidenceSchema || evidence.RunID != event.RunID || evidence.Provider != event.Provider || evidence.ProviderAttemptID != event.ProviderAttemptID || evidence.LaunchAttempt != event.LaunchAttempt || evidence.ExecutionARN != event.ExecutionARN || evidence.Error != event.Error || evidence.OriginalRequestID != "unavailable" || evidence.ExpectedCluster != event.ExpectedCluster || evidence.ExpectedTaskDefinition != event.ExpectedTaskDefinition || evidence.ExpectedExecutionRole != event.ExpectedExecutionRole || evidence.ExpectedImage != event.ExpectedImage || evidence.Retryable != retryable || evidence.RetryReason != retryReason {
-		return fmt.Errorf("existing launch evidence conflicts with the terminal task")
+		return conflict
 	}
 	if len(failures) > 0 {
 		if evidence.Task != nil || !sameFailures(evidence.Failures, failures) {
-			return fmt.Errorf("existing launch evidence conflicts with the terminal task")
+			return conflict
 		}
-		return nil
+		return ""
 	}
 	if evidence.Task == nil || len(cause.Containers) != 1 {
-		return fmt.Errorf("existing launch evidence conflicts with the terminal task")
+		return conflict
 	}
 	c := cause.Containers[0]
 	if evidence.Task.TaskARN != cause.TaskARN || evidence.Task.TaskDefinitionARN != cause.TaskDefinitionARN || evidence.Task.ClusterARN != cause.ClusterARN || evidence.Task.StopCode != cause.StopCode || evidence.Task.StoppedAt != stamp(cause.StoppedAt) || evidence.Task.ContainerImage != c.Image {
-		return fmt.Errorf("existing launch evidence conflicts with the terminal task")
+		return conflict
 	}
-	return nil
+	return ""
 }
 
 func validateEvent(e Event) error {
-	if !artifacts.ValidID(e.RunID) || !artifacts.ValidID(e.ProviderAttemptID) || !reviewsettings.Known(e.Provider) || !artifacts.ValidBucket(e.Bucket) || e.LaunchAttempt < 0 || e.LaunchAttempt > maxLaunchTry {
-		return fmt.Errorf("launch reconciliation identity is invalid")
+	if !artifacts.ValidID(e.RunID) || !artifacts.ValidID(e.ProviderAttemptID) || !reviewsettings.Known(e.Provider) || !artifacts.ValidBucket(e.Bucket) || e.LaunchAttempt < 0 || e.LaunchAttempt > maxLaunchTry || !safe(e.ExecutionARN, 2048) {
+		return failure("request", "invalid_identity", "launch reconciliation identity is invalid", nil)
 	}
-	if e.ExpectedCluster == "" || e.ExpectedTaskDefinition == "" || e.ExpectedExecutionRole == "" || e.ExpectedImage == "" || e.ImageRepository == "" || e.ImageRepositoryURI == "" || !strings.HasPrefix(e.ImageDigest, "sha256:") || e.ExpectedImage != e.ImageRepositoryURI+"@"+e.ImageDigest {
-		return fmt.Errorf("launch reconciliation evidence is invalid")
+	// safe rejects empty values.
+	if !safe(e.ExpectedCluster, 2048) || !safe(e.ExpectedTaskDefinition, 2048) || !safe(e.ExpectedExecutionRole, 2048) {
+		return failure("request", "invalid_launch_configuration", "launch reconciliation expected launch configuration is invalid", nil)
 	}
-	if !safe(e.ExecutionARN, 2048) || !safe(e.ExpectedCluster, 2048) || !safe(e.ExpectedTaskDefinition, 2048) || !safe(e.ExpectedExecutionRole, 2048) || !safe(e.ExpectedImage, 2048) || !safe(e.ImageRepository, 256) || !safe(e.ImageRepositoryURI, 2048) || !artifacts.ValidSHA256(strings.TrimPrefix(e.ImageDigest, "sha256:")) {
-		return fmt.Errorf("launch reconciliation evidence is invalid")
+	if !safe(e.ExpectedImage, 2048) || !safe(e.ImageRepository, 256) || !safe(e.ImageRepositoryURI, 2048) || !strings.HasPrefix(e.ImageDigest, "sha256:") || !artifacts.ValidSHA256(strings.TrimPrefix(e.ImageDigest, "sha256:")) || e.ExpectedImage != e.ImageRepositoryURI+"@"+e.ImageDigest {
+		return failure("request", "invalid_image_evidence", "launch reconciliation image evidence is invalid", nil)
 	}
 	return nil
 }
@@ -594,32 +832,47 @@ func retryableLaunchAPIError(e Event) bool {
 	}
 }
 
+// authoritativeCause proves a pre-start task failure bound to this attempt.
+// Each rejection is classified in phase launch_evidence with a distinct code.
 func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
-	if !launchErrorName(e.Error) || len(e.Cause) == 0 || len(e.Cause) > maxCauseBytes {
-		return taskCause{}, nil, fmt.Errorf("terminal task failure evidence is invalid")
+	const phase = "launch_evidence"
+	if !launchErrorName(e.Error) {
+		return taskCause{}, nil, failure(phase, "non_launch_error", "workflow error is not a task launch failure", nil)
+	}
+	if len(e.Cause) == 0 || len(e.Cause) > maxCauseBytes {
+		return taskCause{}, nil, failure(phase, "malformed_cause", "terminal task cause is empty or oversized", nil)
 	}
 	raw := []byte(e.Cause)
 	if e.Error != "States.TaskFailed" {
 		if failures, ok, err := parseECSFailures(raw); err != nil {
-			return taskCause{}, nil, err
+			return taskCause{}, nil, failure(phase, "malformed_failures", "terminal task cause Failures are malformed", nil)
 		} else if ok {
 			return taskCause{}, failures, nil
 		}
 	}
 	var cause taskCause
 	if err := json.Unmarshal(raw, &cause); err != nil {
-		return taskCause{}, nil, fmt.Errorf("terminal task cause is malformed")
+		return taskCause{}, nil, failure(phase, "malformed_cause", "terminal task cause is malformed", nil)
 	}
-	if cause.StopCode != "TaskFailedToStart" || cause.TaskARN == "" || cause.TaskDefinitionARN != e.ExpectedTaskDefinition || cause.ClusterARN != e.ExpectedCluster || cause.StoppedAt.IsZero() || cause.CreatedAt.IsZero() || !cause.StartedAt.IsZero() || len(cause.Containers) != 1 {
-		return taskCause{}, nil, fmt.Errorf("terminal task cause does not prove a pre-start failure")
+	if cause.TaskARN == "" || cause.StoppedAt.IsZero() || cause.CreatedAt.IsZero() || len(cause.Containers) != 1 || !safe(cause.TaskARN, 2048) || !safe(cause.StoppedReason, 2048) {
+		return taskCause{}, nil, failure(phase, "malformed_cause", "terminal task cause is incomplete or unsafe", nil)
 	}
 	c := cause.Containers[0]
-	if c.Name != "host" || c.Image != e.ExpectedImage || c.ExitCode != nil || !c.StartedAt.IsZero() || (c.LastStatus != "STOPPED" && c.LastStatus != "PENDING") || !safe(cause.TaskARN, 2048) || !safe(cause.StoppedReason, 2048) || c.Reason != "" && !safe(c.Reason, 2048) {
-		return taskCause{}, nil, fmt.Errorf("terminal task cause does not prove a pre-start failure")
+	if c.Reason != "" && !safe(c.Reason, 2048) {
+		return taskCause{}, nil, failure(phase, "malformed_cause", "terminal task cause is incomplete or unsafe", nil)
+	}
+	if cause.StopCode != "TaskFailedToStart" || !cause.StartedAt.IsZero() || c.ExitCode != nil || !c.StartedAt.IsZero() || (c.LastStatus != "STOPPED" && c.LastStatus != "PENDING") {
+		return taskCause{}, nil, failure(phase, "task_started", "terminal task cause does not prove a pre-start failure", nil)
+	}
+	if cause.TaskDefinitionARN != e.ExpectedTaskDefinition || cause.ClusterARN != e.ExpectedCluster || c.Name != "host" || c.Image != e.ExpectedImage {
+		return taskCause{}, nil, failure(phase, "cause_identity_mismatch", "terminal task cause does not match the expected task", nil)
 	}
 	request, err := causeReviewRequest(cause)
-	if err != nil || request.RunID != e.RunID || request.Bucket != e.Bucket || request.Provider != e.Provider || manifests.ReviewerKey(request.Provider, request.ReviewerID) != manifests.ReviewerKey(e.Provider, e.ReviewerID) || request.ProviderAttemptID != e.ProviderAttemptID {
-		return taskCause{}, nil, fmt.Errorf("terminal task cause does not match the provider attempt")
+	if err != nil {
+		return taskCause{}, nil, err
+	}
+	if request.RunID != e.RunID || request.Bucket != e.Bucket || request.Provider != e.Provider || manifests.ReviewerKey(request.Provider, request.ReviewerID) != manifests.ReviewerKey(e.Provider, e.ReviewerID) || request.ProviderAttemptID != e.ProviderAttemptID {
+		return taskCause{}, nil, failure(phase, "cause_identity_mismatch", "terminal task cause does not match the provider attempt", nil)
 	}
 	return cause, nil, nil
 }
@@ -678,6 +931,7 @@ func stringField(m map[string]any, keys ...string) string {
 }
 
 func causeReviewRequest(cause taskCause) (causeRequest, error) {
+	const phase = "launch_evidence"
 	var raw string
 	for _, override := range cause.Overrides.ContainerOverrides {
 		for _, environment := range override.Environment {
@@ -685,17 +939,17 @@ func causeReviewRequest(cause taskCause) (causeRequest, error) {
 				continue
 			}
 			if override.Name != "host" || raw != "" || environment.Value == "" {
-				return causeRequest{}, fmt.Errorf("terminal task cause request is ambiguous")
+				return causeRequest{}, failure(phase, "cause_request_ambiguous", "terminal task cause request is ambiguous", nil)
 			}
 			raw = environment.Value
 		}
 	}
 	if raw == "" {
-		return causeRequest{}, fmt.Errorf("terminal task cause request is missing")
+		return causeRequest{}, failure(phase, "cause_request_missing", "terminal task cause request is missing", nil)
 	}
 	var request causeRequest
 	if err := manifests.DecodeJSON([]byte(raw), &request); err != nil {
-		return causeRequest{}, fmt.Errorf("terminal task cause request is invalid")
+		return causeRequest{}, failure(phase, "cause_request_invalid", "terminal task cause request is invalid", nil)
 	}
 	return request, nil
 }
@@ -744,22 +998,23 @@ func (r Reconciler) probe(ctx context.Context, e Event, at time.Time) ecrProbe {
 }
 
 func verifyLaunchReference(ctx context.Context, store artifacts.Store, bucket, runID string, manifest manifests.ProviderAttempt) error {
+	const phase, code = "launch_evidence_verification", "verify_failed"
 	var body bytes.Buffer
 	key, err := artifacts.RunKey(runID, manifest.LaunchEvidence.Path)
 	if err != nil {
-		return fmt.Errorf("provider launch evidence identity is invalid")
+		return failure(phase, code, "provider launch evidence identity is invalid", nil)
 	}
 	if err := store.GetVerified(ctx, bucket, key, &body, manifest.LaunchEvidence.SizeBytes, manifest.LaunchEvidence.SHA256); err != nil {
-		return fmt.Errorf("provider launch evidence could not be verified: %w", err)
+		return failure(phase, code, "provider launch evidence could not be verified", err)
 	}
 	if err := manifests.VerifyProviderLaunchEvidence(body.Bytes(), manifest); err != nil {
-		return err
+		return failure(phase, code, "provider launch evidence does not match its completion manifest", err)
 	}
 	return nil
 }
 
 func makeEvidence(e Event, cause taskCause, failures []ecsFailure, probe ecrProbe, now time.Time) launchEvidence {
-	retryable, retryReason := retryDecision(cause, failures, probe)
+	retryable, retryReason, _ := retryDecision(cause, failures, probe)
 	evidence := launchEvidence{SchemaVersion: evidenceSchema, RecordedAt: now.Format(time.RFC3339Nano), RunID: e.RunID, Provider: e.Provider, ProviderAttemptID: e.ProviderAttemptID, LaunchAttempt: e.LaunchAttempt, ExecutionARN: e.ExecutionARN, Error: e.Error, OriginalRequestID: "unavailable", ExpectedCluster: e.ExpectedCluster, ExpectedTaskDefinition: e.ExpectedTaskDefinition, ExpectedExecutionRole: e.ExpectedExecutionRole, ExpectedImage: e.ExpectedImage, ECRProbe: probe, Retryable: retryable, RetryReason: retryReason}
 	if len(failures) > 0 {
 		evidence.Failures = failures
@@ -770,23 +1025,30 @@ func makeEvidence(e Event, cause taskCause, failures []ecsFailure, probe ecrProb
 	return evidence
 }
 
-func retryDecision(cause taskCause, failures []ecsFailure, probe ecrProbe) (bool, string) {
+// retryDecision returns the retained retry verdict, its prose reason, and a
+// stable reason code for logs: pull_failure_retryable,
+// placement_failure_retryable or not_retryable.
+func retryDecision(cause taskCause, failures []ecsFailure, probe ecrProbe) (bool, string, string) {
 	if len(failures) > 0 {
 		for _, item := range failures {
 			if strings.HasPrefix(item.Reason, "RESOURCE:") || strings.Contains(item.Reason, "CannotPullContainerError") || strings.Contains(item.Detail, "CannotPullContainerError") {
 				if probe.Status == "not_found" && !strings.HasPrefix(item.Reason, "RESOURCE:") {
 					continue
 				}
-				return true, "pre-start placement or image pull failed and current image state does not prove deterministic absence"
+				code := "pull_failure_retryable"
+				if strings.HasPrefix(item.Reason, "RESOURCE:") {
+					code = "placement_failure_retryable"
+				}
+				return true, "pre-start placement or image pull failed and current image state does not prove deterministic absence", code
 			}
 		}
-		return false, "pre-start API failure is not a transient capacity or image-pull candidate"
+		return false, "pre-start API failure is not a transient capacity or image-pull candidate", "not_retryable"
 	}
 	retryable := strings.Contains(cause.StoppedReason, "CannotPullContainerError") && probe.Status != "not_found"
 	if retryable {
-		return true, "pre-start image pull failed and current image state does not prove deterministic absence"
+		return true, "pre-start image pull failed and current image state does not prove deterministic absence", "pull_failure_retryable"
 	}
-	return false, "pre-start failure is not a transient image-pull candidate"
+	return false, "pre-start failure is not a transient image-pull candidate", "not_retryable"
 }
 
 func sameFailures(got, want []ecsFailure) bool {
@@ -823,6 +1085,10 @@ func readExisting(ctx context.Context, store artifacts.Store, bucket, key string
 	return nil, false, err
 }
 
+// putCanonical commits the orchestration provider manifest, accepting an
+// identical existing object. A failed readback keeps its cause (so a
+// retryable storage failure stays retryable); only a verified content
+// mismatch is a conflict.
 func putCanonical(ctx context.Context, store artifacts.Store, bucket, key string, raw []byte, contentType string) error {
 	size, sum := artifacts.HashBytes(raw)
 	err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(raw), size, sum, contentType)
@@ -830,12 +1096,15 @@ func putCanonical(ctx context.Context, store artifacts.Store, bucket, key string
 		return nil
 	}
 	if !errors.Is(err, artifacts.ErrAlreadyExists) {
-		return err
+		return failure("provider_manifest_persistence", "manifest_write_failed", "provider launch outcome could not be committed", err)
 	}
 	var existing bytes.Buffer
 	existingSize, existingSHA, readErr := store.GetExact(ctx, bucket, key, &existing, artifacts.MaxManifestBytes)
-	if readErr != nil || existingSize != size || existingSHA != sum || !bytes.Equal(existing.Bytes(), raw) {
-		return fmt.Errorf("immutable object conflicts with canonical content")
+	if readErr != nil {
+		return failure("provider_manifest_persistence", "conflict_verification_failed", "provider launch outcome conflict could not be verified", readErr)
+	}
+	if existingSize != size || existingSHA != sum || !bytes.Equal(existing.Bytes(), raw) {
+		return failure("provider_manifest_validation", "conflicting_existing_manifest", "existing provider completion conflicts with the orchestration outcome", nil)
 	}
 	return nil
 }

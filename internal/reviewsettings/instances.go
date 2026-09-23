@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // Instance identifies one reviewer independently of its provider, settings,
@@ -25,17 +27,17 @@ func ValidateInstances(instances []Instance) error {
 	seen := map[string]bool{}
 	for _, item := range instances {
 		if !ValidInstanceID(item.ID) || seen[item.ID] {
-			return fmt.Errorf("reviewer IDs must be unique lowercase identifiers (1–64 characters)")
+			return failure.New("reviewer IDs must be unique lowercase identifiers (1–64 characters)")
 		}
 		seen[item.ID] = true
 		if strings.TrimSpace(item.Label) == "" || utf8.RuneCountInString(item.Label) > 100 || strings.ContainsAny(item.Label, "\r\n") {
-			return fmt.Errorf("reviewer %s needs a single-line label (1–100 characters)", item.ID)
+			return failure.New(fmt.Sprintf("reviewer %s needs a single-line label (1–100 characters)", item.ID))
 		}
 		if !Known(item.Provider) {
-			return fmt.Errorf("reviewer %s has an unknown provider", item.ID)
+			return failure.New(fmt.Sprintf("reviewer %s has an unknown provider", item.ID))
 		}
 		if err := item.Selection.ValidateForProvider(item.Provider); err != nil {
-			return fmt.Errorf("reviewer %s: %w", item.ID, err)
+			return failure.Wrap("reviewer "+item.ID+": "+err.Error(), err)
 		}
 	}
 	return nil
@@ -95,7 +97,7 @@ func (d *Document) SetReviewerInstances(items []Instance) error {
 		}
 		repositoryID, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {
-			return err
+			return failure.Wrap("invalid repository identity", err)
 		}
 		snapshot, err := d.Resolve(repositoryID)
 		if err != nil {

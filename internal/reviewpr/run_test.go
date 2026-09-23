@@ -6,24 +6,31 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestDockerRunArgsMountsCheckoutWithoutContextOrCloudCredentials(t *testing.T) {
@@ -148,6 +155,7 @@ func TestRunProviderRejectsInvalidAttemptPrefix(t *testing.T) {
 }
 
 func TestRunProviderKeepsNativeOutputWhenEvidenceMirrorFails(t *testing.T) {
+	logs := captureLogs(t)
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
 	work := t.TempDir()
@@ -185,6 +193,104 @@ func TestRunProviderKeepsNativeOutputWhenEvidenceMirrorFails(t *testing.T) {
 	}
 	if attempt.Manifest.ExecutionEvidence == nil || attempt.Manifest.ExecutionEvidence.Complete {
 		t.Fatalf("missing incomplete evidence: %+v", attempt.Manifest.ExecutionEvidence)
+	}
+	if got := attempt.Manifest.ExecutionEvidence.Gap; got != "local evidence mirror failed: local execution evidence upload failed" {
+		t.Fatalf("gap does not name the mirror cause: %q", got)
+	}
+	record := logRecord(t, logs, "evidence_mirror_failed")
+	if record["level"] != "WARN" || record["detail"] != "local execution evidence upload failed" || record["run_id"] != "abcdefghijklmnop" || record["provider"] != reviewer.Codex || record["attempt_id"] != "codexattempt0001" {
+		t.Fatalf("record=%v", record)
+	}
+}
+
+func TestRunProviderRecordsConfiguredReviewerLabelAndIntensity(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Claude)
+	work := t.TempDir()
+	prepared, err := writePrepared(t, prepare.Request{
+		Owner:       "acme",
+		Name:        "widget",
+		PullNumber:  3,
+		ReviewerIDs: []string{reviewer.Claude},
+		RunID:       "abcdefghijklmnop",
+		WorkDir:     work,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemoryStore()
+	if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
+		t.Fatal(err)
+	}
+	prepared.Manifest.Settings = &reviewsettings.Snapshot{Settings: reviewsettings.Settings{Instances: []reviewsettings.Instance{{
+		ID: reviewer.Claude, Label: "Security Claude", Provider: reviewer.Claude,
+		Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "high"}},
+	}}}}
+	var ran containerrun.Job
+	attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
+		Store: store,
+		Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
+		RunContainer: func(_ context.Context, job containerrun.Job) ([]int, error) {
+			ran = job
+			return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+		},
+	}, Result{RunID: "abcdefghijklmnop", RunDir: t.TempDir()}, prepared, reviewer.Claude, "claudeattempt000")
+	if reviewer.Classify(attempt.Err) != reviewer.Success {
+		t.Fatalf("err=%v", attempt.Err)
+	}
+	if ran.ReviewIntensity != "high" || attempt.Manifest.ReviewIntensity != "high" || attempt.Manifest.ReviewerLabel != "Security Claude" {
+		t.Fatalf("job intensity=%q manifest=%+v", ran.ReviewIntensity, attempt.Manifest)
+	}
+}
+
+func TestRunProviderExplainsAntigravityAuthFailureWithoutSecret(t *testing.T) {
+	logs := captureLogs(t)
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Antigravity)
+	work := t.TempDir()
+	prepared, err := writePrepared(t, prepare.Request{
+		Owner:       "acme",
+		Name:        "widget",
+		PullNumber:  3,
+		ReviewerIDs: []string{reviewer.Antigravity},
+		RunID:       "abcdefghijklmnop",
+		WorkDir:     work,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemoryStore()
+	if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
+		t.Fatal(err)
+	}
+	attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
+		Store: store,
+		Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
+		ProjectSecret: func(context.Context, string) (containerrun.SecretProjection, error) {
+			return containerrun.SecretProjection{Unavailable: "python_missing"}, nil
+		},
+		RunContainer: func(_ context.Context, job containerrun.Job) ([]int, error) {
+			if job.SecretFile != "" {
+				t.Fatalf("unprojected secret mounted: %q", job.SecretFile)
+			}
+			status := `{"classification":"authentication_required","phase":"auth","message":"subscription authentication is required"}`
+			if err := os.WriteFile(filepath.Join(job.OutputDir, "status.json"), []byte(status), 0o600); err != nil {
+				return nil, err
+			}
+			return nil, &containerrun.ExitError{Code: 1}
+		},
+	}, Result{RunID: "abcdefghijklmnop", RunDir: t.TempDir()}, prepared, reviewer.Antigravity, "agyattempt000001")
+	if reviewer.Classify(attempt.Err) != reviewer.AuthenticationRequired || !strings.Contains(attempt.Err.Error(), "antigravity secret was not projected (python_missing)") {
+		t.Fatalf("err=%v", attempt.Err)
+	}
+	if !strings.Contains(attempt.Manifest.Failure, "subscription authentication is required") {
+		t.Fatalf("primary failure lost: %q", attempt.Manifest.Failure)
+	}
+	// The missing-secret reason is tied to this run and attempt.
+	record := logRecord(t, logs, "antigravity_secret_not_projected")
+	if record["level"] != "WARN" || record["reason"] != "python_missing" || record["provider"] != reviewer.Antigravity ||
+		record["run_id"] != "abcdefghijklmnop" || record["attempt_id"] != "agyattempt000001" {
+		t.Fatalf("record=%v", record)
 	}
 }
 
@@ -241,17 +347,19 @@ func TestRunRejectsInvalidInjectedID(t *testing.T) {
 		NewID:      func() (string, error) { return "not-a-valid-id", nil },
 		Printer:    func(string) {},
 	}))
-	if err == nil || result.RunDir != "" {
-		t.Fatalf("invalid id created a run dir err=%v dir=%q", err, result.RunDir)
+	if err == nil || result.RunDir != "" || result.Completed {
+		t.Fatalf("invalid id created a run dir err=%v dir=%q completed=%v", err, result.RunDir, result.Completed)
 	}
 }
 
 func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
+	logs := captureLogs(t)
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex, reviewer.Claude)
 	store := newMemoryStore()
 	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001", "claudeattempt000"}
 	var idMu sync.Mutex
+	var claudeIntensity string
 	env := Env{
 		Store:  store,
 		Region: "us-east-1",
@@ -264,7 +372,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 			return id, nil
 		},
 		GitHubAuth:  func(context.Context) error { return nil },
-		BuildImages: func(context.Context, string, []string) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
@@ -273,6 +381,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 				return nil, err
 			}
 			if job.Provider == reviewer.Claude {
+				claudeIntensity = job.ReviewIntensity
 				return nil, reviewerClass(reviewer.Claude, reviewer.NativeFailed, "docker-wait", "forced sibling failure")
 			}
 			if err := os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600); err != nil {
@@ -320,6 +429,32 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if reviewer.Classify(claude.Err) != reviewer.NativeFailed {
 		t.Fatalf("claude class=%s err=%v", reviewer.Classify(claude.Err), claude.Err)
 	}
+	if claudeIntensity == "" || claude.Manifest.ReviewIntensity != claudeIntensity {
+		t.Fatalf("claude manifest intensity=%q, container ran with %q", claude.Manifest.ReviewIntensity, claudeIntensity)
+	}
+	claudeLogged := false
+	for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+		var record map[string]any
+		if json.Unmarshal(line, &record) != nil || record["msg"] != "review_pr_provider_completed" || record["provider"] != reviewer.Claude {
+			continue
+		}
+		claudeLogged = true
+		if record["level"] != "WARN" || record["run_id"] != "abcdefghijklmnop" || record["attempt_id"] != "claudeattempt000" || record["classification"] != "native_failed" || record["phase"] != "docker-wait" || record["outcome"] != "failed" {
+			t.Fatalf("claude record=%v", record)
+		}
+	}
+	if !claudeLogged {
+		t.Fatalf("no claude provider record: %s", logs.String())
+	}
+	if record := logRecord(t, logs, "review_pr_completed"); record["level"] != "INFO" || record["failed"] != false || record["run_id"] != "abcdefghijklmnop" {
+		t.Fatalf("completion record=%v", record)
+	}
+	if codex.ExtractionStatus != manifests.ExtractionRecorded || claude.ExtractionStatus != manifests.ExtractionSkippedNativeFailure {
+		t.Fatalf("extraction codex=%s claude=%s", codex.ExtractionStatus, claude.ExtractionStatus)
+	}
+	if !strings.Contains(result.Normalization.Review.OverallMarkdown, "1 of 2 reviewers completed.") || !strings.Contains(result.Normalization.Review.OverallMarkdown, "unavailable (native_failed).") {
+		t.Fatalf("published review hid the unavailable reviewer: %s", result.Normalization.Review.OverallMarkdown)
+	}
 	if result.FinalizerErr != nil || result.Finalization == nil || result.Finalization.Publication == nil {
 		t.Fatalf("run was not published: %+v err=%v", result.Finalization, result.FinalizerErr)
 	}
@@ -332,6 +467,9 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 		}
 		if strings.Contains(key, "/providers/claude/review/") && strings.HasSuffix(key, "/native-output") {
 			foundBody = true
+		}
+		if strings.Contains(key, "/extraction/claude/") {
+			t.Errorf("failed native review started extraction: %s", key)
 		}
 	}
 	store.mu.Unlock()
@@ -356,6 +494,94 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	}
 }
 
+func TestRunReportsCreatedReviewWhenFinalizationFailsAfterGitHub(t *testing.T) {
+	logs := captureLogs(t)
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+	var printed []string
+	var containerCorrelation, normalizeCorrelation []slog.Attr
+	db := &testDatabase{}
+	env := withHistory(Env{
+		Store:  newMemoryStore(),
+		Region: "us-east-1",
+		Now:    func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
+		NewID: func() (string, error) {
+			id := ids[0]
+			ids = ids[1:]
+			return id, nil
+		},
+		GitHubAuth:  func(context.Context) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
+		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+			return writePrepared(t, req)
+		},
+		RunContainer: func(ctx context.Context, job containerrun.Job) ([]int, error) {
+			containerCorrelation = logctx.Attrs(ctx)
+			return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0o600)
+		},
+		RunNormalize: func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+			if job.Operation == "group" {
+				normalizeCorrelation = logctx.Attrs(ctx)
+			}
+			return writeApprovedNormalized(ctx, job)
+		},
+		Printer:  func(line string) { printed = append(printed, line) },
+		Database: db,
+		// GitHub accepted the review, then the process failed before history.
+		AfterGitHub: func() error { return errors.New("injected loss after GitHub accepted review") },
+	})
+	result, err := Run(context.Background(), Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex}}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err == nil || !result.Failed || result.FinalizerErr == nil {
+		t.Fatalf("finalization failure was hidden: err=%v failed=%v", err, result.Failed)
+	}
+	if result.Finalization == nil || !result.Finalization.Created || result.Finalization.Publication == nil || result.Finalization.Publication.ReviewID != 1 {
+		t.Fatalf("created review was dropped: %+v", result.Finalization)
+	}
+	if len(db.records) != 0 {
+		t.Fatalf("history was recorded: %d", len(db.records))
+	}
+	const want = "finalizer-failed; published:1 (history not recorded)"
+	if !slices.Contains(printed, "github: "+want) {
+		t.Fatalf("summary did not report the created review: %q", printed)
+	}
+	record := logRecord(t, logs, "review_pr_completed")
+	if record["level"] != "ERROR" || record["publication"] != want {
+		t.Fatalf("completion record=%v", record)
+	}
+	// A finalizer failure is not a reviewer failure: it is named by reason and
+	// phase, never mislabelled native_failed.
+	if _, ok := record["classification"]; ok || record["reason"] != "finalization_failed" {
+		t.Fatalf("finalizer failure misclassified: %v", record)
+	}
+	// Container runs get the run and attempt correlation through their context,
+	// so every containerrun failure record carries it.
+	if got := attrMap(containerCorrelation); got["run_id"] != "abcdefghijklmnop" || got["attempt_id"] != "codexattempt0001" || got["provider"] != reviewer.Codex {
+		t.Fatalf("provider container correlation=%v", got)
+	}
+	if got := attrMap(normalizeCorrelation); got["run_id"] != "abcdefghijklmnop" || got["normalization_attempt_id"] != "aggregatenorm000" {
+		t.Fatalf("grouping container correlation=%v", got)
+	}
+	// The completion record is the run's only failure record; the caller must
+	// not log it again.
+	if !result.Completed {
+		t.Fatal("completed failed run was not marked completed")
+	}
+	errorRecords := 0
+	for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+		var record map[string]any
+		if json.Unmarshal(line, &record) == nil && record["level"] == "ERROR" && strings.HasPrefix(record["msg"].(string), "review_pr_") {
+			errorRecords++
+		}
+	}
+	if errorRecords != 1 {
+		t.Fatalf("review_pr ERROR records=%d logs=%s", errorRecords, logs.String())
+	}
+}
+
 func TestContainerFailureCannotBecomeSuccessFromOutputFile(t *testing.T) {
 	root := t.TempDir()
 	setupRepo(t, root, reviewer.Codex)
@@ -371,7 +597,7 @@ func TestContainerFailureCannotBecomeSuccessFromOutputFile(t *testing.T) {
 			return id, nil
 		},
 		GitHubAuth:  func(context.Context) error { return nil },
-		BuildImages: func(context.Context, string, []string) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
@@ -420,7 +646,7 @@ func TestMutatedCheckoutCannotBecomeSuccessfulAttempt(t *testing.T) {
 			return id, nil
 		},
 		GitHubAuth:  func(context.Context) error { return nil },
-		BuildImages: func(context.Context, string, []string) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
@@ -466,7 +692,7 @@ func TestRunRejectsCorruptS3ObjectInsteadOfLocalCopy(t *testing.T) {
 			return id, nil
 		},
 		GitHubAuth:  func(context.Context) error { return nil },
-		BuildImages: func(context.Context, string, []string) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
@@ -514,7 +740,7 @@ func TestCredentialRejectedAttemptKeepsDigestOnly(t *testing.T) {
 			return id, nil
 		},
 		GitHubAuth:  func(context.Context) error { return nil },
-		BuildImages: func(context.Context, string, []string) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
@@ -567,7 +793,7 @@ func TestMissingAttemptManifestIsNotSuccess(t *testing.T) {
 			return id, nil
 		},
 		GitHubAuth:  func(context.Context) error { return nil },
-		BuildImages: func(context.Context, string, []string) error { return nil },
+		BuildImages: func(context.Context, string, string, []string) error { return nil },
 		Prepare: func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 			return writePrepared(t, req)
 		},
@@ -661,31 +887,44 @@ func writeNormalizeSchema(t *testing.T, root string) {
 	}
 }
 
+// writeApprovedNormalized is a deterministic normalizer: extraction records
+// the whole native review as one finding through the actual finding tool, and
+// grouping keeps every finding as its own group.
 func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) ([]int, error) {
 	input, err := os.ReadFile(filepath.Join(job.InputDir, job.InputFile))
 	if err != nil {
 		return nil, err
 	}
-	var body []byte
 	if job.Operation == string(normalize.OpExtract) {
-		return nil, writeFindingToolFixture(job, []string{"add", "--kind", "context", "--reason", "Fixture review has no concrete finding."})
-	} else {
-		var p struct {
-			Findings []normalize.SourceFinding `json:"findings"`
-		}
-		if err := json.Unmarshal(input, &p); err != nil {
-			return nil, err
-		}
-		g := normalize.Grouping{Groups: []normalize.FindingGroup{}, Event: normalize.EventApprove, OverallMarkdown: "Looks good."}
-		for _, f := range p.Findings {
-			g.Groups = append(g.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct finding."})
-		}
-		body, _ = json.Marshal(g)
+		return nil, writeFindingToolFixture(job, map[string]any{"comment": "### Finding\n\n" + strings.TrimSpace(string(input))})
 	}
-	return nil, os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
+	return nil, writeGroupingFixture(job, input, nil)
 }
 
-func writeFindingToolFixture(job containerrun.NormalizeJob, args []string) error {
+// writeGroupingFixture answers one grouping call with singleton groups and
+// the supplied advisory warnings.
+func writeGroupingFixture(job containerrun.NormalizeJob, input []byte, warnings []normalize.FidelityWarning) error {
+	var p struct {
+		Findings []normalize.SourceFinding `json:"findings"`
+	}
+	if err := json.Unmarshal(input, &p); err != nil {
+		return err
+	}
+	g := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
+	for _, f := range p.Findings {
+		g.Groups = append(g.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct finding."})
+	}
+	g.Warnings = append(g.Warnings, warnings...)
+	body, err := json.Marshal(g)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(job.OutputDir, job.OutputFile), body, 0o600)
+}
+
+// writeFindingToolFixture drives the real finding tool: one finding spanning
+// the whole mounted source (fields override the add request), then finish.
+func writeFindingToolFixture(job containerrun.NormalizeJob, fields map[string]any) error {
 	input := filepath.Join(job.InputDir, job.InputFile)
 	state := filepath.Join(job.OutputDir, job.OutputFile)
 	body, err := os.ReadFile(input)
@@ -701,8 +940,16 @@ func writeFindingToolFixture(job containerrun.NormalizeJob, args []string) error
 		}
 		return ""
 	}
+	req := map[string]any{"kind": "finding", "start_index": 0, "end_index": len(body), "body": string(body)}
+	for k, v := range fields {
+		req[k] = v
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
 	var result bytes.Buffer
-	if normalize.RunFindingTool(args, bytes.NewReader(body), &result, &result, env) != 0 {
+	if normalize.RunFindingTool([]string{"add"}, bytes.NewReader(raw), &result, &result, env) != 0 {
 		return fmt.Errorf("fixture add: %s", result.String())
 	}
 	if normalize.RunFindingTool([]string{"finish"}, strings.NewReader(""), &result, &result, env) != 0 {
@@ -868,7 +1115,7 @@ func (m *memoryStore) GetVerified(_ context.Context, _, key string, dest io.Writ
 	data, ok := m.objects[key]
 	m.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("S3 object %s is missing or unreadable", key)
+		return missingObject(key)
 	}
 	limited := data
 	if int64(len(data)) > size+1 {
@@ -889,7 +1136,7 @@ func (m *memoryStore) GetExact(_ context.Context, _, key string, dest io.Writer,
 	data, ok := m.objects[key]
 	m.mu.Unlock()
 	if !ok {
-		return 0, "", fmt.Errorf("S3 object %s is missing or unreadable", key)
+		return 0, "", missingObject(key)
 	}
 	if maxBytes > 0 && int64(len(data)) > maxBytes {
 		return 0, "", fmt.Errorf("S3 object %s exceeded the download limit", key)
@@ -899,6 +1146,11 @@ func (m *memoryStore) GetExact(_ context.Context, _, key string, dest io.Writer,
 	}
 	sum := sha256.Sum256(data)
 	return int64(len(data)), hex.EncodeToString(sum[:]), nil
+}
+
+// missingObject matches the S3 SDK's NoSuchKey classification.
+func missingObject(key string) error {
+	return fmt.Errorf("S3 object %s is missing or unreadable: %w", key, &smithy.GenericAPIError{Code: "NoSuchKey"})
 }
 
 type corruptAfterUpload struct {
@@ -926,114 +1178,6 @@ func (c *corruptAfterUpload) GetVerified(ctx context.Context, bucket, key string
 
 func (c *corruptAfterUpload) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
 	return c.inner.GetExact(ctx, bucket, key, dest, maxBytes)
-}
-
-func TestReadStatusValidatesClassifications(t *testing.T) {
-	dir := t.TempDir()
-
-	if err := readStatus(dir, reviewer.Codex); err != nil {
-		t.Fatalf("missing status returned err: %v", err)
-	}
-
-	tests := []struct {
-		name      string
-		content   string
-		wantClass reviewer.Classification
-	}{
-		{
-			name:      "malformed json",
-			content:   "{",
-			wantClass: reviewer.InvalidOutput,
-		},
-		{
-			name:      "unknown classification",
-			content:   `{"classification": "attacker_selected", "phase": "review"}`,
-			wantClass: reviewer.InvalidOutput,
-		},
-		{
-			name:      "credential_detected rejected from status file",
-			content:   `{"classification": "credential_detected", "phase": "output"}`,
-			wantClass: reviewer.InvalidOutput,
-		},
-		{
-			name:      "success rejected for container failure",
-			content:   `{"classification": "success", "phase": "review"}`,
-			wantClass: reviewer.InvalidOutput,
-		},
-		{
-			name:      "empty classification",
-			content:   `{"classification": "", "phase": "review"}`,
-			wantClass: reviewer.InvalidOutput,
-		},
-		{
-			name:      "negative exit code",
-			content:   `{"classification": "native_failed", "exit_code": -1}`,
-			wantClass: reviewer.InvalidOutput,
-		},
-		{
-			name:      "overflow exit code",
-			content:   `{"classification": "native_failed", "exit_code": 256}`,
-			wantClass: reviewer.InvalidOutput,
-		},
-		{
-			name:      "valid authentication_required",
-			content:   `{"classification": "authentication_required", "phase": "auth", "message": "need login"}`,
-			wantClass: reviewer.AuthenticationRequired,
-		},
-		{
-			name:      "valid native_failed with code",
-			content:   `{"classification": "native_failed", "phase": "process", "exit_code": 1}`,
-			wantClass: reviewer.NativeFailed,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			statusFile := filepath.Join(dir, "status.json")
-			if err := os.WriteFile(statusFile, []byte(tc.content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			err := readStatus(dir, reviewer.Codex)
-			if err == nil {
-				t.Fatalf("expected error for %s, got nil", tc.name)
-			}
-			if reviewer.Classify(err) != tc.wantClass {
-				t.Fatalf("got classification %s, want %s (err: %v)", reviewer.Classify(err), tc.wantClass, err)
-			}
-		})
-	}
-
-	t.Run("symlink status file", func(t *testing.T) {
-		target := filepath.Join(dir, "target-status.json")
-		if err := os.WriteFile(target, []byte(`{"classification": "native_failed"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		statusFile := filepath.Join(dir, "status.json")
-		_ = os.Remove(statusFile)
-		if err := os.Symlink(target, statusFile); err != nil {
-			t.Fatal(err)
-		}
-		defer os.Remove(statusFile)
-		err := readStatus(dir, reviewer.Codex)
-		if err == nil || reviewer.Classify(err) != reviewer.InvalidOutput {
-			t.Fatalf("expected InvalidOutput for symlink status, got: %v", err)
-		}
-	})
-
-	t.Run("oversized status file", func(t *testing.T) {
-		statusFile := filepath.Join(dir, "status.json")
-		_ = os.Remove(statusFile)
-		bigData := append([]byte(`{"classification":"native_failed","message":"`), bytes.Repeat([]byte("a"), maxStatusBytes+10)...)
-		bigData = append(bigData, []byte(`"}`)...)
-		if err := os.WriteFile(statusFile, bigData, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		defer os.Remove(statusFile)
-		err := readStatus(dir, reviewer.Codex)
-		if err == nil || reviewer.Classify(err) != reviewer.InvalidOutput {
-			t.Fatalf("expected InvalidOutput for oversized status, got: %v", err)
-		}
-	})
 }
 
 func TestReviewerDownloadsOnlyCheckoutFromHistoricalManifest(t *testing.T) {
@@ -1130,4 +1274,26 @@ func TestConsumeRunCleansUpOnArtifactFailure(t *testing.T) {
 	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
 		t.Fatalf("expected dest directory to be removed on error, stat err: %v", statErr)
 	}
+}
+
+func TestRunCompletedNamesFinalizerPhaseWithoutReviewerClassification(t *testing.T) {
+	logs := captureLogs(t)
+	logRunCompleted(Result{RunID: "abcdefghijklmnop", Failed: true}, "finalization_failed", &finalize.Error{Phase: "database", Message: "history could not be recorded"})
+	record := logRecord(t, logs, "review_pr_completed")
+	if _, ok := record["classification"]; ok || record["level"] != "ERROR" || record["reason"] != "finalization_failed" || record["phase"] != "database" || record["detail"] == "" {
+		t.Fatalf("record=%v", record)
+	}
+	logs.Reset()
+	logRunCompleted(Result{RunID: "abcdefghijklmnop", Failed: true}, "provider_uncommitted", &reviewer.Error{Provider: reviewer.Codex, Classification: reviewer.UsageLimit, Phase: "exec-review", Message: "usage limit reached"})
+	if record := logRecord(t, logs, "review_pr_completed"); record["classification"] != string(reviewer.UsageLimit) || record["reason"] != "provider_uncommitted" || record["phase"] != "exec-review" {
+		t.Fatalf("record=%v", record)
+	}
+}
+
+func attrMap(attrs []slog.Attr) map[string]string {
+	out := map[string]string{}
+	for _, attr := range attrs {
+		out[attr.Key] = attr.Value.String()
+	}
+	return out
 }

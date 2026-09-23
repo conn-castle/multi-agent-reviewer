@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 const (
@@ -21,7 +23,7 @@ const (
 
 func materializeCheckout(ctx context.Context, deps Deps, req Request, resolved *resolvedPR, dest string) error {
 	if _, err := deps.git(ctx, dest, "init", "--quiet", "--initial-branch=main"); err != nil {
-		return fmt.Errorf("git checkout could not be initialized")
+		return gitStepFailure("git checkout could not be initialized", err)
 	}
 	url := deps.RemoteURL(req.Owner, req.Name)
 	if err := fetchReviewedCommits(ctx, deps, dest, url, req.PullNumber, resolved.HeadCommit, resolved.BaseCommit); err != nil {
@@ -29,23 +31,23 @@ func materializeCheckout(ctx context.Context, deps Deps, req Request, resolved *
 	}
 	headType, err := deps.git(ctx, dest, "cat-file", "-t", "--end-of-options", resolved.HeadCommit)
 	if err != nil || headType != "commit" {
-		return fmt.Errorf("reviewed head commit is not present in the checkout")
+		return gitStepFailure("reviewed head commit is not present in the checkout", err)
 	}
 	baseType, err := deps.git(ctx, dest, "cat-file", "-t", "--end-of-options", resolved.BaseCommit)
 	if err != nil || baseType != "commit" {
-		return fmt.Errorf("reviewed base commit is not present in the checkout")
+		return gitStepFailure("reviewed base commit is not present in the checkout", err)
 	}
 	headAtRef, err := deps.git(ctx, dest, "rev-parse", "--verify", "--end-of-options", "refs/mar/head^{commit}")
 	if err != nil || lowerHex(headAtRef) != resolved.HeadCommit {
-		return fmt.Errorf("pull ref does not match the reviewed head commit")
+		return gitStepFailure("pull ref does not match the reviewed head commit", err)
 	}
 	mergeBase, err := deps.git(ctx, dest, "merge-base", "--end-of-options", resolved.BaseCommit, resolved.HeadCommit)
 	if err != nil || !validCommit(lowerHex(mergeBase)) {
-		return fmt.Errorf("exact local merge-base could not be verified")
+		return gitStepFailure("exact local merge-base could not be verified", err)
 	}
 	resolved.MergeBase = lowerHex(mergeBase)
 	if _, err := deps.git(ctx, dest, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", "--detach", "--no-recurse-submodules", "--end-of-options", resolved.HeadCommit); err != nil {
-		return fmt.Errorf("reviewed head could not be checked out")
+		return gitStepFailure("reviewed head could not be checked out", err)
 	}
 	if err := rejectUnsupportedFeatures(ctx, deps, dest, resolved.HeadCommit, resolved.BaseCommit); err != nil {
 		return err
@@ -76,7 +78,7 @@ func fetchPinnedRef(ctx context.Context, deps Deps, dest, url, ref, sha string) 
 		return nil
 	}
 	if err := updateRefIfPresent(ctx, deps, dest, ref, sha); err != nil {
-		return fmt.Errorf("git fetch of the reviewed commits failed: %w", fetchErr)
+		return fetchFailed(fetchErr)
 	}
 	return nil
 }
@@ -84,7 +86,7 @@ func fetchPinnedRef(ctx context.Context, deps Deps, dest, url, ref, sha string) 
 func updateRefIfPresent(ctx context.Context, deps Deps, dest, ref, sha string) error {
 	got, err := deps.git(ctx, dest, "cat-file", "-t", "--end-of-options", sha)
 	if err != nil || got != "commit" {
-		return fmt.Errorf("reviewed commit is not present")
+		return gitStepFailure("reviewed commit is not present", err)
 	}
 	_, err = deps.git(ctx, dest, "update-ref", "--", ref, sha)
 	return err
@@ -105,17 +107,17 @@ func rejectUnsupportedFeatures(ctx context.Context, deps Deps, dir, head, base s
 func rejectGitlinks(ctx context.Context, deps Deps, dir, rev string) error {
 	out, err := deps.git(ctx, dir, "ls-tree", "-r", "--full-tree", "--end-of-options", rev)
 	if err != nil {
-		return fmt.Errorf("checkout tree could not be listed")
+		return gitStepFailure("checkout tree could not be listed", err)
 	}
 	scanner := bufio.NewScanner(strings.NewReader(out))
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.HasPrefix(line, gitlinkMode+" ") {
-			return fmt.Errorf("git submodules are not supported")
+			return failure.New("git submodules are not supported")
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("checkout tree could not be listed")
+		return failure.New("checkout tree could not be listed")
 	}
 	return nil
 }
@@ -127,20 +129,25 @@ func rejectLFSPointers(ctx context.Context, deps Deps, dir, rev string) error {
 		if errors.As(err, &ce) && ce.ExitCode == 1 {
 			return nil
 		}
-		return fmt.Errorf("git LFS pointers could not be inspected")
+		return gitStepFailure("git LFS pointers could not be inspected", err)
 	}
 	paths := bytes.Split(bytes.TrimRight(out, "\x00"), []byte{0})
 	for _, raw := range paths {
-		path := string(raw)
-		if path == "" {
+		if len(raw) == 0 {
 			continue
 		}
-		blob, err := deps.git(ctx, dir, "cat-file", "blob", "--end-of-options", rev+":"+path)
-		if err != nil {
-			return fmt.Errorf("git LFS pointers could not be inspected")
+		// git grep over a revision names each match "<rev>:<path>".
+		path, ok := strings.CutPrefix(string(raw), rev+":")
+		if !ok || path == "" {
+			return failure.New("git LFS pointers could not be inspected")
 		}
-		if isLFSPointer([]byte(blob)) {
-			return fmt.Errorf("unresolved Git LFS pointers are not supported")
+		// Read the blob untrimmed: a pointer ends with its final newline.
+		blob, err := deps.Run(ctx, "git", []string{"cat-file", "blob", "--end-of-options", rev + ":" + path}, RunOpts{Dir: dir, Env: gitEnv()})
+		if err != nil {
+			return gitStepFailure("git LFS pointers could not be inspected", err)
+		}
+		if isLFSPointer(blob) {
+			return failure.New("unresolved Git LFS pointers are not supported")
 		}
 	}
 	return nil
@@ -174,11 +181,11 @@ func isLFSPointer(blob []byte) bool {
 func verifyPinnedClean(ctx context.Context, deps Deps, dir, head string) error {
 	got, err := deps.git(ctx, dir, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
 	if err != nil || lowerHex(got) != head {
-		return fmt.Errorf("checkout HEAD is not pinned to the reviewed head commit")
+		return gitStepFailure("checkout HEAD is not pinned to the reviewed head commit", err)
 	}
 	status, err := deps.git(ctx, dir, "status", "--porcelain", "--untracked-files=all", "--ignored")
 	if err != nil || strings.TrimSpace(status) != "" {
-		return fmt.Errorf("checkout is not clean")
+		return gitStepFailure("checkout is not clean", err)
 	}
 	if err := scanGitControl(dir); err != nil {
 		return err
@@ -195,10 +202,10 @@ func sanitizeGitDir(dir string) error {
 	_ = os.RemoveAll(filepath.Join(gitDir, "hooks"))
 	_ = os.RemoveAll(filepath.Join(gitDir, "refs", "remotes"))
 	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"), 0o644); err != nil {
-		return fmt.Errorf("Git configuration could not be rewritten")
+		return failure.New("Git configuration could not be rewritten")
 	}
 	if _, err := os.Lstat(filepath.Join(gitDir, "objects", "info", "alternates")); err == nil {
-		return fmt.Errorf("checkout contains Git object alternates")
+		return failure.New("checkout contains Git object alternates")
 	}
 	return nil
 }
@@ -207,11 +214,11 @@ func scanGitControl(dir string) error {
 	gitDir := filepath.Join(dir, ".git")
 	return filepath.Walk(gitDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return fmt.Errorf("Git control data could not be inspected")
+			return failure.New("Git control data could not be inspected")
 		}
 		rel, relErr := filepath.Rel(gitDir, path)
 		if relErr != nil {
-			return fmt.Errorf("Git control data could not be inspected")
+			return failure.New("Git control data could not be inspected")
 		}
 		rel = filepath.ToSlash(rel)
 		if info.IsDir() {
@@ -236,10 +243,10 @@ func scanGitControl(dir string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			target, err := os.Readlink(path)
 			if err != nil {
-				return fmt.Errorf("Git control data could not be inspected")
+				return failure.New("Git control data could not be inspected")
 			}
 			if looksLikeCredential(target) {
-				return fmt.Errorf("checkout Git control data contains credentials")
+				return failure.New("checkout Git control data contains credentials")
 			}
 			return nil
 		}
@@ -248,10 +255,10 @@ func scanGitControl(dir string) error {
 		}
 		raw, err := readBoundedFile(path, configReadLimit)
 		if err != nil {
-			return fmt.Errorf("Git control data could not be inspected")
+			return failure.New("Git control data could not be inspected")
 		}
 		if looksLikeCredential(string(raw)) {
-			return fmt.Errorf("checkout Git control data contains credentials")
+			return failure.New("checkout Git control data contains credentials")
 		}
 		return nil
 	})
@@ -299,7 +306,7 @@ func readBoundedFile(path string, limit int64) ([]byte, error) {
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil || int64(len(raw)) > limit {
-		return nil, fmt.Errorf("bounded read failed")
+		return nil, failure.New("bounded read failed")
 	}
 	return raw, nil
 }

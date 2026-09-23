@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -124,6 +125,10 @@ func TestNativeEndToEndQualification(t *testing.T) {
 		want := snapshot.Settings.Reviewers[a.Provider].Selection
 		if a.Manifest.Model != want.Model || a.Manifest.Reasoning != want.Reasoning {
 			t.Errorf("%s did not use configured selection", a.Provider)
+		}
+		ext := a.Extraction.Manifest
+		if a.ExtractionStatus != manifests.ExtractionRecorded || ext.Model != snapshot.Settings.Synthesis.Model || ext.Reasoning != snapshot.Settings.Synthesis.Reasoning {
+			t.Errorf("%s extraction=%s did not record the configured normalizer selection: %v", a.Provider, a.ExtractionStatus, a.Extraction.Err)
 		}
 	}
 	if result.Normalization == nil || result.Normalization.Manifest.Outcome != "success" {

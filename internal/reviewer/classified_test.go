@@ -21,7 +21,7 @@ func TestFailureMessageRetainsAuthoredCauses(t *testing.T) {
 	if got := FailureMessage(testAuthored{errors.New("provider container exited with code 2")}); got != "provider container exited with code 2" {
 		t.Fatalf("authored: %q", got)
 	}
-	service := artifacts.ServiceFailure("S3", "PutObject", "runs/abcdefghijklmnop/head.json", context.DeadlineExceeded)
+	service := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/head.json", context.DeadlineExceeded)
 	if got := FailureMessage(service); !strings.Contains(got, "S3 PutObject") || strings.Contains(got, "inspect correlated") {
 		t.Fatalf("service: %q", got)
 	}

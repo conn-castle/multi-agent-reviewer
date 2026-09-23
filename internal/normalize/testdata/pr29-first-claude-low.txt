@@ -1,0 +1,3 @@
+/work/checkout/internal/prepare/identity.go:62 — `githubcli.HTTPFailure("GET", path, resp.StatusCode, resp.Header, nil, nil).(*githubcli.RequestError)` is an unchecked type assertion on a constructor called with no error and no body; if `HTTPFailure` returns a nil interface (or any non-`*RequestError` value) for a success status, every successful PR resolution panics inside the Lambda instead of returning the identity. Use the comma-ok form (or extract the request-ID header directly).
+
+Nothing else in the diff qualified at this level.

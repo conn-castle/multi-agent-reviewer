@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { inspectRun } from './review-diagnostics.mjs';
@@ -100,6 +101,45 @@ test('retained reconciliation failures surface correlation and missing completio
   report=inspectRun(root);
   assert.equal(report.reconciliations.length,0);
   assert.ok(report.gaps.some(g=>g.reason==='reconciliation failure evidence identity invalid'));
+});
+
+test('v2 reconciliation failures surface the reviewer instance and bounded authored detail',()=>{
+  const {root}=fixture();
+  const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';
+  mkdirSync(join(root,'providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures'),{recursive:true});
+  const record={schema_version:'provider-reconciliation-failure.v2',run_id:'abcdefghijklmnop',provider:'grok',reviewer_id:'grok-strict',provider_attempt_id:'abcdefghijklmnop',launch_attempt:0,correlation_id:'request-123',path:rel,workflow_error:'ECS.AccessDeniedException',phase:'provider_manifest_persistence',code:'manifest_write_failed',detail:'provider attempt manifest could not be written',service:{service:'S3',operation:'PutObject',code:'AccessDenied',http_status:403,request_id:'s3-request',transport:'service'}};
+  writeFileSync(join(root,rel),JSON.stringify(record));
+  let report=inspectRun(root);
+  assert.equal(report.reconciliations.length,1);
+  assert.equal(report.reconciliations[0].reviewer_id,'grok-strict');
+  assert.equal(report.reconciliations[0].detail,'provider attempt manifest could not be written');
+  assert.equal(report.reconciliations[0].code,'manifest_write_failed');
+  assert.ok(!report.gaps.some(g=>g.reason==='reconciliation failure evidence identity invalid'));
+  assert.ok(!report.gaps.some(g=>g.reason==='reconciliation failure detail missing or invalid'));
+  // The reviewer instance is optional in v2.
+  const {reviewer_id:_omitted,...withoutReviewer}=record;
+  writeFileSync(join(root,rel),JSON.stringify(withoutReviewer));
+  report=inspectRun(root);
+  assert.equal(report.reconciliations.length,1);
+  assert.equal(report.reconciliations[0].reviewer_id,undefined);
+  assert.ok(!report.gaps.some(g=>g.reason==='reconciliation failure detail missing or invalid'));
+  // The detail is required: one that is absent or not bounded authored text
+  // is withheld, not printed, and named as a gap.
+  for(const detail of [undefined,'line one\nline two','x'.repeat(2049),'',{text:'private'}]) {
+    writeFileSync(join(root,rel),JSON.stringify({...record,detail}));
+    report=inspectRun(root);
+    assert.equal(report.reconciliations.length,1);
+    assert.equal(report.reconciliations[0].detail,undefined);
+    assert.ok(report.gaps.some(g=>g.path===rel && g.reason==='reconciliation failure detail missing or invalid'));
+    assert.ok(!JSON.stringify(report).includes('private'));
+  }
+  // v1 records carry neither field.
+  const {schema_version:_s,reviewer_id:_r,detail:_d,...v1}=record;
+  writeFileSync(join(root,rel),JSON.stringify({schema_version:'provider-reconciliation-failure.v1',...v1,reviewer_id:'ignored',detail:'ignored'}));
+  report=inspectRun(root);
+  assert.equal(report.reconciliations.length,1);
+  assert.equal(report.reconciliations[0].reviewer_id,undefined);
+  assert.equal(report.reconciliations[0].detail,undefined);
 });
 
 test('launch attempt bounds stay synchronized across artifact layers',()=>{
@@ -274,7 +314,7 @@ test('invalid run-manifest is a gap not a crash',()=>{
   writeFileSync(join(attempt,'manifest.json'),JSON.stringify({schema_version:'provider-attempt-manifest.v3',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'failed'}));
   const report=inspectRun(root);
   assert.ok(report.gaps.length>0);
-  assert.ok(report.gaps.some(g=>g.reason==='provider attempt run identity invalid' || g.reason==='evidence missing or invalid' || g.reason==='No verified preparation snapshot in downloaded evidence'));
+  assert.ok(report.gaps.some(g=>g.path==='run-manifest.json' && g.reason==='evidence JSON invalid'));
 });
 
 test('undefined run identities do not satisfy provider completion matching',()=>{
@@ -358,4 +398,167 @@ test('latency envelope does not add parallel work and exposes process timing',()
   assert.equal(report.latency.observed_elapsed_ms,20000);
   assert.equal(report.latency.after_last_model_call_ms,5000);
   assert.equal(report.captures[0].native_elapsed_ms,20000);
+});
+
+const sha=body=>createHash('sha256').update(body).digest('hex');
+function put(root,path,body) {
+  mkdirSync(join(root,path,'..'),{recursive:true});
+  const bytes=Buffer.isBuffer(body)?body:Buffer.from(typeof body==='string'?body:JSON.stringify(body));
+  writeFileSync(join(root,path),bytes);
+  return {path,size_bytes:bytes.length,sha256:sha(bytes)};
+}
+const run='abcdefghijklmnop', norm='normattempt00001', attempt='codexattempt0001';
+// A successful native review plus its own committed extraction record.
+function extractionRun({extraction=true}={}) {
+  const {root}=fixture();
+  const reviewDir='providers/codex/review/'+attempt;
+  const capture=put(root,reviewDir+'/evidence/native/index.json',{version:'execution-evidence.v1',complete:true,chunks:[]});
+  const native=put(root,reviewDir+'/native-output','PRIVATE native review prose\n');
+  put(root,reviewDir+'/manifest.json',{schema_version:'provider-attempt-manifest.v3',run_id:run,provider:'codex',provider_attempt_id:attempt,outcome:'success',classification:'success',native_output:{path:'native-output',size_bytes:native.size_bytes,sha256:native.sha256},execution_evidence:{...capture,complete:true}});
+  if(!extraction) return {root};
+  const dir='extraction/codex/'+norm;
+  const evidence=put(root,dir+'/evidence/call-01/index.json',{version:'execution-evidence.v1',complete:true,chunks:[]});
+  const ref={...evidence,path:'runs/'+run+'/'+evidence.path,complete:true};
+  const rel=obj=>({...obj,path:obj.path.slice(dir.length+1)});
+  const instruction=rel(put(root,dir+'/instruction','PRIVATE prompt'));
+  const callLog=rel(put(root,dir+'/call-log',[{call_id:'call-01',operation:'extract',classification:'success',execution_evidence:ref}]));
+  const output=rel(put(root,dir+'/extraction-output','{"PRIVATE":"comment"}'));
+  const manifest={schema_version:'extraction-attempt-manifest.v1',run_id:run,provider:'codex',provider_attempt_id:attempt,normalization_attempt_id:norm,outcome:'success',classification:'success',started_at:'2026-09-22T12:00:00Z',completed_at:'2026-09-22T12:02:00Z',elapsed_ms:120000,instruction:{...instruction,version:'source-extraction.v5'},extraction_output:output,call_log:callLog,execution_evidence:ref};
+  return {root,dir,manifest,write:()=>put(root,dir+'/manifest.json',manifest)};
+}
+
+test('successful native review requires its verified extraction record',()=>{
+  const {root,write,manifest}=extractionRun();
+  write();
+  let report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  const extraction=report.attempts.find(a=>a.stage==='extraction');
+  assert.equal(extraction.reviewer_id,'codex');
+  assert.equal(extraction.attempt,attempt);
+  assert.equal(extraction.normalization_attempt,norm);
+  assert.ok(report.calls.some(c=>c.operation==='extract'));
+  assert.ok(!JSON.stringify(report).includes('PRIVATE'));
+  // Corrupt retained output is never accepted as a verified extraction.
+  writeFileSync(join(root,'extraction/codex/'+norm+'/extraction-output'),'{"tampered":true}');
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Evidence size/hash mismatch'));
+  // A record at another reviewer's prefix is not this branch's extraction.
+  const {root:moved}=extractionRun({extraction:false});
+  put(moved,'extraction/claude/'+norm+'/manifest.json',manifest);
+  report=inspectRun(moved);
+  assert.ok(report.gaps.some(g=>g.reason==='extraction attempt identity invalid'));
+  assert.ok(report.gaps.some(g=>g.reason==='extraction record missing for successful native review'));
+});
+
+test('missing extraction is a gap unless the run predates per-source extraction',()=>{
+  const {root}=extractionRun({extraction:false});
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='extraction record missing for successful native review' && g.path==='providers/codex/review/'+attempt+'/manifest.json'));
+  put(root,'normalization/'+norm+'/manifest.json',{schema_version:'normalization-attempt-manifest.v6',run_id:run,normalization_attempt_id:norm,outcome:'failed',execution_evidence:{path:'x',complete:false,gap:'capture incomplete'}});
+  assert.ok(!inspectRun(root).gaps.some(g=>g.reason==='extraction record missing for successful native review'));
+});
+
+test('orchestration-recorded extraction failure retains task identity without its cause',()=>{
+  const {root,dir}=extractionRun();
+  const evidence=put(root,dir+'/launch-evidence',{schema_version:'extraction-launch-evidence.v1',recorded_at:'2026-09-22T12:03:00Z',run_id:run,provider:'codex',provider_attempt_id:attempt,normalization_attempt_id:norm,execution_arn:'arn:aws:states:us-east-1:123456789012:execution:review:x',task_arn:'arn:aws:ecs:us-east-1:123456789012:task/review/abc',error:'States.TaskFailed',cause:'PRIVATE cause'});
+  const manifest={schema_version:'extraction-attempt-manifest.v1',run_id:run,provider:'codex',provider_attempt_id:attempt,normalization_attempt_id:norm,outcome:'failed',classification:'launch_failed',started_at:'2026-09-22T12:03:00Z',completed_at:'2026-09-22T12:03:00Z',elapsed_ms:0,recorded_by:'orchestration',launch_evidence:evidence};
+  put(root,dir+'/manifest.json',manifest);
+  let report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.equal(report.attempts.find(a=>a.stage==='extraction').classification,'launch_failed');
+  assert.deepEqual([report.launches[0].stage,report.launches[0].task,report.launches[0].attempt,report.launches[0].normalization_attempt],['extraction','arn:aws:ecs:us-east-1:123456789012:task/review/abc',attempt,norm]);
+  assert.ok(!JSON.stringify(report).includes('PRIVATE'));
+  put(root,dir+'/manifest.json',{...manifest,launch_evidence:{...evidence,sha256:'0'.repeat(64)}});
+  report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='Evidence size/hash mismatch'));
+});
+
+test('fidelity warnings are listed by identity with evidence, never as gaps or reason text',()=>{
+  const {root,write}=extractionRun();
+  const extraction=write();
+  const dir='normalization/'+norm;
+  const warning={finding_id:'codex-entry-1',provider:'codex',provider_attempt_id:attempt,extraction,group_representative:'codex-entry-1',selected:true,reason:'PRIVATE model judgment'};
+  const rel=obj=>({...obj,path:obj.path.slice(dir.length+1)});
+  const writeGrouping=warnings=>{
+    const warningsRef=rel(put(root,dir+'/warnings',{schema_version:'fidelity-warnings.v1',run_id:run,normalization_attempt_id:norm,warnings}));
+    // Zero findings make no grouping call: an empty call log is valid in v7.
+    put(root,dir+'/manifest.json',{schema_version:'normalization-attempt-manifest.v7',run_id:run,normalization_attempt_id:norm,outcome:'success',classification:'success',call_log:rel(put(root,dir+'/call-log','[]\n')),warnings:warningsRef});
+  };
+  writeGrouping([warning,{...warning,finding_id:'codex-entry-2',selected:false}]);
+  let report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.deepEqual(report.warnings.map(w=>[w.finding_id,w.reviewer_id,w.selected,w.group_representative,w.extraction_evidence,w.reason_available]),[['codex-entry-1','codex',true,'codex-entry-1','verified',true],['codex-entry-2','codex',false,'codex-entry-1','verified',true]]);
+  assert.equal(report.warnings[0].path,dir+'/warnings');
+  assert.ok(!JSON.stringify(report).includes('PRIVATE'));
+  writeGrouping([{...warning,extraction:{...extraction,sha256:'0'.repeat(64)}}]);
+  report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='fidelity warning extraction evidence missing'));
+  writeGrouping([]);
+  writeFileSync(join(root,dir+'/warnings'),'{"tampered":true}');
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Evidence size/hash mismatch'));
+});
+
+test('workflow history attributes launch and run timing to each branch stage',()=>{
+  const {root,write}=extractionRun();
+  write();
+  const events=[
+    {id:1,previous:0,type:'MapIterationStarted',time:'2026-09-22T12:00:00Z',reviewer:'codex'},
+    {id:2,previous:1,type:'TaskStateEntered',state:'ReviewMachineExtract',time:'2026-09-22T12:00:01Z',reviewer:'codex'},
+    {id:3,previous:2,type:'TaskScheduled',time:'2026-09-22T12:00:02Z',reviewer:'codex'},
+    {id:4,previous:3,type:'TaskStarted',time:'2026-09-22T12:00:05Z',reviewer:'codex'},
+    {id:5,previous:4,type:'TaskFailed',time:'2026-09-22T12:01:05Z',reviewer:'codex'},
+    {id:6,previous:5,type:'TaskStateEntered',state:'ReviewMachineNormalize',time:'2026-09-22T12:02:00Z'},
+  ];
+  put(root,'status/history/aaaaaaaaaaaaaaaa.json',{version:'workflow-timing.v2',events:events.slice(0,3)});
+  put(root,'status/history/bbbbbbbbbbbbbbbb.json',{version:'workflow-timing.v2',events});
+  put(root,'status/join/cccccccccccccccc.json',{version:'review-join.v2',decision:'passed',expected_count:1,received_count:1,instances:[{reviewer_id:'codex',provider:'codex',attempt_id:attempt,reconciliation:'recorded',extraction:'failed',extraction_report_error:'Lambda.ServiceException',manifest:'x',extraction_manifest:'y'}]});
+  const report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.equal(report.workflow.path,'status/history/bbbbbbbbbbbbbbbb.json');
+  assert.deepEqual(report.workflow.tasks[0],{state:'ReviewMachineExtract',reviewer_id:'codex',entered:'2026-09-22T12:00:01Z',scheduled:'2026-09-22T12:00:02Z',started:'2026-09-22T12:00:05Z',completed:'2026-09-22T12:01:05Z',outcome:'failed',scheduled_to_started_ms:3000,started_to_completed_ms:60000});
+  assert.equal(report.workflow.tasks[1].reviewer_id,undefined);
+  assert.deepEqual(report.joins[0].instances[0],{reviewer_id:'codex',provider:'codex',attempt,reconciliation:'recorded',extraction:'failed',extraction_report_error:'Lambda.ServiceException',unreconciled_error:undefined,invalid_reason:undefined});
+  put(root,'status/history/dddddddddddddddd.json',{version:'workflow-timing.v1',events});
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='workflow timing evidence invalid'));
+});
+
+test('join instances surface the unreconciled workflow error and invalid-branch reason',()=>{
+  const {root,write}=extractionRun();
+  write();
+  put(root,'status/join/cccccccccccccccc.json',{version:'review-join.v2',decision:'blocked',expected_count:2,received_count:2,instances:[
+    {reviewer_id:'codex',provider:'codex',attempt_id:attempt,reconciliation:'unreconciled',extraction:'skipped_native_failure',unreconciled_error:'States.Timeout'},
+    {reviewer_id:'grok',provider:'grok',attempt_id:attempt,reconciliation:'invalid',extraction:'invalid',invalid_reason:'identity_mismatch'},
+    {reviewer_id:'claude',provider:'claude',attempt_id:attempt,reconciliation:'unreconciled',extraction:'skipped_native_failure',unreconciled_error:'raw\ncause text',invalid_reason:'x'.repeat(251)},
+  ]});
+  const [codex,grok,unsafe]=inspectRun(root).joins[0].instances;
+  assert.equal(codex.unreconciled_error,'States.Timeout');
+  assert.equal(codex.invalid_reason,undefined);
+  assert.equal(grok.invalid_reason,'identity_mismatch');
+  assert.equal(grok.unreconciled_error,undefined);
+  assert.equal(unsafe.unreconciled_error,undefined);
+  assert.equal(unsafe.invalid_reason,undefined);
+});
+
+test('inspection failures are told apart without their error text',()=>{
+  const {root}=fixture();
+  const attempt=join(root,'providers/grok/review/abcdefghijklmnop');
+  mkdirSync(attempt,{recursive:true});
+  const manifest={schema_version:'provider-attempt-manifest.v3',run_id:'abcdefghijklmnop',provider:'grok',provider_attempt_id:'abcdefghijklmnop',outcome:'success',native_output:{path:'native-output',size_bytes:1,sha256:'0'.repeat(64)}};
+  writeFileSync(join(attempt,'manifest.json'),JSON.stringify(manifest));
+  const bug=join(root,'providers/codex/review/abcdefghijklmnop');
+  mkdirSync(bug,{recursive:true});
+  writeFileSync(join(bug,'manifest.json'),JSON.stringify({...manifest,provider:'codex',native_output:{path:7,size_bytes:1,sha256:'0'.repeat(64)}}));
+  const bad=join(root,'providers/claude/review/abcdefghijklmnop');
+  mkdirSync(bad,{recursive:true});
+  writeFileSync(join(bad,'manifest.json'),'{"schema_version":');
+  const gaps=inspectRun(root).gaps;
+  const reason=provider=>gaps.filter(g=>g.path===join('providers',provider,'review/abcdefghijklmnop/manifest.json')).map(g=>g.reason);
+  assert.ok(reason('grok').includes('evidence missing'),reason('grok').join());
+  assert.ok(reason('codex').includes('evidence inspection failed: TypeError'),reason('codex').join());
+  assert.ok(reason('claude').includes('evidence JSON invalid'),reason('claude').join());
+});
+
+test('the CLI names the failure code when a run directory cannot be inspected',()=>{
+  const script=join(import.meta.dirname,'review-diagnostics.mjs');
+  const result=spawnSync(process.execPath,[script,join(import.meta.dirname,'..','.agent-layer/tmp/diagnostics-test-missing-run')],{encoding:'utf8'});
+  assert.equal(result.status,2);
+  assert.match(result.stderr,/Could not inspect run directory; verify path and read access \(ENOENT\)\./);
 });

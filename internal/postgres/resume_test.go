@@ -1,0 +1,251 @@
+package postgres
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/url"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type connectRecord struct {
+	Level    string `json:"level"`
+	Msg      string `json:"msg"`
+	RunID    string `json:"run_id"`
+	Attempt  int    `json:"attempt"`
+	Retry    bool   `json:"retry"`
+	Reason   string `json:"reason"`
+	Detail   string `json:"detail"`
+	SQLState string `json:"sqlstate"`
+}
+
+func connectRecords(t *testing.T, logs *bytes.Buffer) []connectRecord {
+	t.Helper()
+	var out []connectRecord
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var record connectRecord
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatalf("invalid structured log %q: %v", line, err)
+		}
+		if record.Msg == "database_connect_attempt_failed" {
+			out = append(out, record)
+		}
+	}
+	return out
+}
+
+func closedPort(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
+	previous := resumeRetry
+	resumeRetry = 20 * time.Millisecond
+	t.Cleanup(func() { resumeRetry = previous })
+	var logs bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&logs, nil)).With("run_id", "abcdefghijklmnop")
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+
+	_, err := OpenWithResume(ctx, fmt.Sprintf("postgres://mar:PRIVATE_PASSWORD@%s/db?sslmode=disable&connect_timeout=1", closedPort(t)), log)
+	if err == nil {
+		t.Fatal("closed port connected")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("last connection cause was dropped: %v", err)
+	}
+	records := connectRecords(t, &logs)
+	if len(records) < 2 {
+		t.Fatalf("want several logged attempts, got %+v", records)
+	}
+	assertAuthored(t, err, fmt.Sprintf("database connection failed (connection_refused) after %d attempts", len(records)))
+	for i, record := range records {
+		// The last attempt normally declines to retry; if the stage deadline
+		// instead ended the wait before another attempt, the error says so.
+		lastAttempt := i == len(records)-1
+		retryOK := record.Retry != lastAttempt || (lastAttempt && errors.Is(err, context.DeadlineExceeded))
+		if record.Level != "WARN" || record.Attempt != i+1 || record.Reason != "connection_refused" || !retryOK ||
+			record.RunID != "abcdefghijklmnop" || record.Detail != "database connection failed (connection_refused)" {
+			t.Fatalf("attempt record %d: %+v", i, record)
+		}
+	}
+	if strings.Contains(logs.String()+err.Error(), "PRIVATE_") {
+		t.Fatal("connection credentials leaked")
+	}
+}
+
+func TestOpenWithResumeDeadlineKeepsAttemptCause(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held []net.Conn
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			held = append(held, conn) // accept the socket but never answer the startup message
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	})
+	var logs bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	_, err = OpenWithResume(ctx, fmt.Sprintf("postgres://mar:mar@%s/db?sslmode=disable", listener.Addr()), slog.New(slog.NewJSONHandler(&logs, nil)))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline classification lost: %v", err)
+	}
+	assertAuthored(t, err, "database connection failed (timeout) after 1 attempt")
+	records := connectRecords(t, &logs)
+	if len(records) != 1 || records[0].Reason != "timeout" || records[0].Retry {
+		t.Fatalf("records=%+v", records)
+	}
+}
+
+func TestConfigurationFailuresAreAuthored(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  func() error
+		want string
+	}{
+		{"missing url", func() error { _, err := Open(context.Background(), ""); return err }, "database URL is not configured"},
+		{"invalid url", func() error { _, err := Open(context.Background(), "postgres://%invalid"); return err }, "database URL is invalid"},
+		{"missing secret", func() error { _, err := URLFromSecret(""); return err }, "database secret is not configured"},
+		{"invalid secret", func() error { _, err := URLFromSecret(`{"username":"u"}`); return err }, "database secret is invalid"},
+		{"malformed secret", func() error { _, err := URLFromSecret("not json"); return err }, "database secret is invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertAuthored(t, tc.err(), tc.want)
+		})
+	}
+}
+
+// resumingProxy answers the first connection like an Aurora cluster that is
+// still resuming (FATAL 57P03) and forwards every later connection to target.
+func resumingProxy(t *testing.T, target string) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for first := true; ; first = false {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			if first {
+				var size [4]byte
+				if _, err := io.ReadFull(conn, size[:]); err == nil {
+					_, _ = io.CopyN(io.Discard, conn, int64(binary.BigEndian.Uint32(size[:]))-4)
+					fields := "SFATAL\x00VFATAL\x00C57P03\x00Mthe database system is starting up\x00\x00"
+					msg := []byte{'E', 0, 0, 0, 0}
+					binary.BigEndian.PutUint32(msg[1:], uint32(4+len(fields)))
+					_, _ = conn.Write(append(msg, fields...))
+				}
+				_ = conn.Close()
+				continue
+			}
+			upstream, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = conn.Close()
+				continue
+			}
+			wg.Add(2)
+			go func() { defer wg.Done(); _, _ = io.Copy(upstream, conn); _ = upstream.Close() }()
+			go func() { defer wg.Done(); _, _ = io.Copy(conn, upstream); _ = conn.Close() }()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		wg.Wait()
+	})
+	return listener.Addr().String()
+}
+
+func TestOpenWithResumeLogsRecoveryAfterRetryableRejection(t *testing.T) {
+	rawURL := URLFromEnv()
+	if rawURL == "" {
+		t.Skip("MAR_DATABASE_URL is not set")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal("invalid MAR_DATABASE_URL")
+	}
+	previous := resumeRetry
+	resumeRetry = 20 * time.Millisecond
+	t.Cleanup(func() { resumeRetry = previous })
+	parsed.Host = resumingProxy(t, parsed.Host)
+	query := parsed.Query()
+	query.Set("sslmode", "disable")
+	parsed.RawQuery = query.Encode()
+	var logs bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	db, err := OpenWithResume(ctx, parsed.String(), slog.New(slog.NewJSONHandler(&logs, nil)).With("run_id", "abcdefghijklmnop"))
+	if err != nil {
+		t.Fatalf("resume did not recover: %v", err)
+	}
+	db.Close()
+	records := connectRecords(t, &logs)
+	if len(records) != 1 || records[0].Level != "WARN" || records[0].Attempt != 1 || !records[0].Retry ||
+		records[0].Reason != "server_unavailable" || records[0].SQLState != "57P03" || records[0].RunID != "abcdefghijklmnop" {
+		t.Fatalf("failed attempt records=%+v", records)
+	}
+	var recovered struct {
+		Level   string `json:"level"`
+		Msg     string `json:"msg"`
+		RunID   string `json:"run_id"`
+		Attempt int    `json:"attempt"`
+	}
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		if bytes.Contains(line, []byte(`"database_connect_recovered"`)) {
+			if err := json.Unmarshal(line, &recovered); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if recovered.Level != "INFO" || recovered.Attempt != 2 || recovered.RunID != "abcdefghijklmnop" {
+		t.Fatalf("recovery record=%+v logs=%s", recovered, logs.String())
+	}
+	if strings.Contains(logs.String(), "starting up") {
+		t.Fatal("server text leaked into logs")
+	}
+}

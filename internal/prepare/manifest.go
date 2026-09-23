@@ -2,11 +2,13 @@ package prepare
 
 import (
 	"encoding/json"
-	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -55,7 +57,7 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	for _, rel := range requiredInputObjects {
 		size, sum, err := artifacts.HashRegularFile(filepath.Join(workDir, filepath.FromSlash(rel)))
 		if err != nil {
-			return Manifest{}, nil, fmt.Errorf("prepared input could not be hashed")
+			return Manifest{}, nil, failure.New("prepared input could not be hashed")
 		}
 		artifactsList = append(artifactsList, Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
@@ -79,7 +81,7 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 	}
 	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return Manifest{}, nil, fmt.Errorf("run manifest could not be encoded")
+		return Manifest{}, nil, failure.New("run manifest could not be encoded")
 	}
 	raw = append(raw, '\n')
 	return manifest, raw, nil
@@ -93,25 +95,25 @@ func ValidateStandaloneManifest(got Manifest) error {
 		return err
 	}
 	if got.SchemaVersion != RunManifestSchema {
-		return fmt.Errorf("run manifest schema is invalid")
+		return failure.New("run manifest schema is invalid")
 	}
 	if !artifacts.ValidID(got.RunID) {
-		return fmt.Errorf("run manifest identity is invalid")
+		return failure.New("run manifest identity is invalid")
 	}
 	if err := validRepoSegment(got.Repository.Owner); err != nil || validRepoSegment(got.Repository.Name) != nil {
-		return fmt.Errorf("run manifest repository is invalid")
+		return failure.New("run manifest repository is invalid")
 	}
 	if got.Repository.ID < 1 {
-		return fmt.Errorf("run manifest repository is invalid")
+		return failure.New("run manifest repository is invalid")
 	}
 	if got.PullRequest < 1 {
-		return fmt.Errorf("run manifest pull request is invalid")
+		return failure.New("run manifest pull request is invalid")
 	}
 	if !validCommit(got.BaseCommit) || !validCommit(got.HeadCommit) || !validCommit(got.MergeBaseCommit) {
-		return fmt.Errorf("run manifest commits are invalid")
+		return failure.New("run manifest commits are invalid")
 	}
 	if _, err := time.Parse(time.RFC3339, got.PreparedAt); err != nil {
-		return fmt.Errorf("run manifest timestamp is invalid")
+		return failure.New("run manifest timestamp is invalid")
 	}
 	if err := validSelectedProviders(got.ProviderIDs()); err != nil {
 		return err
@@ -119,23 +121,23 @@ func ValidateStandaloneManifest(got Manifest) error {
 	seen := map[string]Artifact{}
 	for _, art := range got.Artifacts {
 		if err := artifacts.ValidRelativePath(art.Path); err != nil {
-			return err
+			return failure.Wrap("run manifest artifact path is invalid", err)
 		}
 		if _, dup := seen[art.Path]; dup {
-			return fmt.Errorf("run manifest lists duplicate artifact paths")
+			return failure.New("run manifest lists duplicate artifact paths")
 		}
 		if art.SizeBytes < 0 || !artifacts.ValidSHA256(art.SHA256) {
-			return fmt.Errorf("run manifest artifact metadata is invalid")
+			return failure.New("run manifest artifact metadata is invalid")
 		}
 		seen[art.Path] = art
 	}
 	for _, required := range requiredInputObjects {
 		if _, ok := seen[required]; !ok {
-			return fmt.Errorf("run manifest is missing required input %s", required)
+			return failure.New("run manifest is missing required input " + required)
 		}
 	}
 	if len(got.Artifacts) == 0 {
-		return fmt.Errorf("prepared input does not list any artifacts")
+		return failure.New("prepared input does not list any artifacts")
 	}
 	return nil
 }
@@ -151,26 +153,30 @@ func validateResolvedSettings(req Request, resolved resolvedPR) error {
 func validateSettings(m Manifest) error {
 	if m.Settings == nil {
 		if validSelectedProviders(m.ReviewerIDs()) != nil {
-			return fmt.Errorf("reviewer instances require frozen run settings")
+			return failure.New("reviewer instances require frozen run settings")
 		}
 		return nil
 	}
 	if err := m.Settings.Validate(); err != nil {
-		return fmt.Errorf("run settings: %w", err)
+		message := "run settings are invalid"
+		if detail := failure.Message(err); detail != "" {
+			message += ": " + detail
+		}
+		return failure.Wrap(message, err)
 	}
 	if m.Settings.RepositoryID != m.Repository.ID {
-		return fmt.Errorf("run settings repository does not match prepared repository")
+		return failure.New("run settings repository does not match prepared repository")
 	}
 	seen := map[string]bool{}
 	for _, provider := range m.ReviewerIDs() {
 		item, ok := m.Settings.Settings.FindInstance(provider)
 		if !ok || !item.Enabled || seen[provider] {
-			return fmt.Errorf("run settings disable selected reviewer %s", provider)
+			return failure.New("run settings disable selected reviewer " + provider)
 		}
 		seen[provider] = true
 	}
 	if len(seen) == 0 {
-		return fmt.Errorf("run has no selected reviewer instances")
+		return failure.New("run has no selected reviewer instances")
 	}
 	return nil
 }
@@ -198,6 +204,50 @@ func (m Manifest) ProviderIDs() []string {
 	return out
 }
 
+// AttemptSelection is the model selection to report for a provider attempt.
+// A resolved attempt reports what it recorded. An attempt that failed before
+// its snapshot and settings were resolved (UnverifiedInput) recorded no
+// selection, so the run's frozen selection for that reviewer is reported, or
+// manifests.UnresolvedSelection when the run froze none for it.
+func (m Manifest) AttemptSelection(attempt manifests.ProviderAttempt) (model, reasoning, intensity string) {
+	if !attempt.UnverifiedInput() {
+		return attempt.Model, attempt.Reasoning, attempt.ReviewIntensity
+	}
+	if item, ok := m.configuredInstance(attempt); ok {
+		return item.Selection.Model, item.Selection.Reasoning, item.Selection.ReviewIntensity
+	}
+	return manifests.UnresolvedSelection, manifests.UnresolvedSelection, ""
+}
+
+// AttemptLabel is the reviewer label to report for a provider attempt. Like
+// AttemptSelection, a resolved attempt reports the label it recorded, and an
+// UnverifiedInput attempt, which recorded none, reports the run's frozen label
+// for that reviewer, so it is named as a resolved attempt of the same
+// instance would be. It is empty when the run froze no such reviewer.
+func (m Manifest) AttemptLabel(attempt manifests.ProviderAttempt) string {
+	if !attempt.UnverifiedInput() {
+		return attempt.ReviewerLabel
+	}
+	if item, ok := m.configuredInstance(attempt); ok {
+		return item.Label
+	}
+	return ""
+}
+
+// configuredInstance is the run's frozen, enabled instance selected for the
+// attempt's reviewer and provider.
+func (m Manifest) configuredInstance(attempt manifests.ProviderAttempt) (reviewsettings.Instance, bool) {
+	key := attempt.ReviewerKey()
+	if m.Settings == nil || !slices.Contains(m.SelectedReviewers, key) {
+		return reviewsettings.Instance{}, false
+	}
+	item, ok := m.Settings.Settings.FindInstance(key)
+	if !ok || !item.Enabled || item.Provider != attempt.Provider {
+		return reviewsettings.Instance{}, false
+	}
+	return item, true
+}
+
 // ReviewerDisplay is the operator-facing name for a selected reviewer ID.
 func (m Manifest) ReviewerDisplay(id string) string {
 	if m.Settings != nil {
@@ -209,17 +259,17 @@ func (m Manifest) ReviewerDisplay(id string) string {
 }
 func validSelectedProviders(providers []string) error {
 	if len(providers) == 0 {
-		return fmt.Errorf("run manifest providers are invalid")
+		return failure.New("run manifest providers are invalid")
 	}
 	seen := map[string]struct{}{}
 	for _, provider := range providers {
 		switch provider {
 		case "codex", "claude", "antigravity", "grok":
 		default:
-			return fmt.Errorf("run manifest providers are invalid")
+			return failure.New("run manifest providers are invalid")
 		}
 		if _, dup := seen[provider]; dup {
-			return fmt.Errorf("run manifest providers are invalid")
+			return failure.New("run manifest providers are invalid")
 		}
 		seen[provider] = struct{}{}
 	}
@@ -235,34 +285,34 @@ func MatchConsumedManifest(got Manifest, prepared Result) error {
 	want := prepared.Manifest
 	switch {
 	case got.RunID != want.RunID:
-		return fmt.Errorf("run manifest identity is invalid")
+		return failure.New("run manifest identity is invalid")
 	case got.Repository.Owner != prepared.Owner || got.Repository.Name != prepared.Name:
-		return fmt.Errorf("run manifest repository does not match the prepared input")
+		return failure.New("run manifest repository does not match the prepared input")
 	case got.PullRequest != prepared.PullNumber:
-		return fmt.Errorf("run manifest pull request does not match the prepared input")
+		return failure.New("run manifest pull request does not match the prepared input")
 	case got.BaseCommit != prepared.BaseCommit || got.HeadCommit != prepared.HeadCommit || got.MergeBaseCommit != prepared.MergeBase:
-		return fmt.Errorf("run manifest commits do not match the prepared input")
+		return failure.New("run manifest commits do not match the prepared input")
 	}
 	if !sameStrings(got.ProviderIDs(), want.ProviderIDs()) {
-		return fmt.Errorf("run manifest providers do not match the prepared input")
+		return failure.New("run manifest providers do not match the prepared input")
 	}
 	if !sameStrings(got.ReviewerIDs(), want.ReviewerIDs()) {
-		return fmt.Errorf("consumed reviewer instances differ from prepared manifest")
+		return failure.New("consumed reviewer instances differ from prepared manifest")
 	}
 	seen := map[string]Artifact{}
 	for _, art := range got.Artifacts {
 		seen[art.Path] = art
 	}
 	if len(want.Artifacts) == 0 {
-		return fmt.Errorf("prepared input does not list any artifacts")
+		return failure.New("prepared input does not list any artifacts")
 	}
 	if len(got.Artifacts) != len(want.Artifacts) {
-		return fmt.Errorf("run manifest artifacts do not match the prepared input")
+		return failure.New("run manifest artifacts do not match the prepared input")
 	}
 	for _, art := range want.Artifacts {
 		gotArt, ok := seen[art.Path]
 		if !ok || gotArt.SizeBytes != art.SizeBytes || gotArt.SHA256 != art.SHA256 {
-			return fmt.Errorf("run manifest artifacts do not match the prepared input")
+			return failure.New("run manifest artifacts do not match the prepared input")
 		}
 	}
 	return nil

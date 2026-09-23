@@ -1,9 +1,12 @@
 package demo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -36,28 +40,28 @@ func TestFixtureIdentityAndIsolation(t *testing.T) {
 
 	a := filepath.Join(runDir, "a")
 	b := filepath.Join(runDir, "b")
-	if err := cloneCheckout(first.RepoDir, a); err != nil {
+	if err := cloneCheckout(runDir, first.RepoDir, a); err != nil {
 		t.Fatal(err)
 	}
-	if err := cloneCheckout(first.RepoDir, b); err != nil {
+	if err := cloneCheckout(runDir, first.RepoDir, b); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(a, "mutated.txt"), []byte("sidecar write"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	statusA, err := checkoutIntegrity(a, first.HeadCommit, first.HeadTree)
+	statusA, err := checkoutIntegrity(runDir, a, first.HeadCommit, first.HeadTree)
 	if err != nil || statusA != "mutated" {
 		t.Fatalf("mutated checkout integrity=%s err=%v", statusA, err)
 	}
-	statusB, err := checkoutIntegrity(b, first.HeadCommit, first.HeadTree)
+	statusB, err := checkoutIntegrity(runDir, b, first.HeadCommit, first.HeadTree)
 	if err != nil || statusB != "clean" {
 		t.Fatalf("sibling integrity=%s err=%v", statusB, err)
 	}
-	statusOrigin, err := checkoutIntegrity(first.RepoDir, first.HeadCommit, first.HeadTree)
+	statusOrigin, err := checkoutIntegrity(runDir, first.RepoDir, first.HeadCommit, first.HeadTree)
 	if err != nil || statusOrigin != "clean" {
 		t.Fatalf("origin integrity=%s err=%v", statusOrigin, err)
 	}
-	blob, err := gitOutput(a, "rev-parse", "HEAD:README.md")
+	blob, err := gitOutput(runDir, a, "rev-parse", "HEAD:README.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +95,7 @@ func TestFixtureIdentityAndIsolation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(b, "ignored-artifact"), []byte("native write"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	statusIgnored, err := checkoutIntegrity(b, first.HeadCommit, first.HeadTree)
+	statusIgnored, err := checkoutIntegrity(runDir, b, first.HeadCommit, first.HeadTree)
 	if err != nil || statusIgnored != "mutated" {
 		t.Fatalf("ignored artifact integrity=%s err=%v", statusIgnored, err)
 	}
@@ -153,6 +157,7 @@ func TestManifestOmitsStreamsAndRecordsSafeFields(t *testing.T) {
 	}
 	exitCode := 2
 	manifest.NativeExitCode = &exitCode
+	recordFailure(&manifest, &reviewer.Error{Provider: reviewer.Codex, Classification: reviewer.NativeFailed, Phase: "process", Message: "native process exited nonzero"})
 	if err := writeManifest(path, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -173,46 +178,8 @@ func TestManifestOmitsStreamsAndRecordsSafeFields(t *testing.T) {
 	if got.NativeExitCode == nil || *got.NativeExitCode != 2 {
 		t.Fatalf("native exit code=%v", got.NativeExitCode)
 	}
-}
-
-func TestReadStatusErrorKeepsSafeNativeProcessMetadata(t *testing.T) {
-	dir := t.TempDir()
-	exitCode := 1
-	status := struct {
-		Classification reviewer.Classification `json:"classification"`
-		Phase          string                  `json:"phase"`
-		Message        string                  `json:"message"`
-		ExitCode       *int                    `json:"exit_code"`
-		Signal         string                  `json:"signal"`
-	}{
-		Classification: reviewer.AuthenticationRequired,
-		Phase:          "process",
-		Message:        "subscription authentication is required",
-		ExitCode:       &exitCode,
-		Signal:         "terminated",
-	}
-	raw, err := json.Marshal(status)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "status.json"), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got := readStatusError(dir, reviewer.Codex)
-	var nativeErr *reviewer.Error
-	if !errors.As(got, &nativeErr) || nativeErr.ExitCode == nil || *nativeErr.ExitCode != 1 || nativeErr.Signal != "terminated" {
-		t.Fatalf("status error=%+v", nativeErr)
-	}
-}
-
-func TestReadStatusErrorRejectsMalformedFile(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got := readStatusError(dir, reviewer.Codex)
-	if reviewer.Classify(got) != reviewer.InvalidOutput {
-		t.Fatalf("malformed status class=%s err=%v", reviewer.Classify(got), got)
+	if got.FailurePhase != "process" || !strings.Contains(got.Failure, "native process exited nonzero") {
+		t.Fatalf("failure phase=%q failure=%q", got.FailurePhase, got.Failure)
 	}
 }
 
@@ -224,7 +191,7 @@ func TestFinalizeProviderFailsOnMutatedCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkout := filepath.Join(runDir, "providers", reviewer.Codex, "checkout")
-	if err := cloneCheckout(fixture.RepoDir, checkout); err != nil {
+	if err := cloneCheckout(runDir, fixture.RepoDir, checkout); err != nil {
 		t.Fatal(err)
 	}
 	outputDir := filepath.Join(runDir, "providers", reviewer.Codex, "output")
@@ -244,7 +211,7 @@ func TestFinalizeProviderFailsOnMutatedCheckout(t *testing.T) {
 		Manifest: Manifest{Provider: reviewer.Codex},
 	}
 	printer := &statePrinter{}
-	finalizeProvider(runDir, checkout, fixture, timeNow(), &result, printer)
+	finalizeProvider(context.Background(), runDir, checkout, fixture, timeNow(), false, &result, printer)
 	if reviewer.Classify(result.Err) == reviewer.Success || result.Manifest.Outcome == "success" {
 		t.Fatalf("mutated checkout was labelled success: %+v err=%v", result.Manifest, result.Err)
 	}
@@ -288,7 +255,7 @@ func TestRunProviderReportsOutputDirectoryFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, "output"), []byte("not a directory"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	result := runProvider(context.Background(), root, runDir, "test-run", fixture, provider, &statePrinter{})
+	result := runProvider(context.Background(), root, runDir, "test-run", fixture, provider, false, &statePrinter{})
 	if reviewer.Classify(result.Err) != reviewer.LaunchFailed {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(result.Err), result.Err)
 	}
@@ -337,7 +304,7 @@ func TestRunProviderClassifiesCancelledSecretProjection(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	result := runProvider(ctx, root, runDir, "secret-cancel", fixture, reviewer.Antigravity, &statePrinter{})
+	result := runProvider(ctx, root, runDir, "secret-cancel", fixture, reviewer.Antigravity, false, &statePrinter{})
 	if reviewer.Classify(result.Err) != reviewer.TimedOut {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(result.Err), result.Err)
 	}
@@ -413,6 +380,10 @@ esac
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	result, err := Run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
 		ShortTimeoutProvider: reviewer.Codex,
@@ -433,6 +404,31 @@ esac
 	if err == nil || !strings.Contains(err.Error(), "cancellation proof failed") {
 		t.Fatalf("expected cancellation proof failure error, got: %v", err)
 	}
+	// The completed run logs its failure once, with the failed provider; the
+	// caller must not log it again.
+	if !result.Completed || result.RunID == "" {
+		t.Fatalf("completed=%t run_id=%q", result.Completed, result.RunID)
+	}
+	record := demoRecord(t, &logs, "demo_native_completed")
+	if record["level"] != "ERROR" || record["run_id"] != result.RunID || record["failed"] != true || fmt.Sprint(record["failed_providers"]) != "[codex]" ||
+		!strings.HasPrefix(record["detail"].(string), "cancellation proof failed") {
+		t.Fatalf("record=%v", record)
+	}
+	if provider := demoRecord(t, &logs, "demo_native_provider_completed"); provider["run_id"] != result.RunID || provider["provider"] != reviewer.Codex {
+		t.Fatalf("provider record=%v", provider)
+	}
+}
+
+func demoRecord(t *testing.T, logs *bytes.Buffer, msg string) map[string]any {
+	t.Helper()
+	for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+		var record map[string]any
+		if json.Unmarshal(line, &record) == nil && record["msg"] == msg {
+			return record
+		}
+	}
+	t.Fatalf("no %s record in %s", msg, logs.String())
+	return nil
 }
 
 func TestCancellationProofSucceedsOnExplicitAbsent(t *testing.T) {
@@ -501,6 +497,10 @@ esac
 		}
 	}()
 
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	result, err := Run(ctx, Options{
 		RepoRoot:             cancellationRepoRoot(t),
 		ShortTimeoutProvider: reviewer.Codex,
@@ -523,6 +523,15 @@ esac
 	}
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	// The expected timeout of the short-timeout provider is not a run failure,
+	// and its own record is not a warning either.
+	if record := demoRecord(t, &logs, "demo_native_completed"); record["level"] != "INFO" || record["run_id"] != result.RunID || record["failed"] != false || fmt.Sprint(record["failed_providers"]) != "[]" {
+		t.Fatalf("record=%v", record)
+	}
+	if record := demoRecord(t, &logs, "demo_native_provider_completed"); record["level"] != "INFO" || record["provider"] != reviewer.Codex ||
+		record["expected_timeout"] != true || record["classification"] != string(reviewer.Cancelled) {
+		t.Fatalf("provider record=%v", record)
 	}
 }
 

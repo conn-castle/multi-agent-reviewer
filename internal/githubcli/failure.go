@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"strconv"
 	"strings"
 )
 
@@ -46,13 +47,20 @@ func (e *RequestError) Error() string {
 	return fmt.Sprintf("GitHub %s %s: %s; http_status=%s transport=%s request_id=%s retry_after=%s rate_remaining=%s rate_reset=%s response_bytes=%d response_sha256=%s", e.Operation, e.Endpoint, e.Diagnostic.Error(), status, known(e.Transport), known(e.RequestID), known(e.RetryAfter), known(e.RateLimitRemaining), known(e.RateLimitReset), e.ResponseBytes, known(e.ResponseSHA256))
 }
 
-// InvalidResponse describes a successfully received but unusable response.
-// reason is a trusted validation message, not a decoder error or API text.
-func InvalidResponse(operation, path string, raw []byte, reason string) error {
-	e := requestFailure(operation, path, nil, raw).(*RequestError)
-	e.Diagnostic = Diagnostic{Status: 200, Code: "invalid_response", Message: reason}
+// InvalidResponseContext describes a successfully received but unusable
+// response. reason is a trusted validation message, not a decoder error or API
+// text. The github_invalid_response record is logged with ctx, so it carries
+// the caller's correlation IDs (run_id, stage).
+func InvalidResponseContext(ctx context.Context, operation, path string, raw []byte, reason string) error {
+	return invalidResponse(ctx, operation, path, parseResponse(raw), reason)
+}
+
+func invalidResponse(ctx context.Context, operation, path string, resp response, reason string) error {
+	e := requestFailure(operation, path, nil, resp)
+	status := resp.statusOr(200)
+	e.Diagnostic = Diagnostic{Status: status, Code: "invalid_response", Message: reason}
 	e.Transport = "response_validation"
-	slog.Warn("github_invalid_response", "diagnostic", e.Error())
+	slog.WarnContext(ctx, "github_invalid_response", "operation", operation, "endpoint", e.Endpoint, "request_id", e.RequestID, "http_status", status, "diagnostic", e.Error())
 	return e
 }
 func (e *RequestError) Unwrap() error { return e.Cause }
@@ -61,7 +69,7 @@ func (e *RequestError) Unwrap() error { return e.Cause }
 // clients (App token minting and Check reporting). No response headers outside
 // this allowlist or token-bearing body fields survive.
 func HTTPFailure(operation, path string, status int, headers http.Header, body []byte, cause error) error {
-	e := requestFailure(operation, path, cause, nil).(*RequestError)
+	e := requestFailure(operation, path, cause, response{})
 	e.Diagnostic = ParseDiagnostic(status, body)
 	if status > 0 {
 		e.Transport = "http"
@@ -71,6 +79,54 @@ func HTTPFailure(operation, path string, status int, headers http.Header, body [
 	e.RateLimitRemaining = clipToken(headers.Get("X-Ratelimit-Remaining"), 32)
 	e.RateLimitReset = clipToken(headers.Get("X-Ratelimit-Reset"), 32)
 	return e
+}
+
+// response is one captured gh --include output: the body without header
+// frames and the last frame's headers (X-Mar-HTTP-Status carries its status).
+type response struct {
+	raw     []byte
+	body    []byte
+	headers textproto.MIMEHeader
+}
+
+func parseResponse(out []byte) response {
+	body, headers := responseBody(out)
+	return response{raw: out, body: body, headers: headers}
+}
+
+// includedStatus is the HTTP status of the last --include frame, or 0 when the
+// capture carried no frame (for example a runner returning a plain body).
+func (r response) includedStatus() int {
+	if r.headers == nil {
+		return 0
+	}
+	status, err := strconv.Atoi(r.headers.Get("X-Mar-HTTP-Status"))
+	if err != nil || status < 100 || status > 599 {
+		return 0
+	}
+	return status
+}
+
+// statusOr returns the included status, or fallback when none was captured.
+func (r response) statusOr(fallback int) int {
+	if status := r.includedStatus(); status != 0 {
+		return status
+	}
+	return fallback
+}
+
+// failureStatus extracts an HTTP status from a secret-safe command failure.
+func (r response) failureStatus(err error) int {
+	if status := r.includedStatus(); status != 0 {
+		return status
+	}
+	var ce *CommandError
+	blob := append([]byte{}, r.raw...)
+	if errors.As(err, &ce) {
+		blob = append(blob, ce.Stderr...)
+		blob = append(blob, ce.Stdout...)
+	}
+	return statusFromOutput(blob)
 }
 
 // responseBody removes gh --include headers, retaining only the explicit safe
@@ -118,13 +174,13 @@ func responseBody(out []byte) ([]byte, textproto.MIMEHeader) {
 	return body.Bytes(), headers
 }
 
-func requestFailure(operation, path string, err error, out []byte) error {
-	body, h := responseBody(out)
-	status := StatusFromError(err, out)
+func requestFailure(operation, path string, err error, resp response) *RequestError {
+	body, h := resp.body, resp.headers
+	status := resp.failureStatus(err)
 	endpoint, _, _ := strings.Cut(path, "?")
 	e := &RequestError{Operation: operation, Endpoint: endpoint, Diagnostic: ParseDiagnostic(status, body), Transport: "unavailable", Cause: err}
 	e.ResponseBytes = len(body)
-	if len(out) > 0 {
+	if len(resp.raw) > 0 {
 		e.ResponseSHA256 = fmt.Sprintf("%x", sha256.Sum256(body))
 	}
 	if h != nil {

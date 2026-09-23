@@ -15,7 +15,7 @@ func TestLocationCorrectsPostableAnchorOnlyWithExactCode(t *testing.T) {
 		quote string
 		want  int
 	}{{"second()", 2}, {"second", 1}} {
-		f := SourceFinding{SourceSegment: SourceSegment{Path: "./b/file.go", Line: 1, Side: SideRight, Quote: tc.quote, Text: "Inspect " + tc.quote}}
+		f := SourceFinding{Path: "./b/file.go", Line: 1, Side: SideRight, Quote: tc.quote, Text: "Inspect " + tc.quote}
 		resolveFinding(&f, diff, m)
 		if f.Resolved == nil || f.Resolved.Path != "b/file.go" || f.Resolved.Line != tc.want {
 			t.Fatalf("%q resolved to %+v", tc.quote, f.Resolved)

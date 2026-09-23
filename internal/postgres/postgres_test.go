@@ -20,7 +20,7 @@ func TestOpenWithResumeStopsWhenDeadlineHasPassed(t *testing.T) {
 	defer cancel()
 	time.Sleep(time.Millisecond)
 	started := time.Now()
-	_, err := OpenWithResume(ctx, "postgres://127.0.0.1:1/db?connect_timeout=5")
+	_, err := OpenWithResume(ctx, "postgres://127.0.0.1:1/db?connect_timeout=5", nil)
 	if err == nil {
 		t.Fatal("expired deadline connected")
 	}
@@ -35,28 +35,50 @@ func TestDatabaseErrorPreservesSQLStateWithoutServerDetail(t *testing.T) {
 	if !errors.Is(err, cause) || strings.Contains(err.Error(), "PRIVATE_") {
 		t.Fatalf("lost or unsafe cause: %v", err)
 	}
+	if Reason(err) != "unique_violation" || SQLState(err) != "23505" {
+		t.Fatalf("reason=%q sqlstate=%q", Reason(err), SQLState(err))
+	}
+	other := databaseError("record history", &pgconn.PgError{Code: "42P01"})
+	if Reason(other) != "query_failed" || SQLState(other) != "42P01" {
+		t.Fatalf("reason=%q sqlstate=%q", Reason(other), SQLState(other))
+	}
+	if Reason(errors.New("unrelated")) != "" || SQLState(errors.New("unrelated")) != "" {
+		t.Fatal("unrelated error has a database reason")
+	}
 }
 
 func TestOpenWithResumeReturnsContextErrorWhenContextAlreadyDone(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := OpenWithResume(canceledCtx, "postgres://127.0.0.1:5433/db")
+	_, err := OpenWithResume(canceledCtx, "postgres://127.0.0.1:5433/db", nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
 	}
+	assertAuthored(t, err, "database connection failed (cancelled)")
 
 	expiredCtx, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancelDeadline()
-	_, err = OpenWithResume(expiredCtx, "postgres://127.0.0.1:5433/db")
+	_, err = OpenWithResume(expiredCtx, "postgres://127.0.0.1:5433/db", nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want context.DeadlineExceeded, got %v", err)
+	}
+	assertAuthored(t, err, "database connection failed (timeout)")
+}
+
+// assertAuthored checks the error is a MAR-authored failure (the contract
+// reviewer.FailureMessage relies on) with exactly the expected message.
+func assertAuthored(t *testing.T, err error, want string) {
+	t.Helper()
+	var authored interface{ AuthoredFailure() }
+	if !errors.As(err, &authored) || err.Error() != want {
+		t.Fatalf("want authored %q, got %T %v", want, err, err)
 	}
 }
 
 func TestOpenWithResumeRejectsInvalidConfigImmediately(t *testing.T) {
 	for _, url := range []string{"", "postgres://%invalid"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		_, err := OpenWithResume(ctx, url)
+		_, err := OpenWithResume(ctx, url, nil)
 		if err == nil || ctx.Err() != nil {
 			t.Errorf("invalid configuration was not rejected before retry: %v", err)
 		}
@@ -130,7 +152,7 @@ func TestOpenWithResumeRejectsPermanentPostgresErrorsImmediately(t *testing.T) {
 	badAuthURL.User = url.UserPassword(username, "definitely-invalid-password-pr11")
 
 	started := time.Now()
-	_, err = OpenWithResume(ctx, badAuthURL.String())
+	_, err = OpenWithResume(ctx, badAuthURL.String(), nil)
 	if err == nil {
 		t.Fatal("expected auth error, got nil")
 	}
@@ -144,8 +166,8 @@ func TestOpenWithResumeRejectsPermanentPostgresErrorsImmediately(t *testing.T) {
 	if !strings.HasPrefix(authPgErr.Code, "28") {
 		t.Fatalf("expected Class 28 auth error (e.g. 28P01), got %s", authPgErr.Code)
 	}
-	if err.Error() != "database connection failed" {
-		t.Fatalf("outward error must be sanitized, got %q", err.Error())
+	if want := "database connection failed (authentication_failed, SQLSTATE " + authPgErr.Code + ") after 1 attempt"; err.Error() != want {
+		t.Fatalf("outward error must be sanitized and classified, got %q want %q", err.Error(), want)
 	}
 
 	// 2. Missing database
@@ -153,7 +175,7 @@ func TestOpenWithResumeRejectsPermanentPostgresErrorsImmediately(t *testing.T) {
 	missingDBURL.Path = "/nonexistent_db_" + uniqueRunID(t)
 
 	started = time.Now()
-	_, err = OpenWithResume(ctx, missingDBURL.String())
+	_, err = OpenWithResume(ctx, missingDBURL.String(), nil)
 	if err == nil {
 		t.Fatal("expected missing db error, got nil")
 	}
@@ -167,8 +189,8 @@ func TestOpenWithResumeRejectsPermanentPostgresErrorsImmediately(t *testing.T) {
 	if missingPgErr.Code != "3D000" {
 		t.Fatalf("expected SQLSTATE 3D000 (invalid_catalog_name / db missing), got %s", missingPgErr.Code)
 	}
-	if err.Error() != "database connection failed" {
-		t.Fatalf("outward error must be sanitized, got %q", err.Error())
+	if want := "database connection failed (database_missing, SQLSTATE 3D000) after 1 attempt"; err.Error() != want {
+		t.Fatalf("outward error must be sanitized and classified, got %q want %q", err.Error(), want)
 	}
 }
 
@@ -278,8 +300,45 @@ func TestRecordInsertsAndRejectsImmutableConflict(t *testing.T) {
 	}
 	conflict := rec
 	conflict.Run.HeadCommit = strings.Repeat("e", 40)
-	if err := db.Record(ctx, conflict); err == nil {
-		t.Fatal("immutable run conflict was accepted")
+	if err := db.Record(ctx, conflict); err == nil || Reason(err) != "run_identity_conflict" {
+		t.Fatalf("immutable run conflict err=%v reason=%q", err, Reason(err))
+	}
+}
+
+func TestRecordRejectsChangedAttemptWithReason(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
+	rec := failedRecord(uniqueRunID(t), now)
+	if err := db.Record(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	changed := rec
+	changed.Attempts = append([]AttemptRow(nil), rec.Attempts...)
+	changed.Attempts[0].Classification = "timed_out"
+	err := db.Record(ctx, changed)
+	if err == nil || Reason(err) != "attempt_identity_conflict" || err.Error() != "stage attempt codexattempt0001 already exists with a different identity" {
+		t.Fatalf("attempt conflict err=%v reason=%q", err, Reason(err))
+	}
+}
+
+func TestRecordRejectsDifferentGitHubReviewForSameRun(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
+	runID := uniqueRunID(t)
+	first := successfulRecord(runID, "codexattempt0001", "aggregatenorm000", uniqueReviewID(), now)
+	if err := db.Record(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	second := successfulRecord(runID, "codexattempt0001", "aggregatenorm000", *first.Run.GitHubReviewID+1, now)
+	err := db.Record(ctx, second)
+	if err == nil || Reason(err) != "github_identity_conflict" || err.Error() != "review run already has a different GitHub identity" {
+		t.Fatalf("different review err=%v reason=%q", err, Reason(err))
+	}
+	stored, err := db.ExistingPublication(ctx, runID)
+	if err != nil || stored == nil || stored.ReviewID != *first.Run.GitHubReviewID || stored.URL != first.Run.GitHubReviewURL {
+		t.Fatalf("stored publication changed: %+v err=%v", stored, err)
 	}
 }
 
@@ -491,8 +550,8 @@ func TestGitHubReviewIdentityIsUniquePerRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := successfulRecord(uniqueRunID(t), "codexattempt0001", "aggregatenorm000", reviewID, now)
-	if err := db.Record(ctx, other); err == nil || !strings.Contains(err.Error(), "review_runs_github_review_id_uidx") {
-		t.Fatalf("duplicate publication error=%v", err)
+	if err := db.Record(ctx, other); err == nil || !strings.Contains(err.Error(), "review_runs_github_review_id_uidx") || Reason(err) != "unique_violation" || SQLState(err) != "23505" {
+		t.Fatalf("duplicate publication error=%v reason=%q", err, Reason(err))
 	}
 }
 

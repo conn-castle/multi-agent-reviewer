@@ -3,6 +3,7 @@ package reviewer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -511,5 +512,34 @@ func TestAntigravityContinuationLaunchFailureKeepsOriginalNativeTiming(t *testin
 	}
 	if len(index.Invocations) < 1 || index.Invocations[0].Finished == nil || !index.NativeFinished.Equal(*index.Invocations[0].Finished) {
 		t.Fatalf("aggregate exit is not invocation 1: %+v", index)
+	}
+}
+
+// Antigravity failures that share native_failed and a phase carry distinct
+// reasons, and a failed continuation names its invocation.
+func TestAntigravityNativeFailuresHaveStableReasons(t *testing.T) {
+	valid := successfulRecoveryProcess().initial
+	for _, tc := range []struct {
+		name, stream, continuation, exit, reason string
+		invocation                               int
+	}{
+		{name: "nonzero exit", stream: recoveryStream(recoveryConversation, "SUCCESS", "review\n", ""), exit: "2", reason: "native_exit_nonzero", invocation: 1},
+		{name: "native error result", stream: recoveryStream(recoveryConversation, "ERROR", "", "Connection reset"), reason: "native_error_result", invocation: 1},
+		{name: "stream error event", stream: strings.Replace(recoveryStream(recoveryConversation, "SUCCESS", "review\n", ""), "\n", "\n{\"event\":\"error\"}\n", 1), reason: "native_stream_error_event", invocation: 1},
+		{name: "interrupted continuation", stream: valid, continuation: valid, reason: "native_stream_interrupted", invocation: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			process := successfulRecoveryProcess()
+			process.initial, process.exitCode = tc.stream, tc.exit
+			if tc.continuation != "" {
+				process.continuation = tc.continuation
+			}
+			adapter, req, _, _ := recoveryAdapter(t, process)
+			err := adapter.Review(context.Background(), req)
+			var failed *Error
+			if !errors.As(err, &failed) || failed.Classification != NativeFailed || failed.Reason != tc.reason || failed.Invocation != tc.invocation {
+				t.Fatalf("failure=%+v err=%v", failed, err)
+			}
+		})
 	}
 }

@@ -1,0 +1,284 @@
+package cloudstage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
+// timingLossStore loses every stage timing write and keeps every result.
+type timingLossStore struct{ *memStore }
+
+func (s timingLossStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
+	if strings.Contains(key, "/timing/") {
+		return errors.New("timing storage unavailable")
+	}
+	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
+}
+
+// A stage that committed its result stays successful when only its timing
+// evidence is lost: the outcome is flagged diagnostics_incomplete, the loss is
+// one ERROR stage_timing_storage_failed record, and no stage_failure is logged.
+func TestCommittedStagesSucceedWhenTimingStorageFails(t *testing.T) {
+	useTaskWorkRoot(t)
+	store, providers := fixtureRun(t, "codex")
+	lossy := timingLossStore{store}
+	branch := providers[0]
+	for _, tc := range []struct {
+		stage    func(context.Context, []byte, Host) (Outcome, error)
+		name     string
+		req      any
+		manifest string
+	}{
+		{Review, "review", ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: branch.Provider, ReviewerID: branch.ReviewerID, ProviderAttemptID: branch.ProviderAttemptID, Fixture: true}, manifests.ProviderAttemptPath(branch.Provider, branch.ProviderAttemptID)},
+		{Extract, "extract", extractRequest(branch), manifests.ExtractionAttemptPath(branch.ReviewerID, fixtureNorm)},
+		{Normalize, "normalize", NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}, manifests.NormalizationAttemptPath(fixtureNorm)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			raw, _ := json.Marshal(tc.req)
+			out, err := tc.stage(context.Background(), raw, Host{Store: lossy, Schemas: repoSchemas})
+			if err != nil || out.Status != StatusRecorded || !out.DiagnosticsIncomplete || out.Classification != string(reviewer.Success) {
+				t.Fatalf("outcome=%+v err=%v", out, err)
+			}
+			if _, ok := store.objects["runs/"+fixtureRunID+"/"+tc.manifest]; !ok {
+				t.Fatalf("%s manifest was not committed", tc.name)
+			}
+			if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != tc.name || record["run_id"] != fixtureRunID {
+				t.Fatalf("timing loss record=%v", record)
+			}
+			for _, record := range records() {
+				if record["msg"] == "stage_failure" {
+					t.Fatalf("committed %s logged stage_failure: %v", tc.name, record)
+				}
+			}
+		})
+	}
+}
+
+// Preparation that committed its snapshot and result stays successful when
+// only its timing evidence is lost, so the workflow does not end
+// prepare_failed over a real, committed snapshot.
+func TestCommittedPreparationSucceedsWhenTimingStorageFails(t *testing.T) {
+	usePrepareWorkRoot(t)
+	records := captureStageLogs(t)
+	store := &memStore{objects: map[string][]byte{}}
+	raw := storeAdmission(t, store.objects, nil)
+	out, err := Prepare(context.Background(), raw, Host{Store: timingLossStore{store}, Mint: mintedToken, Prepare: stubSnapshot})
+	if err != nil || out.Status != StatusRecorded || !out.DiagnosticsIncomplete || out.Classification != "success" {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if _, ok := store.objects["runs/abcdefghijklmnop/preparation.json"]; !ok {
+		t.Fatal("preparation result was not committed")
+	}
+	if record := onlyRecord(t, records(), "stage_timing_storage_failed"); record["level"] != "ERROR" || record["stage"] != "prepare" || record["run_id"] != "abcdefghijklmnop" {
+		t.Fatalf("timing loss record=%v", record)
+	}
+	for _, record := range records() {
+		if record["msg"] == "stage_failure" {
+			t.Fatalf("committed preparation logged stage_failure: %v", record)
+		}
+	}
+}
+
+// The fixture's uncommitted outcome proves the no-manifest failure path: the
+// review fails loudly and leaves no completion manifest.
+func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
+	store, providers := fixtureRun(t, "grok")
+	p := providers[0]
+	records := captureStageLogs(t)
+	out, err := runStage(t, Review, store, ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, ProductOutcome: "uncommitted", Fixture: true})
+	if err == nil || out.Status != "review_failed" || out.Classification != "artifact_transfer_failed" || out.Message != "completion manifest was not committed" {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if _, ok := store.objects["runs/"+fixtureRunID+"/"+manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)]; ok {
+		t.Fatal("uncommitted fixture wrote a completion manifest")
+	}
+	record := onlyRecord(t, records(), "stage_failure")
+	if record["message"] != "completion manifest was not committed" || record["attempt_id"] != p.ProviderAttemptID || record["reviewer_id"] != p.ReviewerID {
+		t.Fatalf("stage_failure=%v", record)
+	}
+}
+
+// extraction_completion and extraction_skipped are the per-branch extraction
+// records: INFO for a recorded or skipped branch, ERROR for a failure.
+func TestExtractionCompletionAndSkipRecords(t *testing.T) {
+	useTaskWorkRoot(t)
+	identity := func(record map[string]any, p ProviderWork) {
+		t.Helper()
+		for key, want := range map[string]any{"run_id": fixtureRunID, "provider": p.Provider, "reviewer_id": p.ReviewerID, "attempt_id": p.ProviderAttemptID, "normalization_attempt_id": fixtureNorm} {
+			if record[key] != want {
+				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+			}
+		}
+	}
+	t.Run("recorded", func(t *testing.T) {
+		store, providers := fixtureRun(t, "codex")
+		reviewBranch(t, store, providers[0], "")
+		records := captureStageLogs(t)
+		if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusRecorded {
+			t.Fatalf("outcome=%+v err=%v", out, err)
+		}
+		record := onlyRecord(t, records(), "extraction_completion")
+		identity(record, providers[0])
+		for key, want := range map[string]any{"level": "INFO", "committed": true, "status": string(manifests.ExtractionRecorded), "classification": "success", "evidence_status": "complete", "diagnostic": ""} {
+			if record[key] != want {
+				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+			}
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		store, providers := fixtureRun(t, "codex")
+		reviewBranch(t, store, providers[0], "")
+		delete(store.objects, "runs/"+fixtureRunID+"/run-manifest.json")
+		records := captureStageLogs(t)
+		if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusRecorded || out.Classification == "success" {
+			t.Fatalf("outcome=%+v err=%v", out, err)
+		}
+		record := onlyRecord(t, records(), "extraction_completion")
+		identity(record, providers[0])
+		if record["level"] != "ERROR" || record["committed"] != true || record["status"] != string(manifests.ExtractionFailed) || !strings.Contains(record["diagnostic"].(string), "run manifest could not be verified") {
+			t.Fatalf("record=%v", record)
+		}
+	})
+	t.Run("skipped", func(t *testing.T) {
+		store, providers := fixtureRun(t, "codex")
+		reviewBranch(t, store, providers[0], "native_failed")
+		records := captureStageLogs(t)
+		if out, err := runStage(t, Extract, store, extractRequest(providers[0])); err != nil || out.Status != StatusNoop {
+			t.Fatalf("outcome=%+v err=%v", out, err)
+		}
+		record := onlyRecord(t, records(), "extraction_skipped")
+		identity(record, providers[0])
+		if record["level"] != "INFO" || record["status"] != string(manifests.ExtractionSkippedNativeFailure) {
+			t.Fatalf("record=%v", record)
+		}
+		for _, r := range records() {
+			if r["msg"] == "extraction_completion" {
+				t.Fatalf("skipped branch logged a completion: %v", r)
+			}
+		}
+	})
+}
+
+// deniedReadStore answers every exact read like S3 under a denied grant,
+// logging service_failure with the caller's context as the S3 store does.
+type deniedReadStore struct{ *memStore }
+
+func (s deniedReadStore) GetExact(ctx context.Context, _, key string, _ io.Writer, _ int64) (int64, string, error) {
+	return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, stageServiceError{code: "AccessDenied", status: 403})
+}
+
+// Storage failures inside extraction and normalization name the branch they
+// belong to, so parallel branches of one run can be told apart.
+func TestStageServiceFailuresCarryBranchCorrelation(t *testing.T) {
+	useTaskWorkRoot(t)
+	store, providers := fixtureRun(t, "codex")
+	p := providers[0]
+	for _, tc := range []struct {
+		name  string
+		stage func(context.Context, []byte, Host) (Outcome, error)
+		req   any
+		want  map[string]any
+	}{
+		{"extract", Extract, extractRequest(p), map[string]any{"stage": "extract", "reviewer_id": p.ReviewerID, "attempt_id": p.ProviderAttemptID, "normalization_attempt_id": fixtureNorm}},
+		{"normalize", Normalize, NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true}, map[string]any{"stage": "normalize", "normalization_attempt_id": fixtureNorm}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			raw, _ := json.Marshal(tc.req)
+			tc.stage(context.Background(), raw, Host{Store: deniedReadStore{store}, Schemas: repoSchemas})
+			var found bool
+			for _, record := range records() {
+				if record["msg"] != "service_failure" {
+					continue
+				}
+				found = true
+				if record["run_id"] != fixtureRunID {
+					t.Fatalf("service_failure without run_id: %v", record)
+				}
+				for key, want := range tc.want {
+					if record[key] != want {
+						t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("no service_failure was logged")
+			}
+		})
+	}
+}
+
+// evidenceLossStore loses every execution evidence write and keeps every
+// other object.
+type evidenceLossStore struct{ *memStore }
+
+func (s evidenceLossStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
+	if strings.Contains(key, "/evidence/") {
+		return errors.New("evidence storage unavailable")
+	}
+	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
+}
+
+// Each stage hands its validated branch identity to execution evidence, so an
+// evidence gap names the run and branch it belongs to.
+func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
+	useTaskWorkRoot(t)
+	store, providers := fixtureRun(t, "codex")
+	branch := providers[0]
+	reviewBranch(t, store, branch, "success")
+	extracted, err := runStage(t, Extract, store, extractRequest(branch))
+	if err != nil || extracted.Status != StatusRecorded {
+		t.Fatalf("extract: %+v %v", extracted, err)
+	}
+	hostedStore, hostedRaw, hostedHost := hostedReviewRun(t, nil)
+	hostedHost.Store = evidenceLossStore{hostedStore}
+	for _, tc := range []struct {
+		name string
+		run  func() error
+		want map[string]any
+	}{
+		{name: "review", run: func() error { _, err := Review(context.Background(), hostedRaw, hostedHost); return err },
+			want: map[string]any{"run_id": "abcdefghijklmnop", "stage": "review", "reviewer_id": "codex", "attempt_id": "codexattempt0001", "provider": "codex", "operation": "review"}},
+		{name: "extract", run: func() error {
+			req := extractRequest(branch)
+			req.NormalizationAttemptID = "extractgap000001"
+			raw, _ := json.Marshal(req)
+			_, err := Extract(context.Background(), raw, Host{Store: evidenceLossStore{store}, Schemas: repoSchemas})
+			return err
+		}, want: map[string]any{"run_id": fixtureRunID, "reviewer_id": branch.ReviewerID, "attempt_id": branch.ProviderAttemptID, "normalization_attempt_id": "extractgap000001", "operation": "extract"}},
+		{name: "normalize", run: func() error {
+			raw, _ := json.Marshal(NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", NormalizationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
+			_, err := Normalize(context.Background(), raw, Host{Store: evidenceLossStore{store}, Schemas: repoSchemas})
+			return err
+		}, want: map[string]any{"run_id": fixtureRunID, "normalization_attempt_id": fixtureNorm, "operation": "group"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			_ = tc.run() // a lost evidence write may fail the stage; the record is under test
+			var gaps int
+			for _, record := range records() {
+				if record["msg"] != "execution_evidence_gap" {
+					continue
+				}
+				gaps++
+				for key, want := range tc.want {
+					if record[key] != want {
+						t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+					}
+				}
+			}
+			if gaps == 0 {
+				t.Fatalf("no execution_evidence_gap record: %v", records())
+			}
+		})
+	}
+}

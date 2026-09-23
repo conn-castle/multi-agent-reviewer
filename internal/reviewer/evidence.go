@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 // EvidenceConfig belongs to the trusted host, never the native child. Prefix
@@ -31,6 +32,20 @@ type EvidenceConfig struct {
 	ReviewIntensity                       string
 	Secrets                               []string
 	Result                                *EvidenceReference
+	// Correlation identities, MAR-validated by the stage host, that name the
+	// run and branch on evidence records. Empty identities are omitted.
+	RunID, ReviewerID, AttemptID, NormalizationAttemptID string
+}
+
+// correlation returns the set identities as slog key/value pairs.
+func (c EvidenceConfig) correlation() []any {
+	var attrs []any
+	for _, id := range [][2]string{{"run_id", c.RunID}, {"reviewer_id", c.ReviewerID}, {"attempt_id", c.AttemptID}, {"normalization_attempt_id", c.NormalizationAttemptID}} {
+		if id[1] != "" {
+			attrs = append(attrs, id[0], id[1])
+		}
+	}
+	return attrs
 }
 
 // EvidenceReference binds an immutable terminal index to its caller. Prefix
@@ -141,8 +156,11 @@ type evidenceCapture struct {
 	pendingBytes  int
 	uploads       chan evidenceUpload
 	uploadDone    chan struct{}
-	uploadCtx     context.Context
-	uploadCancel  context.CancelFunc
+	// ctx carries the caller's values without its cancellation, so records
+	// and uploads outlive the native process but keep its correlation.
+	ctx          context.Context
+	uploadCtx    context.Context
+	uploadCancel context.CancelFunc
 }
 
 type evidenceUpload struct {
@@ -153,13 +171,19 @@ type evidenceUpload struct {
 const evidenceChunkBytes = 64 << 10
 const evidenceStagingBytes = 64 << 20
 
-func startEvidence(cfg *EvidenceConfig) *evidenceCapture {
+// startEvidence begins capture for one native invocation. Its uploads and
+// records use ctx's values (see internal/logctx) plus cfg's correlation
+// identities, so their service_failure and gap records name the run and
+// branch, but not ctx's cancellation: evidence is still retained after the
+// native deadline ends the process.
+func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 	if cfg == nil {
 		return nil
 	}
 	now := time.Now()
 	c := &evidenceCapture{cfg: *cfg, started: now, stop: make(chan struct{}), done: make(chan struct{})}
-	c.uploadCtx, c.uploadCancel = context.WithCancel(context.Background())
+	c.ctx = logctx.With(context.WithoutCancel(ctx), append(cfg.correlation(), "provider", cfg.Provider)...)
+	c.uploadCtx, c.uploadCancel = context.WithCancel(c.ctx)
 	c.uploads, c.uploadDone = make(chan evidenceUpload, 1024), make(chan struct{})
 	go c.upload()
 	c.index = EvidenceIndex{Version: "execution-evidence.v1", Provider: cfg.Provider, Model: cfg.Model, Reasoning: cfg.Reasoning, Operation: cfg.Operation, Started: now.UTC(), Chunks: []EvidenceChunk{}}
@@ -741,9 +765,9 @@ func (c *evidenceCapture) addGap(g EvidenceGap) {
 	}
 	if len(c.index.Gaps) < 64 {
 		c.index.Gaps = append(c.index.Gaps, g)
-		slog.Error("execution_evidence_gap", "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "operation", c.cfg.Operation, "reason", g.Reason, "stream", g.Stream, "invocation", g.Invocation, "offset_bytes", g.Offset)
+		slog.ErrorContext(c.ctx, "execution_evidence_gap", append(c.cfg.correlation(), "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "operation", c.cfg.Operation, "reason", g.Reason, "stream", g.Stream, "invocation", g.Invocation, "offset_bytes", g.Offset)...)
 		if len(c.index.Gaps) == 64 {
-			slog.Error("execution_evidence_gap_limit", "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "limit", 64)
+			slog.ErrorContext(c.ctx, "execution_evidence_gap_limit", append(c.cfg.correlation(), "provider", c.cfg.Provider, "prefix", c.cfg.Prefix, "operation", c.cfg.Operation, "limit", 64)...)
 		}
 	}
 	if c.err == nil {
@@ -923,7 +947,7 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	c.index.Outcome = string(Classify(runErr))
 	body, _ := json.MarshalIndent(c.index, "", "  ")
 	sum := sha256.Sum256(body)
-	err := c.writeContext(context.Background(), strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body, hex.EncodeToString(sum[:]))
+	err := c.writeContext(c.ctx, strings.TrimSuffix(c.cfg.Prefix, "/")+"/index.json", body, hex.EncodeToString(sum[:]))
 	if err != nil {
 		c.gap("execution evidence index storage failed")
 	}

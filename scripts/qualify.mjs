@@ -1,7 +1,10 @@
 // Candidate qualification, independent of tags/releases. Invoked suites fail
 // on missing prerequisites. Never delete services, evidence, or developer data.
+// report.json names why a run failed in failure.reason: missing_prerequisite,
+// step_failed, spawn_error, candidate_unidentified, candidate_changed, or
+// internal_error for an unexpected script fault.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -15,9 +18,13 @@ mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
 const directory=mkdtempSync(join(root,'.agent-layer/tmp/qualification-'));
 const temporary=join(directory,'tmp');
 mkdirSync(temporary,{mode:0o700});
+class QualificationError extends Error {
+  constructor(reason,message) { super(message); this.reason=reason; }
+}
+const fail=(reason,message)=>{ throw new QualificationError(reason,message); };
 function candidateHash() {
   const files=spawnSync('git',['ls-files','-z','--cached','--others','--exclude-standard'],{cwd:root,encoding:'utf8'});
-  if(files.status!==0) throw Error('Cannot identify candidate files');
+  if(files.status!==0) fail('candidate_unidentified','Cannot identify candidate files');
   const hash=createHash('sha256');
   for(const file of [...new Set(files.stdout.split('\0').filter(Boolean))].sort()) {
     if(!/^(cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
@@ -37,51 +44,75 @@ const reportFile=join(directory,'report.json');
 const save=()=>writeFileSync(reportFile,JSON.stringify(report,null,2)+'\n',{mode:0o600});
 save();
 console.log('Qualification evidence: '+directory);
-function run(name,command,args,env={}) {
+function requireEnv(...keys) {
+  for(const key of keys) if(!process.env[key]) fail('missing_prerequisite','Missing '+key);
+}
+// Step output streams straight to its retained log, so no output size limit
+// can truncate the evidence or fail the step.
+function run(name,command,args,env={},inspect) {
   const start=Date.now();
-  const result=spawnSync(command,args,{cwd:root,env:{...process.env,TMPDIR:temporary,...env},encoding:'utf8',maxBuffer:32*1024*1024});
-  writeFileSync(join(directory,name+'.log'),(result.stdout??'')+(result.stderr??''),{mode:0o600});
-  report.steps.push({name,exit:result.status,signal:result.signal,elapsed_ms:Date.now()-start});
-  console.log(name+': '+(result.status===0?'PASS':'FAIL'));
+  const log=join(directory,name+'.log');
+  const fd=openSync(log,'w',0o600);
+  let result;
+  try { result=spawnSync(command,args,{cwd:root,env:{...process.env,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
+  finally { closeSync(fd); }
+  const step={name,exit:result.status,signal:result.signal,elapsed_ms:Date.now()-start};
+  if(result.error) step.error=result.error.code ?? result.error.name;
+  if(inspect && !result.error) inspect(step,log);
+  report.steps.push(step);
+  const skipped=step.skipped?.length ? ' ('+step.skipped.length+' skipped)' : '';
+  console.log(name+': '+(!result.error && result.status===0?'PASS':'FAIL')+skipped);
   save();
-  if(result.error || result.status!==0) throw Error(name+' failed; inspect its retained log');
+  if(result.error) fail('spawn_error',name+' could not be started ('+step.error+')');
+  if(result.status!==0) fail('step_failed',name+' failed; inspect its retained log');
+}
+// A skipped test is not a pass; record each one from go test -json events.
+function goSkips(step,log) {
+  step.skipped=[];
+  for(const line of readFileSync(log,'utf8').split('\n')) {
+    if(!line.startsWith('{')) continue;
+    let event;
+    try { event=JSON.parse(line); } catch { continue; }
+    if(event.Action==='skip' && event.Test) step.skipped.push({package:event.Package,test:event.Test});
+  }
 }
 try {
   report.candidate=candidateHash();
-  if(mode!=='local' && process.env.MAR_QUALIFICATION_SETTINGS) report.settings_sha256=createHash('sha256').update(readFileSync(process.env.MAR_QUALIFICATION_SETTINGS)).digest('hex');
+  if(mode!=='local' && process.env.MAR_QUALIFICATION_SETTINGS) {
+    let settings;
+    try { settings=readFileSync(process.env.MAR_QUALIFICATION_SETTINGS); }
+    catch(error) { fail('missing_prerequisite','MAR_QUALIFICATION_SETTINGS could not be read ('+(error.code ?? error.name)+')'); }
+    report.settings_sha256=createHash('sha256').update(settings).digest('hex');
+  }
   save();
   if(mode==='local') {
     run('services','docker',['compose','-p','mar-qualification','-f','compose.qualification.yaml','up','-d','--wait']);
-    run('go','go',['test','-race','./...','-count=1'],{
+    run('go','go',['test','-race','-json','./...','-count=1'],{
       MAR_SERVICE_QUALIFICATION:'1',MAR_QUALIFICATION_S3_ENDPOINT:'http://127.0.0.1:14566',
       MAR_QUALIFICATION_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
       MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
-    });
+    },goSkips);
     run('vet','go',['vet','./...']);
-    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs']);
+    run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs']);
   } else if(mode==='native-corpus') {
-    for(const key of ['MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH']) {
-      if(!process.env[key]) throw Error('Missing '+key);
-    }
+    requireEnv('MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH');
     run('native-corpus','go',['test','./internal/normalize','-run','^TestNativePR24Qualification$','-count=1','-v','-timeout=12m'],{MAR_NATIVE_QUALIFICATION:'1'});
   } else if(mode==='native-containers') {
-    if(!process.env.MAR_QUALIFICATION_SETTINGS) throw Error('Missing MAR_QUALIFICATION_SETTINGS');
-    if(!process.env.MAR_CLAUDE_SETUP_TOKEN_FILE) throw Error('Missing MAR_CLAUDE_SETUP_TOKEN_FILE');
+    requireEnv('MAR_QUALIFICATION_SETTINGS','MAR_CLAUDE_SETUP_TOKEN_FILE');
     run('native-containers','go',['test','./internal/demo','-run','^TestNativeContainerQualification$','-count=1','-v','-timeout=45m'],{MAR_NATIVE_CONTAINERS:'1'});
   } else {
-    for(const key of ['MAR_QUALIFICATION_REPOSITORY','MAR_QUALIFICATION_PR','MAR_QUALIFICATION_SETTINGS','MAR_CLAUDE_SETUP_TOKEN_FILE']) {
-      if(!process.env[key]) throw Error('Missing '+key);
-    }
+    requireEnv('MAR_QUALIFICATION_REPOSITORY','MAR_QUALIFICATION_PR','MAR_QUALIFICATION_SETTINGS','MAR_CLAUDE_SETUP_TOKEN_FILE');
     run('services','docker',['compose','-p','mar-qualification','-f','compose.qualification.yaml','up','-d','--wait']);
     run('native-e2e','go',['test','./internal/reviewpr','-run','^TestNativeEndToEndQualification$','-count=1','-v','-timeout=45m'],{
       MAR_NATIVE_E2E:'1',MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
     });
   }
-  if(candidateHash()!==report.candidate) throw Error('Candidate changed during qualification; this is not final-candidate evidence');
+  if(candidateHash()!==report.candidate) fail('candidate_changed','Candidate changed during qualification; this is not final-candidate evidence');
   report.status='passed';
 } catch(error) {
   report.status='failed';
+  report.failure={reason:error instanceof QualificationError ? error.reason : 'internal_error',message:error.message};
   console.error(error.message);
   process.exitCode=1;
 } finally {

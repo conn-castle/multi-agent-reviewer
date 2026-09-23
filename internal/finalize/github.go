@@ -19,6 +19,12 @@ const (
 )
 
 // Publisher looks up or creates one GitHub pull request review.
+//
+// Create returns a non-nil publication together with an error when GitHub
+// accepted the review but its returned identity is unusable or does not match
+// the publisher or head: the review exists, so the caller must report it as
+// published. Fields that could not be read are zero. A retry recovers the
+// review by its marker.
 type Publisher interface {
 	Identity(context.Context) (string, error)
 	FindMarker(ctx context.Context, owner, repo string, pull int, marker string) (*postgres.Publication, error)
@@ -72,14 +78,17 @@ func (p *GitHubPublisher) FindMarker(ctx context.Context, owner, repo string, pu
 	}
 	var found *postgres.Publication
 	for _, review := range reviews {
-		if review.UserLogin != login {
-			continue
-		}
 		if strings.EqualFold(review.State, pendingState) || review.SubmittedAt == "" {
 			continue
 		}
 		if !HasExactMarker(review.Body, marker) {
 			continue
+		}
+		// A marked submitted review from another identity may be an accepted
+		// POST whose author differs from the viewer identity. Never create
+		// another review while that ambiguity exists.
+		if review.UserLogin != login {
+			return nil, fail("github", "GitHub review marker belongs to another publisher")
 		}
 		if found != nil {
 			return nil, fail("github", "GitHub review marker matched more than one review")
@@ -196,7 +205,9 @@ func (p *GitHubPublisher) listReviews(ctx context.Context, owner, repo string, p
 	return reviews, nil
 }
 
-// Create posts one review and requires a positive returned identity.
+// Create posts one review and requires a positive returned identity. After
+// GitHub accepts the POST, every rejection returns the partial publication
+// (see Publisher) so the created review is never reported as absent.
 func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull int, review ReviewRequest) (*postgres.Publication, error) {
 	login, err := p.Identity(ctx)
 	if err != nil {
@@ -212,44 +223,53 @@ func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull i
 	}
 	created, err := p.postReview(ctx, path, payload)
 	if err != nil {
-		return nil, err
+		return created.publication(), err
 	}
 	if created.Login != "" && created.Login != login {
-		return nil, fail("github", "GitHub review was not created by the configured publisher")
+		return created.publication(), fail("github", "GitHub review was not created by the configured publisher")
 	}
 	if created.Login == "" {
 		created.Login = login
 	}
 	if created.Commit != review.CommitID {
-		return nil, fail("github", "GitHub review commit does not match the reviewed head")
+		return created.publication(), fail("github", "GitHub review commit does not match the reviewed head")
 	}
 	return created.publication(), nil
 }
 
+// postReview returns nil only when GitHub did not accept the POST (or its
+// outcome is unknown). An accepted POST whose body fails validation returns
+// the fields read so far with an invalid-response error that keeps the GitHub
+// request ID, HTTP status and response digest.
 func (p *GitHubPublisher) postReview(ctx context.Context, path string, payload []byte) (*createdReview, error) {
-	status, body, err := p.Client.Post(ctx, path, payload)
+	resp, err := p.Client.Post(ctx, path, payload)
 	if err != nil {
-		if status == 401 {
+		if resp.Status == 401 {
 			return nil, failCause("github", "GitHub authentication is required", err)
 		}
-		if status == 403 || status == 422 {
+		if resp.Status == 403 || resp.Status == 422 {
 			return nil, failCause("github", "GitHub review rejected", err)
 		}
 		return nil, failCause("github", "GitHub review creation failed", err)
 	}
-	return parseCreatedReview(body)
+	created, reason := parseCreatedReview(resp.Body)
+	if reason != "" {
+		return created, failCause("github", "GitHub accepted the review but its response could not be verified", resp.Invalid(ctx, reason))
+	}
+	return created, nil
 }
 
 type createdReview struct {
 	ID     int64
-	NodeID string
 	URL    string
 	Commit string
 	Login  string
-	State  string
 }
 
-func (c createdReview) publication() *postgres.Publication {
+func (c *createdReview) publication() *postgres.Publication {
+	if c == nil {
+		return nil
+	}
 	return &postgres.Publication{
 		ReviewID: c.ID,
 		URL:      c.URL,
@@ -258,44 +278,41 @@ func (c createdReview) publication() *postgres.Publication {
 	}
 }
 
-func parseCreatedReview(body []byte) (*createdReview, error) {
+// parseCreatedReview reads an accepted review response. It always returns the
+// fields it could read; reason is a fixed MAR message naming the first
+// validation failure, or "" when the response is usable.
+func parseCreatedReview(body []byte) (*createdReview, string) {
+	created := &createdReview{}
 	var parsed struct {
 		ID       json.Number `json:"id"`
-		NodeID   string      `json:"node_id"`
 		HTMLURL  string      `json:"html_url"`
-		State    string      `json:"state"`
 		CommitID *string     `json:"commit_id"`
 		User     *struct {
 			Login string `json:"login"`
 		} `json:"user"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fail("github", "GitHub review response was not valid JSON")
+		return created, "GitHub review response was not valid JSON"
+	}
+	if parsed.User != nil {
+		created.Login = parsed.User.Login
 	}
 	id, err := parsed.ID.Int64()
 	if err != nil || id < 1 {
-		return nil, fail("github", "GitHub review identity is invalid")
+		return created, "GitHub review identity is invalid"
 	}
+	created.ID = id
 	if !validPublicationURL(parsed.HTMLURL) {
-		return nil, fail("github", "GitHub review URL is missing")
+		return created, "GitHub review URL is missing"
 	}
+	created.URL = parsed.HTMLURL
 	commit := ""
 	if parsed.CommitID != nil {
 		commit = strings.TrimSpace(*parsed.CommitID)
 	}
 	if !validCommit(commit) {
-		return nil, fail("github", "GitHub review commit is missing")
+		return created, "GitHub review commit is missing"
 	}
-	login := ""
-	if parsed.User != nil {
-		login = parsed.User.Login
-	}
-	return &createdReview{
-		ID:     id,
-		NodeID: parsed.NodeID,
-		URL:    parsed.HTMLURL,
-		Commit: commit,
-		Login:  login,
-		State:  parsed.State,
-	}, nil
+	created.Commit = commit
+	return created, ""
 }

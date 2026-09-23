@@ -8,20 +8,23 @@ import (
 	"log/slog"
 
 	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
-	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // PutVerified is for immutable artifacts whose intended bytes are already
 // known, NOT ownership/claim writes. PutImmutable retains its conflict semantics.
 // Each attempt is conditional; recovery reads and hashes the existing object.
+// Every failure it authors names the key and keeps the cause (service metadata,
+// ErrIntegrity for different bytes) reachable through errors.Is/As.
 func PutVerified(ctx context.Context, store Store, bucket, key string, body io.ReadSeeker, size int64, sum, contentType string) error {
 	start, err := body.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return fmt.Errorf("artifact %s cannot be replayed", key)
+		return failure.New(fmt.Sprintf("artifact %s cannot be replayed", key))
 	}
-	return retry.Do(ctx, "s3_upload", func() error {
+	unreconciled := fmt.Sprintf("artifact %s upload could not be reconciled", key)
+	return retried(ctx, "s3_upload", func(ctx context.Context) error {
 		if _, err := body.Seek(start, io.SeekStart); err != nil {
-			return fmt.Errorf("artifact %s cannot be replayed", key)
+			return failure.New(fmt.Sprintf("artifact %s cannot be replayed", key))
 		}
 		err := store.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
 		if err == nil {
@@ -33,15 +36,31 @@ func PutVerified(ctx context.Context, store Store, bucket, key string, body io.R
 		if !errors.Is(err, ErrAlreadyExists) && !transientStorageFailure(err) {
 			return err
 		}
+		if !errors.Is(err, ErrAlreadyExists) {
+			// The upload's outcome is unknown. Probe before reading: under a
+			// prefix-conditioned ListBucket grant a read of an absent key is a
+			// 403, which would log an ERROR during normal recovery.
+			found, probed, probeErr := ProbeExists(ctx, store, bucket, key)
+			if probeErr != nil {
+				return failure.Wrap(unreconciled, probeErr)
+			}
+			if probed && !found {
+				return err
+			}
+		}
 		readErr := store.GetVerified(ctx, bucket, key, io.Discard, size, sum)
 		if readErr == nil {
 			slog.InfoContext(ctx, "artifact_upload_reconciled", "key", key, "size_bytes", size, "sha256", sum)
 			return nil
 		}
-		if IsNotFound(readErr) {
+		absent, probeErr := Absent(ctx, store, bucket, key, readErr)
+		if probeErr != nil {
+			return failure.Wrap(unreconciled, probeErr)
+		}
+		if absent {
 			return err
 		}
-		return fmt.Errorf("artifact %s upload could not be reconciled: %w", key, readErr)
+		return failure.Wrap(unreconciled, readErr)
 	}, transientStorageFailure)
 }
 
@@ -66,14 +85,14 @@ func ReadVerified(ctx context.Context, store Store, bucket, key string, dest int
 }, size int64, sum string) error {
 	start, err := dest.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return fmt.Errorf("artifact %s destination cannot be replayed", key)
+		return failure.New(fmt.Sprintf("artifact %s destination cannot be replayed", key))
 	}
-	return retry.Do(ctx, "s3_download", func() error {
+	return retried(ctx, "s3_download", func(ctx context.Context) error {
 		if _, err := dest.Seek(start, io.SeekStart); err != nil {
-			return fmt.Errorf("artifact %s destination cannot be replayed", key)
+			return failure.New(fmt.Sprintf("artifact %s destination cannot be replayed", key))
 		}
 		if err := dest.Truncate(start); err != nil {
-			return fmt.Errorf("artifact %s destination cannot be truncated", key)
+			return failure.New(fmt.Sprintf("artifact %s destination cannot be truncated", key))
 		}
 		return store.GetVerified(ctx, bucket, key, dest, size, sum)
 	}, func(err error) bool {

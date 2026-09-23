@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/google/go-containerregistry/pkg/name"
 )
 
@@ -27,7 +30,7 @@ type Bundle struct {
 func Embedded() (Bundle, error) {
 	raw, err := assets.ReadFile("assets/release.json")
 	if err != nil {
-		return Bundle{}, fmt.Errorf("this is a source build, not an installable release; download a packaged mar release")
+		return Bundle{}, fail("release_not_embedded", "this is a source build, not an installable release; download a packaged mar release", err)
 	}
 	return DecodeBundle(raw)
 }
@@ -35,24 +38,62 @@ func Embedded() (Bundle, error) {
 func DecodeBundle(raw []byte) (Bundle, error) {
 	var b Bundle
 	if err := json.Unmarshal(raw, &b); err != nil {
-		return b, fmt.Errorf("invalid embedded release: %w", err)
+		return b, fail("release_invalid", "embedded release is not valid JSON", err)
 	}
 	if !versionPattern.MatchString(b.Version) || len(b.Images) != len(Targets) {
-		return b, fmt.Errorf("release must have a version and exactly %d images", len(Targets))
+		return b, fail("release_invalid", fmt.Sprintf("release must have a version and exactly %d images", len(Targets)), nil)
 	}
 	for _, target := range Targets {
 		ref, err := name.NewDigest(b.Images[target], name.StrictValidation)
 		if err != nil || ref.RegistryStr() != "ghcr.io" || !regexp.MustCompile(`^sha256:[a-f0-9]{64}$`).MatchString(ref.DigestStr()) {
-			return b, fmt.Errorf("release image %s must be a digest-pinned GHCR image", target)
+			return b, fail("release_invalid", fmt.Sprintf("release image %s must be a digest-pinned GHCR image", target), nil)
 		}
 	}
 	for label, raw := range map[string]json.RawMessage{"assets": b.AssetsTemplate, "application": b.ApplicationTemplate} {
 		var t struct{ Resources map[string]json.RawMessage }
 		if json.Unmarshal(raw, &t) != nil || len(t.Resources) == 0 {
-			return b, fmt.Errorf("release has no valid %s CloudFormation template", label)
+			return b, fail("release_invalid", fmt.Sprintf("release has no valid %s CloudFormation template", label), nil)
+		}
+	}
+	// Install submits these parameter names; a template that does not declare
+	// each one would fail only after images were copied.
+	var application struct{ Parameters map[string]json.RawMessage }
+	_ = json.Unmarshal(b.ApplicationTemplate, &application)
+	for _, key := range applicationParameterKeys() {
+		if _, ok := application.Parameters[key]; !ok {
+			return b, fail("release_invalid", fmt.Sprintf("release application template does not declare the %s parameter", key), nil)
 		}
 	}
 	return b, nil
+}
+
+// digestParameter is the application-template parameter carrying target's
+// image digest. It mirrors imageParameter in infrastructure/lib/release.ts.
+func digestParameter(target string) string {
+	parts := strings.Split(target, "-")
+	for i, p := range parts {
+		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+	}
+	return strings.Join(parts, "") + "Digest"
+}
+
+// applicationParameterKeys lists every parameter Install or GitHub connect
+// submits to the application stack.
+func applicationParameterKeys() []string {
+	keys := []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"}
+	for _, target := range Targets {
+		keys = append(keys, digestParameter(target))
+	}
+	return keys
+}
+
+func imageParameters(b Bundle) []cfntypes.Parameter {
+	parameters := make([]cfntypes.Parameter, 0, len(Targets))
+	for _, target := range Targets {
+		ref, _ := name.NewDigest(b.Images[target], name.StrictValidation)
+		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(digestParameter(target)), ParameterValue: aws.String(ref.DigestStr())})
+	}
+	return parameters
 }
 
 func (b Bundle) ID() string {

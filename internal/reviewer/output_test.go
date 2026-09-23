@@ -2,6 +2,8 @@ package reviewer
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,5 +220,29 @@ func TestTomlQuotedUsesTOMLEscapes(t *testing.T) {
 	}
 	if got != `"line\u0001\"\\"` {
 		t.Fatalf("toml quoted=%q", got)
+	}
+}
+
+// Grok's remaining terminal branches reject the review through the adapter
+// boundary and publish no output.
+func TestGrokRejectsErrorEmptyReasonAndEmptyStream(t *testing.T) {
+	for _, tc := range []struct{ name, stdout, want string }{
+		{name: "empty stream", stdout: "", want: "native output is empty"},
+		{name: "whitespace stream", stdout: " \n", want: "native output is empty"},
+		{name: "error terminal", stdout: `{"type":"error","stopReason":"end_turn","text":"x"}`, want: "review envelope is an error result"},
+		{name: "empty stopReason", stdout: `{"stopReason":"","text":"x"}`, want: "review envelope is missing stopReason"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, root := testRequest(t)
+			adapter := testAdapter(t, Grok, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: &captureRunner{stdout: []byte(tc.stdout)}})
+			err := adapter.Review(context.Background(), req)
+			var failed *Error
+			if !errors.As(err, &failed) || failed.Classification != InvalidOutput || failed.Phase != "extract" || !strings.HasPrefix(failed.Message, tc.want) {
+				t.Fatalf("err=%v", err)
+			}
+			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+				t.Fatal("rejected review published output")
+			}
+		})
 	}
 }

@@ -35,7 +35,8 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			defer slog.SetDefault(prior)
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request"})
 			result, err := h.r.ReportResult(ctx, Event{ExecutionARN: executionARN, Failed: true})
-			if (err == nil) != (kind == "review failure") {
+			// Lost control history is diagnostics only; it never fails the report.
+			if (err == nil) != (kind == "review failure" || kind == "history retention failure") {
 				t.Fatalf("unexpected reporting error %v", err)
 			}
 			for _, text := range []string{"review_report_completed", "report-request", runID, "describe_execution", "review_report_artifact"} {

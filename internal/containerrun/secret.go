@@ -2,33 +2,76 @@ package containerrun
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
+
+// SecretProjection is one Antigravity secret projection. Path is empty when no
+// secret was projected; Unavailable then names why with a stable reason:
+// script_missing, python_missing, projection_failed or empty_secret.
+type SecretProjection struct {
+	Path        string
+	Cleanup     func()
+	Unavailable string
+	// exitCode is the projection script's exit code for projection_failed,
+	// or -1 when it has none.
+	exitCode int
+}
+
+// LogUnavailable records why no secret was projected as a WARN
+// antigravity_secret_not_projected, with the caller's correlation attributes
+// (run_id, attempt_id or container) so the reason can be tied to its run. It
+// does nothing when a secret was projected.
+func (p SecretProjection) LogUnavailable(correlation ...any) {
+	if p.Unavailable == "" {
+		return
+	}
+	attrs := append(append([]any{}, correlation...), "provider", reviewer.Antigravity, "reason", p.Unavailable)
+	if p.Unavailable == "projection_failed" && p.exitCode >= 0 {
+		attrs = append(attrs, "exit_code", p.exitCode)
+	}
+	slog.Warn("antigravity_secret_not_projected", attrs...)
+}
+
+// ExplainAuthFailure adds the projection reason as a secondary diagnostic when
+// a review without a projected secret ends authentication_required, so the
+// missing secret stays attributable.
+func (p SecretProjection) ExplainAuthFailure(provider string, err error) error {
+	if p.Unavailable == "" || reviewer.Classify(err) != reviewer.AuthenticationRequired {
+		return err
+	}
+	return reviewer.WithSecondary(err, reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "antigravity secret was not projected ("+p.Unavailable+")"))
+}
 
 // ProjectAntigravitySecret copies the already-authorized Linux Secret Service
 // item (service=gemini, username=antigravity) into a temporary file. The file
-// is never placed under a retained run directory. Returns an empty path when
-// the item cannot be projected.
-func ProjectAntigravitySecret(ctx context.Context, repoRoot string) (string, func(), error) {
+// is never placed under a retained run directory. When the item cannot be
+// projected the review still runs without it; the reason is returned in
+// Unavailable, and the caller logs it with LogUnavailable where the run's
+// correlation IDs are known.
+func ProjectAntigravitySecret(ctx context.Context, repoRoot string) (SecretProjection, error) {
 	script := filepath.Join(repoRoot, "docker", "antigravity-project-secret.py")
 	if _, err := os.Stat(script); err != nil {
-		return "", nil, nil
+		return secretUnavailable("script_missing", -1), nil
 	}
 	python, err := exec.LookPath("python3")
 	if err != nil {
-		return "", nil, nil
+		return secretUnavailable("python_missing", -1), nil
 	}
 	scratch, err := agentLayerTmp()
 	if err != nil {
-		return "", nil, err
+		return SecretProjection{}, err
 	}
 	dir, err := os.MkdirTemp(scratch, "mar-agy-secret-")
 	if err != nil {
-		return "", nil, err
+		return SecretProjection{}, err
 	}
 	cleanup := func() {
 		_ = os.RemoveAll(dir)
@@ -47,16 +90,25 @@ func ProjectAntigravitySecret(ctx context.Context, repoRoot string) (string, fun
 	if err := cmd.Run(); err != nil {
 		cleanup()
 		if projectErr := projectCtx.Err(); projectErr != nil {
-			return "", nil, projectErr
+			return SecretProjection{}, projectErr
 		}
-		return "", nil, nil
+		code := -1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		}
+		return secretUnavailable("projection_failed", code), nil
 	}
 	info, err := os.Stat(dest)
 	if err != nil || info.Size() == 0 {
 		cleanup()
-		return "", nil, nil
+		return secretUnavailable("empty_secret", -1), nil
 	}
-	return dest, cleanup, nil
+	return SecretProjection{Path: dest, Cleanup: cleanup}, nil
+}
+
+func secretUnavailable(reason string, exitCode int) SecretProjection {
+	return SecretProjection{Unavailable: reason, exitCode: exitCode}
 }
 
 func dbusSessionAddress() string {

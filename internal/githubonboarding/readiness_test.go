@@ -7,11 +7,16 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 func TestCurrentInstallationReadiness(t *testing.T) {
@@ -146,7 +151,7 @@ func TestCheckInstallationBoundsIncompleteRepositoryLists(t *testing.T) {
 		}))
 		defer server.Close()
 		out, err := (Client{APIURL: server.URL, HTTP: server.Client()}).CheckInstallation(context.Background(), 1, 2, private)
-		if err != nil || !out.Incomplete || out.Total != 11 || len(out.Repositories) != 10 || out.Repositories[9].ID != 10 {
+		if err != nil || !out.Incomplete || !out.Truncated || out.Total != 11 || len(out.Repositories) != 10 || out.Repositories[9].ID != 10 {
 			t.Fatalf("page cap: %+v err=%v", out, err)
 		}
 	})
@@ -163,8 +168,214 @@ func TestCheckInstallationBoundsIncompleteRepositoryLists(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 		defer cancel()
 		out, err := (Client{APIURL: server.URL, HTTP: server.Client()}).CheckInstallation(ctx, 1, 2, private)
-		if err != nil || !out.Incomplete || len(out.Repositories) != 1 || out.Repositories[0].ID != 42 {
+		if err != nil || !out.Incomplete || out.Truncated || len(out.Repositories) != 1 || out.Repositories[0].ID != 42 {
 			t.Fatalf("deadline: %+v err=%v", out, err)
 		}
 	})
+}
+
+func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testing.T) {
+	for _, test := range []struct {
+		name, reason, message, action, level string
+		params                               Parameters
+		appID                                int64
+	}{
+		{name: "setup incomplete", reason: "setup_incomplete", level: "INFO", message: "GitHub App setup is incomplete", action: "run mar github connect to finish", params: &memoryParameters{values: map[string]string{}}},
+		{name: "key missing", reason: "credentials_missing", level: "ERROR", message: "private key is missing from Parameter Store", action: "GitHub connection recovery", params: &memoryParameters{values: map[string]string{}}, appID: 1},
+		{name: "key read throttled", reason: "credentials_unreadable", level: "WARN", message: "could not be read (ThrottlingException)", action: "Retry shortly", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "ThrottlingException"}, appID: 1},
+		{name: "key read denied", reason: "credentials_unreadable", level: "ERROR", message: "could not be read (AccessDeniedException)", action: "access to the GitHub App parameters", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "AccessDeniedException"}, appID: 1},
+		{name: "key invalid", reason: "credentials_invalid", level: "ERROR", message: "private key is unusable", action: "GitHub connection recovery", params: &memoryParameters{values: map[string]string{PrivateKeyParameter: "not a key"}}, appID: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			_, err := Client{}.InstallationCheck(test.params, test.appID, 2)(context.Background())
+			if err == nil || !strings.Contains(err.Error(), test.message) || strings.Contains(err.Error(), "raw service text") {
+				t.Fatalf("readiness message: %v", err)
+			}
+			var state management.ReadinessFailure
+			if !errors.As(err, &state) || state.ReadinessReason() != test.reason || !strings.Contains(state.ReadinessAction(), test.action) {
+				t.Fatalf("readiness state: %v", err)
+			}
+			if test.reason == "credentials_unreadable" && strings.Contains(state.ReadinessAction(), "mar github connect") {
+				t.Fatal("retryable read failure told the operator to reconnect")
+			}
+			records := logRecords(t, logs, "github_readiness_failed")
+			if len(records) != 1 || records[0]["level"] != test.level || records[0]["reason"] != test.reason || records[0]["app_id"] != float64(test.appID) || records[0]["installation_id"] != float64(2) {
+				t.Fatalf("readiness record: %v", records)
+			}
+			if test.reason == "credentials_unreadable" {
+				// The SDK failure is recorded once, at the readiness level.
+				service := logRecords(t, logs, "service_failure")
+				if len(service) != 1 || service[0]["level"] != test.level || !strings.Contains(test.message, service[0]["error_code"].(string)) || records[0]["error_code"] != service[0]["error_code"] {
+					t.Fatalf("AWS failure records: readiness %v service %v", records[0], service)
+				}
+			}
+			var call management.GitHubCall
+			if errors.As(err, &call) {
+				if operation, _, _ := call.GitHubCall(); operation != "" {
+					t.Fatalf("credential failure claims GitHub call %s", operation)
+				}
+			}
+		})
+	}
+}
+
+// Every readiness state has the level of who must act and its own next step:
+// setup in progress is INFO, a choice the GitHub owner makes in GitHub is
+// WARN, and a broken state that needs the operator is ERROR.
+func TestEveryReadinessStateHasItsLevelAndAction(t *testing.T) {
+	for _, test := range []struct {
+		err    *Error
+		level  slog.Level
+		action string
+	}{
+		{&Error{Reason: "setup_incomplete"}, slog.LevelInfo, "mar github connect"},
+		{&Error{Reason: "installation_unavailable"}, slog.LevelWarn, "Unsuspend or reinstall"},
+		{&Error{Reason: "installation_scope_invalid"}, slog.LevelWarn, "Only select repositories"},
+		{&Error{Reason: "installation_permissions"}, slog.LevelWarn, "approve any pending permission request; the App must have exactly checks:write, contents:read, pull_requests:write (plus metadata:read)"},
+		{&Error{Reason: "repository_list_changed"}, slog.LevelWarn, "Reload this page"},
+		{&Error{Reason: "credentials_missing"}, slog.LevelError, "GitHub connection recovery"},
+		{&Error{Reason: "credentials_invalid"}, slog.LevelError, "GitHub connection recovery"},
+		{&Error{Reason: "credentials_unreadable"}, slog.LevelError, "access to the GitHub App parameters"},
+		{&Error{Reason: "github_rejected", Operation: "read_installation", HTTPStatus: 404}, slog.LevelError, "deleted or uninstalled"},
+		{&Error{Reason: "github_rejected", Operation: "read_installation", HTTPStatus: 403}, slog.LevelError, "GitHub did not answer correctly"},
+		{&Error{Reason: "github_unavailable", Operation: "list_repositories"}, slog.LevelWarn, "GitHub is not responding"},
+		{&Error{Reason: "github_unavailable", Operation: "list_repositories", HTTPStatus: 502}, slog.LevelWarn, "GitHub is not responding"},
+		{&Error{Reason: "github_rate_limited", Operation: "list_repositories", HTTPStatus: 429}, slog.LevelWarn, "rate-limiting this App"},
+		{&Error{Reason: "github_request_invalid", Operation: "read_installation"}, slog.LevelError, "could not prepare its GitHub request"},
+		{&Error{Reason: "github_response_invalid", Operation: "list_repositories"}, slog.LevelError, "GitHub did not answer correctly"},
+		{&Error{Reason: "token_empty"}, slog.LevelError, "GitHub did not answer correctly"},
+		{&Error{Reason: "repository_metadata_invalid"}, slog.LevelError, "GitHub did not answer correctly"},
+	} {
+		if test.err.ReadinessLevel() != test.level || !strings.Contains(test.err.ReadinessAction(), test.action) || test.err.ReadinessReason() != test.err.Reason {
+			t.Errorf("%s (HTTP %d): level %v action %q", test.err.Reason, test.err.HTTPStatus, test.err.ReadinessLevel(), test.err.ReadinessAction())
+		}
+	}
+}
+
+func TestInstallationCheckLogsGitHubCallFailure(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations/2":
+			json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()})
+		default:
+			w.Header().Set("X-GitHub-Request-Id", "BEEF:7")
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer server.Close()
+	logs := captureLogs(t)
+	p := &memoryParameters{values: map[string]string{PrivateKeyParameter: private}}
+	check := Client{HTTP: server.Client(), APIURL: server.URL}.InstallationCheck(p, 1, 2)
+	_, err = check(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "BEEF:7") {
+		t.Fatalf("token failure: %v", err)
+	}
+	// Management classifies the settings page's failure through this contract.
+	var call management.GitHubCall
+	if !errors.As(err, &call) {
+		t.Fatalf("GitHub call failure is not a management.GitHubCall: %T", err)
+	}
+	if operation, status, requestID := call.GitHubCall(); operation != "create_installation_token" || status != 403 || requestID != "BEEF:7" {
+		t.Fatalf("GitHub call identity: %s %d %s", operation, status, requestID)
+	}
+	records := logRecords(t, logs, "github_readiness_failed")
+	if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != "github_rejected" || records[0]["github_operation"] != "create_installation_token" || records[0]["http_status"] != float64(403) || records[0]["github_request_id"] != "BEEF:7" {
+		t.Fatalf("GitHub readiness record: %v", records)
+	}
+}
+
+// GitHub failing to answer (5xx, rate limits) is a wait on an external
+// service: each has its own reason, logs WARN and tells the administrator to
+// retry later, while a plain 403 stays an ERROR rejection.
+func TestInstallationCheckLogsGitHubWaitsAsWarnings(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	for _, test := range []struct {
+		name, reason, level, action string
+		status                      int
+		remaining                   string
+	}{
+		{"server error", "github_unavailable", "WARN", "not responding", http.StatusBadGateway, ""},
+		{"too many requests", "github_rate_limited", "WARN", "rate-limiting", http.StatusTooManyRequests, ""},
+		{"primary rate limit", "github_rate_limited", "WARN", "rate-limiting", http.StatusForbidden, "0"},
+		{"forbidden", "github_rejected", "ERROR", "did not answer correctly", http.StatusForbidden, "4999"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-GitHub-Request-Id", "BEEF:8")
+				if test.remaining != "" {
+					w.Header().Set("X-RateLimit-Remaining", test.remaining)
+				}
+				w.WriteHeader(test.status)
+				w.Write([]byte(`{"message":"raw GitHub text"}`))
+			}))
+			defer server.Close()
+			logs := captureLogs(t)
+			p := &memoryParameters{values: map[string]string{PrivateKeyParameter: private}}
+			_, err := Client{HTTP: server.Client(), APIURL: server.URL}.InstallationCheck(p, 1, 2)(context.Background())
+			var state management.ReadinessFailure
+			if !errors.As(err, &state) || state.ReadinessReason() != test.reason || !strings.Contains(state.ReadinessAction(), test.action) || strings.Contains(err.Error(), "raw GitHub text") {
+				t.Fatalf("readiness state: %v", err)
+			}
+			records := logRecords(t, logs, "github_readiness_failed")
+			if len(records) != 1 || records[0]["level"] != test.level || records[0]["reason"] != test.reason || records[0]["http_status"] != float64(test.status) || records[0]["github_operation"] != "read_installation" || records[0]["github_request_id"] != "BEEF:8" {
+				t.Fatalf("readiness record: %v", records)
+			}
+			if strings.Contains(logs.String(), "raw GitHub text") {
+				t.Fatal("GitHub response text was logged")
+			}
+		})
+	}
+}
+
+func TestInstallationCheckLogsOwnerChoicesAsWarnings(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	for _, test := range []struct {
+		name, reason string
+		installation map[string]any
+	}{
+		{"suspended", "installation_unavailable", map[string]any{"suspended_at": "2026-09-08T00:00:00Z"}},
+		{"unapproved permission", "installation_permissions", map[string]any{"permissions": map[string]string{"metadata": "read"}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()}
+			for k, v := range test.installation {
+				body[k] = v
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/app/installations/2" {
+					t.Errorf("unexpected endpoint %s", r.URL.Path)
+				}
+				json.NewEncoder(w).Encode(body)
+			}))
+			defer server.Close()
+			logs := captureLogs(t)
+			p := &memoryParameters{values: map[string]string{PrivateKeyParameter: private}}
+			status, err := (Client{HTTP: server.Client(), APIURL: server.URL}).InstallationCheck(p, 1, 2)(context.Background())
+			if err == nil {
+				t.Fatal("unusable installation accepted")
+			}
+			// The owner fixes these in the installation's GitHub settings.
+			if status.SettingsURL != "https://github.com/organizations/acme/settings/installations/2" {
+				t.Fatalf("settings link: %q", status.SettingsURL)
+			}
+			records := logRecords(t, logs, "github_readiness_failed")
+			if len(records) != 1 || records[0]["level"] != "WARN" || records[0]["reason"] != test.reason {
+				t.Fatalf("readiness record: %v", records)
+			}
+		})
+	}
 }

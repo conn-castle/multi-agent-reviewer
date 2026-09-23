@@ -13,6 +13,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/aws/smithy-go"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 func TestConnectedReceiptSurvivesCleanupAndRejectsWrongBinding(t *testing.T) {
@@ -176,12 +180,79 @@ func TestWaitResponseFailsWhenDeleteFails(t *testing.T) {
 	if err == nil || got != "" {
 		t.Fatalf("delete failure returned response %q err=%v", got, err)
 	}
-	if !strings.Contains(err.Error(), "deleted") || !strings.Contains(err.Error(), "access denied") {
+	if err.Error() != "authentication handoff could not be deleted" {
 		t.Fatalf("err=%v", err)
 	}
 	if strings.Contains(err.Error(), "secret-code") {
 		t.Fatalf("leaked response: %v", err)
 	}
+}
+
+// SSM failures keep only MAR text in Error(); the allowlisted service metadata
+// stays reachable so callers can log a distinct error code and request ID.
+func TestSSMFailuresExposeServiceMetadataNotSDKText(t *testing.T) {
+	const sdkText = "User arn:aws:iam::123456789012:user/private is not authorized"
+	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: sdkText}
+	client := &failingSSM{err: denied}
+	h := testHandoff(t, client)
+	h.binding.ResultParameter = "/multi-agent-reviewer/auth-handoff/x/result"
+	ctx := context.Background()
+	for _, test := range []struct {
+		name, want, operation string
+		call                  func() error
+	}{
+		{"publish", "authentication checkpoint could not be published", "PutParameter", func() error {
+			return h.Publish(ctx, Checkpoint{URL: "https://auth.openai.com/codex/device", Code: "ABCD-1234", ResponseShape: "browser-device-approval"})
+		}},
+		{"response", "authentication response could not be stored", "PutParameter", func() error { return h.PutResponse(ctx, "private-code") }},
+		{"connected", "saved connection could not be confirmed", "PutParameter", func() error { return h.PublishConnected(ctx) }},
+		{"read", "authentication handoff could not be read", "GetParameter", func() error { _, _, err := h.PeekCheckpoint(ctx); return err }},
+		{"delete", "authentication handoff could not be deleted", "DeleteParameter", func() error { return h.Cleanup(ctx) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.call()
+			if err == nil || err.Error() != test.want || failure.Message(err) != test.want {
+				t.Fatalf("err=%v", err)
+			}
+			if strings.Contains(err.Error(), "not authorized") || strings.Contains(err.Error(), h.binding.CheckpointParameter) {
+				t.Fatalf("SDK text or parameter path leaked: %v", err)
+			}
+			detail, ok := artifacts.ServiceDetails(err)
+			if !ok || detail.Service != "SSM" || detail.Operation != test.operation || detail.Code != "AccessDeniedException" {
+				t.Fatalf("service metadata=%+v ok=%v", detail, ok)
+			}
+			if !errors.Is(err, denied) {
+				t.Fatal("SDK cause is not reachable")
+			}
+		})
+	}
+}
+
+func TestCancelledHandoffReadIsNotAnSSMFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h := testHandoff(t, &failingSSM{err: context.Canceled})
+	_, err := h.WaitResponse(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
+	}
+	if _, ok := artifacts.ServiceDetails(err); ok {
+		t.Fatal("cancellation was reported as an SSM service failure")
+	}
+}
+
+type failingSSM struct{ err error }
+
+func (f *failingSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	return nil, f.err
+}
+
+func (f *failingSSM) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	return nil, f.err
+}
+
+func (f *failingSSM) DeleteParameter(context.Context, *ssm.DeleteParameterInput, ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+	return nil, f.err
 }
 
 func TestPutResponseRejectsOversizedEnvelope(t *testing.T) {

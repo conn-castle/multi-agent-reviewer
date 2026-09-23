@@ -1,5 +1,12 @@
 package finalize
 
+import (
+	"errors"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+)
+
 // Error is a secret-safe finalizer/infrastructure failure.
 type Error struct {
 	Cause   error
@@ -24,10 +31,27 @@ func (e *Error) Error() string {
 		message = "finalizer failed"
 	}
 	text := "finalizer " + phase + ": " + message
-	if e.Cause != nil {
-		return text + ": " + e.Cause.Error()
+	if cause := authoredCause(e.Cause); cause != "" {
+		return text + ": " + cause
 	}
 	return text
+}
+
+// authoredCause renders only MAR-authored or allowlisted S3 service cause
+// text; any other cause (driver, subprocess or SDK text) stays reachable
+// through errors.Is/As but never reaches the message.
+func authoredCause(err error) string {
+	if err == nil {
+		return ""
+	}
+	var authored reviewer.AuthoredFailure
+	if errors.As(err, &authored) {
+		return reviewer.FailureMessage(err)
+	}
+	if message, ok := artifacts.ServiceMessage(err); ok {
+		return message
+	}
+	return ""
 }
 
 func fail(phase, message string) error {

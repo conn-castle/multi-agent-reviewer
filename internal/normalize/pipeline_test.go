@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 const hunkDiff = "diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+widget\n"
@@ -51,188 +53,435 @@ func testSchemas(t *testing.T) OperationSchemas {
 	return s
 }
 
-type findingTestNormalizer struct {
-	mu                sync.Mutex
-	calls             []Operation
-	active, maxActive int
+// coreEntry is one agreed `reviewer findings add` stdin object.
+type coreEntry struct {
+	Kind    string `json:"kind"`
+	Start   int    `json:"start_index"`
+	End     int    `json:"end_index"`
+	Body    string `json:"body"`
+	Comment string `json:"comment,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Quote   string `json:"quote,omitempty"`
 }
 
-func (n *findingTestNormalizer) Normalize(_ context.Context, req Request) error {
+// coreFinding selects one unique passage of a test source by byte offsets.
+func coreFinding(source, passage, comment string) coreEntry {
+	start := strings.Index(source, passage)
+	if start < 0 || strings.Count(source, passage) != 1 {
+		panic("test passage must occur exactly once: " + passage)
+	}
+	return coreEntry{Kind: "finding", Start: start, End: start + len(passage), Body: passage, Comment: comment}
+}
+
+func coreContext(source, passage, reason string) coreEntry {
+	e := coreFinding(source, passage, "")
+	e.Kind, e.Reason = "context", reason
+	return e
+}
+
+func coreToolEnv(source, state string) func(string) string {
+	return func(key string) string {
+		switch key {
+		case "MAR_FINDINGS_SOURCE":
+			return source
+		case "MAR_FINDINGS_STATE":
+			return state
+		}
+		return ""
+	}
+}
+
+// coreAgent stands in for the agent session: extraction drives the real
+// finding CLI; grouping returns a scripted model document.
+type coreAgent struct {
+	mu         sync.Mutex
+	calls      []Operation
+	entries    func(source string) []coreEntry
+	group      func(findings []SourceFinding) any
+	groupInput []byte
+}
+
+func (n *coreAgent) Normalize(_ context.Context, req Request) error {
 	n.mu.Lock()
 	n.calls = append(n.calls, req.Operation)
-	n.active++
-	if n.active > n.maxActive {
-		n.maxActive = n.active
-	}
 	n.mu.Unlock()
-	defer func() { n.mu.Lock(); n.active--; n.mu.Unlock() }()
 	input, err := os.ReadFile(req.InputPath)
 	if err != nil {
 		return err
 	}
-	var body []byte
 	if req.Operation == OpExtract {
-		time.Sleep(20 * time.Millisecond)
-		for _, line := range bytes.SplitAfter(input, []byte{'\n'}) {
-			text := string(line)
-			if text == "" {
-				continue
-			}
-			args := []string{"add"}
-			if strings.Contains(text, "widget") {
-				args = append(args, "--path", "README", "--line", "99", "--quote", "widget")
-			}
-			var out strings.Builder
-			if RunFindingTool(args, strings.NewReader(text), &out, &out, toolEnv(req.InputPath, req.OutputPath)) != 0 {
-				return &testToolError{out.String()}
+		env := coreToolEnv(req.InputPath, req.OutputPath)
+		for _, e := range n.entries(string(input)) {
+			payload, _ := json.Marshal(e)
+			var out bytes.Buffer
+			if RunFindingTool([]string{"add"}, bytes.NewReader(payload), &out, &out, env) != 0 {
+				return errors.New("add rejected: " + out.String())
 			}
 		}
-		var out strings.Builder
-		if RunFindingTool([]string{"finish"}, strings.NewReader(""), &out, &out, toolEnv(req.InputPath, req.OutputPath)) != 0 {
-			return &testToolError{out.String()}
+		var out bytes.Buffer
+		if RunFindingTool([]string{"finish"}, strings.NewReader(""), &out, &out, env) != 0 {
+			return errors.New("finish rejected: " + out.String())
 		}
 		return nil
-	} else {
-		var p struct {
-			Findings []SourceFinding `json:"findings"`
-		}
-		if err := json.Unmarshal(input, &p); err != nil {
-			return err
-		}
-		g := Grouping{Event: EventApprove, OverallMarkdown: "Minor suggestions; no blocking changes.", Groups: []FindingGroup{}}
-		for _, f := range p.Findings {
-			g.Groups = append(g.Groups, FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct concern."})
-		}
-		body, _ = json.Marshal(g)
+	}
+	n.groupInput = input
+	var p struct {
+		Findings []SourceFinding `json:"findings"`
+	}
+	if err := json.Unmarshal(input, &p); err != nil {
+		return err
+	}
+	body, err := json.Marshal(n.group(p.Findings))
+	if err != nil {
+		return err
 	}
 	return os.WriteFile(req.OutputPath, body, 0600)
 }
 
-func TestPipelinePreservesEveryOriginalFindingAndAttributesGeneralComments(t *testing.T) {
-	sources := []ProviderSource{{Provider: "claude", Model: "opus", Classification: "success", Body: []byte("Check widget before rendering.\nIndependent general concern.\n")}, {Provider: "grok", Model: "grok-4.6", Classification: "success", Body: []byte("Orphaned repository overrides survive cleanup.\n")}}
-	input, err := ComposeModelInput(sources, []byte(hunkDiff))
+func (n *coreAgent) count(op Operation) int {
+	c := 0
+	for _, call := range n.calls {
+		if call == op {
+			c++
+		}
+	}
+	return c
+}
+
+func singletonGroups(findings []SourceFinding) any {
+	g := Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}
+	for _, f := range findings {
+		g.Groups = append(g.Groups, FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct concern."})
+	}
+	return g
+}
+
+func coreWork(t *testing.T) PipelineWork {
+	return PipelineWork{Model: "configured", Reasoning: "high", Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)}
+}
+
+// extractAll runs one independent extraction per available source.
+func extractAll(t *testing.T, n Normalizer, sources []ProviderSource) []SourceFinding {
+	t.Helper()
+	var all []SourceFinding
+	for _, s := range sources {
+		if len(s.Body) == 0 {
+			continue
+		}
+		result, err := RunExtraction(context.Background(), n, coreWork(t), s)
+		if err != nil {
+			t.Fatalf("extract %s: %v", s.ReviewerKey(), err)
+		}
+		all = append(all, result.Findings...)
+	}
+	return all
+}
+
+func TestExtractionSplitsCompoundPassageIntoOverlappingNormalizedFindings(t *testing.T) {
+	source := "Intro: reviewed the change.\nThe cache ignores `a & b` keys and never expires entries.\nLooks good otherwise.\n"
+	compound := "The cache ignores `a & b` keys and never expires entries.\n"
+	n := &coreAgent{entries: func(src string) []coreEntry {
+		return []coreEntry{
+			coreContext(src, "Intro: reviewed the change.\n", "Introduction without a concern."),
+			coreFinding(src, compound, "### Cache key ignores `a & b`\n\nKeys containing `a & b` are ignored."),
+			coreFinding(src, compound, "### Cache never expires\n\nEntries are never expired."),
+			coreContext(src, "Looks good otherwise.\n", "Positive check."),
+		}
+	}}
+	s := ProviderSource{Provider: "claude", ReviewerID: "opus-low", Model: "opus", Attempt: "a1", Classification: "success", Body: []byte(source)}
+	result, err := RunExtraction(context.Background(), n, coreWork(t), s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &findingTestNormalizer{}
-	result, err := RunPipeline(context.Background(), n, PipelineWork{Model: "configured", Reasoning: "high", ModelInput: input, Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)})
-	if err != nil {
-		t.Fatal(err)
+	if len(result.Findings) != 2 || result.Findings[0].ID == result.Findings[1].ID {
+		t.Fatalf("same-range distinct concerns collapsed: %+v", result.Findings)
 	}
-	if len(result.Findings) != 3 || len(result.Groups) != 3 {
-		t.Fatalf("lost findings: %+v", result.Findings)
-	}
-	if result.Final.Review.Event != EventComment {
-		t.Fatal("normalized review must remain advisory regardless of model verdict")
-	}
-	if len(result.Final.Review.InlineComments) != 1 || result.Final.Review.InlineComments[0].Line != 1 {
-		t.Fatal("verified quote did not correct anchor")
-	}
-	if !strings.Contains(result.Final.Review.InlineComments[0].Body, "Check widget before rendering.\n") {
-		t.Fatal("rewrote source body")
-	}
-	for _, text := range []string{"Orphaned repository overrides survive cleanup.\n", "Independent general concern.\n", "Grok · grok-4.6 (primary)", "Claude · opus (primary)"} {
-		if !strings.Contains(result.Final.Review.OverallMarkdown, text) {
-			t.Fatalf("lost general finding or attribution %q", text)
+	comments := map[string]bool{}
+	for _, f := range result.Findings {
+		if f.Text != compound || f.Text != source[f.Start:f.End] || f.SourceSHA256 != sha256Hex([]byte(source)) {
+			t.Fatalf("original text not materialized from source bytes: %+v", f)
 		}
-	}
-	if len(n.calls) != 3 || n.calls[2] != OpGroup || n.maxActive != 2 {
-		t.Fatalf("unexpected call topology: %v concurrent=%d", n.calls, n.maxActive)
-	}
-	for _, call := range result.Log {
-		if call.Started.IsZero() || call.Completed.Before(call.Started) || call.ElapsedMS < 0 || call.Input == "" || call.Instruction == "" {
-			t.Fatal("missing call timing or input evidence")
+		if f.ReviewerID != "opus-low" || f.Attempt != "a1" || f.ReviewerDisplay != s.DisplayName() || !strings.HasPrefix(f.ID, "opus-low") {
+			t.Fatalf("host attribution lost: %+v", f)
 		}
-		if call.Operation == string(OpExtract) && call.QueueMS == nil {
-			t.Fatal("lost extract queue measurement")
-		}
-		if call.Operation != string(OpExtract) && call.QueueMS != nil {
-			t.Fatal("unmeasured queue time")
+		comments[f.Comment] = true
+	}
+	if !comments["### Cache never expires\n\nEntries are never expired."] || len(comments) != 2 {
+		t.Fatal("normalized comments not retained separately from original text")
+	}
+	var doc struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(result.Extraction, &doc) != nil || doc.Version != ExtractionSchemaVersion {
+		t.Fatalf("extraction document missing or unversioned: %s", result.Extraction)
+	}
+	if n.count(OpExtract) != 1 || n.count(OpGroup) != 0 || len(result.Log) != 1 {
+		t.Fatalf("extraction must be one session and never group: %v", n.calls)
+	}
+	call := result.Log[0]
+	if call.ReviewerID != "opus-low" || call.Attempt != "a1" || call.Input != source || call.InstructionVersion != "source-extraction.v5" || call.SchemaVersion != ExtractionSchemaVersion {
+		t.Fatalf("call evidence not linked to source: %+v", call)
+	}
+	if call.FindingHelpSHA256 != sha256Hex([]byte(findingToolHelp)) || call.InstructionVersion == call.SchemaVersion {
+		t.Fatal("help hash or independent instruction version missing")
+	}
+	if !bytes.Contains(result.LogBytes, []byte(`"findings_help_sha256"`)) {
+		t.Fatal("retained call log lacks help hash")
+	}
+}
+
+func TestExtractionOfNoFindingProseSucceedsButEmptyReviewIsInvalid(t *testing.T) {
+	prose := "I reviewed the diff and found no problems.\n"
+	n := &coreAgent{entries: func(src string) []coreEntry {
+		return []coreEntry{coreContext(src, prose, "No concern reported.")}
+	}}
+	result, err := RunExtraction(context.Background(), n, coreWork(t), ProviderSource{Provider: "grok", Model: "grok-4", Classification: "success", Body: []byte(prose)})
+	if err != nil || len(result.Findings) != 0 || len(result.Extraction) == 0 {
+		t.Fatalf("no-finding review must extract successfully with a document: %v", err)
+	}
+	for _, body := range [][]byte{nil, {}} {
+		n := &coreAgent{}
+		result, err := RunExtraction(context.Background(), n, coreWork(t), ProviderSource{Provider: "grok", Model: "grok-4", Classification: "success", Body: body})
+		if reviewer.Classify(err) != reviewer.InvalidRequest || len(n.calls) != 0 || result.Extraction != nil {
+			t.Fatalf("missing review treated as extractable: %v calls=%v", err, n.calls)
 		}
 	}
 }
 
-func TestCallLogEmitsMeasuredZeroQueueTime(t *testing.T) {
-	zero := int64(0)
-	raw, err := encodeCallLog([]CallRecord{{CallID: "extract-0-call-01", QueueMS: &zero, Started: time.Unix(0, 0).UTC(), Completed: time.Unix(0, 0).UTC()}})
-	if err != nil {
-		t.Fatal(err)
+func TestExtractionFailureRetainsEvidenceAndNoDocument(t *testing.T) {
+	unfinished := coreRunner(func(req Request) error {
+		return os.WriteFile(req.OutputPath, []byte(`{"segments":[{"text":"Exact native text.","kind":"finding"}]}`), 0600)
+	})
+	result, err := RunExtraction(context.Background(), unfinished, coreWork(t), ProviderSource{Provider: "grok", Model: "grok-4", Attempt: "g1", Classification: "success", Body: []byte("Exact native text.")})
+	if reviewer.Classify(err) != reviewer.InvalidOutput || result.Extraction != nil || result.Findings != nil {
+		t.Fatalf("accepted invalid extraction: %v", err)
 	}
-	if !strings.Contains(string(raw), `"queue_ms": 0`) {
-		t.Fatalf("omitted measured zero: %s", raw)
+	if len(result.Log) != 1 || result.Log[0].Classification != string(reviewer.InvalidOutput) || result.Log[0].ValidationFailure == "" || result.Log[0].Attempt != "g1" {
+		t.Fatalf("failure not recorded in call evidence: %+v", result.Log)
 	}
-	raw, err = encodeCallLog([]CallRecord{{CallID: "group-call-01", Started: time.Unix(0, 0).UTC(), Completed: time.Unix(0, 0).UTC()}})
-	if err != nil {
-		t.Fatal(err)
+	if result.Inspected == nil || result.Inspected.SHA256 == "" || !bytes.Contains(result.LogBytes, []byte("Exact native text.")) {
+		t.Fatal("rejected output or source input not retained")
 	}
-	if strings.Contains(string(raw), "queue_ms") {
-		t.Fatalf("emitted unmeasured queue: %s", raw)
+
+	secret := coreRunner(func(Request) error { t.Fatal("credential-bearing source sent to model"); return nil })
+	_, err = RunExtraction(context.Background(), secret, coreWork(t), ProviderSource{Provider: "grok", Model: "grok-4", Classification: "success", Body: []byte("token github_pat_" + strings.Repeat("a", 40))})
+	if reviewer.Classify(err) != reviewer.CredentialDetected {
+		t.Fatalf("credential source not withheld: %v", err)
 	}
 }
 
-func TestPipelineKeepsSourcePunctuationReadableAndVerbatim(t *testing.T) {
-	source := "Check `a & b` and `<tag>`; preserve literal `\\u0026` and quoted \"text\".\n"
-	input, err := ComposeModelInput([]ProviderSource{{Provider: "claude", Model: "opus", Classification: "success", Body: []byte(source)}}, []byte(hunkDiff))
+type coreRunner func(Request) error
+
+func (f coreRunner) Normalize(_ context.Context, req Request) error { return f(req) }
+
+func TestGroupingWithoutFindingsSkipsModelAndSummarizesAvailability(t *testing.T) {
+	sources := []ProviderSource{
+		{Provider: "claude", Model: "opus", Classification: "success", Body: []byte("No issues.\n")},
+		{Provider: "codex", Model: "gpt-5", Classification: "success", Body: []byte("Nothing to report.\n")},
+		{Provider: "grok", Model: "grok-4", Classification: "timeout"},
+	}
+	n := &coreAgent{}
+	result, err := RunGrouping(context.Background(), n, coreWork(t), sources, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := RunPipeline(context.Background(), &findingTestNormalizer{}, PipelineWork{Model: "configured", Reasoning: "high", ModelInput: input, Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)})
-	if err != nil {
-		t.Fatal(err)
+	if len(n.calls) != 0 || len(result.Log) != 0 || string(result.LogBytes) != "[]\n" {
+		t.Fatalf("zero findings called the model: %v", n.calls)
 	}
-	for _, call := range result.Log {
-		if !strings.Contains(call.Input, "a & b") || !strings.Contains(call.Input, "<tag>") {
-			t.Fatal("model input unnecessarily escaped source punctuation")
+	want := "2 of 3 reviewers completed. No findings were reported.\n\nGrok · grok-4 unavailable (timeout)."
+	if result.Final == nil || result.Final.Review.OverallMarkdown != want || result.Final.Review.Event != EventComment || len(result.Final.Review.InlineComments) != 0 {
+		t.Fatalf("summary = %+v", result.Final)
+	}
+	all := []ProviderSource{{Provider: "claude", Model: "opus", Classification: "success", Body: []byte("No issues.\n")}}
+	result, err = RunGrouping(context.Background(), n, coreWork(t), all, nil)
+	if err != nil || result.Final.Review.OverallMarkdown != "1 of 1 reviewer completed. No findings were reported." {
+		t.Fatalf("all-success zero summary: %v %+v", err, result.Final)
+	}
+}
+
+func TestSingletonStillReceivesAdvisoryFidelityCheck(t *testing.T) {
+	var logs bytes.Buffer
+	prior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(prior)
+	source := "Rarely, a retry could double-charge the customer.\n"
+	overstated := "### Retries always double-charge\n\nEvery retry charges twice."
+	n := &coreAgent{
+		entries: func(src string) []coreEntry { return []coreEntry{coreFinding(src, source, overstated)} },
+		group: func(f []SourceFinding) any {
+			g := singletonGroups(f).(Grouping)
+			g.Warnings = []FidelityWarning{{FindingID: f[0].ID, Reason: "Comment drops the 'rarely' qualifier."}}
+			return g
+		},
+	}
+	sources := []ProviderSource{{Provider: "codex", Model: "gpt-5", Attempt: "c1", Classification: "success", Body: []byte(source)}}
+	findings := extractAll(t, n, sources)
+	result, err := RunGrouping(context.Background(), n, coreWork(t), sources, findings)
+	if err != nil {
+		t.Fatalf("warning blocked publication: %v", err)
+	}
+	if n.count(OpGroup) != 1 || len(result.Warnings) != 1 || result.Warnings[0].FindingID != findings[0].ID {
+		t.Fatalf("singleton skipped the fidelity check: calls=%v warnings=%+v", n.calls, result.Warnings)
+	}
+	var input struct {
+		Findings []SourceFinding `json:"findings"`
+	}
+	if json.Unmarshal(n.groupInput, &input) != nil || input.Findings[0].Text != source || input.Findings[0].Comment != overstated {
+		t.Fatal("grouping did not receive both original and normalized text")
+	}
+	if !strings.Contains(result.Final.Review.OverallMarkdown, "\n\n"+overstated+"\n\n") || result.Final.Review.Event != EventComment {
+		t.Fatal("flagged comment was not published unchanged")
+	}
+	if !strings.Contains(logs.String(), `"normalization_fidelity_warning"`) || !strings.Contains(logs.String(), findings[0].ID) {
+		t.Fatalf("warning not observable: %s", logs.String())
+	}
+	for _, prose := range []string{"qualifier", "double-charge", "twice"} {
+		if strings.Contains(logs.String(), prose) {
+			t.Fatalf("operational log leaked protected prose %q", prose)
 		}
 	}
-	if len(result.Findings) != 1 || result.Findings[0].Text != source || !strings.Contains(result.Final.Review.OverallMarkdown, source) {
-		t.Fatal("source punctuation or literal escapes were rewritten")
-	}
 }
 
-func TestSourceExtractionRejectsRewriteOmissionAndUncertainty(t *testing.T) {
-	source := ProviderSource{Provider: "grok", Body: []byte("First defect.\nSecond defect.")}
-	for _, segments := range [][]SourceSegment{
-		{{Text: "First defect.\n", Kind: "finding"}},
-		{{Text: "First issue.\nSecond defect.", Kind: "finding"}},
-		{{Text: string(source.Body), Kind: "uncertain", Reason: "cannot segment"}},
-		{{Text: string(source.Body), Kind: "context"}},
-	} {
-		if _, err := sourceFindings(source, segments); err == nil {
-			t.Fatal("accepted lossy extraction")
+func TestGroupingPublishesSelectedCommentWithItsOwnLocation(t *testing.T) {
+	grokSource := "The widget label is stale.\nUnrelated: add a timeout to fetch.\n"
+	claudeSource := "README shows a stale widget label.\n"
+	n := &coreAgent{entries: func(src string) []coreEntry {
+		if strings.HasPrefix(src, "The widget") {
+			return []coreEntry{
+				coreFinding(src, "The widget label is stale.\n", "### Stale label\n\nThe label is stale."),
+				coreFinding(src, "Unrelated: add a timeout to fetch.\n", "### Missing timeout\n\nAdd a fetch timeout."),
+			}
 		}
+		e := coreFinding(src, claudeSource, "### Stale README widget label\n\nUpdate the README label.")
+		e.Path, e.Line, e.Quote = "README", 99, "widget"
+		return []coreEntry{e}
+	}}
+	sources := []ProviderSource{
+		{Provider: "grok", Model: "grok-4", Classification: "success", Body: []byte(grokSource)},
+		{Provider: "claude", Model: "opus", Classification: "success", Body: []byte(claudeSource)},
+	}
+	findings := extractAll(t, n, sources)
+	byText := map[string]string{}
+	for _, f := range findings {
+		byText[f.Text] = f.ID
+	}
+	stale, timeout, located := byText["The widget label is stale.\n"], byText["Unrelated: add a timeout to fetch.\n"], byText[claudeSource]
+	n.group = func([]SourceFinding) any {
+		return Grouping{Groups: []FindingGroup{
+			{Members: []string{stale, located}, Representative: located, Rationale: "Same stale label; Claude names the file."},
+			{Members: []string{timeout}, Representative: timeout, Rationale: "Distinct."},
+		}, Warnings: []FidelityWarning{}}
+	}
+	result, err := RunGrouping(context.Background(), n, coreWork(t), sources, findings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := result.Final.Review
+	if len(r.InlineComments) != 1 || r.InlineComments[0].Path != "README" || r.InlineComments[0].Line != 1 {
+		t.Fatalf("representative location not published with its comment: %+v", r.InlineComments)
+	}
+	inline := r.InlineComments[0].Body
+	if !strings.Contains(inline, "Update the README label.") || !strings.Contains(inline, "Claude · opus (primary)") || !strings.Contains(inline, "Also found by Grok · grok-4") || !strings.Contains(inline, "MAR location correction") {
+		t.Fatalf("selected comment, attribution or correction note missing: %s", inline)
+	}
+	if strings.Contains(r.OverallMarkdown+inline, "The label is stale.") || strings.Contains(r.OverallMarkdown+inline, claudeSource) {
+		t.Fatal("published an unselected comment or original prose")
+	}
+	if !strings.HasPrefix(r.OverallMarkdown, "2 of 2 reviewers completed. 3 findings consolidated into 2 comments (1 inline, 1 general).\n\n") || !strings.Contains(r.OverallMarkdown, "Add a fetch timeout.") {
+		t.Fatalf("deterministic summary or general comment wrong: %s", r.OverallMarkdown)
 	}
 }
 
-func TestGroupingCannotInventDropRepeatOrRewrite(t *testing.T) {
+func TestGroupingRejectsRewritesAndIncompleteSelections(t *testing.T) {
 	f := []SourceFinding{{ID: "one"}, {ID: "two"}}
-	for _, g := range []Grouping{
-		{Groups: []FindingGroup{{Members: []string{"one"}, Representative: "one", Rationale: "unique"}}},
-		{Groups: []FindingGroup{{Members: []string{"one", "two", "two"}, Representative: "one", Rationale: "duplicate"}}},
-		{Groups: []FindingGroup{{Members: []string{"one", "two", "invented"}, Representative: "one", Rationale: "duplicate"}}},
-		{Groups: []FindingGroup{{Members: []string{"one", "two"}, Representative: "invented", Rationale: "duplicate"}}},
+	for _, raw := range []string{
+		`{"groups":[{"members":["one"],"representative":"one","rationale":"unique"}],"warnings":[]}`,
+		`{"groups":[{"members":["one","two","two"],"representative":"one","rationale":"dup"}],"warnings":[]}`,
+		`{"groups":[{"members":["one","two","invented"],"representative":"one","rationale":"dup"}],"warnings":[]}`,
+		`{"groups":[{"members":["one","two"],"representative":"invented","rationale":"dup"}],"warnings":[]}`,
+		`{"groups":[{"members":["one","two"],"representative":"one","rationale":" "}],"warnings":[]}`,
+		`{"groups":[{"members":["one","two"],"representative":"one","rationale":"dup"}],"warnings":[{"finding_id":"invented","reason":"x"}]}`,
+		`{"groups":[{"members":["one","two"],"representative":"one","rationale":"dup"}],"warnings":[{"finding_id":"one","reason":""}]}`,
+		`{"groups":[{"members":["one","two"],"representative":"one","rationale":"dup"}]}`,
+		`{"groups":[{"members":["one","two"],"representative":"one","rationale":"dup","comment":"rewritten"}],"warnings":[]}`,
+		`{"groups":[{"members":["one","two"],"representative":"one","rationale":"dup"}],"warnings":[],"event":"COMMENT","overall_markdown":"Model summary"}`,
+		`{"groups":[{"members":["one","two"],"representative":"one","rationale":"dup"}],"warnings":[]}{}`,
 	} {
-		if err := validateGroups(f, g); err == nil {
-			t.Fatal("accepted invalid partition")
+		if _, err := decodeGrouping(f, []byte(raw)); reviewer.Classify(err) != reviewer.InvalidOutput {
+			t.Fatalf("accepted %s: %v", raw, err)
 		}
 	}
-	var g Grouping
-	if err := strictFindingJSON([]byte(`{"groups":[],"event":"APPROVE","overall_markdown":"ok","replacement_body":"rewritten"}`), &g); err == nil {
-		t.Fatal("accepted replacement prose")
+	if _, err := decodeGrouping(f, []byte(`{"groups":[{"members":["two","one"],"representative":"one","rationale":"dup"}],"warnings":[{"finding_id":"two","reason":"meaning changed"}]}`)); err != nil {
+		t.Fatalf("rejected flagged unselected duplicate: %v", err)
 	}
 }
 
-func TestDuplicateRenderingSelectsOriginalAndAllAttribution(t *testing.T) {
-	f := []SourceFinding{{ID: "one", Provider: "grok", Model: "grok-4.6", SourceSegment: SourceSegment{Text: "First wording."}, Placement: "general"}, {ID: "two", Provider: "claude", Model: "opus", SourceSegment: SourceSegment{Text: "More precise original wording."}, Placement: "general"}}
-	g := Grouping{Groups: []FindingGroup{{Members: []string{"one", "two"}, Representative: "two", Rationale: "More precise evidence."}}, Event: EventRequestChanges, OverallMarkdown: "Correction needed."}
-	if err := validateGroups(f, g); err != nil {
-		t.Fatal(err)
+func TestGroupingRejectsFindingsNotLinkedToAvailableSources(t *testing.T) {
+	source := "The cache never expires.\n"
+	n := &coreAgent{entries: func(src string) []coreEntry {
+		return []coreEntry{coreFinding(src, source, "### Expire cache\n\nEntries never expire.")}
+	}}
+	sources := []ProviderSource{{Provider: "claude", Model: "opus", Attempt: "a1", Classification: "success", Body: []byte(source)}, {Provider: "grok", Model: "grok-4", Classification: "timeout"}}
+	good := extractAll(t, n, sources)
+	for name, mutate := range map[string]func(*SourceFinding){
+		"altered original": func(f *SourceFinding) { f.Text = "The cache sometimes expires.\n" },
+		"wrong range":      func(f *SourceFinding) { f.End-- },
+		"unavailable":      func(f *SourceFinding) { f.Provider, f.ReviewerDisplay = "grok", sources[1].DisplayName() },
+		"other attempt":    func(f *SourceFinding) { f.Attempt = "a2" },
+		"no comment":       func(f *SourceFinding) { f.Comment = " " },
+		"repeated id":      nil,
+	} {
+		findings := append([]SourceFinding(nil), good...)
+		if mutate == nil {
+			findings = append(findings, good[0])
+		} else {
+			mutate(&findings[0])
+		}
+		called := &coreAgent{}
+		if _, err := RunGrouping(context.Background(), called, coreWork(t), sources, findings); reviewer.Classify(err) != reviewer.InvalidRequest || len(called.calls) != 0 {
+			t.Fatalf("%s: accepted unverified finding: %v", name, err)
+		}
 	}
-	r, err := renderGroups(f, g, nil)
+}
+
+// Each available reviewer is extracted in its own session and work directory;
+// one grouping call then publishes every reviewer's findings once.
+func TestIndependentExtractionsFeedOneGroupingAndPublication(t *testing.T) {
+	sources := []ProviderSource{
+		{Provider: "claude", Model: "opus", Attempt: "a1", Classification: "success", Body: []byte("Check widget before rendering.\n")},
+		{Provider: "codex", Model: "gpt-5", Attempt: "c1", Classification: "success", Body: []byte("Close the file handle.\n")},
+		{Provider: "grok", Model: "grok-4.6", Classification: "native_failed"},
+	}
+	n := &coreAgent{entries: func(src string) []coreEntry { return []coreEntry{coreFinding(src, src, "### Normalized\n\n"+src)} }, group: singletonGroups}
+	var findings []SourceFinding
+	callIDs := map[string]bool{}
+	for _, s := range sources[:2] {
+		extracted, err := RunExtraction(context.Background(), n, coreWork(t), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(extracted.Log) != 1 || extracted.Log[0].ReviewerID != s.ReviewerKey() || extracted.Log[0].Input != string(s.Body) {
+			t.Fatalf("extraction evidence not isolated per reviewer: %+v", extracted.Log)
+		}
+		callIDs[extracted.Log[0].CallID] = true
+		findings = append(findings, extracted.Findings...)
+	}
+	if _, err := RunExtraction(context.Background(), n, coreWork(t), sources[2]); reviewer.Classify(err) != reviewer.InvalidRequest {
+		t.Fatalf("failed native review was extracted: %v", err)
+	}
+	result, err := RunGrouping(context.Background(), n, coreWork(t), sources, findings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(r.OverallMarkdown, "Claude · opus (primary)") || !strings.Contains(r.OverallMarkdown, "Also found by Grok · grok-4.6") || !strings.Contains(r.OverallMarkdown, "More precise original wording.") || strings.Contains(r.OverallMarkdown, "First wording.") {
-		t.Fatalf("wrong selected text/attribution: %s", r.OverallMarkdown)
+	if n.count(OpExtract) != 2 || n.count(OpGroup) != 1 || len(result.Log) != 1 || len(callIDs) != 2 {
+		t.Fatalf("unexpected call topology: %v", n.calls)
+	}
+	body := result.Final.Review.OverallMarkdown
+	for _, want := range []string{"2 of 3 reviewers completed. 2 findings consolidated into 2 comments (0 inline, 2 general).", "Check widget before rendering.", "Close the file handle.", "Grok · grok-4.6 unavailable (native_failed)."} {
+		if strings.Count(body, want) != 1 {
+			t.Fatalf("publication missing or repeating %q: %s", want, body)
+		}
 	}
 }

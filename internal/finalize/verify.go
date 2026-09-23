@@ -22,6 +22,9 @@ type verified struct {
 	Normalization *manifests.NormalizationAttempt
 	Review        *normalize.Review
 	Publishable   bool
+	// Warnings are advisory fidelity judgments linked to verified findings.
+	// They never block publication.
+	Warnings []manifests.FidelityWarningRecord
 }
 
 func verify(ctx context.Context, req Request, store artifacts.Store) (verified, error) {
@@ -41,6 +44,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	}
 
 	providers := make([]manifests.ProviderAttempt, 0, len(req.ProviderAttempts))
+	natives := make([][]byte, 0, len(req.ProviderAttempts))
 	anySuccess := false
 	for _, ref := range req.ProviderAttempts {
 		providerRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, ref.Attempt, maxManifestBytes)
@@ -54,7 +58,8 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 		if err := linkProvider(req, run, ref, provider); err != nil {
 			return verified{}, err
 		}
-		if err := attestRetained(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID)); err != nil {
+		native, err := retainedBytes(ctx, store, req, provider.NativeOutput, manifests.ProviderOutputPath(provider.Provider, provider.ProviderAttemptID), normalize.NativeBodyLimitBytes)
+		if err != nil {
 			return verified{}, err
 		}
 		if provider.RecordedBy == "orchestration" {
@@ -72,6 +77,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 			anySuccess = true
 		}
 		providers = append(providers, provider)
+		natives = append(natives, native)
 	}
 
 	out := verified{Run: run, Providers: providers}
@@ -112,8 +118,22 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if err := attestRetained(ctx, store, req, norm.CallLog, manifests.NormalizationCallLogPath(norm.NormalizationAttemptID)); err != nil {
 		return verified{}, err
 	}
+	current := norm.SchemaVersion == manifests.NormalizationAttemptSchema
+	var findings map[string]string
+	if current && norm.Input != nil {
+		findings, err = verifyExtractions(ctx, store, req, run, providers, natives, norm)
+		if err != nil {
+			return verified{}, err
+		}
+	}
 	if norm.Outcome != "success" {
 		return out, nil
+	}
+	if current {
+		out.Warnings, err = verifyWarnings(ctx, store, req, norm, findings)
+		if err != nil {
+			return verified{}, err
+		}
 	}
 	if norm.NormalizedOutput == nil {
 		return verified{}, fail("verify", "successful normalization attempt is missing output")
@@ -133,13 +153,63 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if err != nil {
 		return verified{}, fail("verify", "normalized output failed canonical revalidation")
 	}
-	appendVerifiedProviderAvailability(&review, providers)
+	if current {
+		// The grouping stage rendered the complete host-owned review; the
+		// finalizer publishes it unchanged after checking verified facts.
+		if err := requireCurrentReview(review, run, providers); err != nil {
+			return verified{}, err
+		}
+	} else {
+		appendVerifiedProviderAvailability(&review, run, providers)
+	}
 	out.Review = &review
 	out.Publishable = true
 	return out, nil
 }
 
-func appendVerifiedProviderAvailability(review *normalize.Review, providers []manifests.ProviderAttempt) {
+// requireCurrentReview checks a v7 host-rendered review against verified
+// reviewer outcomes without rewriting it: one COMMENT publication that names
+// every unavailable reviewer.
+func requireCurrentReview(review normalize.Review, run prepare.Manifest, providers []manifests.ProviderAttempt) error {
+	if review.Event != normalize.EventComment {
+		return fail("verify", "normalized output is not a COMMENT review")
+	}
+	for _, provider := range providers {
+		if provider.Outcome == "success" && provider.NativeOutput != nil {
+			continue
+		}
+		if !strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) {
+			return fail("verify", "normalized output omits a verified unavailable reviewer")
+		}
+	}
+	return nil
+}
+
+func availabilityLine(run prepare.Manifest, provider manifests.ProviderAttempt) string {
+	return fmt.Sprintf("%s unavailable (%s).", providerSource(run, provider, nil).DisplayName(), provider.Classification)
+}
+
+// providerSource mirrors the grouping stage's source: the model selection
+// comes from run.AttemptSelection, so an attempt that failed before resolving
+// its settings is named by the run's configured selection, never a guess.
+func providerSource(run prepare.Manifest, provider manifests.ProviderAttempt, body []byte) normalize.ProviderSource {
+	model, reasoning, intensity := run.AttemptSelection(provider)
+	return normalize.ProviderSource{
+		ReviewerID:      provider.ReviewerID,
+		Label:           run.AttemptLabel(provider),
+		Reasoning:       reasoning,
+		ReviewIntensity: intensity,
+		Model:           model,
+		Attempt:         provider.ProviderAttemptID,
+		Provider:        provider.Provider,
+		Classification:  provider.Classification,
+		Body:            body,
+	}
+}
+
+// appendVerifiedProviderAvailability completes released v5/v6 reviews, whose
+// model-authored summary could omit a verified unavailable reviewer.
+func appendVerifiedProviderAvailability(review *normalize.Review, run prepare.Manifest, providers []manifests.ProviderAttempt) {
 	if review == nil {
 		return
 	}
@@ -148,15 +218,7 @@ func appendVerifiedProviderAvailability(review *normalize.Review, providers []ma
 		if provider.Outcome == "success" && provider.NativeOutput != nil {
 			continue
 		}
-		source := normalize.ProviderSource{
-			ReviewerID:      provider.ReviewerID,
-			Label:           provider.ReviewerLabel,
-			Reasoning:       provider.Reasoning,
-			ReviewIntensity: provider.ReviewIntensity,
-			Model:           provider.Model,
-			Provider:        provider.Provider,
-		}
-		line := fmt.Sprintf("%s unavailable (%s).", source.DisplayName(), provider.Classification)
+		line := availabilityLine(run, provider)
 		if strings.Contains(review.OverallMarkdown, line) {
 			continue
 		}
@@ -307,13 +369,131 @@ func linkNormalization(req Request, run prepare.Manifest, providers []manifests.
 		}
 	}
 	if norm.ModelInput != nil {
-		if norm.Input.ModelInput.Path != "model-input" ||
-			norm.Input.ModelInput.SHA256 != norm.ModelInput.SHA256 ||
-			norm.Input.ModelInput.SizeBytes != norm.ModelInput.SizeBytes {
+		in := norm.Input.ModelInput
+		if in == nil || in.Path != "model-input" ||
+			in.SHA256 != norm.ModelInput.SHA256 ||
+			in.SizeBytes != norm.ModelInput.SizeBytes {
 			return fail("verify", "normalization attempt model input identity is invalid")
 		}
 	}
 	return nil
+}
+
+// verifyExtractions revalidates every extraction linked by a v7 normalization
+// manifest: identity linkage to the run, provider attempt, native source and
+// normalization attempt; every referenced object; and the extraction document
+// against the verified source bytes. It returns each finding ID mapped to its
+// reviewer key.
+func verifyExtractions(ctx context.Context, store artifacts.Store, req Request, run prepare.Manifest, providers []manifests.ProviderAttempt, natives [][]byte, norm manifests.NormalizationAttempt) (map[string]string, error) {
+	findings := map[string]string{}
+	for i, item := range norm.Input.Providers {
+		if item.Extraction == nil {
+			continue
+		}
+		provider := providers[i]
+		link := *item.Extraction
+		raw, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity(link), maxManifestBytes)
+		if err != nil {
+			return nil, s3OrVerify(err, "extraction manifest could not be verified")
+		}
+		m, err := manifests.DecodeExtractionAttempt(raw)
+		if err != nil {
+			return nil, fail("verify", err.Error())
+		}
+		if m.RunID != req.RunID || m.Provider != provider.Provider || m.ReviewerID != provider.ReviewerID ||
+			m.ProviderAttemptID != provider.ProviderAttemptID || m.NormalizationAttemptID != norm.NormalizationAttemptID {
+			return nil, fail("verify", "extraction attempt does not match its reviewer or normalization attempt")
+		}
+		// Grouping links only recorded extractions, even when it failed; a
+		// successful extraction manifest always has input and output.
+		if m.Outcome != "success" {
+			return nil, fail("verify", "normalization attempt links an unsuccessful extraction")
+		}
+		if !sameObject(m.Input.RunManifest, req.RunManifest) {
+			return nil, fail("verify", "extraction attempt is not linked to the run manifest")
+		}
+		if !sameObject(m.Input.ProviderAttempt, req.ProviderAttempts[i].Attempt) {
+			return nil, fail("verify", "extraction attempt is not linked to the provider attempt")
+		}
+		if item.NativeOutput == nil || !sameObject(m.Input.Source, manifests.ObjectIdentity(*item.NativeOutput)) {
+			return nil, fail("verify", "extraction attempt is not linked to the native review")
+		}
+		if m.Model != norm.Model || m.Reasoning != norm.Reasoning {
+			return nil, fail("verify", "extraction model does not match the normalization selection")
+		}
+		key := m.ReviewerKey()
+		objectPath := func(name string) string { return manifests.ExtractionPath(key, m.NormalizationAttemptID, name) }
+		if err := attestVersioned(ctx, store, req, m.Instruction, objectPath(manifests.ExtractionInstructionName)); err != nil {
+			return nil, err
+		}
+		if err := attestRetained(ctx, store, req, m.CallLog, objectPath(manifests.ExtractionCallLogName)); err != nil {
+			return nil, err
+		}
+		if e := m.ExecutionEvidence; e != nil && e.SHA256 != "" {
+			if err := getDiscard(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{Path: e.Path, SizeBytes: e.SizeBytes, SHA256: e.SHA256}); err != nil {
+				return nil, s3OrVerify(err, "extraction execution evidence could not be verified")
+			}
+		}
+		output, err := retainedBytes(ctx, store, req, m.ExtractionOutput, objectPath(manifests.ExtractionOutputName), normalize.OutputLimitBytes)
+		if err != nil {
+			return nil, err
+		}
+		extracted, err := normalize.ValidateExtraction(providerSource(run, provider, natives[i]), output)
+		if err != nil {
+			return nil, fail("verify", "extraction output failed revalidation")
+		}
+		for _, finding := range extracted {
+			if _, dup := findings[finding.ID]; dup {
+				return nil, fail("verify", "extraction finding identity is duplicated")
+			}
+			findings[finding.ID] = key
+		}
+	}
+	return findings, nil
+}
+
+// verifyWarnings attests the protected fidelity warnings and links every
+// warning to a verified finding, its reviewer extraction and a verified
+// published-group representative. Warnings stay advisory.
+func verifyWarnings(ctx context.Context, store artifacts.Store, req Request, norm manifests.NormalizationAttempt, findings map[string]string) ([]manifests.FidelityWarningRecord, error) {
+	raw, err := retainedBytes(ctx, store, req, norm.Warnings, manifests.NormalizationWarningsPath(norm.NormalizationAttemptID), manifests.MaxWarningsBytes)
+	if err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, fail("verify", "successful normalization attempt is missing fidelity warnings")
+	}
+	doc, err := manifests.DecodeFidelityWarnings(raw)
+	if err != nil {
+		return nil, fail("verify", err.Error())
+	}
+	if doc.RunID != req.RunID || doc.NormalizationAttemptID != norm.NormalizationAttemptID {
+		return nil, fail("verify", "fidelity warnings do not match the normalization attempt")
+	}
+	extractions := map[string]manifests.NormalizationProviderInput{}
+	for _, item := range norm.Input.Providers {
+		if item.Extraction != nil {
+			extractions[item.ReviewerKey()] = item
+		}
+	}
+	for _, w := range doc.Warnings {
+		key := manifests.ReviewerKey(w.Provider, w.ReviewerID)
+		item, ok := extractions[key]
+		if !ok || item.Provider != w.Provider || item.ReviewerID != w.ReviewerID || item.ProviderAttemptID != w.ProviderAttemptID || *item.Extraction != w.Extraction {
+			return nil, fail("verify", "fidelity warning is not linked to a verified extraction")
+		}
+		if findings[w.FindingID] != key {
+			return nil, fail("verify", "fidelity warning names an unknown finding")
+		}
+		if _, ok := findings[w.GroupRepresentative]; !ok {
+			return nil, fail("verify", "fidelity warning names an unknown group representative")
+		}
+	}
+	return doc.Warnings, nil
+}
+
+func sameObject(link manifests.LinkedObject, ident manifests.ObjectIdentity) bool {
+	return link.Path == ident.Path && link.SizeBytes == ident.SizeBytes && link.SHA256 == ident.SHA256
 }
 
 func attestRetained(ctx context.Context, store artifacts.Store, req Request, obj *manifests.RetainedObject, path string) error {
@@ -326,9 +506,25 @@ func attestRetained(ctx context.Context, store artifacts.Store, req Request, obj
 	if err := getDiscard(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
 		Path: path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256,
 	}); err != nil {
-		return fail("s3", "retained output could not be verified")
+		return s3OrVerify(err, "retained output could not be verified")
 	}
 	return nil
+}
+
+// retainedBytes verifies and returns an optional retained object; nil means
+// the manifest references no object (required presence is checked by callers).
+func retainedBytes(ctx context.Context, store artifacts.Store, req Request, obj *manifests.RetainedObject, path string, maxSize int64) ([]byte, error) {
+	if obj == nil {
+		return nil, nil
+	}
+	if obj.Path != lastPath(path) {
+		return nil, fail("verify", "retained output path is invalid")
+	}
+	body, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{Path: path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256}, maxSize)
+	if err != nil {
+		return nil, s3OrVerify(err, "retained output could not be verified")
+	}
+	return body, nil
 }
 
 func attestVersioned(ctx context.Context, store artifacts.Store, req Request, obj *manifests.VersionedObject, path string) error {
@@ -341,7 +537,7 @@ func attestVersioned(ctx context.Context, store artifacts.Store, req Request, ob
 	if err := getDiscard(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity{
 		Path: path, SizeBytes: obj.SizeBytes, SHA256: obj.SHA256,
 	}); err != nil {
-		return fail("s3", "versioned artifact could not be verified")
+		return s3OrVerify(err, "versioned artifact could not be verified")
 	}
 	return nil
 }
@@ -373,6 +569,10 @@ func getBytes(ctx context.Context, store artifacts.Store, bucket, runID string, 
 	return buf.Bytes(), nil
 }
 
+// s3OrVerify keeps the cause of a verified read so the failure can be
+// attributed to one object: S3 service failures keep their allowlisted
+// diagnosis (operation, key, code, request ID); checksum, size and other store
+// failures name the artifact kind and its run-relative path.
 func s3OrVerify(err error, s3Message string) error {
 	var fe *Error
 	if errors.As(err, &fe) {
@@ -381,8 +581,21 @@ func s3OrVerify(err error, s3Message string) error {
 	if message, ok := artifacts.ServiceMessage(err); ok {
 		return failCause("s3", message, err)
 	}
+	var object *objectFailure
+	if errors.As(err, &object) {
+		return failCause("s3", s3Message+": "+object.path, object.cause)
+	}
 	return failCause("s3", s3Message, err)
 }
+
+// objectFailure attributes a store failure to its validated run-relative path.
+type objectFailure struct {
+	path  string
+	cause error
+}
+
+func (e *objectFailure) Error() string { return e.cause.Error() }
+func (e *objectFailure) Unwrap() error { return e.cause }
 
 func getDiscard(ctx context.Context, store artifacts.Store, bucket, runID string, ident manifests.ObjectIdentity) error {
 	return getVerified(ctx, store, bucket, runID, ident, io.Discard)
@@ -393,7 +606,10 @@ func getVerified(ctx context.Context, store artifacts.Store, bucket, runID strin
 	if err != nil {
 		return err
 	}
-	return store.GetVerified(ctx, bucket, key, dest, ident.SizeBytes, ident.SHA256)
+	if err := store.GetVerified(ctx, bucket, key, dest, ident.SizeBytes, ident.SHA256); err != nil {
+		return &objectFailure{path: ident.Path, cause: err}
+	}
+	return nil
 }
 
 func validCommit(value string) bool {

@@ -229,29 +229,28 @@ func TestRedeliveryStartsStoredRunAfterReviewersDisabled(t *testing.T) {
 }
 
 type recordingStore struct {
-	objects map[string][]byte
-	puts    int
-	putErr  error
-}
-
-type deniedExistenceStore struct{ recordingStore }
-
-func (*deniedExistenceStore) ExactObjectExists(context.Context, string, string) (bool, error) {
-	return false, errors.New("access denied")
+	objects   map[string][]byte
+	puts      int
+	putErr    error
+	putErrFor map[string]error
+	existsErr error
 }
 
 func TestStoredDeliveryProbeDenialDoesNotStartOrAcknowledge(t *testing.T) {
 	f := &fakeStarter{}
 	h := testHandler(f)
-	store := &deniedExistenceStore{recordingStore{objects: map[string][]byte{}}}
+	store := &recordingStore{objects: map[string][]byte{}, existsErr: artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", "runs/x", &smithy.GenericAPIError{Code: "AccessDenied"})}
 	h.Store = store
 	out, err := h.Handle(context.Background(), signedRequest("synchronize"))
-	if err != nil || out.StatusCode < 500 || len(f.calls) != 0 || store.puts != 0 {
+	if err != nil || out.StatusCode != 503 || len(f.calls) != 0 || store.puts != 0 {
 		t.Fatalf("storage denial hidden: status=%d starts=%d writes=%d err=%v", out.StatusCode, len(f.calls), store.puts, err)
 	}
 }
 
 func (s *recordingStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
+	if s.existsErr != nil {
+		return false, s.existsErr
+	}
 	_, ok := s.objects[key]
 	return ok, nil
 }
@@ -261,6 +260,9 @@ func (s *recordingStore) PutImmutable(_ context.Context, _, key string, body io.
 	s.puts++
 	if s.putErr != nil {
 		return s.putErr
+	}
+	if err := s.putErrFor[key]; err != nil {
+		return err
 	}
 	if _, ok := s.objects[key]; ok {
 		return artifacts.ErrAlreadyExists

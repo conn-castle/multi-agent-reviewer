@@ -26,7 +26,7 @@ every provider-internal failure can be diagnosed.
 
 | Gate | Actual boundaries exercised | Deliberate substitutions / limits |
 | --- | --- | --- |
-| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real stage loading and controlled normalization with an unchanged nonempty finding, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility. |
+| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real per-reviewer extraction and grouping stages with a controlled model, an unchanged selected comment and a nonblocking fidelity warning, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility. |
 | Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex normalization adapter and subprocess, extraction/grouping, real GitHub publisher protocol handling, PostgreSQL history and publication recovery | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
 | Native corpus | Real native Codex normalization with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI. |
 | Native containers | Current provider images, all four actual tools, configured models/efforts, credential projection, local git fixture, output admission and retained results | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality. |
@@ -93,32 +93,47 @@ node scripts/qualify.mjs local
 
 This starts test-only PostgreSQL and LocalStack containers on loopback ports
 15433 and 14566, then runs the full Go suite with PostgreSQL/service integration
-enabled and race detection, vet and Node diagnostics/qualification tests. It does not use cloud credentials.
+enabled and race detection (`go test -race -json`), vet and the Node
+diagnostics, qualification, CLI-freshness and release-packaging tests
+(`scripts/package-release.test.mjs`). It does not use cloud credentials.
+The release-packaging tests include a real packaging run (CDK synthesis and
+four cross-builds), so run `npm ci --prefix infrastructure` first; the test
+fails with that instruction when the dependencies are missing.
 The ordinary PR/push Tests workflow installs checksum-pinned Agent Layer v0.22.0
-and runs this command, independently of releases. Local runs require that CLI on
+and the infrastructure dependencies, lints the workflows with checksum-pinned
+actionlint v1.7.12 (a step in the `local-integration` job, not a separate
+job), and runs this command, independently of releases. Local runs require that CLI on
 PATH, along with the GitHub CLI. A real `gh` subprocess test uses a local HTTPS
 server and synthetic credentials to verify recovery from a transient GitHub
 read failure; it does not contact GitHub. Normalization tests run the real dispatch CLI with offline native-provider
 fixtures, including same-conversation correction and detached-worker cancellation.
 Existing unit tests remain valuable for failure injection; they are not replaced.
-The retained extraction boundary suite uses seven native reviews from PRs 22–24
-(Claude, Grok and Antigravity). Audited model choices go through the production
-finding tool and pipeline; assertions require exact source text, finding counts,
-attribution, accounting and final rendering. These are real source inputs with
-controlled model choices, not evidence of live extraction accuracy. Separate
-negative cases verify malformed/missing output, cancellation, native failure,
-credential rejection and clean reviews with no findings.
+The retained extraction suites use native reviews from PR 29 and PRs 22–24.
+Audited model choices go through the production finding tool, extraction and
+grouping validation, and host renderer. Source preservation and rewrite fidelity
+are separate assertions: exact source ranges and attribution are checked
+mechanically, while expected claims, conditions, qualifiers and proposed fixes
+come from independently audited native text. Compound native comments may yield
+several findings, so earlier original-only inventories are baseline evidence, not
+fixed counts. Mechanically valid but misleading rewrites must fail those audited
+expectations, and flagged rewrites must still publish with a nonblocking warning.
+These are real source inputs with controlled model choices, not evidence of live
+extraction or rewrite accuracy; live fidelity requires human-audited replay.
+Separate negative cases verify malformed/missing output, cancellation, native
+failure, credential rejection, prompt-like review text and clean reviews with no
+findings.
 
-Infrastructure tests also evaluate the actual synthesized Join JSONata with the
-reference JSONata engine, including invalid shapes and counts, and evaluate the
-unchanged success/error handoff. Run `npm test -- --runInBand` in `infrastructure`.
+Infrastructure tests also evaluate the actual synthesized branch-result and
+reconciliation-gate JSONata with the reference JSONata engine, including invalid
+shapes, counts and extraction statuses, and evaluate the success/error handoff. Run `npm test -- --runInBand` in `infrastructure`.
 This executes the decision expressions, not the AWS Step Functions scheduler.
 JSONata is a development-only test dependency, not a new deployed service.
 The service suite begins one partial-review case with a genuinely absent
 provider completion manifest, runs the trusted pre-start reconciler through the
-real local S3 SDK/service boundary, then verifies three successful siblings are
-published once, the failed provider remains visible, and PostgreSQL recovery
-does not duplicate publication.
+real local S3 SDK/service boundary, extracts and groups the three successful
+siblings through the real stage functions, then verifies they are published
+once with the flagged comment unchanged, the failed provider remains visible,
+and PostgreSQL recovery does not duplicate publication.
 The connected test covers success, malformed native output, credential payloads,
 malformed normalization, GitHub validation rejection, and interruption after
 GitHub accepts a review but before database persistence. Recovery uses retained
@@ -178,7 +193,12 @@ credential handling; never place tokens in the settings file.
 
 Each invocation retains logs, durations and a candidate-content hash under
 `.agent-layer/tmp/qualification-*/`. Native runs also retain their own
-artifacts. The script rejects candidate changes during a run. Do not delete
+artifacts. The local `go.log` is raw `go test -json` output, and the `go` step in
+`report.json` lists every skipped test under `skipped`; a skip is not a pass. A
+step that could not be started records its spawn `error` code. A failed run
+records `failure: {reason, message}`, where `reason` is `missing_prerequisite`,
+`step_failed`, `spawn_error`, `candidate_unidentified`, `candidate_changed`, or
+`internal_error` for an unexpected script fault. The script rejects candidate changes during a run. Do not delete
 evidence automatically or describe results from an older candidate as current.
 The script does not automatically clean up containers or test data.
 
@@ -257,6 +277,6 @@ MAR retains an `antigravity_stall` process event, requests Go diagnostic stacks
 with SIGQUIT, keeps native-log/stderr capture active, and performs bounded
 process-group cleanup. The result is `native_failed`, not successful partial
 output. It is not automatically continued. Other successful reviewers still
-proceed through normalization and publication; the failed reviewer is explicitly
+proceed through extraction, grouping and publication; the failed reviewer is explicitly
 identified by the existing availability summary. If no reviewer succeeds, the
 run remains failed. This contains the native rendering defect; it does not fix it.

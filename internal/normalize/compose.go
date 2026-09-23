@@ -79,44 +79,33 @@ func EscapeMarkdown(s string) string {
 	return b.String()
 }
 
-// ComposeModelInput builds the labeled aggregate normalizer input. Native
-// bodies, the reviewed diff, and the complete composition are bounded.
-func ComposeModelInput(providers []ProviderSource, diff []byte) ([]byte, error) {
+// validateSources checks reviewer identities, native body bounds and terminal
+// classification of unavailable reviewers.
+func validateSources(providers []ProviderSource) error {
 	if len(providers) < 1 {
-		return nil, classified(reviewer.InvalidRequest, "input", "normalization provider list is empty")
-	}
-	if int64(len(diff)) > DiffLimitBytes {
-		return nil, classified(reviewer.InvalidRequest, "diff", "reviewed diff exceeds the size limit")
+		return classified(reviewer.InvalidRequest, "input", "normalization provider list is empty")
 	}
 	seen := map[string]struct{}{}
 	for _, item := range providers {
 		if _, err := reviewer.SelectIDs([]string{item.Provider}); err != nil {
-			return nil, classified(reviewer.InvalidRequest, "input", "normalization provider identity is invalid")
+			return classified(reviewer.InvalidRequest, "input", "normalization provider identity is invalid")
 		}
 		if _, dup := seen[item.ReviewerKey()]; dup {
-			return nil, classified(reviewer.InvalidRequest, "input", "normalization provider list is invalid")
+			return classified(reviewer.InvalidRequest, "input", "normalization provider list is invalid")
 		}
 		seen[item.ReviewerKey()] = struct{}{}
 		if int64(len(item.Body)) > NativeBodyLimitBytes {
-			return nil, classified(reviewer.InvalidRequest, "input", "native review exceeds the size limit")
+			return classified(reviewer.InvalidRequest, "input", "native review exceeds the size limit")
 		}
 		if len(item.Body) > 0 {
 			continue
 		}
 		class := strings.TrimSpace(item.Classification)
 		if class == "" || class == string(reviewer.Success) {
-			return nil, classified(reviewer.InvalidRequest, "input", "unavailable provider review is missing a terminal classification")
+			return classified(reviewer.InvalidRequest, "input", "unavailable provider review is missing a terminal classification")
 		}
 	}
-	raw, err := json.Marshal(struct {
-		Version string           `json:"version"`
-		Sources []ProviderSource `json:"sources"`
-		Diff    string           `json:"diff"`
-	}{"normalization-sources.v1", providers, string(diff)})
-	if len(raw) > ModelInputLimitBytes {
-		return nil, classified(reviewer.InvalidRequest, "input", "encoded model input exceeds size limit")
-	}
-	return raw, err
+	return nil
 }
 
 func providerHeading(provider string) string {

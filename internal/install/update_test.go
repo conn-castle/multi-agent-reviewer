@@ -391,3 +391,60 @@ func TestUpdateNextStepsDoNotRequestReconnectingConfiguredGitHub(t *testing.T) {
 		t.Fatal("new installation lost onboarding guidance")
 	}
 }
+
+func TestUpdateLogsPlanLifecycleWithCorrelation(t *testing.T) {
+	logs := captureLogs(t)
+	f := newUpdateCloud()
+	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	changeSet := aws.ToString(f.plan.ChangeSetName)
+	for _, msg := range []string{"stack_update_planning", "stack_update_started"} {
+		records := logRecords(t, logs, msg)
+		if len(records) != 1 || records[0]["level"] != "INFO" || records[0]["stack"] != "MultiAgentReviewer" || records[0]["stack_id"] != "stack-identity" || records[0]["change_set"] != changeSet || records[0]["release_id"] != "new" {
+			t.Fatalf("%s record: %v", msg, records)
+		}
+	}
+	if statuses := logRecords(t, logs, "stack_status"); len(statuses) != 1 || statuses[0]["status"] != "UPDATE_COMPLETE" || statuses[0]["release_id"] != "new" {
+		t.Fatalf("stack transition records: %v", statuses)
+	}
+}
+
+func TestUpdateFailuresCarryReasonAndCorrelation(t *testing.T) {
+	const cloudReason = "Template error: raw CloudFormation text"
+	for _, test := range []struct {
+		name, reason string
+		change       func(*updateCloud)
+	}{
+		{name: "failed plan", reason: "change_set_failed", change: func(f *updateCloud) {
+			f.planStatus, f.executionStatus, f.reason = types.ChangeSetStatusFailed, types.ExecutionStatusUnavailable, cloudReason
+		}},
+		{name: "unexecutable plan", reason: "change_set_not_executable", change: func(f *updateCloud) {
+			f.executionStatus, f.planStatus, f.reason = types.ExecutionStatusObsolete, types.ChangeSetStatusCreateComplete, cloudReason
+		}},
+		{name: "unsafe plan", reason: "change_set_unsafe", change: func(f *updateCloud) {
+			f.pages = [][]types.Change{{resourceChange("History", "AWS::RDS::DBCluster", types.ChangeActionRemove, types.ReplacementFalse)}}
+		}},
+		{name: "rolled back", reason: "stack_rolled_back", change: func(f *updateCloud) { f.rollback = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newUpdateCloud()
+			test.change(f)
+			var out bytes.Buffer
+			_, err := ensureStack(context.Background(), f, updateInput(), "new", &out)
+			var typed *Error
+			if !errors.As(err, &typed) || typed.Reason != test.reason || typed.StackID != "stack-identity" {
+				t.Fatalf("want %s with stack correlation, got %#v", test.reason, err)
+			}
+			if strings.Contains(err.Error(), "raw CloudFormation text") {
+				t.Fatalf("CloudFormation text in error: %v", err)
+			}
+			if test.reason != "stack_rolled_back" && typed.ChangeSet != aws.ToString(f.plan.ChangeSetName) {
+				t.Fatalf("change set not correlated: %#v", typed)
+			}
+			if f.reason != "" && !strings.Contains(out.String(), cloudReason) {
+				t.Fatalf("operator did not see the CloudFormation reason: %s", out.String())
+			}
+		})
+	}
+}

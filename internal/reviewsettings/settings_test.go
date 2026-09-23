@@ -1,14 +1,21 @@
 package reviewsettings
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 func TestRepositoryInheritanceAndImmutableSnapshot(t *testing.T) {
@@ -191,5 +198,106 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 	db.fail = true
 	if _, err = store.Load(ctx); err == nil {
 		t.Fatal("outage fell back to defaults")
+	}
+}
+
+// Callers log these errors as the specific cause, so every message must be
+// MAR-authored and the SDK cause must stay classifiable but out of the text.
+func TestFailuresAreAuthoredAndKeepCauses(t *testing.T) {
+	d := Empty()
+	d.Defaults.Synthesis.Model = "--unsafe"
+	_, err := d.Resolve(42)
+	var field *SelectionError
+	if failure.Message(err) != "synthesis: model must be a provider model ID (1–128 characters, no spaces)" || !errors.As(err, &field) || field.Field != "model" {
+		t.Fatalf("validation failure = %v, authored=%q", err, failure.Message(err))
+	}
+	outage := &smithy.GenericAPIError{Code: "ProvisionedThroughputExceededException", Message: "raw-service-text"}
+	_, err = DynamoStore{API: failingDatabase{outage}, Table: "settings"}.Load(context.Background())
+	var api smithy.APIError
+	if failure.Message(err) != "review settings could not be read" || strings.Contains(err.Error(), "raw-service-text") || !errors.As(err, &api) || api.ErrorCode() != "ProvisionedThroughputExceededException" {
+		t.Fatalf("storage failure = %v", err)
+	}
+	err = DynamoStore{API: failingDatabase{outage}, Table: "settings"}.Save(context.Background(), Empty(), 0)
+	if failure.Message(err) != "review settings could not be saved" || strings.Contains(err.Error(), "raw-service-text") || !errors.As(err, &api) {
+		t.Fatalf("save failure = %v", err)
+	}
+}
+
+// A DynamoDB failure keeps the allowlisted service metadata (code, HTTP status,
+// request ID) so hosted-start's stderr JSON and every consumer can tell
+// AccessDenied from throttling, without copying the SDK message.
+func TestStorageFailuresKeepServiceMetadata(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-service-text"}
+	store := DynamoStore{API: failingDatabase{denied}, Table: "mar-settings"}
+	_, loadErr := store.Load(context.Background())
+	saveErr := store.Save(context.Background(), Empty(), 0)
+	for operation, err := range map[string]error{"GetItem": loadErr, "PutItem": saveErr} {
+		details, ok := artifacts.ServiceDetails(err)
+		if !ok || details.Service != "DynamoDB" || details.Operation != operation || details.Code != "AccessDeniedException" || strings.Contains(err.Error(), "raw-service-text") {
+			t.Fatalf("%s: details=%+v ok=%v err=%v", operation, details, ok, err)
+		}
+	}
+	seen := map[string]bool{}
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record map[string]any
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatalf("log line is not JSON: %s", line)
+		}
+		if record["msg"] != "service_failure" || record["level"] != "ERROR" || record["service"] != "DynamoDB" || record["error_code"] != "AccessDeniedException" || record["key"] != "mar-settings" {
+			t.Fatalf("record=%v", record)
+		}
+		seen[record["operation"].(string)] = true
+	}
+	if !seen["GetItem"] || !seen["PutItem"] || strings.Contains(logs.String(), "raw-service-text") {
+		t.Fatalf("logs=%s", logs.String())
+	}
+}
+
+type failingDatabase struct{ err error }
+
+func (f failingDatabase) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	return nil, f.err
+}
+func (f failingDatabase) PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	return nil, f.err
+}
+
+// A document that fails validation is a permanent input problem: Save must
+// say so distinctly (and never write), so callers do not report it as an
+// outage to retry.
+func TestSaveRejectsInvalidDocumentsDistinctlyFromOutages(t *testing.T) {
+	oversized := Empty()
+	for i := 1; i <= 1500; i++ {
+		oversized.Repositories[strconv.Itoa(i)] = Override{Name: strings.Repeat("r", 256)}
+	}
+	negative := Empty()
+	followups := -1
+	negative.Repositories["42"] = Override{Name: "acme/widget", AutomaticFollowups: &followups}
+	for _, tc := range []struct {
+		name, message string
+		document      Document
+		tooLarge      bool
+	}{
+		{"oversized", "configuration exceeds storage limit; remove unused repository overrides", oversized, true},
+		{"invalid override", "automatic follow-ups must be a non-negative whole number", negative, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &database{}
+			err := DynamoStore{API: db, Table: "settings"}.Save(context.Background(), tc.document, 0)
+			if !errors.Is(err, ErrInvalid) || errors.Is(err, ErrTooLarge) != tc.tooLarge || failure.Message(err) != tc.message {
+				t.Fatalf("err=%v invalid=%v tooLarge=%v", err, errors.Is(err, ErrInvalid), errors.Is(err, ErrTooLarge))
+			}
+			if db.item != nil {
+				t.Fatal("invalid settings were written")
+			}
+		})
+	}
+	outage := DynamoStore{API: failingDatabase{&smithy.GenericAPIError{Code: "InternalServerError"}}, Table: "settings"}.Save(context.Background(), Empty(), 0)
+	if outage == nil || errors.Is(outage, ErrInvalid) {
+		t.Fatalf("outage classified as invalid settings: %v", outage)
 	}
 }

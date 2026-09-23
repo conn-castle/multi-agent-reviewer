@@ -1,0 +1,87 @@
+### Pull Request Review: `1c2d250` &rarr; `60c5f79`
+
+**Commit:** `60c5f79475cb19a51003bd6808b5ddebf1a69c2c`  
+**Author:** Nick Conn  
+**Summary:** Record admission write conflicts before verifying reuse
+
+---
+
+### Overview
+
+This pull request addresses an observability bug during the admission stage in [`Admit`](file:///work/checkout/internal/cloudstage/admission.go#L48-L205). 
+
+When writing the admission handoff or policy result to immutable storage (`store.PutImmutable`), a concurrent invocation or replay may encounter an existing object (`artifacts.ErrAlreadyExists` or `artifacts.ErrConditionalConflict`). In those scenarios, admission falls back to verifying that the pre-existing stored object matches the exact byte sequence and digest expected (`store.GetVerified`).
+
+Prior to this PR, transitioning from the write operation to the verification operation called `step(...)`, which ended the current phase with `phase(nil)`. This incorrectly recorded `outcome: "success"` on the write operation span despite the storage conflict. This PR ensures that write conflicts are recorded as failures before transitioning to the verification phase.
+
+---
+
+### Key Changes
+
+#### 1. Correct Phase Completion on Write Conflict
+In [`internal/cloudstage/admission.go`](file:///work/checkout/internal/cloudstage/admission.go):
+
+* **Handoff persistence ([L171–L182](file:///work/checkout/internal/cloudstage/admission.go#L171-L182)):**
+  ```go
+  step("write_handoff")
+  err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
+  if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+      phase(err)
+      operation = "verify_existing_handoff"
+      phase = telemetry.Start(ctx, operation)
+      var existing bytes.Buffer
+      err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum)
+  }
+  ```
+  Instead of calling `step("verify_existing_handoff")` (which implicitly passed `nil` to `phase`), `phase(err)` is invoked directly with the conflict error. The active phase is then advanced to `verify_existing_handoff` via [`telemetry.Start`](file:///work/checkout/internal/telemetry/trace.go#L109-L112).
+
+* **Policy result persistence ([L187–L202](file:///work/checkout/internal/cloudstage/admission.go#L187-L202)):**
+  The exact same pattern is applied to rejected admissions (`duplicate_head` or `review_limit_reached`) when writing `preparation.json`:
+  ```go
+  if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+      phase(err)
+      operation = "verify_existing_policy_result"
+      phase = telemetry.Start(ctx, operation)
+      var existing bytes.Buffer
+      err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum)
+  }
+  ```
+
+#### 2. Test Verification & Telemetry Assertions
+In [`internal/cloudstage/admission_test.go`](file:///work/checkout/internal/cloudstage/admission_test.go):
+
+* Added [`assertAdmissionPhase`](file:///work/checkout/internal/cloudstage/admission_test.go#L160-L180) to inspect structured telemetry logs and verify that a given phase name completed with the expected outcome (`"success"` or `"failed"`).
+* Updated [`TestAdmissionHandoffReusesSavedDecision`](file:///work/checkout/internal/cloudstage/admission_test.go#L57-L118):
+  * Verifies that when a conflict occurs and stored bytes match, `write_handoff` completes with `"failed"` and `verify_existing_handoff` completes with `"success"`.
+  * Verifies that when stored bytes conflict/differ, `write_handoff` completes with `"failed"` and `verify_existing_handoff` completes with `"failed"`.
+* Updated [`TestAdmissionSkipsAreDurableAndCannotPrepare`](file:///work/checkout/internal/cloudstage/admission_test.go#L120-L158):
+  * Verifies on retry that `write_policy_result` completes with `"failed"` and `verify_existing_policy_result` completes with `"success"`.
+
+---
+
+### Detailed Analysis & Assessment
+
+| Aspect | Assessment |
+| :--- | :--- |
+| **Telemetry Correctness** | **High.** Telemetry spans now accurately reflect storage write contention (`failed`) followed by verified reuse (`success`), resolving the issue where write contention appeared as an unblemished write. |
+| **Deferred Handler Compatibility** | **High.** If `store.GetVerified` fails, `err != nil` causes an early return. The deferred function calls `phase(retErr)` on the active `phase` (now `verify_existing_*`) and logs `admission_decision` with `"operation": operation`. If it succeeds, subsequent steps call `phase(nil)` on `verify_existing_*`, closing the verification span as `"success"`. Non-conflict errors remain unaffected. |
+| **Test Quality** | **High.** Both success and failure branches for `verify_existing_handoff` and success for `verify_existing_policy_result` are asserted. The test helper properly parses JSON logs into [`telemetry.Event`](file:///work/checkout/internal/telemetry/trace.go#L33-L57). |
+
+---
+
+### Minor Observations / Suggestions
+
+* **DRY Step Transition:**  
+  The 3-line block:
+  ```go
+  phase(err)
+  operation = "<name>"
+  phase = telemetry.Start(ctx, operation)
+  ```
+  is duplicated in both conflict blocks. While very clean and readable as-is, if additional stages or operations require conditional failure transitions, introducing a helper (e.g., `stepWithErr(name string, err error)`) could standardize this across stages.
+
+---
+
+### Recommendation
+
+**LGTM (Looks Good to Me).** The PR is clean, well-targeted, and improves observability around idempotent admission retries and storage write conflicts without introducing regressions or side effects.

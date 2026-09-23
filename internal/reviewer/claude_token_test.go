@@ -73,3 +73,28 @@ func TestCredentialReadSupportsContainerRootMount(t *testing.T) {
 		t.Fatal("filesystem-root credential anchor failed")
 	}
 }
+
+func TestValidClaudeSetupTokenForm(t *testing.T) {
+	for _, token := range []string{
+		"sk-ant-oat01-" + strings.Repeat("a", 20),
+		"sk-ant-oat01-" + strings.Repeat("Z9_-", 128),
+	} {
+		if !ValidClaudeSetupToken(token) {
+			t.Fatalf("valid setup token rejected: %d bytes", len(token))
+		}
+	}
+	for _, token := range []string{
+		"",
+		"not-a-token",
+		"sk-ant-oat01-" + strings.Repeat("a", 19),
+		"sk-ant-oat01-" + strings.Repeat("a", 513),
+		"sk-ant-api03-" + strings.Repeat("a", 32),
+		" sk-ant-oat01-" + strings.Repeat("a", 32),
+		"sk-ant-oat01-" + strings.Repeat("a", 32) + "\n",
+		"sk-ant-oat01-" + strings.Repeat("a", 32) + "!",
+	} {
+		if ValidClaudeSetupToken(token) {
+			t.Fatalf("invalid setup token accepted: %q", token)
+		}
+	}
+}

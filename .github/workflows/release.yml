@@ -28,58 +28,70 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/check-cli-upgrades.mjs
+      - name: Install pinned Agent Layer CLI for hermetic integration tests
+        run: |
+          curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v0.22.0/al-linux-amd64 --output "$RUNNER_TEMP/al"
+          echo "ea16cc701e4ce62eb079e1d0520a56eb05f1d406fa6a72adda1998f79ff656e0  $RUNNER_TEMP/al" | sha256sum --check
+          chmod 0555 "$RUNNER_TEMP/al"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Validate and test
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
-          go test ./...
-          node --test scripts/review-diagnostics.test.mjs scripts/check-cli-upgrades.test.mjs
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]] || {
+            jq -nc --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" \
+              '{level:"ERROR",msg:"release_tag_invalid",reason:"tag_not_semver",detail:"Release tags must be vMAJOR.MINOR.PATCH with an optional prerelease suffix",run_id:$run_id,run_attempt:$run_attempt,ref:$ref,sha:$sha}' >&2
+            exit 1
+          }
+          # Qualification packages a real release, which synthesizes with the
+          # infrastructure dependencies.
           npm ci --prefix infrastructure
+          # Same local qualification as the required PR job, so a direct tag
+          # cannot publish without service-integration, race and vet evidence.
+          node scripts/qualify.mjs local
           npm run lint --prefix infrastructure
           npm run build --prefix infrastructure
           npm test --prefix infrastructure -- --runInBand
+      - name: Retain qualification reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-qualification
+          include-hidden-files: true
+          if-no-files-found: warn
+          path: |
+            .agent-layer/tmp/qualification-*/report.json
+            .agent-layer/tmp/qualification-*/*.log
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Publish images and package binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
         run: |
           # Let GITHUB_TOKEN create and connect release packages automatically.
           # Keep this namespace separate from manually published demo packages.
           export IMAGE_NAMESPACE="${GITHUB_REPOSITORY_OWNER,,}/mar"
-          node --input-type=module <<'JS'
-          import { spawnSync } from 'node:child_process';
-          const [owner, repo] = process.env.IMAGE_NAMESPACE.split('/');
-          for (const target of ['trusted','codex','claude','antigravity','grok','webhook','review-status','management']) {
-            const result = spawnSync('gh', ['api', `/orgs/${owner}/packages/container/${encodeURIComponent(`${repo}/${target}`)}`], {encoding:'utf8'});
-            const pkg = JSON.parse(result.stdout);
-            if (result.status === 0 ? pkg.visibility !== 'private' : pkg.status !== '404') {
-              throw new Error(`Package ${target} must be absent or private: ${result.stderr}`);
-            }
-          }
-          JS
+          # Every privacy result is one correlated JSON line naming the
+          # package and a stable reason; gh output is never echoed.
+          node scripts/package-release-privacy.mjs before_push
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           mkdir -p .agent-layer/tmp/release-images
-          for target in trusted codex claude antigravity grok webhook review-status management; do
+          # scripts/package-release.mjs holds the only release target list.
+          targets="$(node --input-type=module -e "import {targets} from './scripts/package-release.mjs'; console.log(targets.join(' '))")"
+          for target in $targets; do
             image="ghcr.io/$IMAGE_NAMESPACE/$target:$TAG"
-            package_name="${IMAGE_NAMESPACE#*/}/${target}"
-            encoded_package_name="$(jq -rn --arg package "$package_name" '$package | @uri')"
             docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
               --target "$target" --file docker/Dockerfile --tag "$image" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --metadata-file ".agent-layer/tmp/release-images/$target.json" --push .
             # GITHUB_TOKEN omits repository metadata from this API response.
             # The authenticated push above verifies workflow write access.
-            if ! gh api "/orgs/${IMAGE_NAMESPACE%%/*}/packages/container/${encoded_package_name}" \
-              | jq -e '.visibility == "private"' >/dev/null; then
-              echo "Package $target could not be verified as private" >&2
-              exit 1
-            fi
+            node scripts/package-release-privacy.mjs after_push --target "$target"
           done
           node --input-type=module <<'JS'
           import fs from 'node:fs';
-          const targets = ['trusted','codex','claude','antigravity','grok','webhook','review-status','management'];
+          import { targets } from './scripts/package-release.mjs';
           const images = Object.fromEntries(targets.map(target => {
             const metadata = JSON.parse(fs.readFileSync(`.agent-layer/tmp/release-images/${target}.json`));
             return [target, `ghcr.io/${process.env.IMAGE_NAMESPACE}/${target}@${metadata['containerimage.digest']}`];

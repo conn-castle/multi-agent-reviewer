@@ -12,6 +12,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 type fakeSSM struct {
@@ -39,6 +40,10 @@ func TestLoadDeploymentPreservesSafeServiceDiagnosis(t *testing.T) {
 	details, ok := artifacts.ServiceDetails(err)
 	if !ok || details.Service != "SSM" || details.Operation != "GetParameter" || details.Code != "AccessDeniedException" || strings.Contains(err.Error(), "sensitive response") {
 		t.Fatalf("lost safe service diagnosis: %+v %v", details, err)
+	}
+	// The authored detail names what could not be read, not only the code.
+	if detail := reviewer.FailureMessage(err); !strings.HasPrefix(detail, "deployment snapshot could not be read: ") || !strings.Contains(detail, "code=AccessDeniedException") {
+		t.Fatalf("detail=%q", detail)
 	}
 }
 
@@ -129,6 +134,10 @@ func TestLoadClientsWrapsConfigurationError(t *testing.T) {
 	if !strings.Contains(err.Error(), "AWS configuration could not be loaded") {
 		t.Fatalf("unexpected error message: %v", err)
 	}
+	// The SDK text names the profile; only the MAR message is rendered.
+	if detail := reviewer.FailureMessage(err); detail != err.Error() || strings.Contains(detail, "nonexistent-profile-12345") {
+		t.Fatalf("detail=%q", detail)
+	}
 }
 
 func TestLoadClientsValidatesRegion(t *testing.T) {
@@ -154,5 +163,17 @@ func TestLoadClientsSucceedsWithConfiguredRegion(t *testing.T) {
 	}
 	if clients.SSM == nil || clients.SFN == nil || clients.ECS == nil {
 		t.Fatal("expected non-nil SSM, SFN, and ECS clients")
+	}
+}
+
+func TestLoadOutputsKeepsServiceCodeNotSDKText(t *testing.T) {
+	cause := &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "sensitive SDK text"}
+	_, err := LoadOutputs(context.Background(), &fakeSSM{err: cause})
+	detail, ok := artifacts.ServiceDetails(err)
+	if !ok || detail.Service != "SSM" || detail.Operation != "GetParameter" || detail.Code != "ParameterNotFound" || !errors.Is(err, cause) {
+		t.Fatalf("detail=%+v err=%v", detail, err)
+	}
+	if !strings.HasPrefix(err.Error(), "hosted operational configuration could not be read: ") || strings.Contains(err.Error(), "sensitive SDK text") {
+		t.Fatalf("err=%v", err)
 	}
 }

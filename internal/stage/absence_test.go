@@ -1,0 +1,194 @@
+package stage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"path"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+)
+
+// accessDenied is S3's answer to a read of an absent key when the caller's
+// s3:ListBucket grant is conditioned on s3:prefix.
+type accessDenied struct{}
+
+func (accessDenied) Error() string       { return "AccessDenied" }
+func (accessDenied) HTTPStatusCode() int { return 403 }
+
+// deniedMissStore answers reads of absent keys with 403 and has no exact-key
+// probe, like a role without list authority.
+type deniedMissStore struct{ *memStore }
+
+func (s deniedMissStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
+	size, sum, err := s.memStore.GetExact(ctx, bucket, key, dest, max)
+	if errors.As(err, new(notFound)) {
+		return 0, "", accessDenied{}
+	}
+	return size, sum, err
+}
+
+// conditionedListStore adds the exact-key listing probe that a conditioned
+// s3:ListBucket grant allows, or denies it.
+type conditionedListStore struct {
+	deniedMissStore
+	listDenied  bool
+	deniedReads int
+}
+
+func (s *conditionedListStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
+	size, sum, err := s.deniedMissStore.GetExact(ctx, bucket, key, dest, max)
+	if errors.As(err, new(accessDenied)) {
+		s.deniedReads++
+	}
+	return size, sum, err
+}
+
+func (s *conditionedListStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
+	if s.listDenied {
+		return false, accessDenied{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.objects[key]
+	return ok, nil
+}
+
+var absenceStores = []struct {
+	name   string
+	wrap   func(*memStore) artifacts.Store
+	absent bool
+}{
+	{"exact probe proves absence", func(m *memStore) artifacts.Store { return &conditionedListStore{deniedMissStore: deniedMissStore{m}} }, true},
+	{"denied probe is not absence", func(m *memStore) artifacts.Store {
+		return &conditionedListStore{deniedMissStore: deniedMissStore{m}, listDenied: true}
+	}, false},
+	{"denied read without a probe is not absence", func(m *memStore) artifacts.Store { return deniedMissStore{m} }, false},
+}
+
+func TestConditionedListingStillIdentifiesMissingExtraction(t *testing.T) {
+	for _, tc := range absenceStores {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newMemStore()
+			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, codexReview})
+			if r := extract(t, base, ids[0], reviewAgent); r.Status != manifests.ExtractionRecorded {
+				t.Fatalf("sibling extraction: %v", r.Err)
+			}
+			result := group(t, tc.wrap(base), ids, reviewAgent)
+			m := loadNormalization(t, base, result)
+			want := "reviewer claude extraction failed verification"
+			if tc.absent {
+				want = "reviewer claude has no committed extraction"
+			}
+			if m.Outcome != "failed" || !strings.Contains(m.Failure, want) {
+				t.Fatalf("outcome=%s failure=%q want %q", m.Outcome, m.Failure, want)
+			}
+		})
+	}
+}
+
+func TestConditionedListingStillIdentifiesMissingProviderCompletion(t *testing.T) {
+	for _, tc := range absenceStores {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newMemStore()
+			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
+			delete(base.objects, base.key(manifests.ProviderAttemptPath(reviewer.Codex, ids[0].AttemptID)))
+			_, err := LoadProviderAttempts(context.Background(), tc.wrap(base), testBucket, testRun, ids)
+			want := "provider completion manifest could not be loaded"
+			if tc.absent {
+				want = "provider completion manifest is missing"
+			}
+			if err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Fatalf("err=%v want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestConditionedListingStillRecordsExtractionLaunchFailure(t *testing.T) {
+	for _, tc := range absenceStores {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newMemStore()
+			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
+			f := ExtractionLaunchFailure{
+				Identity: ExtractionIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, NormalizationAttemptID: testNorm},
+				Bucket:   testBucket, Error: "States.TaskFailed",
+				ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run",
+			}
+			store := tc.wrap(base)
+			r, err := RecordExtractionLaunchFailure(context.Background(), store, fixedNow, f)
+			if tc.absent {
+				if err != nil || !ExtractionCommitted(r) || r.Manifest.RecordedBy != "orchestration" {
+					t.Fatalf("absent manifest was not recorded: %+v err=%v", r, err)
+				}
+				// Absence is expected here: it is probed first, so no denied
+				// read (and no misleading access-failure log) precedes it.
+				if probe, ok := store.(*conditionedListStore); ok && probe.deniedReads != 0 {
+					t.Fatalf("absent manifest was read before probing: %d denied reads", probe.deniedReads)
+				}
+				return
+			}
+			var classified *reviewer.Error
+			if err == nil || !errors.As(err, &classified) || classified.Message != "extraction manifest existence check failed" || reviewer.Classify(err) != ClassificationArtifactTransfer {
+				t.Fatalf("unproven absence was treated as absent: %+v err=%v", r, err)
+			}
+			if !errors.As(err, new(accessDenied)) {
+				t.Fatalf("denial cause was dropped: %v", err)
+			}
+			if len(base.keysUnder(path.Dir(manifests.ExtractionAttemptPath(reviewer.Codex, testNorm)))) != 0 {
+				t.Fatal("wrote evidence without proving the canonical manifest absent")
+			}
+		})
+	}
+}
+
+// A provider attempt that failed before resolving its snapshot and settings
+// records no selection; the published availability line names the run's
+// configured selection for that reviewer, never a guessed default.
+func TestUnresolvedAttemptPublishesConfiguredSelection(t *testing.T) {
+	d := reviewsettings.Empty()
+	d.Defaults.Reviewers[reviewer.Codex] = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "codex-configured", Reasoning: "medium"}}
+	d.Defaults.Reviewers[reviewer.Claude] = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-configured", Reasoning: "high", ReviewIntensity: "low"}}
+	snapshot, err := d.Resolve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemStore()
+	ids := seedRunWithSettings(t, store, &snapshot, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, ""})
+	started := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	early := NewProviderManifest(testRun, reviewer.Claude, ids[1].AttemptID, manifests.UnresolvedSelection, manifests.UnresolvedSelection, "", 0, started)
+	early.Outcome, early.Classification, early.CompletedAt = "failed", string(reviewer.LaunchFailed), started.Format(time.RFC3339)
+	raw, err := EncodeAttempt(early)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded, _ := manifests.DecodeProviderAttempt(raw); !decoded.UnverifiedInput() {
+		t.Fatal("early failure no longer identifies unverified input")
+	}
+	store.put(t, manifests.ProviderAttemptPath(reviewer.Claude, ids[1].AttemptID), raw)
+	if r := extract(t, store, ids[0], reviewAgent); r.Status != manifests.ExtractionRecorded {
+		t.Fatalf("sibling extraction: %v", r.Err)
+	}
+	result := group(t, store, ids, reviewAgent)
+	loadNormalization(t, store, result)
+	if result.Review == nil {
+		t.Fatalf("grouping did not publish: %v", result.Err)
+	}
+	published, err := json.Marshal(result.Review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(published), "Claude · claude-configured · high reasoning · low review unavailable (launch_failed).") {
+		t.Fatalf("availability line lacks the configured selection: %s", published)
+	}
+	if strings.Contains(string(published), manifests.UnresolvedSelection) {
+		t.Fatalf("published a placeholder selection: %s", published)
+	}
+}

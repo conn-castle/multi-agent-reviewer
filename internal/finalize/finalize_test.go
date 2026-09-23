@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestDecodeRequestRejectsBodiesAndUnknownFields(t *testing.T) {
@@ -61,13 +62,13 @@ func TestHasExactMarkerRejectsSubstring(t *testing.T) {
 	}
 }
 
-func TestFindMarkerIgnoresOtherAuthorsAndPendingDrafts(t *testing.T) {
+func TestFindMarkerIgnoresPendingDraftBeforeSubmittedReview(t *testing.T) {
 	runID := "abcdefghijklmnop"
 	marker := MarkerLine(runID)
 	body := "# Multi-agent review\n\nLooks good.\n\n" + marker
 	commit := strings.Repeat("b", 40)
 	pages, err := json.Marshal([]any{
-		[]map[string]any{{"id": 1, "body": body, "state": "COMMENTED", "html_url": "https://example.test/1", "commit_id": commit, "submitted_at": "2026-09-04T00:00:00Z", "user": map[string]any{"login": "other"}}},
+		[]map[string]any{{"id": 1, "body": "Unrelated review", "state": "COMMENTED", "html_url": "https://example.test/1", "commit_id": commit, "submitted_at": "2026-09-04T00:00:00Z", "user": map[string]any{"login": "other"}}},
 		[]map[string]any{{"id": 2, "body": body, "state": "PENDING", "html_url": "https://example.test/2", "commit_id": commit, "user": map[string]any{"login": "publisher"}}},
 		[]map[string]any{{"id": 3, "body": body, "state": "COMMENTED", "html_url": "https://example.test/3", "commit_id": commit, "submitted_at": "2026-09-04T00:00:00Z", "user": map[string]any{"login": "publisher"}}},
 	})
@@ -146,18 +147,18 @@ func TestVerifiedProviderAvailabilityIsVisibleExactlyOnce(t *testing.T) {
 	line := "Antigravity · gemini unavailable (launch_failed)."
 	review := normalize.Review{OverallMarkdown: "Summary.\n\n" + line, Event: normalize.EventComment}
 	providers := []manifests.ProviderAttempt{{Provider: reviewer.Antigravity, Model: "gemini", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
-	appendVerifiedProviderAvailability(&review, providers)
+	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
 	if strings.Count(review.OverallMarkdown, line) != 1 {
 		t.Fatalf("availability duplicated: %s", review.OverallMarkdown)
 	}
 	review.OverallMarkdown = "Summary."
-	appendVerifiedProviderAvailability(&review, providers)
+	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
 	if !strings.Contains(review.OverallMarkdown, line) {
 		t.Fatalf("verified failed provider omitted: %s", review.OverallMarkdown)
 	}
 	labeled := manifests.ProviderAttempt{Provider: reviewer.Claude, Model: "opus", ReviewerID: "reviewer-00000000-0000-4000-8000-000000000001", ReviewerLabel: "Opus comparison", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}
 	review.OverallMarkdown = "Summary."
-	appendVerifiedProviderAvailability(&review, []manifests.ProviderAttempt{labeled})
+	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, []manifests.ProviderAttempt{labeled})
 	if !strings.Contains(review.OverallMarkdown, "Opus comparison") || strings.Contains(review.OverallMarkdown, labeled.ReviewerID) {
 		t.Fatalf("labeled availability=%s", review.OverallMarkdown)
 	}
@@ -167,7 +168,7 @@ func TestVerifiedProviderAvailabilityPreservesNearLimitUTF8Finding(t *testing.T)
 	original := "Original finding: " + strings.Repeat("界", (normalize.MaxOverallMarkdownBytes-len("Original finding: "))/len("界"))
 	review := normalize.Review{OverallMarkdown: original, Event: normalize.EventComment}
 	providers := []manifests.ProviderAttempt{{Provider: reviewer.Antigravity, Model: "gemini", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
-	appendVerifiedProviderAvailability(&review, providers)
+	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
 	if !strings.HasPrefix(review.OverallMarkdown, original) || review.OverallMarkdown[:len(original)] != original {
 		t.Fatal("availability annotation rewrote or dropped the original UTF-8 finding")
 	}
@@ -184,7 +185,7 @@ func TestVerifiedProviderAvailabilityFailsAtGenuineRenderedLimitWithoutTruncatio
 	original := strings.Repeat("x", normalize.MaxOverallMarkdownBytes)
 	review := normalize.Review{OverallMarkdown: original, Event: normalize.EventComment}
 	providers := []manifests.ProviderAttempt{{Provider: reviewer.Grok, Model: strings.Repeat("m", normalize.PublicationReserveBytes+1), Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
-	appendVerifiedProviderAvailability(&review, providers)
+	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
 	if !strings.HasPrefix(review.OverallMarkdown, original) {
 		t.Fatal("availability annotation truncated the original finding")
 	}
@@ -418,7 +419,7 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)
-			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure("S3", "GetObject", fx.key(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)), finalizerServiceError{code: tc.code, status: tc.status})}
+			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", fx.key(manifests.ProviderAttemptPath(reviewer.Codex, fx.providerID)), finalizerServiceError{code: tc.code, status: tc.status})}
 			_, err := Run(context.Background(), fx.request(true), Deps{Store: store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
 			if err == nil || !strings.Contains(err.Error(), "code="+tc.code) || !strings.Contains(err.Error(), "request_id=request-789") {
 				t.Fatalf("diagnosis was erased: %v", err)
@@ -517,7 +518,7 @@ func TestFinalizeRejectsExistingPublicationOnDifferentCommit(t *testing.T) {
 
 func TestVerifyRejectsCredentialBearingCanonicalOutput(t *testing.T) {
 	fx := newFixture(t)
-	secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"APPROVE","inline_comments":[]}` + "\n")
+	secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"COMMENT","inline_comments":[]}` + "\n")
 	fx.replaceNormalized(secret)
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
 		t.Fatal("credential-bearing canonical output was accepted")
@@ -547,7 +548,7 @@ func TestVerifyRejectsFailedNormalizationWithMismatchedOptionalInput(t *testing.
 
 func TestVerifyRejectsCanonicalByteMismatch(t *testing.T) {
 	fx := newFixture(t)
-	compact, err := json.Marshal(normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventApprove, InlineComments: []normalize.InlineComment{}})
+	compact, err := json.Marshal(normalize.Review{OverallMarkdown: "Looks good.", Event: normalize.EventComment, InlineComments: []normalize.InlineComment{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +560,7 @@ func TestVerifyRejectsCanonicalByteMismatch(t *testing.T) {
 
 func TestFinalizePreservesInlineLocations(t *testing.T) {
 	fx := newFixture(t)
-	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Mixed findings.","event":"REQUEST_CHANGES","inline_comments":[{"body":"On the hunk.","path":"README","line":1,"side":"RIGHT"}]}`))
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Mixed findings.","event":"COMMENT","inline_comments":[{"body":"On the hunk.","path":"README","line":1,"side":"RIGHT"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,7 +580,7 @@ func TestFinalizePreservesInlineLocations(t *testing.T) {
 
 func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
 	fx := newFixture(t)
-	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[{"body":"bad","path":"README","line":99,"side":"RIGHT"}]}`))
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"COMMENT","inline_comments":[{"body":"bad","path":"README","line":99,"side":"RIGHT"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +601,7 @@ func TestFinalizePreservesOffDiffInlineLocation(t *testing.T) {
 
 func TestFinalizeReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
 	fx := newFixture(t)
-	raw := []byte(`{"overall_markdown":"Check navigation.","event":"REQUEST_CHANGES","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}]}`)
+	raw := []byte(`{"overall_markdown":"Check navigation.","event":"COMMENT","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}]}`)
 	canonical, err := normalize.Canonicalize(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -640,13 +641,22 @@ type fixture struct {
 	runID      string
 	providerID string
 	normID     string
+	native     []byte
 	run        prepare.Manifest
 	provider   manifests.ProviderAttempt
+	failed     []manifests.ProviderAttempt
+	extraction manifests.ExtractionAttempt
 	norm       manifests.NormalizationAttempt
+	warnings   manifests.FidelityWarnings
 	diff       []byte
+	extracted  []byte
+	evidence   []byte
 	canonical  []byte
-	modelInput []byte
 }
+
+// fixtureFindingID is the host finding ID of the fixture's single extracted
+// finding: reviewer key plus the tool's first opaque entry ID.
+const fixtureFindingID = "codex-entry-1"
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
@@ -656,6 +666,8 @@ func newFixture(t *testing.T) *fixture {
 		runID:      "abcdefghijklmnop",
 		providerID: "codexattempt0001",
 		normID:     "aggregatenorm000",
+		native:     []byte("useful review"),
+		evidence:   []byte(`{"calls":[]}` + "\n"),
 		diff: []byte(`diff --git a/README b/README
 --- a/README
 +++ b/README
@@ -664,21 +676,12 @@ func newFixture(t *testing.T) *fixture {
 +widget
 `),
 	}
-	native := []byte("useful review")
-	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"APPROVE","inline_comments":[]}`))
+	fx.extracted = extractFindings(t, fx.native, `{"kind":"finding","start_index":0,"end_index":13,"body":"useful review","comment":"### Useful review\n\nThe native review reports a useful issue."}`)
+	canonical, err := normalize.Canonicalize([]byte(`{"overall_markdown":"1 of 1 reviewer completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n### Useful review\n\nThe native review reports a useful issue.","event":"COMMENT","inline_comments":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	fx.canonical = append([]byte(nil), canonical.Canonical...)
-	composed, err := normalize.ComposeModelInput([]normalize.ProviderSource{{
-		Provider:       reviewer.Codex,
-		Classification: string(reviewer.Success),
-		Body:           native,
-	}}, fx.diff)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.modelInput = composed
 	fx.run = prepare.Manifest{
 		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             fx.runID,
@@ -711,8 +714,28 @@ func newFixture(t *testing.T) *fixture {
 		StartedAt:      "2026-09-04T04:00:00Z",
 		CompletedAt:    "2026-09-04T04:01:00Z",
 		ElapsedMS:      1000,
-		NativeOutput:   &manifests.RetainedObject{Path: "native-output", SizeBytes: int64(len(native)), SHA256: sumOf(native)},
+		NativeOutput:   &manifests.RetainedObject{Path: "native-output", SizeBytes: int64(len(fx.native)), SHA256: sumOf(fx.native)},
 	}
+	extractInstruction, extractVersion, _ := normalize.InstructionFor(normalize.OpExtract)
+	fx.extraction = manifests.ExtractionAttempt{
+		SchemaVersion:          manifests.ExtractionAttemptSchema,
+		RunID:                  fx.runID,
+		Provider:               reviewer.Codex,
+		ProviderAttemptID:      fx.providerID,
+		NormalizationAttemptID: fx.normID,
+		Model:                  "gpt-5.6-luna",
+		Reasoning:              "low",
+		Outcome:                "success",
+		Classification:         "success",
+		StartedAt:              "2026-09-04T04:01:00Z",
+		CompletedAt:            "2026-09-04T04:01:30Z",
+		ElapsedMS:              30000,
+		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: int64(len(extractInstruction)), SHA256: sumOf([]byte(extractInstruction)), Version: extractVersion},
+		ExtractionOutput:       &manifests.RetainedObject{Path: "extraction-output", SizeBytes: int64(len(fx.extracted)), SHA256: sumOf(fx.extracted)},
+		CallLog:                &manifests.RetainedObject{Path: "call-log", SizeBytes: 3, SHA256: sumOf([]byte("[]\n"))},
+		ExecutionEvidence:      &reviewer.EvidenceReference{Path: manifests.ExtractionPath(reviewer.Codex, fx.normID, "evidence/call-1/index.json"), SizeBytes: int64(len(fx.evidence)), SHA256: sumOf(fx.evidence), Complete: true},
+	}
+	groupInstruction, groupVersion, _ := normalize.InstructionFor(normalize.OpGroup)
 	fx.norm = manifests.NormalizationAttempt{
 		SchemaVersion:          manifests.NormalizationAttemptSchema,
 		RunID:                  fx.runID,
@@ -724,55 +747,135 @@ func newFixture(t *testing.T) *fixture {
 		StartedAt:              "2026-09-04T04:01:00Z",
 		CompletedAt:            "2026-09-04T04:02:00Z",
 		ElapsedMS:              1000,
-		RawModelOutputSHA256:   sumOf(fx.canonical),
+		RawModelOutputSHA256:   sumOf([]byte(`{"groups":[],"warnings":[]}`)),
 		NormalizedOutput:       &manifests.RetainedObject{Path: "normalized-output", SizeBytes: int64(len(fx.canonical)), SHA256: sumOf(fx.canonical)},
-		DraftOutput:            &manifests.RetainedObject{Path: "draft-output", SizeBytes: int64(len(fx.canonical)), SHA256: sumOf(fx.canonical)},
 		CallLog:                &manifests.RetainedObject{Path: "call-log", SizeBytes: 3, SHA256: sumOf([]byte("[]\n"))},
-		ModelInput:             &manifests.RetainedObject{Path: "model-input", SizeBytes: int64(len(fx.modelInput)), SHA256: sumOf(fx.modelInput)},
-		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: int64(len(normalize.Instruction)), SHA256: sumOf([]byte(normalize.Instruction)), Version: normalize.InstructionVersion},
+		Instruction:            &manifests.VersionedObject{Path: "instruction", SizeBytes: int64(len(groupInstruction)), SHA256: sumOf([]byte(groupInstruction)), Version: groupVersion},
 		OutputSchema:           &manifests.VersionedObject{Path: "output-schema", SizeBytes: 2, SHA256: sumOf([]byte("{}")), Version: normalize.SchemaVersion},
 	}
+	fx.warnings = manifests.FidelityWarnings{SchemaVersion: manifests.FidelityWarningsSchema, RunID: fx.runID, NormalizationAttemptID: fx.normID, Warnings: []manifests.FidelityWarningRecord{}}
 	fx.putAll()
 	return fx
 }
 
+// extractFindings records entries through the real findings tool and returns
+// the completed source-extraction document.
+func extractFindings(t *testing.T, native []byte, entries ...string) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	source, state := dir+"/native-output", dir+"/findings.json"
+	if err := os.WriteFile(source, native, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(key string) string {
+		switch key {
+		case "MAR_FINDINGS_SOURCE":
+			return source
+		case "MAR_FINDINGS_STATE":
+			return state
+		}
+		return ""
+	}
+	var out bytes.Buffer
+	for _, entry := range entries {
+		if normalize.RunFindingTool([]string{"add"}, strings.NewReader(entry), &out, &out, env) != 0 {
+			t.Fatalf("add: %s", out.String())
+		}
+	}
+	if normalize.RunFindingTool([]string{"finish"}, strings.NewReader(""), &out, &out, env) != 0 {
+		t.Fatalf("finish: %s", out.String())
+	}
+	raw, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// putAll writes every object and then each manifest after the objects it
+// links, mirroring the stages' manifest-last commit order.
 func (fx *fixture) putAll() {
 	fx.putBytes("checkout.tar.gz", []byte("checkout"))
 	fx.putBytes("diff.patch", fx.diff)
 	runRaw := fx.putJSON("run-manifest.json", fx.run)
 	size, sum := artifacts.HashBytes(runRaw)
+	runLink := manifests.LinkedObject{Path: "run-manifest.json", SizeBytes: size, SHA256: sum}
 	fx.provider.Input.RunManifestSizeBytes = size
 	fx.provider.Input.RunManifestSHA256 = sum
-	providerRaw := fx.putJSON(manifests.ProviderAttemptPath(fx.provider.Provider, fx.provider.ProviderAttemptID), fx.provider)
+	providerPath := manifests.ProviderAttemptPath(fx.provider.Provider, fx.provider.ProviderAttemptID)
+	providerRaw := fx.putJSON(providerPath, fx.provider)
 	psize, psum := artifacts.HashBytes(providerRaw)
 	native := LinkedNative(fx)
-	fx.norm.Input = &manifests.NormalizationInput{
-		RunManifest: manifests.LinkedObject{Path: "run-manifest.json", SizeBytes: size, SHA256: sum},
-		Diff:        manifests.LinkedObject{Path: "diff.patch", SizeBytes: int64(len(fx.diff)), SHA256: sumOf(fx.diff)},
-		ModelInput:  manifests.LinkedObject{Path: "model-input", SizeBytes: int64(len(fx.modelInput)), SHA256: sumOf(fx.modelInput)},
-		Providers: []manifests.NormalizationProviderInput{{
-			Provider:          fx.provider.Provider,
-			ProviderAttemptID: fx.provider.ProviderAttemptID,
-			AttemptManifest:   manifests.LinkedObject{Path: manifests.ProviderAttemptPath(fx.provider.Provider, fx.provider.ProviderAttemptID), SizeBytes: psize, SHA256: psum},
-			NativeOutput:      &native,
-		}},
+	fx.putBytes(manifests.ProviderOutputPath(fx.provider.Provider, fx.provider.ProviderAttemptID), fx.native)
+
+	providers := []manifests.NormalizationProviderInput{{
+		Provider:          fx.provider.Provider,
+		ProviderAttemptID: fx.provider.ProviderAttemptID,
+		AttemptManifest:   manifests.LinkedObject{Path: providerPath, SizeBytes: psize, SHA256: psum},
+		NativeOutput:      &native,
+	}}
+	for i := range fx.failed {
+		// An attempt that failed before reading the run manifest stays unlinked.
+		if !fx.failed[i].UnverifiedInput() {
+			fx.failed[i].Input.RunManifestSizeBytes = size
+			fx.failed[i].Input.RunManifestSHA256 = sum
+		}
+		path := manifests.ProviderAttemptPath(fx.failed[i].Provider, fx.failed[i].ProviderAttemptID)
+		fsize, fsum := artifacts.HashBytes(fx.putJSON(path, fx.failed[i]))
+		providers = append(providers, manifests.NormalizationProviderInput{
+			ReviewerID:        fx.failed[i].ReviewerID,
+			Provider:          fx.failed[i].Provider,
+			ProviderAttemptID: fx.failed[i].ProviderAttemptID,
+			AttemptManifest:   manifests.LinkedObject{Path: path, SizeBytes: fsize, SHA256: fsum},
+		})
 	}
-	fx.putJSON(manifests.ProviderAttemptPath(fx.provider.Provider, fx.provider.ProviderAttemptID), fx.provider)
-	fx.putBytes(manifests.ProviderOutputPath(fx.provider.Provider, fx.provider.ProviderAttemptID), []byte("useful review"))
-	fx.putBytes(manifests.NormalizationInstructionPath(fx.norm.NormalizationAttemptID), []byte(normalize.Instruction))
-	fx.putBytes(manifests.NormalizationSchemaPath(fx.norm.NormalizationAttemptID), []byte("{}"))
-	fx.putBytes(manifests.NormalizationModelInputPath(fx.norm.NormalizationAttemptID), fx.modelInput)
-	fx.putBytes(manifests.NormalizationOutputPath(fx.norm.NormalizationAttemptID), fx.canonical)
-	fx.putBytes(manifests.NormalizationDraftPath(fx.norm.NormalizationAttemptID), fx.canonical)
-	fx.putBytes(manifests.NormalizationCallLogPath(fx.norm.NormalizationAttemptID), []byte("[]\n"))
-	fx.putJSON(manifests.NormalizationAttemptPath(fx.norm.NormalizationAttemptID), fx.norm)
+
+	key := fx.extraction.ReviewerKey()
+	fx.extraction.Input = &manifests.ExtractionInput{
+		RunManifest:     runLink,
+		ProviderAttempt: manifests.LinkedObject{Path: providerPath, SizeBytes: psize, SHA256: psum},
+		Source:          native,
+	}
+	extractInstruction, _, _ := normalize.InstructionFor(normalize.OpExtract)
+	fx.putBytes(manifests.ExtractionPath(key, fx.normID, "instruction"), []byte(extractInstruction))
+	fx.putBytes(manifests.ExtractionPath(key, fx.normID, "extraction-output"), fx.extracted)
+	fx.putBytes(manifests.ExtractionPath(key, fx.normID, "call-log"), []byte("[]\n"))
+	fx.putBytes(fx.extraction.ExecutionEvidence.Path, fx.evidence)
+
+	fx.norm.Input = &manifests.NormalizationInput{
+		RunManifest: runLink,
+		Diff:        manifests.LinkedObject{Path: "diff.patch", SizeBytes: int64(len(fx.diff)), SHA256: sumOf(fx.diff)},
+		Providers:   providers,
+	}
+	groupInstruction, _, _ := normalize.InstructionFor(normalize.OpGroup)
+	fx.putBytes(manifests.NormalizationInstructionPath(fx.normID), []byte(groupInstruction))
+	fx.putBytes(manifests.NormalizationSchemaPath(fx.normID), []byte("{}"))
+	fx.putBytes(manifests.NormalizationOutputPath(fx.normID), fx.canonical)
+	fx.putBytes(manifests.NormalizationCallLogPath(fx.normID), []byte("[]\n"))
+	fx.putManifests()
+}
+
+// putManifests commits the extraction manifest, then the warnings and
+// normalization manifest that link it, after a test changes any of them.
+func (fx *fixture) putManifests() {
+	key := fx.extraction.ReviewerKey()
+	path := manifests.ExtractionAttemptPath(key, fx.normID)
+	esize, esum := artifacts.HashBytes(fx.putJSON(path, fx.extraction))
+	extraction := manifests.LinkedObject{Path: path, SizeBytes: esize, SHA256: esum}
+	fx.norm.Input.Providers[0].Extraction = &extraction
+	for i := range fx.warnings.Warnings {
+		fx.warnings.Warnings[i].Extraction = extraction
+	}
+	wsize, wsum := artifacts.HashBytes(fx.putJSON(manifests.NormalizationWarningsPath(fx.normID), fx.warnings))
+	fx.norm.Warnings = &manifests.RetainedObject{Path: "warnings", SizeBytes: wsize, SHA256: wsum}
+	fx.putJSON(manifests.NormalizationAttemptPath(fx.normID), fx.norm)
 }
 
 func LinkedNative(fx *fixture) manifests.LinkedObject {
 	return manifests.LinkedObject{
 		Path:      manifests.ProviderOutputPath(fx.provider.Provider, fx.provider.ProviderAttemptID),
-		SizeBytes: int64(len("useful review")),
-		SHA256:    sumOf([]byte("useful review")),
+		SizeBytes: int64(len(fx.native)),
+		SHA256:    sumOf(fx.native),
 	}
 }
 
@@ -790,6 +893,11 @@ func (fx *fixture) request(withNorm bool) Request {
 			Provider: fx.provider.Provider,
 			Attempt:  manifests.ObjectIdentity{Path: providerPath, SizeBytes: psize, SHA256: psum},
 		}},
+	}
+	for _, failed := range fx.failed {
+		path := manifests.ProviderAttemptPath(failed.Provider, failed.ProviderAttemptID)
+		fsize, fsum := artifacts.HashBytes(fx.store.objects[fx.key(path)])
+		req.ProviderAttempts = append(req.ProviderAttempts, ProviderAttemptRef{Provider: failed.Provider, ReviewerID: failed.ReviewerID, Attempt: manifests.ObjectIdentity{Path: path, SizeBytes: fsize, SHA256: fsum}})
 	}
 	if withNorm {
 		npath := manifests.NormalizationAttemptPath(fx.norm.NormalizationAttemptID)
@@ -817,7 +925,6 @@ func (fx *fixture) replaceNormalized(body []byte) {
 	fx.canonical = append([]byte(nil), body...)
 	fx.norm.NormalizedOutput.SizeBytes = int64(len(body))
 	fx.norm.NormalizedOutput.SHA256 = sumOf(body)
-	fx.norm.RawModelOutputSHA256 = sumOf(body)
 	fx.putBytes(manifests.NormalizationOutputPath(fx.norm.NormalizationAttemptID), body)
 	fx.putJSON(manifests.NormalizationAttemptPath(fx.norm.NormalizationAttemptID), fx.norm)
 }

@@ -3,11 +3,14 @@ package reviewsettings
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 var Providers = []string{"codex", "claude", "antigravity", "grok"}
@@ -147,13 +150,13 @@ func (s Settings) Validate() error {
 	}
 	if s.Instances != nil {
 		if s.Reviewers != nil {
-			return errors.New("choose reviewer_instances, not both reviewer formats")
+			return failure.New("choose reviewer_instances, not both reviewer formats")
 		}
 		if err := ValidateInstances(s.Instances); err != nil {
 			return err
 		}
 	} else if len(s.Reviewers) != len(Providers) {
-		return errors.New("settings must include all four reviewer configurations")
+		return failure.New("settings must include all four reviewer configurations")
 	}
 	for _, p := range Providers {
 		if s.Instances != nil {
@@ -161,22 +164,60 @@ func (s Settings) Validate() error {
 		}
 		r, ok := s.Reviewers[p]
 		if !ok {
-			return fmt.Errorf("missing %s settings", p)
+			return failure.New(fmt.Sprintf("missing %s settings", p))
 		}
 		if p != "claude" && r.ReviewIntensity != "" {
-			return errors.New("review intensity is only supported for Claude")
+			return failure.New("review intensity is only supported for Claude")
 		}
 		if err := r.Selection.Validate(); err != nil {
-			return fmt.Errorf("%s: %w", p, err)
+			return failure.Wrap(p+": "+err.Error(), err)
 		}
 	}
 	if err := s.Synthesis.Validate(); err != nil {
-		return fmt.Errorf("synthesis: %w", err)
+		return failure.Wrap("synthesis: "+err.Error(), err)
 	}
 	if s.Synthesis.ReviewIntensity != "" {
-		return errors.New("synthesis does not support review intensity")
+		return failure.New("synthesis does not support review intensity")
 	}
 	return nil
+}
+
+// MaxEnabledReviewers is the most reviewer instances one repository can
+// enable. The review workflow's Map runs every enabled reviewer in a single
+// wave (its concurrency is well above this limit), which the workflow timeout
+// assumes; more enabled reviewers is an invalid setting.
+const MaxEnabledReviewers = 10
+
+// MaxDocumentBytes is the largest encoded settings document that is stored.
+const MaxDocumentBytes = 350 * 1024
+
+// ErrTooManyReviewers marks settings that enable more than
+// MaxEnabledReviewers reviewers. They cannot be saved, and a review of a
+// repository whose stored settings exceed the limit is refused before any
+// work starts.
+var ErrTooManyReviewers = failure.New(fmt.Sprintf("at most %d reviewers can be enabled per repository", MaxEnabledReviewers))
+
+// EnabledReviewers counts enabled reviewer instances; several instances can
+// share one provider.
+func (s Settings) EnabledReviewers() int {
+	count := 0
+	for _, item := range s.ReviewerInstances() {
+		if item.Enabled {
+			count++
+		}
+	}
+	return count
+}
+
+// ValidateRoster rejects settings that enable more than MaxEnabledReviewers
+// reviewers with an error matching ErrTooManyReviewers whose MAR-authored
+// message names the count, the limit and the fix.
+func (s Settings) ValidateRoster() error {
+	count := s.EnabledReviewers()
+	if count <= MaxEnabledReviewers {
+		return nil
+	}
+	return failure.Wrap(fmt.Sprintf("%d reviewers are enabled, but at most %d reviewers can be enabled per repository; disable or remove reviewers in review settings", count, MaxEnabledReviewers), ErrTooManyReviewers)
 }
 
 func (s Settings) Enabled() []string {
@@ -191,9 +232,55 @@ func (s Settings) Enabled() []string {
 	return result
 }
 
+// Validate is the complete check a document must pass to be saved: its
+// stored structure and, for the installation defaults and every repository,
+// the enabled-reviewer roster limit.
 func (d Document) Validate() error {
+	if err := d.validateStored(); err != nil {
+		return err
+	}
+	if err := d.Defaults.ValidateRoster(); err != nil {
+		message := fmt.Sprintf("installation defaults: %d reviewers are enabled, but at most %d reviewers can be enabled per repository; disable or remove reviewers in the installation defaults", d.Defaults.EnabledReviewers(), MaxEnabledReviewers)
+		return failure.Wrap(message, &RosterError{Err: err})
+	}
+	for _, id := range slices.Sorted(maps.Keys(d.Repositories)) {
+		repositoryID, _ := strconv.ParseInt(id, 10, 64)
+		settings, err := d.resolve(repositoryID)
+		if err != nil {
+			// A repository override that no longer matches the defaults is
+			// reported by Resolve when that repository is reviewed; it is
+			// not a roster problem and has never blocked a save.
+			continue
+		}
+		if err := settings.ValidateRoster(); err != nil {
+			name := d.Repositories[id].Name
+			message := fmt.Sprintf("repository %s (ID %s): %d reviewers are enabled, but at most %d reviewers can be enabled per repository; open the review settings for %s and disable or remove reviewers there", name, id, settings.EnabledReviewers(), MaxEnabledReviewers, name)
+			return failure.Wrap(message, &RosterError{RepositoryID: repositoryID, Name: name, Err: err})
+		}
+	}
+	return nil
+}
+
+// RosterError locates the settings scope whose enabled reviewers exceed
+// MaxEnabledReviewers when Document.Validate refuses a document, so a caller
+// editing another scope can say the violation is elsewhere. RepositoryID is 0
+// for the installation defaults. It matches ErrTooManyReviewers.
+type RosterError struct {
+	RepositoryID int64
+	Name         string
+	Err          error
+}
+
+func (e *RosterError) Error() string { return failure.Message(e.Err) }
+func (e *RosterError) Unwrap() error { return e.Err }
+
+// validateStored checks what a stored document must satisfy to be read. It
+// omits the roster limit, so a document saved before the limit still loads and
+// resolves: the settings page can show and fix it, and review execution
+// refuses it with ErrTooManyReviewers instead of a generic storage failure.
+func (d Document) validateStored() error {
 	if d.Revision < 0 {
-		return errors.New("invalid configuration revision")
+		return failure.New("invalid configuration revision")
 	}
 	if err := d.Defaults.Validate(); err != nil {
 		return err
@@ -201,7 +288,7 @@ func (d Document) Validate() error {
 	for id, o := range d.Repositories {
 		if o.Instances != nil {
 			if o.Reviewers != nil {
-				return errors.New("choose reviewer_instances, not both reviewer formats")
+				return failure.New("choose reviewer_instances, not both reviewer formats")
 			}
 			if err := ValidateInstances(o.Instances); err != nil {
 				return err
@@ -212,45 +299,58 @@ func (d Document) Validate() error {
 		}
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
-			return errors.New("invalid repository identity")
+			return failure.New("invalid repository identity")
 		}
 		if o.Name == "" || len(o.Name) > 256 {
-			return errors.New("invalid repository name")
+			return failure.New("invalid repository name")
 		}
 		for p, r := range o.Reviewers {
 			if !Known(p) {
-				return fmt.Errorf("unknown reviewer %s", p)
+				return failure.New(fmt.Sprintf("unknown reviewer %s", p))
 			}
 			if p != "claude" && r.ReviewIntensity != "" {
-				return errors.New("review intensity is only supported for Claude")
+				return failure.New("review intensity is only supported for Claude")
 			}
 			if err := r.Selection.Validate(); err != nil {
-				return fmt.Errorf("%s: %w", p, err)
+				return failure.Wrap(p+": "+err.Error(), err)
 			}
 		}
 		if o.Synthesis != nil {
 			if o.Synthesis.ReviewIntensity != "" {
-				return errors.New("synthesis does not support review intensity")
+				return failure.New("synthesis does not support review intensity")
 			}
 			if err := o.Synthesis.Validate(); err != nil {
-				return fmt.Errorf("synthesis: %w", err)
+				return failure.Wrap("synthesis: "+err.Error(), err)
 			}
 		}
 	}
 	raw, err := json.Marshal(d)
-	if err != nil || len(raw) > 350*1024 {
-		return errors.New("configuration exceeds storage limit; remove unused repository overrides")
+	if err != nil || len(raw) > MaxDocumentBytes {
+		return ErrTooLarge
 	}
 	return nil
 }
 
+// Resolve returns the effective settings of one repository. It does not apply
+// the roster limit (see validateStored); execution checks the resolved
+// settings with Settings.ValidateRoster before any work starts.
 func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 	if repositoryID <= 0 {
-		return Snapshot{}, errors.New("repository identity is required")
+		return Snapshot{}, failure.New("repository identity is required")
 	}
-	if err := d.Validate(); err != nil {
+	if err := d.validateStored(); err != nil {
 		return Snapshot{}, err
 	}
+	s, err := d.resolve(repositoryID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{d.Revision, repositoryID, s}, nil
+}
+
+// resolve merges one repository's override into the installation defaults of
+// an already structurally valid document.
+func (d Document) resolve(repositoryID int64) (Settings, error) {
 	s := Settings{Reviewers: map[string]Reviewer{}, Synthesis: d.Defaults.Synthesis, AutomaticFollowups: d.Defaults.AutomaticFollowups}
 	if d.Defaults.Instances != nil {
 		s.Instances = append([]Instance{}, d.Defaults.Instances...)
@@ -277,7 +377,7 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 				}
 			}
 			if !matched {
-				return Snapshot{}, fmt.Errorf("repository override for %s no longer matches an installation reviewer; save its reviewer list in settings", p)
+				return Settings{}, failure.New(fmt.Sprintf("repository override for %s no longer matches an installation reviewer; save its reviewer list in settings", p))
 			}
 		} else {
 			s.Reviewers[p] = r
@@ -290,7 +390,7 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 	if o.Synthesis != nil {
 		s.Synthesis = *o.Synthesis
 	}
-	return Snapshot{d.Revision, repositoryID, s}, nil
+	return s, nil
 }
 
 // FollowupLimit excludes the initial review. An absent value preserves the
@@ -304,14 +404,14 @@ func (s Settings) FollowupLimit() int {
 
 func validateFollowups(value *int) error {
 	if value != nil && *value < 0 {
-		return errors.New("automatic follow-ups must be a non-negative whole number")
+		return failure.New("automatic follow-ups must be a non-negative whole number")
 	}
 	return nil
 }
 
 func (s Snapshot) Validate() error {
 	if s.Revision < 0 || s.RepositoryID <= 0 {
-		return errors.New("invalid settings snapshot identity")
+		return failure.New("invalid settings snapshot identity")
 	}
 	return s.Settings.Validate()
 }

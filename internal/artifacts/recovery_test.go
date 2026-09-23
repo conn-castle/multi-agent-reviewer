@@ -3,8 +3,10 @@ package artifacts
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 type unreliableS3 struct {
@@ -45,6 +49,11 @@ func (c *unreliableS3) GetObject(ctx context.Context, in *s3.GetObjectInput, opt
 	if c.mode == "read-denied" {
 		return nil, diagnosticAPIError{code: "AccessDenied", status: 403, request: "read-123"}
 	}
+	// A prefix-conditioned s3:ListBucket grant makes S3 answer a read of an
+	// absent key with 403 instead of 404.
+	if _, exists := c.objects[aws.ToString(in.Key)]; !exists && c.mode == "conditioned-transient" {
+		return nil, diagnosticAPIError{code: "AccessDenied", status: 403, request: "read-absent"}
+	}
 	out, err := c.memoryS3.GetObject(ctx, in, opts...)
 	if err == nil && (c.mode == "broken-download" && c.gets == 1 || c.mode == "broken-always") {
 		out.Body = io.NopCloser(io.MultiReader(strings.NewReader("ab"), brokenReader{}))
@@ -72,10 +81,15 @@ func TestVerifiedUploadRecovery(t *testing.T) {
 		success bool
 	}{
 		{"lost-response", 1, true}, {"transient", 2, true}, {"exhausted", 3, false}, {"denied", 1, false}, {"mismatch", 1, false}, {"read-denied", 1, false},
+		{"conditioned-transient", 2, true},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			t.Parallel()
 			c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: tc.mode}
+			if tc.mode == "read-denied" {
+				// A denied read and a denied exact-key probe never prove absence.
+				c.listErr = diagnosticAPIError{code: "AccessDenied", status: 403, request: "list-denied"}
+			}
 			body := []byte("abcdef")
 			size, sum := HashBytes(body)
 			key := "runs/abcdefghijklmnop/diff.patch"
@@ -86,8 +100,19 @@ func TestVerifiedUploadRecovery(t *testing.T) {
 			if tc.success && !bytes.Equal(c.objects[key], body) {
 				t.Fatal("upload did not preserve bytes")
 			}
-			if tc.mode == "mismatch" && string(c.objects[key]) != "different" {
-				t.Fatal("existing different object overwritten")
+			if tc.mode == "read-denied" {
+				d, ok := ServiceDetails(err)
+				if !ok || d.Operation != "ListObjectsV2" || d.RequestID != "list-denied" || failure.Message(err) != "artifact "+key+" upload could not be reconciled" {
+					t.Fatalf("denied existence probe was not reported: %+v %v", d, err)
+				}
+			}
+			if tc.mode == "mismatch" {
+				if string(c.objects[key]) != "different" {
+					t.Fatal("existing different object overwritten")
+				}
+				if !errors.Is(err, ErrIntegrity) || failure.Message(err) != "artifact "+key+" upload could not be reconciled" || err.Error() != failure.Message(err) {
+					t.Fatalf("different existing bytes were not an authored integrity failure: %v", err)
+				}
 			}
 		})
 	}
@@ -151,5 +176,125 @@ func TestCancelledUploadDoesNotWrite(t *testing.T) {
 	err := PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/diff.patch", strings.NewReader("a"), size, sum, "text/plain")
 	if !errors.Is(err, context.Canceled) || c.putsAttempted != 0 {
 		t.Fatalf("puts=%d err=%v", c.putsAttempted, err)
+	}
+}
+
+// An ambiguous upload failure under a prefix-conditioned ListBucket grant is
+// resolved by the exact-key probe, so normal recovery never reads the absent
+// object and never logs its 403 as an ERROR service_failure.
+func TestAmbiguousUploadProbesBeforeReadingAbsentObject(t *testing.T) {
+	logs := captureLogs(t)
+	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: "conditioned-transient"}
+	body := []byte("abcdef")
+	size, sum := HashBytes(body)
+	key := "runs/abcdefghijklmnop/diff.patch"
+	if err := PutVerified(context.Background(), &S3{Client: c}, "mar-test", key, bytes.NewReader(body), size, sum, "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if c.putsAttempted != 2 || c.gets != 0 || !bytes.Equal(c.objects[key], body) {
+		t.Fatalf("puts=%d gets=%d", c.putsAttempted, c.gets)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logs()), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		if record["msg"] == "service_failure" && record["operation"] == "GetObject" {
+			t.Fatalf("recovery read the absent object: %v", record)
+		}
+		if record["msg"] == "operation_recovered" && record["operation"] != "s3_upload" {
+			t.Fatalf("unexpected recovery record: %v", record)
+		}
+	}
+}
+
+// serviceFailureLevels returns the level and expected_failure flag of each
+// service_failure record, in order.
+func serviceFailureLevels(t *testing.T, logs string) []string {
+	t.Helper()
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		if record["msg"] != "service_failure" {
+			continue
+		}
+		level, _ := record["level"].(string)
+		if expected, _ := record["expected_failure"].(bool); expected {
+			level += " expected"
+		}
+		got = append(got, level)
+	}
+	return got
+}
+
+// A service failure on an attempt the retry loop repeats logs WARN, so an
+// operation that later recovers raises no ERROR; the final attempt keeps the
+// caller's hint (or ERROR without one), and a caller's own predicate still
+// applies on the attempts the loop adds its hint to.
+func TestRetriedAttemptsLogServiceFailuresAtTheirRetryLevel(t *testing.T) {
+	denials := func(err error) bool {
+		d, ok := ServiceDetails(err)
+		return ok && d.HTTPStatus == 403
+	}
+	for _, tc := range []struct {
+		name, mode string
+		hint       func(context.Context) context.Context
+		want       []string
+	}{
+		{name: "recovered upload", mode: "transient", want: []string{"WARN expected"}},
+		{name: "exhausted upload", mode: "exhausted", want: []string{"WARN expected", "WARN expected", "ERROR"}},
+		{name: "caller hint kept on the final attempt", mode: "exhausted",
+			hint: func(ctx context.Context) context.Context { return WithExpectedFailureLevel(ctx, slog.LevelWarn) },
+			want: []string{"WARN expected", "WARN expected", "WARN expected"}},
+		{name: "deterministic denial", mode: "denied", want: []string{"ERROR"}},
+		{name: "caller predicate kept on a retryable attempt", mode: "denied",
+			hint: func(ctx context.Context) context.Context { return WithExpectedFailure(ctx, slog.LevelWarn, denials) },
+			want: []string{"WARN expected"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: tc.mode}
+			body := []byte("abcdef")
+			size, sum := HashBytes(body)
+			ctx := context.Background()
+			if tc.hint != nil {
+				ctx = tc.hint(ctx)
+			}
+			_ = PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/diff.patch", bytes.NewReader(body), size, sum, "text/plain")
+			if got := serviceFailureLevels(t, logs()); strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("service_failure levels = %v, want %v\n%s", got, tc.want, logs())
+			}
+		})
+	}
+}
+
+func TestRecoveredReadsLogInterruptedAttemptsAtWarn(t *testing.T) {
+	logs := captureLogs(t)
+	key := "runs/abcdefghijklmnop/run-manifest.json"
+	body := []byte(`{"hello":"world"}`)
+	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, mode: "broken-download"}
+	if _, _, err := (&S3{Client: c}).GetExact(context.Background(), "mar-test", key, io.Discard, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if got := serviceFailureLevels(t, logs()); len(got) != 1 || got[0] != "WARN expected" {
+		t.Fatalf("GetExact service_failure levels = %v\n%s", got, logs())
+	}
+
+	logs = captureLogs(t)
+	c = &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, mode: "broken-always"}
+	size, sum := HashBytes(body)
+	file, err := os.Create(filepath.Join(t.TempDir(), "output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := ReadVerified(context.Background(), &S3{Client: c}, "mar-test", key, file, size, sum); err == nil {
+		t.Fatal("interrupted download reported success")
+	}
+	if got := serviceFailureLevels(t, logs()); strings.Join(got, ",") != "WARN expected,WARN expected,ERROR" {
+		t.Fatalf("ReadVerified service_failure levels = %v\n%s", got, logs())
 	}
 }

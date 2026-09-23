@@ -112,7 +112,7 @@ func TestRESTMutationIsNotReplayed(t *testing.T) {
 		calls++
 		return []byte("HTTP/2.0 503 Error\r\n\r\n{}"), &CommandError{Name: "gh", ExitCode: 1}
 	}}
-	_, _, err := c.Post(context.Background(), "repos/acme/widget/issues", []byte(`{"title":"test"}`))
+	_, err := c.Post(context.Background(), "repos/acme/widget/issues", []byte(`{"title":"test"}`))
 	if err == nil || calls != 1 {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}

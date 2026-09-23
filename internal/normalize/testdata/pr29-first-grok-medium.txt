@@ -1,0 +1,86 @@
+This range is one commit, **Harden review boundaries and correlated diagnostics**. It tightens the provider join gate, records join decisions as evidence, correlates stage timings, and changes native review prompts so reviewers get the commit range rather than PR narrative.
+
+The join-gate fix and the secret-safe diagnostic work look sound. The native-review and join-reporting choices need a closer look before treating this as done.
+
+## What changed
+
+- **Join gate:** `provider_results` must be a non-empty array whose length matches `providers`, and every entry must be `true` (recorded, including failed reviewers). Extra `false` entries can no longer pass.
+- **Join reporting:** both `passed` and `blocked` invoke the reporter with `{ decision, results }`. Catch still forwards the original input, so reporting failure does not fail the review.
+- **Native review:** Claude’s `--print` is only native `/review <intensity> <range>`. Antigravity no longer passes `--disable-slash-commands`. A decision log entry forbids PR descriptions and discussion history.
+- **Diagnostics:** SQLSTATE wrapping, GitHub request IDs, distinct load vs retain, per-extract/group timings, join artifacts under `status/join/`.
+
+## Strengths
+
+The extra JSONata conjunct is a real correctness fix. Previously `[true, true, false]` with two providers satisfied `$count(results[$ = true]) = $count(providers)`.
+
+Infrastructure tests evaluate the synthesized expression with the reference JSONata engine on those shapes, and they check that Normalize’s `MAR_CLOUD_REQUEST` is unchanged.
+
+Join evidence maps by provider index, treats non-`true`/`false` as `invalid`, and does not log raw payloads (`PRIVATE_PAYLOAD` is covered).
+
+Telemetry copies only allowlisted codes (`safeIdentifier`), not SDK/Postgres detail. History writes keep `*pgconn.PgError` in the chain so `errors.As` still sees `SQLSTATE`.
+
+Tests are mostly boundary tests (in-flight admission, webhook load vs retain, extraction failure classes, grouping that publishes one original comment).
+
+## Issues
+
+### 1. Join “telemetry” is a full reporter on the normalize critical path (should fix or explicitly accept)
+
+`ReportJoined` is `reportThen(...)`, which runs `ReportResult`: DescribeExecution, full history, artifact reads, GitHub Check upsert, eyes reaction, plus `retainJoin`.
+
+On the success path that now sits **between Map completion and Normalize**. Reporting is reserved-concurrency 1 and the task timeout is 100s, so a status event already in flight can stall normalization.
+
+Catch correctly preserves the handoff, so this is latency and extra GitHub traffic, not a silent join skip. If the goal is join evidence, a dedicated retain path would be cheaper. If the Check update is intentional, that should be stated; the tests only assert payload/handoff/Catch.
+
+### 2. Re-enabling Antigravity slash commands fights the new independence decision (confirm before merge)
+
+Decision 2026-09-20: do not supply PR descriptions, prior findings, or discussion history, **including optional access**.
+
+This commit removes `--disable-slash-commands` while keeping `--dangerously-skip-permissions`. Print input is still MAR’s range sentence, not `/review`, so slash expansion is optional vendor behavior.
+
+PR 28 already showed Grok reading review threads via tools. If Antigravity slash commands can pull PR/GitHub context, this reopens that channel. Either keep slash commands disabled, or document which native commands remain possible in this harness.
+
+Claude dropping the extra `reviewInstruction` is consistent with native `/review <range>`. Grok/Antigravity still get the range sentence only; that part is fine.
+
+### 3. Admission `step()` records a successful `write_handoff` on conflict (nit, diagnostics)
+
+```53:57:internal/cloudstage/admission.go
+	step := func(name string) {
+		phase(nil)
+		operation = name
+		phase = telemetry.Start(ctx, operation)
+	}
+```
+
+On `ErrAlreadyExists` / `ErrConditionalConflict` it calls `step("verify_existing_handoff")`, which completes `write_handoff` with `nil` even though `PutImmutable` failed. Idempotent reuse is correct; the timing stream is not. Complete the write phase with the conflict error, or use a distinct `handoff_already_present` name.
+
+### 4. Extract call-log identity is only applied to `Log[0]` (nit)
+
+```202:211:internal/normalize/findings.go
+			if len(items[i].result.Log) > 0 {
+				items[i].result.Log[0].ReviewerID = source.ReviewerKey()
+				items[i].result.Log[0].Provider = source.Provider
+				items[i].result.Log[0].Attempt = source.Attempt
+```
+
+Correction or extra extract calls stay unattributed. Set identity when the `CallRecord` is created, or copy it onto every extract record.
+
+### 5. `describe_execution` still has empty `run_id` (nit)
+
+`BindRun` runs after DescribeExecution. `report_invocation` completion picks up the id; `describe_execution` start/complete do not. Bind immediately after decoding the execution input if that span should be correlatable.
+
+## What looks correct
+
+- Join `failed: true` only on the blocked path; passed reports `failed: false` while the execution is still running, so the Check should stay in progress.
+- `retainJoin` errors are joined after the rest of reporting, and SFN Catch still cannot fail the review.
+- Manifest download errors are wrapped with `%w` instead of a generic “not committed”.
+- Git timing skips `-c` pairs, so `git -c ... fetch|checkout` actually shows up as `git_fetch` / `git_checkout`.
+- Webhook load vs retain split matches the new assertions.
+- Replay tests state they are audited boundaries plus a controlled model, not live extraction accuracy.
+
+## Residual risk
+
+The npm JSONata tests are not the AWS Choice evaluator. The new `$type(...) = 'array'` conjunct is standard JSONata; if AWS errors on `$count` of a non-array, Choice should still take Default (blocked), which is fail-closed.
+
+I did not run the Go or infrastructure suites.
+
+**Verdict:** join-gate hardening and correlated diagnostics are in good shape. I would not merge until the join-success path is either a cheap evidence write or an acknowledged full status report, and until Antigravity slash commands are checked against the no-PR-context decision.

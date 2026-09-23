@@ -6,9 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
+	"log/slog"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -20,39 +21,45 @@ import (
 func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer describeStage("finalize", raw, &outcome, &retErr)
 	host = host.defaults()
+	ctx = telemetry.Local(ctx, "finalize", stageRunID(raw))
+	phase := telemetry.Start(ctx, "decode_request")
 	req, err := DecodeFinalize(raw)
+	phase(err)
 	if err != nil {
-		return Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}, err
+		return finalizerFailed("decode_request", err)
 	}
 	if req.SkipGitHub {
 		defer func() { outcome.Publication = "skipped_fixture" }()
 	}
-	ctx = telemetry.Local(ctx, "finalize", req.RunID)
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, finalize.DefaultTimeout)
 	defer cancel()
-	phase := telemetry.Start(ctx, "open_store")
+	phase = telemetry.Start(ctx, "open_store")
 	store, err := host.loadStore(ctx)
 	phase(err)
 	if err != nil {
-		return finalizerFailed(req, host, err)
+		return finalizerFailed("open_store", err)
 	}
 	phase = telemetry.Start(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	phase(err)
 	if err != nil {
-		return finalizerFailed(req, host, err)
+		return finalizerFailed("hydrate_input", err)
 	}
+	phase = telemetry.Start(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/finalization/timing")
+	phase(err)
 	if err != nil {
-		return finalizerFailed(req, host, err)
+		out, failed := finalizerFailed("initialize_durable_timing", err)
+		out.DiagnosticsIncomplete = true
+		return out, failed
 	}
 	defer finishStageTrace(&outcome, &retErr, trace)
 	phase = telemetry.Start(ctx, "resolve_finalization_artifacts")
 	finalReq, err := RequestFromExactKeys(ctx, store, req)
 	phase(err)
 	if err != nil {
-		return finalizerFailed(req, host, err)
+		return finalizerFailed("resolve_finalization_artifacts", err)
 	}
 	dbURL := postgres.URLFromEnv()
 	if dbURL == "" {
@@ -60,45 +67,64 @@ func Finalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, retE
 		secretURL, secretErr := postgres.URLFromSecretEnv()
 		phase(secretErr)
 		if secretErr != nil {
-			return finalizerFailed(req, host, secretErr)
+			return finalizerFailed("database_credentials", secretErr)
 		}
 		dbURL = secretURL
 	}
 	phase = telemetry.Start(ctx, "database_connect_resume")
-	db, err := postgres.OpenWithResume(ctx, dbURL)
+	db, err := postgres.OpenWithResume(ctx, dbURL, slog.Default())
 	phase(err)
 	if err != nil {
-		return finalizerFailed(req, host, err)
+		return finalizerFailed("database_connect_resume", err)
 	}
 	defer db.Close()
 	var publisher finalize.Publisher
 	if req.SkipGitHub {
 		publisher = skipPublisher{runID: req.RunID}
 	} else {
-		runRaw, getErr := getObject(ctx, store, req.Bucket, req.RunID, finalReq.RunManifest)
-		if getErr != nil {
-			return finalizerFailed(req, host, getErr)
-		}
-		var run prepare.Manifest
-		if jsonErr := jsonUnmarshal(runRaw, &run); jsonErr != nil {
-			return finalizerFailed(req, host, jsonErr)
+		phase = telemetry.Start(ctx, "read_run_manifest")
+		run, runErr := readRunManifest(ctx, store, req.Bucket, finalReq)
+		phase(runErr)
+		if runErr != nil {
+			return finalizerFailed("read_run_manifest", runErr)
 		}
 		var mintErr error
 		phase = telemetry.Start(ctx, "prepare_publisher")
 		publisher, mintErr = publicationPublisher(ctx, host, store, req.Bucket, run, finalReq)
 		phase(mintErr)
 		if mintErr != nil {
-			return finalizerFailed(req, host, mintErr)
+			return finalizerFailed("prepare_publisher", mintErr)
 		}
 	}
 	result, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: store, DB: db, Publisher: publisher, Now: host.Now})
+	return finalizationOutcome(result, err)
+}
+
+// readRunManifest re-reads the run manifest by the identity resolved earlier,
+// so the publisher is chosen from exactly the bytes finalize.Run verifies.
+func readRunManifest(ctx context.Context, store artifacts.Store, bucket string, req finalize.Request) (prepare.Manifest, error) {
+	raw, err := getObject(ctx, store, bucket, req.RunID, req.RunManifest, "run manifest")
 	if err != nil {
-		out, failed := finalizerFailed(req, host, err)
-		if result.Reused || result.Created {
-			if result.Publication != nil {
-				out.Publication = "published"
-				out.History = "not_recorded"
-			}
+		return prepare.Manifest{}, err
+	}
+	var run prepare.Manifest
+	if err := jsonUnmarshal(raw, &run); err != nil {
+		return prepare.Manifest{}, err
+	}
+	return run, nil
+}
+
+// finalizationOutcome maps a finalize.Run result onto the stage outcome. A
+// failed run whose review GitHub accepted (created now, or found by marker)
+// still reports publication=published, with history not recorded, so the
+// operator knows the review exists on the pull request. A finalize.Error
+// names its own phase; any other Run failure reports phase "finalize".
+func finalizationOutcome(result finalize.Result, err error) (Outcome, error) {
+	if err != nil {
+		out, failed := finalizerFailed("finalize", err)
+		if (result.Reused || result.Created) && result.Publication != nil {
+			out.Publication = "published"
+			out.History = "not_recorded"
 		}
 		return out, failed
 	}
@@ -119,7 +145,7 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Finali
 	}
 	runRaw, runSize, runSHA, err := getExactBytes(ctx, store, req.Bucket, runKey)
 	if err != nil {
-		return finalize.Request{}, err
+		return finalize.Request{}, failure.Wrap("run manifest could not be read", err)
 	}
 	var run prepare.Manifest
 	if err := jsonUnmarshal(runRaw, &run); err != nil {
@@ -129,7 +155,7 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Finali
 		return finalize.Request{}, err
 	}
 	if len(req.Providers) < 1 {
-		return finalize.Request{}, fmt.Errorf("provider completion manifest is missing")
+		return finalize.Request{}, failure.New("provider completion manifest is missing")
 	}
 	out := finalize.Request{
 		Bucket: req.Bucket,
@@ -147,13 +173,13 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Finali
 		if err != nil {
 			return finalize.Request{}, err
 		}
-		providerRaw, providerSize, providerSHA, err := getExactBytes(ctx, store, req.Bucket, providerKey)
+		providerRaw, providerSize, providerSHA, err := getCommittedBytes(ctx, store, req.Bucket, providerKey, "provider completion manifest")
 		if err != nil {
-			return finalize.Request{}, fmt.Errorf("provider completion manifest could not be read: %w", err)
+			return finalize.Request{}, err
 		}
 		provider, err := manifests.DecodeProviderAttempt(providerRaw)
 		if err != nil {
-			return finalize.Request{}, err
+			return finalize.Request{}, failure.Wrap("provider completion manifest is invalid", err)
 		}
 		if provider.Outcome == "success" {
 			anySuccess = true
@@ -170,16 +196,16 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Finali
 	}
 	if anySuccess {
 		if !artifacts.ValidID(req.NormalizationAttemptID) {
-			return finalize.Request{}, fmt.Errorf("normalization completion manifest was not committed")
+			return finalize.Request{}, failure.New("normalization completion manifest was not committed")
 		}
 		normPath := manifests.NormalizationAttemptPath(req.NormalizationAttemptID)
 		normKey, err := artifacts.RunKey(runID, normPath)
 		if err != nil {
 			return finalize.Request{}, err
 		}
-		_, normSize, normSHA, err := getExactBytes(ctx, store, req.Bucket, normKey)
+		_, normSize, normSHA, err := getCommittedBytes(ctx, store, req.Bucket, normKey, "normalization completion manifest")
 		if err != nil {
-			return finalize.Request{}, fmt.Errorf("normalization completion manifest could not be read: %w", err)
+			return finalize.Request{}, err
 		}
 		id := manifests.ObjectIdentity{Path: normPath, SizeBytes: normSize, SHA256: normSHA}
 		out.NormalizationAttempt = &id
@@ -194,13 +220,13 @@ func publicationPublisher(ctx context.Context, host Host, store artifacts.Store,
 	if req.NormalizationAttempt == nil {
 		return nil, nil
 	}
-	normRaw, err := getObject(ctx, store, bucket, req.RunID, *req.NormalizationAttempt)
+	normRaw, err := getObject(ctx, store, bucket, req.RunID, *req.NormalizationAttempt, "normalization completion manifest")
 	if err != nil {
 		return nil, err
 	}
 	norm, err := manifests.DecodeNormalizationAttempt(normRaw)
 	if err != nil {
-		return nil, err
+		return nil, failure.Wrap("normalization completion manifest is invalid", err)
 	}
 	if norm.Outcome != "success" {
 		return nil, nil
@@ -226,7 +252,33 @@ func getExactBytes(ctx context.Context, store artifacts.Store, bucket, key strin
 	return buf.Bytes(), size, sum, nil
 }
 
-func getObject(ctx context.Context, store artifacts.Store, bucket, runID string, id manifests.ObjectIdentity) ([]byte, error) {
+// getCommittedBytes reads a completion manifest that an earlier stage must
+// have committed. An absent manifest is reported as not committed, never as
+// the read failure: with s3:ListBucket conditioned, S3 answers a read of an
+// absent key with 403, which would otherwise read as a permission denial. The
+// store's exact-key probe (when it has one) runs first, so an absent manifest
+// logs no failed read; a failed probe is a failure, never evidence of absence.
+// Without a probe only an authoritative not-found means absent.
+func getCommittedBytes(ctx context.Context, store artifacts.Store, bucket, key, kind string) ([]byte, int64, string, error) {
+	notCommitted := failure.New(kind + " was not committed")
+	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
+	if err != nil {
+		return nil, 0, "", failure.Wrap(kind+" could not be read", err)
+	}
+	if probed && !found {
+		return nil, 0, "", notCommitted
+	}
+	raw, size, sum, err := getExactBytes(ctx, store, bucket, key)
+	if err == nil {
+		return raw, size, sum, nil
+	}
+	if !probed && artifacts.IsNotFound(err) {
+		return nil, 0, "", notCommitted
+	}
+	return nil, 0, "", failure.Wrap(kind+" could not be read", err)
+}
+
+func getObject(ctx context.Context, store artifacts.Store, bucket, runID string, id manifests.ObjectIdentity, kind string) ([]byte, error) {
 	key, err := artifacts.RunKey(runID, id.Path)
 	if err != nil {
 		return nil, err
@@ -236,22 +288,24 @@ func getObject(ctx context.Context, store artifacts.Store, bucket, runID string,
 	err = store.GetVerified(ctx, bucket, key, &buf, id.SizeBytes, id.SHA256)
 	finish(telemetry.Event{}, err)
 	if err != nil {
-		return nil, err
+		return nil, failure.Wrap(kind+" could not be re-verified", err)
 	}
 	return buf.Bytes(), nil
 }
 
 func jsonUnmarshal(raw []byte, dest any) error {
 	if err := json.Unmarshal(raw, dest); err != nil {
-		return fmt.Errorf("run manifest was not valid JSON")
+		return failure.New("run manifest was not valid JSON")
 	}
 	return nil
 }
 
-func finalizerFailed(req FinalizeRequest, host Host, err error) (Outcome, error) {
-	out := Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed}
+// finalizerFailed records the telemetry phase that failed; describeStage
+// keeps it unless a finalize.Error names its own phase.
+func finalizerFailed(phase string, err error) (Outcome, error) {
+	out := Outcome{Status: StatusFinalizerFailed, Classification: StatusFinalizerFailed, Phase: phase}
 	if err == nil {
-		err = fmt.Errorf("finalizer failed")
+		err = failure.New("finalizer failed")
 	}
 	return out, err
 }

@@ -10,11 +10,12 @@ reviews into one workflow so developers get multiple perspectives without
 paying for a separate subscription to another review service.
 
 The current increment prepares one real GitHub pull request into an immutable,
-checksummed S3 snapshot, runs configured native reviewer instances against identical
-verified copies of that input, then synthesizes one Codex normalization over
-every committed provider outcome and publishes at most one GitHub review. That
-loop still runs locally through `review-pr`. The same prepare, review,
-normalize, and finalize work can also be invoked as explicit Docker stages
+checksummed S3 snapshot, runs configured native reviewer instances (at most 10
+enabled per repository) against identical verified copies of that input,
+extracts each successful review's findings as soon as that review ends, then
+groups the findings once and publishes at most one GitHub review. That loop still runs locally through `review-pr`. The same
+prepare, review, extract, normalize (grouping), and finalize work can also be
+invoked as explicit Docker stages
 through `reviewer cloud-stage`. AWS infrastructure is defined in
 `infrastructure/` and packaged for the Go `mar` installer. See
 [AWS installation](docs/installation.md) for release download, prerequisites,
@@ -85,8 +86,9 @@ recover those reviews.
 ### Review progress and errors
 
 Once preparation has produced the review snapshot, one **Multi-Agent Review**
-Check shows each agent's progress and outcome, followed by normalization and
-publication/history completion. The bot also adds 👀 to the PR description and
+Check shows each agent's review and extraction progress and outcome, followed
+by grouping and publication/history completion. Advisory fidelity warnings
+appear as nonblocking diagnostics. The bot also adds 👀 to the PR description and
 leaves it there as acknowledgment—not as a live-running indicator. No status
 comments are added to the PR conversation.
 
@@ -160,7 +162,8 @@ Claude separately defaults to **medium review intensity**. Reasoning effort maps
 to `--effort`; review intensity maps to the native `/review` level.
 
 These defaults apply to local reviews and other model-assisted development
-stages. The local normalizer uses Codex with `gpt-5.6-luna` and `low` reasoning.
+stages. Local extraction and grouping use Codex with `gpt-5.6-luna` and `low`
+reasoning.
 Targeted compatibility or quality tests may override a selection explicitly;
 hosted installations start with the same defaults and expose
 [review settings](docs/installation.md#configure-reviews) for installation defaults,
@@ -183,28 +186,28 @@ go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-buc
 `MAR_DATABASE_URL` is the only local database credential input. The command
 validates GitHub authentication and the publisher actor, the AWS Region, bucket
 access, database connectivity, and Codex subscription auth (required for
-normalization even when Codex is not a selected reviewer) before creating a
+extraction and grouping even when Codex is not a selected reviewer) before creating a
 run. It then prepares one credential-free snapshot, uploads it immutably to
 `runs/{run_id}/...` (writing `run-manifest.json` last), and gives every
-selected provider its own verified S3 download of that same input. After every
-provider finishes, one Codex normalization synthesizes a single review from
-the available native results against the exact reviewed diff. Trusted code
-keeps inline comments on supplied hunk lines and requires an explicit
-per-finding outcome for every other location: reference a valid inline
-finding, drop it, or add it to the overall body. One trusted finalizer then
-revalidates S3 evidence, records the run and every attempt in PostgreSQL, and
-publishes at most one GitHub review against the reviewed head. Use
-`--providers codex,grok` to run a subset. Do not use a pull request in this
-repository as the example; choose an external test PR authored by a different
-identity than the configured publisher if the normalized event is `APPROVE`.
+selected provider its own verified S3 download of that same input. As each
+review finishes, one Codex extraction selects the exact source passage of every
+finding in that review and writes one normalized comment for it. After every
+branch finishes, one Codex grouping selects one existing comment per duplicate
+group without rewriting it; trusted code renders the review, keeping comments on
+verified diff lines inline and the rest general with a placement note. One
+trusted finalizer then revalidates S3 evidence, records the run and every
+attempt in PostgreSQL, and publishes at most one `COMMENT` GitHub review against
+the reviewed head. Use `--providers codex,grok` to run a subset. Do not use a
+pull request in this repository as the example; choose an external test PR.
 Both user credentials and short-lived GitHub App installation tokens are
 supported.
 
 The command prints the run ID, S3 prefix, local run directory, a publication
 preview whose body is the GitHub review body including the hidden marker, and
-every provider-review, normalization, and publication outcome. Provider and
-normalizer failures are recorded product outcomes when finalization succeeds
-and do not fail sibling providers. The command returns nonzero when
+every provider-review, extraction, grouping, and publication outcome. Provider,
+extraction, and grouping failures are recorded product outcomes when
+finalization succeeds and do not fail sibling providers. A failed extraction of
+a successful review fails grouping instead of publishing without its findings. The command returns nonzero when
 preparation, S3 handoff, finalization, database, or GitHub publication fails,
 or when a completion manifest cannot be committed. Retry run finalization
 without rerunning a model:
@@ -213,9 +216,8 @@ without rerunning a model:
 go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/finalize.json
 ```
 
-Rebuild provider images from this tree before the live demo. The normalizer
-CLI now takes `--input` for the composed model input; images built against
-`--native`/`--diff` will fail.
+Rebuild provider images from this tree before the live demo; images built from
+older trees do not contain the current `reviewer findings` contract.
 
 ## Hosted AWS fixture
 
@@ -234,7 +236,10 @@ S3-managed encryption, and all Block Public Access settings enabled. The
 application stack is the sole CloudFormation
 owner of that bucket policy and replaces the complete document on deploy, so
 any extra statements must live in the stack resource. The deny uses
-`Principal: "*"`, which also prevents IAM administrators from deleting objects.
+`Principal: "*"`, which also prevents IAM administrators from deleting objects
+while the application stack and its policy are in place. The policy is removed
+with the application stack; the retained bucket then relies on versioning and
+IAM.
 
 Use AWS SSO device authorization, not a localhost callback. Follow the
 [installation guide](docs/installation.md); the installer creates new
@@ -254,21 +259,49 @@ trusted image (`/etc/ssl/certs/rds-ca-bundle.pem`).
 
 Prove Map concurrency and sibling isolation without subscription spend or
 GitHub writes. The default fixture succeeds and includes one committed
-provider-model failure. Use `--expect-finalizer-failure` only to prove
-finalizer-failure aggregation; that mode treats the failed execution as
-success after verifying the failure state and cause:
+provider-model failure (Claude). A `SUCCEEDED` status alone is not a pass: the
+command also reads the committed artifacts and passes only when each provider's
+attempt manifest records its injected outcome (success, Claude's native
+failure, or an orchestration-recorded launch failure) and, when any provider
+was expected to succeed, the grouping manifest records success. An
+all-native-failure selection skips grouping and has no grouping manifest to
+check.
+
+Use `--expect-unreconciled-failure` only to prove unreconciled-branch
+aggregation. It injects an uncommitted Grok branch and passes only when the
+execution fails with the Step Functions error `provider_reconciliation_failed`,
+the Grok attempt manifest is confirmed absent (a denied or failed check fails
+the verdict), and every other provider still has its committed attempt manifest
+with its injected outcome. The error name is the only terminal signal checked; the
+free-text Cause is never trusted or printed:
 
 ```bash
 go run ./cmd/reviewer hosted-fixture
-go run ./cmd/reviewer hosted-fixture --expect-finalizer-failure
+go run ./cmd/reviewer hosted-fixture --expect-unreconciled-failure
 ```
 
-The default four-provider selection exercises the complete fixture. Selecting
-only Claude exercises the all-providers-failed path: normalization is skipped
-and no review is published. The failure fixture requires Grok in the selection.
+Each result prints `fixture status: <status> error: <error name> execution:
+<arn>`. A started fixture logs INFO `hosted_fixture_started` with its
+`execution_arn`, `run_id`, and `normalization_attempt_id`. A failed verdict
+logs `hosted_fixture_failed` with `reason` `execution_unobserved`,
+`execution_failed`, `unreconciled_failure_not_proved`, or
+`verification_failed`, plus the MAR-authored `detail` and any allowlisted AWS
+metadata (`aws_service`, `aws_operation`, `error_code`, `service_request_id`,
+`http_status`, `transport`). A failure before the fixture starts (AWS
+configuration, hosted outputs, or the start itself) logs `hosted_command_failed`
+with `command`, `reason`, and `detail`; `hosted-start` also logs INFO
+`hosted_review_started` and uses `hosted_command_failed` for its own failures.
+Command-line errors log `command_invalid` and exit 2; `reviewer help` and
+`reviewer <command> -h` print usage on stdout and exit 0.
 
-The fixture uses trusted tasks only. It canonicalizes a synthetic
-normalized-review.v3 document, records Aurora history with a reserved
+The default four-provider selection exercises the complete fixture. Selecting
+only Claude exercises the all-providers-failed path: extraction and grouping are
+skipped and no review is published. The unreconciled-failure fixture requires
+Grok in the selection and cannot be combined with `--launch-failed-provider`.
+
+The fixture uses trusted tasks only. Deterministic fixture extraction and
+grouping replace only the model: they drive the real finding tool, extraction
+and grouping manifests, and host renderer. It records Aurora history with a reserved
 synthetic fixture identity without performing GitHub writes, and does not mint
 GitHub App tokens or claim provider authentication. Auth task definitions exist
 in the stack for the live deployment. `hosted-auth` and `cloud-stage auth`
@@ -276,9 +309,9 @@ run native provider login; `hosted-start` starts a live review with no
 fixture product outcomes. Persist only required credentials across
 invocations; do not copy developer homes into native processes.
 
-The fixture starter checks for running executions, but simultaneous starts can
-both pass this check. Run `hosted-fixture` commands one at a time to avoid extra
-compute costs. Each run has separate IDs and artifact prefixes; fixtures do not
+The fixture starter does not check for running executions; overlapping starts
+are allowed. Run `hosted-fixture` commands one at a time to avoid extra compute
+costs. Each run has separate IDs and artifact prefixes; fixtures do not
 perform live GitHub writes or use shared native authentication.
 
 Hosted native processes run as UID 65532 with a closed environment. Fargate
@@ -288,16 +321,16 @@ there is no ECS service, NAT gateway, or load balancer.
 
 ## Container stage runtime
 
-`reviewer cloud-stage prepare|review|normalize|finalize` is the production
+`reviewer cloud-stage prepare|review|extract|normalize|finalize` is the production
 container entrypoint. Each invocation reads one JSON document from
 `MAR_CLOUD_REQUEST`, talks to real S3 as the trusted parent, and writes a
 one-line JSON outcome. Prepare and finalize mint a tightly scoped GitHub App
-installation token. Review and normalize copy mounted subscription auth into a
+installation token. Review, extract, and normalize copy mounted subscription auth into a
 task-owned directory and start native children as uid `65532`; original host
 credential files are not chmod'd or chown'd. Native children do not receive
 AWS, GitHub, or database credentials.
 
-Reviewers and the normalizer use native YOLO permissions inside their
+Reviewers and the extraction/grouping normalizer use native YOLO permissions inside their
 containers. Container isolation and validation remain enforced; there is no
 Agent Layer runtime dependency or per-command approval allowlist.
 

@@ -2,30 +2,14 @@ package normalize
 
 import (
 	"bytes"
-	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 )
-
-type selectionContractRunner struct{ body string }
-
-func (r selectionContractRunner) Normalize(_ context.Context, req Request) error {
-	return os.WriteFile(req.OutputPath, []byte(r.body), 0600)
-}
-
-func TestPipelineRejectsOldCopiedBodyContract(t *testing.T) {
-	input, _ := ComposeModelInput([]ProviderSource{{Provider: "grok", Classification: "success", Body: []byte("Exact native text.")}}, []byte(hunkDiff))
-	result, err := RunPipeline(context.Background(), selectionContractRunner{`{"segments":[{"text":"Exact native text.","kind":"finding"}]}`}, PipelineWork{Model: "configured", Reasoning: "high", WorkDir: t.TempDir(), ModelInput: input, Diff: []byte(hunkDiff), Schemas: testSchemas(t)})
-	if err == nil || result.Final != nil || len(result.Log) != 1 {
-		t.Fatalf("accepted legacy output or lost evidence: %v", err)
-	}
-	if result.Log[0].Input != "Exact native text." {
-		t.Fatal("did not retain original Markdown")
-	}
-}
 
 // Issue starts are independently enumerated from native reviews. This tests
 // source preservation through the actual CLI boundary, not model accuracy.
@@ -49,13 +33,11 @@ func TestPR23NativeSourceSelectionInventory(t *testing.T) {
 			}
 			text := string(source)
 			types := map[int]string{0: "context"}
-			var offsets []int
 			for _, start := range tc.starts {
 				at := strings.Index(text, start)
 				if at < 0 || strings.Count(text, start) != 1 {
 					t.Fatalf("ambiguous golden issue %s", start)
 				}
-				offsets = append(offsets, at)
 				types[at] = "finding"
 			}
 			if tc.file == "pr23-first-grok.txt" {
@@ -77,19 +59,20 @@ func TestPR23NativeSourceSelectionInventory(t *testing.T) {
 			dir := t.TempDir()
 			input := writeFile(t, dir, "source.md", text)
 			state := filepath.Join(dir, "findings.json")
-			env := toolEnv(input, state)
+			env := coreToolEnv(input, state)
 			expected := map[int]string{}
 			for i := len(boundaries) - 2; i >= 0; i-- {
 				start, end := boundaries[i], boundaries[i+1]
-				kind := types[start]
-				args := []string{"add", "--kind", kind}
-				if kind == "context" {
-					args = append(args, "--reason", "Audited introduction or concluding assessment")
+				entry := coreEntry{Kind: types[start], Start: start, End: end, Body: text[start:end]}
+				if entry.Kind == "context" {
+					entry.Reason = "Audited introduction or concluding assessment"
 				} else {
 					expected[start] = text[start:end]
+					entry.Comment = fmt.Sprintf("### Issue at byte %d\n\nNormalized comment.", start)
 				}
+				payload, _ := json.Marshal(entry)
 				var out bytes.Buffer
-				if RunFindingTool(args, strings.NewReader(text[start:end]), &out, &out, env) != 0 {
+				if RunFindingTool([]string{"add"}, bytes.NewReader(payload), &out, &out, env) != 0 {
 					t.Fatalf("add: %s", out.String())
 				}
 			}
@@ -98,13 +81,13 @@ func TestPR23NativeSourceSelectionInventory(t *testing.T) {
 				t.Fatalf("finish: %s", out.String())
 			}
 			raw, _ := os.ReadFile(state)
-			findings, err := toolFindings(ProviderSource{Provider: "grok", Body: source}, raw)
+			findings, err := ValidateExtraction(ProviderSource{Provider: "grok", Body: source}, raw)
 			if err != nil || len(findings) != len(tc.starts) {
 				t.Fatalf("lost issues: %v count=%d", err, len(findings))
 			}
-			for i, f := range findings {
-				if f.Text != expected[offsets[i]] {
-					t.Fatalf("rewrote issue %d", i)
+			for _, f := range findings {
+				if f.Text != expected[f.Start] || f.Comment != fmt.Sprintf("### Issue at byte %d\n\nNormalized comment.", f.Start) {
+					t.Fatalf("rewrote issue at byte %d", f.Start)
 				}
 			}
 		})

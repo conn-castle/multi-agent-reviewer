@@ -2,10 +2,12 @@ package postgres
 
 import (
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
@@ -40,60 +42,90 @@ type DB struct {
 	pool *pgxpool.Pool
 }
 
-const (
-	resumeRetry  = 5 * time.Second
-	resumeBudget = 2 * time.Minute
-)
+// resumeRetry is a variable only so tests can observe several attempts.
+var resumeRetry = 5 * time.Second
+
+const resumeBudget = 2 * time.Minute
 
 // OpenWithResume retries ordinary Aurora resume delays, then opens a pool.
-func OpenWithResume(ctx context.Context, databaseURL string) (*DB, error) {
+// Every failed attempt is logged as database_connect_attempt_failed with its
+// attempt number, a stable reason and the SQLSTATE when the server answered;
+// log carries the caller's correlation fields (nil uses slog.Default()). The
+// returned error names the attempt count and the last connection cause, even
+// when the stage deadline ends the resume.
+func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (*DB, error) {
+	if log == nil {
+		log = slog.Default()
+	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, connectionError(err)
 	}
 	cfg, err := parseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(resumeBudget)
+	started := time.Now()
+	deadline := started.Add(resumeBudget)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	var last error
-	for {
-		if !time.Now().Before(deadline) {
-			break
-		}
+	attempts := 0
+	for time.Now().Before(deadline) {
+		attempts++
 		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
 		db, retryable, err := openConfig(attemptCtx, cfg)
 		cancel()
 		if err == nil {
+			if attempts > 1 {
+				log.InfoContext(ctx, "database_connect_recovered", "attempt", attempts, "elapsed_ms", time.Since(started).Milliseconds())
+			}
 			return db, nil
 		}
 		last = err
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		retry := retryable && ctx.Err() == nil && time.Now().Add(resumeRetry).Before(deadline)
+		attrs := []any{"attempt", attempts, "retry", retry, "reason", connectReason(err), "elapsed_ms", time.Since(started).Milliseconds(), "detail", err.Error()}
+		if code := sqlState(err); code != "" {
+			attrs = append(attrs, "sqlstate", code)
 		}
-		if !retryable {
-			return nil, err
-		}
-		if !time.Now().Add(resumeRetry).Before(deadline) {
+		log.WarnContext(ctx, "database_connect_attempt_failed", attrs...)
+		if !retry {
 			break
 		}
 		timer := time.NewTimer(resumeRetry)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, resumeFailure(attempts, errors.Join(ctx.Err(), last))
 		case <-timer.C:
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if last == nil {
-		last = fmt.Errorf("database connection failed")
+		// The deadline passed before the first attempt could start.
+		if err := ctx.Err(); err != nil {
+			return nil, connectionError(err)
+		}
+		return nil, &dbError{message: "database connection failed: no time remained to connect", reason: "timeout"}
 	}
-	return nil, last
+	if err := ctx.Err(); err != nil && !errors.Is(last, err) {
+		last = errors.Join(err, last)
+	}
+	return nil, resumeFailure(attempts, last)
+}
+
+// resumeFailure keeps the last attempt's MAR message and reason, adds the
+// attempt count, and keeps every cause reachable through errors.Is/As.
+func resumeFailure(attempts int, cause error) error {
+	var last *dbError
+	message, reason := "database connection failed", "connection_failed"
+	if errors.As(cause, &last) {
+		message, reason = last.Error(), last.reason
+	}
+	noun := "attempts"
+	if attempts == 1 {
+		noun = "attempt"
+	}
+	return &dbError{message: fmt.Sprintf("%s after %d %s", message, attempts, noun), reason: reason, cause: cause}
 }
 
 // Open pings the database and applies the idempotent schema.
@@ -108,11 +140,11 @@ func Open(ctx context.Context, databaseURL string) (*DB, error) {
 
 func parseConfig(databaseURL string) (*pgxpool.Config, error) {
 	if strings.TrimSpace(databaseURL) == "" {
-		return nil, fmt.Errorf("database URL is not configured")
+		return nil, &dbError{message: "database URL is not configured", reason: "configuration"}
 	}
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("database URL is invalid")
+		return nil, &dbError{message: "database URL is invalid", reason: "configuration"}
 	}
 	cfg.MinConns = 0
 	cfg.MaxConns = defaultMaxConns
@@ -121,9 +153,14 @@ func parseConfig(databaseURL string) (*pgxpool.Config, error) {
 	return cfg, nil
 }
 
+// dbError is a MAR-authored database failure. Error() is only message, which
+// never contains server text, connection strings or driver messages; the
+// driver or network cause stays reachable through errors.Is/As (for example
+// the SQLSTATE through *pgconn.PgError). reason is a stable snake_case class.
 type dbError struct {
-	pgError *pgconn.PgError
 	message string
+	reason  string
+	cause   error
 }
 
 func (e *dbError) Error() string {
@@ -133,30 +170,89 @@ func (e *dbError) Error() string {
 	return "database connection failed"
 }
 
-func (e *dbError) Unwrap() error {
-	if e.pgError != nil {
-		return e.pgError
+func (e *dbError) Unwrap() error { return e.cause }
+
+// AuthoredFailure marks the message as MAR-authored (see reviewer.FailureMessage).
+func (e *dbError) AuthoredFailure() {}
+
+// connectionError classifies a connection failure without copying driver text.
+func connectionError(err error) error {
+	reason := connectReason(err)
+	message := "database connection failed (" + reason
+	if code := sqlState(err); code != "" {
+		message += ", SQLSTATE " + code
 	}
-	return nil
+	return &dbError{message: message + ")", reason: reason, cause: err}
 }
 
-func sanitizeConnectionError(err error) error {
+// connectReason is a stable slug that separates server rejections from
+// network, TLS and deadline failures.
+func connectReason(err error) string {
+	var known *dbError
+	if errors.As(err, &known) && known.reason != "" {
+		return known.reason
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		return &dbError{pgError: pgErr}
+		switch {
+		case strings.HasPrefix(pgErr.Code, "28"):
+			return "authentication_failed"
+		case pgErr.Code == "3D000":
+			return "database_missing"
+		case strings.HasPrefix(pgErr.Code, "57P"):
+			return "server_unavailable"
+		case pgErr.Code == "53300":
+			return "too_many_connections"
+		case strings.HasPrefix(pgErr.Code, "08"):
+			return "connection_exception"
+		default:
+			return "server_rejected"
+		}
 	}
-	return fmt.Errorf("database connection failed")
+	var dnsErr *net.DNSError
+	var syscallErr syscall.Errno
+	var netErr net.Error
+	var tlsErr *tls.CertificateVerificationError
+	var tlsHeader tls.RecordHeaderError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &dnsErr):
+		return "dns"
+	case errors.As(err, &tlsErr), errors.As(err, &tlsHeader):
+		return "tls"
+	case errors.As(err, &syscallErr) && syscallErr == syscall.ECONNREFUSED:
+		return "connection_refused"
+	case errors.As(err, &syscallErr) && (syscallErr == syscall.ECONNRESET || syscallErr == syscall.EPIPE):
+		return "connection_reset"
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection_closed"
+	default:
+		return "connection_failed"
+	}
+}
+
+func sqlState(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
 }
 
 func openConfig(ctx context.Context, cfg *pgxpool.Config) (*DB, bool, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, isRetryableDatabaseError(err), sanitizeConnectionError(err)
+		return nil, isRetryableDatabaseError(err), connectionError(err)
 	}
 	db := &DB{pool: pool}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, isRetryableDatabaseError(err), sanitizeConnectionError(err)
+		return nil, isRetryableDatabaseError(err), connectionError(err)
 	}
 	if err := db.migrate(ctx); err != nil {
 		pool.Close()
@@ -207,20 +303,20 @@ func isRetryableDatabaseError(err error) bool {
 func (db *DB) migrate(ctx context.Context) error {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("database schema could not be applied")
+		return schemaError(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", schemaLockKey1, schemaLockKey2); err != nil {
-		return fmt.Errorf("database schema could not be applied")
+		return schemaError(err)
 	}
 	if err := rejectStaleSchema(ctx, tx); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, schemaSQL); err != nil {
-		return fmt.Errorf("database schema could not be applied")
+		return schemaError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("database schema could not be applied")
+		return schemaError(err)
 	}
 	return nil
 }
@@ -228,10 +324,10 @@ func (db *DB) migrate(ctx context.Context) error {
 func rejectStaleSchema(ctx context.Context, tx pgx.Tx) error {
 	var stale bool
 	if err := tx.QueryRow(ctx, `SELECT to_regclass('provider_reviews') IS NOT NULL`).Scan(&stale); err != nil {
-		return fmt.Errorf("database schema could not be applied")
+		return schemaError(err)
 	}
 	if stale {
-		return fmt.Errorf("database schema is stale: legacy provider_reviews table exists; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database")
+		return &dbError{reason: "schema_stale", message: "database schema is stale: legacy provider_reviews table exists; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database"}
 	}
 	var missingTerminal bool
 	if err := tx.QueryRow(ctx, `
@@ -249,12 +345,20 @@ SELECT to_regclass('review_runs') IS NOT NULL
            AND attnum > 0
            AND NOT attisdropped
    )`).Scan(&missingTerminal); err != nil {
-		return fmt.Errorf("database schema could not be applied")
+		return schemaError(err)
 	}
 	if missingTerminal {
-		return fmt.Errorf("database schema is stale: review_runs lacks github_review_id or retains obsolete selected_providers; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database")
+		return &dbError{reason: "schema_stale", message: "database schema is stale: review_runs lacks github_review_id or retains obsolete selected_providers; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database"}
 	}
 	return nil
+}
+
+func schemaError(cause error) error {
+	message := "database schema could not be applied"
+	if code := sqlState(cause); code != "" {
+		message += " (SQLSTATE " + code + ")"
+	}
+	return &dbError{message: message, reason: "schema_failed", cause: cause}
 }
 
 // Close releases pool connections.
@@ -399,7 +503,7 @@ SELECT run_id, repository_owner, repository_name, repository_id, pull_request,
 		return databaseError("review run could not be read", err)
 	}
 	if !sameRun(got, run) {
-		return fmt.Errorf("review run %s already exists with a different identity", run.RunID)
+		return &dbError{message: fmt.Sprintf("review run %s already exists with a different identity", run.RunID), reason: "run_identity_conflict"}
 	}
 	return nil
 }
@@ -448,7 +552,7 @@ SELECT run_id, scope, reviewer_id, stage, attempt_id, outcome, classification, m
 	got.DiscardedSHA256 = deref(discardedSHA)
 	got.DiscardedReason = deref(discardedReason)
 	if !sameAttempt(got, attempt) {
-		return fmt.Errorf("stage attempt %s already exists with a different identity", attempt.AttemptID)
+		return &dbError{message: fmt.Sprintf("stage attempt %s already exists with a different identity", attempt.AttemptID), reason: "attempt_identity_conflict"}
 	}
 	return nil
 }
@@ -460,7 +564,7 @@ func updateRunOutcome(ctx context.Context, tx pgx.Tx, run RunRow) error {
 	}
 	if existing.GitHubReviewID != nil {
 		if run.GitHubReviewID != nil && *run.GitHubReviewID != *existing.GitHubReviewID {
-			return fmt.Errorf("review run already has a different GitHub identity")
+			return &dbError{message: "review run already has a different GitHub identity", reason: "github_identity_conflict"}
 		}
 		run.GitHubReviewID = existing.GitHubReviewID
 		run.GitHubReviewURL = existing.GitHubReviewURL
@@ -492,7 +596,7 @@ UPDATE review_runs SET
 		return databaseError("review run could not be updated", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("review run could not be updated")
+		return &dbError{message: "review run could not be updated", reason: "run_update_conflict"}
 	}
 	return nil
 }
@@ -620,17 +724,37 @@ func deref(value *string) string {
 
 func databaseError(action string, err error) error {
 	if errors.Is(err, context.Canceled) {
-		return fmt.Errorf("%s: %w", action, context.Canceled)
+		return &dbError{message: action + ": context canceled", reason: "cancelled", cause: err}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", action, context.DeadlineExceeded)
+		return &dbError{message: action + ": context deadline exceeded", reason: "timeout", cause: err}
 	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
-		return fmt.Errorf("%s", action)
+		return &dbError{message: action, reason: "query_failed", cause: err}
+	}
+	reason := "query_failed"
+	if pgErr.Code == "23505" {
+		reason = "unique_violation"
 	}
 	if pgErr.ConstraintName != "" {
-		return &dbError{pgError: pgErr, message: fmt.Sprintf("%s (SQLSTATE %s, constraint %s)", action, pgErr.Code, pgErr.ConstraintName)}
+		return &dbError{cause: err, reason: reason, message: fmt.Sprintf("%s (SQLSTATE %s, constraint %s)", action, pgErr.Code, pgErr.ConstraintName)}
 	}
-	return &dbError{pgError: pgErr, message: fmt.Sprintf("%s (SQLSTATE %s)", action, pgErr.Code)}
+	return &dbError{cause: err, reason: reason, message: fmt.Sprintf("%s (SQLSTATE %s)", action, pgErr.Code)}
+}
+
+// Reason returns the stable snake_case class of the outermost database
+// failure in err's chain (for example run_identity_conflict,
+// unique_violation, query_failed or timeout), or "" when err carries none.
+func Reason(err error) string {
+	var known *dbError
+	if errors.As(err, &known) {
+		return known.reason
+	}
+	return ""
+}
+
+// SQLState returns the PostgreSQL SQLSTATE in err's chain, or "".
+func SQLState(err error) string {
+	return sqlState(err)
 }

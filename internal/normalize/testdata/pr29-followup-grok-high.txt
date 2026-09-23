@@ -1,0 +1,36 @@
+The change is correct, and I would merge it.
+
+`step()` always closed the previous phase with `phase(nil)`. On an S3 `IfNoneMatch` miss, that made `write_handoff` / `write_policy_result` look successful, then started `verify_existing_*`. A retry that reused identical bytes was indistinguishable from a write that actually landed, and a later checksum mismatch looked like a verify-only failure.
+
+The new path records the write error first, then starts verify:
+
+```171:178:internal/cloudstage/admission.go
+	step("write_handoff")
+	err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
+	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+		phase(err)
+		operation = "verify_existing_handoff"
+		phase = telemetry.Start(ctx, operation)
+		var existing bytes.Buffer
+		err = store.GetVerified(ctx, req.Bucket, key, &existing, size, sum)
+	}
+```
+
+That matches the artifact contract: `ErrAlreadyExists` is a failed conditional create, not an overwrite. Reuse is a separate `GetVerified` of the intended size/hash. `operation` still points at verify if that read fails, so `admission_decision` stays accurate. Successful first writes still go through `step("complete")` / `step("write_policy_result")` and close as success.
+
+The tests lock the interesting cases:
+
+| Path | Expected timing |
+|---|---|
+| Retry with identical handoff | `write_handoff` failed, `verify_existing_handoff` success |
+| Conflict with different bytes | both failed |
+| Durable skip retry | `write_policy_result` failed, `verify_existing_policy_result` success |
+
+I could not run `go test ./internal/cloudstage/` here (`go` is not on `PATH`). The assertions match the slog/`telemetry.Event` shape already used in this package.
+
+Two residuals, neither blocking:
+
+1. A successful first write is still unasserted. These tests only cover the conflict branch. That is enough for this bug.
+2. Failed write events will show `outcome: "failed"` with a weak `error_type` (`*errors.errorString` in unit tests, `*fmt.wrapError` in production). S3 already replaces the API error with the sentinel, so `error_code` will not distinguish `AlreadyExists` from `ConditionalRequestConflict`. Pair the failed write with the following verify event; do not alert on `write_handoff` failed alone. `admission_decision` remains success when reuse works.
+
+No behavior change to admission, handoff identity, or fail-closed mismatch handling. Telemetry only.

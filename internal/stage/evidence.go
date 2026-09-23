@@ -33,7 +33,11 @@ func mirrorPutTimeout(size int64) time.Duration {
 // MirrorEvidence copies atomically published safe local chunks from an isolated
 // container while it runs. No cloud credential enters that container. The
 // host rechecks credential safety and refuses symlinks or mutable chunk names.
-func MirrorEvidence(store artifacts.Store, bucket, prefix, dir string) func() error {
+// Uploads outlive ctx's cancellation (the final scan runs after the caller's
+// work ends) but keep its values, so service_failure records carry the
+// caller's correlation attributes.
+func MirrorEvidence(ctx context.Context, store artifacts.Store, bucket, prefix, dir string) func() error {
+	uploadCtx := context.WithoutCancel(ctx)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	var result error
@@ -84,8 +88,8 @@ func MirrorEvidence(store artifacts.Store, bucket, prefix, dir string) func() er
 			if !reviewer.SafeDiagnostic(body) {
 				return errors.New("unsafe local execution evidence withheld")
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), mirrorPutTimeout(info.Size()))
-			err = store.PutImmutable(ctx, bucket, prefix+"/"+entry.Name(), bytes.NewReader(body), size, sum, "application/octet-stream")
+			putCtx, cancel := context.WithTimeout(uploadCtx, mirrorPutTimeout(info.Size()))
+			err = store.PutImmutable(putCtx, bucket, prefix+"/"+entry.Name(), bytes.NewReader(body), size, sum, "application/octet-stream")
 			cancel()
 			if err != nil {
 				return errors.New("local execution evidence upload failed")

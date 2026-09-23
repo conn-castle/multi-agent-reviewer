@@ -16,11 +16,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -44,7 +47,15 @@ type Event struct {
 	ExecutionARN string           `json:"execution_arn"`
 	Failed       bool             `json:"failed,omitempty"`
 	Join         *JoinObservation `json:"join,omitempty"`
-	Detail       struct {
+	// Extraction requests one branch's typed extraction result instead of a
+	// Check update. It never reaches the native-provider reconciler.
+	Extraction *ExtractionReport `json:"extraction,omitempty"`
+	// RetriesRemaining is how many more times the workflow will rerun this
+	// report after a failure it retries (the extraction-report state reruns
+	// ReportFailed.artifact_transfer_failed and ReportFailed.service). Absent
+	// means none, so a final failure is never under-logged.
+	RetriesRemaining *int `json:"retries_remaining,omitempty"`
+	Detail           struct {
 		ExecutionARN string `json:"executionArn"`
 	} `json:"detail"`
 }
@@ -59,63 +70,118 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 // Result is the same artifact-derived health projection sent to GitHub, not a
 // second persisted status. Unknown remains explicit when reporting cannot finish.
 type Result struct {
-	RunID      string `json:"run_id,omitempty"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
+	RunID      string        `json:"run_id,omitempty"`
+	Status     string        `json:"status,omitempty"`
+	Conclusion string        `json:"conclusion,omitempty"`
+	Branch     *BranchResult `json:"branch,omitempty"`
+}
+
+// ServiceFailureClass is the report classification of an unclassified AWS
+// service failure; its Lambda error type is ReportFailed.service.
+const ServiceFailureClass = "service"
+
+// retriedAttemptKey marks a report attempt its caller may retry.
+type retriedAttemptKey struct{}
+
+// WithRetriedAttempt marks ctx as a report attempt that its caller retries
+// when the report fails with an error retried accepts. Storage failures of
+// work that fails the report are then expected (WARN with
+// expected_failure=true), and review_report_completed for a failure retried
+// accepts is WARN; a loss the report tolerates and never retries (its
+// control history) keeps its own level.
+func WithRetriedAttempt(ctx context.Context, retried func(error) bool) context.Context {
+	return context.WithValue(ctx, retriedAttemptKey{}, retried)
 }
 
 func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
 	ctx = telemetry.Local(ctx, "report", "")
+	// tolerated is ctx without the retry hint, for work whose loss never
+	// fails (and so never retries) the report.
+	tolerated := ctx
+	retried, _ := ctx.Value(retriedAttemptKey{}).(func(error) bool)
+	if retried != nil {
+		ctx = artifacts.WithExpectedFailureLevel(ctx, slog.LevelWarn)
+	}
 	started := time.Now()
 	finish := telemetry.Start(ctx, "report_invocation")
 	result := Result{Status: "unknown"}
-	err := r.report(ctx, event, &result)
+	diagnosticsIncomplete := false
+	err := r.report(ctx, tolerated, event, &result, &diagnosticsIncomplete)
 	finish(err)
 	level := slog.LevelInfo
-	if err != nil {
+	switch {
+	case err != nil && retried != nil && retried(err):
+		level = slog.LevelWarn
+	case err != nil:
 		level = slog.LevelError
 	}
 	slog.Log(ctx, level, "review_report_completed", "run_id", result.RunID, "status", result.Status,
-		"conclusion", result.Conclusion, "reporting_failed", err != nil, "failure", reviewer.FailureMessage(err), "duration_ms", time.Since(started).Milliseconds())
+		"conclusion", result.Conclusion, "reporting_failed", err != nil, "failure", reviewer.FailureMessage(PrimaryFailure(err)),
+		"diagnostics_incomplete", diagnosticsIncomplete, "duration_ms", time.Since(started).Milliseconds())
 	return result, err
 }
 
-func (r Reporter) report(ctx context.Context, event Event, result *Result) (retErr error) {
+// report sets diagnosticsIncomplete when the report's own timing evidence
+// could not be retained after its work finished, or the workflow's control
+// history could not be retained; neither fails the report.
+func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Result, diagnosticsIncomplete *bool) (retErr error) {
 	arn := event.ExecutionARN
 	if arn == "" {
 		arn = event.Detail.ExecutionARN
 	}
 	prefix := r.ExecutionPrefix
 	if prefix == "" || !strings.HasPrefix(arn, prefix) || strings.TrimPrefix(arn, prefix) == "" {
+		logUnretainedJoin(ctx, arn, event.Join, "outside_workflow")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "reporting execution is outside the configured workflow"}
 	}
+	// Records logged by shared code (service_failure) join this execution.
+	ctx = logctx.With(ctx, "execution_arn", arn)
 	phase := telemetry.StartRequest(ctx, telemetry.Event{Name: "describe_execution", Resource: arn})
 	execution, err := r.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 	phase(telemetry.Event{}, err)
 	if err != nil {
-		return artifacts.ServiceFailure("StepFunctions", "DescribeExecution", arn, err)
+		logUnretainedJoin(ctx, arn, event.Join, "describe_failed")
+		return artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
 	}
 	req, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(execution.Input)))
 	if err != nil || req.Bucket != r.Bucket {
+		logUnretainedJoin(ctx, arn, event.Join, "invalid_input")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}
 	}
 	result.RunID = req.RunID
-	telemetry.BindRun(ctx, req.RunID)
+	ctx = telemetry.BindRun(ctx, req.RunID)
 	slog.InfoContext(ctx, "review_report_execution", "run_id", req.RunID, "execution_arn", arn, "execution_status", execution.Status, "failure_notification", event.Failed)
+	if event.Extraction != nil && (event.Join != nil || event.Failed) {
+		logUnretainedJoin(ctx, arn, event.Join, "combined_with_extraction")
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "extraction report cannot be combined with a Check update"}
+	}
 	if event.Join != nil {
 		// Capture before other reporting I/O so a later GitHub or artifact failure
 		// cannot hide the gate decision. This evidence never decides review health.
 		joinErr := r.retainJoin(ctx, arn, req, *event.Join)
-		defer func() { retErr = errors.Join(retErr, joinErr) }()
+		defer func() { retErr = joinFailures(retErr, joinErr) }()
 	}
 	if r.Evidence != nil {
 		var trace *telemetry.Trace
 		ctx, trace, err = telemetry.With(ctx, r.Evidence, r.Bucket, "runs/"+req.RunID+"/status/timing")
 		if err != nil {
-			defer func(e error) { retErr = errors.Join(retErr, e) }(err)
+			defer func(e error) { retErr = joinFailures(retErr, timingFailure(e)) }(err)
 		} else {
-			defer func() { retErr = errors.Join(retErr, trace.Finish()) }()
+			// Timing evidence lost after the report's work finished never
+			// fails or replaces the report's own result: the trace already
+			// logged the ERROR stage_timing_storage_failed record, and a
+			// failed report keeps its primary failure. Failing a committed
+			// result (a recorded extraction, an updated Check) would
+			// misreport it.
+			defer func() {
+				if trace.Finish() != nil {
+					*diagnosticsIncomplete = true
+				}
+			}()
 		}
+	}
+	if event.Extraction != nil {
+		return r.reportBranch(ctx, arn, req, *event.Extraction, result)
 	}
 	owner, name, _ := prepare.ParseRepository(req.Repository) // DecodePrepare validated it.
 	req.Repository = owner + "/" + name
@@ -167,7 +233,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		page, err := r.SFN.GetExecutionHistory(ctx, &sfn.GetExecutionHistoryInput{ExecutionArn: aws.String(arn), NextToken: next, MaxResults: 1000, IncludeExecutionData: aws.Bool(false)})
 		finish(telemetry.Event{}, err)
 		if err != nil {
-			return artifacts.ServiceFailure("StepFunctions", "GetExecutionHistory", arn, err)
+			return artifacts.ServiceFailure(ctx, "StepFunctions", "GetExecutionHistory", arn, err)
 		}
 		history = append(history, page.Events...)
 		next = page.NextToken
@@ -179,10 +245,26 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	var retentionErr error
 	if r.Evidence != nil {
 		finish := telemetry.Start(ctx, "retain_control_history")
-		retentionErr = retainControlHistory(ctx, r.Evidence, r.Bucket, req.RunID, history)
+		// Losing control history is tolerated, never retried, so its storage
+		// failures keep their own level outside the retry hint.
+		retainCtx := logctx.With(tolerated, "execution_arn", arn, "run_id", req.RunID)
+		retentionErr = retainControlHistory(retainCtx, r.Evidence, r.Bucket, req.RunID, history, req.Providers)
 		finish(retentionErr)
 	}
-	defer func() { retErr = errors.Join(retErr, retentionErr) }()
+	if retentionErr != nil {
+		// Workflow timing evidence is diagnostics: losing it never fails or
+		// replaces the report's result. The Check says diagnostics are
+		// incomplete, this ERROR record names the loss, and the completion
+		// record carries diagnostics_incomplete; failing a report whose Check
+		// was already updated would misreport it.
+		*diagnosticsIncomplete = true
+		attrs := []any{"run_id", req.RunID, "execution_arn", arn, "reason", "control_history_retention_failed",
+			"detail", reviewer.FailureMessage(retentionErr), "error_type", fmt.Sprintf("%T", retentionErr)}
+		if service, ok := artifacts.ServiceDetails(retentionErr); ok {
+			attrs = append(attrs, slog.Any("service", service))
+		}
+		slog.ErrorContext(ctx, "review_control_history_retention_failed", attrs...)
+	}
 	terminal := execution.Status != types.ExecutionStatusRunning || event.Failed
 	finished := terminal || states["Finalize"] == "success"
 	check := Check{Name: CheckName, RunID: req.RunID, Status: "in_progress", Output: Output{Title: "Review in progress"}}
@@ -222,7 +304,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	// The trusted reporter also observes failed/unreconciled workflows, which
 	// may never reach finalization. A committed reviewer success still counts.
 	var checkpointErr, evidenceErr error
-	defer func() { retErr = errors.Join(retErr, checkpointErr, evidenceErr) }()
+	defer func() { retErr = joinFailures(retErr, checkpointErr, evidenceErr) }()
 	var summary strings.Builder
 	if runRaw != nil {
 		if scope := run.ReviewRange; scope != nil {
@@ -244,13 +326,12 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		fmt.Fprintf(&summary, "Review snapshot: `%s`\n\n", check.Head)
 	}
 	failures, action := 0, false
-	add := func(label, class string) {
+	addText := func(label, class, text string) {
 		level := slog.LevelInfo
 		if class != "success" && class != "pending" && class != "running" && class != "not_started" {
 			level = slog.LevelError
 		}
 		slog.Log(ctx, level, "review_report_outcome", "run_id", req.RunID, "component", label, "classification", class)
-		text := outcomeText(class)
 		fmt.Fprintf(&summary, "- **%s:** %s\n", label, text)
 		if class != "success" && class != "pending" && class != "running" && class != "not_started" {
 			failures++
@@ -259,6 +340,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 			action = true
 		}
 	}
+	add := func(label, class string) { addText(label, class, outcomeText(class)) }
 	if runRaw != nil {
 		add("Preparation", "success")
 	} else if terminal {
@@ -266,21 +348,36 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	} else {
 		add("Preparation", "running")
 	}
+	// Decode the verified aggregate record before extraction accounting:
+	// released v5/v6 runs extracted inside aggregate normalization and never
+	// had per-reviewer extraction records or tasks.
+	normRaw, err := read(manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
+	if err != nil {
+		return err
+	}
+	var norm *manifests.NormalizationAttempt
+	if normRaw != nil {
+		if m, err := manifests.DecodeNormalizationAttempt(normRaw); err == nil && m.RunID == req.RunID && m.NormalizationAttemptID == req.NormalizationAttemptID {
+			norm = &m
+		}
+	}
+	legacyNormalization := norm != nil && (norm.SchemaVersion == "normalization-attempt-manifest.v5" || norm.SchemaVersion == "normalization-attempt-manifest.v6")
 	successes := 0
 	for _, provider := range req.Providers {
 		raw, err := read(manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID))
 		class := missingOutcome(states[provider.ReviewerKey()], finished)
-		incomplete := false
+		incomplete, nativeSuccess := false, false
 		detail := ""
 		if err != nil {
-			evidenceErr = errors.Join(evidenceErr, fmt.Errorf("read reviewer %s: %w", provider.ReviewerKey(), err))
+			evidenceErr = joinFailures(evidenceErr, evidenceFailure("reviewer "+provider.ReviewerKey()+" completion record could not be read", err))
 			class = "artifact_transfer_failed"
 		} else if raw != nil {
 			m, err := manifests.DecodeProviderAttempt(raw)
 			if err == nil && runRaw != nil && m.Outcome == "success" {
 				err = validateSuccessfulReviewer(run, runRaw, m)
 				if err != nil {
-					evidenceErr = errors.Join(evidenceErr, fmt.Errorf("reviewer %s: %w", provider.ReviewerKey(), err))
+					evidenceErr = joinFailures(evidenceErr, &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report",
+						Message: "reviewer " + provider.ReviewerKey() + " completion does not match the run: " + failure.Message(err), Cause: err})
 				}
 			}
 			if err != nil || m.RunID != req.RunID || m.Provider != provider.Provider || m.ProviderAttemptID != provider.ProviderAttemptID || m.ReviewerKey() != provider.ReviewerKey() {
@@ -291,6 +388,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 				incomplete = m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete
 				if m.Outcome == "success" {
 					successes++
+					nativeSuccess = runRaw != nil && !legacyNormalization
 				}
 			}
 		}
@@ -305,29 +403,72 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		if incomplete {
 			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
 		}
+		if nativeSuccess {
+			// Extraction status is derived from its verified artifacts, never
+			// from task exit or a workflow flag. A missing record is not empty.
+			loadedRun := stage.LoadedRun{Manifest: run}
+			loadedRun.Size, loadedRun.SHA256 = artifacts.HashBytes(runRaw)
+			state, err := r.deriveExtraction(ctx, req.Bucket, loadedRun, provider, req.NormalizationAttemptID)
+			class := state.class
+			if err != nil {
+				evidenceErr = joinFailures(evidenceErr, evidenceFailure("reviewer "+provider.ReviewerKey()+" extraction record could not be verified", err))
+				class = "artifact_transfer_failed"
+			} else if class == "missing" {
+				class = missingOutcome(states[provider.ReviewerKey()+extractSuffix], finished)
+				if class == "not_started" {
+					class = "missing_outcome" // A successful native review always requires extraction.
+				}
+			}
+			text := outcomeText(class)
+			if m := state.manifest; m != nil && m.RecordedBy == "orchestration" && class == string(reviewer.LaunchFailed) {
+				// The workflow records every non-timeout task end without a
+				// completion record as launch_failed, including a task that
+				// started and then crashed, so the Check does not claim which.
+				text = "ended without a completion record"
+			}
+			addText(label+" extraction", class, text)
+			if m := state.manifest; m != nil {
+				if m.Failure != "" {
+					fmt.Fprintf(&summary, "  Diagnostic: %s\n", m.Failure)
+				}
+				if m.RecordedBy == "orchestration" {
+					summary.WriteString("  Recorded by the workflow after the extraction task ended without a completion record; inspect the retained launch evidence.\n")
+				}
+				if m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete {
+					fmt.Fprintf(&summary, "- **%s extraction diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
+				}
+			}
+		}
 	}
 	if successes > 0 && runRaw != nil && run.Admission != nil && r.Progress != nil {
 		phase := telemetry.Start(ctx, "record_review_checkpoint")
 		err := r.Progress.Complete(ctx, run.Repository.ID, run.PullRequest, *run.Admission)
 		phase(err)
 		if err != nil {
-			checkpointErr = errors.Join(checkpointErr, fmt.Errorf("record reviewed commit: %w", err))
+			checkpointErr = checkpointFailure(err)
 		}
-	}
-	normRaw, err := read(manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
-	if err != nil {
-		return err
 	}
 	normSuccess := false
 	if normRaw != nil {
-		m, err := manifests.DecodeNormalizationAttempt(normRaw)
-		if err != nil || m.RunID != req.RunID || m.NormalizationAttemptID != req.NormalizationAttemptID {
+		if norm == nil {
 			add("Normalization", "invalid_manifest")
 		} else {
+			m := *norm
 			normSuccess = m.Outcome == "success"
 			add("Normalization", m.Classification)
 			if m.Failure != "" {
 				fmt.Fprintf(&summary, "  Diagnostic: %s\n", m.Failure)
+			}
+			if normSuccess && m.Warnings != nil {
+				warnings, class, err := r.fidelityWarnings(ctx, req.Bucket, m)
+				if err != nil {
+					evidenceErr = joinFailures(evidenceErr, evidenceFailure("fidelity warnings record could not be read", err))
+				}
+				if class != "success" {
+					add("Fidelity warnings record", class)
+				} else {
+					writeWarnings(ctx, &summary, run, req.RunID, warnings)
+				}
 			}
 		}
 	} else if successes > 0 || !finished {
@@ -373,7 +514,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	check.Output.Summary = summary.String()
 	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
 	if retentionErr != nil {
-		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the reporting error for this run.\n"
+		check.Output.Summary += "\nDiagnostics incomplete: workflow timing evidence could not be retained. The operator should inspect the review_control_history_retention_failed log record for this run.\n"
 	}
 	checkPhase := telemetry.Start(ctx, "github_check_update")
 	github, err := r.GitHub(ctx, req.Repository)
@@ -402,6 +543,104 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 		return checkErr
 	}
 	return reactionErr
+}
+
+// timingFailure classifies a reporting timing-evidence failure.
+func timingFailure(err error) error {
+	return &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "report timing evidence could not be retained", Cause: err}
+}
+
+// evidenceFailure classifies a failed reporting read. A proven-missing or
+// integrity-failed object is evidence MAR cannot accept, even when the
+// service response that proved it rides along; any other storage, service or
+// deadline failure says nothing about the evidence and is an artifact
+// transfer failure; anything else is invalid. message is MAR-authored, and the
+// cause's own MAR-authored text (which object, what failed) is appended.
+func evidenceFailure(message string, err error) error {
+	class := reviewer.InvalidOutput
+	_, service := artifacts.ServiceDetails(err)
+	switch {
+	case errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err) || errors.Is(err, artifacts.ErrIntegrity):
+	case service || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		class = reviewer.ArtifactTransfer
+	}
+	if detail := failure.Message(err); detail != "" {
+		message += ": " + detail
+	}
+	return &reviewer.Error{Classification: class, Phase: "evidence", Message: message, Cause: err}
+}
+
+// checkpointFailure classifies a failed reviewed-commit checkpoint. A storage
+// failure or a write that stayed busy is a transient transfer failure; a run
+// without a matching accepted admission is a deterministic invalid request;
+// anything else (a missing or corrupt progress record) is invalid output.
+// The progress store's own MAR-authored text names what failed.
+func checkpointFailure(err error) error {
+	class, message := reviewer.InvalidOutput, "reviewed commit checkpoint could not be recorded"
+	switch {
+	case errors.Is(err, reviewprogress.ErrNoMatchingAdmission):
+		class, message = reviewer.InvalidRequest, "reviewed commit checkpoint has no matching accepted admission for this run"
+	case errors.Is(err, reviewprogress.ErrBusy):
+		class, message = reviewer.ArtifactTransfer, "reviewed commit checkpoint stayed busy under concurrent review progress updates"
+	case errors.Is(err, reviewprogress.ErrStorage):
+		class = reviewer.ArtifactTransfer
+		fallthrough
+	default:
+		if detail := failure.Message(err); detail != "" {
+			message += ": " + detail
+		}
+	}
+	return &reviewer.Error{Classification: class, Phase: "checkpoint", Message: message, Cause: err}
+}
+
+// failures is a failed report's primary failure followed by the independent
+// failures that also happened. errors.Is/As reach every one; the first names
+// the report's failure.
+type failures struct{ errs []error }
+
+func (f *failures) Error() string   { return errors.Join(f.errs...).Error() }
+func (f *failures) Unwrap() []error { return f.errs }
+
+// joinFailures keeps errs in order without nils; the first is primary.
+func joinFailures(errs ...error) error {
+	var out []error
+	for _, err := range errs {
+		if nested, ok := err.(*failures); ok {
+			out = append(out, nested.errs...)
+		} else if err != nil {
+			out = append(out, err)
+		}
+	}
+	switch len(out) {
+	case 0:
+		return nil
+	case 1:
+		return out[0]
+	}
+	return &failures{errs: out}
+}
+
+// Failures lists the independent failures of a failed report, primary
+// first: a workflow read or GitHub failure precedes a checkpoint, evidence,
+// join or timing failure. It is nil for a nil err.
+func Failures(err error) []error {
+	if f, ok := err.(*failures); ok {
+		return f.errs
+	}
+	if err == nil {
+		return nil
+	}
+	return []error{err}
+}
+
+// PrimaryFailure is the one failure that names a failed report, the first of
+// Failures. A caller derives both the failure's classification and its
+// message from it, so the two always describe the same failure.
+func PrimaryFailure(err error) error {
+	if all := Failures(err); len(all) > 0 {
+		return all[0]
+	}
+	return nil
 }
 
 func missingOutcome(state string, finished bool) string {
@@ -460,30 +699,55 @@ func outcomeText(class string) string {
 	}
 }
 
-// Walk event ancestry rather than relying on interleaved Map event order.
+// extractSuffix keys an instance's extraction task state apart from its review.
+const extractSuffix = "/extract"
+
+// mapIterations attributes events to their Map iteration by ancestry rather
+// than interleaved event order. Parents always precede children in history.
+// Events after an iteration or the Map state ends belong to no iteration.
+func mapIterations(events []types.HistoryEvent) map[int64]int {
+	index := make(map[int64]int, len(events))
+	for _, event := range events {
+		switch event.Type {
+		case types.HistoryEventTypeMapIterationStarted:
+			if detail := event.MapIterationStartedEventDetails; detail != nil {
+				index[event.Id] = int(detail.Index)
+			}
+			continue
+		case types.HistoryEventTypeMapIterationSucceeded, types.HistoryEventTypeMapIterationFailed, types.HistoryEventTypeMapIterationAborted,
+			types.HistoryEventTypeMapStateExited, types.HistoryEventTypeMapStateSucceeded, types.HistoryEventTypeMapStateFailed, types.HistoryEventTypeMapStateAborted:
+			continue
+		}
+		if i, ok := index[event.PreviousEventId]; ok && event.PreviousEventId < event.Id {
+			index[event.Id] = i
+		}
+	}
+	return index
+}
+
+// iterationReviewer names the selected instance of an event inside a Map iteration.
+func iterationReviewer(iterations map[int64]int, event types.HistoryEvent, selected []cloudstage.ProviderWork) (cloudstage.ProviderWork, bool) {
+	i, ok := iterations[event.Id]
+	if !ok || i < 0 || i >= len(selected) {
+		return cloudstage.ProviderWork{}, false
+	}
+	return selected[i], true
+}
+
 func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWork) map[string]string {
 	byID := make(map[int64]types.HistoryEvent, len(events))
 	states := map[string]string{}
+	iterations := mapIterations(events)
 	instanceName := func(event types.HistoryEvent, name string) string {
 		if len(selected) == 0 {
 			return name
 		}
-		for prior := event.PreviousEventId; prior > 0; {
-			parent, ok := byID[prior]
-			if !ok {
-				break
-			}
-			if detail := parent.MapIterationStartedEventDetails; detail != nil {
-				i := int(detail.Index)
-				if i >= 0 && i < len(selected[0]) && selected[0][i].Provider == name {
-					return selected[0][i].ReviewerKey()
-				}
-				break
-			}
-			if parent.PreviousEventId >= prior {
-				break
-			}
-			prior = parent.PreviousEventId
+		p, ok := iterationReviewer(iterations, event, selected[0])
+		switch {
+		case ok && name == "extract":
+			return p.ReviewerKey() + extractSuffix
+		case ok && p.Provider == name:
+			return p.ReviewerKey()
 		}
 		return name
 	}
@@ -531,6 +795,10 @@ func stageName(name string) string {
 		if strings.HasSuffix(name, stage) {
 			return stage
 		}
+	}
+	// One extraction task per Map branch; its instance comes from the iteration.
+	if strings.HasSuffix(name, "Extract") {
+		return "extract"
 	}
 	for _, provider := range []string{"Codex", "Claude", "Grok", "Antigravity"} {
 		for _, suffix := range []string{"Review1", "Review2", "Review3", "Review"} {

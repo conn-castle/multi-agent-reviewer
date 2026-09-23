@@ -1,0 +1,6 @@
+The new infrastructure test dependency is imported incompatibly with the repository TypeScript configuration, breaking the infrastructure build/test workflow.
+
+Review comment:
+
+- [P1] Use a CommonJS import for jsonata — /work/checkout/infrastructure/test/stack.test.ts:11-11
+  `jsonata` declares an `export =` CommonJS module, while this tsconfig does not enable `esModuleInterop` or `allowSyntheticDefaultImports`. This default import fails `npm run build` with TS1259 (and can transpile to an undefined `.default`), preventing the new infrastructure test suite from running. Use `import jsonata = require("jsonata")` or enable interop.

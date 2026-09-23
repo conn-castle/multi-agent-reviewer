@@ -15,6 +15,8 @@ import (
 func correctionHistoryPath(output string) string { return output + ".turns.json" }
 
 // TurnRecord binds validation and correction to the exact native session.
+// SessionID is the Agent Layer conversation handle used for continuation;
+// ProviderSessionID is the vendor session Agent Layer recorded for the turn.
 type TurnRecord struct {
 	InvocationID       string    `json:"dispatch_invocation_id,omitempty"`
 	Artifact           string    `json:"finding_artifact,omitempty"`
@@ -22,6 +24,7 @@ type TurnRecord struct {
 	ArtifactInEvidence bool      `json:"finding_artifact_in_execution_evidence,omitempty"`
 	Number             int       `json:"number"`
 	SessionID          string    `json:"session_id,omitempty"`
+	ProviderSessionID  string    `json:"provider_session_id,omitempty"`
 	Started            time.Time `json:"started"`
 	Completed          time.Time `json:"completed"`
 	Feedback           string    `json:"feedback,omitempty"`
@@ -46,47 +49,31 @@ func operationValidator(req Request) (func([]byte) error, error) {
 	case OpExtract:
 		source := ProviderSource{Provider: "source", Body: append([]byte(nil), input...)}
 		return func(raw []byte) error {
-			_, err := toolFindings(source, raw)
+			_, err := ValidateExtraction(source, raw)
 			return err
 		}, nil
 	case OpGroup:
 		var v struct {
-			Findings  []SourceFinding                                    `json:"findings"`
-			Providers []struct{ Provider, Model, Classification string } `json:"providers"`
+			Findings []SourceFinding `json:"findings"`
 		}
-		if json.Unmarshal(input, &v) != nil || len(v.Providers) == 0 {
-			return nil, classified(reviewer.InvalidRequest, "group", "grouping input requires findings and providers")
+		// Zero findings never reach the model; grouping input must name them.
+		if json.Unmarshal(input, &v) != nil || len(v.Findings) == 0 {
+			return nil, classified(reviewer.InvalidRequest, "group", "grouping input requires findings")
 		}
 		return func(raw []byte) error {
-			var grouping Grouping
-			if err := strictFindingJSON(raw, &grouping); err != nil {
-				return err
-			}
-			if grouping.Event != EventComment {
-				return classified(reviewer.InvalidOutput, "group", "grouping event must be COMMENT")
-			}
-			if err := validateGroups(v.Findings, grouping); err != nil {
-				return err
-			}
-			// Publication placement and source text stay host-owned. Here check
-			// the model-authored summary independently of immutable source size.
-			review := Review{Event: grouping.Event, OverallMarkdown: grouping.OverallMarkdown, InlineComments: []InlineComment{}}
-			if ContainsMarkerSentinel(review) {
-				return classified(reviewer.InvalidOutput, "group", "grouping summary includes reserved publication marker")
-			}
-			if len(grouping.OverallMarkdown) > MaxOverallMarkdownBytes {
-				return classified(reviewer.InvalidOutput, "group", "overall markdown exceeds the size limit")
-			}
-			// An empty advisory summary is allowed by the grouping schema;
-			// rendering can supply the overall body from retained findings.
-			return validateMarkdown(grouping.OverallMarkdown, "overall markdown")
+			_, err := decodeGrouping(v.Findings, raw)
+			return err
 		}, nil
 	}
 	return nil, classified(reviewer.InvalidRequest, "request", "normalization operation is invalid")
 }
 
-func correctionPrompt(err error) []byte {
-	return []byte(strings.Replace(correctionInstruction, "{{validation_failure}}", reviewer.FailureMessage(err), 1))
+func correctionPrompt(op Operation, err error) []byte {
+	instruction := correctionInstruction
+	if op == OpExtract {
+		instruction = toolCorrectionInstruction
+	}
+	return []byte(strings.Replace(instruction, "{{validation_failure}}", reviewer.FailureMessage(err), 1))
 }
 
 func retainTurns(output string, turns []TurnRecord) error {

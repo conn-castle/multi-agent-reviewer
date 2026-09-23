@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -19,32 +18,37 @@ import (
 const OpExtract Operation = "extract"
 const OpGroup Operation = "group"
 
-const extractionSchema = `{"type":"object","additionalProperties":false,"required":["version","source_sha256","complete","selections"],"properties":{"version":{"const":"source-extraction.v3"},"source_sha256":{"type":"string"},"complete":{"const":true},"selections":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","start","end","kind"],"properties":{"id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":1},"kind":{"enum":["finding","context"]},"reason":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer"},"side":{"enum":["LEFT","RIGHT",""]},"quote":{"type":"string"}}}}}}`
-const groupingSchema = `{"type":"object","additionalProperties":false,"required":["groups","event","overall_markdown"],"properties":{"groups":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["members","representative","rationale"],"properties":{"members":{"type":"array","items":{"type":"string"}},"representative":{"type":"string"},"rationale":{"type":"string"}}}},"event":{"type":"string","enum":["COMMENT"]},"overall_markdown":{"type":"string"}}}`
+// Durable document versions. Instruction versions change independently when
+// prompt bytes change; see InstructionFor.
+const (
+	ExtractionSchemaVersion = "source-extraction.v4"
+	GroupingSchemaVersion   = "duplicate-selection.v2"
+)
 
-type SourceSegment struct {
-	Text   string `json:"text"`
-	Kind   string `json:"kind"`
-	Reason string `json:"reason"`
-	Path   string `json:"path"`
-	Line   int    `json:"line"`
-	Side   Side   `json:"side"`
-	Quote  string `json:"quote"`
-}
+const extractionSchema = `{"type":"object","additionalProperties":false,"required":["version","source_sha256","next_id","complete","selections"],"properties":{"version":{"const":"source-extraction.v4"},"source_sha256":{"type":"string"},"next_id":{"type":"integer","minimum":1},"complete":{"const":true},"selections":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","start_index","end_index"],"properties":{"id":{"type":"string"},"kind":{"enum":["finding","context"]},"start_index":{"type":"integer","minimum":0},"end_index":{"type":"integer","minimum":1},"comment":{"type":"string"},"reason":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer","minimum":1},"side":{"enum":["LEFT","RIGHT"]},"quote":{"type":"string"}}}}}}`
+const groupingSchema = `{"type":"object","additionalProperties":false,"required":["groups","warnings"],"properties":{"groups":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["members","representative","rationale"],"properties":{"members":{"type":"array","minItems":1,"items":{"type":"string"}},"representative":{"type":"string"},"rationale":{"type":"string"}}}},"warnings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["finding_id","reason"],"properties":{"finding_id":{"type":"string"},"reason":{"type":"string"}}}}}}`
 
+// SourceFinding is one tool-validated finding. Text is materialized from the
+// immutable native source bytes [Start, End); Comment is the single normalized
+// rewrite that publication may select. Grouping never authors either.
 type SourceFinding struct {
-	ReviewerID      string `json:"reviewer_id,omitempty"`
-	ReviewerDisplay string `json:"reviewer_display,omitempty"`
-	ID              string `json:"id"`
-	Provider        string `json:"provider"`
-	Model           string `json:"model"`
-	Attempt         string `json:"attempt"`
-	SourceSHA256    string `json:"source_sha256"`
-	Start           int    `json:"start_byte"`
-	End             int    `json:"end_byte"`
-	SourceSegment
-	Resolved  *InlineComment `json:"resolved,omitempty"`
-	Placement string         `json:"placement"`
+	ReviewerID      string         `json:"reviewer_id,omitempty"`
+	ReviewerDisplay string         `json:"reviewer_display,omitempty"`
+	ID              string         `json:"id"`
+	Provider        string         `json:"provider"`
+	Model           string         `json:"model"`
+	Attempt         string         `json:"attempt"`
+	SourceSHA256    string         `json:"source_sha256"`
+	Start           int            `json:"start_byte"`
+	End             int            `json:"end_byte"`
+	Text            string         `json:"text"`
+	Comment         string         `json:"comment"`
+	Path            string         `json:"path"`
+	Line            int            `json:"line"`
+	Side            Side           `json:"side"`
+	Quote           string         `json:"quote"`
+	Resolved        *InlineComment `json:"resolved,omitempty"`
+	Placement       string         `json:"placement"`
 }
 
 type FindingGroup struct {
@@ -52,52 +56,43 @@ type FindingGroup struct {
 	Representative string   `json:"representative"`
 	Rationale      string   `json:"rationale"`
 }
-type Grouping struct {
-	Groups          []FindingGroup `json:"groups"`
-	Event           Event          `json:"event"`
-	OverallMarkdown string         `json:"overall_markdown"`
+
+// FidelityWarning is an advisory model judgment that a normalized comment may
+// change its source meaning. It never blocks publication and is not proof of a
+// defect; an empty list is not proof of fidelity either.
+type FidelityWarning struct {
+	FindingID string `json:"finding_id"`
+	Reason    string `json:"reason"`
 }
 
-// Source segments partition bytes, not meaning. A model can still mistake a
-// finding for context: preserve that decision and reason for inspection, and
-// test extraction on real omissions rather than claiming semantic proof.
-func sourceFindings(source ProviderSource, segments []SourceSegment) ([]SourceFinding, error) {
-	offset := 0
-	var findings []SourceFinding
-	for i, s := range segments {
-		if len(s.Text) == 0 || offset+len(s.Text) > len(source.Body) || !bytes.Equal([]byte(s.Text), source.Body[offset:offset+len(s.Text)]) {
-			return nil, classified(reviewer.InvalidOutput, "extract", "source segments do not exactly cover original native review")
-		}
-		start := offset
-		offset += len(s.Text)
-		if s.Kind == "uncertain" {
-			return nil, classified(reviewer.InvalidOutput, "extract", "source segmentation is uncertain; native evidence retained")
-		}
-		if s.Kind == "context" {
-			if strings.TrimSpace(s.Reason) == "" {
-				return nil, classified(reviewer.InvalidOutput, "extract", "non-finding source segment requires an explanation")
-			}
-			continue
-		}
-		if s.Kind != "finding" || strings.TrimSpace(s.Text) == "" {
-			return nil, classified(reviewer.InvalidOutput, "extract", fmt.Sprintf("source item %d: invalid finding kind or body; findings must contain review text", i+1))
-		}
-		// Location metadata is optional and untrusted. Preserve it separately;
-		// inability to anchor it must not erase a source-verified comment.
-		findings = append(findings, SourceFinding{ID: fmt.Sprintf("%s-%d-%d", source.ReviewerKey(), start, offset), ReviewerID: source.ReviewerID, ReviewerDisplay: source.DisplayName(), Provider: source.Provider, Model: source.Model, Attempt: source.Attempt, SourceSHA256: sha256Hex(source.Body), Start: start, End: offset, SourceSegment: s})
+// Grouping is the selection-only duplicate-selection.v2 model result.
+type Grouping struct {
+	Groups   []FindingGroup    `json:"groups"`
+	Warnings []FidelityWarning `json:"warnings"`
+}
+
+// decodeGrouping is the single grouping contract check used by the host and
+// by in-session correction.
+func decodeGrouping(findings []SourceFinding, raw []byte) (Grouping, error) {
+	var grouping Grouping
+	if err := strictFindingJSON(raw, &grouping); err != nil {
+		return Grouping{}, err
 	}
-	if offset != len(source.Body) {
-		return nil, classified(reviewer.InvalidOutput, "extract", "native review contains unaccounted source text")
+	if grouping.Groups == nil || grouping.Warnings == nil {
+		return Grouping{}, classified(reviewer.InvalidOutput, "group", "grouping requires groups and warnings arrays")
 	}
-	return findings, nil
+	if err := validateGroups(findings, grouping); err != nil {
+		return Grouping{}, err
+	}
+	return grouping, nil
 }
 
 func validateGroups(findings []SourceFinding, grouping Grouping) error {
 	known := map[string]bool{}
 	seen := map[string]bool{}
 	for _, f := range findings {
-		if known[f.ID] {
-			return classified(reviewer.InvalidOutput, "group", "duplicate source finding identity")
+		if f.ID == "" || known[f.ID] {
+			return classified(reviewer.InvalidOutput, "group", "missing or duplicate source finding identity")
 		}
 		known[f.ID] = true
 	}
@@ -108,175 +103,157 @@ func validateGroups(findings []SourceFinding, grouping Grouping) error {
 		}
 		for _, id := range g.Members {
 			if !known[id] || seen[id] {
-				return classified(reviewer.InvalidOutput, "group", "unknown or repeated finding in grouping")
+				return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("unknown or repeated finding %q in grouping", id))
 			}
 			seen[id] = true
 			found = found || id == g.Representative
 		}
 		if !found {
-			return classified(reviewer.InvalidOutput, "group", "representative is not a member of its group")
+			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("representative %q is not a member of its group", g.Representative))
 		}
 	}
 	if len(seen) != len(known) {
 		return classified(reviewer.InvalidOutput, "group", "grouping omitted a source finding")
 	}
+	for _, w := range grouping.Warnings {
+		if !known[w.FindingID] {
+			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("warning refers to unknown finding %q", w.FindingID))
+		}
+		if strings.TrimSpace(w.Reason) == "" {
+			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("warning for finding %q requires a reason", w.FindingID))
+		}
+	}
 	return nil
 }
 
-// RunPipeline extracts native prose independently, validates exact source
-// bodies, then performs one duplicate-selection/verdict call. Finding wording
-// is never accepted from the grouping model.
-func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (result PipelineResult, retErr error) {
+// RunExtraction extracts and normalizes one successful native review in one
+// private agent session. The complete verified extraction document and all
+// call evidence are returned, including on failure.
+func RunExtraction(ctx context.Context, n Normalizer, work PipelineWork, source ProviderSource) (result PipelineResult, retErr error) {
 	if n == nil || work.WorkDir == "" || work.Model == "" || work.Reasoning == "" {
 		return result, classified(reviewer.InvalidRequest, "request", "normalizer, work directory and model settings are required")
 	}
-	var inputEnvelope struct {
-		Version string           `json:"version"`
-		Sources []ProviderSource `json:"sources"`
+	if len(source.Body) == 0 {
+		return result, classified(reviewer.InvalidRequest, "input", "native review is empty; a missing review is not a review without findings")
 	}
-	if err := json.Unmarshal(work.ModelInput, &inputEnvelope); err != nil || inputEnvelope.Version != "normalization-sources.v1" || len(inputEnvelope.Sources) == 0 {
-		return result, classified(reviewer.InvalidRequest, "input", "versioned native sources are missing")
+	if err := validateSources([]ProviderSource{source}); err != nil {
+		return result, err
 	}
-	sources := inputEnvelope.Sources
-	if _, err := ComposeModelInput(sources, work.Diff); err != nil {
+	started := time.Now()
+	finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "extract_source", Resource: "extract", Provider: source.Provider, ReviewerID: source.ReviewerKey(), AttemptID: source.Attempt})
+	defer func() {
+		if len(result.Log) > 0 {
+			record := &result.Log[len(result.Log)-1]
+			record.ReviewerID, record.Provider, record.Attempt = source.ReviewerKey(), source.Provider, source.Attempt
+			if retErr != nil {
+				record.Classification = string(reviewer.Classify(retErr))
+				record.ValidationFailure = reviewer.FailureMessage(retErr)
+			}
+		}
+		encoded, err := encodeCallLog(result.Log)
+		if err == nil {
+			result.LogBytes = encoded
+		} else if len(result.Log) > 0 {
+			retErr = errors.Join(retErr, err)
+		}
+		finish(telemetry.Event{}, retErr)
+		level := slog.LevelInfo
+		if retErr != nil {
+			level = slog.LevelError
+		}
+		slog.Log(ctx, level, "normalization_extract_completed", append(work.correlation(), "work_dir", work.WorkDir,
+			"reviewer_id", source.ReviewerKey(), "provider", source.Provider, "attempt", source.Attempt,
+			"source_sha256", sha256Hex(source.Body), "source_bytes", len(source.Body),
+			"classification", reviewer.Classify(retErr), "failure", reviewer.FailureMessage(retErr),
+			"duration_ms", time.Since(started).Milliseconds(), "call_count", len(result.Log), "finding_count", len(result.Findings))...)
+	}()
+	if reviewer.ContainsCredential(source.Body) {
+		// No model output exists; the withheld source is identified by its
+		// hash so the committed manifest records credential_detected.
+		return result, &reviewer.Error{Provider: "normalizer", Classification: reviewer.CredentialDetected, Phase: "extract", Message: "source finding withheld for credential safety", DiscardedSHA256: sha256Hex(source.Body)}
+	}
+	raw, err := callModel(ctx, n, work, OpExtract, source.Body, &result)
+	result.Inspected = &raw
+	if err != nil {
+		return result, err
+	}
+	findings, err := ValidateExtraction(source, raw.Body)
+	if err != nil {
+		return result, err
+	}
+	result.Findings = findings
+	result.Extraction = append([]byte(nil), raw.Body...)
+	return result, nil
+}
+
+// RunGrouping selects one existing normalized comment per duplicate group and
+// renders the host-owned COMMENT review. Findings must come from verified
+// extractions of the supplied sources. Zero findings make no model call; a
+// single finding still receives the advisory fidelity check.
+func RunGrouping(ctx context.Context, n Normalizer, work PipelineWork, sources []ProviderSource, findings []SourceFinding) (result PipelineResult, retErr error) {
+	if n == nil || work.WorkDir == "" || work.Model == "" || work.Reasoning == "" {
+		return result, classified(reviewer.InvalidRequest, "request", "normalizer, work directory and model settings are required")
+	}
+	if err := validateSources(sources); err != nil {
+		return result, err
+	}
+	if int64(len(work.Diff)) > DiffLimitBytes {
+		return result, classified(reviewer.InvalidRequest, "diff", "reviewed diff exceeds the size limit")
+	}
+	if err := validateSourceFindings(sources, findings); err != nil {
 		return result, err
 	}
 	membership, err := ParseMembership(work.Diff)
 	if err != nil {
 		return result, err
 	}
-	type extracted struct {
-		result   PipelineResult
-		findings []SourceFinding
-		err      error
-	}
-	items := make([]extracted, len(sources))
-	sem := make(chan struct{}, 2)
-	var wg sync.WaitGroup
-	for i, source := range sources {
-		if len(source.Body) == 0 {
-			continue
-		}
-		wg.Add(1)
-		go func(i int, source ProviderSource) {
-			defer wg.Done()
-			queued := time.Now()
-			finish := telemetry.StartRequest(ctx, telemetry.Event{Name: "extract_source", Resource: fmt.Sprintf("extract-%d", i), Provider: source.Provider, ReviewerID: source.ReviewerKey(), AttemptID: source.Attempt})
-			defer func() {
-				finish(telemetry.Event{}, items[i].err)
-				level := slog.LevelInfo
-				if items[i].err != nil {
-					level = slog.LevelError
-				}
-				slog.Log(ctx, level, "normalization_extract_completed", "work_dir", work.WorkDir, "source_index", i,
-					"reviewer_id", source.ReviewerKey(), "provider", source.Provider, "attempt", source.Attempt,
-					"source_sha256", sha256Hex(source.Body), "source_bytes", len(source.Body),
-					"classification", reviewer.Classify(items[i].err), "duration_ms", time.Since(queued).Milliseconds(),
-					"failure", reviewer.FailureMessage(items[i].err),
-					"call_count", len(items[i].result.Log), "finding_count", len(items[i].findings))
-			}()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				items[i].err = ctx.Err()
-				return
-			}
-			queueMS := time.Since(queued).Milliseconds()
-			if reviewer.ContainsCredential(source.Body) {
-				items[i].err = classified(reviewer.CredentialDetected, "extract", "source finding withheld for credential safety")
-				return
-			}
-			input := source.Body
-			if len(input) > ModelInputLimitBytes {
-				items[i].err = classified(reviewer.InvalidOutput, "extract", "native review exceeds model input limit")
-				return
-			}
-			local := work
-			local.WorkDir = fmt.Sprintf("%s/extract-%d", work.WorkDir, i)
-			raw, _, err := callModel(ctx, n, local, OpExtract, input, "", &items[i].result)
-			items[i].result.Inspected = &raw
-			if err == nil {
-				items[i].findings, err = toolFindings(source, raw.Body)
-			}
-			if len(items[i].result.Log) > 0 {
-				items[i].result.Log[0].ReviewerID = source.ReviewerKey()
-				items[i].result.Log[0].Provider = source.Provider
-				items[i].result.Log[0].Attempt = source.Attempt
-				items[i].result.Log[0].QueueMS = &queueMS
-				if err != nil {
-					items[i].result.Log[0].Classification = string(reviewer.Classify(err))
-					items[i].result.Log[0].ValidationFailure = reviewer.FailureMessage(err)
-				}
-			}
-			items[i].err = err
-		}(i, source)
-	}
-	wg.Wait()
-	var firstErr error
-	for _, item := range items {
-		for _, record := range item.result.Log {
-			record.Sequence = len(result.Log) + 1
-			result.Log = append(result.Log, record)
-		}
-		result.Findings = append(result.Findings, item.findings...)
-		if firstErr == nil {
-			firstErr = item.err
-			if item.err != nil {
-				result.Inspected = item.result.Inspected
-			}
-		}
-	}
-	var logErr error
-	result.LogBytes, logErr = encodeCallLog(result.Log)
-	if firstErr != nil || logErr != nil {
-		return result, errors.Join(firstErr, logErr)
-	}
+	result.Findings = append([]SourceFinding(nil), findings...)
 	for i := range result.Findings {
 		resolveFinding(&result.Findings[i], work.Diff, membership)
 	}
-	groupStarted := time.Now()
-	finishGroup := telemetry.Start(ctx, "group_findings")
+	started := time.Now()
+	finish := telemetry.Start(ctx, "group_findings")
 	defer func() {
 		// Native exit success is not success of host validation/rendering.
-		if retErr != nil && len(result.Log) > 0 && result.Log[len(result.Log)-1].Operation == string(OpGroup) {
+		if retErr != nil && len(result.Log) > 0 {
 			record := &result.Log[len(result.Log)-1]
 			record.Classification = string(reviewer.Classify(retErr))
 			record.ValidationFailure = reviewer.FailureMessage(retErr)
-			encoded, err := encodeCallLog(result.Log)
-			if err == nil {
-				result.LogBytes = encoded
-			} else {
-				retErr = errors.Join(retErr, err)
-			}
 		}
-		finishGroup(retErr)
+		encoded, err := encodeCallLog(result.Log)
+		if err == nil {
+			result.LogBytes = encoded
+		} else {
+			retErr = errors.Join(retErr, err)
+		}
+		finish(retErr)
 		level := slog.LevelInfo
 		if retErr != nil {
 			level = slog.LevelError
 		}
-		slog.Log(ctx, level, "normalization_group_completed", "work_dir", work.WorkDir,
-			"finding_count", len(result.Findings), "group_count", len(result.Groups), "rendered", result.Final != nil,
-			"classification", reviewer.Classify(retErr), "failure", reviewer.FailureMessage(retErr), "duration_ms", time.Since(groupStarted).Milliseconds())
+		slog.Log(ctx, level, "normalization_group_completed", append(work.correlation(), "work_dir", work.WorkDir,
+			"finding_count", len(result.Findings), "group_count", len(result.Groups), "warning_count", len(result.Warnings),
+			"model_called", len(result.Log) > 0, "rendered", result.Final != nil,
+			"classification", reviewer.Classify(retErr), "failure", reviewer.FailureMessage(retErr), "duration_ms", time.Since(started).Milliseconds())...)
 	}()
-	input, err := findingModelInput(map[string]any{"findings": result.Findings, "providers": providerAvailability(sources)})
-	if err != nil {
-		return result, err
+	grouping := Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}
+	if len(result.Findings) > 0 {
+		input, err := findingModelInput(map[string]any{"findings": result.Findings})
+		if err != nil {
+			return result, err
+		}
+		raw, err := callModel(ctx, n, work, OpGroup, input, &result)
+		result.Inspected = &raw
+		if err != nil {
+			return result, err
+		}
+		if grouping, err = decodeGrouping(result.Findings, raw.Body); err != nil {
+			return result, err
+		}
 	}
-	raw, _, err := callModel(ctx, n, work, OpGroup, input, "", &result)
-	result.Inspected = &raw
-	if err != nil {
-		return result, err
-	}
-	var grouping Grouping
-	if err := strictFindingJSON(raw.Body, &grouping); err != nil {
-		return result, err
-	}
-	if err := validateGroups(result.Findings, grouping); err != nil {
-		return result, err
-	}
-	result.Groups = grouping.Groups
-	review, err := renderGroups(result.Findings, grouping, sources)
+	result.Groups, result.Warnings = grouping.Groups, grouping.Warnings
+	logFidelityWarnings(ctx, work, result.Findings, grouping)
+	review, err := renderGroups(result.Findings, grouping.Groups, sources)
 	if err != nil {
 		return result, err
 	}
@@ -289,6 +266,59 @@ func RunPipeline(ctx context.Context, n Normalizer, work PipelineWork) (result P
 	}
 	result.Final = &CanonicalResult{Review: review, Canonical: body}
 	return result, nil
+}
+
+// validateSourceFindings rechecks linkage from each finding to exactly one
+// available source rather than trusting an earlier success flag.
+func validateSourceFindings(sources []ProviderSource, findings []SourceFinding) error {
+	available := map[string]ProviderSource{}
+	for _, s := range sources {
+		if len(s.Body) > 0 {
+			available[s.ReviewerKey()] = s
+		}
+	}
+	seen := map[string]bool{}
+	for _, f := range findings {
+		invalid := func(message string) error {
+			return classified(reviewer.InvalidRequest, "group", fmt.Sprintf("finding %q %s", f.ID, message))
+		}
+		if f.ID == "" || seen[f.ID] {
+			return invalid("has a missing or duplicate identity")
+		}
+		seen[f.ID] = true
+		s, ok := available[findingReviewerKey(f)]
+		if !ok || f.ReviewerID != s.ReviewerID || f.Provider != s.Provider || f.Model != s.Model || f.Attempt != s.Attempt || f.ReviewerDisplay != s.DisplayName() {
+			return invalid("does not identify an available reviewer source")
+		}
+		if f.SourceSHA256 != sha256Hex(s.Body) || f.Start < 0 || f.End <= f.Start || f.End > len(s.Body) || f.Text != string(s.Body[f.Start:f.End]) {
+			return invalid("does not match its immutable source bytes")
+		}
+		if strings.TrimSpace(f.Comment) == "" {
+			return invalid("has no normalized comment")
+		}
+	}
+	return nil
+}
+
+// Operational logs carry identities and classification only; source,
+// comment and warning prose stay in protected artifacts.
+func logFidelityWarnings(ctx context.Context, work PipelineWork, findings []SourceFinding, grouping Grouping) {
+	byID := map[string]SourceFinding{}
+	for _, f := range findings {
+		byID[f.ID] = f
+	}
+	representative := map[string]string{}
+	for _, g := range grouping.Groups {
+		for _, id := range g.Members {
+			representative[id] = g.Representative
+		}
+	}
+	for _, w := range grouping.Warnings {
+		f := byID[w.FindingID]
+		slog.WarnContext(ctx, "normalization_fidelity_warning", append(work.correlation(), "work_dir", work.WorkDir, "classification", "suspected_rewrite_infidelity",
+			"finding_id", w.FindingID, "reviewer_id", findingReviewerKey(f), "provider", f.Provider, "attempt", f.Attempt,
+			"group_representative", representative[w.FindingID], "selected", representative[w.FindingID] == w.FindingID)...)
+	}
 }
 
 func findingModelInput(value any) ([]byte, error) {
@@ -313,49 +343,31 @@ func strictFindingJSON(raw []byte, dest any) error {
 	return nil
 }
 
-func providerAvailability(sources []ProviderSource) []map[string]string {
-	out := []map[string]string{}
-	for _, s := range sources {
-		out = append(out, map[string]string{"provider": s.Provider, "model": s.Model, "classification": s.Classification, "reviewer_id": s.ReviewerKey(), "reviewer_display": s.DisplayName()})
-	}
-	return out
-}
-
-func renderGroups(findings []SourceFinding, g Grouping, sources []ProviderSource) (Review, error) {
+// renderGroups publishes each group's selected normalized comment with its
+// own resolved location, plus deterministic host attribution and summary.
+func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []ProviderSource) (Review, error) {
 	byID := map[string]SourceFinding{}
 	for _, f := range findings {
 		byID[f.ID] = f
 	}
-	review := Review{OverallMarkdown: g.OverallMarkdown, Event: EventComment, InlineComments: []InlineComment{}}
-	for _, source := range sources {
-		if len(source.Body) == 0 {
-			review.OverallMarkdown += fmt.Sprintf("\n\n%s unavailable (%s).", source.DisplayName(), source.Classification)
-		}
-	}
-	for _, group := range g.Groups {
+	review := Review{Event: EventComment, InlineComments: []InlineComment{}}
+	var general []string
+	for _, group := range groups {
 		f := byID[group.Representative]
-		label := providerHeading(f.Provider) + " · " + f.Model
-		if f.ReviewerDisplay != "" {
-			label = f.ReviewerDisplay
-		}
-		body := "**" + label + " (primary)**"
+		body := "**" + findingReviewerName(f) + " (primary)**"
 		seen := map[string]bool{findingReviewerKey(f): true}
 		var others []string
 		for _, id := range group.Members {
 			member := byID[id]
 			if !seen[findingReviewerKey(member)] {
-				name := member.ReviewerDisplay
-				if name == "" {
-					name = providerHeading(member.Provider) + " · " + member.Model
-				}
-				others = append(others, name)
+				others = append(others, findingReviewerName(member))
 				seen[findingReviewerKey(member)] = true
 			}
 		}
 		if len(others) > 0 {
 			body += " — Also found by " + strings.Join(others, ", ")
 		}
-		body += "\n\n" + f.Text
+		body += "\n\n" + f.Comment
 		if f.Resolved != nil {
 			comment := *f.Resolved
 			if comment.Line != f.Line || comment.Path != f.Path || comment.Side != f.Side {
@@ -364,8 +376,12 @@ func renderGroups(findings []SourceFinding, g Grouping, sources []ProviderSource
 			comment.Body = body
 			review.InlineComments = append(review.InlineComments, comment)
 		} else {
-			review.OverallMarkdown += "\n\n" + body + "\n\nMAR placement: " + f.Placement
+			general = append(general, body+"\n\nMAR placement: "+f.Placement)
 		}
+	}
+	review.OverallMarkdown = reviewSummary(sources, len(findings), len(review.InlineComments), len(general))
+	for _, body := range general {
+		review.OverallMarkdown += "\n\n" + body
 	}
 	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return Review{}, err
@@ -374,6 +390,43 @@ func renderGroups(findings []SourceFinding, g Grouping, sources []ProviderSource
 		return Review{}, classified(reviewer.InvalidOutput, "output", "source includes reserved publication marker")
 	}
 	return review, nil
+}
+
+// reviewSummary is the factual host-generated lead: reviewer availability and
+// counts only. Unavailable lines keep the finalizer's availability format.
+func reviewSummary(sources []ProviderSource, findings, inline, general int) string {
+	completed := 0
+	var unavailable strings.Builder
+	for _, s := range sources {
+		if len(s.Body) > 0 {
+			completed++
+			continue
+		}
+		fmt.Fprintf(&unavailable, "\n\n%s unavailable (%s).", s.DisplayName(), s.Classification)
+	}
+	summary := fmt.Sprintf("%d of %d %s completed.", completed, len(sources), plural(len(sources), "reviewer"))
+	switch {
+	case completed == 0:
+	case findings == 0:
+		summary += " No findings were reported."
+	default:
+		summary += fmt.Sprintf(" %d %s consolidated into %d %s (%d inline, %d general).", findings, plural(findings, "finding"), inline+general, plural(inline+general, "comment"), inline, general)
+	}
+	return summary + unavailable.String()
+}
+
+func plural(n int, noun string) string {
+	if n == 1 {
+		return noun
+	}
+	return noun + "s"
+}
+
+func findingReviewerName(f SourceFinding) string {
+	if f.ReviewerDisplay != "" {
+		return f.ReviewerDisplay
+	}
+	return providerHeading(f.Provider) + " · " + f.Model
 }
 
 func findingReviewerKey(f SourceFinding) string {

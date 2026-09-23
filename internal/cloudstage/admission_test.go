@@ -9,13 +9,16 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -259,5 +262,137 @@ func TestAdmissionFailureDoesNotInventHandoff(t *testing.T) {
 	_, err := Admit(context.Background(), raw, Host{Store: s, Mint: func(context.Context, string, string, bool) (string, error) { return "", want }})
 	if !errors.Is(err, want) || len(s.objects) != 0 {
 		t.Fatal(err, s.objects)
+	}
+}
+
+// integrityStore reads like the production S3 store: a retained object with
+// different bytes is a MAR-authored ErrIntegrity failure, and an absent object
+// is a not-found service failure, never an integrity failure.
+type integrityStore struct {
+	admissionStore
+}
+
+func (s *integrityStore) GetVerified(ctx context.Context, _, key string, dest io.Writer, size int64, sum string) error {
+	s.mu.Lock()
+	data, ok := s.objects[key]
+	s.mu.Unlock()
+	if !ok {
+		return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, stageServiceError{code: "NoSuchKey", status: 404})
+	}
+	if _, err := dest.Write(data); err != nil {
+		return err
+	}
+	if gotSize, gotSum := artifacts.HashBytes(data); gotSize != size || gotSum != sum {
+		return failure.Wrap("S3 object "+key+" failed checksum or size verification", artifacts.ErrIntegrity)
+	}
+	return nil
+}
+
+func admissionHost(store artifacts.Store, progress reviewprogress.Store) Host {
+	return Host{Store: store, Progress: progress, Mint: func(context.Context, string, string, bool) (string, error) { return "synthetic", nil }, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
+		return prepare.PullIdentity{RepositoryID: 42, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}, nil
+	}}
+}
+
+// assertAdmissionFailure checks the one admission_decision record names the
+// failed operation and the MAR-authored detail at ERROR.
+func assertAdmissionFailure(t *testing.T, records []map[string]any, operation, detail string) map[string]any {
+	t.Helper()
+	record := onlyRecord(t, records, "admission_decision")
+	for key, want := range map[string]any{"level": "ERROR", "decision": "failed", "operation": operation, "detail": detail, "run_id": "abcdefghijklmnop"} {
+		if record[key] != want {
+			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+		}
+	}
+	if types, _ := record["error_types"].([]any); len(types) == 0 {
+		t.Fatalf("missing error_types: %v", record)
+	}
+	return record
+}
+
+func TestAdmissionRejectsSettingsForAnotherRepository(t *testing.T) {
+	records := captureStageLogs(t)
+	settings, err := reviewsettings.Empty().Resolve(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := admissionRequest()
+	req.Settings = &settings
+	raw, _ := json.Marshal(req)
+	progress := &admissionProgress{}
+	if _, err := Admit(context.Background(), raw, admissionHost(&admissionStore{}, progress)); err == nil || err.Error() != "admission repository differs from settings" {
+		t.Fatalf("err=%v", err)
+	}
+	if progress.calls != 0 {
+		t.Fatal("settings for another repository were admitted")
+	}
+	assertAdmissionFailure(t, records(), "validate_settings", "admission repository differs from settings")
+}
+
+func TestAdmissionRejectsInconsistentStoredDecision(t *testing.T) {
+	records := captureStageLogs(t)
+	req := admissionRequest()
+	raw, _ := json.Marshal(req)
+	// An accepted decision must carry an ordinal; a stored one without it is
+	// inconsistent and must not become a handoff.
+	progress := &admissionProgress{saved: reviewprogress.Admission{RunID: req.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
+	store := &admissionStore{}
+	if _, err := Admit(context.Background(), raw, admissionHost(store, progress)); err == nil {
+		t.Fatal("inconsistent stored decision was accepted")
+	}
+	assertAdmissionFailure(t, records(), "validate_handoff", "stored admission decision is inconsistent")
+	if _, ok := store.objects[artifacts.RunPrefix(req.RunID)+"/"+admissionPath]; ok {
+		t.Fatal("inconsistent decision wrote a handoff")
+	}
+}
+
+func TestAdmissionPolicyResultConflictFails(t *testing.T) {
+	records := captureStageLogs(t)
+	req := admissionRequest()
+	req.Automatic = true
+	raw, _ := json.Marshal(req)
+	progress := &admissionProgress{err: reviewprogress.ErrDuplicate, saved: reviewprogress.Admission{Rejection: "duplicate_head", RunID: req.RunID, Automatic: true, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
+	store := &integrityStore{admissionStore{conflict: artifacts.ErrConditionalConflict}}
+	store.objects = map[string][]byte{artifacts.RunPrefix(req.RunID) + "/preparation.json": []byte(`{"duplicate_head":false,"review_limit_reached":true}`)}
+	if _, err := Admit(context.Background(), raw, admissionHost(store, progress)); err == nil || !errors.Is(err, artifacts.ErrIntegrity) {
+		t.Fatalf("conflicting policy result accepted: %v", err)
+	}
+	assertAdmissionFailure(t, records(), "verify_existing_policy_result", "existing policy result differs from this decision")
+}
+
+func TestAdmissionExistingHandoffConflictNamesTheDifference(t *testing.T) {
+	records := captureStageLogs(t)
+	req := admissionRequest()
+	raw, _ := json.Marshal(req)
+	store := &integrityStore{admissionStore{conflict: artifacts.ErrConditionalConflict}}
+	store.objects = map[string][]byte{artifacts.RunPrefix(req.RunID) + "/" + admissionPath: []byte("conflicting-writer")}
+	if _, err := Admit(context.Background(), raw, admissionHost(store, &admissionProgress{})); err == nil {
+		t.Fatal("conflicting handoff accepted")
+	}
+	assertAdmissionFailure(t, records(), "verify_existing_handoff", "existing admission handoff differs from this decision")
+}
+
+// A stalled dependency ends at admission's own deadline, before the Lambda
+// deadline, so the decision record still names the operation.
+func TestAdmissionStallEndsBeforeLambdaDeadline(t *testing.T) {
+	records := captureStageLogs(t)
+	raw, _ := json.Marshal(admissionRequest())
+	parent, cancel := context.WithTimeout(context.Background(), admissionDeadlineReserve+500*time.Millisecond)
+	defer cancel()
+	host := admissionHost(&admissionStore{}, &admissionProgress{})
+	host.ResolveIdentity = func(ctx context.Context, _, _ string, _ int) (prepare.PullIdentity, error) {
+		<-ctx.Done()
+		return prepare.PullIdentity{}, ctx.Err()
+	}
+	_, err := Admit(parent, raw, host)
+	if !errors.Is(err, context.DeadlineExceeded) || parent.Err() != nil {
+		t.Fatalf("admission did not end before the Lambda deadline: err=%v parent=%v", err, parent.Err())
+	}
+	if err.Error() != "admission did not finish before its deadline" {
+		t.Fatalf("deadline failure is not named: %v", err)
+	}
+	record := assertAdmissionFailure(t, records(), "resolve_pull_request", "admission did not finish before its deadline")
+	if record["deadline_exceeded"] != true || record["deadline"] != "stage_deadline" {
+		t.Fatalf("deadline not named: %v", record)
 	}
 }

@@ -19,18 +19,23 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 )
 
+// The mint sentinels are MAR-authored failures, so a stage reports the fixed
+// class sentence instead of an opaque failure. Mint errors match ErrMintFailed
+// and exactly one class through errors.Is.
 var (
 	// ErrMintFailed is the stable, secret-safe failure returned by Mint.
-	ErrMintFailed        = errors.New("GitHub installation token minting failed")
-	ErrMintConfiguration = errors.New("GitHub installation token configuration is invalid")
-	ErrMintPrivateKey    = errors.New("GitHub installation token private key is invalid")
-	ErrMintTransport     = errors.New("GitHub installation token transport failed")
-	ErrMintStatus        = errors.New("GitHub installation token request was rejected")
-	ErrMintResponse      = errors.New("GitHub installation token response scope is invalid")
+	ErrMintFailed        = failure.New("GitHub installation token minting failed")
+	ErrMintConfiguration = failure.New("GitHub installation token configuration is invalid")
+	ErrMintPrivateKey    = failure.New("GitHub installation token private key is invalid")
+	ErrMintTransport     = failure.New("GitHub installation token transport failed")
+	ErrMintStatus        = failure.New("GitHub installation token request was rejected")
+	ErrMintResponse      = failure.New("GitHub installation token response scope is invalid")
 )
 
 const (
@@ -65,8 +70,10 @@ type Client struct {
 	APIURL string
 }
 
+// mintFailure is authored with the class sentence, while errors.Is still
+// matches both ErrMintFailed and the class.
 func mintFailure(class error) error {
-	return fmt.Errorf("%w: %w", ErrMintFailed, class)
+	return &failure.Error{Message: class.Error(), Cause: errors.Join(ErrMintFailed, class)}
 }
 
 // Mint returns a selected-repository read-only installation token.
@@ -246,5 +253,9 @@ func AppJWT(appID int64, privateKey string, now time.Time) (string, error) {
 	if err != nil {
 		return "", mintFailure(ErrMintPrivateKey)
 	}
-	return signJWT(appID, key, now.UTC())
+	jwt, err := signJWT(appID, key, now.UTC())
+	if err != nil {
+		return "", mintFailure(ErrMintPrivateKey)
+	}
+	return jwt, nil
 }

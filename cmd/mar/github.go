@@ -13,10 +13,11 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
-func github(ctx context.Context, args []string, _ io.Reader, out io.Writer) error {
+func github(ctx context.Context, inv *invocation, args []string, _ io.Reader, out io.Writer) error {
 	if len(args) == 0 || args[0] != "connect" {
-		return errors.New("usage: mar github connect (--personal <GitHub username> | --organization <GitHub organization>) [--admin <GitHub username>] --account <account> --region <region> [--profile <profile>]")
+		return usage("usage: mar github connect (--personal <GitHub username> | --organization <GitHub organization>) [--admin <GitHub username>] --account <account> --region <region> [--profile <profile>]")
 	}
+	inv.command = "github connect"
 	f := flag.NewFlagSet("github connect", flag.ContinueOnError)
 	f.SetOutput(out)
 	var awsOpts install.Options
@@ -31,11 +32,12 @@ func github(ctx context.Context, args []string, _ io.Reader, out io.Writer) erro
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
-		return err
+		return flagError(err)
 	}
 	if f.NArg() != 0 || awsOpts.Account == "" || awsOpts.Region == "" || (personal == "") == (organization == "") {
-		return errors.New("account, region, and exactly one of --personal or --organization are required")
+		return usage("account, region, and exactly one of --personal or --organization are required")
 	}
+	inv.account, inv.region = awsOpts.Account, awsOpts.Region
 	owner, ownerType := personal, "User"
 	if organization != "" {
 		owner, ownerType = organization, "Organization"
@@ -44,12 +46,13 @@ func github(ctx context.Context, args []string, _ io.Reader, out io.Writer) erro
 		admin = personal
 	}
 	if admin == "" {
-		return errors.New("--admin is required for an organization App")
+		return usage("--admin is required for an organization App")
 	}
 	b, err := install.Embedded()
 	if err != nil {
 		return err
 	}
+	inv.releaseID = b.ID()
 	return githubConnect(ctx, awsOpts, owner, ownerType, admin, b.ID(), out)
 }
 

@@ -1,0 +1,262 @@
+package cloudstage
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+)
+
+const storedPrepareRequest = `{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","stored_input":{"size_bytes":100,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`
+
+func TestPrepareFailureNamesPhaseAndAuthoredReason(t *testing.T) {
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	records := captureStageLogs(t)
+	store := &memStore{objects: map[string][]byte{}}
+	out, err := Prepare(context.Background(), []byte(storedPrepareRequest), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "token", nil }})
+	if err == nil || out.Status != "prepare_failed" || out.Phase != "load_execution_input" || out.Message != "stored execution input could not be verified" {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	record := onlyRecord(t, records(), "stage_failure")
+	if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != "load_execution_input" || record["message"] != "stored execution input could not be verified" {
+		t.Fatalf("stage_failure=%v", record)
+	}
+	for _, r := range records() {
+		if r["msg"] == "stage_deadline_ended_work" {
+			t.Fatalf("a failure within the deadline was attributed to a deadline: %v", r)
+		}
+	}
+}
+
+func TestPrepareNamesTheBoundThatEndedWork(t *testing.T) {
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	records := captureStageLogs(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &memStore{objects: map[string][]byte{}}
+	// The task runtime stops the container (SIGTERM) while GitHub
+	// credentials are being minted.
+	_, err := Prepare(ctx, []byte(storedPrepareRequest), Host{Store: store, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
+		cancel()
+		return "", ctx.Err()
+	}})
+	if err == nil {
+		t.Fatal("canceled preparation succeeded")
+	}
+	record := onlyRecord(t, records(), "stage_deadline_ended_work")
+	if record["level"] != "ERROR" || record["stage"] != "prepare" || record["deadline"] != "task_canceled" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != "acquire_github_credentials" {
+		t.Fatalf("deadline record=%v", record)
+	}
+}
+
+func TestPrepareKeepsFailedPhaseForClassifiedErrorWithoutOne(t *testing.T) {
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	records := captureStageLogs(t)
+	store := &memStore{objects: map[string][]byte{}}
+	minted := &reviewer.Error{Classification: reviewer.AuthenticationRequired, Message: "GitHub App credentials were rejected"}
+	out, err := Prepare(context.Background(), []byte(storedPrepareRequest), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "", minted }})
+	if err == nil || out.Phase != "acquire_github_credentials" || out.Message != minted.Message {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	if record := onlyRecord(t, records(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != minted.Message {
+		t.Fatalf("stage_failure=%v", record)
+	}
+}
+
+// storeAdmission retains a valid accepted admission handoff for req and
+// returns the Prepare request that references it.
+func storeAdmission(t *testing.T, objects map[string][]byte, body func([]byte) []byte) []byte {
+	t.Helper()
+	req := admissionRequest()
+	handoff := AdmissionHandoff{Schema: "admission.v1", InputSHA256: admissionInputHash(req), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
+	encoded, err := json.Marshal(handoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, sum := artifacts.HashBytes(encoded)
+	if body != nil {
+		encoded = body(encoded)
+	}
+	objects[artifacts.RunPrefix(req.RunID)+"/"+admissionPath] = encoded
+	req.Admission = &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// stubSnapshot stands in for the git snapshot: it writes the prepared inputs
+// into the work directory and returns their manifest.
+func stubSnapshot(_ context.Context, r prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+	var list []prepare.Artifact
+	for name, body := range map[string][]byte{"checkout.tar.gz": []byte("checkout"), "diff.patch": []byte("diff --git a/x b/x\n")} {
+		if err := os.WriteFile(filepath.Join(r.WorkDir, name), body, 0o600); err != nil {
+			return prepare.Result{}, err
+		}
+		size, sum := artifacts.HashBytes(body)
+		list = append(list, prepare.Artifact{Path: name, SizeBytes: size, SHA256: sum})
+	}
+	manifest := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: r.RunID, Artifacts: list}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return prepare.Result{}, err
+	}
+	size, sum := artifacts.HashBytes(raw)
+	return prepare.Result{Manifest: manifest, ManifestBytes: raw, ManifestSize: size, ManifestSHA256: sum}, nil
+}
+
+func usePrepareWorkRoot(t *testing.T) {
+	t.Helper()
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	previous := prepareWorkRoot
+	prepareWorkRoot = t.TempDir()
+	t.Cleanup(func() { prepareWorkRoot = previous })
+}
+
+func mintedToken(context.Context, string, string, bool) (string, error) { return "synthetic", nil }
+
+func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
+	usePrepareWorkRoot(t)
+	records := captureStageLogs(t)
+	store := &memStore{objects: map[string][]byte{}}
+	raw := storeAdmission(t, store.objects, nil)
+	out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: mintedToken, Prepare: stubSnapshot})
+	if err != nil || out.Status != StatusRecorded || out.Classification != "success" || out.Stage != "prepare" || out.DiagnosticsIncomplete {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	for _, name := range []string{"checkout.tar.gz", "diff.patch", "run-manifest.json"} {
+		if _, ok := store.objects["runs/abcdefghijklmnop/"+name]; !ok {
+			t.Fatalf("snapshot object %s was not uploaded", name)
+		}
+	}
+	if got := string(store.objects["runs/abcdefghijklmnop/preparation.json"]); got != `{"duplicate_head":false,"review_limit_reached":false}` {
+		t.Fatalf("preparation result=%q", got)
+	}
+	for _, record := range records() {
+		if record["msg"] == "stage_failure" || record["level"] == "ERROR" {
+			t.Fatalf("successful preparation logged a failure: %v", record)
+		}
+	}
+}
+
+// Each Prepare failure reaches the outcome and stage_failure as its phase and
+// MAR-authored reason, never as the opaque "stage failed".
+func TestPrepareReportsSpecificFailures(t *testing.T) {
+	now := time.Date(2026, 8, 23, 20, 0, 0, 0, time.UTC)
+	wrongScope := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"token":"PRIVATE_TOKEN","expires_at":"2026-08-23T20:30:00Z","repository_selection":"all","repositories":[{"full_name":"acme/widget"}],"permissions":{"contents":"read","pull_requests":"read"}}`))
+	}))
+	defer wrongScope.Close()
+	mintWrongScope := func(ctx context.Context, owner, repo string, _ bool) (string, error) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			return "", err
+		}
+		pemKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+		client := githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: 1, InstallationID: 2}, APIURL: wrongScope.URL, Now: func() time.Time { return now }}
+		return client.Mint(ctx, repo, string(pemKey))
+	}
+	for _, tc := range []struct {
+		name, phase, message string
+		store                func(map[string][]byte) artifacts.Store
+		tamper               func([]byte) []byte
+		mint                 func(context.Context, string, string, bool) (string, error)
+		errIs                error
+	}{
+		{name: "rejected GitHub token scope", phase: "acquire_github_credentials", message: "GitHub installation token response scope is invalid", mint: mintWrongScope, errIs: githubapp.ErrMintResponse},
+		{name: "tampered admission", phase: "verify_admission", message: "admission handoff failed integrity verification", errIs: artifacts.ErrIntegrity,
+			tamper: func(b []byte) []byte { return bytes.Replace(b, []byte(`"ordinal":1`), []byte(`"ordinal":9`), 1) }},
+		{name: "admission is not JSON", phase: "verify_admission", message: "admission handoff is invalid",
+			tamper: func(b []byte) []byte { return bytes.Repeat([]byte("x"), len(b)) }},
+		{name: "conflicting preparation result", phase: "write_preparation_result", message: "artifact runs/abcdefghijklmnop/preparation.json upload could not be reconciled", errIs: artifacts.ErrIntegrity,
+			store: func(objects map[string][]byte) artifacts.Store {
+				objects["runs/abcdefghijklmnop/preparation.json"] = []byte(`{"duplicate_head":true,"review_limit_reached":false}`)
+				return &integrityStore{admissionStore{memStore: memStore{objects: objects}}}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usePrepareWorkRoot(t)
+			records := captureStageLogs(t)
+			objects := map[string][]byte{}
+			raw := storeAdmission(t, objects, tc.tamper)
+			var store artifacts.Store = &integrityStore{admissionStore{memStore: memStore{objects: objects}}}
+			if tc.store != nil {
+				store = tc.store(objects)
+			}
+			if tc.name == "admission is not JSON" {
+				// Same bytes as retained, so only decoding can fail.
+				body := objects[artifacts.RunPrefix("abcdefghijklmnop")+"/"+admissionPath]
+				size, sum := artifacts.HashBytes(body)
+				var req PrepareRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					t.Fatal(err)
+				}
+				req.Admission = &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
+				raw, _ = json.Marshal(req)
+			}
+			mint := tc.mint
+			if mint == nil {
+				mint = mintedToken
+			}
+			out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: mint, Prepare: stubSnapshot})
+			if err == nil || out.Status != "prepare_failed" || out.Phase != tc.phase || out.Message != tc.message {
+				t.Fatalf("outcome=%+v err=%v", out, err)
+			}
+			if tc.errIs != nil && !errors.Is(err, tc.errIs) {
+				t.Fatalf("cause lost: %v", err)
+			}
+			record := onlyRecord(t, records(), "stage_failure")
+			if record["phase"] != tc.phase || record["message"] != tc.message || record["run_id"] != "abcdefghijklmnop" {
+				t.Fatalf("stage_failure=%v", record)
+			}
+			if strings.Contains(fmt.Sprint(records()), "PRIVATE_TOKEN") {
+				t.Fatal("GitHub response text escaped")
+			}
+		})
+	}
+}
+
+func TestPrepareStageDeadlineIsNamed(t *testing.T) {
+	usePrepareWorkRoot(t)
+	previous := prepareDeadline
+	prepareDeadline = 100 * time.Millisecond
+	t.Cleanup(func() { prepareDeadline = previous })
+	records := captureStageLogs(t)
+	store := &memStore{objects: map[string][]byte{}}
+	raw := storeAdmission(t, store.objects, nil)
+	out, err := Prepare(context.Background(), raw, Host{Store: store, Prepare: stubSnapshot, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}})
+	if !errors.Is(err, context.DeadlineExceeded) || out.Phase != "acquire_github_credentials" {
+		t.Fatalf("outcome=%+v err=%v", out, err)
+	}
+	record := onlyRecord(t, records(), "stage_deadline_ended_work")
+	if record["level"] != "ERROR" || record["deadline"] != "stage_deadline" || record["phase"] != "acquire_github_credentials" || record["run_id"] != "abcdefghijklmnop" {
+		t.Fatalf("deadline record=%v", record)
+	}
+}

@@ -1,0 +1,282 @@
+package reviewstatus
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+)
+
+// ExtractionReport asks for one Map branch's typed extraction result after its
+// extraction task ended. TaskFailure is the task's caught Step Functions error;
+// when present, the orchestration failure is durably recorded first. Run and
+// attempt identities come from the execution input, not this payload.
+type ExtractionReport struct {
+	ReviewerID        string       `json:"reviewer_id"`
+	Provider          string       `json:"provider"`
+	ProviderAttemptID string       `json:"provider_attempt_id"`
+	TaskFailure       *TaskFailure `json:"task_failure,omitempty"`
+}
+
+// TaskFailure is a caught Step Functions task error name and cause.
+type TaskFailure struct {
+	Error string `json:"error"`
+	Cause string `json:"cause"`
+}
+
+// Native reconciliation and extraction are separate typed outcomes: an
+// extraction failure is never reported as a native reconciliation failure.
+const (
+	ReconciliationRecorded     = "recorded"
+	ReconciliationUnreconciled = "unreconciled"
+)
+
+// BranchResult is one Map iteration's typed result. ReportError names the
+// reporting failure when the workflow could not obtain a derived status.
+// UnreconciledError is the Step Functions error name (never its Cause) that
+// left an unreconciled branch without a canonical native outcome.
+type BranchResult struct {
+	ReviewerID        string                     `json:"reviewer_id"`
+	Provider          string                     `json:"provider"`
+	ProviderAttemptID string                     `json:"provider_attempt_id"`
+	Reconciliation    string                     `json:"reconciliation"`
+	Extraction        manifests.ExtractionStatus `json:"extraction"`
+	ReportError       string                     `json:"extraction_report_error,omitempty"`
+	UnreconciledError string                     `json:"unreconciled_error,omitempty"`
+}
+
+// reportBranch derives the typed result from artifacts. The payload identity
+// must name a branch of this execution; run and attempt identities come from
+// the trusted execution input.
+func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.PrepareRequest, report ExtractionReport, result *Result) error {
+	var branch cloudstage.ProviderWork
+	found := false
+	for _, p := range req.Providers {
+		if p.ReviewerKey() == report.ReviewerID && p.Provider == report.Provider && p.ProviderAttemptID == report.ProviderAttemptID {
+			branch, found = p, true
+			break
+		}
+	}
+	if !found {
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "extraction report does not name a branch of this execution"}
+	}
+	if r.Evidence == nil {
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "extraction reporting requires the artifact store"}
+	}
+	ctx = telemetry.Reviewer(ctx, branch.Provider, branch.ReviewerKey(), branch.ProviderAttemptID)
+	ctx = logctx.With(ctx, "provider_attempt_id", branch.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
+	var recordErr error
+	taskARN := ""
+	if f := report.TaskFailure; f != nil {
+		taskARN = causeTaskARN(f.Cause)
+		finish := telemetry.Start(ctx, "record_extraction_failure")
+		_, recordErr = stage.RecordExtractionLaunchFailure(ctx, r.Evidence, nil, stage.ExtractionLaunchFailure{
+			Identity: stage.ExtractionIdentity{RunID: req.RunID, ReviewerID: branch.ReviewerID, Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID},
+			Bucket:   req.Bucket, ExecutionARN: arn, TaskARN: taskARN, Error: f.Error, Cause: f.Cause,
+		})
+		finish(recordErr)
+	}
+	finish := telemetry.Start(ctx, "derive_extraction_status")
+	run, err := stage.LoadRunManifest(ctx, r.Evidence, req.Bucket, req.RunID)
+	var state extractionState
+	if err == nil {
+		state, err = r.deriveExtraction(ctx, req.Bucket, run, branch, req.NormalizationAttemptID)
+	} else {
+		err = evidenceFailure("run manifest could not be verified", err)
+	}
+	finish(err)
+	attrs := []any{"run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider, "provider_attempt_id", branch.ProviderAttemptID,
+		"normalization_attempt_id", req.NormalizationAttemptID, "task_failure", report.TaskFailure != nil, "task_arn", taskARN,
+		"failure_recorded", report.TaskFailure != nil && recordErr == nil, "extraction", state.status, "reason", state.reason, "classification", state.class}
+	if report.TaskFailure != nil && safeName(report.TaskFailure.Error) {
+		attrs = append(attrs, "workflow_error", report.TaskFailure.Error)
+	}
+	if recordErr != nil {
+		attrs = append(attrs, "record_failure", reviewer.FailureMessage(recordErr))
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "review_extraction_branch", append(attrs, "derivation_failed", true)...)
+		return joinFailures(recordErr, err)
+	}
+	// A failed native review has no extraction to record; otherwise an
+	// unrecorded orchestration failure must stay a visible reporting error.
+	if recordErr != nil && state.status != manifests.ExtractionSkippedNativeFailure {
+		slog.ErrorContext(ctx, "review_extraction_branch", attrs...)
+		return recordErr
+	}
+	level := slog.LevelInfo
+	if state.status == manifests.ExtractionFailed {
+		level = slog.LevelError
+	}
+	slog.Log(ctx, level, "review_extraction_branch", attrs...)
+	*result = Result{RunID: req.RunID, Branch: &BranchResult{ReviewerID: report.ReviewerID, Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID, Reconciliation: ReconciliationRecorded, Extraction: state.status}}
+	return nil
+}
+
+type extractionState struct {
+	status manifests.ExtractionStatus
+	reason string // stage load failure reason
+	class  string // Check outcome class; "missing" is resolved against workflow state
+	// manifest is the decoded extraction record, for its safe diagnostics only.
+	manifest *manifests.ExtractionAttempt
+}
+
+// deriveExtraction applies the one canonical rule: native failure skips
+// extraction; otherwise only a record that passes stage.LoadExtraction is
+// recorded. Missing, failed, invalid or uncommitted records are failed. A
+// storage failure while reading the record is an error, so the report is
+// retried instead of recording a failed extraction.
+func (r Reporter) deriveExtraction(ctx context.Context, bucket string, run stage.LoadedRun, p cloudstage.ProviderWork, normalizationAttemptID string) (extractionState, error) {
+	if r.Evidence == nil {
+		return extractionState{}, failure.New("artifact store is not configured")
+	}
+	loaded, err := stage.LoadProviderAttempts(ctx, r.Evidence, bucket, run.Manifest.RunID, []stage.ProviderAttemptIdentity{{ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID}})
+	if err != nil {
+		return extractionState{}, evidenceFailure("provider attempt could not be verified", err)
+	}
+	if loaded[0].Manifest.Outcome != "success" {
+		return extractionState{status: manifests.ExtractionSkippedNativeFailure, class: string(manifests.ExtractionSkippedNativeFailure)}, nil
+	}
+	key, keyErr := artifacts.RunKey(run.Manifest.RunID, manifests.ExtractionAttemptPath(p.ReviewerKey(), normalizationAttemptID))
+	if keyErr == nil {
+		// Before Extract runs, absence is the normal state here. Under the
+		// status role's prefix-conditioned ListBucket grant, S3 answers an
+		// absent key's GetObject with 403, which the store logs as an ERROR
+		// service_failure, so absence is proven by the exact-key probe first.
+		// A denied probe is a failure, never absence.
+		found, probed, err := artifacts.ProbeExists(ctx, r.Evidence, bucket, key)
+		if err != nil {
+			return extractionState{}, evidenceFailure("extraction manifest existence could not be checked", err)
+		}
+		if probed && !found {
+			return extractionState{status: manifests.ExtractionFailed, reason: stage.ExtractionMissing, class: "missing"}, nil
+		}
+	}
+	extraction, err := stage.LoadExtraction(ctx, r.Evidence, bucket, run, loaded[0], normalizationAttemptID)
+	if err == nil {
+		return extractionState{status: manifests.ExtractionRecorded, class: "success", manifest: &extraction.Manifest}, nil
+	}
+	var failed *stage.ExtractionLoadError
+	if !errors.As(err, &failed) {
+		return extractionState{}, err
+	}
+	if failed.Reason == stage.ExtractionTransfer {
+		// A storage failure says nothing about the record: it is a
+		// retryable reporting error, never a failed or invalid extraction.
+		return extractionState{}, &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "extraction record could not be read from storage", Cause: err}
+	}
+	state := extractionState{status: manifests.ExtractionFailed, reason: failed.Reason}
+	switch failed.Reason {
+	case stage.ExtractionMissing:
+		state.class = "missing"
+	case stage.ExtractionNotOK:
+		state.class = string(failed.Classification)
+		var raw bytes.Buffer
+		if keyErr == nil {
+			if _, _, err := r.Evidence.GetExact(ctx, bucket, key, &raw, artifacts.MaxManifestBytes); err == nil {
+				if m, err := manifests.DecodeExtractionAttempt(raw.Bytes()); err == nil {
+					state.manifest = &m
+				}
+			}
+		}
+	default:
+		state.class = "invalid_manifest"
+	}
+	return state, nil
+}
+
+var ecsTaskARN = regexp.MustCompile(`^arn:aws[a-z-]*:ecs:[a-z0-9-]+:\d{12}:task/[A-Za-z0-9_-]+/[A-Za-z0-9]+$`)
+
+// causeTaskARN retains only a well-formed ECS task ARN from a JSON task cause.
+func causeTaskARN(cause string) string {
+	var task struct {
+		TaskARN string `json:"TaskArn"`
+	}
+	if json.Unmarshal([]byte(cause), &task) != nil || !ecsTaskARN.MatchString(task.TaskARN) {
+		return ""
+	}
+	return task.TaskARN
+}
+
+func safeName(s string) bool {
+	return len(s) > 0 && len(s) <= 128 && strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-')
+	}) < 0
+}
+
+// fidelityWarnings verifies the protected warnings record of a successful
+// grouping against its manifest identity. It returns an outcome class; a
+// missing or corrupt record fails. The record may exceed the status read
+// limit, so it is read through the artifact store with its own bound.
+func (r Reporter) fidelityWarnings(ctx context.Context, bucket string, m manifests.NormalizationAttempt) (manifests.FidelityWarnings, string, error) {
+	if r.Evidence == nil {
+		return manifests.FidelityWarnings{}, "artifact_transfer_failed", failure.New("fidelity warnings could not be read: artifact store is not configured")
+	}
+	key, err := artifacts.RunKey(m.RunID, manifests.NormalizationWarningsPath(m.NormalizationAttemptID))
+	if err != nil || m.Warnings.Path != manifests.NormalizationWarningsName {
+		return manifests.FidelityWarnings{}, "invalid_manifest", nil
+	}
+	// Under a prefix-conditioned ListBucket grant, S3 answers an absent key's
+	// GetObject with 403, so absence is proven by the exact-key probe first.
+	// A denied probe is a failure, never absence.
+	found, probed, err := artifacts.ProbeExists(ctx, r.Evidence, bucket, key)
+	if err != nil {
+		return manifests.FidelityWarnings{}, "artifact_transfer_failed", err
+	}
+	if probed && !found {
+		return manifests.FidelityWarnings{}, "missing_outcome", nil
+	}
+	var raw bytes.Buffer
+	size, sum, err := r.Evidence.GetExact(ctx, bucket, key, &raw, manifests.MaxWarningsBytes)
+	if artifacts.IsNotFound(err) {
+		return manifests.FidelityWarnings{}, "missing_outcome", nil
+	}
+	if err != nil {
+		return manifests.FidelityWarnings{}, "artifact_transfer_failed", err
+	}
+	doc, err := manifests.DecodeFidelityWarnings(raw.Bytes())
+	if err != nil || size != m.Warnings.SizeBytes || sum != m.Warnings.SHA256 || doc.RunID != m.RunID || doc.NormalizationAttemptID != m.NormalizationAttemptID {
+		return manifests.FidelityWarnings{}, "invalid_manifest", nil
+	}
+	return doc, "success", nil
+}
+
+const maxListedWarnings = 20
+
+// writeWarnings shows advisory warnings by identity only. Reasons and source
+// text stay in the protected artifact, never in the Check or logs.
+func writeWarnings(ctx context.Context, summary *strings.Builder, run prepare.Manifest, runID string, doc manifests.FidelityWarnings) {
+	slog.InfoContext(ctx, "review_report_fidelity_warnings", "run_id", runID, "normalization_attempt_id", doc.NormalizationAttemptID, "count", len(doc.Warnings))
+	if len(doc.Warnings) == 0 {
+		return
+	}
+	fmt.Fprintf(summary, "- **Fidelity warnings:** %d advisory; the review was published normally. A model judged that these normalized comments may differ in meaning from their source; they are not verified defects.\n", len(doc.Warnings))
+	for i, w := range doc.Warnings {
+		if i == maxListedWarnings {
+			fmt.Fprintf(summary, "  - …and %d more.\n", len(doc.Warnings)-maxListedWarnings)
+			break
+		}
+		role := "grouped duplicate, not the published comment"
+		if w.Selected {
+			role = "published comment"
+		}
+		key := manifests.ReviewerKey(w.Provider, w.ReviewerID)
+		fmt.Fprintf(summary, "  - Finding %s from %s: %s.\n", normalize.EscapeMarkdown(w.FindingID), normalize.EscapeMarkdown(run.ReviewerDisplay(key)), role)
+	}
+	fmt.Fprintf(summary, "  Reasons and source evidence are retained privately for run `%s`; ask the operator to inspect them.\n", runID)
+}

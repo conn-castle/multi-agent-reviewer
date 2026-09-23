@@ -1,6 +1,6 @@
 # Bundled CLI upgrade gate
 
-Every PR and release checks the Dockerfile pins for Codex, Claude, Antigravity,
+Every PR, branch push and release checks the Dockerfile pins for Codex, Claude, Antigravity,
 Grok, Agent Layer and GitHub CLI against their official current release feeds.
 Already-current pins pass without an artificial bump. A failed lookup fails the
 gate, rather than treating an unknown version as current. Antigravity's build ID
@@ -11,16 +11,39 @@ A human may apply `bypass-cli-upgrade` to the PR to explicitly waive freshness.
 CI trusts label presence, not actor identity. Agents must not apply it. Adding or
 removing the label reruns the PR gate; other tests are never bypassed. The release
 gate accepts the label only from a merged PR whose merge commit is exactly the
-tagged commit. Direct tags without such a PR must pass freshness normally.
+tagged commit. Branch pushes cannot use a waiver; direct tags without such a PR
+must pass freshness normally.
 Release checks query upstream again: a newer release after PR CI can block
-publication. A bypass waives only this freshness gate, including lookup failures.
+publication. A bypass waives only stale or unverified CLIs, including lookup
+failures. It never waives a malformed, duplicate or missing Dockerfile pin
+(`invalid_pin`) or a download URL that does not match its pinned version
+(`pin_mismatch`); those always fail.
+
+`scripts/check-cli-upgrades.mjs` writes one JSON line per result on stderr, with
+`level`, a stable `msg` and the correlation fields `run_id`, `run_attempt`,
+`event`, `ref`, `sha`, and for PRs `pr` and `head_sha`. Freshness always runs
+first and logs one `cli_freshness` record per CLI (`cli`, `pinned`, `latest`,
+`reason`, and `detail`, `http_status`, `host` or `code` for failures). The bypass
+label is looked up only when a CLI is not current. The run ends with one summary:
+`cli_freshness_passed`, `cli_freshness_waived` (with `waiver_pr`, `waiver_sha`
+and the `stale` and `unverified` CLIs), `cli_freshness_failed`, or
+`cli_bypass_lookup_failed`. Reasons are `current`, `stale`, `lookup_http`,
+`lookup_network`, `lookup_timeout`, `invalid_metadata`, `invalid_pin`,
+`pin_mismatch`, `invalid_event`, `pr_head_changed`, `unsupported_event`,
+`not_current`, and `unexpected_error`. Each upstream request has a 30-second
+budget. Upstream response bodies and network error text are never logged.
 
 The active `Require all PR CI` ruleset on `main` requires `local-integration` and
 `CLI upgrades` from GitHub Actions, tested against the latest base branch, with
 no bypass actors. New PR CI jobs must also be added to the required-check list;
 GitHub does not automatically require newly added jobs. The workflow itself does
-not change repository protection settings. Checks run before publishing any
+not change repository protection settings. Both jobs run on branch pushes so a
+candidate commit can earn its required checks before a direct `main` update.
+Checks run before publishing any
 release image. No installer or upstream executable runs during freshness checks.
+The release workflow then runs the same `node scripts/qualify.mjs local` gate as
+the required PR job and retains its reports and logs as the
+`release-qualification` workflow artifact.
 
 Pins and checksums remain explicit in `docker/Dockerfile`; runtime auto-updates
 stay disabled. Update related CI tool pins when changing Agent Layer. Qualify

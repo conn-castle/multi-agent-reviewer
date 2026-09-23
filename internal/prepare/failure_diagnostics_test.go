@@ -96,3 +96,35 @@ func TestPrepareRetainsMalformedResponseIdentity(t *testing.T) {
 		})
 	}
 }
+
+// A failed mechanical diff says why: output over the command output limit is
+// distinct from a git exit, and neither copies git output into the message.
+func TestPrepareDiffFailureNamesOverflowAndExitCode(t *testing.T) {
+	origin, base, head := localRepo(t)
+	for _, tc := range []struct {
+		name string
+		fail *CommandError
+		want string
+	}{
+		{name: "output over limit", fail: &CommandError{Name: "git", ExitCode: 0, StdoutOverflow: true, Stderr: []byte("PRIVATE_STDERR")}, want: "mechanical diff could not be produced: git output exceeds the preparation command output limit"},
+		{name: "git exit", fail: &CommandError{Name: "git", ExitCode: 128, Stderr: []byte("PRIVATE_STDERR")}, want: "mechanical diff could not be produced (git exit code 128)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := githubStub(t, base, head)
+			run := func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
+				if name == "git" && len(args) > 0 && args[0] == "diff" {
+					return []byte("PRIVATE_DIFF"), tc.fail
+				}
+				return stub(ctx, name, args, opts)
+			}
+			_, err := Prepare(context.Background(), Request{RunID: "abcdefghijklmnop", Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, WorkDir: t.TempDir()}, Deps{Run: run, RemoteURL: func(string, string) string { return origin }})
+			var command *CommandError
+			if err == nil || err.Error() != tc.want || !errors.As(err, &command) {
+				t.Fatalf("err=%v want %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "PRIVATE") {
+				t.Fatalf("git output leaked: %v", err)
+			}
+		})
+	}
+}

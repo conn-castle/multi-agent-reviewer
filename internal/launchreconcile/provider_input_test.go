@@ -42,3 +42,27 @@ func TestReconcilePreservesPreInputFailureWithoutInventingSnapshotIdentity(t *te
 		})
 	}
 }
+
+// Early host failures record model and reasoning "unresolved" because the
+// frozen selection was never consumed; such a completion is still canonical.
+func TestReconcileAcceptsUnresolvedEarlyFailureCompletion(t *testing.T) {
+	store, event := fixture(t)
+	m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, Provider: event.Provider, ProviderAttemptID: event.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json"}, Model: "unresolved", Reasoning: "unresolved", Outcome: "failed", Classification: "artifact_transfer_failed", StartedAt: "2026-09-12T03:46:00Z", CompletedAt: "2026-09-12T03:46:01Z", ElapsedMS: 1000}
+	if !m.UnverifiedInput() {
+		t.Fatal("fixture is not an unverified-input completion")
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifests.DecodeProviderAttempt(raw); err != nil {
+		t.Fatalf("unresolved early-failure manifest violates the contract: %v", err)
+	}
+	key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	store.objects[key] = raw
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	_, sum := artifacts.HashBytes(raw)
+	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != sum || len(store.objects) != 2 {
+		t.Fatalf("unresolved early-failure completion was rejected or replaced: %+v %v", got, err)
+	}
+}

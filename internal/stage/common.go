@@ -3,6 +3,7 @@
 package stage
 
 import (
+	"context"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -25,6 +26,14 @@ type (
 	LinkedObject          = manifests.LinkedObject
 	VersionedObject       = manifests.VersionedObject
 )
+
+// commitContext bounds a commit's uploads. It outlives ctx's cancellation,
+// so a result is still recorded after the stage deadline, but keeps ctx's
+// values: service_failure and retry records carry the caller's correlation
+// (see internal/logctx) and honor its expected-failure hint.
+func commitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+}
 
 func outcomeOf(class reviewer.Classification) string {
 	if class == reviewer.Success {

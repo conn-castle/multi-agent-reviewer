@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/fidelity-warnings.v1.schema.json",
+  "title": "Grouping fidelity warnings v1",
+  "description": "Protected advisory model judgments that a normalized comment may differ from its source. Never blocks publication; an empty list is not proof of fidelity. Reasons must not be copied into operational logs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "normalization_attempt_id",
+    "warnings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "fidelity-warnings.v1"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "normalization_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "finding_id",
+          "provider",
+          "provider_attempt_id",
+          "extraction",
+          "group_representative",
+          "selected",
+          "reason"
+        ],
+        "properties": {
+          "finding_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewer_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+          },
+          "provider": {
+            "enum": [
+              "codex",
+              "claude",
+              "antigravity",
+              "grok"
+            ]
+          },
+          "provider_attempt_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9]{16}$"
+          },
+          "extraction": {
+            "$ref": "#/$defs/linkedObject"
+          },
+          "group_representative": {
+            "type": "string",
+            "minLength": 1
+          },
+          "selected": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "linkedObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+          "not": {
+            "pattern": "(^|/)\\.{1,2}(/|$)"
+          }
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}

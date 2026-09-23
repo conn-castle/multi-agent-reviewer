@@ -2,7 +2,8 @@ package cloudstage
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"log/slog"
 	"os"
 	"slices"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -30,6 +32,11 @@ type Host struct {
 	Prepare         func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
 	Lookup          func(string) (string, bool)
 	Mint            func(ctx context.Context, owner, repo string, publication bool) (string, error)
+	// ReviewerConfig and PrepareRuntime default to StageReviewerConfig and
+	// PrepareNativeRuntime. Tests replace them to run the hosted review path
+	// without the container's fixed provider paths and native UID.
+	ReviewerConfig func(provider string) (reviewer.Config, error)
+	PrepareRuntime func() error
 }
 
 func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {
@@ -38,7 +45,7 @@ func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {
 	}
 	table, ok := h.Lookup("MAR_REVIEW_PROGRESS_TABLE")
 	if !ok || table == "" {
-		return nil, fmt.Errorf("MAR_REVIEW_PROGRESS_TABLE is not configured")
+		return nil, failure.New("MAR_REVIEW_PROGRESS_TABLE is not configured")
 	}
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
@@ -59,6 +66,12 @@ func (h Host) defaults() Host {
 	}
 	if h.Lookup == nil {
 		h.Lookup = os.LookupEnv
+	}
+	if h.ReviewerConfig == nil {
+		h.ReviewerConfig = StageReviewerConfig
+	}
+	if h.PrepareRuntime == nil {
+		h.PrepareRuntime = PrepareNativeRuntime
 	}
 	return h
 }
@@ -82,7 +95,7 @@ func (h Host) githubClient() (githubapp.Client, string, error) {
 	}
 	key, ok := h.Lookup("MAR_GITHUB_APP_PRIVATE_KEY")
 	if !ok || strings.TrimSpace(key) == "" {
-		return githubapp.Client{}, "", fmt.Errorf("GitHub App private key is not configured")
+		return githubapp.Client{}, "", failure.New("GitHub App private key is not configured")
 	}
 	return githubapp.Client{Config: githubapp.Config{AppID: appID, InstallationID: installationID}}, key, nil
 }
@@ -105,11 +118,11 @@ func (h Host) mintToken(ctx context.Context, owner, repo string, publication boo
 func parseIntEnv(lookup func(string) (string, bool), name string) (int64, error) {
 	value, ok := lookup(name)
 	if !ok || strings.TrimSpace(value) == "" {
-		return 0, fmt.Errorf("%s is not configured", name)
+		return 0, failure.New(name + " is not configured")
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("%s is not configured", name)
+		return 0, failure.New(name + " is not configured")
 	}
 	return n, nil
 }
@@ -123,20 +136,20 @@ func selectionFor(provider string) containerrun.Selection {
 
 func runSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (containerrun.Selection, error) {
 	if !slices.Contains(manifest.ReviewerIDs(), provider) {
-		return containerrun.Selection{}, fmt.Errorf("reviewer is not selected for this run")
+		return containerrun.Selection{}, failure.New("reviewer is not selected for this run")
 	}
 	if manifest.Settings == nil {
 		if len(expectedProvider) > 0 && expectedProvider[0] != provider {
-			return containerrun.Selection{}, fmt.Errorf("reviewer provider does not match run settings")
+			return containerrun.Selection{}, failure.New("reviewer provider does not match run settings")
 		}
 		return selectionFor(provider), nil
 	}
 	item, ok := manifest.Settings.Settings.FindInstance(provider)
 	if !ok || !item.Enabled {
-		return containerrun.Selection{}, fmt.Errorf("reviewer is disabled in run settings")
+		return containerrun.Selection{}, failure.New("reviewer is disabled in run settings")
 	}
 	if len(expectedProvider) > 0 && item.Provider != expectedProvider[0] {
-		return containerrun.Selection{}, fmt.Errorf("reviewer provider does not match run settings")
+		return containerrun.Selection{}, failure.New("reviewer provider does not match run settings")
 	}
 	return item.Selection, nil
 }
@@ -145,8 +158,25 @@ func writeGHToken(token string) error {
 	return os.Setenv("GH_TOKEN", token)
 }
 
+// errStageDeadline identifies expiry of the stage's own bound, as distinct
+// from orchestration stopping the task (signal cancellation).
+var errStageDeadline = errors.New("stage deadline exceeded")
+
 func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, limit)
+	return context.WithTimeoutCause(ctx, limit, errStageDeadline)
+}
+
+// logEndedDeadline records which bound ended model work, if any: the stage
+// deadline, or cancellation by the task runtime (orchestration timeout/stop).
+func logEndedDeadline(ctx context.Context, stage string, attrs ...any) {
+	if ctx.Err() == nil {
+		return
+	}
+	ended := "task_canceled"
+	if errors.Is(context.Cause(ctx), errStageDeadline) {
+		ended = "stage_deadline"
+	}
+	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"stage", stage, "deadline", ended}, attrs...)...)
 }
 
 func loadNormalizationSchemas() (normalize.OperationSchemas, error) {

@@ -78,11 +78,47 @@ management administrator:
 
 For a personal installation, use `--github-personal YOUR_GITHUB_USERNAME`; that
 user is also the initial administrator unless `--github-admin` overrides it.
+`--github-admin` alone is rejected: it requires `--github-personal` or
+`--github-organization`.
 
 `--account` is an expectation, not a way to select credentials: a mismatched
 authenticated account fails before any resources are changed. The CLI prints the
 account, region, release, and resource summary, then asks you to type the account
 number. `--yes` skips only that confirmation, not identity or prerequisite checks.
+
+Progress and results are printed on stdout. Structured JSON log records go to
+stderr, and a failed command prints one `mar:` line there. The records are
+`mar_command_failed`, the command's one failure record (ERROR, or WARN for
+`invalid_arguments` and `installation_not_confirmed`; with `command`, `reason`,
+`message`, available account, region, release, stack, change-set, execution
+and run identities, `execution_status` and `execution_error` once `mar verify`
+observed the execution, and `error_types`), plus `stack_status`,
+`stack_update_planning`, `stack_update_started`, `fixture_started`,
+`github_onboarding_attempt`, `github_onboarding_failed`,
+`github_onboarding_marker_failed`, `github_onboarding_cleanup_failed`, and
+`github_readiness_failed` (INFO for `setup_incomplete`; WARN for an
+unavailable, out-of-scope, or under-permitted installation, a changed
+repository list, and waits on an external service: GitHub unavailable
+(`github_unavailable`) or rate-limiting (`github_rate_limited`), or
+`credentials_unreadable` because Parameter Store throttled, failed with a 5xx,
+timed out, or could not be resolved; ERROR otherwise, including denied,
+missing, or invalid credentials and rejected or invalid GitHub requests). AWS failures add `aws_service`,
+`aws_operation`, `error_code`, `service_request_id`, `http_status`, and
+`transport`. Image-copy failures add `image_target`, `registry` (`source` or
+`destination`), `registry_operation`, and `http_status`. Onboarding GitHub
+failures add `github_operation`, `http_status`, and `github_request_id`; a
+management GitHub account lookup (`mar access configure` or the connect
+administrator check) adds `http_status` and, when GitHub returned one,
+`github_request_id`. During onboarding, a GitHub 429, or a 403 with no
+rate-limit quota left, is `github_rate_limited`, and a 5xx is
+`github_unavailable` with its `http_status`. When the failure's
+underlying category differs from the command reason (for example a management
+configuration write or an onboarding failure re-categorized by the command),
+`cause_reason` names it. SDK message text is never
+logged, and neither is the onboarding state; `state_digest` (the first 6 bytes
+of its SHA-256, in hex) correlates CLI and setup-page records. A release whose
+application template does not declare every parameter the installer submits is
+refused as `release_invalid` before any resources change.
 
 A new installation performs these steps (the update path is described below):
 
@@ -138,7 +174,10 @@ attempt is allowed. Other failed states require inspection of CloudFormation eve
 If the local process stops, an already-started AWS deployment continues. Unowned
 resources and concurrent updates targeting another release are never adopted.
 Unexecuted failed change sets are cleared so a later retry is not stuck on an old
-plan. An empty plan is not success unless the stack independently confirms the
+plan. CloudFormation's reason for a failed or non-executable plan is printed on
+stdout (`Update plan failed: …` or `Update plan is not executable: …`), not in the
+`mar:` error line. A CloudFormation status outside its documented form is
+reported as `UNRECOGNIZED`. An empty plan is not success unless the stack independently confirms the
 requested release. Updates leave existing Lambda reservations in place rather
 than applying the new-installation concurrency preflight again; AWS can still reject
 new resource requirements, which is reported as an update failure.
@@ -153,15 +192,119 @@ current provider/GitHub access. Do not reconnect accounts merely to apply an upd
 ```
 
 This runs the existing credential-free hosted fixture through real preparation,
-parallel fixture reviewers, normalization, and history finalization. It includes
+parallel fixture reviewers with deterministic extraction, grouping, and history
+finalization. It includes
 one simulated provider failure to exercise sibling isolation. It does not invoke
-native subscription agents or write to GitHub. The execution ARN and result are printed.
+native subscription agents or write to GitHub. The execution ARN is printed.
+
+`mar verify` passes only when the execution SUCCEEDED **and** the committed
+artifacts match the fixture: each provider's attempt manifest records its injected
+outcome, and the grouping manifest records success. A SUCCEEDED status alone is
+not a pass, because grouping and finalization also succeed when they commit a
+failed result. A failed execution is reported with its ARN, status and Step
+Functions error name; a failed verification names the problem (for example a
+missing, unreadable, or mismatched manifest). The Step Functions Cause is never
+printed. The command waits for the deployed workflow deadline, read from the
+deployment snapshot (`Workflow.TimeoutSeconds`, currently 5 h), plus
+10 minutes, so a slow but valid fixture is observed to its own end. If the
+snapshot cannot be read, it fails with `deployment_snapshot_unavailable` before
+starting the fixture rather than guessing a wait; an older installation whose
+hosted outputs do not name the snapshot gets the same reason and is asked to
+update with `mar install`, then rerun `mar verify`. If the local wait ends before
+a terminal status, the command reports `fixture_unobserved`: the execution
+could not be observed to completion, which is not proof that it failed.
+`wait_end` names why the wait ended, and the message names the matching step:
+`deadline` (still running at the deployed deadline plus 10 minutes; inspect it
+in Step Functions), `interrupted` (you interrupted the wait; the execution
+continues, so inspect it there or rerun `mar verify`), or `describe_failed`
+(Step Functions could not describe the execution; inspect it there, then rerun
+`mar verify`).
 
 If GitHub flags were omitted, infrastructure is installed but GitHub remains
 unconfigured. Resume the automatic flow with `mar github connect --organization
 ORG --admin USER ...` or `mar github connect --personal USER ...`. Rerunning that
 command resumes the same durable attempt; it does not create another App. Native
 provider credentials are connected separately.
+
+The secure setup link expires after 24 hours. An expired attempt that already
+holds GitHub's App result or ready marker is still resumed: the command prints
+`Resuming the earlier GitHub onboarding attempt…` instead of a new link and
+finishes storing and verifying that App. If such an attempt has a ready marker but
+no stored result, it fails with `attempt_result_missing` instead of waiting. An
+expired attempt with no result, ready, or failed marker can never complete.
+Once it is more than one hour past expiry, the command deletes the `complete`
+and `request` parameters the listing found for it (never a `result`, `ready`,
+or `failed` parameter, so a result GitHub stores after the listing is kept and
+the next run reports that attempt as `attempt_unreadable` instead of creating
+another App) and logs INFO `github_onboarding_attempt` with
+`action=expired_removed` and `state_digest`, then creates a new request. If that
+delete fails, WARN `github_onboarding_cleanup_failed` records it, the new request
+still proceeds, and the next run retries the delete. While any
+attempt holds App credentials, the command refuses to start another App request
+and names that attempt by App slug, owner and administrator; rerun with that
+owner and administrator to resume it. The setup pages themselves still enforce
+expiry: an expired link shows "invalid or expired", and a page that cannot read
+its setup state returns 503 and asks you to retry shortly.
+
+When the stored App result cannot complete the installation
+(`app_settings_mismatch`) or cannot be decoded (`result_invalid`), the command
+marks the attempt failed, and later reruns refuse it with `attempt_failed`
+instead of failing the same way again; its setup page asks you to rerun the
+installer. The message names the attempt by its 6-character ID (also shown in
+the App name), App slug, owner and administrator. To recover, delete that
+attempt's `request`, `result`, `complete`, `ready`, and `failed` parameters
+under the SSM prefix and ID the message prints, delete the unused GitHub App,
+then rerun the command.
+
+When GitHub credential parameters are throttled or denied, `mar github connect`
+reports that they could not be read or checked (with the AWS error code) and
+asks you to rerun; the workspace readiness check asks you to retry shortly.
+Reconnecting the App is requested only when its private key parameter is absent.
+
+### GitHub connection recovery
+
+`mar github connect` refuses to create another App when the installation
+already holds part of a GitHub connection. MAR has no command that adopts or
+repairs an existing App for reviews; recover these states manually, then rerun
+`mar github connect`. The connection consists of the `MultiAgentReviewer` stack
+parameters `GitHubAppId` and `GitHubInstallationId` (both `0` when unconnected)
+and three SSM SecureString parameters:
+`/multi-agent-reviewer/github-app/private-key`,
+`/multi-agent-reviewer/github-app/webhook-secret`, and
+`/multi-agent-reviewer/management/oauth`. Onboarding attempts live under
+`/multi-agent-reviewer/github-app/onboarding/`. Each refusal names the
+parameters it found.
+
+- `connection_partial`: only one of `GitHubAppId` and `GitHubInstallationId` is
+  set; the message names which. Either set both to the connected App's values,
+  or set both to `0`, delete every parameter under
+  `/multi-agent-reviewer/github-app/` and
+  `/multi-agent-reviewer/management/oauth`, and delete the unused App in
+  GitHub to start over.
+- `connection_inconsistent`: both IDs are set but one or more of the three
+  credential parameters is missing, or the stored private key cannot sign a
+  GitHub App token; the message names each one. For the private key (missing
+  or unusable), generate a new private key in the App's GitHub settings and store
+  it as SecureString `/multi-agent-reviewer/github-app/private-key`
+  (overwriting an unusable value). For the
+  webhook secret, set a new secret in the App's GitHub settings and store the
+  same value as SecureString `/multi-agent-reviewer/github-app/webhook-secret`.
+  For `/multi-agent-reviewer/management/oauth`, run `mar access configure`
+  (below) with the App's client ID and a new client secret.
+- `credentials_without_attempt`: the stack is not connected and no onboarding
+  attempt can resume, but credential parameters exist; the message names them.
+  If they belong to an App you still use, set `GitHubAppId` and
+  `GitHubInstallationId` to its values. Otherwise delete them (and the unused
+  App in GitHub). When only `/multi-agent-reviewer/management/oauth` exists, it
+  was written by `mar access configure`, which configures management sign-in
+  only: delete it with
+  `aws ssm delete-parameter --name /multi-agent-reviewer/management/oauth`.
+
+To set the two IDs, update only those parameters of the `MultiAgentReviewer`
+stack, keeping its current template and every other parameter's previous value.
+Do not run `mar access configure` on an installation without a connected App:
+the parameter it writes blocks `mar github connect` until
+`/multi-agent-reviewer/management/oauth` is deleted.
 
 ## Management sign-in and access
 
@@ -172,7 +315,11 @@ binary does not fetch newer code. Do not delete a deployment to perform an updat
 
 Normal installation automatically configures management sign-in from the **same
 GitHub App** used for reviews. The user does not handle its OAuth client secret.
-For recovery or deliberate adoption of an existing App only, run:
+`mar access configure` recovers management sign-in only: it rewrites
+`/multi-agent-reviewer/management/oauth` for an App that is already connected.
+It does not connect an App for reviews (see
+[GitHub connection recovery](#github-connection-recovery)). To restore
+management sign-in, run:
 
 ```bash
 mar access configure --owner YOUR_GITHUB_USERNAME --client-id YOUR_APP_CLIENT_ID \
@@ -183,7 +330,11 @@ The command verifies your AWS account, resolves the owner username to a stable
 GitHub user ID, and prompts for the client secret without terminal echo. Piped
 stdin is supported; do not pass secrets as flags or put them in tracked files.
 It stores the configuration as SSM SecureString and prints the exact Callback
-URL to set manually in the adopted GitHub App and the management URL to open. Saving
+URL to set manually in the adopted GitHub App and the management URL to open.
+If the deployment's management outputs are absent, it fails with
+`outputs_missing` and asks you to install a release with management support;
+any other read failure is `outputs_read_failed`, which names the AWS error code
+and asks you to rerun. Saving
 configuration is not proof of successful OAuth; complete sign-in in your browser.
 There is no public first-visitor setup or automatic organization access.
 
@@ -251,6 +402,14 @@ attempt. Do not run CLI and browser provider logins simultaneously.
 The workspace checks current GitHub installation permissions and repository access.
 Use **Manage repositories** to change the App's repository selection in GitHub.
 If GitHub is unavailable, the workspace remains usable but does not report setup complete.
+When GitHub access needs attention, the workspace says what is wrong and the step
+that unblocks it: ask the AWS operator to run `mar github connect` (GitHub not yet
+connected, or App credentials missing or invalid; see
+[GitHub connection recovery](#github-connection-recovery)); unsuspend or
+reinstall the App, choose repository access, or approve pending permissions in
+the App's GitHub installation settings (the page links to them); reload the page
+(the repository list changed while loading); or retry shortly (GitHub or Parameter
+Store did not answer correctly). GitHub and AWS error text is never shown.
 If the repository list cannot be loaded completely, the workspace still reports GitHub
 access and asks you to reload; settings will not treat an incomplete list as proof
 that a repository is unauthorized.
@@ -274,9 +433,37 @@ In the signed-in workspace, choose **Configure reviews**. Installation defaults
 apply to every authorized repository. Select a repository to view its effective
 settings. Add, duplicate, remove, or reorder reviewer entries. Multiple entries
 may use the same provider, model, and reasoning; each runs independently with a
-stable reviewer ID and editable label. There is no fixed reviewer-count limit.
-Actual configuration storage and workflow payload quotas are checked explicitly;
-hosted fan-out runs at most 40 entries concurrently. Each reviewer row controls enablement, native model ID, and reasoning
+stable reviewer ID and editable label. At most 10 reviewers can be enabled per
+repository: for the installation defaults and for each repository's effective
+settings that resolve. A save checks every such scope, not only the one being
+edited; an override that no longer resolves against the defaults is not
+checked on save, and its reviews are refused (the webhook replies 503) until
+it is fixed. The page shows "N of 10 enabled", and a save that enables more is
+refused with a 400 whose message names the scope, the count, and the limit,
+for example "Settings were not saved: repository acme/widget (ID 42): 11
+reviewers are enabled, but at most 10 reviewers can be enabled per repository;
+open the review settings for acme/widget and disable or remove reviewers
+there. Check the values below and save again." For the installation defaults
+the message starts "installation defaults:" and ends the rule with "disable or
+remove reviewers in the installation defaults". When the over-limit scope is
+not the one being saved (for example a repository saved before the limit
+existed), the message ends instead with "Those settings are not the ones shown
+below: open them from Installation or repository above and reduce their
+enabled reviewers (or remove the stored override if the GitHub App can no
+longer access that repository), then save these again." Disabled rows do not
+count. A save that would exceed the 350 KiB settings storage limit is refused
+and asks you to remove unused repository overrides. Settings saved before the
+limit existed still load, so the page can show and fix them, but a review of a
+repository whose settings enable more than 10 reviewers is refused before any
+work starts: the webhook replies 422 with a plain-text message and logs `code`
+`too_many_reviewers`, and `hosted-start` exits 1 with reason
+`too_many_reviewers`. For a delivery the webhook has not stored yet, the
+message asks you to disable or remove reviewers in review settings, then
+redeliver from GitHub. For a redelivery of a delivery whose review input was
+already stored with more than 10 reviewers, the stored input cannot change, so
+the message says it is refused on every redelivery: fix the settings, then
+trigger a new delivery by pushing a commit or reopening the pull request. Because the hosted review Map runs up to 40 reviewers concurrently,
+every allowed roster runs in one wave. Each reviewer row controls enablement, native model ID, and reasoning
 effort. **Final review · Codex** separately controls the model and reasoning used to
 combine findings; disabling the Codex reviewer does not disable synthesis.
 
@@ -349,8 +536,11 @@ commits remain unchanged.
 There is no `mar uninstall` command. Removing CloudFormation stacks is not a data wipe:
 S3/ECR storage, EFS authentication, Aurora, database credentials, and the management
 auth table are retained; the CLI-created OAuth parameter is also outside stack deletion.
-Aurora also has deletion protection. The application bucket policy denies deletion
-of review artifacts even to administrators. Any intentional teardown/data destruction
+Aurora also has deletion protection. While the application stack exists, its
+bucket policy denies deletion of review artifacts to every principal, including
+administrators. The policy is removed with the stack (and an administrator can
+change it), after which the retained bucket's objects are protected only by
+versioning and IAM. Any intentional teardown/data destruction
 must explicitly account for retained resources and requires separate authorization.
 
 ## Producing a release (maintainers)
@@ -368,7 +558,11 @@ not publish a release, and local installer-candidate testing does not require a
 published release. If publication authorization is missing, ask about the action,
 not the version number.
 
-The release workflow runs when an authorized version tag is pushed. It builds and
+The release workflow runs when an authorized version tag is pushed. It first runs
+the [CLI freshness gate](cli-upgrades.md) and the same
+`node scripts/qualify.mjs local` qualification as the required PR job, and retains
+the qualification reports and logs as the `release-qualification` workflow
+artifact. It then builds and
 publishes the eight private GHCR images, pins their digests, synthesizes both templates
 from TypeScript CDK, and cross-compiles four Go binaries. It creates a **draft** GitHub
 release containing archives, `checksums.txt`, and the embedded `release.json` for inspection.
@@ -386,13 +580,36 @@ Before pushing, the workflow requires each destination to be absent or private.
 Each authenticated push verifies workflow write access, and the workflow checks
 package privacy afterward. GitHub omits repository metadata from package API
 responses to `GITHUB_TOKEN`, so that field is not used as a release gate.
+Releases require an organization-owned repository namespace. The checks run
+`scripts/package-release-privacy.mjs` (tests: `scripts/package-release.test.mjs`).
+Each check logs one `release_package_privacy` JSON line on stderr with `level`,
+the workflow `run_id`, `run_attempt`, `ref`, and `sha`, `stage` (`before_push`
+or `after_push`), and `reason`: INFO `private` (with `checked`, the number of
+packages) when every package passed, or ERROR `package_public`,
+`package_lookup_failed`, `owner_not_organization`, or `usage`, with the failing
+`target` and a MAR-authored `detail`. A lookup failure adds `http_status` and
+`gh_exit`, or `gh_error` when `gh` could not be run. A 404 means the package is
+absent only before the push; after the push it is a lookup failure. `gh` output
+is never echoed. A tag that is not `vMAJOR.MINOR.PATCH` (optionally with a
+prerelease suffix) stops the release with ERROR `release_tag_invalid`, reason
+`tag_not_semver`, and the same workflow identifiers.
 The old public `multi-agent-reviewer/*`
 packages and private `multi-agent-reviewer-release/*` demo packages are separate;
 existing installations continue using their embedded image references.
 
 For packaging an already-published set of images, `scripts/package-release.mjs`
 takes a version, an `images.json` mapping of the eight targets to GHCR digest
-references, and a new output directory. Packaging requires Go, Node/npm dependencies,
-and `tar`, but no AWS access. It never uploads artifacts. Source `go build ./cmd/mar`
+references, and a new output directory. It names every missing, extra, or invalid
+`images.json` target, refuses an existing output directory, and fails if the
+synthesized application template's `*Digest` parameters differ from the eight
+release targets (tests: `scripts/package-release.test.mjs`). Packaging requires
+Go, Node/npm dependencies, and `tar`, but no AWS access. It never uploads artifacts. Source `go build ./cmd/mar`
 supports help/version but deliberately refuses installation without generated release
 assets; placeholder images must never be published as a release.
+A packaging failure logs one `release_package_failed` JSON line on stderr with
+the workflow identifiers, a MAR-authored `detail`, and `reason` `usage`,
+`invalid_images`, `images_unreadable`, `output_exists`,
+`template_parameters_mismatch`, `cdk_synth_failed`, `go_build_failed`,
+`archive_failed`, or `unexpected_error` (named by `error_type`); build tools
+keep their own output. The `targets` list in `scripts/package-release.mjs` is
+the only release target list.

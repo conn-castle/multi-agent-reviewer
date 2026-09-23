@@ -1,0 +1,1 @@
+The change correctly closes the failed conditional write phase before starting the verification phase, preserving telemetry for both outcomes. The added tests cover successful reuse and verification failure paths.

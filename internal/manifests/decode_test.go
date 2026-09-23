@@ -56,7 +56,6 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 			m.Input = &NormalizationInput{
 				RunManifest: linked,
 				Diff:        bad,
-				ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 4, SHA256: validSHA},
 				Providers: []NormalizationProviderInput{{
 					Provider:          reviewer.Codex,
 					ProviderAttemptID: "codexattempt0001",
@@ -89,10 +88,10 @@ func TestDecodeNormalizationAttemptRejectsMalformedOptionalFailureMetadata(t *te
 	}
 }
 
-func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testing.T) {
+func TestDecodeNormalizationAttemptAcceptsReleasedV6FailureMetadata(t *testing.T) {
 	validSHA := strings.Repeat("b", 64)
 	manifest := NormalizationAttempt{
-		SchemaVersion:          NormalizationAttemptSchema,
+		SchemaVersion:          "normalization-attempt-manifest.v6",
 		RunID:                  "abcdefghijklmnop",
 		NormalizationAttemptID: "aggregatenorm000",
 		Model:                  "gpt-5.6-luna",
@@ -109,7 +108,7 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 		Input: &NormalizationInput{
 			RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: 8, SHA256: validSHA},
 			Diff:        LinkedObject{Path: "diff.patch", SizeBytes: 8, SHA256: validSHA},
-			ModelInput:  LinkedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
+			ModelInput:  &LinkedObject{Path: "model-input", SizeBytes: 8, SHA256: validSHA},
 			Providers: []NormalizationProviderInput{{
 				Provider:          reviewer.Codex,
 				ProviderAttemptID: "codexattempt0001",
@@ -122,7 +121,12 @@ func TestDecodeNormalizationAttemptAcceptsValidOptionalFailureMetadata(t *testin
 		t.Fatal(err)
 	}
 	if _, err := DecodeNormalizationAttempt(append(raw, '\n')); err != nil {
-		t.Fatalf("valid optional failure metadata rejected: %v", err)
+		t.Fatalf("released v6 failure metadata rejected: %v", err)
+	}
+	manifest.SchemaVersion = NormalizationAttemptSchema
+	raw, _ = json.Marshal(manifest)
+	if _, err := DecodeNormalizationAttempt(raw); err == nil {
+		t.Fatal("v7 accepted the obsolete composed model input and aggregate instruction")
 	}
 }
 
@@ -259,7 +263,7 @@ func TestLaunchAttemptBoundsMatchSharedContract(t *testing.T) {
 	if MaxLaunchAttempt != 2 {
 		t.Fatalf("MaxLaunchAttempt=%d want 2", MaxLaunchAttempt)
 	}
-	for _, name := range []string{"provider-launch-evidence.v1.schema.json", "provider-reconciliation-failure.v1.schema.json"} {
+	for _, name := range []string{"provider-launch-evidence.v1.schema.json", "provider-reconciliation-failure.v1.schema.json", "provider-reconciliation-failure.v2.schema.json"} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "schemas", name))
 		if err != nil {
 			t.Fatal(err)
@@ -314,4 +318,60 @@ func validLaunchEvidence(t *testing.T, manifest ProviderAttempt) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// provider-reconciliation-failure.v2 is v1 plus a required MAR-authored detail
+// and an optional reviewer_id; every other field keeps its v1 definition, so
+// readers of either version share one field contract.
+func TestReconciliationFailureV2ExtendsV1(t *testing.T) {
+	type schema struct {
+		Required   []string                   `json:"required"`
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	load := func(name string) schema {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "schemas", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s schema
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	v1, v2 := load("provider-reconciliation-failure.v1.schema.json"), load("provider-reconciliation-failure.v2.schema.json")
+	compact := func(raw json.RawMessage) string {
+		var b bytes.Buffer
+		if err := json.Compact(&b, raw); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
+	}
+	for name, def := range v1.Properties {
+		if name == "schema_version" {
+			continue
+		}
+		if got, ok := v2.Properties[name]; !ok || compact(got) != compact(def) {
+			t.Fatalf("v2 %s differs from v1", name)
+		}
+	}
+	if len(v2.Properties) != len(v1.Properties)+2 || v2.Properties["detail"] == nil || v2.Properties["reviewer_id"] == nil {
+		t.Fatalf("v2 properties must be v1 plus detail and reviewer_id: %d vs %d", len(v2.Properties), len(v1.Properties))
+	}
+	want := map[string]bool{"detail": true}
+	for _, name := range v1.Required {
+		want[name] = true
+	}
+	got := map[string]bool{}
+	for _, name := range v2.Required {
+		got[name] = true
+	}
+	if len(got) != len(want) || len(v2.Required) != len(want) {
+		t.Fatalf("v2 required=%v must be v1 required plus detail", v2.Required)
+	}
+	for name := range want {
+		if !got[name] {
+			t.Fatalf("v2 does not require %s", name)
+		}
+	}
 }

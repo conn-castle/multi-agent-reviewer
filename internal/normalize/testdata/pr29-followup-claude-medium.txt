@@ -1,0 +1,16 @@
+No findings.
+
+Scope reviewed: commit `60c5f79` (`1c2d250...60c5f79`), 2 files — `/work/checkout/internal/cloudstage/admission.go` and `/work/checkout/internal/cloudstage/admission_test.go`. Working tree is clean, so no extra uncommitted changes.
+
+What the change does: in `Admit`, the two conflict-then-verify paths (`write_handoff` at admission.go:173 and `write_policy_result` at :192) previously used the `step()` helper, which closed the in-flight span with `phase(nil)` — recording a successful `write_handoff`/`write_policy_result` even though the `PutImmutable` had returned `ErrAlreadyExists`/`ErrConditionalConflict`. The new code inlines `phase(err); operation = ...; phase = telemetry.Start(ctx, operation)` so the conflicting write is recorded as `outcome:"failed"` before the verify span opens.
+
+Checks I ran and found clean:
+- Span pairing: every `telemetry.Start` has exactly one completion on all paths (conflict + verify success, conflict + verify failure, plain success, early error returns via the deferred `phase(retErr)`). No double-close or leaked span.
+- `step` is a closure over the `operation`/`phase` variables, so reassigning them outside the closure is safe and keeps later `step()` calls correct.
+- `operation` in the final `admission_decision` log is unchanged in behavior (the old `step()` also set it), so the diff is telemetry-outcome-only with no control-flow or error-propagation change.
+- `size`/`sum` reassignment in the policy-result branch happens after `result.Handoff` is populated (admission.go:183), so the handoff identity is not clobbered.
+- Tests: `assertAdmissionPhase` correctly ignores non-`event` log lines (`admission_received`, `admission_decision` unmarshal to a zero `Event`), and its "exactly one completed event" assertion holds given the `logs.Reset()` placement. No `t.Parallel` anywhere in the package, so the global `slog.SetDefault` swap plus shared buffer in `TestAdmissionSkipsAreDurableAndCannotPrepare` is safe across its subtests.
+
+One judgment call I deliberately did not file: benign idempotent retries (a Step Functions re-run hitting `ErrAlreadyExists` on the same run) now emit `outcome:"failed"` stage-timing events for `write_handoff`/`write_policy_result`, which could inflate any dashboard or alarm that counts failed spans. That is exactly what the commit title says it intends to record, and the reuse path still emits a separate `verify_existing_*` success event to disambiguate, so I treated it as an intentional design choice rather than a defect. Worth confirming with whoever owns the telemetry alarms if such an alarm exists.
+
+Note: Go is not installed in this environment (`go: command not found`), so I could not execute the new tests — the test review above is by inspection only.

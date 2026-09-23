@@ -2,11 +2,13 @@ package finalize
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -46,8 +48,14 @@ type Result struct {
 	Classification string
 	Publication    *postgres.Publication
 	Reused         bool
-	Created        bool
-	Rendered       *ReviewRequest
+	// Created reports that GitHub accepted this run's review POST. On a
+	// failed run it stays true when the response could not be verified;
+	// Publication then holds only the fields that could be read.
+	Created  bool
+	Rendered *ReviewRequest
+	// FidelityWarnings counts verified advisory warnings. They never change
+	// the outcome or the published review.
+	FidelityWarnings int
 }
 
 // Run verifies S3 evidence, publishes one review, and records history.
@@ -63,10 +71,18 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		if result.Publication != nil {
 			reviewID = result.Publication.ReviewID
 		}
-		slog.Log(ctx, level, "finalization_completed", "run_id", req.RunID,
-			"review_classification", result.Classification, "failed", retErr != nil, "failure", reviewer.FailureMessage(retErr),
+		var phase string
+		var failed *Error
+		if errors.As(retErr, &failed) {
+			phase = failed.Phase
+		}
+		attrs := []any{"run_id", req.RunID,
+			"review_classification", result.Classification, "failed", retErr != nil, "phase", phase, "failure", reviewer.FailureMessage(retErr),
 			"publication_created", result.Created, "publication_reused", result.Reused, "review_id", reviewID,
-			"history_recorded", historyRecorded, "duration_ms", time.Since(started).Milliseconds())
+			"fidelity_warnings", result.FidelityWarnings,
+			"history_recorded", historyRecorded, "duration_ms", time.Since(started).Milliseconds()}
+		attrs = append(attrs, failureCategories(retErr)...)
+		slog.Log(ctx, level, "finalization_completed", attrs...)
 	}()
 	deps = deps.defaults()
 	if err := ValidateRequest(req); err != nil {
@@ -85,9 +101,10 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		return Result{}, err
 	}
 	result = Result{
-		RunID:          req.RunID,
-		Outcome:        terminalOutcome(verified),
-		Classification: terminalClassification(verified),
+		RunID:            req.RunID,
+		Outcome:          terminalOutcome(verified),
+		Classification:   terminalClassification(verified),
+		FidelityWarnings: len(verified.Warnings),
 	}
 	var publication *postgres.Publication
 	if verified.Publishable {
@@ -111,7 +128,7 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		existing, err := deps.DB.ExistingPublication(ctx, req.RunID)
 		phase(err)
 		if err != nil {
-			return Result{}, err
+			return Result{}, failCause("database", "stored publication lookup failed", err)
 		}
 		if existing != nil {
 			if err := requirePublication(existing, verified.Run.HeadCommit, login); err != nil {
@@ -138,11 +155,15 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 				phase = telemetry.Start(ctx, "github_publication")
 				created, err := deps.Publisher.Create(ctx, verified.Run.Repository.Owner, verified.Run.Repository.Name, verified.Run.PullRequest, rendered)
 				phase(err)
-				if err != nil {
-					return Result{}, err
+				if created != nil {
+					// GitHub accepted the review even when its response then
+					// failed verification; keep that fact for the summary.
+					result.Publication = created
+					result.Created = true
 				}
-				result.Publication = created
-				result.Created = true
+				if err != nil {
+					return result, err
+				}
 				if err := requirePublication(created, verified.Run.HeadCommit, login); err != nil {
 					return result, err
 				}
@@ -171,6 +192,24 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	}
 	historyRecorded = true
 	return result, nil
+}
+
+// failureCategories returns the stable categories a failure carries beyond
+// its phase: the database reason and SQLSTATE, and the GitHub reason slug.
+// Each is present only when known.
+func failureCategories(err error) []any {
+	var attrs []any
+	if reason := postgres.Reason(err); reason != "" {
+		attrs = append(attrs, "reason", reason)
+	}
+	if code := postgres.SQLState(err); code != "" {
+		attrs = append(attrs, "sqlstate", code)
+	}
+	var request *githubcli.RequestError
+	if errors.As(err, &request) && request.Diagnostic.Reason != "" {
+		attrs = append(attrs, "github_reason", request.Diagnostic.Reason)
+	}
+	return attrs
 }
 
 func terminalOutcome(v verified) string {
@@ -216,7 +255,10 @@ func buildRecord(req Request, v verified, pub *postgres.Publication, now time.Ti
 		},
 	}
 	for i, provider := range v.Providers {
-		providerAttempt, err := attemptRow(req.RunID, provider.Provider, provider.ReviewerKey(), "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, provider.Model, provider.Reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, req.ProviderAttempts[i].Attempt, retainedMeta(provider.NativeOutput), discardedMeta(provider.DiscardedNativeOutput))
+		// History names the configured selection for an attempt that failed
+		// before resolving its settings (see prepare.Manifest.AttemptSelection).
+		model, reasoning, _ := v.Run.AttemptSelection(provider)
+		providerAttempt, err := attemptRow(req.RunID, provider.Provider, provider.ReviewerKey(), "provider", provider.ProviderAttemptID, provider.Outcome, provider.Classification, model, reasoning, provider.StartedAt, provider.CompletedAt, provider.ElapsedMS, req.ProviderAttempts[i].Attempt, retainedMeta(provider.NativeOutput), discardedMeta(provider.DiscardedNativeOutput))
 		if err != nil {
 			return postgres.Record{}, err
 		}

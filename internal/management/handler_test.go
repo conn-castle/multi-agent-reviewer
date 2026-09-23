@@ -87,6 +87,8 @@ type fixture struct {
 	now       time.Time
 	exchanges atomic.Int64
 	challenge string
+	// github replaces the fake GitHub's answer for a path.
+	github map[string]http.HandlerFunc
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -95,6 +97,13 @@ func newFixture(t *testing.T) *fixture {
 	f.config = Config{ClientID: "client", ClientSecret: "never-print-this-secret", Origin: "https://workspace.example", Owner: f.user, Generation: secret()}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if override := f.github[r.URL.Path]; override != nil {
+			if r.URL.Path == "/login/oauth/access_token" {
+				f.exchanges.Add(1)
+			}
+			override(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/login/oauth/access_token":
 			f.exchanges.Add(1)

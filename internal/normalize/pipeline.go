@@ -13,14 +13,30 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-// PipelineWork is one host-owned normalization attempt.
+// PipelineWork is one host-owned extraction or grouping attempt. RunID and
+// NormalizationAttemptID are MAR-validated identities that correlate its
+// operational records; they may be empty outside a workflow run.
 type PipelineWork struct {
-	Model      string
-	Reasoning  string
-	ModelInput []byte
-	Diff       []byte
-	WorkDir    string
-	Schemas    OperationSchemas
+	Model                  string
+	Reasoning              string
+	Diff                   []byte
+	WorkDir                string
+	Schemas                OperationSchemas
+	RunID                  string
+	NormalizationAttemptID string
+}
+
+// correlation returns the run and normalization attempt identities that are
+// set, as slog key/value pairs.
+func (w PipelineWork) correlation() []any {
+	var attrs []any
+	if w.RunID != "" {
+		attrs = append(attrs, "run_id", w.RunID)
+	}
+	if w.NormalizationAttemptID != "" {
+		attrs = append(attrs, "normalization_attempt_id", w.NormalizationAttemptID)
+	}
+	return attrs
 }
 
 // CallRecord is one retained model call in attempt history.
@@ -29,7 +45,6 @@ type CallRecord struct {
 	Provider           string                      `json:"provider,omitempty"`
 	Attempt            string                      `json:"attempt,omitempty"`
 	Turns              []TurnRecord                `json:"turns,omitempty"`
-	QueueMS            *int64                      `json:"queue_ms,omitempty"`
 	ValidationFailure  string                      `json:"validation_failure,omitempty"`
 	ExecutionEvidence  *reviewer.EvidenceReference `json:"execution_evidence,omitempty"`
 	Started            time.Time                   `json:"started"`
@@ -41,48 +56,46 @@ type CallRecord struct {
 	Operation          string                      `json:"operation"`
 	InstructionVersion string                      `json:"instruction_version"`
 	Instruction        string                      `json:"instruction,omitempty"`
+	FindingHelpSHA256  string                      `json:"findings_help_sha256,omitempty"`
 	SchemaVersion      string                      `json:"schema_version,omitempty"`
 	Schema             string                      `json:"schema,omitempty"`
-	FindingID          string                      `json:"finding_id,omitempty"`
 	InputSHA256        string                      `json:"input_sha256"`
 	Input              string                      `json:"input,omitempty"`
 	OutputSHA256       string                      `json:"output_sha256,omitempty"`
 	Output             string                      `json:"output,omitempty"`
 	DiscardedSHA256    string                      `json:"discarded_sha256,omitempty"`
 	DiscardedReason    string                      `json:"discarded_reason,omitempty"`
-	Decision           string                      `json:"decision,omitempty"`
-	TargetID           string                      `json:"target_id,omitempty"`
-	AddedContent       string                      `json:"added_content,omitempty"`
-	Rationale          string                      `json:"rationale,omitempty"`
 }
 
-// PipelineResult is the host-visible outcome of the shared pipeline.
+// PipelineResult is the host-visible outcome of one extraction or grouping.
+// Extraction is the complete verified source-extraction.v4 document; Warnings
+// are advisory fidelity judgments that never block publication.
 type PipelineResult struct {
-	Findings  []SourceFinding `json:"findings,omitempty"`
-	Groups    []FindingGroup  `json:"groups,omitempty"`
-	Final     *CanonicalResult
-	Draft     *CanonicalResult
-	DraftRaw  InspectedRaw
-	Log       []CallRecord
-	LogBytes  []byte
-	Inspected *InspectedRaw
+	Findings   []SourceFinding   `json:"findings,omitempty"`
+	Groups     []FindingGroup    `json:"groups,omitempty"`
+	Warnings   []FidelityWarning `json:"warnings,omitempty"`
+	Extraction []byte            `json:"-"`
+	Final      *CanonicalResult
+	Log        []CallRecord
+	LogBytes   []byte
+	Inspected  *InspectedRaw
 }
 
-func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operation, input []byte, findingID string, result *PipelineResult) (InspectedRaw, CanonicalResult, error) {
+func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operation, input []byte, result *PipelineResult) (InspectedRaw, error) {
 	if ctx.Err() != nil {
-		return InspectedRaw{}, CanonicalResult{}, ctx.Err()
+		return InspectedRaw{}, ctx.Err()
 	}
 	instruction, instrVer, err := InstructionFor(op)
 	if err != nil {
-		return InspectedRaw{}, CanonicalResult{}, err
+		return InspectedRaw{}, err
 	}
 	schemaName, schemaVer, err := SchemaFileFor(op)
 	if err != nil {
-		return InspectedRaw{}, CanonicalResult{}, err
+		return InspectedRaw{}, err
 	}
-	schema, err := schemaBytesFor(work.Schemas, op)
+	schema, err := schemaBytesFor(op)
 	if err != nil {
-		return InspectedRaw{}, CanonicalResult{}, err
+		return InspectedRaw{}, err
 	}
 	seq := len(result.Log) + 1
 	record := CallRecord{
@@ -93,28 +106,31 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 		Instruction:        instruction,
 		SchemaVersion:      schemaVer,
 		Schema:             string(schema),
-		FindingID:          findingID,
 		InputSHA256:        sha256Hex(input),
+	}
+	if op == OpExtract {
+		// The agent reads CLI help as instructions; bind its exact bytes too.
+		record.FindingHelpSHA256 = sha256Hex([]byte(findingToolHelp))
 	}
 	record.Input = string(input)
 	if err := reserveCall(result, record); err != nil {
-		return InspectedRaw{}, CanonicalResult{}, err
+		return InspectedRaw{}, err
 	}
 	dir := filepath.Join(work.WorkDir, fmt.Sprintf("call-%02d", seq))
 	inputDir := filepath.Join(dir, "input")
 	schemaDir := filepath.Join(dir, "schema")
 	outputDir := filepath.Join(dir, "output")
 	if err := os.MkdirAll(inputDir, 0o755); err != nil || os.MkdirAll(schemaDir, 0o755) != nil || os.MkdirAll(outputDir, 0o755) != nil {
-		return InspectedRaw{}, CanonicalResult{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
 	}
 	inputPath := filepath.Join(inputDir, ModelInputFileName)
 	schemaPath := filepath.Join(schemaDir, schemaName)
 	outputPath := filepath.Join(outputDir, OutputFileName)
 	if err := os.WriteFile(inputPath, input, 0o600); err != nil {
-		return InspectedRaw{}, CanonicalResult{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
 	}
 	if err := os.WriteFile(schemaPath, schema, 0o600); err != nil {
-		return InspectedRaw{}, CanonicalResult{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "normalizer directories could not be created")
 	}
 	started := time.Now()
 	record.Started = started.UTC()
@@ -157,29 +173,29 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 		record.DiscardedSHA256 = inspected.SHA256
 		record.DiscardedReason = string(reviewer.CredentialDetected)
 		if err := appendCall(result, record); err != nil {
-			return inspected, CanonicalResult{}, err
+			return inspected, err
 		}
 		if inspectErr != nil {
-			return inspected, CanonicalResult{}, inspectErr
+			return inspected, inspectErr
 		}
-		return inspected, CanonicalResult{}, classified(reviewer.CredentialDetected, "output", inspected.Message)
+		return inspected, classified(reviewer.CredentialDetected, "output", inspected.Message)
 	}
 	if inspected.Body != nil {
 		record.Output = string(inspected.Body)
 	}
 	if err := appendCall(result, record); err != nil {
-		return inspected, CanonicalResult{}, err
+		return inspected, err
 	}
 	if runErr != nil {
 		var classifiedErr *reviewer.Error
 		if !errors.As(runErr, &classifiedErr) || classifiedErr.Phase != "evidence" || inspected.Body == nil {
-			return inspected, CanonicalResult{}, runErr
+			return inspected, runErr
 		}
 	}
 	if inspectErr != nil {
-		return inspected, CanonicalResult{}, inspectErr
+		return inspected, inspectErr
 	}
-	return inspected, CanonicalResult{}, nil
+	return inspected, nil
 }
 
 func reserveCall(result *PipelineResult, record CallRecord) error {

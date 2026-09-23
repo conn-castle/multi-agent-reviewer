@@ -49,7 +49,7 @@ func (s *blockedEvidenceStore) PutImmutable(ctx context.Context, _ string, _ str
 
 func TestEvidenceStorageDoesNotHoldNativePipeMutex(t *testing.T) {
 	store := &blockedEvidenceStore{started: make(chan struct{}), release: make(chan struct{})}
-	c := startEvidence(&EvidenceConfig{Store: store, Bucket: "test", Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Store: store, Bucket: "test", Prefix: "native"})
 	w := c.stream("stdout")
 	w.Write([]byte(strings.Repeat("x", 64<<10) + "\n"))
 	select {
@@ -77,7 +77,7 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Operation: "extract", RunID: "abcdefghijklmnop"})
 	c.mu.Lock()
 	for i := 0; i < 64; i++ {
 		c.gap("earlier gap " + strings.Repeat("x", i+1))
@@ -94,6 +94,17 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 	if strings.Count(logs.String(), `"msg":"execution_evidence_gap"`) != 64 || strings.Count(logs.String(), `"msg":"execution_evidence_gap_limit"`) != 1 {
 		t.Fatal("gap logs are not bounded by the retained gap limit")
 	}
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var record map[string]any
+		if json.Unmarshal([]byte(line), &record) != nil || record["msg"] != "execution_evidence_gap_limit" {
+			continue
+		}
+		for key, want := range map[string]any{"level": "ERROR", "operation": "extract", "provider": "codex", "run_id": "abcdefghijklmnop", "limit": float64(64)} {
+			if record[key] != want {
+				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+			}
+		}
+	}
 	got := c.index.Gaps[63]
 	if got.Reason != "earlier gap "+strings.Repeat("x", 64) || got.Stream != "stderr" || got.Offset != 99 || len(c.index.Gaps) != 64 {
 		t.Fatalf("overwrote capped gap: %+v n=%d", got, len(c.index.Gaps))
@@ -102,7 +113,7 @@ func TestStreamGapDoesNotOverwriteWhenCapReached(t *testing.T) {
 
 func TestContinuationGapKeepsInvocationLocalOffset(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	c.invocation = 1
 	overflow := strings.Repeat("x", 4<<20+1) + "\n"
 	if _, err := c.stream("stdout").Write([]byte(overflow)); err != nil {
@@ -132,7 +143,7 @@ func TestContinuationGapKeepsInvocationLocalOffset(t *testing.T) {
 
 func TestGapDeduplicatesIdenticalMessages(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	c.mu.Lock()
 	for i := 0; i < 8; i++ {
 		c.gap("native diagnostic file could not be read safely")
@@ -154,7 +165,7 @@ func TestGapDeduplicatesIdenticalMessages(t *testing.T) {
 
 func TestEvidenceQueueExhaustionIsBoundedAndExplicit(t *testing.T) {
 	store := &blockedEvidenceStore{started: make(chan struct{}), release: make(chan struct{})}
-	c := startEvidence(&EvidenceConfig{Store: store, Bucket: "test", Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Store: store, Bucket: "test", Prefix: "native"})
 	c.mu.Lock()
 	for i := 0; i < 66; i++ {
 		c.put("stdout", []byte(strings.Repeat("x", 1<<20)), false)
@@ -179,7 +190,7 @@ func (healthySlowStore) PutImmutable(ctx context.Context, _, _ string, _ io.Read
 }
 
 func TestHealthyStoreAcceptsDebugLogBurst(t *testing.T) {
-	c := startEvidence(&EvidenceConfig{Store: healthySlowStore{}, Bucket: "test", Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Store: healthySlowStore{}, Bucket: "test", Prefix: "native"})
 	w := c.stream("diagnostic-1")
 	for i := 0; i < 40; i++ {
 		w.Write([]byte(strings.Repeat("x", 64<<10) + "\n"))
@@ -193,7 +204,7 @@ func TestHealthyStoreAcceptsDebugLogBurst(t *testing.T) {
 }
 
 func TestCancelledUploadDrainStillWritesTerminalIndex(t *testing.T) {
-	c := startEvidence(&EvidenceConfig{Store: healthySlowStore{}, Bucket: "test", Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Store: healthySlowStore{}, Bucket: "test", Prefix: "native"})
 	c.uploadCancel() // Same cancellation boundary as the drain timer.
 	c.stream("stdout").Write([]byte("safe output\n"))
 	var ref EvidenceReference
@@ -208,7 +219,7 @@ func TestCancelledUploadDrainStillWritesTerminalIndex(t *testing.T) {
 
 func TestPrivateKeySplitAcrossJSONPathsIsWithheld(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	for _, event := range []map[string]string{
 		{"a": "-----BEGIN PRIVATE KEY-----\n"},
@@ -238,7 +249,7 @@ func TestPrivateKeySplitAcrossJSONPathsIsWithheld(t *testing.T) {
 
 func TestPrivateKeySplitAcrossJSONEventsIsWithheld(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\n", "", "\n", "QUJDREVGR0hJSktMTU5PUA==\n", "-----END PRIVATE KEY-----", "safe next event"} {
 		body, _ := json.Marshal(map[string]string{"text": value})
@@ -291,7 +302,7 @@ func TestJSONCredentialKeysRedactNonStringValues(t *testing.T) {
 
 func TestEncryptedPrivateKeyJSONIsWithheld(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	complete, _ := json.Marshal(map[string]string{"text": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END ENCRYPTED PRIVATE KEY-----"})
 	w.Write(append(complete, '\n'))
@@ -309,7 +320,7 @@ func TestEncryptedPrivateKeyJSONIsWithheld(t *testing.T) {
 
 func TestEncryptedPrivateKeySplitAcrossJSONEventsIsWithheld(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	for _, value := range []string{"-----BEGIN ENCRYPTED PRIVATE KEY-----\n", "QUJDREVGR0hJSktMTU5PUA==\n", "-----END ENCRYPTED PRIVATE KEY-----", "safe next event"} {
 		body, _ := json.Marshal(map[string]string{"text": value})
@@ -333,7 +344,7 @@ func TestEncryptedPrivateKeySplitAcrossJSONEventsIsWithheld(t *testing.T) {
 
 func TestJSONPEMContinuationDoesNotRedactOrdinaryWords(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\n", "the", "safe next event"} {
 		body, _ := json.Marshal(map[string]string{"text": value})
@@ -358,7 +369,7 @@ func TestJSONPEMContinuationDoesNotRedactOrdinaryWords(t *testing.T) {
 func TestLateEvidenceDuringFinishDrainDoesNotFailCapture(t *testing.T) {
 	store := &blockedEvidenceStore{started: make(chan struct{}), release: make(chan struct{})}
 	var ref EvidenceReference
-	c := startEvidence(&EvidenceConfig{Store: store, Bucket: "test", Prefix: "native", Result: &ref})
+	c := startEvidence(context.Background(), &EvidenceConfig{Store: store, Bucket: "test", Prefix: "native", Result: &ref})
 	w := c.stream("stdout")
 	if _, err := w.Write([]byte(strings.Repeat("x", 64<<10) + "\n")); err != nil {
 		t.Fatal(err)
@@ -396,7 +407,7 @@ func TestLateEvidenceDuringFinishDrainDoesNotFailCapture(t *testing.T) {
 
 func TestLateEvidenceWriteAfterFinishDoesNotPanic(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	if _, err := w.Write([]byte("first\n")); err != nil {
 		t.Fatal(err)
@@ -411,7 +422,7 @@ func TestLateEvidenceWriteAfterFinishDoesNotPanic(t *testing.T) {
 
 func TestShortJSONPEMDeltasAreWithheld(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\nAB", "CDEF", "QUJDREVGR0hJSktMTU5PUA==", "-----END PRIVATE KEY-----", "safe next event"} {
 		body, _ := json.Marshal(map[string]string{"text": value})
@@ -435,7 +446,7 @@ func TestShortJSONPEMDeltasAreWithheld(t *testing.T) {
 
 func TestJSONPEMProsePrefixedUnterminatedMarkerWithholdsSuccessor(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	first, _ := json.Marshal(map[string]string{"text": "note -----BEGIN PRIVATE KEY-----"})
 	w.Write(append(first, '\n'))
@@ -459,7 +470,7 @@ func TestJSONPEMProsePrefixedUnterminatedMarkerWithholdsSuccessor(t *testing.T) 
 
 func TestJSONPEMWithProseBeforeMarkerStillWithholdsPayload(t *testing.T) {
 	dir := t.TempDir()
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native"})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native"})
 	w := c.stream("stdout")
 	first, _ := json.Marshal(map[string]string{"text": "note: -----BEGIN PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END PRIVATE KEY-----"})
 	w.Write(append(first, '\n'))
@@ -483,7 +494,7 @@ func TestJSONPEMWithProseBeforeMarkerStillWithholdsPayload(t *testing.T) {
 func TestJSONPEMLiteralDoesNotConsumeNextEvent(t *testing.T) {
 	dir := t.TempDir()
 	var ref EvidenceReference
-	c := startEvidence(&EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Result: &ref})
+	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Codex, Result: &ref})
 	w := c.stream("stdout")
 	first, _ := json.Marshal(map[string]string{"text": "source literal -----BEGIN PRIVATE KEY-----"})
 	w.Write(append(first, '\n'))

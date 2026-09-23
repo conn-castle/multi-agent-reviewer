@@ -1,11 +1,14 @@
 package normalize
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +23,36 @@ type correctingRunner struct {
 	calls    map[string][]reviewer.ProcessSpec
 	sessions map[string]string
 	respond  func(int, reviewer.ProcessSpec, string) (string, string)
+	// record may alter the Agent Layer invocation record of one turn.
+	record   func(attempt int, record map[string]any)
 	deadline time.Time
+}
+
+func fixtureInvocation(attempt int) string {
+	return fmt.Sprintf("11111111-1111-4111-8111-%012d", attempt)
+}
+
+// writeInvocationFixture leaves the files a pinned Agent Layer invocation
+// writes: its durable record, final answer and provider streams.
+func writeInvocationFixture(dir string, record map[string]any, answer []byte) (string, error) {
+	run := filepath.Join(dir, ".agent-layer/tmp/runs", record["id"].(string))
+	if err := os.MkdirAll(run, 0700); err != nil {
+		return "", err
+	}
+	result := filepath.Join(run, "result.md")
+	if err := os.WriteFile(result, answer, 0600); err != nil {
+		return "", err
+	}
+	body, _ := json.Marshal(record)
+	if err := os.WriteFile(filepath.Join(run, "dispatch.json"), body, 0600); err != nil {
+		return "", err
+	}
+	for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
+		if err := os.WriteFile(filepath.Join(run, name), []byte("fixture\n"), 0600); err != nil {
+			return "", err
+		}
+	}
+	return result, nil
 }
 
 func (r *correctingRunner) Run(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
@@ -38,7 +70,7 @@ func (r *correctingRunner) Run(ctx context.Context, spec reviewer.ProcessSpec) (
 	handle := r.sessions[spec.Dir]
 	observation := dispatchObservation{Handle: handle, State: "completed", Stopped: true}
 	if len(prior) > 0 {
-		observation.Invocation = fmt.Sprintf("11111111-1111-4111-8111-%012d", len(prior))
+		observation.Invocation = fixtureInvocation(len(prior))
 	}
 	observation.ResultPath = filepath.Join(spec.Dir, ".agent-layer/tmp/runs", observation.Invocation, "result.md")
 	if spec.Args[1] == "wait" || spec.Args[1] == "cancel" || spec.Args[1] == "inspect" {
@@ -67,22 +99,18 @@ func (r *correctingRunner) Run(ctx context.Context, spec reviewer.ProcessSpec) (
 	r.calls[spec.Dir] = append(prior, spec)
 	answer, reportedHandle := r.respond(attempt, spec, handle)
 	observation.Handle = reportedHandle
-	observation.Invocation = fmt.Sprintf("11111111-1111-4111-8111-%012d", attempt)
-	observation.ResultPath = filepath.Join(spec.Dir, ".agent-layer/tmp/runs", observation.Invocation, "result.md")
-	if err := os.MkdirAll(filepath.Dir(observation.ResultPath), 0700); err != nil {
-		return reviewer.ProcessResult{}, err
+	observation.Invocation = fixtureInvocation(attempt)
+	record := map[string]any{"id": observation.Invocation, "name": reportedHandle, "mode": "fresh", "state": "completed",
+		"provider_launch_intent": true, "provider_session_id": "vendor-session-for-" + handle}
+	if attempt > 1 {
+		record["mode"], record["previous_run_id"] = "resume", fixtureInvocation(attempt-1)
 	}
-	if err := os.WriteFile(observation.ResultPath, []byte(answer), 0600); err != nil {
-		return reviewer.ProcessResult{}, err
+	if r.record != nil {
+		r.record(attempt, record)
 	}
-	record, _ := json.Marshal(map[string]any{"id": observation.Invocation, "state": "completed", "provider_launch_intent": true})
-	if err := os.WriteFile(filepath.Join(filepath.Dir(observation.ResultPath), "dispatch.json"), record, 0600); err != nil {
+	observation.ResultPath, err = writeInvocationFixture(spec.Dir, record, []byte(answer))
+	if err != nil {
 		return reviewer.ProcessResult{}, err
-	}
-	for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
-		if err := os.WriteFile(filepath.Join(filepath.Dir(observation.ResultPath), name), []byte("fixture\n"), 0600); err != nil {
-			return reviewer.ProcessResult{}, err
-		}
 	}
 	body, _ := json.Marshal(observation)
 	return reviewer.ProcessResult{Stdout: body}, nil
@@ -97,6 +125,9 @@ func argument(args []string, name string) string {
 	return ""
 }
 
+// groupFixtureFinding is one verified finding in a grouping request.
+const groupFixtureFinding = `{"id":"codex-entry-1","provider":"codex","model":"a","attempt":"1","source_sha256":"00","start_byte":0,"end_byte":7,"text":"Finding","comment":"### Finding\n\nFinding.","path":"","line":0,"side":"","quote":"","placement":"general"}`
+
 func correctionFixture(t *testing.T, runner reviewer.Runner) (reviewer.Config, Request) {
 	t.Helper()
 	root := t.TempDir()
@@ -105,20 +136,20 @@ func correctionFixture(t *testing.T, runner reviewer.Runner) (reviewer.Config, R
 		t.Fatal(err)
 	}
 	writeFile(t, auth, "auth.json", `{"auth_mode":"test"}`)
-	req := Request{Operation: OpGroup, Model: "configured", Reasoning: "medium", InputPath: writeFile(t, root, "input.json", `{"findings":[],"providers":[{"Provider":"codex"}]}`), SchemaPath: writeFile(t, root, "schema.json", groupingSchema), OutputPath: filepath.Join(root, "output.json")}
+	req := Request{Operation: OpGroup, Model: "configured", Reasoning: "medium", InputPath: writeFile(t, root, "input.json", `{"findings":[`+groupFixtureFinding+`]}`), SchemaPath: writeFile(t, root, "schema.json", groupingSchema), OutputPath: filepath.Join(root, "output.json")}
 	return reviewer.Config{Binary: "/bin/true", Runner: runner, AuthSource: auth, Runtime: filepath.Join(root, "runtime")}, req
 }
 
-const validSelection = `{"groups":[],"event":"COMMENT","overall_markdown":"Completed."}`
-const invalidSelection = `{"groups":[],"event":"APPROVE","overall_markdown":"Completed."}`
+const validSelection = `{"groups":[{"members":["codex-entry-1"],"representative":"codex-entry-1","rationale":"Only finding."}],"warnings":[]}`
+const invalidSelection = `{"groups":[],"warnings":[]}`
 
 func TestCodexCorrectsInExactSession(t *testing.T) {
 	r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
 		if attempt == 1 {
 			return invalidSelection, session
 		}
-		if !strings.Contains(string(spec.Stdin), "event must be COMMENT") {
-			t.Error("feedback did not identify invalid event")
+		if !strings.Contains(string(spec.Stdin), "grouping omitted a source finding") {
+			t.Error("feedback did not identify the omitted finding")
 		}
 		return validSelection, session
 	}}
@@ -204,25 +235,65 @@ func TestCodexCorrectionHonorsCancellation(t *testing.T) {
 	}
 }
 
-func TestPipelineCorrectsEachReviewerAndGroupingIndependently(t *testing.T) {
+// agentTool runs one `reviewer findings` command with the session's own
+// environment, as the extraction agent does inside its turn.
+func agentTool(t *testing.T, spec reviewer.ProcessSpec, stdin string, args ...string) map[string]any {
+	t.Helper()
+	var out bytes.Buffer
+	code := RunFindingTool(args, strings.NewReader(stdin), &out, io.Discard, func(key string) string { return envValue(spec.ExtraEnv, key) })
+	var response map[string]any
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil {
+		t.Fatalf("findings %v: undecodable response %q", args, out.String())
+	}
+	if code != 0 {
+		t.Fatalf("findings %v rejected: %s", args, out.String())
+	}
+	return response
+}
+
+// findingEntry is the agreed add stdin for one unique passage of source.
+func findingEntry(t *testing.T, source, passage, comment string) string {
+	t.Helper()
+	start := strings.Index(source, passage)
+	if start < 0 || strings.Count(source, passage) != 1 {
+		t.Fatalf("test passage must occur once: %q", passage)
+	}
+	body, _ := json.Marshal(map[string]any{"kind": "finding", "start_index": start, "end_index": start + len(passage), "body": passage, "comment": comment})
+	return string(body)
+}
+
+var groupingInputFile = regexp.MustCompile(`Input file: "([^"]+)"`)
+
+func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 	r := &correctingRunner{t: t}
 	r.respond = func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
 		initial := spec
 		if attempt > 1 {
 			initial = r.calls[spec.Dir][0]
 		}
-		if strings.HasPrefix(string(initial.Stdin), extractionInstruction) {
+		if string(initial.Stdin) == extractionInstruction {
 			if attempt == 1 {
 				return "Incomplete extraction.", session
 			}
-			if err := saveTestFinding(envValue(spec.ExtraEnv, "MAR_FINDINGS_SOURCE"), envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE")); err != nil {
+			source, err := os.ReadFile(envValue(spec.ExtraEnv, "MAR_FINDINGS_SOURCE"))
+			if err != nil {
 				t.Fatal(err)
 			}
+			line := strings.TrimSuffix(string(source), "\n")
+			agentTool(t, spec, findingEntry(t, string(source), line, "### Reported issue\n\n"+line), "add")
+			agentTool(t, spec, "", "finish")
 			return "Finding tool completed.", session
 		}
-		input, readErr := os.ReadFile(envValue(initial.ExtraEnv, "MAR_FINDINGS_SOURCE"))
-		if readErr != nil {
-			t.Fatal(readErr)
+		if envValue(spec.ExtraEnv, "MAR_FINDINGS_SOURCE") != "" || envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE") != "" {
+			t.Error("grouping session received finding tool state")
+		}
+		match := groupingInputFile.FindSubmatch(initial.Stdin)
+		if match == nil {
+			t.Fatal("grouping prompt does not name its input file")
+		}
+		input, err := os.ReadFile(string(match[1]))
+		if err != nil {
+			t.Fatal(err)
 		}
 		var payload struct {
 			Findings []SourceFinding `json:"findings"`
@@ -230,7 +301,7 @@ func TestPipelineCorrectsEachReviewerAndGroupingIndependently(t *testing.T) {
 		if err := json.Unmarshal(input, &payload); err != nil {
 			t.Fatal(err)
 		}
-		g := Grouping{Event: EventComment, OverallMarkdown: "", Groups: []FindingGroup{}}
+		g := Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}
 		if attempt > 1 {
 			for _, f := range payload.Findings {
 				g.Groups = append(g.Groups, FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct concern."})
@@ -240,31 +311,171 @@ func TestPipelineCorrectsEachReviewerAndGroupingIndependently(t *testing.T) {
 		return string(body), session
 	}
 	cfg, _ := correctionFixture(t, r)
-	sources := []ProviderSource{{Provider: "codex", Model: "a", Classification: "success", Body: []byte("Finding\n\nDetails\n")}, {Provider: "grok", Model: "b", Classification: "success", Body: []byte("Other finding\n\nDetails\n")}}
-	input, err := ComposeModelInput(sources, []byte(hunkDiff))
+	n := NewCodex(cfg)
+	sources := []ProviderSource{
+		{Provider: "codex", Model: "a", Classification: "success", Body: []byte("Codex: the map write is not synchronized.\n")},
+		{Provider: "grok", Model: "b", Classification: "success", Body: []byte("Grok: the returned error is ignored.\n")},
+	}
+	var calls []CallRecord
+	var findings []SourceFinding
+	for _, source := range sources {
+		result, err := RunExtraction(context.Background(), n, PipelineWork{Model: "configured", Reasoning: "medium", WorkDir: t.TempDir()}, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Findings) != 1 || result.Findings[0].Text != strings.TrimSuffix(string(source.Body), "\n") || !strings.HasPrefix(result.Findings[0].Comment, "### Reported issue") {
+			t.Fatalf("extraction lost source text or comment: %+v", result.Findings)
+		}
+		findings = append(findings, result.Findings...)
+		calls = append(calls, result.Log...)
+	}
+	grouped, err := RunGrouping(context.Background(), n, PipelineWork{Model: "configured", Reasoning: "medium", WorkDir: t.TempDir(), Diff: []byte(sampleDiff)}, sources, findings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := RunPipeline(context.Background(), NewCodex(cfg), PipelineWork{Model: "configured", Reasoning: "medium", ModelInput: input, Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)})
-	if err != nil {
-		t.Fatal(err)
+	calls = append(calls, grouped.Log...)
+	if grouped.Final == nil || len(grouped.Groups) != 2 || len(calls) != 3 || len(r.sessions) != 3 {
+		t.Fatalf("incomplete normalization: %+v", grouped)
 	}
-	if result.Final == nil || len(result.Findings) != 2 || len(result.Groups) != 2 || len(result.Log) != 3 || len(r.sessions) != 3 {
-		t.Fatalf("incomplete pipeline: %+v", result)
-	}
-	seen := map[string]bool{}
-	for _, call := range result.Log {
+	sessions, vendor, homes := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for i, call := range calls {
 		if len(call.Turns) != 2 {
 			t.Fatalf("turns lost: %+v", call)
 		}
-		id := call.Turns[0].SessionID
-		if seen[id] || id != call.Turns[1].SessionID {
-			t.Fatal("sessions crossed reviewer/group boundaries")
+		first, second := call.Turns[0], call.Turns[1]
+		if sessions[first.SessionID] || first.SessionID != second.SessionID || vendor[first.ProviderSessionID] || first.ProviderSessionID == "" || first.ProviderSessionID != second.ProviderSessionID {
+			t.Fatalf("sessions crossed extraction/grouping boundaries: %+v", call.Turns)
 		}
-		seen[id] = true
-		if call.Turns[0].Output == "" || call.Turns[1].Feedback == "" {
+		sessions[first.SessionID], vendor[first.ProviderSessionID] = true, true
+		if first.Output == "" || second.Feedback == "" {
 			t.Fatal("failed output or feedback absent from host log")
 		}
+		wantFeedback := "The previous response failed deterministic validation:\n"
+		if i < 2 {
+			wantFeedback = "Extraction is incomplete or invalid:\n"
+		}
+		if !strings.HasPrefix(second.Feedback, wantFeedback) {
+			t.Fatalf("call %d used the wrong correction prompt: %q", i, second.Feedback)
+		}
+	}
+	for _, specs := range r.calls {
+		home := envValue(specs[0].ExtraEnv, "CODEX_HOME")
+		if homes[home] {
+			t.Fatal("normalization calls shared a private Codex home")
+		}
+		homes[home] = true
+	}
+}
+
+func TestExtractionCorrectionKeepsAcceptedEntriesInSameSession(t *testing.T) {
+	const source = "First: the map write is not synchronized.\nSecond: the returned error is ignored.\n"
+	var firstID string
+	var feedback string
+	r := &correctingRunner{t: t}
+	r.respond = func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		initial := r.calls[spec.Dir][0]
+		if envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE") != envValue(initial.ExtraEnv, "MAR_FINDINGS_STATE") || envValue(spec.ExtraEnv, "MAR_FINDINGS_SOURCE") != envValue(initial.ExtraEnv, "MAR_FINDINGS_SOURCE") {
+			t.Error("continuation changed the finding session")
+		}
+		if attempt == 1 {
+			response := agentTool(t, spec, findingEntry(t, source, "First: the map write is not synchronized.", "### Synchronize map writes\n\nThe map write is not synchronized."), "add")
+			firstID, _ = response["id"].(string)
+			return "I saved the first finding.", handle
+		}
+		feedback = string(spec.Stdin)
+		listed := agentTool(t, spec, "", "list")
+		entries, _ := listed["entries"].([]any)
+		if len(entries) != 1 || entries[0].(map[string]any)["id"] != firstID {
+			t.Errorf("accepted entry not retained for correction: %v", listed)
+		}
+		agentTool(t, spec, findingEntry(t, source, "Second: the returned error is ignored.", "### Handle the returned error\n\nThe returned error is ignored."), "add")
+		agentTool(t, spec, "", "finish")
+		return "Finished.", handle
+	}
+	cfg, req := correctionFixture(t, r)
+	req.Operation = OpExtract
+	req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", source)
+	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 2 || turns[0].Classification != "invalid_output" || turns[0].Failure == "" || turns[0].Artifact == "" || turns[1].Artifact == "" {
+		t.Fatalf("correction evidence incomplete: %+v", turns)
+	}
+	want := "Extraction is incomplete or invalid:\n" + turns[0].Failure + "\n\nContinue using `reviewer findings` in the same session. Accepted entries remain saved. Correct the reported problem and run `reviewer findings finish`."
+	if feedback != want || turns[1].Feedback != want {
+		t.Fatalf("correction prompt is not the agreed text:\n%q", feedback)
+	}
+	raw, err := os.ReadFile(req.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, err := ValidateExtraction(ProviderSource{Provider: "codex", Body: []byte(source)}, raw)
+	if err != nil || len(findings) != 2 || findings[0].ID != "codex-"+firstID || findings[1].ID == findings[0].ID {
+		t.Fatalf("accepted identities changed across correction: %+v %v", findings, err)
+	}
+	if !strings.Contains(turns[0].Artifact, firstID) || strings.Contains(turns[0].Artifact, "returned error") {
+		t.Fatalf("first turn artifact is not the partial state: %s", turns[0].Artifact)
+	}
+}
+
+func TestConcurrentExtractionsKeepPrivateRuntimeAndState(t *testing.T) {
+	r := &correctingRunner{t: t}
+	r.respond = func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		source, err := os.ReadFile(envValue(spec.ExtraEnv, "MAR_FINDINGS_SOURCE"))
+		if err != nil {
+			t.Error(err)
+			return "", handle
+		}
+		line := strings.TrimSuffix(string(source), "\n")
+		agentTool(t, spec, findingEntry(t, string(source), line, "### Issue\n\n"+line), "add")
+		agentTool(t, spec, "", "finish")
+		return "Finished.", handle
+	}
+	cfg, _ := correctionFixture(t, r)
+	root := t.TempDir()
+	sources := []string{"Reviewer A: missing lock.\n", "Reviewer B: ignored error.\n"}
+	outputs := make([]string, len(sources))
+	errs := make([]error, len(sources))
+	var wg sync.WaitGroup
+	for i, body := range sources {
+		dir := filepath.Join(root, fmt.Sprint(i))
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		req := Request{Operation: OpExtract, Model: "configured", Reasoning: "medium", InputPath: writeFile(t, dir, "source.md", body), SchemaPath: writeFile(t, dir, "schema.json", extractionSchema), OutputPath: filepath.Join(dir, "output.json")}
+		outputs[i] = req.OutputPath
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = NewCodex(cfg).Normalize(context.Background(), req)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(outputs[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		findings, err := ValidateExtraction(ProviderSource{Provider: "codex", Body: []byte(sources[i])}, raw)
+		if err != nil || len(findings) != 1 || findings[0].Text != strings.TrimSuffix(sources[i], "\n") {
+			t.Fatalf("extraction %d crossed state: %+v %v", i, findings, err)
+		}
+	}
+	seen := map[string]bool{}
+	for dir, specs := range r.calls {
+		for _, value := range []string{dir, envValue(specs[0].ExtraEnv, "HOME"), envValue(specs[0].ExtraEnv, "CODEX_HOME"), envValue(specs[0].ExtraEnv, "MAR_FINDINGS_STATE")} {
+			if value == "" || seen[value] {
+				t.Fatalf("concurrent extractions shared runtime or state: %q", value)
+			}
+			seen[value] = true
+		}
+	}
+	if len(r.calls) != 2 {
+		t.Fatalf("expected two private sessions, got %d", len(r.calls))
 	}
 }
 
@@ -340,10 +551,27 @@ func TestCodexCorrectionRetainsNativeEvidenceAcrossProcesses(t *testing.T) {
 	if err := os.Symlink(actualRuntime, cfg.Runtime); err != nil {
 		t.Fatal(err)
 	}
-	script, err := os.ReadFile("testdata/codex-correction.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Offline native-process fixture: one persisted session, then an exact resume.
+	script := []byte(`#!/bin/sh
+if [ "${1:-}" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
+resume=false
+for arg do
+  if [ "$arg" = resume ]; then resume=true; fi
+done
+prompt=$(cat)
+if [ "$resume" = true ]; then
+  test -f "$CODEX_HOME/session-marker" || exit 3
+  case "$prompt" in *'grouping omitted a source finding'*) ;; *) exit 4 ;; esac
+  body='` + validSelection + `'
+else
+  printf 'session retained\n' > "$CODEX_HOME/session-marker"
+  body='` + invalidSelection + `'
+fi
+printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
+escaped=$(printf '%s' "$body" | sed 's/\\/\\\\/g;s/"/\\"/g')
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$escaped"
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+`)
 	providerBinary := filepath.Join(filepath.Dir(req.OutputPath), "codex")
 	t.Setenv("PATH", filepath.Dir(providerBinary)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cfg.Binary = ""
@@ -382,8 +610,15 @@ func TestCodexCorrectionRetainsNativeEvidenceAcrossProcesses(t *testing.T) {
 		}
 		streams[chunk.Invocation][chunk.Stream] += string(body)
 	}
-	if !strings.Contains(streams[2]["dispatch-result.md"], `"event":"APPROVE"`) || !strings.Contains(streams[4]["dispatch-result.md"], `"event":"COMMENT"`) || !strings.Contains(streams[3]["dispatch-prompt"], "event must be COMMENT") || !strings.Contains(streams[3]["invocation"], "continue") {
+	if !strings.Contains(streams[2]["dispatch-result.md"], invalidSelection) || !strings.Contains(streams[4]["dispatch-result.md"], validSelection) || !strings.Contains(streams[3]["dispatch-prompt"], "grouping omitted a source finding") || !strings.Contains(streams[3]["invocation"], "continue") {
 		t.Fatalf("native transcripts incomplete: %+v", streams)
+	}
+	// Agent Layer's own records bind both turns to one handle and to the
+	// vendor session the provider reported, not to MAR-constructed values.
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 2 || turns[0].SessionID == "" || turns[0].SessionID != turns[1].SessionID || turns[0].SessionID == turns[0].InvocationID ||
+		turns[0].ProviderSessionID != "11111111-1111-4111-8111-111111111111" || turns[1].ProviderSessionID != turns[0].ProviderSessionID || turns[0].InvocationID == turns[1].InvocationID {
+		t.Fatalf("continuation identity not retained: %+v", turns)
 	}
 }
 
@@ -432,9 +667,8 @@ func TestExtractionDiscardsCredentialBearingFindingArtifact(t *testing.T) {
 	var statePath string
 	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
 		statePath = envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE")
-		if err := saveTestFinding(envValue(spec.ExtraEnv, "MAR_FINDINGS_SOURCE"), statePath); err != nil {
-			t.Fatal(err)
-		}
+		agentTool(t, spec, findingEntry(t, "Original issue.\n", "Original issue.", "### Original issue\n\nOriginal issue."), "add")
+		agentTool(t, spec, "", "finish")
 		body, err := os.ReadFile(statePath)
 		if err != nil {
 			t.Fatal(err)
@@ -443,7 +677,7 @@ func TestExtractionDiscardsCredentialBearingFindingArtifact(t *testing.T) {
 		if err := json.Unmarshal(body, &document); err != nil {
 			t.Fatal(err)
 		}
-		document.Selections[0].Reason = secret
+		document.Selections[0].Comment = secret
 		body, _ = json.Marshal(document)
 		if err := os.WriteFile(statePath, body, 0600); err != nil {
 			t.Fatal(err)

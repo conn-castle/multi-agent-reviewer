@@ -4,12 +4,16 @@ import "github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 
 const (
 	ProviderAttemptSchema          = "provider-attempt-manifest.v3"
-	NormalizationAttemptSchema     = "normalization-attempt-manifest.v6"
+	NormalizationAttemptSchema     = "normalization-attempt-manifest.v7"
 	LaunchEvidenceSchema           = "provider-launch-evidence.v1"
 	RunManifestSchema              = "run-manifest.v2"
 	ClassificationArtifactTransfer = "artifact_transfer_failed"
 	ScopeAggregate                 = "aggregate"
+	ScopeExtraction                = "extraction"
 	MaxLaunchAttempt               = 2
+	// UnresolvedSelection is the model and reasoning of an attempt that failed
+	// before its snapshot and settings were resolved. It is never a model name.
+	UnresolvedSelection = "unresolved"
 )
 
 // ProviderAttempt is the provider-attempt completion marker.
@@ -105,25 +109,30 @@ type NormalizationAttempt struct {
 	NormalizedOutput          *RetainedObject     `json:"normalized_output,omitempty"`
 	DraftOutput               *RetainedObject     `json:"draft_output,omitempty"`
 	CallLog                   *RetainedObject     `json:"call_log,omitempty"`
+	Warnings                  *RetainedObject     `json:"warnings,omitempty"`
 	DiscardedNormalizedOutput *DiscardedObject    `json:"discarded_normalized_output,omitempty"`
 }
 
-// NormalizationInput binds a run-scoped normalization attempt to immutable objects.
+// NormalizationInput binds a run-scoped normalization attempt to immutable
+// objects. ModelInput exists only in released v5/v6 history, where it copied
+// native bodies; v7 grouping reads verified extractions instead.
 type NormalizationInput struct {
 	RunManifest LinkedObject                 `json:"run_manifest"`
 	Diff        LinkedObject                 `json:"diff"`
-	ModelInput  LinkedObject                 `json:"model_input"`
+	ModelInput  *LinkedObject                `json:"model_input,omitempty"`
 	Providers   []NormalizationProviderInput `json:"providers"`
 }
 
 // NormalizationProviderInput names one committed provider attempt consumed by
-// aggregate normalization. Failed attempts have no native body.
+// aggregate normalization. Failed attempts have no native body. In v7 every
+// successful attempt links its committed extraction manifest.
 type NormalizationProviderInput struct {
 	ReviewerID        string        `json:"reviewer_id,omitempty"`
 	Provider          string        `json:"provider"`
 	ProviderAttemptID string        `json:"provider_attempt_id"`
 	AttemptManifest   LinkedObject  `json:"attempt_manifest"`
 	NativeOutput      *LinkedObject `json:"native_output,omitempty"`
+	Extraction        *LinkedObject `json:"extraction,omitempty"`
 }
 
 // LinkedObject is one immutable S3 object identity relative to the run prefix.

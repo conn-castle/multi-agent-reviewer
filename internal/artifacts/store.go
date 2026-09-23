@@ -3,13 +3,14 @@ package artifacts
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 const (
@@ -27,6 +28,10 @@ var ErrAlreadyExists = errors.New("object already exists")
 
 // ErrConditionalConflict means S3 could not settle a concurrent conditional write.
 var ErrConditionalConflict = errors.New("conditional write conflicted")
+
+// ErrIntegrity means stored bytes do not match their expected size and SHA-256:
+// the object is corrupt, tampered with, or different from the intended write.
+var ErrIntegrity = errors.New("artifact integrity check failed")
 
 // Store is the immutable byte/file artifact boundary.
 type Store interface {
@@ -47,16 +52,16 @@ func ValidBucket(name string) bool {
 
 func validObjectKey(key string) error {
 	if key == "" || len(key) > maxKeyLength || key[0] == '/' || !utf8.ValidString(key) {
-		return fmt.Errorf("object key is invalid")
+		return failure.New("object key is invalid")
 	}
 	for _, r := range key {
 		if unicode.Is(unicode.Cc, r) {
-			return fmt.Errorf("object key is invalid")
+			return failure.New("object key is invalid")
 		}
 	}
 	for _, segment := range strings.Split(key, "/") {
 		if segment == "" || segment == "." || segment == ".." {
-			return fmt.Errorf("object key is invalid")
+			return failure.New("object key is invalid")
 		}
 	}
 	return nil

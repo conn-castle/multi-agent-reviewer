@@ -16,17 +16,16 @@ const (
 	SchemaFileName = "normalized-review.v3.schema.json"
 	// SchemaObjectName is the attempt-relative S3 name for the published output schema.
 	SchemaObjectName = "output-schema"
-	// InstructionFileName is the attempt-relative S3 name for the static draft instruction.
+	// InstructionFileName is the attempt-relative S3 name for the operation instruction.
 	InstructionFileName = "instruction"
-	// InstructionVersion identifies the static draft instruction bytes.
-	InstructionVersion = "normalization-instruction.v6"
 	// OutputFileName is the canonical normalized artifact name.
 	OutputFileName = "normalized-output"
-	// DraftOutputFileName is the canonical draft artifact name.
+	// DraftOutputFileName names the draft artifact in released v5 history.
 	DraftOutputFileName = "draft-output"
 	// CallLogFileName is the ordered per-call history artifact name.
 	CallLogFileName = "call-log"
-	// ModelInputFileName is the composed labeled normalizer input.
+	// ModelInputFileName is the per-call model input file name; released v5/v6
+	// history also used it for the composed aggregate input.
 	ModelInputFileName = "model-input"
 
 	// DefaultTimeout is the product hard limit for one normalization attempt.
@@ -52,7 +51,7 @@ const (
 	PublicationReserveBytes = 2048
 	// MarkerSentinel is forbidden in normalized content.
 	MarkerSentinel = "<!-- mar-review"
-	// MaxOverallMarkdownBytes bounds the model-produced overall body.
+	// MaxOverallMarkdownBytes bounds the host-rendered overall body.
 	MaxOverallMarkdownBytes = GitHubReviewBodyLimit - PublicationReserveBytes
 	// GitHubInlineCommentBodyLimit is the independent conservative byte bound
 	// for one pull-request review comment.
@@ -61,9 +60,6 @@ const (
 	MaxInlineBodyBytes = GitHubInlineCommentBodyLimit
 	// MaxInlineComments bounds the published inline comment list.
 	MaxInlineComments = 100
-	// MaxDraftFindings bounds located findings in the draft (the former 100
-	// inline plus 100 file-level capacity).
-	MaxDraftFindings = 200
 	// MaxPathBytes bounds a repository-relative inline path.
 	MaxPathBytes = 512
 	// MaxLine is the maximum accepted inline line number.
@@ -102,7 +98,7 @@ type InlineComment struct {
 	Side Side   `json:"side"`
 }
 
-// Request is the provider-neutral aggregate normalizer operation contract.
+// Request is the provider-neutral single-call normalizer operation contract.
 type Request struct {
 	Evidence   *reviewer.EvidenceReference
 	InputPath  string
@@ -124,12 +120,14 @@ func NewCodex(cfg reviewer.Config) Normalizer {
 }
 
 // InstructionFor returns the static instruction bytes for one operation.
+// Instruction versions identify prompt bytes and are independent of the
+// document versions returned by SchemaFileFor.
 func InstructionFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return extractionInstruction, "source-extraction.v4", nil
+		return extractionInstruction, "source-extraction.v5", nil
 	case OpGroup:
-		return groupingInstruction, "duplicate-selection.v3", nil
+		return groupingInstruction, "duplicate-selection.v4", nil
 	default:
 		return "", "", classified(reviewer.InvalidRequest, "request", "normalization operation is invalid")
 	}
@@ -139,9 +137,9 @@ func InstructionFor(op Operation) (string, string, error) {
 func SchemaFileFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return "source-extraction.v3.schema.json", "source-extraction.v3", nil
+		return ExtractionSchemaVersion + ".schema.json", ExtractionSchemaVersion, nil
 	case OpGroup:
-		return "duplicate-selection.v1.schema.json", "duplicate-selection.v1", nil
+		return GroupingSchemaVersion + ".schema.json", GroupingSchemaVersion, nil
 	default:
 		return "", "", classified(reviewer.InvalidRequest, "request", "normalization operation is invalid")
 	}
@@ -172,7 +170,7 @@ func readSchemaFile(dir, name string) ([]byte, error) {
 	return data, nil
 }
 
-func schemaBytesFor(schemas OperationSchemas, op Operation) ([]byte, error) {
+func schemaBytesFor(op Operation) ([]byte, error) {
 	switch op {
 	case OpExtract:
 		return []byte(extractionSchema), nil

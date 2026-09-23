@@ -31,6 +31,7 @@ type NormalizationAttempt struct {
 	ManifestSHA256 string
 	ManifestSize   int64
 	Review         *normalize.Review
+	Warnings       []manifests.FidelityWarningRecord
 	Skipped        bool
 	Err            error
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"os"
 	"strings"
 	"testing"
 
@@ -17,59 +16,22 @@ const emptyListFinding = "Handle an empty list before accessing items[0]; otherw
 const duplicateListFinding = "An empty items slice panics at items[0]. Check its length before indexing."
 const timeoutFinding = "Set a timeout on the outbound request so an unresponsive server cannot block it indefinitely."
 
-type groupingExample struct {
-	input   []byte
-	output  Grouping
-	invalid bool
+var exampleComments = map[string]string{
+	emptyListFinding:     "### Guard empty list\n\nAn empty request panics at `items[0]`; handle the empty list first.",
+	duplicateListFinding: "### Check slice length\n\nAn empty `items` slice panics at `items[0]`. Check its length before indexing.",
+	timeoutFinding:       "### Add request timeout\n\nAn unresponsive server can block the outbound request indefinitely; set a timeout.",
 }
 
-func (n *groupingExample) Normalize(ctx context.Context, req Request) error {
-	if req.Operation == OpExtract {
-		body, err := os.ReadFile(req.InputPath)
-		if err != nil {
-			return err
-		}
-		var spans []SourceSegment
-		for _, part := range strings.Split(string(body), "\n\n") {
-			spans = append(spans, SourceSegment{Text: part, Kind: "finding"})
-		}
-		return (replayNormalizer{spans: spans}).Normalize(ctx, req)
+// Each native paragraph is one finding with its own normalized comment.
+func paragraphFindings(src string) []coreEntry {
+	var out []coreEntry
+	for _, part := range strings.Split(src, "\n\n") {
+		out = append(out, coreFinding(src, part, exampleComments[part]))
 	}
-	var data struct{ Findings []SourceFinding }
-	var err error
-	n.input, err = os.ReadFile(req.InputPath)
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal(n.input, &data); err != nil {
-		return err
-	}
-	var first, duplicate, timeout string
-	for _, f := range data.Findings {
-		switch f.Text {
-		case emptyListFinding:
-			first = f.ID
-		case duplicateListFinding:
-			duplicate = f.ID
-		case timeoutFinding:
-			timeout = f.ID
-		}
-	}
-	n.output = Grouping{Event: EventComment, OverallMarkdown: "Two issues: empty-input handling and a missing request timeout.", Groups: []FindingGroup{
-		{Members: []string{first, duplicate}, Representative: duplicate, Rationale: "Both report the same empty-slice panic; the Claude comment states the condition and fix directly."},
-		{Members: []string{timeout}, Representative: timeout, Rationale: "A separate outbound-request timeout issue."},
-	}}
-	if n.invalid {
-		n.output.Groups = n.output.Groups[:1]
-	}
-	body, err := json.Marshal(n.output)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(req.OutputPath, body, 0600)
+	return out
 }
 
-func TestGroupingThreeFindingsProducesTwoOriginalComments(t *testing.T) {
+func TestGroupingThreeFindingsProducesTwoSelectedComments(t *testing.T) {
 	for _, invalid := range []bool{false, true} {
 		name := "complete"
 		if invalid {
@@ -80,15 +42,35 @@ func TestGroupingThreeFindingsProducesTwoOriginalComments(t *testing.T) {
 			prior := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			defer slog.SetDefault(prior)
-			input, err := ComposeModelInput([]ProviderSource{
+			ctx := telemetry.Local(context.Background(), "normalize", "example")
+			sources := []ProviderSource{
 				{Provider: "grok", Model: "grok-4.6", Attempt: "example-grok", Classification: "success", Body: []byte(emptyListFinding + "\n\n" + timeoutFinding)},
 				{Provider: "claude", Model: "opus", Attempt: "example-claude", Classification: "success", Body: []byte(duplicateListFinding)},
-			}, []byte(hunkDiff))
-			if err != nil {
-				t.Fatal(err)
 			}
-			n := &groupingExample{invalid: invalid}
-			result, err := RunPipeline(telemetry.Local(context.Background(), "normalize", "example"), n, PipelineWork{Model: "controlled", Reasoning: "high", ModelInput: input, Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)})
+			var output Grouping
+			n := &coreAgent{entries: paragraphFindings, group: func(findings []SourceFinding) any {
+				ids := map[string]string{}
+				for _, f := range findings {
+					ids[f.Text] = f.ID
+				}
+				output = Grouping{Groups: []FindingGroup{
+					{Members: []string{ids[emptyListFinding], ids[duplicateListFinding]}, Representative: ids[duplicateListFinding], Rationale: "Both report the same empty-slice panic; the Claude comment states the condition and fix directly."},
+					{Members: []string{ids[timeoutFinding]}, Representative: ids[timeoutFinding], Rationale: "A separate outbound-request timeout issue."},
+				}, Warnings: []FidelityWarning{}}
+				if invalid {
+					output.Groups = output.Groups[:1]
+				}
+				return output
+			}}
+			var findings []SourceFinding
+			for _, s := range sources {
+				extracted, err := RunExtraction(ctx, n, coreWork(t), s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				findings = append(findings, extracted.Findings...)
+			}
+			result, err := RunGrouping(ctx, n, coreWork(t), sources, findings)
 			seen := map[string]int{}
 			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
 				var row struct {
@@ -125,16 +107,14 @@ func TestGroupingThreeFindingsProducesTwoOriginalComments(t *testing.T) {
 					t.Fatal("incorrect count")
 				}
 				body := result.Final.Review.OverallMarkdown
-				for _, text := range []string{duplicateListFinding, timeoutFinding, "Claude · opus (primary)", "Also found by Grok · grok-4.6"} {
+				for _, text := range []string{exampleComments[duplicateListFinding], exampleComments[timeoutFinding], "Claude · opus (primary)", "Also found by Grok · grok-4.6"} {
 					if !strings.Contains(body, text) {
 						t.Fatalf("missing %s", text)
 					}
 				}
-				if strings.Contains(body, emptyListFinding) {
+				if strings.Contains(body, exampleComments[emptyListFinding]) || strings.Contains(body, emptyListFinding) {
 					t.Fatal("published both duplicate comments")
 				}
-				capture, _ := json.Marshal(map[string]any{"input": json.RawMessage(n.input), "output": n.output, "rendered": result.Final.Review})
-				t.Logf("group_boundary_example=%s", capture)
 			}
 			if !strings.Contains(logs.String(), "normalization_group_completed") || !strings.Contains(logs.String(), "group_findings") || strings.Contains(logs.String(), duplicateListFinding) {
 				t.Fatal("missing/unsafe group telemetry")

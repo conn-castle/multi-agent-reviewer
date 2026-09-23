@@ -2,7 +2,7 @@ name: Tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["**"]
 permissions:
   contents: read
 concurrency:
@@ -21,17 +21,26 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
+      - name: Lint workflows
+        run: |
+          curl --fail --location --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
       - name: Install pinned Agent Layer CLI for hermetic integration tests
         run: |
           curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v0.22.0/al-linux-amd64 --output "$RUNNER_TEMP/al"
           echo "ea16cc701e4ce62eb079e1d0520a56eb05f1d406fa6a72adda1998f79ff656e0  $RUNNER_TEMP/al" | sha256sum --check
           chmod 0555 "$RUNNER_TEMP/al"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      # Qualification packages a real release, which synthesizes with the
+      # infrastructure dependencies.
+      - name: Install infrastructure dependencies
+        run: npm ci --prefix infrastructure
       - name: Local integration and regression tests (no cloud credentials)
         run: node scripts/qualify.mjs local
       - name: Infrastructure contracts
         run: |
-          npm ci --prefix infrastructure
           npm run lint --prefix infrastructure
           npm run build --prefix infrastructure
           npm test --prefix infrastructure -- --runInBand

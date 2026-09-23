@@ -2,7 +2,6 @@ package prepare
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -84,13 +84,13 @@ func ParseRepository(value string) (owner, name string, err error) {
 	}
 	owner, name, ok := strings.Cut(value, "/")
 	if !ok || strings.Contains(name, "/") {
-		return "", "", fmt.Errorf("repository must be owner/name")
+		return "", "", failure.New("repository must be owner/name")
 	}
 	if err := validRepoSegment(owner); err != nil {
-		return "", "", fmt.Errorf("repository owner is invalid")
+		return "", "", failure.New("repository owner is invalid")
 	}
 	if err := validRepoSegment(name); err != nil {
-		return "", "", fmt.Errorf("repository name is invalid")
+		return "", "", failure.New("repository name is invalid")
 	}
 	return owner, name, nil
 }
@@ -101,14 +101,14 @@ func RequireGitHubAuth(ctx context.Context, run Runner) error {
 		run = hostRunner
 	}
 	if _, err := exec.LookPath("gh"); err != nil {
-		return fmt.Errorf("gh is not installed")
+		return failure.New("gh is not installed")
 	}
 	_, err := run(ctx, "gh", []string{"auth", "status"}, RunOpts{Env: githubcli.Env()})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("GitHub authentication is required")
+		return failure.New("GitHub authentication is required")
 	}
 	return nil
 }
@@ -153,21 +153,21 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	req.Owner = resolved.Owner
 	req.Name = resolved.Name
 	if req.RepositoryID != 0 && req.RepositoryID != resolved.RepositoryID {
-		return Result{}, fmt.Errorf("preparation repository differs from admission")
+		return Result{}, failure.New("preparation repository differs from admission")
 	}
 	if err := validateResolvedSettings(req, resolved); err != nil {
 		return Result{}, err
 	}
 	if a := req.Admission; a != nil {
 		if !validCommit(a.Head) || !validCommit(a.Base) {
-			return Result{}, fmt.Errorf("admitted commits are invalid")
+			return Result{}, failure.New("admitted commits are invalid")
 		}
 		resolved.HeadCommit, resolved.BaseCommit = a.Head, a.Base
 	}
 
 	checkout := filepath.Join(req.WorkDir, "checkout")
 	if err := os.MkdirAll(checkout, 0o755); err != nil {
-		return Result{}, fmt.Errorf("checkout directory could not be created")
+		return Result{}, failure.New("checkout directory could not be created")
 	}
 	if err := materializeCheckout(ctx, deps, req, &resolved, checkout); err != nil {
 		return Result{}, err
@@ -193,7 +193,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	manifestPath := filepath.Join(req.WorkDir, "run-manifest.json")
 	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
-		return Result{}, fmt.Errorf("run manifest could not be written")
+		return Result{}, failure.New("run manifest could not be written")
 	}
 	size, sum := artifacts.HashBytes(raw)
 	return Result{
@@ -215,34 +215,34 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 
 func validateRequest(req Request) error {
 	if !artifacts.ValidID(req.RunID) {
-		return fmt.Errorf("run id is invalid")
+		return failure.New("run id is invalid")
 	}
 	if err := validRepoSegment(req.Owner); err != nil {
-		return fmt.Errorf("repository owner is invalid")
+		return failure.New("repository owner is invalid")
 	}
 	if err := validRepoSegment(req.Name); err != nil {
-		return fmt.Errorf("repository name is invalid")
+		return failure.New("repository name is invalid")
 	}
 	if req.PullNumber < 1 {
-		return fmt.Errorf("pull request number is invalid")
+		return failure.New("pull request number is invalid")
 	}
 	if len(req.ReviewerIDs) == 0 {
-		return fmt.Errorf("reviewer selection is required")
+		return failure.New("reviewer selection is required")
 	}
 	if req.WorkDir == "" || !filepath.IsAbs(req.WorkDir) {
-		return fmt.Errorf("preparation directory must be an absolute path")
+		return failure.New("preparation directory must be an absolute path")
 	}
 	return nil
 }
 
 func validRepoSegment(value string) error {
 	if value == "" || len(value) > 100 {
-		return fmt.Errorf("invalid")
+		return failure.New("invalid")
 	}
 	for i, r := range value {
 		ok := r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.'
 		if !ok || (i == 0 && r == '-') || (i == 0 && r == '.' && value != ".github") {
-			return fmt.Errorf("invalid")
+			return failure.New("invalid")
 		}
 	}
 	return nil

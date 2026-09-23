@@ -104,7 +104,7 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
 	capture := spec.capture
 	if capture == nil {
-		capture = startEvidence(spec.Evidence)
+		capture = startEvidence(ctx, spec.Evidence)
 	}
 	defer func() {
 		if spec.capture != nil {
@@ -218,7 +218,10 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	}
 	if stalled {
 		result.stalled = true
-		return result, classified(Antigravity, "print", NativeFailed, "native renderer stalled: no stdout progress with sustained CPU use; diagnostic stacks requested and process stopped")
+		// The stall error carries the stopped process's exit code or signal.
+		failure := processResultError(Antigravity, "print", NativeFailed, "native renderer stalled: no stdout progress with sustained CPU use; diagnostic stacks requested and process stopped", result).(*Error)
+		failure.Reason = "renderer_stall"
+		return result, failure
 	}
 	if stdout.overflow || stderr.overflow {
 		return result, classified("", "process", InvalidOutput, "native transport output exceeded the parsing limit; consult execution evidence")
@@ -231,7 +234,7 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
-		return result, classified("", "process", NativeFailed, "native process exited nonzero")
+		return result, classifiedReason("", "process", NativeFailed, "native process exited nonzero", "native_exit_nonzero")
 	}
 	result.zero()
 	return ProcessResult{}, classified("", "process", NativeFailed, "native process wait failed")

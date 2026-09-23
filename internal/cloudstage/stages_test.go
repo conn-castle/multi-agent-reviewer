@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -30,12 +29,17 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: func(ctx context.Context, owner, repo string, publication bool) (string, error) {
 		called = true
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 30*time.Minute || owner != "acme" || repo != "widget" || publication {
+		// The stage deadline must fire before the 900 s Step Functions task
+		// timeout, so the stage, not orchestration, names the cause. The task
+		// clock also covers Fargate provisioning and image pull, so the
+		// deadline must leave at least 2 minutes of the task timeout for
+		// startup and the post-deadline evidence writes.
+		if !ok || time.Until(deadline) > 900*time.Second-2*time.Minute || owner != "acme" || repo != "widget" || publication {
 			t.Fatal("preparation did not bound a read-only repository token request")
 		}
 		return "", want
 	}})
-	if !called || !errors.Is(err, want) || out.Status != "prepare_failed" || out.Stage != "prepare" {
+	if !called || !errors.Is(err, want) || out.Status != "prepare_failed" || out.Stage != "prepare" || out.Phase != "acquire_github_credentials" || out.Message != "stage failed" {
 		t.Fatalf("outcome=%+v err=%v called=%v", out, err, called)
 	}
 	found := false
@@ -91,6 +95,9 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			if (tc.failedStorage || tc.badMetadata) && !out.DiagnosticsIncomplete {
 				t.Fatalf("lost diagnostics failure: %+v", out)
 			}
+			if tc.badMetadata && out.Message != "task timing metadata endpoint is invalid" {
+				t.Fatalf("timing initialization failure is not specific: %+v", out)
+			}
 			found := false
 			for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
 				var record struct {
@@ -102,6 +109,21 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			}
 			if !found || strings.Contains(logs.String(), "PRIVATE_") {
 				t.Fatalf("missing/unsafe phase evidence: %s", logs.String())
+			}
+			if tc.badMetadata {
+				// The operator record names the timing failure, not only the outcome.
+				var failure map[string]any
+				for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+					var record map[string]any
+					if json.Unmarshal(line, &record) == nil && record["msg"] == "stage_failure" {
+						failure = record
+					}
+				}
+				for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "stage": "prepare", "status": "prepare_failed", "phase": "initialize_durable_timing", "message": "task timing metadata endpoint is invalid", "diagnostics_incomplete": true} {
+					if failure[key] != want {
+						t.Fatalf("stage_failure %s=%v want %v in %v", key, failure[key], want, failure)
+					}
+				}
 			}
 		})
 	}
@@ -144,30 +166,31 @@ func (s *failStore) PutImmutable(context.Context, string, string, io.Reader, int
 }
 
 func TestWriteReportingHeadLogsSafeServiceDiagnosis(t *testing.T) {
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	want := &smithy.GenericAPIError{Code: "AccessDenied", Message: "SENSITIVE_RAW_SDK_MESSAGE"}
+	records := captureStageLogs(t)
+	want := stageServiceError{code: "AccessDenied", status: 403}
 	err := writeReportingHead(context.Background(), &failStore{err: want}, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
-	got := logs.String()
 	if !errors.Is(err, want) {
 		t.Fatalf("err=%v", err)
 	}
-	if !strings.Contains(got, "ERROR review_status_head_write_failed") || !strings.Contains(got, "abcdefghijklmnop") || !strings.Contains(got, "AccessDenied") || strings.Contains(got, want.Message) {
-		t.Fatalf("log=%q", got)
+	record := onlyRecord(t, records(), "review_status_head_write_failed")
+	for key, value := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "key": "runs/abcdefghijklmnop/head.json", "error_code": "AccessDenied", "http_status": float64(403), "service_request_id": "request-456", "transport": "service"} {
+		if record[key] != value {
+			t.Fatalf("%s=%v want %v in %v", key, record[key], value, record)
+		}
+	}
+	if strings.Contains(fmt.Sprint(records()), "redacted") {
+		t.Fatalf("logged raw SDK text: %v", records())
 	}
 }
 
 func TestWriteReportingHeadSuccessIsSilent(t *testing.T) {
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	records := captureStageLogs(t)
 	store := &memStore{objects: map[string][]byte{}}
 	if err := writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40)); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(logs.String(), "ERROR") {
-		t.Fatalf("log=%q", logs.String())
+	if got := records(); len(got) != 0 {
+		t.Fatalf("logs=%v", got)
 	}
 	body, ok := store.objects["runs/abcdefghijklmnop/head.json"]
 	if !ok || !bytes.Contains(body, []byte(`"head_commit"`)) {
@@ -176,17 +199,15 @@ func TestWriteReportingHeadSuccessIsSilent(t *testing.T) {
 }
 
 func TestWriteReportingHeadTreatsIdenticalObjectAsSuccess(t *testing.T) {
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	records := captureStageLogs(t)
 	head := strings.Repeat("a", 40)
 	body := []byte(fmt.Sprintf(`{"head_commit":%q}`, head))
 	store := &existingObjectStore{memStore: memStore{objects: map[string][]byte{"runs/abcdefghijklmnop/head.json": body}}}
 	if err := writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", head); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(logs.String(), "ERROR") {
-		t.Fatalf("log=%q", logs.String())
+	if got := records(); len(got) != 0 {
+		t.Fatalf("logs=%v", got)
 	}
 }
 
@@ -241,6 +262,7 @@ func TestCreatePrepareWorkDirRejectsExistingDirectory(t *testing.T) {
 }
 
 func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
+	useTaskWorkRoot(t)
 	store := &memStore{objects: map[string][]byte{}}
 	manifest := stage.NewProviderManifest("abcdefghijklmnop", "codex", "codexattempt0001", "gpt-5.6-luna", "low", stringsRepeat("a", 64), 1, time.Now().UTC())
 	manifest.Outcome = "failed"
@@ -253,9 +275,14 @@ func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
 	}
 	put(store, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", body)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
-	out, err := Normalize(context.Background(), raw, Host{Store: store})
+	records := captureStageLogs(t)
+	out, err := Normalize(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	if err != nil || out.Status != StatusNoop {
 		t.Fatalf("outcome=%+v err=%v objects=%d", out, err, len(store.objects))
+	}
+	// Every native review failing is a normal skip, not an operator error.
+	if record := onlyRecord(t, records(), "normalization_completion"); record["level"] != "INFO" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
+		t.Fatalf("normalization_completion=%v", record)
 	}
 	for key := range store.objects {
 		if !strings.Contains(key, "/timing/") && !strings.Contains(key, "/providers/") {
@@ -265,13 +292,14 @@ func TestNormalizeAllFailedSkipsNativeWork(t *testing.T) {
 }
 
 func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
+	useTaskWorkRoot(t)
 	var logs bytes.Buffer
 	prior := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	defer slog.SetDefault(prior)
 	store := &memStore{objects: map[string][]byte{}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
-	out, err := Normalize(context.Background(), raw, Host{Store: store})
+	out, err := Normalize(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
@@ -283,6 +311,10 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 	if !strings.Contains(logs.String(), `"run_id":"abcdefghijklmnop"`) || !strings.Contains(logs.String(), `"outcome":"failed"`) {
 		t.Fatal("missing failure correlation")
 	}
+	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "normalization_completion")
+	if record["level"] != "ERROR" || record["committed"] != false || record["normalization_attempt_id"] != "aggregatenorm000" || record["classification"] == "" {
+		t.Fatalf("uncommitted normalization_completion=%v", record)
+	}
 	for key := range store.objects {
 		if !strings.Contains(key, "/timing/") {
 			t.Fatalf("missing input produced a result: %s", key)
@@ -291,14 +323,15 @@ func TestNormalizeMissingCompletionFailsWithoutWriting(t *testing.T) {
 }
 
 func TestNormalizePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testing.T) {
+	useTaskWorkRoot(t)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	for _, tc := range []struct {
 		name  string
 		store artifacts.Store
 		want  string
 	}{
-		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure("S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "NoSuchKey", status: 404})}, want: "code=NoSuchKey http_status=404 request_id=request-456"},
-		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure("S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
+		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "NoSuchKey", status: 404})}, want: "code=NoSuchKey http_status=404 request_id=request-456"},
+		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
 		{name: "corrupt", store: func() artifacts.Store {
 			s := &memStore{objects: map[string][]byte{}}
 			put(s, "runs/abcdefghijklmnop/providers/codex/review/codexattempt0001/manifest.json", []byte("not-json"))
@@ -306,7 +339,7 @@ func TestNormalizePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testing
 		}(), want: "provider completion manifest is corrupt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := Normalize(context.Background(), raw, Host{Store: tc.store})
+			out, err := Normalize(context.Background(), raw, Host{Store: tc.store, Schemas: repoSchemas})
 			if err == nil || out.Status != "normalize_failed" || !strings.Contains(out.Message, tc.want) {
 				t.Fatalf("outcome=%+v err=%v want=%q", out, err, tc.want)
 			}
@@ -318,5 +351,49 @@ func TestHandoffFailureIsLaunchFailure(t *testing.T) {
 	err := HandOffReadableTree(t.TempDir() + "/missing")
 	if reviewer.Classify(err) != reviewer.LaunchFailed {
 		t.Fatalf("handoff failure misclassified: %v", err)
+	}
+}
+
+func TestWriteReportingHeadDistinguishesConflictFromUnreadableHead(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	key := "runs/abcdefghijklmnop/head.json"
+	for _, tc := range []struct {
+		name, reason, detail string
+		objects              map[string][]byte
+	}{
+		{name: "different head", reason: "head_conflict", detail: "reporting head already records a different commit", objects: map[string][]byte{key: []byte(fmt.Sprintf(`{"head_commit":%q}`, strings.Repeat("c", 40)))}},
+		{name: "unreadable head", reason: "existing_head_unreadable", detail: "existing reporting head could not be read", objects: map[string][]byte{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			store := &existingObjectStore{memStore: memStore{objects: tc.objects}}
+			err := writeReportingHead(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", head)
+			if err == nil || reviewer.FailureMessage(err) != tc.detail {
+				t.Fatalf("err=%v", err)
+			}
+			record := onlyRecord(t, records(), "review_status_head_write_failed")
+			if record["level"] != "ERROR" || record["reason"] != tc.reason || record["detail"] != tc.detail || record["run_id"] != "abcdefghijklmnop" {
+				t.Fatalf("record=%v", record)
+			}
+			for _, r := range records() {
+				if r["msg"] == "service_failure" {
+					t.Fatalf("a non-service failure was logged as service_failure: %v", r)
+				}
+			}
+		})
+	}
+}
+
+// A store failure already logged as service_failure is not logged again.
+func TestWriteReportingHeadLogsStoreFailureOnce(t *testing.T) {
+	records := captureStageLogs(t)
+	stored := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/head.json", stageServiceError{code: "SlowDown", status: 503})
+	err := writeReportingHead(context.Background(), &failStore{err: stored}, "mar-dev-bucket", "abcdefghijklmnop", strings.Repeat("a", 40))
+	if d, ok := artifacts.ServiceDetails(err); !ok || d.Operation != "PutObject" || d.Code != "SlowDown" {
+		t.Fatalf("err=%v details=%+v", err, d)
+	}
+	onlyRecord(t, records(), "service_failure")
+	if record := onlyRecord(t, records(), "review_status_head_write_failed"); record["reason"] != "write_failed" || record["error_code"] != "SlowDown" || record["http_status"] != float64(503) {
+		t.Fatalf("record=%v", record)
 	}
 }

@@ -18,16 +18,14 @@ var groupingInstructionFile string
 var correctionInstructionFile string
 
 //go:embed instructions/correct-tool.md
-var toolCorrectionInstruction string
+var toolCorrectionInstructionFile string
 
 //go:embed instructions/findings-help.txt
 var findingToolHelp string
 
-// A file-ending newline is editorial, not an added prompt byte. Preserve the
-// existing instruction versions and exact prompt bytes during this relocation.
+// A file-ending newline is editorial, not an added prompt byte. Help is
+// printed verbatim by the CLI, so it keeps its bytes.
 var extractionInstruction = strings.TrimSuffix(extractionInstructionFile, "\n")
 var groupingInstruction = strings.TrimSuffix(groupingInstructionFile, "\n")
 var correctionInstruction = strings.TrimSuffix(correctionInstructionFile, "\n")
-
-// Instruction documents the extraction and grouping contract.
-var Instruction = extractionInstruction + "\n\n" + groupingInstruction
+var toolCorrectionInstruction = strings.TrimSuffix(toolCorrectionInstructionFile, "\n")

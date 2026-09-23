@@ -60,6 +60,72 @@ func TestDispatchMalformedLaunchRecoversNewInvocation(t *testing.T) {
 	}
 }
 
+// Agent Layer owns the continuation. MAR must continue the handle start
+// returned and accept a correction only when Agent Layer's own record shows it
+// resumed the preceding invocation in the same vendor session.
+func TestDispatchContinuationMustResumeRecordedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		attempt int
+		change  func(map[string]any)
+	}{
+		{"start not fresh", 1, func(r map[string]any) { r["mode"] = "resume" }},
+		{"other handle", 2, func(r map[string]any) { r["name"] = "other-conversation" }},
+		{"fresh restart", 2, func(r map[string]any) { r["mode"] = "fresh"; delete(r, "previous_run_id") }},
+		{"skipped invocation", 2, func(r map[string]any) { r["previous_run_id"] = "11111111-1111-4111-8111-999999999999" }},
+		{"other vendor session", 2, func(r map[string]any) { r["provider_session_id"] = "vendor-session-other" }},
+		{"missing vendor session", 2, func(r map[string]any) { delete(r, "provider_session_id") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &correctingRunner{t: t, respond: func(attempt int, _ reviewer.ProcessSpec, handle string) (string, string) {
+				if attempt == 1 {
+					return invalidSelection, handle
+				}
+				return validSelection, handle
+			}, record: func(attempt int, record map[string]any) {
+				if attempt == tc.attempt {
+					tc.change(record)
+				}
+			}}
+			cfg, req := correctionFixture(t, r)
+			err := NewCodex(cfg).Normalize(context.Background(), req)
+			if reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), "Agent Layer") {
+				t.Fatalf("session mismatch accepted or misclassified: %v", err)
+			}
+			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+				t.Fatal("unverified session published output")
+			}
+			if turns := readTurns(t, req.OutputPath); len(turns) != tc.attempt || turns[tc.attempt-1].Classification != string(reviewer.InvalidOutput) {
+				t.Fatalf("mismatch was sent to the model for correction: %+v", turns)
+			}
+		})
+	}
+	t.Run("matching record", func(t *testing.T) {
+		r := &correctingRunner{t: t, respond: func(attempt int, _ reviewer.ProcessSpec, handle string) (string, string) {
+			if attempt == 1 {
+				return invalidSelection, handle
+			}
+			return validSelection, handle
+		}}
+		cfg, req := correctionFixture(t, r)
+		if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		var specs []reviewer.ProcessSpec
+		for _, s := range r.calls {
+			specs = s
+		}
+		turns := readTurns(t, req.OutputPath)
+		handle := turns[0].SessionID
+		if len(specs) != 2 || specs[1].Args[1] != "continue" || specs[1].Args[2] != handle || handle == turns[0].InvocationID || handle == turns[0].ProviderSessionID {
+			t.Fatalf("continuation did not use the Agent Layer handle: %v %+v", specs[1].Args, turns)
+		}
+		if turns[1].SessionID != handle || turns[1].ProviderSessionID != turns[0].ProviderSessionID || turns[0].ProviderSessionID != "vendor-session-for-"+handle {
+			t.Fatalf("turn identities not retained: %+v", turns)
+		}
+	})
+}
+
 func TestDispatchTransportFailureDoesNotAskModelToCorrect(t *testing.T) {
 	for _, failure := range []string{"missing", "path"} {
 		t.Run(failure, func(t *testing.T) {
@@ -171,7 +237,7 @@ func TestDispatchCloseWaitsForCompletedWorkerDrain(t *testing.T) {
 		body, _ := json.Marshal(dispatchObservation{Handle: "test-handle", Invocation: id, State: "completed", Stopped: waited})
 		return reviewer.ProcessResult{Stdout: body}, nil
 	})
-	sequence := (reviewer.Config{Runner: runner}).NewProcessSequence()
+	sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
 	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: t.TempDir()}, sequence: sequence, handle: "test-handle", invocation: id}
 	if err := d.close(); err != nil || !waited || !d.stopped {
 		t.Fatalf("drain not confirmed: %v", err)
@@ -220,7 +286,7 @@ func TestDispatchCloseHandlesCompletionRaces(t *testing.T) {
 				body, _ := json.Marshal(dispatchObservation{Handle: "test-native-normalize", Invocation: id, State: "completed", Stopped: !race || len(calls) > 1})
 				return reviewer.ProcessResult{Stdout: body}, nil
 			})
-			sequence := (reviewer.Config{Runner: runner}).NewProcessSequence()
+			sequence := (reviewer.Config{Runner: runner}).NewProcessSequence(context.Background())
 			d := dispatchConversation{spec: reviewer.ProcessSpec{Path: "/bin/true", Dir: t.TempDir()}, sequence: sequence, handle: "test-native-normalize", invocation: id}
 			if err := d.close(); err != nil || !d.stopped {
 				t.Fatalf("finished worker not recognized: %v", err)
@@ -244,13 +310,13 @@ func TestDispatchMissingStreamsDependOnLaunchEvidence(t *testing.T) {
 		t.Run(fmt.Sprintf("launched-%t", launched), func(t *testing.T) {
 			dir := t.TempDir()
 			ref := &reviewer.EvidenceReference{}
-			sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence()
+			sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence(context.Background())
 			d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, sequence: sequence, invocation: "11111111-1111-4111-8111-111111111111"}
 			run := filepath.Join(dir, d.runRelative())
 			if err := os.MkdirAll(run, 0700); err != nil {
 				t.Fatal(err)
 			}
-			record, _ := json.Marshal(map[string]any{"id": d.invocation, "state": "failed", "provider_launch_intent": launched})
+			record, _ := json.Marshal(map[string]any{"id": d.invocation, "mode": "fresh", "state": "failed", "provider_launch_intent": launched})
 			writeFile(t, run, "dispatch.json", string(record))
 			stop := sequence.FollowOptionalFiles([]string{filepath.Join(run, "provider.stdout"), filepath.Join(run, "provider.stderr"), filepath.Join(run, "provider.events")})
 			stop()
@@ -407,7 +473,7 @@ func TestDispatchFullAnswerAndPathConfinement(t *testing.T) {
 func TestDispatchCorruptRecordStillRetainsAvailableEvidence(t *testing.T) {
 	dir := t.TempDir()
 	ref := &reviewer.EvidenceReference{}
-	sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence()
+	sequence := (reviewer.Config{Evidence: &reviewer.EvidenceConfig{Directory: filepath.Join(dir, "evidence"), Result: ref}}).NewProcessSequence(context.Background())
 	d := dispatchConversation{spec: reviewer.ProcessSpec{Dir: dir}, sequence: sequence, invocation: "11111111-1111-4111-8111-111111111111"}
 	run := filepath.Join(dir, d.runRelative())
 	if err := os.MkdirAll(run, 0700); err != nil {

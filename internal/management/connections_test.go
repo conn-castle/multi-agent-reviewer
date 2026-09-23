@@ -41,7 +41,10 @@ type connectionCloud struct {
 	states                             map[string]sfntypes.ExecutionStatus
 	values                             map[string]string
 	failStart, failStatus, failCleanup bool
-	stoppedAt                          *time.Time
+	// startExists answers StartExecution as if an earlier submit had
+	// already started the execution.
+	startExists bool
+	stoppedAt   *time.Time
 }
 
 func (c *connectionCloud) StartExecution(_ context.Context, in *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
@@ -50,6 +53,9 @@ func (c *connectionCloud) StartExecution(_ context.Context, in *sfn.StartExecuti
 	c.starts = append(c.starts, in)
 	if c.failStart {
 		return nil, errors.New("start response lost")
+	}
+	if c.startExists {
+		return nil, &sfntypes.ExecutionAlreadyExists{}
 	}
 	arn := strings.Replace(*in.StateMachineArn, ":stateMachine:", ":execution:", 1) + ":" + *in.Name
 	if _, ok := c.states[arn]; !ok {

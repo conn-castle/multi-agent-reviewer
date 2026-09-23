@@ -3,7 +3,8 @@ package prepare
 import (
 	"context"
 	"errors"
-	"fmt"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 type ReviewRange struct {
@@ -33,13 +34,13 @@ func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir st
 		r.Reason = "same head already reviewed"
 	default:
 		if !validCommit(c.Head) {
-			return nil, fmt.Errorf("stored checkpoint commit is invalid")
+			return nil, failure.New("stored checkpoint commit is invalid")
 		}
 		_, err := d.Run(ctx, "git", []string{"rev-parse", "--verify", "--quiet", c.Head + "^{commit}"}, RunOpts{Dir: dir, Env: gitEnv()})
 		if err != nil {
 			var ce *CommandError
 			if !errors.As(err, &ce) || ce.ExitCode != 1 {
-				return nil, fmt.Errorf("inspect prior review checkpoint: %w", err)
+				return nil, failure.Wrap("prior review checkpoint could not be inspected", err)
 			}
 			r.Reason = "prior reviewed commit is absent from current history"
 		} else {
@@ -49,7 +50,7 @@ func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir st
 			} else {
 				var ce *CommandError
 				if !errors.As(err, &ce) || ce.ExitCode != 1 {
-					return nil, fmt.Errorf("verify review checkpoint ancestry: %w", err)
+					return nil, failure.Wrap("review checkpoint ancestry could not be verified", err)
 				}
 				r.Reason = "prior reviewed commit is not an ancestor of this head"
 			}
@@ -61,30 +62,30 @@ func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir st
 func validateReviewRange(m Manifest) error {
 	if m.Admission == nil {
 		if m.ReviewRange != nil {
-			return fmt.Errorf("review range requires admission")
+			return failure.New("review range requires admission")
 		}
 		return nil
 	}
 	a := m.Admission
 	if a.Rejection != "" || a.RunID != m.RunID || a.Ordinal < 1 || a.Head != m.HeadCommit || a.Base != m.BaseCommit || a.Followups < 0 {
-		return fmt.Errorf("run admission does not match manifest")
+		return failure.New("run admission does not match manifest")
 	}
 	r := m.ReviewRange
 	if r == nil || !validCommit(r.BaseCommit) || r.Reason == "" {
-		return fmt.Errorf("invalid review range")
+		return failure.New("invalid review range")
 	}
 	switch r.Scope {
 	case "full":
 		if r.BaseCommit != m.BaseCommit {
-			return fmt.Errorf("full review base differs from PR base")
+			return failure.New("full review base differs from PR base")
 		}
 	case "incremental":
 		c := a.Checkpoint
 		if c == nil || c.Head != r.BaseCommit || c.Head == m.HeadCommit || c.Base != m.BaseCommit {
-			return fmt.Errorf("incremental review does not match checkpoint")
+			return failure.New("incremental review does not match checkpoint")
 		}
 	default:
-		return fmt.Errorf("invalid review scope")
+		return failure.New("invalid review scope")
 	}
 	return nil
 }

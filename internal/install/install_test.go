@@ -3,12 +3,16 @@ package install
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -26,8 +31,21 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
+// releaseParameters are the application-template parameter names declared in
+// infrastructure/lib/release.ts (imageParameter for each image target).
+var releaseParameters = []string{"ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest", "AntigravityDigest", "GrokDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"}
+
+func applicationTemplate(parameters []string) json.RawMessage {
+	declared := map[string]any{}
+	for _, name := range parameters {
+		declared[name] = map[string]string{"Type": "String"}
+	}
+	raw, _ := json.Marshal(map[string]any{"Parameters": declared, "Resources": map[string]any{"Task": map[string]string{"Type": "AWS::ECS::TaskDefinition"}}})
+	return raw
+}
+
 func testBundle() Bundle {
-	b := Bundle{Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: json.RawMessage(`{"Resources":{"Task":{"Type":"AWS::ECS::TaskDefinition"}}}`)}
+	b := Bundle{Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(releaseParameters)}
 	for _, target := range Targets {
 		b.Images[target] = "ghcr.io/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
 	}
@@ -42,14 +60,18 @@ func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 		"other registry": func(b *Bundle) { b.Images["grok"] = "evil.example/grok@sha256:" + strings.Repeat("a", 64) },
 		"empty template": func(b *Bundle) { b.ApplicationTemplate = json.RawMessage(`{}`) },
 		"unversioned":    func(b *Bundle) { b.Version = "latest" },
+		"undeclared digest parameter": func(b *Bundle) {
+			b.ApplicationTemplate = applicationTemplate(slices.DeleteFunc(slices.Clone(releaseParameters), func(name string) bool { return name == "ReviewStatusDigest" }))
+		},
 	}
 	for label, change := range cases {
 		t.Run(label, func(t *testing.T) {
 			b := testBundle()
 			change(&b)
 			raw, _ := json.Marshal(b)
-			if _, err := DecodeBundle(raw); err == nil {
-				t.Fatal("invalid release accepted")
+			var typed *Error
+			if _, err := DecodeBundle(raw); !errors.As(err, &typed) || typed.Reason != "release_invalid" {
+				t.Fatalf("invalid release accepted or unclassified: %v", err)
 			}
 		})
 	}
@@ -197,7 +219,7 @@ func TestPrivateCredentialsArePairedAndErrorsDoNotLeak(t *testing.T) {
 	if _, err := releaseAuth("", ""); err != nil {
 		t.Fatal("anonymous public distribution must remain possible")
 	}
-	err := registryError("copy", errors.New("https://registry/blob?token=super-secret"))
+	err := registryError("image_copy_failed", "destination", "copy_image", "copy", errors.New("https://registry/blob?token=super-secret"))
 	if strings.Contains(err.Error(), "super-secret") {
 		t.Fatal("leaked signed URL")
 	}
@@ -272,5 +294,370 @@ func TestApplicationOutputsRequireManagementURL(t *testing.T) {
 	}
 	if err := requiredApplicationOutputs(map[string]string{"FixtureStateMachineArn": "arn", "ManagementUrl": "https://workspace.example"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInstallSubmitsExactlyTheReleaseTemplateParameters(t *testing.T) {
+	b := testBundle()
+	storage, err := applicationStorageParameters(nil, map[string]string{"Bucket": "bucket", "RepositoryName": "images"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitted := map[string]string{}
+	for _, p := range append(storage, imageParameters(b)...) {
+		submitted[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
+	}
+	for _, name := range releaseParameters {
+		if _, ok := submitted[name]; !ok && name != "GitHubAppId" && name != "GitHubInstallationId" {
+			t.Errorf("install does not submit release parameter %s", name)
+		}
+	}
+	if len(submitted) != len(releaseParameters)-2 {
+		t.Fatalf("install submits parameters the release template does not declare: %v", submitted)
+	}
+	if submitted["ReviewStatusDigest"] != "sha256:"+strings.Repeat("a", 64) {
+		t.Fatalf("digest parameter value: %q", submitted["ReviewStatusDigest"])
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(applicationParameterKeys())), slices.Sorted(slices.Values(releaseParameters))) {
+		t.Fatalf("release validation keys differ from the template contract: %v", applicationParameterKeys())
+	}
+}
+
+// fakeAWS serves the STS, Lambda, CloudFormation, ECR and S3 calls Install
+// makes, recording every call by action. The application stack is created
+// complete with its required outputs; putStatus makes the template upload fail.
+type fakeAWS struct {
+	t              *testing.T
+	calls          map[string]int
+	assetOutputs   map[string]string
+	ecrToken       string
+	createdRelease string
+	putStatus      int
+	// Recorded template upload and application stack submission.
+	putPath, putOwner         string
+	applicationRelease        string
+	applicationTemplateURL    string
+	applicationParameters     map[string]string
+	applicationParameterOrder []string
+}
+
+func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "account-settings") {
+		f.calls["GetAccountSettings"]++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"AccountLimit":{"ConcurrentExecutions":1000,"UnreservedConcurrentExecutions":900}}`)
+		return
+	}
+	if r.Method == http.MethodPut {
+		f.calls["PutObject"]++
+		_, _ = io.Copy(io.Discard, r.Body)
+		f.putPath, f.putOwner = r.URL.Path, r.Header.Get("X-Amz-Expected-Bucket-Owner")
+		if f.putStatus != 0 {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(f.putStatus)
+			fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>raw s3 service text</Message><RequestId>S3REQ1</RequestId></Error>`)
+			return
+		}
+		w.Header().Set("ETag", `"etag"`)
+		return
+	}
+	if target := r.Header.Get("X-Amz-Target"); target != "" {
+		f.calls[target[strings.LastIndex(target, ".")+1:]]++
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		fmt.Fprintf(w, `{"authorizationData":[{"authorizationToken":%q,"proxyEndpoint":"https://registry.invalid"}]}`, f.ecrToken)
+		return
+	}
+	_ = r.ParseForm()
+	action := r.Form.Get("Action")
+	f.calls[action]++
+	w.Header().Set("Content-Type", "text/xml")
+	const ns = ` xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"`
+	release := func() string {
+		for i := 1; r.Form.Get(fmt.Sprintf("Tags.member.%d.Key", i)) != ""; i++ {
+			if r.Form.Get(fmt.Sprintf("Tags.member.%d.Key", i)) == "mar:release-id" {
+				return r.Form.Get(fmt.Sprintf("Tags.member.%d.Value", i))
+			}
+		}
+		return ""
+	}
+	notFound := func() {
+		w.WriteHeader(400)
+		fmt.Fprint(w, `<ErrorResponse><Error><Type>Sender</Type><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
+	}
+	describe := func(name, release string, outputs map[string]string) {
+		var rendered strings.Builder
+		for key, value := range outputs {
+			fmt.Fprintf(&rendered, `<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>`, key, value)
+		}
+		fmt.Fprintf(w, `<DescribeStacksResponse%s><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/1</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>%s</Value></member></Tags><Outputs>%s</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, ns, name, name, release, rendered.String())
+	}
+	switch action {
+	case "GetCallerIdentity":
+		fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
+	case "CreateStack":
+		name := r.Form.Get("StackName")
+		switch name {
+		case "MarAssets":
+			f.createdRelease = release()
+		case "MultiAgentReviewer":
+			f.applicationRelease, f.applicationTemplateURL = release(), r.Form.Get("TemplateURL")
+			f.applicationParameters = map[string]string{}
+			for i := 1; r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i)) != ""; i++ {
+				key := r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))
+				f.applicationParameters[key] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
+				f.applicationParameterOrder = append(f.applicationParameterOrder, key)
+			}
+		default:
+			f.t.Errorf("unexpected stack creation %s", name)
+		}
+		fmt.Fprintf(w, `<CreateStackResponse%s><CreateStackResult><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/1</StackId></CreateStackResult></CreateStackResponse>`, ns, name)
+	case "DescribeStacks":
+		name := r.Form.Get("StackName")
+		switch {
+		case f.createdRelease != "" && (name == "MarAssets" || strings.Contains(name, "stack/MarAssets/")):
+			describe("MarAssets", f.createdRelease, f.assetOutputs)
+		case f.applicationRelease != "" && (name == "MultiAgentReviewer" || strings.Contains(name, "stack/MultiAgentReviewer/")):
+			describe("MultiAgentReviewer", f.applicationRelease, map[string]string{"FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:Fixture", "ManagementUrl": "https://workspace.example"})
+		default:
+			notFound()
+		}
+	default:
+		f.t.Errorf("unexpected AWS mutation %q", action)
+		w.WriteHeader(400)
+	}
+}
+
+// useAWS points the AWS SDK at cloud with static test credentials.
+func useAWS(t *testing.T, cloud http.Handler) {
+	t.Helper()
+	server := httptest.NewServer(cloud)
+	t.Cleanup(server.Close)
+	for key, value := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_SESSION_TOKEN": "",
+		"AWS_PROFILE": "", "AWS_CONFIG_FILE": t.TempDir() + "/missing", "AWS_SHARED_CREDENTIALS_FILE": t.TempDir() + "/missing",
+		"AWS_ENDPOINT_URL_STS": server.URL, "AWS_ENDPOINT_URL_CLOUDFORMATION": server.URL, "AWS_ENDPOINT_URL_LAMBDA": server.URL,
+		"AWS_ENDPOINT_URL_ECR": server.URL, "AWS_ENDPOINT_URL_S3": server.URL,
+	} {
+		t.Setenv(key, value)
+	}
+}
+
+// ecrHost is the fixed destination registry host Install derives for the
+// test account and region.
+const ecrHost = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
+
+// routeDestination sends Install's destination ECR registry calls to a local
+// registry serving handler, for the rest of the test.
+func routeDestination(t *testing.T, handler http.Handler) {
+	t.Helper()
+	dst := httptest.NewServer(handler)
+	t.Cleanup(dst.Close)
+	host := strings.TrimPrefix(dst.URL, "http://")
+	previous := registryTransport
+	registryTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == ecrHost {
+			r = r.Clone(r.Context())
+			r.URL.Scheme, r.URL.Host, r.Host = "http", host, host
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	t.Cleanup(func() { registryTransport = previous })
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// localRelease returns a bundle whose eight images are one linux/amd64 image
+// in a local registry, so Install can pass its image preflight offline.
+func localRelease(t *testing.T) Bundle {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir()) // No Docker or credential-helper executables.
+	src := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(src.Close)
+	base, err := random.Image(256, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := base.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Architecture, cfg.OS = "amd64", "linux"
+	image, err := mutate.ConfigFile(base, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, _ := name.NewTag(strings.TrimPrefix(src.URL, "http://") + "/mar/release:source")
+	if err = remote.Write(tag, image); err != nil {
+		t.Fatal(err)
+	}
+	digest, _ := image.Digest()
+	b := testBundle()
+	for _, target := range Targets {
+		b.Images[target] = tag.Context().Digest(digest.String()).Name()
+	}
+	return b
+}
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &logs
+}
+
+func logRecords(t *testing.T, logs *bytes.Buffer, msg string) []map[string]any {
+	t.Helper()
+	var records []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var record map[string]any
+		if line == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("non-JSON log line %q", line)
+		}
+		if record["msg"] == msg {
+			records = append(records, record)
+		}
+	}
+	return records
+}
+
+func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
+	uri := "123456789012.dkr.ecr.us-east-1.amazonaws.com/images"
+	for _, test := range []struct {
+		name, reason, input, token string
+		outputs                    map[string]string
+		yes                        bool
+		creates, ecrCalls          int
+	}{
+		{name: "wrong typed account", reason: "installation_not_confirmed", input: "999999999999\n"},
+		{name: "asset output missing", reason: "asset_outputs_missing", yes: true, creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images"}},
+		{name: "repository in another account", reason: "ecr_destination_mismatch", yes: true, creates: 1, outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": "999999999999.dkr.ecr.us-east-1.amazonaws.com/images"}},
+		{name: "ECR token not base64", reason: "ecr_authorization_invalid", yes: true, creates: 1, ecrCalls: 1, token: "%%%", outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
+		{name: "ECR token for another user", reason: "ecr_authorization_invalid", yes: true, creates: 1, ecrCalls: 1, token: base64.StdEncoding.EncodeToString([]byte("admin:password")), outputs: map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": uri}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := localRelease(t)
+			logs := captureLogs(t)
+			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: test.outputs, ecrToken: test.token}
+			useAWS(t, cloud)
+			err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: test.yes}, strings.NewReader(test.input), io.Discard)
+			var typed *Error
+			if !errors.As(err, &typed) || typed.Reason != test.reason {
+				t.Fatalf("want reason %s, got %v", test.reason, err)
+			}
+			if cloud.calls["CreateStack"] != test.creates || cloud.calls["GetAuthorizationToken"] != test.ecrCalls || cloud.calls["PutObject"] != 0 {
+				t.Fatalf("unexpected calls after refusal: %v", cloud.calls)
+			}
+			if test.creates == 0 {
+				return
+			}
+			if cloud.createdRelease != b.ID() {
+				t.Fatal("asset stack not tagged with the release identity")
+			}
+			statuses := logRecords(t, logs, "stack_status")
+			if len(statuses) != 1 || statuses[0]["level"] != "INFO" || statuses[0]["stack"] != "MarAssets" || statuses[0]["status"] != "CREATE_COMPLETE" || statuses[0]["stack_id"] != "arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/1" || statuses[0]["release_id"] != b.ID() {
+				t.Fatalf("stack transition record: %v", statuses)
+			}
+		})
+	}
+}
+
+func TestStackFailuresCarryReasonAndAllowlistedServiceMetadata(t *testing.T) {
+	f := &fakeCFN{describeError: &smithy.GenericAPIError{Code: "AccessDenied", Message: "User arn:aws:iam::1:user/secret-name is not authorized"}}
+	_, err := ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle", io.Discard)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "stack_inspect_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "secret-name") {
+		t.Fatalf("describe failure: %v", err)
+	}
+	f = &fakeCFN{stack: &types.Stack{StackName: aws.String("MarAssets"), StackId: aws.String("stack-id"), StackStatus: types.StackStatusRollbackComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("bundle")}}}}
+	_, err = ensureStack(context.Background(), f, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets")}, "bundle", io.Discard)
+	if !errors.As(err, &typed) || typed.Reason != "stack_failed_state" || typed.StackID != "stack-id" {
+		t.Fatalf("failed stack: %+v", err)
+	}
+}
+
+// installedAssets are the asset stack outputs for the test account and region.
+var installedAssets = map[string]string{"Bucket": "bucket", "RepositoryName": "images", "RepositoryUri": ecrHost + "/images"}
+
+func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
+	b := localRelease(t)
+	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+	useAWS(t, cloud)
+	var out bytes.Buffer
+	if err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("install: %v\n%s", err, out.String())
+	}
+	key := "releases/" + b.ID() + "/application.json"
+	if cloud.calls["PutObject"] != 1 || cloud.putPath != "/bucket/"+key || cloud.putOwner != "123456789012" {
+		t.Fatalf("template upload: calls=%v path=%s owner=%s", cloud.calls, cloud.putPath, cloud.putOwner)
+	}
+	if cloud.applicationTemplateURL != "https://bucket.s3.us-east-1.amazonaws.com/"+key || cloud.applicationRelease != b.ID() {
+		t.Fatalf("application stack: template %s release %s", cloud.applicationTemplateURL, cloud.applicationRelease)
+	}
+	var want []string
+	for _, name := range releaseParameters {
+		if name != "GitHubAppId" && name != "GitHubInstallationId" {
+			want = append(want, name)
+		}
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(cloud.applicationParameterOrder)), slices.Sorted(slices.Values(want))) {
+		t.Fatalf("application stack parameters %v, want exactly %v", cloud.applicationParameterOrder, want)
+	}
+	if cloud.applicationParameters["ArtifactsBucket"] != "bucket" || cloud.applicationParameters["ImageRepositoryName"] != "images" {
+		t.Fatalf("storage parameters: %v", cloud.applicationParameters)
+	}
+	ref, _ := name.NewDigest(b.Images["trusted"])
+	if cloud.applicationParameters["TrustedDigest"] != ref.DigestStr() {
+		t.Fatalf("image digest parameter: %v", cloud.applicationParameters)
+	}
+	if !strings.Contains(out.String(), "Infrastructure installed") {
+		t.Fatalf("install output: %s", out.String())
+	}
+}
+
+func TestInstallTemplateUploadFailureStopsBeforeApplicationStack(t *testing.T) {
+	b := localRelease(t)
+	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), putStatus: http.StatusForbidden}
+	useAWS(t, cloud)
+	err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "template_upload_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "raw s3 service text") {
+		t.Fatalf("upload failure: %v", err)
+	}
+	if cloud.calls["PutObject"] == 0 || cloud.applicationRelease != "" {
+		t.Fatalf("application stack submitted after a failed upload: %v", cloud.calls)
+	}
+}
+
+func TestInstallDestinationRegistryDenialNamesTargetAndRegistryCall(t *testing.T) {
+	b := localRelease(t)
+	dst := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	routeDestination(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		dst.ServeHTTP(w, r)
+	}))
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+	useAWS(t, cloud)
+	err := Install(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "image_copy_failed" {
+		t.Fatalf("destination denial: %v", err)
+	}
+	if typed.ImageTarget != Targets[0] || typed.Registry != "destination" || typed.RegistryOperation != "inspect_destination" || typed.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("registry failure fields: %+v", typed)
+	}
+	if cloud.calls["PutObject"] != 0 {
+		t.Fatal("template uploaded after a failed image copy")
 	}
 }

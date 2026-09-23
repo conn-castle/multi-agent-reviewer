@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 )
@@ -29,6 +30,12 @@ type Classification string
 
 // Error is a secret-safe classified failure. Error() contains only provider,
 // phase, classification, and a short safe message.
+//
+// Reason is an optional stable snake_case slug that separates failures sharing
+// one classification and phase (for example renderer_stall versus
+// native_exit_nonzero). Invocation is the 1-based native invocation that
+// failed when a provider runs more than one. Both are for structured logs
+// only; manifests never serialize them.
 type Error struct {
 	Cause           error
 	DiscardedSHA256 string
@@ -36,6 +43,8 @@ type Error struct {
 	Classification  Classification
 	Phase           string
 	Message         string
+	Reason          string
+	Invocation      int
 	ExitCode        *int
 	Signal          string
 }
@@ -69,6 +78,58 @@ func FailureMessage(err error) string {
 		return message
 	}
 	return "execution failed; inspect correlated stage diagnostics"
+}
+
+// SecondaryFailures returns the classified failures in err after the primary
+// one (the first that errors.As finds), in the same depth-first order: for
+// example a shared-credential failure joined behind a native failure. A
+// classified failure's own cause chain belongs to it and is not searched.
+func SecondaryFailures(err error) []*Error {
+	var found []*Error
+	var walk func(error)
+	walk = func(e error) {
+		for e != nil {
+			if typed, ok := e.(*Error); ok {
+				found = append(found, typed)
+				return
+			}
+			switch u := e.(type) {
+			case interface{ Unwrap() []error }:
+				for _, child := range u.Unwrap() {
+					walk(child)
+				}
+				return
+			case interface{ Unwrap() error }:
+				e = u.Unwrap()
+			default:
+				return
+			}
+		}
+	}
+	walk(err)
+	if len(found) < 2 {
+		return nil
+	}
+	return found[1:]
+}
+
+// FailureSummary is FailureMessage of err followed by each distinct secondary
+// classified failure's message, "; " separated and bounded to the 2048-byte
+// manifest diagnostic limit, so a joined failure (such as a lost shared
+// credential behind a native failure) is not dropped from the record.
+func FailureSummary(err error) string {
+	message := FailureMessage(err)
+	for _, secondary := range SecondaryFailures(err) {
+		extra := FailureMessage(secondary)
+		if strings.Contains(message, extra) {
+			continue
+		}
+		if len(message)+len("; ")+len(extra) > 2048 {
+			break
+		}
+		message += "; " + extra
+	}
+	return message
 }
 
 // WithSecondary fixes the primary classification before joining a diagnostic
@@ -148,6 +209,11 @@ func classified(provider, phase string, class Classification, message string) er
 	return &Error{Provider: provider, Classification: class, Phase: phase, Message: message}
 }
 
+// classifiedReason is classified with a stable Reason slug.
+func classifiedReason(provider, phase string, class Classification, message, reason string) error {
+	return &Error{Provider: provider, Classification: class, Phase: phase, Message: message, Reason: reason}
+}
+
 func classifyRunError(provider, phase string, err error) error {
 	if err == nil {
 		return nil
@@ -162,15 +228,12 @@ func classifyRunError(provider, phase string, err error) error {
 		}
 		return err
 	}
-	class := NativeFailed
-	message := "native process failed"
+	class, message, reason := NativeFailed, "native process failed", "native_process_failed"
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		class = TimedOut
-		message = "review deadline exceeded"
+		class, message, reason = TimedOut, "review deadline exceeded", "review_deadline_exceeded"
 	case errors.Is(err, context.Canceled):
-		class = Cancelled
-		message = "review cancelled"
+		class, message, reason = Cancelled, "review cancelled", "review_cancelled"
 	}
-	return classified(provider, phase, class, message)
+	return classifiedReason(provider, phase, class, message, reason)
 }

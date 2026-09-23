@@ -1,4 +1,10 @@
 // Package reviewprogress persists automatic admission and the last reviewed PR commit.
+// Every error it returns other than ErrDuplicate and ErrLimit is MAR-authored:
+// Error() never carries DynamoDB SDK or JSON text, which would otherwise reach
+// the Lambda error message and the Step Functions failure cause. DynamoDB
+// failures keep their allowlisted service metadata (artifacts.ServiceDetails)
+// and match ErrStorage; exhausted write conflicts match ErrBusy; a
+// completion without its admission matches ErrNoMatchingAdmission.
 package reviewprogress
 
 import (
@@ -11,12 +17,36 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 const Key = "review-progress"
 
 var ErrDuplicate = errors.New("automatic review already admitted for this head")
 var ErrLimit = errors.New("automatic review follow-up limit reached; request a manual review or raise the repository limit")
+
+// Failure classes a caller distinguishes with errors.Is. Each returned failure
+// keeps its own specific MAR-authored message (which operation failed).
+var (
+	// ErrStorage is a DynamoDB service failure (outage, throttling or
+	// denial); artifacts.ServiceDetails gives its allowlisted metadata.
+	ErrStorage = failure.New("review progress storage request failed")
+	// ErrBusy is a write that kept conflicting with concurrent updates.
+	ErrBusy = failure.New("review progress remained busy")
+	// ErrNoMatchingAdmission is a completion whose run has no accepted
+	// admission with the same ordinal and commits.
+	ErrNoMatchingAdmission = failure.New("review completion has no matching admission")
+)
+
+// classFailure authors message while errors.Is matches class and cause.
+func classFailure(message string, class, cause error) error {
+	if cause == nil {
+		return &failure.Error{Message: message, Cause: class}
+	}
+	return &failure.Error{Message: message, Cause: errors.Join(class, cause)}
+}
 
 type Checkpoint struct {
 	Ordinal int64  `json:"ordinal"`
@@ -66,31 +96,31 @@ func key(sk string) map[string]types.AttributeValue {
 }
 func (s DynamoStore) get(ctx context.Context, sk string, dest any) (bool, error) {
 	if s.API == nil || s.Table == "" {
-		return false, errors.New("review progress storage is not configured")
+		return false, failure.New("review progress storage is not configured")
 	}
 	out, err := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: key(sk), ConsistentRead: aws.Bool(true)})
 	if err != nil {
-		return false, fmt.Errorf("read review progress: %w", err)
+		return false, classFailure("review progress could not be read", ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "GetItem", s.Table, err))
 	}
 	if out == nil {
-		return false, errors.New("invalid review progress storage response")
+		return false, failure.New("review progress storage response is invalid")
 	}
 	if len(out.Item) == 0 {
 		return false, nil
 	}
 	data, ok := out.Item["data"].(*types.AttributeValueMemberS)
 	if !ok {
-		return false, errors.New("invalid review progress data")
+		return false, failure.New("review progress data is invalid")
 	}
 	if err := json.Unmarshal([]byte(data.Value), dest); err != nil {
-		return false, fmt.Errorf("decode review progress: %w", err)
+		return false, failure.Wrap("review progress data is invalid", err)
 	}
 	return true, nil
 }
 func (s DynamoStore) put(sk string, value any, revision int64) (types.TransactWriteItem, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
-		return types.TransactWriteItem{}, err
+		return types.TransactWriteItem{}, failure.Wrap("review progress could not be encoded", err)
 	}
 	item := key(sk)
 	item["data"] = &types.AttributeValueMemberS{Value: string(raw)}
@@ -131,12 +161,12 @@ func admissionResult(a Admission) (Admission, error) {
 	case "review_limit_reached":
 		return a, ErrLimit
 	default:
-		return Admission{}, errors.New("invalid stored admission outcome")
+		return Admission{}, failure.New("stored review admission outcome is invalid")
 	}
 }
 func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 	if r.RepositoryID < 1 || r.PullNumber < 1 || r.RunID == "" || r.Limit < 0 {
-		return Admission{}, errors.New("invalid review admission")
+		return Admission{}, failure.New("review admission request is invalid")
 	}
 	pre := prefix(r.RepositoryID, r.PullNumber)
 	for i := 0; i < 32; i++ {
@@ -201,10 +231,10 @@ func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 			return admissionResult(a)
 		}
 		if !conflict(err) {
-			return Admission{}, fmt.Errorf("admit review: %w", err)
+			return Admission{}, classFailure("review admission could not be saved", ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "TransactWriteItems", s.Table, err))
 		}
 	}
-	return Admission{}, errors.New("review admission remained busy; retry preparation")
+	return Admission{}, classFailure("review admission remained busy; retry preparation", ErrBusy, nil)
 }
 func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admission) error {
 	pre := prefix(repo, pr)
@@ -214,7 +244,7 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 		return err
 	}
 	if !found || admitted.Rejection != "" || admitted.Ordinal != a.Ordinal || admitted.Head != a.Head || admitted.Base != a.Base {
-		return errors.New("review completion has no matching admission")
+		return ErrNoMatchingAdmission
 	}
 	for i := 0; i < 32; i++ {
 		var st state
@@ -223,7 +253,7 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 			return err
 		}
 		if !found {
-			return errors.New("review progress state is missing")
+			return failure.New("review progress state is missing")
 		}
 		if st.Checkpoint != nil && st.Checkpoint.Ordinal >= a.Ordinal {
 			return nil
@@ -240,8 +270,8 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 			return nil
 		}
 		if !conflict(err) {
-			return fmt.Errorf("save review checkpoint: %w", err)
+			return classFailure("review checkpoint could not be saved", ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "TransactWriteItems", s.Table, err))
 		}
 	}
-	return errors.New("review checkpoint remained busy; retry finalization")
+	return classFailure("review checkpoint remained busy; retry finalization", ErrBusy, nil)
 }

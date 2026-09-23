@@ -17,6 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 )
 
@@ -64,6 +65,13 @@ type connectionView struct {
 	Response, Connected                bool
 }
 
+// Client outcomes of a connection request. The handler renders them as 409
+// and 400 and logs them as rejections, not as dependency failures.
+var (
+	errAttemptStale    = failure.New("approval attempt expired")
+	errResponseInvalid = failure.New("authorization response is invalid or expired")
+)
+
 var providerNames = map[string]string{"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity", "grok": "Grok"}
 var connectionProviders = []string{"codex", "claude", "antigravity", "grok"}
 
@@ -110,13 +118,17 @@ func (c *Connections) handoff(a ConnectionAttempt) (*authhandoff.Handoff, error)
 	r := a.request()
 	raw, _ := json.Marshal(r)
 	if _, err := cloudstage.DecodeAuth(raw); err != nil {
-		return nil, errors.New("stored connection attempt is invalid")
+		return nil, failAttempt("connection_record_invalid", "stored connection attempt is invalid", a.ID, nil)
 	}
 	input, err := cloudstage.DecodeAuth([]byte(a.Input))
 	if err != nil || input != r {
-		return nil, errors.New("stored connection request is invalid")
+		return nil, failAttempt("connection_record_invalid", "stored connection request is invalid", a.ID, nil)
 	}
-	return authhandoff.New(c.Parameters, authhandoff.Binding{Provider: r.Provider, AttemptID: r.AttemptID, HandoffID: r.HandoffID, CheckpointParameter: r.CheckpointParameter, ResponseParameter: r.ResponseParameter, ResultParameter: r.ResultParameter})
+	h, err := authhandoff.New(c.Parameters, authhandoff.Binding{Provider: r.Provider, AttemptID: r.AttemptID, HandoffID: r.HandoffID, CheckpointParameter: r.CheckpointParameter, ResponseParameter: r.ResponseParameter, ResultParameter: r.ResultParameter})
+	if err != nil {
+		return nil, failAttempt("connection_record_invalid", "stored connection handoff is invalid", a.ID, err)
+	}
+	return h, nil
 }
 
 func (c *Connections) current(ctx context.Context) (Record, error) {
@@ -125,10 +137,10 @@ func (c *Connections) current(ctx context.Context) (Record, error) {
 		return Record{}, nil
 	}
 	if err != nil {
-		return r, err
+		return r, fail("connection_record_read_failed", "stored connection could not be read", err)
 	}
 	if r.Connection == nil || r.Connection.request().Provider != c.provider() || r.Connection.Machine != c.Machine || !strings.Contains(c.Machine, ":stateMachine:") || r.Connection.Created <= 0 {
-		return r, errors.New("stored connection does not match this deployment")
+		return r, fail("connection_record_mismatch", "stored connection does not match this deployment", nil)
 	}
 	if _, err := c.handoff(*r.Connection); err != nil {
 		return r, err
@@ -147,6 +159,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 		return v, nil
 	}
 	a := *r.Connection
+	name := providerNames[c.provider()]
 	v.Attempt = a.ID
 	out, err := c.Executions.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(a.arn())})
 	var missing *sfntypes.ExecutionDoesNotExist
@@ -160,7 +173,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 		return v, nil
 	}
 	if err != nil || out == nil {
-		return v, fmt.Errorf("%s connection status could not be read; retry shortly", providerNames[c.provider()])
+		return v, failAttempt("connection_describe_failed", name+" connection status could not be read; retry shortly", a.ID, err)
 	}
 	handoff, err := c.handoff(a)
 	if err != nil {
@@ -168,7 +181,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 	}
 	connected, err := handoff.Connected(ctx)
 	if err != nil {
-		return v, err
+		return v, failAttempt("connection_result_read_failed", name+" saved connection could not be read", a.ID, err)
 	}
 	if connected {
 		v.Connected, v.Start = true, out.Status == sfntypes.ExecutionStatusSucceeded || out.Status == sfntypes.ExecutionStatusFailed
@@ -186,11 +199,11 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 		v.State, v.Message, v.Start, v.Refresh = "Starting Codex", "Starting a private login task. The approval link will appear here automatically. This usually takes less than a minute.", false, true
 		checkpoint, found, err := handoff.PeekCheckpoint(ctx)
 		if err != nil {
-			return v, err
+			return v, failAttempt("connection_checkpoint_read_failed", name+" approval instruction could not be read", a.ID, err)
 		}
 		if found {
 			if !cloudstage.ValidApprovalCheckpoint(c.provider(), checkpoint) {
-				return v, fmt.Errorf("%s returned an invalid approval instruction", providerNames[c.provider()])
+				return v, failAttempt("connection_checkpoint_invalid", name+" returned an invalid approval instruction", a.ID, nil)
 			}
 			v.State, v.Message = "Approve in your browser", "Open the Codex approval page and enter this one-time code. Return here after approving; this page checks progress automatically."
 			v.Code, v.URL = checkpoint.Code, checkpoint.URL
@@ -224,11 +237,11 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 			v.Message = "AWS has not reported when this execution stopped. Refresh status before retrying; no new login will be started until that is known."
 		}
 	default:
-		return v, fmt.Errorf("%s connection has an unexpected execution status", providerNames[c.provider()])
+		return v, failAttempt("connection_status_unexpected", name+" connection has an unexpected execution status", a.ID, nil)
 	}
 	if out.Status != sfntypes.ExecutionStatusRunning {
 		if err := handoff.Cleanup(ctx); err != nil {
-			return v, err
+			return v, failAttempt("connection_cleanup_failed", name+" connection handoff cleanup failed", a.ID, err)
 		}
 	}
 	return v, nil
@@ -239,38 +252,56 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 	if err != nil {
 		return err
 	}
-	if current.Connection != nil && current.Connection.ID != expected || current.Connection == nil && expected != "" {
+	// A start that is stale, not offered or already done by a concurrent
+	// submit is a no-op: the handler redirects to the connection page, which
+	// shows the current attempt.
+	noop := func(reason, attempt string) error {
+		attrs := []any{"provider", c.provider(), "reason", reason}
+		if attempt != "" {
+			attrs = append(attrs, "attempt_id", attempt)
+		}
+		slog.InfoContext(ctx, "connection_start_noop", attrs...)
 		return nil
+	}
+	currentID := ""
+	if current.Connection != nil {
+		currentID = current.Connection.ID
+	}
+	if current.Connection != nil && current.Connection.ID != expected || current.Connection == nil && expected != "" {
+		return noop("attempt_stale", currentID)
 	}
 	v, err := c.status(ctx, current, now)
 	if err != nil {
 		return err
 	}
 	if !v.Start {
-		return nil
+		return noop("start_not_offered", currentID)
 	}
+	name := providerNames[c.provider()]
 	// Retry an uncertain StartExecution with exactly the original name/input.
 	// A terminal execution instead gets a fresh name, since SFN retains names.
-	if current.Connection == nil || !v.Resume {
+	resumed := current.Connection != nil && v.Resume
+	if !resumed {
 		if current.Connection != nil {
+			previous := current.Connection.ID
 			h, err := c.handoff(*current.Connection)
 			if err != nil {
 				return err
 			}
 			if err := h.Cleanup(ctx); err != nil {
-				return err
+				return failAttempt("connection_cleanup_failed", name+" connection handoff cleanup failed", previous, err)
 			}
 			if err := h.ForgetResult(ctx); err != nil {
-				return err
+				return failAttempt("connection_result_forget_failed", name+" previous connection result could not be cleared", previous, err)
 			}
 		}
 		id, err := artifacts.NewID()
 		if err != nil {
-			return err
+			return fail("connection_id_failed", "connection attempt identifier could not be created", err)
 		}
 		handoff, err := hosted.NewHandoffID()
 		if err != nil {
-			return err
+			return fail("connection_id_failed", "connection handoff identifier could not be created", err)
 		}
 		next := Record{Connection: &ConnectionAttempt{Provider: c.provider(), ID: id, HandoffID: handoff, Machine: c.Machine, Created: now.Unix()}}
 		next.Connection.ResultParameter = cloudstage.AuthHandoffPrefix + "/ui-" + c.provider() + "/" + id + "/result"
@@ -282,61 +313,86 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 			err = c.Store.Replace(ctx, c.key(), "current", current, next)
 		}
 		if errors.Is(err, ErrExists) {
-			return nil
+			// A concurrent submit recorded its own attempt first; this one
+			// (next) was never recorded or started.
+			return noop("start_race_lost", id)
 		}
 		if err != nil {
-			return err
+			return failAttempt("connection_record_write_failed", name+" connection attempt could not be recorded", id, err)
 		}
 		current = next
 	}
-	_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(current.Connection.ID), Input: aws.String(current.Connection.Input)})
+	attempt := current.Connection.ID
+	_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(attempt), Input: aws.String(current.Connection.Input)})
 	var exists *sfntypes.ExecutionAlreadyExists
 	if errors.As(err, &exists) {
-		return nil
-	} // status on redirected GET is authoritative
-	if err != nil {
-		return fmt.Errorf("%s start was not confirmed. Return to the connection page and retry the same attempt", providerNames[c.provider()])
+		// An earlier submit already started this attempt; the status on the
+		// redirected GET is authoritative.
+		return noop("execution_already_exists", attempt)
 	}
+	if err != nil {
+		return failAttempt("connection_start_unconfirmed", name+" start was not confirmed. Return to the connection page and retry the same attempt", attempt, err)
+	}
+	slog.InfoContext(ctx, "connection_started", "provider", c.provider(), "attempt_id", attempt, "resumed", resumed)
 	return nil
 }
 
 func (h Handler) connection(w http.ResponseWriter, r *http.Request, config Config, session Record) {
+	ctx := r.Context()
 	provider := strings.TrimPrefix(r.URL.Path, "/connections/")
 	c := h.Connections.forProvider(provider)
 	if c == nil {
-		failure(w, 503, "Provider connections are unavailable in this deployment.")
+		operationFailed(ctx, 503, "connection_unconfigured", nil, "provider", provider)
+		failurePage(ctx, w, 503, "Provider connections are unavailable in this deployment.")
 		return
 	}
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.Method == "POST" {
+		action, submitted := "start", r.PostForm.Get("attempt")
 		var err error
 		if r.PostForm.Get("action") == "respond" {
-			err = c.respond(r.Context(), r.PostForm.Get("attempt"), r.PostForm.Get("response"), h.now())
+			action = "respond"
+			err = c.respond(ctx, submitted, r.PostForm.Get("response"), h.now())
 		} else {
-			err = c.Start(r.Context(), r.PostForm.Get("attempt"), h.now())
+			err = c.Start(ctx, submitted, h.now())
 		}
 		if err != nil {
-			slog.Error("Provider connection request failed", "provider", provider, "error", err.Error())
-			render(w, 503, page{Title: "Unable to connect " + providerNames[provider], Message: "Your connection request could not be confirmed. Return to connection status and retry. Authorization codes must come from the current approval page.", BackURL: r.URL.Path})
+			attrs := []any{"provider", provider, "action", action}
+			// A submitted attempt is logged only when it has the minted ID shape.
+			if attemptOf(err) == "" && artifacts.ValidID(submitted) {
+				attrs = append(attrs, "attempt_id", submitted)
+			}
+			status := 503
+			switch {
+			case errors.Is(err, errAttemptStale):
+				status = 409
+				rejectedFailure(ctx, status, "connection_attempt_stale", err, attrs...)
+			case errors.Is(err, errResponseInvalid):
+				status = 400
+				rejectedFailure(ctx, status, "connection_response_invalid", err, attrs...)
+			default:
+				operationFailed(ctx, status, "connection_dependency_failed", err, attrs...)
+			}
+			render(ctx, w, status, page{Title: "Unable to connect " + providerNames[provider], Message: "Your connection request could not be confirmed. Return to connection status and retry. Authorization codes must come from the current approval page.", BackURL: r.URL.Path})
 			return
 		}
 		http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
 		return
 	}
-	record, err := c.current(r.Context())
+	record, err := c.current(ctx)
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "connection_status", err, "provider", provider, "action", "status")
 		return
 	}
-	v, err := c.status(r.Context(), record, h.now())
+	v, err := c.status(ctx, record, h.now())
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "connection_status", err, "provider", provider, "action", "status")
 		return
 	}
 	// Keep same-origin forms verifiable; approval anchors explicitly suppress
 	// referrers. Device codes appear only in this authenticated no-store body.
 	w.Header().Set("Referrer-Policy", "same-origin")
-	render(w, 200, page{Title: "Connect " + v.Name, User: session.User, Owner: config.Owner, CSRF: session.CSRF, Connection: &v})
+	render(ctx, w, 200, page{Title: "Connect " + v.Name, User: session.User, Owner: config.Owner, CSRF: session.CSRF, Connection: &v})
 }
 
 func (c *Connections) respond(ctx context.Context, expected, response string, now time.Time) error {
@@ -345,9 +401,11 @@ func (c *Connections) respond(ctx context.Context, expected, response string, no
 		return err
 	}
 	if r.Connection == nil || r.Connection.ID != expected {
-		return errors.New("approval attempt expired")
+		return errAttemptStale
 	}
 	if r.Connection.Submitted {
+		// A repeated submit (double click or resubmitted form) stores nothing.
+		slog.InfoContext(ctx, "connection_respond_noop", "provider", c.provider(), "reason", "response_already_submitted", "attempt_id", r.Connection.ID)
 		return nil
 	}
 	v, err := c.status(ctx, r, now)
@@ -356,15 +414,17 @@ func (c *Connections) respond(ctx context.Context, expected, response string, no
 	}
 	response = strings.TrimSpace(response)
 	if !v.Response || !cloudstage.ValidAuthorizationResponse(response) {
-		return errors.New("authorization response is invalid or expired")
+		return errResponseInvalid
 	}
 	h, err := c.handoff(*r.Connection)
 	if err != nil {
 		return err
 	}
+	attempt := r.Connection.ID
 	if err := h.PutResponse(ctx, response); err != nil {
-		return err
+		return failAttempt("connection_response_store_failed", providerNames[c.provider()]+" authorization response could not be stored", attempt, err)
 	}
+	slog.InfoContext(ctx, "connection_response_submitted", "provider", c.provider(), "attempt_id", attempt)
 	next := r
 	a := *r.Connection
 	a.Submitted = true
@@ -373,5 +433,8 @@ func (c *Connections) respond(ctx context.Context, expected, response string, no
 	if errors.Is(err, ErrExists) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return failAttempt("connection_record_write_failed", providerNames[c.provider()]+" connection attempt could not be recorded", attempt, err)
+	}
+	return nil
 }

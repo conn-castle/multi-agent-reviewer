@@ -27,6 +27,25 @@ type dispatchConversation struct {
 	handle     string
 	invocation string
 	stopped    bool
+	// previous is the prior turn's invocation; empty for the starting turn.
+	previous string
+	// providerSession is the vendor session Agent Layer recorded for the
+	// conversation. Every completed continuation must resume exactly it.
+	providerSession string
+	// turnProviderSession is the vendor session this turn's record reports.
+	turnProviderSession string
+}
+
+// dispatchRecord is the subset of Agent Layer's durable invocation record
+// that proves which conversation and vendor session a turn used.
+type dispatchRecord struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Mode              string `json:"mode"`
+	State             string `json:"state"`
+	Launch            bool   `json:"provider_launch_intent"`
+	PreviousRunID     string `json:"previous_run_id"`
+	ProviderSessionID string `json:"provider_session_id"`
 }
 
 type dispatchObservation struct {
@@ -76,7 +95,7 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 	}
 	oldHandle, oldInvocation := d.handle, d.invocation
 	// A new turn must never inherit the previous turn's stop proof/evidence.
-	d.invocation, d.stopped = "", false
+	d.invocation, d.stopped, d.previous, d.turnProviderSession = "", false, oldInvocation, ""
 	// Start/continue publication must finish even when the caller cancels, so
 	// MAR receives the invocation capability needed to stop a detached worker.
 	launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -273,12 +292,8 @@ func (d *dispatchConversation) retainArtifacts() error {
 	// No launch means they may legitimately be absent. After launch (or
 	// completion), absence is lost evidence, not an optional diagnostic.
 	recordFile, err := openDispatchArtifact(root, filepath.Join(d.runRelative(), "dispatch.json"))
-	var captureErr error
-	var record struct {
-		ID     string `json:"id"`
-		State  string `json:"state"`
-		Launch bool   `json:"provider_launch_intent"`
-	}
+	var captureErr, lineageErr error
+	var record dispatchRecord
 	if err != nil {
 		captureErr = d.evidenceGap("Agent Layer invocation record is missing or unreadable")
 	} else {
@@ -286,6 +301,8 @@ func (d *dispatchConversation) retainArtifacts() error {
 		_ = recordFile.Close()
 		if readErr != nil || len(body) > 1<<20 || json.Unmarshal(body, &record) != nil || record.ID != d.invocation {
 			captureErr = d.evidenceGap("Agent Layer invocation record is invalid")
+		} else {
+			lineageErr = d.bindSession(record)
 		}
 		zero(body)
 	}
@@ -317,7 +334,38 @@ func (d *dispatchConversation) retainArtifacts() error {
 			captureErr = d.evidenceGap("Agent Layer artifact read failed")
 		}
 	}
-	return captureErr
+	return reviewer.WithSecondary(lineageErr, captureErr)
+}
+
+// bindSession checks Agent Layer's own record of this turn against the
+// conversation MAR started: same handle, a fresh start first, then resumes of
+// the immediately preceding invocation in the same vendor session. A turn that
+// did not complete may not have reported its vendor session yet.
+func (d *dispatchConversation) bindSession(record dispatchRecord) error {
+	mismatch := func(message string) error {
+		return classified(reviewer.InvalidOutput, "dispatch-session", message)
+	}
+	d.turnProviderSession = record.ProviderSessionID
+	if d.handle != "" && record.Name != d.handle {
+		return mismatch("Agent Layer record names another conversation handle")
+	}
+	if d.previous == "" {
+		if record.Mode != "fresh" {
+			return mismatch("Agent Layer did not start a fresh conversation")
+		}
+		d.providerSession = record.ProviderSessionID
+		return nil
+	}
+	if record.Mode != "resume" || record.PreviousRunID != d.previous {
+		return mismatch("Agent Layer continuation did not resume the preceding invocation")
+	}
+	if record.ProviderSessionID == "" && record.State != "completed" {
+		return nil
+	}
+	if d.providerSession == "" || record.ProviderSessionID != d.providerSession {
+		return mismatch("Agent Layer continuation did not resume the same provider session")
+	}
+	return nil
 }
 
 func openDispatchArtifact(root *os.Root, path string) (*os.File, error) {

@@ -13,9 +13,14 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 )
 
+// registryTransport carries every registry call. Install's destination is the
+// fixed <account>.dkr.ecr.<region>.amazonaws.com host, so tests substitute a
+// transport that routes it to a local registry.
+var registryTransport http.RoundTripper = remote.DefaultTransport
+
 func releaseAuth(username, token string) (authn.Authenticator, error) {
 	if (username == "") != (token == "") {
-		return nil, fmt.Errorf("set both MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN for private images")
+		return nil, fail("release_credentials_incomplete", "set both MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN for private images", nil)
 	}
 	if token == "" {
 		return authn.Anonymous, nil
@@ -26,22 +31,22 @@ func releaseAuth(username, token string) (authn.Authenticator, error) {
 func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1.Image, error) {
 	ref, err := name.NewDigest(source, name.StrictValidation)
 	if err != nil {
-		return nil, fmt.Errorf("invalid release image reference")
+		return nil, fail("image_reference_invalid", "invalid release image reference", nil)
 	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth))
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(registryTransport))
 	if err != nil {
-		return nil, registryError("read release image", err)
+		return nil, registryError("image_read_failed", "source", "read_image", "read release image", err)
 	}
 	digest, err := img.Digest()
 	if err != nil || digest.String() != ref.DigestStr() {
-		return nil, fmt.Errorf("release image digest does not match; a single-platform image is required")
+		return nil, fail("image_platform", "release image digest does not match; a single-platform image is required", err)
 	}
 	cfg, err := img.ConfigFile()
 	if err != nil {
-		return nil, registryError("read image configuration", err)
+		return nil, registryError("image_read_failed", "source", "read_config", "read image configuration", err)
 	}
 	if cfg.OS != "linux" || cfg.Architecture != "amd64" {
-		return nil, fmt.Errorf("release image must be linux/amd64")
+		return nil, fail("image_platform", "release image must be linux/amd64", nil)
 	}
 	return img, nil
 }
@@ -49,46 +54,52 @@ func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1
 func copyImage(ctx context.Context, img v1.Image, destination string, auth authn.Authenticator) error {
 	ref, err := name.NewTag(destination, name.StrictValidation)
 	if err != nil {
-		return fmt.Errorf("invalid destination image reference")
+		return fail("image_reference_invalid", "invalid destination image reference", nil)
 	}
 	want, err := img.Digest()
 	if err != nil {
-		return fmt.Errorf("cannot calculate source image digest")
+		return fail("image_digest_unavailable", "cannot calculate source image digest", err)
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithAuth(auth)}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(registryTransport)}
 	existing, err := remote.Head(ref, opts...)
 	if err == nil {
 		if existing.Digest != want {
-			return fmt.Errorf("destination tag already contains a different image; refusing to overwrite it")
+			return fail("ecr_tag_conflict", "destination tag already contains a different image; refusing to overwrite it", nil)
 		}
 		return nil
 	}
 	var re *transport.Error
 	if !errors.As(err, &re) || re.StatusCode != http.StatusNotFound {
-		return registryError("inspect destination image", err)
+		return registryError("image_copy_failed", "destination", "inspect_destination", "inspect destination image", err)
 	}
 	if err = remote.Write(ref, img, opts...); err != nil {
-		return registryError("copy image to ECR", err)
+		return registryError("image_copy_failed", "destination", "copy_image", "copy image to ECR", err)
 	}
 	actual, err := remote.Head(ref, opts...)
 	if err != nil {
-		return registryError("verify copied image", err)
+		return registryError("image_copy_failed", "destination", "verify_copy", "verify copied image", err)
 	}
 	if actual.Digest != want {
-		return fmt.Errorf("copied image digest does not match release")
+		return fail("image_copy_mismatch", "copied image digest does not match release", nil)
 	}
 	return nil
 }
 
 // Registry errors can contain signed URLs or untrusted response bodies. Surface
 // operation/status, never those bodies or either registry's credentials.
-func registryError(operation string, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", operation, err)
-	}
+// registry is the side that failed ("source" release registry or
+// "destination" ECR) and operation the stable registry call; label names the
+// call in the message.
+func registryError(reason, registry, operation, label string, err error) error {
+	e := &Error{Registry: registry, RegistryOperation: operation, Cause: err}
 	var re *transport.Error
-	if errors.As(err, &re) {
-		return fmt.Errorf("%s: registry HTTP %d; check package access and credentials", operation, re.StatusCode)
+	switch {
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		e.Reason, e.Message = "local_wait_interrupted", label+": interrupted"
+	case errors.As(err, &re):
+		e.Reason, e.Message, e.HTTPStatus = reason, fmt.Sprintf("%s: registry HTTP %d; check package access and credentials", label, re.StatusCode), re.StatusCode
+	default:
+		e.Reason, e.Message = reason, label+": registry transport failed; check network connectivity and registry availability"
 	}
-	return fmt.Errorf("%s: registry transport failed; check network connectivity and registry availability", operation)
+	return e
 }

@@ -15,8 +15,11 @@ type ProcessSequence struct {
 	number  int
 }
 
-func (c Config) NewProcessSequence() *ProcessSequence {
-	return &ProcessSequence{runner: c.ProcessRunner(), capture: startEvidence(c.Evidence)}
+// NewProcessSequence starts one capture for the sequence. Its records and
+// uploads carry ctx's correlation attributes (see internal/logctx) plus the
+// evidence config's identities; ctx's cancellation does not end the capture.
+func (c Config) NewProcessSequence(ctx context.Context) *ProcessSequence {
+	return &ProcessSequence{runner: c.ProcessRunner(), capture: startEvidence(ctx, c.Evidence)}
 }
 
 func (s *ProcessSequence) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {

@@ -2,15 +2,18 @@ package demo
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -24,10 +27,20 @@ type Options struct {
 
 // Result is the aggregate demo outcome.
 type Result struct {
+	RunID      string
 	RunDir     string
 	Results    []providerResult
 	Failed     bool
 	ShortProof *StopProof
+	// Reason is the stable snake_case reason of a run that ended before
+	// completion (invalid options, image build, fixture or checkout failure),
+	// so the caller's failure record differentiates it without parsing the
+	// detail. It is empty for a completed run.
+	Reason string
+	// Completed is true when Run reached its end and logged
+	// demo_native_completed, which already records any failure; the caller
+	// must not log that failure a second time.
+	Completed bool
 }
 
 // StopProof records that a named container is gone and every host PID
@@ -53,7 +66,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if opts.RepoRoot == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return Result{}, err
+			return Result{Reason: "working_directory_unavailable"}, failure.Wrap("the working directory could not be determined", err)
 		}
 		opts.RepoRoot = wd
 	}
@@ -63,46 +76,49 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 	providers, err := selectedProviders(opts.Providers, opts.ShortTimeoutProvider)
 	if err != nil {
-		return Result{}, err
+		return Result{Reason: "options_invalid"}, err
 	}
 
 	runID := newRunID(time.Now())
+	// Records logged with ctx (image builds, containers, providers) carry the
+	// run's correlation.
+	ctx = logctx.With(ctx, "run_id", runID)
 	runDir := filepath.Join(opts.RepoRoot, ".agent-layer", "tmp", "native-demo-"+runID)
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		return Result{}, err
+		return Result{RunID: runID, Reason: "run_directory_unavailable"}, failure.Wrap("run directory could not be created", err)
 	}
 
 	printer := &statePrinter{}
 	printer.Line("run directory: " + runDir)
 
-	if err := containerrun.BuildImages(ctx, opts.RepoRoot, providers); err != nil {
+	if err := containerrun.BuildImages(ctx, opts.RepoRoot, runDir, providers); err != nil {
 		if ctx.Err() != nil {
-			return Result{RunDir: runDir}, ctx.Err()
+			return Result{RunID: runID, RunDir: runDir, Reason: "interrupted"}, ctx.Err()
 		}
-		return Result{RunDir: runDir}, err
+		return Result{RunID: runID, RunDir: runDir, Reason: "image_build_failed"}, err
 	}
 	printer.Line("provider images built")
 
 	fixture, err := materializeFixture(runDir, filepath.Join(opts.RepoRoot, "fixtures"))
 	if err != nil {
-		return Result{RunDir: runDir}, fmt.Errorf("materialize fixture: %w", err)
+		return Result{RunID: runID, RunDir: runDir, Reason: "fixture_unavailable"}, err
 	}
 
 	for _, provider := range providers {
 		checkout := filepath.Join(runDir, "providers", provider, "checkout")
-		if err := cloneCheckout(fixture.RepoDir, checkout); err != nil {
-			return Result{RunDir: runDir}, fmt.Errorf("clone %s: %w", provider, err)
+		if err := cloneCheckout(runDir, fixture.RepoDir, checkout); err != nil {
+			return Result{RunID: runID, RunDir: runDir, Reason: "checkout_failed"}, failure.Wrap(provider+" checkout: "+failure.Message(err), err)
 		}
-		head, err := gitOutput(checkout, "rev-parse", "HEAD")
+		head, err := gitOutput(runDir, checkout, "rev-parse", "HEAD")
 		if err != nil {
-			return Result{RunDir: runDir}, err
+			return Result{RunID: runID, RunDir: runDir, Reason: "checkout_failed"}, err
 		}
-		tree, err := gitOutput(checkout, "rev-parse", "HEAD^{tree}")
+		tree, err := gitOutput(runDir, checkout, "rev-parse", "HEAD^{tree}")
 		if err != nil {
-			return Result{RunDir: runDir}, err
+			return Result{RunID: runID, RunDir: runDir, Reason: "checkout_failed"}, err
 		}
 		if head != fixture.HeadCommit || tree != fixture.HeadTree {
-			return Result{RunDir: runDir}, fmt.Errorf("%s fixture identity mismatch", provider)
+			return Result{RunID: runID, RunDir: runDir, Reason: "fixture_identity_mismatch"}, failure.New(provider + " fixture identity mismatch")
 		}
 	}
 
@@ -115,14 +131,16 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		wg.Add(1)
 		go func(i int, provider string) {
 			defer wg.Done()
-			results[i] = runProvider(reviewCtx, opts.RepoRoot, runDir, runID, fixture, provider, printer)
+			results[i] = runProvider(reviewCtx, opts.RepoRoot, runDir, runID, fixture, provider, provider == opts.ShortTimeoutProvider, printer)
 		}(i, provider)
 	}
 	wg.Wait()
 
-	agg := Result{RunDir: runDir, Results: results}
+	agg := Result{RunID: runID, RunDir: runDir, Results: results}
 	var firstErr error
+	failedProviders := []string{}
 	for i := range results {
+		failed := false
 		class := reviewer.Classify(results[i].Err)
 		isShortProof := opts.ShortTimeoutProvider == results[i].Provider
 		if isShortProof {
@@ -137,58 +155,89 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				HostPIDCount:      len(results[i].HostPIDs),
 			}
 			if absentErr != nil || !agg.ShortProof.ContainerAbsent || !agg.ShortProof.HostProcessesGone {
-				agg.Failed = true
-				proofErr := fmt.Errorf("cancellation proof failed: container_absent=%t host_processes_gone=%t captured_pids=%d",
-					agg.ShortProof.ContainerAbsent, agg.ShortProof.HostProcessesGone, agg.ShortProof.HostPIDCount)
+				failed = true
+				proofErr := failure.New(fmt.Sprintf("cancellation proof failed: container_absent=%t host_processes_gone=%t captured_pids=%d",
+					agg.ShortProof.ContainerAbsent, agg.ShortProof.HostProcessesGone, agg.ShortProof.HostPIDCount))
 				if absentErr != nil {
-					proofErr = fmt.Errorf("cancellation proof failed: %w", absentErr)
+					proofErr = failure.Wrap("cancellation proof failed: container absence could not be confirmed", absentErr)
 				}
 				if firstErr == nil {
 					firstErr = proofErr
 				}
 			} else if class != reviewer.TimedOut && class != reviewer.Cancelled {
-				agg.Failed = true
+				failed = true
 				if firstErr == nil {
 					if results[i].Err != nil {
 						firstErr = results[i].Err
 					} else {
-						firstErr = fmt.Errorf("cancellation proof failed: provider completed before timeout")
+						firstErr = failure.New("cancellation proof failed: provider completed before timeout")
 					}
 				}
 			}
 		} else if class != reviewer.Success {
-			agg.Failed = true
+			failed = true
 			if firstErr == nil {
 				firstErr = results[i].Err
 			}
 		}
+		if failed {
+			agg.Failed = true
+			failedProviders = append(failedProviders, results[i].Provider)
+		}
 	}
-	if err := writeComparison(runDir, results); err != nil {
+	// A comparison-write failure fails the run but never replaces an earlier
+	// provider failure: the first failure stays the detail and the record
+	// says separately that the comparison is missing.
+	comparisonErr := writeComparison(runDir, results)
+	if comparisonErr != nil {
 		agg.Failed = true
-		printAggregate(printer, agg)
-		return agg, err
+		comparisonErr = failure.Wrap("provider comparison could not be written", comparisonErr)
+		firstErr = errors.Join(firstErr, comparisonErr)
 	}
 	printAggregate(printer, agg)
+	agg.Completed = true
+	logRunCompleted(ctx, agg, failedProviders, comparisonErr == nil, firstErr)
 	if agg.Failed {
 		return agg, firstErr
 	}
 	return agg, nil
 }
 
+// logRunCompleted records the aggregate demo result: INFO when every provider
+// met its expectation, otherwise ERROR with the failed providers, whether the
+// provider comparison was written, and the first failure's detail. Each
+// provider's own record is demo_native_provider_completed.
+func logRunCompleted(ctx context.Context, agg Result, failedProviders []string, comparisonWritten bool, firstErr error) {
+	attrs := []any{"run_dir", agg.RunDir, "failed", agg.Failed, "failed_providers", failedProviders, "comparison_written", comparisonWritten}
+	if !agg.Failed {
+		slog.InfoContext(ctx, "demo_native_completed", attrs...)
+		return
+	}
+	attrs = append(attrs, "detail", reviewer.FailureMessage(firstErr))
+	var classified *reviewer.Error
+	if errors.As(firstErr, &classified) {
+		attrs = append(attrs, "classification", string(classified.Classification), "phase", classified.Phase)
+	}
+	slog.ErrorContext(ctx, "demo_native_completed", attrs...)
+}
+
 func selectedProviders(requested []string, shortTimeoutProvider string) ([]string, error) {
 	if shortTimeoutProvider != "" {
 		if len(requested) != 0 {
-			return nil, errors.New("provider selection cannot be combined with a short-timeout provider")
+			return nil, failure.New("provider selection cannot be combined with a short-timeout provider")
 		}
 		if containerrun.Defaults[shortTimeoutProvider] == (containerrun.Selection{}) {
-			return nil, fmt.Errorf("unknown provider %q", shortTimeoutProvider)
+			return nil, failure.New("short-timeout provider is not a known provider (" + strings.Join(reviewer.IDs, ", ") + ")")
 		}
 		return []string{shortTimeoutProvider}, nil
 	}
 	return reviewer.SelectIDs(requested)
 }
 
-func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fixture, provider string, printer *statePrinter) providerResult {
+// runProvider runs one provider. expectTimeout marks the short-timeout
+// provider, whose timeout or cancellation is the expected outcome.
+func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fixture, provider string, expectTimeout bool, printer *statePrinter) providerResult {
+	ctx = logctx.With(ctx, "run_id", runID)
 	started := timeNow()
 	selection := containerrun.Defaults[provider]
 	base := filepath.Join(runDir, "providers", provider)
@@ -207,6 +256,7 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 			CheckoutDigest:    fixture.HeadTree,
 			Model:             selection.Model,
 			Reasoning:         selection.Reasoning,
+			ReviewIntensity:   selection.ReviewIntensity,
 			StartedAt:         started.Format(time.RFC3339),
 			Termination:       string(reviewer.LaunchFailed),
 			CheckoutIntegrity: "unknown",
@@ -214,19 +264,19 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 	}
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		result.Err = reviewerClass(reviewer.LaunchFailed, provider, "output", "output directory could not be created")
-		finalizeProvider(runDir, checkout, fixture, started, &result, printer)
+		finalizeProvider(ctx, runDir, checkout, fixture, started, expectTimeout, &result, printer)
 		return result
 	}
 	printer.Event(provider, "started")
 	if provider == reviewer.Antigravity {
 		if _, err := os.Stat(auth); err != nil {
 			result.Err = reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "subscription auth source is absent")
-			finalizeProvider(runDir, checkout, fixture, started, &result, printer)
+			finalizeProvider(ctx, runDir, checkout, fixture, started, expectTimeout, &result, printer)
 			return result
 		}
 	} else if !(provider == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "") && !reviewer.HasRequiredCredentials(provider, auth) {
 		result.Err = reviewerClass(reviewer.AuthenticationRequired, provider, "auth-source", "subscription auth source is absent")
-		finalizeProvider(runDir, checkout, fixture, started, &result, printer)
+		finalizeProvider(ctx, runDir, checkout, fixture, started, expectTimeout, &result, printer)
 		return result
 	}
 
@@ -247,21 +297,24 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 	if provider == reviewer.Claude {
 		job.ClaudeSetupTokenFile = os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE")
 	}
+	var secret containerrun.SecretProjection
 	if provider == reviewer.Antigravity {
-		secretFile, cleanup, secretErr := containerrun.ProjectAntigravitySecret(ctx, repoRoot)
+		var secretErr error
+		secret, secretErr = containerrun.ProjectAntigravitySecret(ctx, repoRoot)
 		if secretErr != nil {
 			if ctx.Err() != nil {
 				result.Err = containerrun.ClassifyWait(provider, ctx.Err())
 			} else {
 				result.Err = reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "subscription secret could not be projected")
 			}
-			finalizeProvider(runDir, checkout, fixture, started, &result, printer)
+			finalizeProvider(ctx, runDir, checkout, fixture, started, expectTimeout, &result, printer)
 			return result
 		}
-		if cleanup != nil {
-			defer cleanup()
+		secret.LogUnavailable("run_id", runID, "container", name)
+		if secret.Cleanup != nil {
+			defer secret.Cleanup()
 		}
-		job.SecretFile = secretFile
+		job.SecretFile = secret.Path
 	}
 	pids, runErr := containerrun.Run(ctx, job)
 	result.HostPIDs = pids
@@ -271,24 +324,24 @@ func runProvider(ctx context.Context, repoRoot, runDir, runID string, fixture Fi
 			// termination signal and write "cancelled", but that must not hide the
 			// host-side timeout which caused the termination.
 			result.Err = containerrun.ClassifyWait(provider, runErr)
-		} else if statusErr := readStatusError(outputDir, provider); statusErr != nil {
-			result.Err = statusErr
+		} else if statusErr := containerrun.ReadStatusFile(outputDir, provider, false); statusErr != nil {
+			result.Err = secret.ExplainAuthFailure(provider, statusErr)
 		} else {
 			result.Err = containerrun.ClassifyWait(provider, runErr)
 		}
-	} else if statusErr := readStatusError(outputDir, provider); statusErr != nil {
-		result.Err = statusErr
+	} else if statusErr := containerrun.ReadStatusFile(outputDir, provider, true); statusErr != nil {
+		result.Err = secret.ExplainAuthFailure(provider, statusErr)
 	} else if _, _, err := artifactMeta(result.Output); err != nil {
 		result.Err = reviewerClass(reviewer.InvalidOutput, provider, "output", "native output is missing")
 	}
-	finalizeProvider(runDir, checkout, fixture, started, &result, printer)
+	finalizeProvider(ctx, runDir, checkout, fixture, started, expectTimeout, &result, printer)
 	return result
 }
 
-func finalizeProvider(runDir, checkout string, fixture Fixture, started time.Time, result *providerResult, printer *statePrinter) {
+func finalizeProvider(ctx context.Context, runDir, checkout string, fixture Fixture, started time.Time, expectTimeout bool, result *providerResult, printer *statePrinter) {
 	completed := timeNow()
 	result.Elapsed = completed.Sub(started)
-	integrity, integrityErr := checkoutIntegrity(checkout, fixture.HeadCommit, fixture.HeadTree)
+	integrity, integrityErr := checkoutIntegrity(runDir, checkout, fixture.HeadCommit, fixture.HeadTree)
 	if integrityErr != nil {
 		integrity = "unknown"
 	}
@@ -321,41 +374,64 @@ func finalizeProvider(runDir, checkout string, fixture Fixture, started time.Tim
 	result.Manifest.Termination = string(class)
 	result.Manifest.Outcome = outcomeOf(class)
 	result.Manifest.CheckoutIntegrity = integrity
+	recordFailure(&result.Manifest, result.Err)
 	if err := writeManifest(filepath.Join(runDir, "providers", result.Provider, "output", "manifest.json"), result.Manifest); err != nil {
 		result.Err = reviewerClass(reviewer.LaunchFailed, result.Provider, "manifest", "manifest could not be written")
 		class = reviewer.LaunchFailed
 		result.Manifest.Termination = string(class)
 		result.Manifest.Outcome = outcomeOf(class)
+		recordFailure(&result.Manifest, result.Err)
 	}
-	printer.Event(result.Provider, string(class), result.Manifest.Elapsed, integrity)
+	extra := []string{result.Manifest.Elapsed, integrity}
+	if result.Manifest.FailurePhase != "" {
+		extra = append(extra, "phase="+result.Manifest.FailurePhase)
+	}
+	printer.Event(result.Provider, string(class), extra...)
+	logProviderCompleted(ctx, *result, class, expectTimeout)
 }
 
-func readStatusError(outputDir, provider string) error {
-	data, err := os.ReadFile(filepath.Join(outputDir, "status.json"))
-	if err != nil {
-		return nil
+// logProviderCompleted emits one structured record per provider: INFO on
+// success or on the short-timeout provider's expected timeout, WARN on any
+// other failure (the aggregate demo_native_completed is the run's ERROR, and
+// also reports a failed cancellation proof), with the provider's own
+// classification, phase and detail.
+func logProviderCompleted(ctx context.Context, result providerResult, class reviewer.Classification, expectTimeout bool) {
+	attrs := []any{"provider", result.Provider, "container", result.Container, "classification", string(class),
+		"elapsed_ms", result.Elapsed.Milliseconds(), "checkout_integrity", result.Manifest.CheckoutIntegrity}
+	if expectTimeout {
+		attrs = append(attrs, "expected_timeout", true)
 	}
-	var status struct {
-		Classification reviewer.Classification `json:"classification"`
-		Phase          string                  `json:"phase"`
-		Message        string                  `json:"message"`
-		ExitCode       *int                    `json:"exit_code"`
-		Signal         string                  `json:"signal"`
+	if result.Err == nil {
+		slog.InfoContext(ctx, "demo_native_provider_completed", attrs...)
+		return
 	}
-	if err := json.Unmarshal(data, &status); err != nil {
-		return reviewerClass(reviewer.InvalidOutput, provider, "status", "status file could not be parsed")
+	attrs = append(attrs, "phase", result.Manifest.FailurePhase, "detail", reviewer.FailureMessage(result.Err))
+	level := slog.LevelWarn
+	if expectTimeout && (class == reviewer.TimedOut || class == reviewer.Cancelled) {
+		level = slog.LevelInfo
 	}
-	if status.Classification == "" || status.Classification == reviewer.Success {
-		return nil
+	if result.Manifest.NativeExitCode != nil {
+		attrs = append(attrs, "exit_code", *result.Manifest.NativeExitCode)
 	}
-	return &reviewer.Error{
-		Provider:       provider,
-		Classification: status.Classification,
-		Phase:          status.Phase,
-		Message:        status.Message,
-		ExitCode:       status.ExitCode,
-		Signal:         status.Signal,
+	if result.Manifest.NativeSignal != "" {
+		attrs = append(attrs, "signal", result.Manifest.NativeSignal)
 	}
+	slog.Log(ctx, level, "demo_native_provider_completed", attrs...)
+}
+
+// recordFailure keeps each provider's own failure phase and MAR-authored
+// message in its manifest, so every failed provider stays diagnosable.
+func recordFailure(manifest *Manifest, err error) {
+	manifest.FailurePhase = ""
+	manifest.Failure = ""
+	if err == nil {
+		return
+	}
+	var classified *reviewer.Error
+	if errors.As(err, &classified) {
+		manifest.FailurePhase = classified.Phase
+	}
+	manifest.Failure = reviewer.FailureMessage(err)
 }
 
 func reviewerClass(class reviewer.Classification, provider, phase, message string) error {

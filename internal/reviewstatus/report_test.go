@@ -2,6 +2,7 @@ package reviewstatus
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +11,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -21,26 +24,68 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 const runID = "testrun000000001"
 const normID = "testnorm00000001"
 const executionARN = "arn:aws:states:us-east-1:123456789012:execution:review:test"
 
+// evidenceStore is the artifact store boundary: writes land in objects under
+// full keys; reads also see the harness's run-relative artifacts.
 type evidenceStore struct {
-	artifacts.Store
-	objects map[string][]byte
-	fail    bool
+	objects  map[string][]byte
+	run      map[string][]byte
+	fail     bool
+	failWith error // write failure returned instead of the generic one
 }
 
+func (s *evidenceStore) HeadBucket(context.Context, string) error { return nil }
 func (s *evidenceStore) PutImmutable(_ context.Context, _, key string, r io.Reader, _ int64, _, _ string) error {
+	if s.failWith != nil {
+		return s.failWith
+	}
 	if s.fail {
 		return errors.New("backend secret payload")
 	}
 	b, err := io.ReadAll(r)
+	if prior, ok := s.get(key); ok && string(prior) != string(b) {
+		return errors.New("immutable object already exists")
+	}
 	s.objects[key] = b
 	return err
 }
+func (s *evidenceStore) get(key string) ([]byte, bool) {
+	if b, ok := s.objects[key]; ok {
+		return b, true
+	}
+	b, ok := s.run[strings.TrimPrefix(key, "runs/"+runID+"/")]
+	return b, ok && strings.HasPrefix(key, "runs/"+runID+"/")
+}
+func (s *evidenceStore) GetExact(_ context.Context, _, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
+	b, ok := s.get(key)
+	if !ok {
+		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey"}
+	}
+	if int64(len(b)) > maxBytes {
+		return 0, "", errors.New("object exceeds limit")
+	}
+	_, err := dest.Write(b)
+	size, sum := artifacts.HashBytes(b)
+	return size, sum, err
+}
+func (s *evidenceStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sum string) error {
+	b, ok := s.get(key)
+	if !ok {
+		return &smithy.GenericAPIError{Code: "NoSuchKey"}
+	}
+	if gotSize, gotSum := artifacts.HashBytes(b); gotSize != size || gotSum != sum {
+		return errors.New("checksum mismatch")
+	}
+	_, err := dest.Write(b)
+	return err
+}
+
 func TestReporterRetainsOnlySafeControlAndCheckTiming(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
@@ -52,12 +97,12 @@ func TestReporterRetainsOnlySafeControlAndCheckTiming(t *testing.T) {
 	for _, b := range s.objects {
 		all.Write(b)
 	}
-	if strings.Contains(all.String(), "secret input") || !strings.Contains(all.String(), "workflow-timing.v1") || !strings.Contains(all.String(), "github_check_update") {
+	if strings.Contains(all.String(), "secret input") || !strings.Contains(all.String(), "workflow-timing.v2") || !strings.Contains(all.String(), "github_check_update") {
 		t.Fatal("unsafe or absent retained telemetry")
 	}
 	s.fail = true
-	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err == nil || strings.Contains(err.Error(), "secret") {
-		t.Fatalf("unsafe or missing retention error: %v", err)
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+		t.Fatalf("lost timing evidence failed the report: %v", err)
 	}
 }
 
@@ -84,6 +129,8 @@ func (s *executionStub) GetExecutionHistory(_ context.Context, in *sfn.GetExecut
 }
 
 type harness struct {
+	t          *testing.T
+	store      *evidenceStore
 	r          Reporter
 	execution  *executionStub
 	objects    map[string][]byte
@@ -96,7 +143,8 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	h := &harness{objects: map[string][]byte{}}
+	h := &harness{t: t, objects: map[string][]byte{}}
+	h.store = &evidenceStore{objects: map[string][]byte{}, run: h.objects}
 	h.input = cloudstage.PrepareRequest{RunID: runID, Repository: "acme/widget", PullNumber: 7, Bucket: "test-artifacts", NormalizationAttemptID: normID, Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}, {Provider: "claude", ProviderAttemptID: "claudeattempt001"}}}
 	raw, _ := json.Marshal(h.input)
 	h.execution = &executionStub{description: sfn.DescribeExecutionOutput{Input: aws.String(string(raw)), Status: types.ExecutionStatusRunning}}
@@ -140,7 +188,7 @@ func newHarness(t *testing.T) *harness {
 		}
 	}))
 	t.Cleanup(server.Close)
-	h.r = Reporter{SFN: h.execution, ExecutionPrefix: "arn:aws:states:us-east-1:123456789012:execution:", Bucket: h.input.Bucket,
+	h.r = Reporter{SFN: h.execution, Evidence: h.store, ExecutionPrefix: "arn:aws:states:us-east-1:123456789012:execution:", Bucket: h.input.Bucket,
 		Read: func(_ context.Context, key string) ([]byte, error) {
 			return h.objects[strings.TrimPrefix(key, "runs/"+runID+"/")], nil
 		},
@@ -216,19 +264,54 @@ func (h *harness) prepared() {
 	h.put("run-manifest.json", prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1}, PullRequest: 7, BaseCommit: strings.Repeat("c", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("c", 40), SelectedReviewers: []string{"codex", "claude"}, PreparedAt: "2026-09-07T00:00:00Z", Artifacts: arts})
 	h.put("preparation.json", map[string]bool{"duplicate_head": false})
 }
+func nativeBody(provider string) []byte {
+	return []byte("The " + provider + " review found that the parser panics on empty input.\n")
+}
 func (h *harness) provider(index int, class string) {
 	p := h.input.Providers[index]
-	m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: runID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1}, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
+	m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: strings.Repeat("a", 64), RunManifestSizeBytes: 1}, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
 	if class == "success" {
+		body := nativeBody(p.Provider)
 		m.Outcome = "success"
-		m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: 1, SHA256: strings.Repeat("a", 64)}
+		size, sum := artifacts.HashBytes(body)
+		m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: size, SHA256: sum}
+		h.objects[manifests.ProviderOutputPath(p.Provider, p.ProviderAttemptID)] = body
 	}
 	if raw := h.objects["run-manifest.json"]; raw != nil {
 		m.Input.RunManifestSizeBytes, m.Input.RunManifestSHA256 = artifacts.HashBytes(raw)
 	}
 	h.put(manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID), m)
 }
-func (h *harness) normalized(class string) {
+
+// extraction commits one branch's extraction through the stage boundary the
+// extraction task uses. runErr nil commits a verified one-finding extraction.
+func (h *harness) extraction(index int, runErr error) stage.ExtractionResult {
+	h.t.Helper()
+	p := h.input.Providers[index]
+	ctx := context.Background()
+	work, err := stage.PrepareExtraction(ctx, h.store, h.input.Bucket, stage.ExtractionIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: normID})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	capture := []byte(`{"version":"execution-evidence.v1","complete":true,"chunks":[]}`)
+	evidence := "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), normID, "evidence/call-01/index.json")
+	h.store.objects[evidence] = capture
+	size, sum := artifacts.HashBytes(capture)
+	body := nativeBody(p.Provider)
+	doc, _ := json.Marshal(normalize.FindingDocument{Version: normalize.ExtractionSchemaVersion, SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(body)), NextID: 2, Complete: true,
+		Selections: []normalize.FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(body) - 1, Comment: "### Empty input panics\n\nThe parser panics on empty input."}}})
+	result := normalize.PipelineResult{Log: []normalize.CallRecord{{ExecutionEvidence: &reviewer.EvidenceReference{Path: evidence, Complete: true, SizeBytes: size, SHA256: sum}}}, LogBytes: []byte("[]\n")}
+	if runErr == nil {
+		result.Extraction = doc
+	}
+	committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: h.store, Work: work, Started: time.Now().Add(-time.Minute), Result: result, RunErr: runErr})
+	if !stage.ExtractionCommitted(committed) || (runErr == nil) != (committed.Status == manifests.ExtractionRecorded) {
+		h.t.Fatalf("extraction was not committed as requested: %+v", committed)
+	}
+	return committed
+}
+
+func (h *harness) normalized(class string, warnings ...manifests.FidelityWarningRecord) {
 	sha := strings.Repeat("a", 64)
 	retained := func(path string) *manifests.RetainedObject {
 		return &manifests.RetainedObject{Path: path, SizeBytes: 1, SHA256: sha}
@@ -238,15 +321,20 @@ func (h *harness) normalized(class string) {
 	}
 	m := manifests.NormalizationAttempt{SchemaVersion: manifests.NormalizationAttemptSchema, RunID: runID, NormalizationAttemptID: normID, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
 	if class == "success" {
+		_, groupVersion, _ := normalize.InstructionFor(normalize.OpGroup)
 		m.Outcome = "success"
 		m.NormalizedOutput = retained("normalized-output")
-		m.ModelInput = retained("model-input")
-		m.DraftOutput = retained("draft-output")
 		m.CallLog = retained("call-log")
-		m.RawModelOutputSHA256 = sha
-		m.Instruction = &manifests.VersionedObject{Path: "instruction", SizeBytes: 1, SHA256: sha, Version: normalize.InstructionVersion}
+		m.Instruction = &manifests.VersionedObject{Path: "instruction", SizeBytes: 1, SHA256: sha, Version: groupVersion}
 		m.OutputSchema = &manifests.VersionedObject{Path: "output-schema", SizeBytes: 1, SHA256: sha, Version: normalize.SchemaVersion}
-		m.Input = &manifests.NormalizationInput{RunManifest: linked("run-manifest.json"), Diff: linked("diff.patch"), ModelInput: linked("model-input"), Providers: []manifests.NormalizationProviderInput{{Provider: "codex", ProviderAttemptID: h.input.Providers[0].ProviderAttemptID, AttemptManifest: linked(manifests.ProviderAttemptPath("codex", h.input.Providers[0].ProviderAttemptID))}}}
+		m.Input = &manifests.NormalizationInput{RunManifest: linked("run-manifest.json"), Diff: linked("diff.patch"), Providers: []manifests.NormalizationProviderInput{{Provider: "codex", ProviderAttemptID: h.input.Providers[0].ProviderAttemptID, AttemptManifest: linked(manifests.ProviderAttemptPath("codex", h.input.Providers[0].ProviderAttemptID))}}}
+		if warnings == nil {
+			warnings = []manifests.FidelityWarningRecord{}
+		}
+		raw, _ := json.Marshal(manifests.FidelityWarnings{SchemaVersion: manifests.FidelityWarningsSchema, RunID: runID, NormalizationAttemptID: normID, Warnings: warnings})
+		h.objects[manifests.NormalizationWarningsPath(normID)] = raw
+		size, sum := artifacts.HashBytes(raw)
+		m.Warnings = &manifests.RetainedObject{Path: manifests.NormalizationWarningsName, SizeBytes: size, SHA256: sum}
 	}
 	h.put(manifests.NormalizationAttemptPath(normID), m)
 }
@@ -342,7 +430,11 @@ func TestOperationalOutcomes(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
 			h.provider(0, "success")
+			h.extraction(0, nil)
 			h.provider(1, tc.provider)
+			if tc.provider == "success" {
+				h.extraction(1, nil)
+			}
 			h.normalized(tc.norm)
 			h.execution.description.Status = tc.status
 			h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, tc.final)}

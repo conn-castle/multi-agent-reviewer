@@ -2,6 +2,7 @@ package demo
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,14 +10,24 @@ import (
 	"text/tabwriter"
 )
 
+// statePrinter writes the human progress lines and summary to w (stdout when
+// nil). Structured diagnostics go to the slog records instead.
 type statePrinter struct {
 	mu sync.Mutex
+	w  io.Writer
+}
+
+func (p *statePrinter) out() io.Writer {
+	if p.w == nil {
+		return os.Stdout
+	}
+	return p.w
 }
 
 func (p *statePrinter) Line(text string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	fmt.Println(text)
+	fmt.Fprintln(p.out(), text)
 }
 
 func (p *statePrinter) Event(provider, state string, extra ...string) {
@@ -26,16 +37,17 @@ func (p *statePrinter) Event(provider, state string, extra ...string) {
 	if len(extra) > 0 {
 		line += "  " + strings.Join(extra, "  ")
 	}
-	fmt.Println(line)
+	fmt.Fprintln(p.out(), line)
 }
 
 func printAggregate(printer *statePrinter, agg Result) {
 	printer.mu.Lock()
 	defer printer.mu.Unlock()
-	fmt.Println()
-	fmt.Println("native review summary")
-	fmt.Println("run directory:", agg.RunDir)
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	out := printer.out()
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "native review summary")
+	fmt.Fprintln(out, "run directory:", agg.RunDir)
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "provider\toutcome\telapsed\ttermination\tintegrity\tartifact")
 	for _, result := range agg.Results {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -48,9 +60,9 @@ func printAggregate(printer *statePrinter, agg Result) {
 		)
 	}
 	_ = w.Flush()
-	fmt.Println("side-by-side reviews:", filepath.Join(agg.RunDir, "comparison.md"))
+	fmt.Fprintln(out, "side-by-side reviews:", filepath.Join(agg.RunDir, "comparison.md"))
 	if agg.ShortProof != nil {
-		fmt.Printf("cancellation proof: container %s absent=%t host_processes_gone=%t captured_pids=%d\n",
+		fmt.Fprintf(out, "cancellation proof: container %s absent=%t host_processes_gone=%t captured_pids=%d\n",
 			agg.ShortProof.Container, agg.ShortProof.ContainerAbsent, agg.ShortProof.HostProcessesGone, agg.ShortProof.HostPIDCount)
 	}
 }

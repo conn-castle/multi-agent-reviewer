@@ -2,56 +2,38 @@ package normalize
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
-func TestComposeModelInputLabelsProvidersAndUnavailableReviews(t *testing.T) {
-	diff := []byte("diff --git a/README b/README\n")
-	got, err := ComposeModelInput([]ProviderSource{
-		{Provider: reviewer.Codex, Classification: string(reviewer.Success), Body: []byte("codex native\n")},
-		{Provider: reviewer.Claude, Classification: string(reviewer.NativeFailed)},
-	}, diff)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var payload struct {
-		Sources []ProviderSource `json:"sources"`
-		Diff    string           `json:"diff"`
-	}
-	if err := json.Unmarshal(got, &payload); err != nil {
-		t.Fatal(err)
-	}
-	if len(payload.Sources) != 2 || payload.Sources[0].Provider != "codex" || string(payload.Sources[0].Body) != "codex native\n" {
-		t.Fatal("available source lost")
-	}
-	if payload.Sources[1].Provider != "claude" || payload.Sources[1].Classification != "native_failed" || len(payload.Sources[1].Body) != 0 {
-		t.Fatal("unavailable provider lost")
-	}
-	if payload.Diff != string(diff) {
-		t.Fatal("reviewed diff changed")
-	}
-}
-
-func TestComposeModelInputRejectsOversizedNativeBody(t *testing.T) {
+func TestSourceBoundsAndIdentityAreCheckedBeforeAnyModelCall(t *testing.T) {
 	body := bytes.Repeat([]byte("a"), NativeBodyLimitBytes+1)
-	_, err := ComposeModelInput([]ProviderSource{
-		{Provider: reviewer.Grok, Classification: string(reviewer.Success), Body: body},
-	}, []byte("diff\n"))
-	if err == nil || !strings.Contains(err.Error(), "native review exceeds the size limit") {
-		t.Fatalf("err=%v", err)
+	n := &coreAgent{}
+	if _, err := RunExtraction(context.Background(), n, coreWork(t), ProviderSource{Provider: reviewer.Grok, Classification: string(reviewer.Success), Body: body}); err == nil || !strings.Contains(err.Error(), "native review exceeds the size limit") {
+		t.Fatalf("oversized review: %v", err)
 	}
-}
-
-func TestComposeModelInputRejectsOversizedDiff(t *testing.T) {
-	_, err := ComposeModelInput([]ProviderSource{
-		{Provider: reviewer.Codex, Classification: string(reviewer.NativeFailed)},
-	}, bytes.Repeat([]byte("d"), DiffLimitBytes+1))
-	if err == nil || !strings.Contains(err.Error(), "reviewed diff exceeds the size limit") {
-		t.Fatalf("err=%v", err)
+	available := ProviderSource{Provider: reviewer.Codex, Classification: string(reviewer.Success), Body: []byte("No issues.\n")}
+	big := coreWork(t)
+	big.Diff = bytes.Repeat([]byte("d"), DiffLimitBytes+1)
+	if _, err := RunGrouping(context.Background(), n, big, []ProviderSource{available}, nil); err == nil || !strings.Contains(err.Error(), "reviewed diff exceeds the size limit") {
+		t.Fatalf("oversized diff: %v", err)
+	}
+	for name, sources := range map[string][]ProviderSource{
+		"no reviewers":           nil,
+		"duplicate reviewer":     {available, available},
+		"unknown provider":       {{Provider: "other", Body: []byte("x")}},
+		"unexplained missing":    {available, {Provider: reviewer.Claude}},
+		"missing marked success": {available, {Provider: reviewer.Claude, Classification: string(reviewer.Success)}},
+	} {
+		if _, err := RunGrouping(context.Background(), n, coreWork(t), sources, nil); reviewer.Classify(err) != reviewer.InvalidRequest {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if len(n.calls) != 0 {
+		t.Fatalf("invalid sources reached the model: %v", n.calls)
 	}
 }
 
@@ -87,25 +69,5 @@ func TestDisplayNameUsesConfiguredLabelAndEscapesMarkdown(t *testing.T) {
 	hostedLegacy := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "claude", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
 	if hostedLegacy != "Claude · opus · high reasoning · medium review" || strings.Contains(hostedLegacy, " · claude · ") {
 		t.Fatalf("hosted legacy=%q", hostedLegacy)
-	}
-}
-
-func TestComposeModelInputAcceptsMaximumBoundedPieces(t *testing.T) {
-	if ModelInputLimitBytes != 13<<20 {
-		t.Fatalf("model input limit=%d", ModelInputLimitBytes)
-	}
-	diff := bytes.Repeat([]byte("d"), DiffLimitBytes)
-	body := bytes.Repeat([]byte("b"), NativeBodyLimitBytes)
-	got, err := ComposeModelInput([]ProviderSource{
-		{Provider: reviewer.Codex, Classification: string(reviewer.Success), Body: body},
-		{Provider: reviewer.Claude, Classification: string(reviewer.Success), Body: body},
-		{Provider: reviewer.Antigravity, Classification: string(reviewer.Success), Body: body},
-		{Provider: reviewer.Grok, Classification: string(reviewer.Success), Body: body},
-	}, diff)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if int64(len(got)) > ModelInputLimitBytes {
-		t.Fatalf("composed=%d", len(got))
 	}
 }

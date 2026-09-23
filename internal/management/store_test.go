@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -11,6 +12,8 @@ import (
 	dbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 )
 
 type fakeDynamo struct {
@@ -297,5 +300,56 @@ func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
 	}
 	if _, err = ConfigureGenerated(ctx, &generatedRaceParameters{stored: string(raw)}, f.h.GitHub, "owner", "client", "different"); err == nil {
 		t.Fatal("mismatched concurrent write accepted")
+	}
+}
+
+// outputsParameters fails the deployment-outputs read with err and records
+// whether configuration was written.
+type outputsParameters struct {
+	err   error
+	wrote bool
+}
+
+func (p *outputsParameters) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	return nil, p.err
+}
+func (p *outputsParameters) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	return &ssm.GetParametersOutput{}, nil
+}
+func (p *outputsParameters) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	p.wrote = true
+	return &ssm.PutParameterOutput{}, nil
+}
+
+func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, message, code string
+		err                         error
+	}{
+		{"absent", "outputs_missing", "install a release with management support", "", &ssmtypes.ParameterNotFound{Message: aws.String("raw-ssm-message")}},
+		{"throttled", "outputs_read_failed", "management deployment outputs could not be read (ThrottlingException); rerun this command", "ThrottlingException", &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-ssm-message"}},
+		{"denied", "outputs_read_failed", "management deployment outputs could not be read (AccessDeniedException); rerun this command", "AccessDeniedException", &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			p := &outputsParameters{err: tc.err}
+			_, err := Configure(context.Background(), p, f.h.GitHub, "owner", "client", "secret", false)
+			if err == nil || !strings.Contains(err.Error(), tc.message) || strings.Contains(err.Error(), "raw-ssm-message") {
+				t.Fatalf("configure error: %v", err)
+			}
+			if got := reasonOf(err, ""); got != tc.reason {
+				t.Fatalf("reason=%s, want %s", got, tc.reason)
+			}
+			d, ok := artifacts.ServiceDetails(err)
+			if tc.code != "" && (!ok || d.Code != tc.code || d.Service != "SSM" || d.Operation != "GetParameter") {
+				t.Fatalf("service metadata: %+v %v", d, ok)
+			}
+			if tc.code != "" && strings.Contains(err.Error(), "install a release") {
+				t.Fatal("retryable read told the operator to install a release")
+			}
+			if p.wrote {
+				t.Fatal("configuration written without deployment outputs")
+			}
+		})
 	}
 }

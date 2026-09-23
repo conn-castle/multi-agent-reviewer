@@ -1,11 +1,14 @@
 package reviewer
 
 import (
-	"fmt"
 	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // SelectIDs returns the canonical provider list, defaulting to all four.
+// Failures are MAR-authored; an unknown value is operator input and is never
+// repeated.
 func SelectIDs(requested []string) ([]string, error) {
 	if len(requested) == 0 {
 		return append([]string(nil), IDs...), nil
@@ -15,13 +18,14 @@ func SelectIDs(requested []string) ([]string, error) {
 	for _, raw := range requested {
 		provider := strings.TrimSpace(raw)
 		if provider == "" {
-			return nil, fmt.Errorf("provider selection contains an empty value")
+			return nil, failure.New("provider selection contains an empty value")
 		}
 		if _, ok := Map(Config{})[provider]; !ok {
-			return nil, fmt.Errorf("unknown provider %q", provider)
+			return nil, failure.New("provider selection names an unknown provider; use " + strings.Join(IDs, ", "))
 		}
 		if _, dup := seen[provider]; dup {
-			return nil, fmt.Errorf("provider %q was selected more than once", provider)
+			// provider is a known ID here, so naming it is safe.
+			return nil, failure.New("provider " + provider + " was selected more than once")
 		}
 		seen[provider] = struct{}{}
 		providers = append(providers, provider)

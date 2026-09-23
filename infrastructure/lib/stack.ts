@@ -65,11 +65,89 @@ interface StageTask {
   timeoutSeconds?: number;
 }
 
+// The workflow deadline must exceed the worst sequential stage path so the
+// reconciliation gate and reporting run before Step Functions ends the
+// execution as TIMED_OUT. That path counts every task deadline, each retry
+// that can rerun work (including Lambda service and client exceptions, which
+// can follow a completed invocation), the maximum backoff of every retrier
+// (reporting runs with reserved concurrency one, so its throttling retries are
+// routine), and an allowance for each failed launch that precedes a relaunch,
+// whose duration ECS rather than this stack decides. The roster limit of 10
+// enabled reviewers keeps every branch in one Map wave.
 const WORKFLOW_RUNTIME = {
-  timeout_seconds: 3 * 60 * 60,
+  timeout_seconds: 5 * 60 * 60,
   provider_concurrency: 40,
   platform_version: "LATEST",
 };
+
+// Objects the provider-attempt loader verifies: manifest, native source, and
+// orchestration launch evidence for a reconciled launch failure.
+const NATIVE_SOURCE_OBJECTS = [
+  "runs/*/providers/*/review/*/manifest.json",
+  "runs/*/providers/*/review/*/native-output",
+  "runs/*/providers/*/review/*/evidence/launch/*.json",
+];
+
+// Objects the extraction reader verifies. Execution evidence chunks are not
+// read; only their index is checked.
+const EXTRACTION_OBJECTS = [
+  ...[
+    "manifest.json",
+    "instruction",
+    "extraction-output",
+    "call-log",
+    "launch-evidence",
+  ].map((name) => `runs/*/extraction/*/*/${name}`),
+  "runs/*/extraction/*/*/evidence/*/index.json",
+];
+
+// The only extraction objects trusted orchestration records for a branch whose
+// extraction task ended without committing a manifest.
+const EXTRACTION_FAILURE_OBJECTS = [
+  "runs/*/extraction/*/*/launch-evidence",
+  "runs/*/extraction/*/*/manifest.json",
+];
+
+// Run objects Prepare commits through artifacts.PutVerified. Recovering an
+// ambiguous write first lists the exact key as a prefix, so an absent object
+// is proven absent instead of read back as a denied GET.
+const PREPARED_RUN_OBJECTS = [
+  "runs/*/checkout.tar.gz",
+  "runs/*/diff.patch",
+  "runs/*/run-manifest.json",
+];
+
+// The completion manifests Finalize probes by exact key before reading. Its
+// ListBucket is conditioned to these keys, so an uncommitted completion
+// manifest is proven absent rather than read as a denied GET. The run
+// manifest must exist by then and is read without a probe.
+const FINALIZE_EXACT_OBJECTS = [
+  "runs/*/providers/*/review/*/manifest.json",
+  "runs/*/normalization/*/manifest.json",
+];
+
+// Every object the review-status Lambda reads. Its ListBucket is conditioned
+// to the same keys: an exact-key list probe distinguishes an absent object
+// from denied access without enumerating unrelated keys.
+const REPORTING_READS = [
+  "runs/*/head.json",
+  "runs/*/preparation.json",
+  "runs/*/run-manifest.json",
+  ...NATIVE_SOURCE_OBJECTS,
+  ...EXTRACTION_OBJECTS,
+  "runs/*/normalization/*/manifest.json",
+  "runs/*/normalization/*/warnings",
+];
+
+// Highest zero-based review launch attempt: manifests.MaxLaunchAttempt and the
+// provider-launch-evidence schema's launch_attempt maximum.
+const MAX_LAUNCH_ATTEMPT = 2;
+
+const EXTRACTION_STATUSES = [
+  "recorded",
+  "failed",
+  "skipped_native_failure",
+] as const;
 
 function requirePositiveInteger(name: string, value: number): number {
   if (cdk.Token.isUnresolved(value)) return value;
@@ -130,7 +208,10 @@ export class ReviewerStack extends cdk.Stack {
       props.artifactBucketName,
     );
     // Sole CloudFormation owner of this bucket policy; PutBucketPolicy replaces
-    // the complete document. Principal "*" also denies IAM administrators.
+    // the complete document. Principal "*" also denies IAM administrators
+    // while the stack exists. The policy keeps CloudFormation's default Delete
+    // policy: removing the stack removes it, and the retained, versioned bucket
+    // then relies on IAM and versioning alone.
     new s3.CfnBucketPolicy(this, "ArtifactsPolicy", {
       bucket: props.artifactBucketName,
       policyDocument: {
@@ -160,6 +241,9 @@ export class ReviewerStack extends cdk.Stack {
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
       securityGroup: efsSg,
       encrypted: true,
+      // Emits a file-system policy that refuses anonymous (non-IAM) NFS
+      // clients, so every mount needs the access-point-scoped ClientMount.
+      allowAnonymousAccess: false,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
     const accessPoints = {
@@ -262,7 +346,10 @@ export class ReviewerStack extends cdk.Stack {
       githubKey,
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
-      s3WritePrefix: "runs/",
+      // Durable phase timing is write-only; the prepared snapshot and the
+      // preparation result are verified writes.
+      s3WritePrefix: "runs/*/preparation/timing/",
+      s3VerifiedWrites: [...PREPARED_RUN_OBJECTS, "runs/*/preparation.json"],
       s3ReadPatterns: ["runs/*/execution-input.json"],
     });
     const fixturePrepareTask = trustedStage(this, "FixturePrepareTask", {
@@ -272,7 +359,7 @@ export class ReviewerStack extends cdk.Stack {
       command: ["cloud-stage", "fixture-prepare"],
       securityGroup: prepareSg,
       bucket,
-      s3WritePrefix: "runs/",
+      s3VerifiedWrites: PREPARED_RUN_OBJECTS,
       s3ReadPatterns: ["runs/*/execution-input.json"],
     });
 
@@ -312,6 +399,32 @@ export class ReviewerStack extends cdk.Stack {
       reviewTasks[provider].imageDigest = props.imageDigests[provider];
     }
 
+    // Extraction reads only its verified run/native source and writes only its
+    // own prefix. Grouping (the normalize stage) reads committed extractions
+    // and the diff. Neither reads the checkout; the normalizer image is shared.
+    const extractionReads = [
+      "runs/*/run-manifest.json",
+      ...NATIVE_SOURCE_OBJECTS,
+    ];
+    const groupingReads = [
+      "runs/*/run-manifest.json",
+      "runs/*/execution-input.json",
+      "runs/*/diff.patch",
+      ...NATIVE_SOURCE_OBJECTS,
+      ...EXTRACTION_OBJECTS,
+    ];
+    const extractTask = providerStage(this, "ExtractTask", {
+      cpu: 512,
+      memory: 2048,
+      image: providerImages.codex,
+      command: ["cloud-stage", "extract"],
+      securityGroup: modelSg,
+      bucket,
+      s3ReadPatterns: extractionReads,
+      s3WritePrefix: "runs/*/extraction/",
+      authFs,
+      accessPoint: accessPoints.codex,
+    });
     const normalizeTask = providerStage(this, "NormalizeTask", {
       cpu: 512,
       memory: 2048,
@@ -319,12 +432,7 @@ export class ReviewerStack extends cdk.Stack {
       command: ["cloud-stage", "normalize"],
       securityGroup: modelSg,
       bucket,
-      s3ReadPatterns: [
-        "runs/*/run-manifest.json",
-        "runs/*/execution-input.json",
-        "runs/*/diff.patch",
-        "runs/*/providers/*/review/*/*",
-      ],
+      s3ReadPatterns: groupingReads,
       s3WritePrefix: "runs/*/normalization/",
       authFs,
       accessPoint: accessPoints.codex,
@@ -371,6 +479,16 @@ export class ReviewerStack extends cdk.Stack {
     fixtureLaunchFailedTask.imageDigest = failedFixtureDigest;
     repository.grantPull(fixtureLaunchFailedTask.definition.executionRole!);
 
+    const fixtureExtractTask = trustedStage(this, "FixtureExtractTask", {
+      cpu: 256,
+      memory: 512,
+      image: trustedImage,
+      command: ["cloud-stage", "extract"],
+      securityGroup: modelSg,
+      bucket,
+      s3ReadPatterns: extractionReads,
+      s3WritePrefix: "runs/*/extraction/",
+    });
     const fixtureNormalizeTask = trustedStage(this, "FixtureNormalizeTask", {
       cpu: 256,
       memory: 512,
@@ -378,14 +496,28 @@ export class ReviewerStack extends cdk.Stack {
       command: ["cloud-stage", "normalize"],
       securityGroup: modelSg,
       bucket,
-      s3ReadPatterns: [
-        "runs/*/run-manifest.json",
-        "runs/*/execution-input.json",
-        "runs/*/diff.patch",
-        "runs/*/providers/*/review/*/*",
-      ],
+      s3ReadPatterns: groupingReads,
       s3WritePrefix: "runs/*/normalization/",
     });
+    // Loaders tell a missing provider manifest, native source, diff, or
+    // extraction from denied access with an exact-key list probe. The run
+    // manifest and stored input must exist by then and are read without one.
+    // Fixture stages get the same grants so fixture runs exercise the same
+    // absence path.
+    for (const task of [extractTask, fixtureExtractTask]) {
+      grantExactListing(
+        bucket,
+        task.definition.taskRole,
+        NATIVE_SOURCE_OBJECTS,
+      );
+    }
+    for (const task of [normalizeTask, fixtureNormalizeTask]) {
+      grantExactListing(bucket, task.definition.taskRole, [
+        "runs/*/diff.patch",
+        ...NATIVE_SOURCE_OBJECTS,
+        ...EXTRACTION_OBJECTS,
+      ]);
+    }
 
     const finalizeTask = trustedStage(this, "FinalizeTask", {
       cpu: 256,
@@ -412,6 +544,13 @@ export class ReviewerStack extends cdk.Stack {
       s3WritePrefix: "runs/*/finalization/timing/",
       databaseSecret: aurora.secret,
     });
+    for (const task of [finalizeTask, fixtureFinalizeTask]) {
+      grantExactListing(
+        bucket,
+        task.definition.taskRole,
+        FINALIZE_EXACT_OBJECTS,
+      );
+    }
 
     // Each provider mounts its shared credentials; all native session state is task-local.
     const authTasks: Record<string, StageTask> = {};
@@ -479,21 +618,20 @@ export class ReviewerStack extends cdk.Stack {
     );
     githubKey.grantRead(reporting);
     grantCreateOnly(bucket, reporting.role!, "runs/*/status/");
-    grantReadOnly(bucket, reporting.role!, [
-      "runs/*/head.json",
-      "runs/*/preparation.json",
-      "runs/*/run-manifest.json",
-      "runs/*/providers/*/review/*/manifest.json",
-      "runs/*/normalization/*/manifest.json",
-    ]);
-    // S3 needs ListBucket to distinguish an absent completion marker (404)
-    // from denied access (403). Never list or read native review bodies.
+    // Reporting derives each branch's extraction status from verified
+    // artifacts, which revalidates extraction against the native source.
+    grantReadOnly(bucket, reporting.role!, REPORTING_READS);
     reporting.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["s3:ListBucket"],
-        resources: [bucket.bucketArn],
+        actions: ["s3:PutObject"],
+        resources: EXTRACTION_FAILURE_OBJECTS.map((pattern) =>
+          bucket.arnForObjects(pattern),
+        ),
       }),
     );
+    // Absence is proven by listing the exact key as a prefix; a conditioned
+    // ListBucket makes S3 answer 403, never 404, for an absent readable key.
+    grantExactListing(bucket, reporting.role!, REPORTING_READS);
     const reconciliation = new lambda.DockerImageFunction(
       this,
       "LaunchReconciliation",
@@ -539,13 +677,13 @@ export class ReviewerStack extends cdk.Stack {
     reconciliation.addToRolePolicy(
       new iam.PolicyStatement({
         // The reconciler issues ListObjectsV2 with the complete canonical key
-        // as Prefix and MaxKeys=1, then rejects non-exact prefix siblings.
+        // as Prefix and MaxKeys=1, then rejects non-exact prefix siblings. It
+        // probes only the objects it may create; the run manifest must exist.
         actions: ["s3:ListBucket"],
         resources: [bucket.bucketArn],
         conditions: {
           StringLike: {
             "s3:prefix": [
-              "runs/*/run-manifest.json",
               "runs/*/providers/*/review/*/manifest.json",
               "runs/*/providers/*/review/*/evidence/launch/*.json",
             ],
@@ -600,6 +738,8 @@ export class ReviewerStack extends cdk.Stack {
         (name) => `runs/*/${name}`,
       ),
     );
+    // Prepare reads its verified inputs by digest and never probes them, so
+    // they get no listing.
     grantReadOnly(bucket, prepareTask.definition.taskRole, [
       "runs/*/admission.json",
     ]);
@@ -611,33 +751,17 @@ export class ReviewerStack extends cdk.Stack {
       prepareSg,
       reviewTasks,
       modelSg,
+      extract: extractTask,
       normalize: normalizeTask,
       finalize: finalizeTask,
       finalizerSg,
       fixture: false,
       bucket,
       reporting,
+      extractionStatus: reporting,
       reconciliation,
       imageRepository: props.imageRepositoryName,
       imageRepositoryURI: repository.repositoryUri,
-    });
-    // Separate policy avoids a CloudFormation dependency cycle between the
-    // function and the workflow that invokes it.
-    new iam.Policy(this, "ReviewStatusExecutionRead", {
-      roles: [reporting.role!],
-      statements: [
-        new iam.PolicyStatement({
-          actions: ["states:DescribeExecution", "states:GetExecutionHistory"],
-          resources: [
-            this.formatArn({
-              service: "states",
-              resource: "execution",
-              resourceName: `${reviewMachine.stateMachineName}:*`,
-              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-            }),
-          ],
-        }),
-      ],
     });
     new events.Rule(this, "ReviewStatusTerminal", {
       eventPattern: {
@@ -662,15 +786,36 @@ export class ReviewerStack extends cdk.Stack {
       prepareSg,
       reviewTasks: fixtureReviewTasks,
       modelSg,
+      extract: fixtureExtractTask,
       normalize: fixtureNormalizeTask,
       finalize: fixtureFinalizeTask,
       finalizerSg,
       fixture: true,
       bucket,
+      extractionStatus: reporting,
       reconciliation,
       fixtureLaunchFailedTask,
       imageRepository: props.imageRepositoryName,
       imageRepositoryURI: repository.repositoryUri,
+    });
+    // Separate policy avoids a CloudFormation dependency cycle between the
+    // function and the workflows that invoke it. Fixture executions report
+    // extraction status only.
+    new iam.Policy(this, "ReviewStatusExecutionRead", {
+      roles: [reporting.role!],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ["states:DescribeExecution", "states:GetExecutionHistory"],
+          resources: [reviewMachine, fixtureMachine].map((machine) =>
+            this.formatArn({
+              service: "states",
+              resource: "execution",
+              resourceName: `${machine.stateMachineName}:*`,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ),
+        }),
+      ],
     });
 
     const webhookSecretName = "/multi-agent-reviewer/github-app/webhook-secret";
@@ -883,12 +1028,14 @@ export class ReviewerStack extends cdk.Stack {
             }),
             inputTransformer: {
               inputPathsMap: { eventTime: "$.time", ...fields },
-              // Keep optional fields inside the message string: an absent ECS
-              // timestamp becomes empty rather than invalid JSON or zero latency.
+              // The message is one JSON object so Logs Insights discovers each
+              // field. Every value is quoted: an absent ECS timestamp becomes
+              // "" rather than invalid JSON or zero latency.
               inputTemplate: `{"timestamp":<eventTime>,"message":${JSON.stringify(
-                `event=${event.id} ${Object.keys(fields)
-                  .map((key) => `${key}=<${key}>`)
-                  .join(" ")}`,
+                `{${[
+                  `"event":"${event.id}"`,
+                  ...Object.keys(fields).map((key) => `"${key}":"<${key}>"`),
+                ].join(",")}}`,
               )}}`,
             },
           },
@@ -982,6 +1129,19 @@ export class ReviewerStack extends cdk.Stack {
       "dynamodb:PutItem",
       "dynamodb:DeleteItem",
       "dynamodb:Query",
+    );
+    // The internet-facing console never uses review-progress admission claims.
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        actions: ["dynamodb:*"],
+        resources: [authTable.tableArn],
+        conditions: {
+          "ForAnyValue:StringEquals": {
+            "dynamodb:LeadingKeys": ["review-progress"],
+          },
+        },
+      }),
     );
     management.addToRolePolicy(
       new iam.PolicyStatement({
@@ -1095,6 +1255,7 @@ export class ReviewerStack extends cdk.Stack {
       tasks: Object.fromEntries(
         Object.entries({
           prepare: prepareTask,
+          extract: extractTask,
           normalize: normalizeTask,
           finalize: finalizeTask,
           ...reviewTasks,
@@ -1220,6 +1381,9 @@ interface TrustedOpts {
   githubAppId?: number;
   githubInstallationId?: number;
   s3WritePrefix?: string;
+  // Exact keys written through artifacts.PutVerified: create, read back, and
+  // list as an exact prefix to reconcile an ambiguous write.
+  s3VerifiedWrites?: string[];
   s3ReadPatterns?: string[];
   databaseSecret?: secretsmanager.ISecret;
   claudeToken?: ssm.IStringParameter;
@@ -1304,6 +1468,9 @@ function trustedStage(
   }
   if (opts.bucket && opts.s3WritePrefix) {
     grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
+  }
+  if (opts.bucket && opts.s3VerifiedWrites) {
+    grantVerifiedWrites(opts.bucket, task.taskRole, opts.s3VerifiedWrites);
   }
   return { definition: task, securityGroup: opts.securityGroup };
 }
@@ -1460,6 +1627,39 @@ function grantCreateOnly(
   );
 }
 
+function grantVerifiedWrites(
+  bucket: s3.IBucket,
+  role: iam.IRole,
+  patterns: string[],
+): void {
+  role.addToPrincipalPolicy(
+    new iam.PolicyStatement({
+      actions: ["s3:PutObject", "s3:AbortMultipartUpload"],
+      resources: patterns.map((pattern) => bucket.arnForObjects(pattern)),
+    }),
+  );
+  grantReadOnly(bucket, role, patterns);
+  grantExactListing(bucket, role, patterns);
+}
+
+// ListBucket conditioned to exact key patterns the role already reads. It
+// serves artifacts.ExactObjectExists (ListObjectsV2 with the exact key as the
+// prefix), so an absent key is proven absent instead of read as a denied GET.
+// It never lists keys outside these patterns and never returns object bodies.
+function grantExactListing(
+  bucket: s3.IBucket,
+  role: iam.IRole,
+  patterns: string[],
+): void {
+  role.addToPrincipalPolicy(
+    new iam.PolicyStatement({
+      actions: ["s3:ListBucket"],
+      resources: [bucket.bucketArn],
+      conditions: { StringLike: { "s3:prefix": patterns } },
+    }),
+  );
+}
+
 function grantReadOnly(
   bucket: s3.IBucket,
   role: iam.IRole,
@@ -1479,6 +1679,9 @@ function grantReadOnly(
 interface MachineOpts {
   admission?: lambda.IFunction;
   reporting?: lambda.IFunction;
+  // Trusted artifact reader that derives each branch's extraction status and
+  // records caught extraction task failures. Never the native reconciler.
+  extractionStatus: lambda.IFunction;
   reconciliation: lambda.IFunction;
   imageRepository: string;
   imageRepositoryURI: string;
@@ -1489,6 +1692,7 @@ interface MachineOpts {
   prepareSg: ec2.ISecurityGroup;
   reviewTasks: Record<string, StageTask>;
   modelSg: ec2.ISecurityGroup;
+  extract: StageTask;
   normalize: StageTask;
   finalize: StageTask;
   finalizerSg: ec2.ISecurityGroup;
@@ -1506,6 +1710,7 @@ function stateMachine(
   });
   const defs = [
     opts.prepare.definition,
+    opts.extract.definition,
     opts.normalize.definition,
     opts.finalize.definition,
     ...Object.values(opts.reviewTasks).map((task) => task.definition),
@@ -1541,6 +1746,7 @@ function stateMachine(
   const definition = reviewDefinition(scope, id, opts);
   if (opts.reporting) opts.reporting.grantInvoke(role);
   if (opts.admission) opts.admission.grantInvoke(role);
+  opts.extractionStatus.grantInvoke(role);
   opts.reconciliation.grantInvoke(role);
   return new sfn.StateMachine(scope, id, {
     stateMachineType: sfn.StateMachineType.STANDARD,
@@ -1640,9 +1846,12 @@ function reviewDefinition(
     cause:
       "one or more provider outcomes could not be authoritatively reconciled",
   });
+  // Every branch must report a reconciled native outcome. Extraction status
+  // does not gate: grouping verifies every branch from durable artifacts and
+  // commits the failed aggregate that blocks publication.
   reconciliationGate.when(
     sfn.Condition.jsonata(
-      "{% $type($states.input.provider_results) = 'array' and $count($states.input.provider_results) > 0 and $count($states.input.provider_results) = $count($states.input.providers) and $count($states.input.provider_results[$ = true]) = $count($states.input.providers) %}",
+      "{% $type($states.input.provider_results) = 'array' and $count($states.input.provider_results) > 0 and $count($states.input.provider_results) = $count($states.input.providers) and $count($states.input.provider_results[$type($) = 'object' and reconciliation = 'recorded']) = $count($states.input.providers) %}",
     ),
     reportThen(
       scope,
@@ -1759,25 +1968,86 @@ function itemSelector(fixture: boolean): string {
     "provider": $states.context.Map.Item.Value.provider,
     "reviewer_id": $exists($states.context.Map.Item.Value.reviewer_id) ? $states.context.Map.Item.Value.reviewer_id : $states.context.Map.Item.Value.provider,
     "provider_attempt_id": $states.context.Map.Item.Value.provider_attempt_id,
+    "normalization_attempt_id": $states.input.normalization_attempt_id,
     "product_outcome": ${productOutcome},
     "fixture": ${fixture}
   } %}`;
 }
 
+function jsonataList(values: readonly string[]): string {
+  return `[${values.map((value) => `'${value}'`).join(", ")}]`;
+}
+
+// Each branch reviews, reconciles, then extracts independently of siblings.
+// Every failure is caught, so the Map never cancels other branches, and each
+// branch ends with one typed result for the join.
 function branch(
   scope: Construct,
   id: string,
   opts: MachineOpts,
 ): sfn.IChainable {
-  const done = new sfn.Pass(scope, `${id}ReviewDone`, {
+  const identity = `"reviewer_id": $states.input.reviewer_id,
+    "provider": $states.input.provider,
+    "provider_attempt_id": $states.input.provider_attempt_id`;
+  // Carries the Step Functions error name only, never its Cause. A provider
+  // with no launch flow has no reconciliation and names itself.
+  const unreconciled = new sfn.Pass(scope, `${id}BranchUnreconciled`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
-    outputs: '{% $states.input.reconciliation.status = "recorded" %}',
+    outputs: `{% {
+    ${identity},
+    "reconciliation": "unreconciled",
+    "extraction": "skipped_native_failure",
+    "unreconciled_error": $exists($states.input.reconciliation.failure.Error) ? $states.input.reconciliation.failure.Error : "unknown_provider"
+  } %}`,
   });
+  // Only the trusted reader's typed status for this branch survives; any other
+  // value, or none because reporting failed, is an explicit failure.
+  const result = new sfn.Pass(scope, `${id}BranchResult`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+    outputs: `{% {
+    ${identity},
+    "reconciliation": "recorded",
+    "extraction": $states.input.extraction_status in ${jsonataList(EXTRACTION_STATUSES)} ? $states.input.extraction_status : "failed",
+    "extraction_report_error": $states.input.extraction_report_error
+  } %}`,
+  });
+  const report = reportExtraction(
+    scope,
+    `${id}ReportExtraction`,
+    opts.extractionStatus,
+    result,
+  );
+  const extract = ecsTask(
+    scope,
+    `${id}Extract`,
+    opts.cluster,
+    opts.vpc,
+    opts.extract,
+    opts.modelSg,
+    45 * 60,
+    false,
+    extractRequest(opts.fixture),
+  );
+  extract.addCatch(report, {
+    outputs:
+      '{% $merge([$states.input, {"extraction_failure": $states.errorOutput}]) %}',
+  });
+  extract.next(report);
+  const extraction = new sfn.Choice(scope, `${id}ExtractionChoice`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+  });
+  extraction.when(
+    sfn.Condition.jsonata(
+      "{% $states.input.reconciliation.status = 'recorded' %}",
+    ),
+    extract,
+  );
+  extraction.otherwise(unreconciled);
   const reported = reportThen(
     scope,
     `${id}ReportProvider`,
     opts.reporting,
-    done,
+    extraction,
   );
   const reviewChoice = new sfn.Choice(scope, `${id}ReviewChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
@@ -1817,12 +2087,94 @@ function branch(
       review,
     );
   }
-  const otherwise = new sfn.Pass(scope, `${id}UnknownProvider`, {
-    queryLanguage: sfn.QueryLanguage.JSONATA,
-    outputs:
-      '{% $merge([$states.input, {"reconciliation": {"status": "unreconciled"}}]) %}',
+  return reviewChoice.otherwise(unreconciled);
+}
+
+// The reporter's Lambda error types for its transient failures
+// (cmd/review-status lambdaError): a failed artifact transfer,
+// ReportFailed.<reviewer.ArtifactTransfer>, and an unclassified AWS service
+// failure such as a DescribeExecution throttle,
+// ReportFailed.<reviewstatus.ServiceFailureClass>.
+const REPORT_TRANSFER_FAILED = "ReportFailed.artifact_transfer_failed";
+const REPORT_SERVICE_FAILED = "ReportFailed.service";
+// Workflow reruns of one extraction report after a transient reporter
+// failure; also passed to the reporter as retries_remaining so its final
+// in-process attempt logs WARN while a rerun will follow.
+const REPORT_RETRY_ATTEMPTS = 2;
+
+// The extraction task exits 0 for verified success, a committed failed
+// manifest, and a skipped native failure alike, so the trusted reporting reader
+// derives the status from durable artifacts. It records a caught task failure
+// (task ARN, cause) first and binds the identity to the execution input.
+function reportExtraction(
+  scope: Construct,
+  id: string,
+  fn: lambda.IFunction,
+  next: sfn.IChainable,
+): sfn.CustomState {
+  const report = new sfn.CustomState(scope, id, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: {
+        FunctionName: fn.functionArn,
+        Payload: {
+          execution_arn: "{% $states.context.Execution.Id %}",
+          // Host-owned task failure fields match the reporting API.
+          extraction:
+            '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id, "task_failure": $exists($states.input.extraction_failure) ? {"error": $states.input.extraction_failure.Error, "cause": $exists($states.input.extraction_failure.Cause) ? $states.input.extraction_failure.Cause : ""} : null} %}',
+          // RetryCount is the state's retry count. The AWS documentation does
+          // not say whether Lambda invocation retries add to it; if they do,
+          // this undercounts the reruns left, so the reporter may log ERROR
+          // before a rerun but never WARN before none.
+          retries_remaining: `{% ${REPORT_RETRY_ATTEMPTS} - $states.context.State.RetryCount %}`,
+        },
+      },
+      // Accept the status only for this branch's identity and native outcome.
+      Output:
+        '{% $merge([$states.input, {"extraction_status": $states.result.Payload.branch.reviewer_id = $states.input.reviewer_id and $states.result.Payload.branch.provider = $states.input.provider and $states.result.Payload.branch.provider_attempt_id = $states.input.provider_attempt_id and $states.result.Payload.branch.reconciliation = "recorded" ? $states.result.Payload.branch.extraction : "failed"}]) %}',
+      TimeoutSeconds: 100,
+      // Reporting runs with reserved concurrency one; jitter spreads branches
+      // that finish together instead of retrying them in lockstep.
+      Retry: [
+        {
+          ErrorEquals: [
+            "Lambda.TooManyRequestsException",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+          ],
+          IntervalSeconds: 2,
+          BackoffRate: 2,
+          MaxDelaySeconds: 30,
+          JitterStrategy: "FULL",
+          MaxAttempts: 6,
+        },
+        {
+          // The reporter retries a storage or AWS service failure in process
+          // for only a few seconds. A longer S3 outage or Step Functions
+          // throttling gets these spaced reruns before the branch is recorded
+          // with extraction_report_error. Reruns reload canonical state and
+          // recording is idempotent. Other ReportFailed classes are
+          // deterministic and are not retried.
+          ErrorEquals: [REPORT_TRANSFER_FAILED, REPORT_SERVICE_FAILED],
+          IntervalSeconds: 10,
+          BackoffRate: 2,
+          JitterStrategy: "FULL",
+          MaxAttempts: REPORT_RETRY_ATTEMPTS,
+        },
+      ],
+    },
   });
-  return reviewChoice.otherwise(otherwise);
+  (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
+    sfn.QueryLanguage.JSONATA;
+  report.addCatch(next, {
+    outputs:
+      '{% $merge([$states.input, {"extraction_report_error": $states.errorOutput.Error}]) %}',
+  });
+  report.next(next);
+  return report;
 }
 
 function providerLaunchFlow(
@@ -1849,7 +2201,7 @@ function providerLaunchFlow(
   unresolved.next(reported);
   let first: sfn.CustomState | undefined;
   let previousRetry: sfn.Choice | undefined;
-  for (let attempt = 0; attempt <= 2; attempt++) {
+  for (let attempt = 0; attempt <= MAX_LAUNCH_ATTEMPT; attempt++) {
     const review = ecsTask(
       scope,
       `${id}Review${attempt + 1}`,
@@ -1896,11 +2248,15 @@ function providerLaunchFlow(
     );
     previousRetry = decision;
   }
-  // The reconciler cannot return retry for launch attempt 2. Fail closed if a
+  // The reconciler cannot return retry for the last launch attempt. Fail closed if a
   // malformed or newer handler violates that bounded contract.
   previousRetry!.otherwise(unresolved);
   return first!;
 }
+
+// Retries of one launch-reconciliation invocation; also passed to the handler
+// as retries_remaining so it can choose the log level.
+const RECONCILE_RETRY_ATTEMPTS = 3;
 
 function reconcileLaunch(
   scope: Construct,
@@ -1937,23 +2293,31 @@ function reconcileLaunch(
           image_digest: task.imageDigest,
           launch_attempt: attempt,
           fixture: opts.fixture,
+          // Lets the handler log a retryable failure at WARN while the
+          // workflow will still retry it, and at ERROR on the final attempt.
+          retries_remaining: `{% ${RECONCILE_RETRY_ATTEMPTS} - $states.context.State.RetryCount %}`,
         },
       },
       Output:
         '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation": $states.result.Payload}]) %}',
       TimeoutSeconds: 35,
+      // Only invocation failures, the handler's retryable storage failure, and
+      // a function timeout, which the handler's own earlier deadline normally
+      // turns into ReconciliationTransient; reruns are idempotent.
+      // Deterministic classified failures end the branch as unreconciled.
       Retry: [
         {
           ErrorEquals: [
-            "Lambda.TooManyRequestsException",
+            "ReconciliationTransient",
+            "Sandbox.Timedout",
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "States.TaskFailed",
+            "Lambda.TooManyRequestsException",
           ],
           IntervalSeconds: 2,
           BackoffRate: 2,
-          MaxAttempts: 3,
+          MaxAttempts: RECONCILE_RETRY_ATTEMPTS,
         },
       ],
     },
@@ -2128,6 +2492,19 @@ function reviewRequest(fixture: boolean): string {
 		"product_outcome": $states.input.product_outcome,
 		"fixture": ${fixture}
 	}) %}`;
+}
+
+// Identity only: the source, model and effort come from committed artifacts.
+function extractRequest(fixture: boolean): string {
+  return `{% $string({
+    "run_id": $states.input.run_id,
+    "bucket": $states.input.bucket,
+    "reviewer_id": $states.input.reviewer_id,
+    "provider": $states.input.provider,
+    "provider_attempt_id": $states.input.provider_attempt_id,
+    "normalization_attempt_id": $states.input.normalization_attempt_id,
+    "fixture": ${fixture}
+  }) %}`;
 }
 
 function aggregateRequest(fixture: boolean): string {

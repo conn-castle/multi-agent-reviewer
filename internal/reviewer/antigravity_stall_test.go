@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -93,6 +94,12 @@ func TestNativeAntigravityStallCapturesAndStopsProcess(t *testing.T) {
 	}
 	if classified := classifyNativeFailure(Antigravity, "print", result, err); !strings.Contains(classified.Error(), "stalled") {
 		t.Fatalf("stall cause lost at adapter boundary: %v", classified)
+	}
+	// The stopped process's exit is part of the failure, so review_completion
+	// and the manifest record how the stalled renderer ended.
+	var stall *Error
+	if !errors.As(err, &stall) || stall.Reason != "renderer_stall" || (stall.Signal == "" && stall.ExitCode == nil) {
+		t.Fatalf("stall failure lacks its reason or exit: %+v", stall)
 	}
 }
 

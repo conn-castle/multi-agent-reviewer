@@ -1,14 +1,17 @@
 package management
 
 import (
+	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -45,22 +48,30 @@ type settingsView struct {
 	Error                       string
 	Saved                       bool
 	EnabledCount                int
+	MaxEnabledReviewers         int
 	HasFieldErrors              bool
 	RepositoryError             string
+	RepositorySettingsURL       string
 	ListIncomplete              bool
+	// ListTruncated: the installation has more than MaxListedRepositories,
+	// so reloading cannot complete the list.
+	ListTruncated         bool
+	MaxListedRepositories int
 }
 
 func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, session Record) {
+	ctx := r.Context()
 	if h.Settings == nil {
-		failure(w, 503, "Review settings are not configured for this installation.")
+		operationFailed(ctx, 503, "settings_unconfigured", nil)
+		failurePage(ctx, w, 503, "Review settings are not configured for this installation.")
 		return
 	}
-	doc, err := h.Settings.Load(r.Context())
+	doc, err := h.Settings.Load(ctx)
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "settings_load", err)
 		return
 	}
-	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
+	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
 	id := r.URL.Query().Get("repository")
 	removeID := ""
 	if r.Method == "POST" {
@@ -70,20 +81,26 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			id = ""
 		}
 	}
+	// installationSettings is the GitHub installation settings page the
+	// readiness check reported, even with a failure it names as the fix.
+	var installationSettings string
 	loadRepositories := func() error {
 		if h.Readiness == nil {
-			return errors.New("GitHub repository access cannot be checked")
+			return fail("readiness_unconfigured", "GitHub repository access cannot be checked", nil)
 		}
-		installation, err := h.Readiness(r.Context())
+		installation, err := h.Readiness(ctx)
+		installationSettings = installation.SettingsURL
 		if err == nil {
 			v.Repositories = installation.Repositories
-			v.ListIncomplete = installation.Incomplete
+			v.ListIncomplete, v.ListTruncated = installation.Incomplete, installation.Truncated
 		}
 		return err
 	}
 	listUnavailable := func(err error) {
-		v.RepositoryError = "The GitHub repository list is unavailable. You can still edit installation defaults. Reload this page to retry repository access."
-		slog.Error("review settings repository list unavailable", "error", err.Error())
+		// Never the raw readiness text: it can carry GitHub or SDK text.
+		v.RepositoryError = readinessMessage("The GitHub repository list is unavailable", err) + " You can still edit installation defaults."
+		v.RepositorySettingsURL = installationSettings
+		readinessFailed(ctx, 200, "repository_list_unavailable", err)
 	}
 	// GitHub's current installation metadata is authoritative, not form names.
 	// Saving installation defaults needs no repository-specific GitHub authority.
@@ -91,11 +108,20 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	if r.Method == "GET" || id != "" || removeID != "" {
 		if err := loadRepositories(); err != nil {
 			if id != "" || removeID != "" {
-				message := "GitHub repository access could not be verified. Retry shortly to load these settings."
+				message := readinessMessage("GitHub repository access could not be verified", err)
 				if r.Method == "POST" {
-					message = "GitHub repository access could not be verified. No settings were changed. Retry shortly."
+					message += " No settings were changed."
 				}
-				failure(w, 503, message)
+				// A failed GitHub call is an upstream failure (502); anything
+				// else (such as unreadable App credentials or an installation
+				// the owner must fix in GitHub) leaves the service unable to
+				// verify access (503).
+				status := http.StatusServiceUnavailable
+				if _, _, _, githubCall := githubCallOf(err); githubCall {
+					status = http.StatusBadGateway
+				}
+				readinessFailed(ctx, status, "repository_access_unverified", err)
+				render(ctx, w, status, page{Title: "Unable to continue", Message: message, Installation: InstallationStatus{SettingsURL: installationSettings}})
 				return
 			}
 			listUnavailable(err)
@@ -130,16 +156,16 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	if removeID != "" {
 		for _, repo := range v.Repositories {
 			if repo.ID > 0 && strconv.FormatInt(repo.ID, 10) == removeID {
-				failure(w, 403, "This repository is accessible to the installed GitHub App. Edit it from the repository list.")
+				reject(ctx, w, 403, "repository_accessible", "This repository is accessible to the installed GitHub App. Edit it from the repository list.", "repository_id", repo.ID)
 				return
 			}
 		}
 		if v.ListIncomplete {
-			failure(w, 503, "GitHub repository list is incomplete. No settings were changed. Retry shortly.")
+			listIncomplete(ctx, w, v.ListTruncated, "remove_override", true)
 			return
 		}
 		if _, ok := doc.Repositories[removeID]; !ok {
-			failure(w, 403, "No stored override exists for that repository.")
+			reject(ctx, w, 403, "override_absent", "No stored override exists for that repository.")
 			return
 		}
 	}
@@ -152,14 +178,10 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		}
 		if v.Repository.ID == 0 {
 			if v.ListIncomplete {
-				message := "GitHub repository list is incomplete. Retry shortly to load these settings."
-				if r.Method == "POST" {
-					message = "GitHub repository list is incomplete. No settings were changed. Retry shortly."
-				}
-				failure(w, 503, message)
+				listIncomplete(ctx, w, v.ListTruncated, "load_repository", r.Method == "POST")
 				return
 			}
-			failure(w, 403, "This repository is not accessible to the installed GitHub App. Refresh the repository list.")
+			reject(ctx, w, 403, "repository_inaccessible", "This repository is not accessible to the installed GitHub App. Refresh the repository list.")
 			return
 		}
 	}
@@ -167,7 +189,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	if v.Repository.ID > 0 {
 		snapshot, resolveErr := doc.Resolve(v.Repository.ID)
 		if resolveErr != nil {
-			unavailable(w, resolveErr)
+			unavailable(ctx, w, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
 			return
 		}
 		effective = snapshot.Settings
@@ -186,29 +208,41 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	}
 	v.Rows = append(v.Rows, settingsRow{ID: "synthesis", Name: "Final review · Codex", Synthesis: true, Inherited: v.Repository.ID > 0 && override.Synthesis == nil, Model: effective.Synthesis.Model, Reasoning: effective.Synthesis.Reasoning, DefaultModel: doc.Defaults.Synthesis.Model, DefaultReasoning: doc.Defaults.Synthesis.Reasoning})
 	status := http.StatusOK
+	// A POST re-rendered as a client outcome (conflict or invalid input) logs
+	// one rejection record before rendering; 503s log their own failure.
+	var rejection string
+	var rejectionErr error
+	rejectionRepository := any(v.Repository.ID)
 	if r.Method == "POST" {
 		revision, parseErr := strconv.ParseInt(r.PostForm.Get("revision"), 10, 64)
 		v.Revision = revision
 		if parseErr != nil || revision < 0 {
-			failure(w, 400, "Invalid settings revision. Reload the page.")
+			reject(ctx, w, 400, "settings_revision_invalid", "Invalid settings revision. Reload the page.")
 			return
 		}
 		if removeID != "" {
+			// removeID names a stored override (checked above).
+			rejectionRepository = removeID
 			if revision != doc.Revision {
 				v.Error = reviewsettings.ErrConflict.Error()
-				status = 409
+				status, rejection, rejectionErr = 409, "settings_revision_conflict", reviewsettings.ErrConflict
 			} else {
 				delete(doc.Repositories, removeID)
-				err = h.Settings.Save(r.Context(), doc, revision)
+				err = h.Settings.Save(ctx, doc, revision)
 				if errors.Is(err, reviewsettings.ErrConflict) {
 					v.Error = err.Error()
-					status = 409
+					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
+				} else if rejected := saveRejection(err); rejected != "" {
+					// The removed override is gone, so a refusal concerns
+					// other saved settings.
+					v.Error = saveRejectionMessage(err, true)
+					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
-					slog.Error("review settings save failed", "error", err.Error())
+					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", removeID)
 					v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
 					status = http.StatusServiceUnavailable
 				} else {
-					slog.Info("review settings inaccessible override removed", "actor_id", session.User.ID, "repository_id", removeID, "revision", revision+1)
+					slog.InfoContext(ctx, "review_settings_inaccessible_override_removed", "repository_id", removeID, "revision", revision+1)
 					http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
 					return
 				}
@@ -217,7 +251,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
 			listForm := r.PostForm.Get("reviewer_list_version") == "1"
 			if !listForm && effective.Instances != nil {
-				failure(w, 409, "The reviewer list format changed. Reload settings before saving.")
+				reject(ctx, w, 409, "settings_form_outdated", "The reviewer list format changed. Reload settings before saving.", "repository_id", v.Repository.ID)
 				return
 			}
 			v.ReviewersInherited = v.Repository.ID > 0 && r.PostForm.Get("reviewers_inherit") == "on"
@@ -321,7 +355,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 			if v.Error == "" && revision != doc.Revision {
 				v.Error = reviewsettings.ErrConflict.Error()
-				status = 409
+				status, rejection, rejectionErr = 409, "settings_revision_conflict", reviewsettings.ErrConflict
 			}
 			if v.Error == "" {
 				if v.Repository.ID > 0 {
@@ -331,16 +365,19 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 						doc.Repositories[id] = updated
 					}
 				}
-				err = h.Settings.Save(r.Context(), doc, revision)
+				err = h.Settings.Save(ctx, doc, revision)
 				if errors.Is(err, reviewsettings.ErrConflict) {
 					v.Error = err.Error()
-					status = 409
+					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
+				} else if rejected := saveRejection(err); rejected != "" {
+					v.Error = saveRejectionMessage(err, rosterOutsideEdit(doc, v.Repository.ID))
+					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
-					slog.Error("review settings save failed", "error", err.Error())
+					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", v.Repository.ID)
 					v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
 					status = http.StatusServiceUnavailable
 				} else {
-					slog.Info("review settings saved", "actor_id", session.User.ID, "repository_id", v.Repository.ID, "revision", revision+1)
+					slog.InfoContext(ctx, "review_settings_saved", "repository_id", v.Repository.ID, "revision", revision+1)
 					location := "/settings?saved=1"
 					if id != "" {
 						location += "&repository=" + id
@@ -351,7 +388,16 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 		}
 		if status == 200 {
-			status = 400
+			// Validation messages can quote submitted values, so the record
+			// carries only the reason, never v.Error.
+			status, rejection = 400, "settings_invalid"
+		}
+		if rejection != "" {
+			attrs := []any{"repository_id", rejectionRepository}
+			if rejection == "too_many_reviewers" {
+				attrs = append(attrs, "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
+			}
+			rejectedFailure(ctx, status, rejection, rejectionErr, attrs...)
 		}
 		if id == "" && removeID == "" {
 			if err := loadRepositories(); err != nil {
@@ -371,7 +417,90 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			v.EnabledCount++
 		}
 	}
-	render(w, status, page{Title: title, User: session.User, Owner: c.Owner, CSRF: session.CSRF, Settings: &v})
+	render(ctx, w, status, page{Title: title, User: session.User, Owner: c.Owner, CSRF: session.CSRF, Settings: &v})
+}
+
+// listIncomplete refuses an action that needs a repository missing from an
+// incomplete list. A list the check ran out of time to finish needs a retry
+// (ERROR, it failed to load); one longer than MaxListedRepositories never
+// completes, so the page names the limit and the fix in GitHub (WARN, the
+// installation's size is the owner's choice).
+func listIncomplete(ctx context.Context, w http.ResponseWriter, truncated bool, action string, changed bool) {
+	unchanged := ""
+	if changed {
+		unchanged = " No settings were changed."
+	}
+	if truncated {
+		slog.WarnContext(ctx, "management_readiness_not_ready", "reason", "repository_list_truncated", "readiness_reason", "list_truncated", "response_status", 503, "action", action, "max_listed_repositories", MaxListedRepositories)
+		failurePage(ctx, w, 503, fmt.Sprintf("The GitHub App can access more than %d repositories, and this page lists only the first %d, so this repository cannot be managed here.%s Limit the App to fewer repositories in its GitHub installation settings, then reload.", MaxListedRepositories, MaxListedRepositories, unchanged))
+		return
+	}
+	operationFailed(ctx, 503, "repository_list_incomplete", nil, "action", action)
+	message := "GitHub repository list is incomplete. Retry shortly to load these settings."
+	if changed {
+		message = "GitHub repository list is incomplete. No settings were changed. Retry shortly."
+	}
+	failurePage(ctx, w, 503, message)
+}
+
+// saveRejection is the client-outcome reason of a Save that the settings
+// document's own validation refused: retrying cannot succeed, so it is never
+// reported as a storage outage. It is empty for any other Save error.
+func saveRejection(err error) string {
+	switch {
+	case errors.Is(err, reviewsettings.ErrTooLarge):
+		return "settings_too_large"
+	case errors.Is(err, reviewsettings.ErrTooManyReviewers):
+		return "too_many_reviewers"
+	case errors.Is(err, reviewsettings.ErrInvalid):
+		return "settings_invalid"
+	}
+	return ""
+}
+
+// saveRejectionCause is the fixed sentinel logged as the rejection's detail;
+// a specific validation message can quote submitted values.
+func saveRejectionCause(err error) error {
+	switch {
+	case errors.Is(err, reviewsettings.ErrTooLarge):
+		return reviewsettings.ErrTooLarge
+	case errors.Is(err, reviewsettings.ErrTooManyReviewers):
+		return reviewsettings.ErrTooManyReviewers
+	}
+	return reviewsettings.ErrInvalid
+}
+
+// rosterOutsideEdit reports whether the enabled-reviewer limit is exceeded
+// only outside the scope this save edited (repositoryID, or the installation
+// defaults when it is 0), for example by a repository saved before the limit
+// existed. Document.Validate skips repositories that do not resolve, so such
+// a repository is never the failing scope.
+func rosterOutsideEdit(doc reviewsettings.Document, repositoryID int64) bool {
+	if repositoryID == 0 {
+		return doc.Defaults.ValidateRoster() == nil
+	}
+	snapshot, err := doc.Resolve(repositoryID)
+	return err != nil || snapshot.Settings.ValidateRoster() == nil
+}
+
+// saveRejectionMessage is the page text for a Save the document's validation
+// refused. Validation messages are MAR-authored and name the rule and the
+// scope to fix, so the specific one is shown; Save always carries one. When
+// the roster limit is exceeded outside the edited scope (outsideEdit), the
+// values on the page are not the cause, so the page says to fix that scope.
+func saveRejectionMessage(err error, outsideEdit bool) string {
+	if errors.Is(err, reviewsettings.ErrTooLarge) {
+		return fmt.Sprintf("Settings were not saved: they would exceed the %d KiB settings storage limit. Remove unused repository overrides (set repositories to inherit the installation defaults, or remove stored overrides without GitHub access) and save again.", reviewsettings.MaxDocumentBytes/1024)
+	}
+	message := failure.Message(err)
+	if message == "" {
+		message = reviewsettings.ErrInvalid.Error()
+	}
+	message = "Settings were not saved: " + strings.TrimSuffix(message, ".") + "."
+	if outsideEdit && errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+		return message + " Those settings are not the ones shown below: open them from Installation or repository above and reduce their enabled reviewers (or remove the stored override if the GitHub App can no longer access that repository), then save these again."
+	}
+	return message + " Check the values below and save again."
 }
 
 func antigravityModelID(value string) string {

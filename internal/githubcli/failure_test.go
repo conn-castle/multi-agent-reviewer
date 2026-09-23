@@ -26,7 +26,7 @@ func TestRequestFailureCarriesSafeHeadersAndPrimaryCause(t *testing.T) {
 func TestCancelledRequestRetainsTransportCause(t *testing.T) {
 	cause := &CommandError{Name: "gh", Cause: context.Canceled, Stderr: []byte("connection reset by peer")}
 	c := Client{Run: func(context.Context, string, []string, RunOpts) ([]byte, error) { return nil, cause }}
-	_, _, err := c.Post(context.Background(), "repos/acme/repo/pulls/1/reviews", []byte(`{}`))
+	_, err := c.Post(context.Background(), "repos/acme/repo/pulls/1/reviews", []byte(`{}`))
 	var request *RequestError
 	if !errors.Is(err, context.Canceled) || !errors.As(err, &request) || request.Transport != "cancelled" {
 		t.Fatalf("lost cancellation: %v", err)
@@ -36,7 +36,7 @@ func TestCancelledRequestRetainsTransportCause(t *testing.T) {
 func TestIncludedPaginatedHeadersDoNotChangeJSON(t *testing.T) {
 	raw := []byte("[HTTP/2.0 200 OK\nX-Github-Request-Id: first\r\n\r\n[{\"message\":\"not a header,HTTP/2.0 403 Forbidden\\n\\n\"}]\n,HTTP/2.0 429 Too Many Requests\nX-Github-Request-Id: last\r\nRetry-After: 30\r\n\r\n{\"message\":\"rate limited\"}]")
 	body, headers := responseBody(raw)
-	if !json.Valid(body) || headers.Get("X-Github-Request-Id") != "last" || StatusFromError(errors.New("failed"), raw) != 429 || !strings.Contains(string(body), "not a header,HTTP/") {
+	if !json.Valid(body) || headers.Get("X-Github-Request-Id") != "last" || parseResponse(raw).failureStatus(errors.New("failed")) != 429 || !strings.Contains(string(body), "not a header,HTTP/") {
 		t.Fatalf("lost pagination/error identity: %s %+v", body, headers)
 	}
 }

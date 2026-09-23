@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/conn-castle/multi-agent-reviewer/schemas/provider-reconciliation-failure.v2.schema.json",
+  "title": "provider-reconciliation-failure.v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "workflow_error",
+    "recorded_at",
+    "launch_attempt",
+    "correlation_id",
+    "phase",
+    "code",
+    "detail",
+    "service"
+  ],
+  "properties": {
+    "workflow_error": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "schema_version": {
+      "const": "provider-reconciliation-failure.v2"
+    },
+    "recorded_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "reviewer_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "provider": {
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "grok"
+      ]
+    },
+    "provider_attempt_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]{16}$"
+    },
+    "launch_attempt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
+    },
+    "execution_arn": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "correlation_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9-]{1,128}$"
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^providers/(codex|claude|antigravity|grok)/review/[a-z0-9]{16}/evidence/reconciliation-failures/[0-2]-[a-zA-Z0-9-]{1,128}\\.json$"
+    },
+    "phase": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "detail": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "service",
+        "operation",
+        "code",
+        "http_status",
+        "request_id",
+        "transport"
+      ],
+      "properties": {
+        "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "operation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "http_status": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 599
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "transport": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    }
+  }
+}

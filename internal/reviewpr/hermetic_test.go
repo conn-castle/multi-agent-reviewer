@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -126,7 +127,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 			writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nwhile [ \"$#\" -gt 0 ]; do\n if [ \"$1\" = --debug-file ]; then shift; printf '%s\\n' 'fixture native diagnostic' >\"$1\"; fi\n shift\ndone\nexec /bin/cat "+shellFixtureQuote(streamPath)+"\n"), 0700)
 			env := Env{Store: store, Region: "us-east-1", Database: db, Publisher: publisher, Printer: func(string) {},
 				GitHubAuth:  func(ctx context.Context) error { _, err := publisher.Identity(ctx); return err },
-				BuildImages: func(context.Context, string, []string) error { return nil },
+				BuildImages: func(context.Context, string, string, []string) error { return nil },
 				Prepare: func(ctx context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 					return prepare.Prepare(ctx, req, prepare.Deps{Run: hub.run, RemoteURL: func(string, string) string { return origin }})
 				},
@@ -147,22 +148,6 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					}
 					responsePath := filepath.Join(job.OutputDir, "fixture-response")
 					writeHermeticFile(t, responsePath, response, 0600)
-					corrected := response
-					if job.Operation == string(normalize.OpGroup) {
-						// This retained corpus predates the advisory COMMENT
-						// contract. Simulate its correction in the same session.
-						var grouping normalize.Grouping
-						if err := json.Unmarshal(response, &grouping); err != nil {
-							return nil, err
-						}
-						grouping.Event = normalize.EventComment
-						corrected, err = json.Marshal(grouping)
-						if err != nil {
-							return nil, err
-						}
-					}
-					correctedPath := filepath.Join(job.OutputDir, "fixture-corrected-response")
-					writeHermeticFile(t, correctedPath, corrected, 0600)
 					binary := filepath.Join(job.OutputDir, "codex")
 					t.Setenv("PATH", job.OutputDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 					resumeFailure := ""
@@ -175,7 +160,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 						// continuation failure without consuming the suite deadline.
 						resumeFailure = " if [ \"$1\" = resume ]; then exit 9; fi\n"
 					}
-					writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi\nsource="+shellFixtureQuote(responsePath)+"\nwhile [ \"$#\" -gt 0 ]; do\n"+resumeFailure+" if [ \"$1\" = resume ]; then source="+shellFixtureQuote(correctedPath)+"; fi\n shift\ndone\n/bin/cat >/dev/null\n"+extractionCommands+"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"11111111-1111-4111-8111-111111111111\"}'\nnode -e 'console.log(JSON.stringify({type:\"item.completed\",item:{type:\"agent_message\",text:require(\"fs\").readFileSync(process.argv[1],\"utf8\")}}))' \"$source\"\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"), 0700)
+					writeHermeticFile(t, binary, []byte("#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi\nsource="+shellFixtureQuote(responsePath)+"\nwhile [ \"$#\" -gt 0 ]; do\n"+resumeFailure+" shift\ndone\n/bin/cat >/dev/null\n"+extractionCommands+"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"11111111-1111-4111-8111-111111111111\"}'\nnode -e 'console.log(JSON.stringify({type:\"item.completed\",item:{type:\"agent_message\",text:require(\"fs\").readFileSync(process.argv[1],\"utf8\")}}))' \"$source\"\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"), 0700)
 					cfg := reviewer.Config{AuthSource: job.Auth, Runtime: filepath.Join(job.OutputDir, "runtime")}
 					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: reviewer.Codex, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation}); err != nil {
 						return nil, err
@@ -254,6 +239,29 @@ func TestHermeticReviewPipeline(t *testing.T) {
 			}
 			if !providerFailed && scenario != "malformed-normalizer" && (result.Normalization == nil || result.Normalization.Err != nil) {
 				t.Fatalf("unexpected normalization failure: %+v", result.Normalization)
+			}
+			switch {
+			case providerFailed:
+				if a.ExtractionStatus != manifests.ExtractionSkippedNativeFailure {
+					t.Fatalf("failed native review was extracted: %s", a.ExtractionStatus)
+				}
+			case scenario == "malformed-normalizer":
+				if a.ExtractionStatus != manifests.ExtractionFailed || a.Extraction.ManifestSHA256 == "" {
+					t.Fatalf("malformed extraction was not an explicit committed failure: %s %v", a.ExtractionStatus, a.Extraction.Err)
+				}
+			default:
+				e := a.Extraction.Manifest.ExecutionEvidence
+				if a.ExtractionStatus != manifests.ExtractionRecorded || e == nil || !e.Complete {
+					t.Fatalf("extraction was not recorded with complete evidence: %s %+v %v", a.ExtractionStatus, e, a.Extraction.Err)
+				}
+				indexKey, err := artifacts.RunKey(result.RunID, e.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var indexBody bytes.Buffer
+				if err := store.GetVerified(ctx, bucket, indexKey, &indexBody, e.SizeBytes, e.SHA256); err != nil {
+					t.Fatalf("extraction evidence was not retained: %v", err)
+				}
 			}
 			if scenario == "github-rejection" || scenario == "after-publication-crash" {
 				if !result.Failed || result.FinalizerErr == nil {

@@ -2,8 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
-	"log"
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -17,41 +16,63 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	cfg, err := config.LoadDefaultConfig(context.Background())
+	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	handler, err := configure(context.Background(), os.Getenv, func(ctx context.Context) (aws.Config, error) {
+		return config.LoadDefaultConfig(ctx)
+	})
 	if err != nil {
-		log.Fatalf("AWS configuration could not be loaded: %v", err)
+		os.Exit(1)
 	}
-	installation, err := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
+	lambda.Start(handler.Handle)
+}
+
+// configure builds the handler from the Lambda environment. A startup failure
+// is logged with a stable reason and the cause type, never the SDK text.
+func configure(ctx context.Context, getenv func(string) string, loadConfig func(context.Context) (aws.Config, error)) (webhook.Handler, error) {
+	fail := func(reason string, cause error) (webhook.Handler, error) {
+		attrs := []any{"reason", reason}
+		if cause != nil {
+			attrs = append(attrs, "error_type", fmt.Sprintf("%T", cause))
+		}
+		slog.ErrorContext(ctx, "webhook_startup_failed", attrs...)
+		return webhook.Handler{}, failure.Wrap("webhook startup failed: "+reason, cause)
+	}
+	cfg, err := loadConfig(ctx)
+	if err != nil {
+		return fail("aws_config_unavailable", err)
+	}
+	installation, err := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	if err != nil || installation < 0 {
-		log.Fatal("GitHub installation configuration is invalid")
+		return fail("installation_config_invalid", err)
+	}
+	if getenv("MAR_DEPLOYMENT_PARAMETER") != deployment.Parameter {
+		return fail("deployment_parameter_invalid", nil)
 	}
 	parameters := ssm.NewFromConfig(cfg)
-	if os.Getenv("MAR_DEPLOYMENT_PARAMETER") != deployment.Parameter {
-		log.Fatal("deployment snapshot parameter configuration is invalid")
-	}
-	handler := webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: os.Getenv("MAR_STATE_MACHINE_ARN"), Bucket: os.Getenv("MAR_BUCKET"), InstallationID: installation,
+	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
+	return webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: getenv("MAR_STATE_MACHINE_ARN"), Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
 		Deployment: func(ctx context.Context) (deployment.Snapshot, error) {
 			return hosted.LoadDeployment(ctx, parameters, deployment.Parameter)
 		},
 		Store:    &artifacts.S3{Client: s3.NewFromConfig(cfg)},
-		Settings: reviewsettings.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")},
+		Settings: reviewsettings.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: getenv("MAR_AUTH_TABLE")},
 		Secret: func(ctx context.Context) ([]byte, error) {
-			out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(os.Getenv("MAR_WEBHOOK_SECRET_PARAMETER")), WithDecryption: aws.Bool(true)})
+			out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(secretParameter), WithDecryption: aws.Bool(true)})
 			if err != nil {
-				return nil, err
+				return nil, failure.Wrap("webhook secret could not be read", err)
 			}
 			if out.Parameter == nil || out.Parameter.Value == nil {
-				return nil, errors.New("webhook secret unavailable")
+				return nil, failure.New("webhook secret unavailable")
 			}
 			return []byte(*out.Parameter.Value), nil
 		},
-	}
-	lambda.Start(handler.Handle)
+	}, nil
 }

@@ -1,0 +1,3 @@
+`/work/checkout/internal/cloudstage/admission.go:172` — the new three-line "close previous phase with err, then start the next" sequence is duplicated verbatim at lines 172-174 and 193-195 and is just `step()` plus an error argument; a small `stepAfter(err, name)` helper next to the existing `step` closure would remove the copy and keep the two call sites from drifting.
+
+No correctness defects found: both conflict branches correctly record `write_handoff`/`write_policy_result` as failed before opening the verify phase, and the verify phase is closed by the next `step` or the deferred `phase(retErr)` on every path.

@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"html"
 	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -346,4 +351,106 @@ func TestIncompleteRepositoryListDoesNotAuthorizeOrphanCleanup(t *testing.T) {
 	if got := f.request("POST", "/settings", form, cookie); got.Code != 503 || store.saves != 0 {
 		t.Fatal("incomplete list allowed orphan cleanup", got.Code, store.saves)
 	}
+}
+
+// settingsTable is an in-memory DynamoDB table behind the production
+// reviewsettings.DynamoStore, so a Save runs the real document validation.
+type settingsTable struct {
+	item map[string]dynamodbtypes.AttributeValue
+	puts int
+}
+
+func (s *settingsTable) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	return &dynamodb.GetItemOutput{Item: s.item}, nil
+}
+func (s *settingsTable) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	s.puts++
+	s.item = in.Item
+	return &dynamodb.PutItemOutput{}, nil
+}
+
+// nearLimitDocument is a valid revision-1 settings document whose JSON is
+// just under the settings storage limit, filled with stored overrides.
+func nearLimitDocument(t *testing.T) reviewsettings.Document {
+	t.Helper()
+	const limit = reviewsettings.MaxDocumentBytes
+	d := reviewsettings.Empty()
+	d.Revision = 1
+	size := func() int {
+		raw, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(raw)
+	}
+	id := 1000
+	add := func() {
+		d.Repositories[strconv.Itoa(id)] = reviewsettings.Override{Name: "acme/" + strings.Repeat("x", 100)}
+		id++
+	}
+	for size() < limit-20000 {
+		for range 100 {
+			add()
+		}
+	}
+	for size() < limit-300 {
+		add()
+	}
+	// One last override sized to land 20 bytes under the limit.
+	d.Repositories["999"] = reviewsettings.Override{Name: "acme/x"}
+	d.Repositories["999"] = reviewsettings.Override{Name: "acme/x" + strings.Repeat("x", limit-20-size())}
+	if got := size(); got != limit-20 || d.Validate() != nil {
+		t.Fatalf("document size %d, validation %v", got, d.Validate())
+	}
+	return d
+}
+
+func TestSettingsSaveOverStorageLimitIsARejectedClientOutcome(t *testing.T) {
+	f := newFixture(t)
+	d := nearLimitDocument(t)
+	raw, _ := json.Marshal(d)
+	table := &settingsTable{item: map[string]dynamodbtypes.AttributeValue{"pk": &dynamodbtypes.AttributeValueMemberS{Value: reviewsettings.Key}, "data": &dynamodbtypes.AttributeValueMemberS{Value: string(raw)}, "revision": &dynamodbtypes.AttributeValueMemberN{Value: "1"}}}
+	f.h.Settings = reviewsettings.DynamoStore{API: table, Table: "settings"}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, Total: 1}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"1"}, "repository": {"42"}, "automatic_followups": {"3"}, "synthesis_inherit": {"on"}}
+	for _, p := range reviewsettings.Providers {
+		form.Set(p+"_inherit", "on")
+	}
+	logs := captureLogs(t)
+	w := f.request("POST", "/settings", form, cookie)
+	body := html.UnescapeString(w.Body.String())
+	if w.Code != 400 || !strings.Contains(body, fmt.Sprintf("%d KiB settings storage limit", reviewsettings.MaxDocumentBytes/1024)) || !strings.Contains(body, "Remove unused repository overrides") {
+		t.Fatalf("status %d:\n%s", w.Code, body)
+	}
+	r := logs.find("management_request_rejected", "settings_too_large")
+	assertFields(t, r, map[string]any{"level": "WARN", "response_status": 400, "repository_id": 42, "actor_id": 10, "detail": reviewsettings.ErrTooLarge.Error()})
+	logs.none("management_operation_failed")
+	if table.puts != 0 {
+		t.Fatal("an oversized document was written")
+	}
+}
+
+func TestSettingsSaveValidationFailureIsARejectedClientOutcome(t *testing.T) {
+	f := newFixture(t)
+	f.h.Settings = &settingsMemory{doc: reviewsettings.Empty(), err: failure.Wrap("automatic follow-ups must be a non-negative whole number", errors.Join(reviewsettings.ErrInvalid, errors.New("validation")))}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, Total: 1}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {"42"}, "automatic_followups": {"3"}, "synthesis_inherit": {"on"}}
+	for _, p := range reviewsettings.Providers {
+		form.Set(p+"_inherit", "on")
+	}
+	logs := captureLogs(t)
+	w := f.request("POST", "/settings", form, cookie)
+	if w.Code != 400 || !strings.Contains(html.UnescapeString(w.Body.String()), "Settings were not saved: automatic follow-ups must be a non-negative whole number. Check the values below and save again.") {
+		t.Fatalf("status %d:\n%s", w.Code, w.Body.String())
+	}
+	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "WARN", "response_status": 400, "repository_id": 42, "detail": reviewsettings.ErrInvalid.Error()})
+	logs.none("management_operation_failed")
 }

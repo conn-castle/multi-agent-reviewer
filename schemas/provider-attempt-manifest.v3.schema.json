@@ -82,11 +82,13 @@
     },
     "model": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "Resolved model, or \"unresolved\" when a failure preceded snapshot and settings resolution; consumers then take the configured selection from the verified run manifest."
     },
     "reasoning": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "Resolved reasoning, or \"unresolved\" under the same condition as model."
     },
     "outcome": {
       "enum": [

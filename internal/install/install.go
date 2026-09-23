@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -18,10 +19,80 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
+
+// Error is a MAR-authored installer failure. Error() is only Message, which
+// never embeds SDK, CloudFormation or registry text. Reason is the stable
+// snake_case category for the structured failure record; StackID and
+// ChangeSet correlate it with CloudFormation when known. A release image
+// failure names its ImageTarget, the Registry side that failed ("source" or
+// "destination"), the RegistryOperation and the registry HTTPStatus when one
+// was received. Cause stays reachable through errors.Is/As.
+type Error struct {
+	Reason            string
+	Message           string
+	StackID           string
+	ChangeSet         string
+	ImageTarget       string
+	Registry          string
+	RegistryOperation string
+	HTTPStatus        int
+	Cause             error
+}
+
+func (e *Error) Error() string {
+	if e == nil || e.Message == "" {
+		return "installation failed"
+	}
+	return e.Message
+}
+
+func (e *Error) Unwrap() error { return e.Cause }
+
+// AuthoredFailure marks the text as MAR-authored (see reviewer.FailureMessage).
+func (e *Error) AuthoredFailure() {}
+
+func fail(reason, message string, cause error) error {
+	return &Error{Reason: reason, Message: message, Cause: cause}
+}
+
+// awsFailure keeps only allowlisted SDK metadata (artifacts.ServiceFailure);
+// message is followed by the sanitized AWS error code.
+func awsFailure(ctx context.Context, reason, message, service, operation, target string, err error) error {
+	cause := artifacts.ServiceFailure(ctx, service, operation, target, err)
+	d, _ := artifacts.ServiceDetails(cause)
+	return &Error{Reason: reason, Message: fmt.Sprintf("%s (%s)", message, d.Code), Cause: cause}
+}
+
+// withStack records stack correlation on an installer failure.
+func withStack(err error, stackID, changeSet string) error {
+	var typed *Error
+	if errors.As(err, &typed) {
+		if typed.StackID == "" {
+			typed.StackID = stackID
+		}
+		if typed.ChangeSet == "" {
+			typed.ChangeSet = changeSet
+		}
+	}
+	return err
+}
+
+// prefixed names the release image target in a failure from that target.
+func prefixed(target string, err error) error {
+	var typed *Error
+	if errors.As(err, &typed) {
+		copied := *typed
+		copied.Message, copied.Cause, copied.ImageTarget = target+": "+typed.Message, err, target
+		return &copied
+	}
+	return &Error{Reason: "image_failed", Message: target + ": release image operation failed", ImageTarget: target, Cause: err}
+}
+
+var accountPattern = regexp.MustCompile(`^[0-9]{12}$`)
 
 type Options struct {
 	Profile, Region, Account      string
@@ -30,11 +101,11 @@ type Options struct {
 }
 
 func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
-	if !regexp.MustCompile(`^[0-9]{12}$`).MatchString(opts.Account) {
-		return aws.Config{}, fmt.Errorf("--account must explicitly name the expected 12-digit AWS account")
+	if !accountPattern.MatchString(opts.Account) {
+		return aws.Config{}, fail("invalid_arguments", "--account must explicitly name the expected 12-digit AWS account", nil)
 	}
 	if !regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`).MatchString(opts.Region) {
-		return aws.Config{}, fmt.Errorf("--region must name an AWS region")
+		return aws.Config{}, fail("invalid_arguments", "--region must name an AWS region", nil)
 	}
 	load := []func(*config.LoadOptions) error{config.WithRegion(opts.Region)}
 	if opts.Profile != "" {
@@ -42,17 +113,20 @@ func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, load...)
 	if err != nil {
-		return cfg, fmt.Errorf("load AWS configuration: %w", err)
+		return cfg, fail("aws_config_unavailable", "AWS configuration could not be loaded; check --profile and the shared AWS configuration", err)
 	}
 	identity, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	if err != nil {
-		return cfg, fmt.Errorf("verify AWS identity: %w; for SSO use aws sso login --profile <profile> --use-device-code --no-browser", err)
+		return cfg, awsFailure(ctx, "aws_identity_unverified", "AWS identity could not be verified; for SSO use aws sso login --profile <profile> --use-device-code --no-browser", "STS", "GetCallerIdentity", "caller", err)
 	}
-	if aws.ToString(identity.Account) != opts.Account {
-		return cfg, fmt.Errorf("authenticated AWS account %s does not match requested account %s; no changes made", aws.ToString(identity.Account), opts.Account)
+	if actual := aws.ToString(identity.Account); actual != opts.Account {
+		if !accountPattern.MatchString(actual) {
+			actual = "(unrecognized)"
+		}
+		return cfg, fail("aws_account_mismatch", fmt.Sprintf("authenticated AWS account %s does not match requested account %s; no changes made", actual, opts.Account), nil)
 	}
 	if !strings.HasPrefix(aws.ToString(identity.Arn), "arn:aws:") {
-		return cfg, fmt.Errorf("this release supports the commercial AWS partition only")
+		return cfg, fail("aws_partition_unsupported", "this release supports the commercial AWS partition only", nil)
 	}
 	return cfg, nil
 }
@@ -108,10 +182,10 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if existing == nil {
 		quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
 		if err != nil {
-			return fmt.Errorf("check Lambda concurrency: %w", err)
+			return awsFailure(ctx, "lambda_quota_unavailable", "Lambda concurrency could not be checked; no resources created", "Lambda", "GetAccountSettings", "account", err)
 		}
 		if quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 103 {
-			return fmt.Errorf("Lambda needs 103 available unreserved concurrency slots before reserving one reporter and two management slots; request a regional concurrency quota increase (no resources created)")
+			return fail("lambda_quota_insufficient", "Lambda needs 103 available unreserved concurrency slots before reserving one reporter and two management slots; request a regional concurrency quota increase (no resources created)", nil)
 		}
 	}
 	sourceAuth, err := releaseAuth(opts.ReleaseUsername, opts.ReleaseToken)
@@ -123,7 +197,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		fmt.Fprintln(out, "Checking release image", target)
 		images[target], err = readImage(ctx, b.Images[target], sourceAuth)
 		if err != nil {
-			return fmt.Errorf("%s: %w", target, err)
+			return prefixed(target, err)
 		}
 	}
 	if existing == nil {
@@ -135,7 +209,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		fmt.Fprintf(out, "Type %s to install into this account: ", opts.Account)
 		response, err := bufio.NewReader(in).ReadString('\n')
 		if err != nil || strings.TrimSpace(response) != opts.Account {
-			return fmt.Errorf("installation not confirmed; no resources created")
+			return fail("installation_not_confirmed", "installation not confirmed; no resources created", nil)
 		}
 	}
 	assets, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MarAssets"), TemplateBody: aws.String(string(b.AssetsTemplate))}, b.ID(), out)
@@ -144,7 +218,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	}
 	for _, key := range []string{"Bucket", "RepositoryName", "RepositoryUri"} {
 		if assets[key] == "" {
-			return fmt.Errorf("asset stack is missing %s output", key)
+			return fail("asset_outputs_missing", fmt.Sprintf("asset stack is missing %s output", key), nil)
 		}
 	}
 	storageParameters, err := applicationStorageParameters(existing, assets)
@@ -153,45 +227,29 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	}
 	expectedURI := fmt.Sprintf("%s.dkr.ecr.%s.amazonaws.com/%s", opts.Account, opts.Region, assets["RepositoryName"])
 	if assets["RepositoryUri"] != expectedURI {
-		return fmt.Errorf("asset repository does not belong to expected destination account/region")
+		return fail("ecr_destination_mismatch", "asset repository does not belong to expected destination account/region", nil)
 	}
 	authorization, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
 	if err != nil {
-		return fmt.Errorf("authorize destination ECR: %w", err)
+		return awsFailure(ctx, "ecr_authorization_failed", "authorize destination ECR", "ECR", "GetAuthorizationToken", "registry", err)
 	}
-	if len(authorization.AuthorizationData) != 1 {
-		return fmt.Errorf("expected one ECR authorization result")
-	}
-	credentials, err := base64.StdEncoding.DecodeString(aws.ToString(authorization.AuthorizationData[0].AuthorizationToken))
+	destinationAuth, err := ecrAuthenticator(authorization)
 	if err != nil {
-		return fmt.Errorf("invalid ECR authorization encoding")
+		return err
 	}
-	username, password, ok := strings.Cut(string(credentials), ":")
-	if !ok || username != "AWS" || password == "" {
-		return fmt.Errorf("invalid ECR authorization")
-	}
-	destinationAuth := authn.FromConfig(authn.AuthConfig{Username: username, Password: password})
 	for _, target := range Targets {
 		fmt.Fprintln(out, "Copying image to destination ECR:", target)
 		if err = copyImage(ctx, images[target], expectedURI+":"+b.Version+"-"+target, destinationAuth); err != nil {
-			return fmt.Errorf("%s: %w", target, err)
+			return prefixed(target, err)
 		}
 	}
 	key := "releases/" + b.ID() + "/application.json"
 	store := s3.NewFromConfig(cfg)
 	_, err = store.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(assets["Bucket"]), Key: aws.String(key), ExpectedBucketOwner: aws.String(opts.Account), Body: bytes.NewReader(b.ApplicationTemplate), ContentType: aws.String("application/json")})
 	if err != nil {
-		return fmt.Errorf("upload deployment template: %w", err)
+		return awsFailure(ctx, "template_upload_failed", "upload deployment template", "S3", "PutObject", key, err)
 	}
-	parameters := storageParameters
-	for _, target := range Targets {
-		ref, _ := name.NewDigest(b.Images[target], name.StrictValidation)
-		parts := strings.Split(target, "-")
-		for i, p := range parts {
-			parts[i] = strings.ToUpper(p[:1]) + p[1:]
-		}
-		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(strings.Join(parts, "") + "Digest"), ParameterValue: aws.String(ref.DigestStr())})
-	}
+	parameters := append(storageParameters, imageParameters(b)...)
 	outputs, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),
@@ -210,6 +268,22 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	}
 	printInstallNextSteps(out, opts, outputs, existing)
 	return nil
+}
+
+// ecrAuthenticator decodes the single destination-registry credential.
+func ecrAuthenticator(authorization *ecr.GetAuthorizationTokenOutput) (authn.Authenticator, error) {
+	if authorization == nil || len(authorization.AuthorizationData) != 1 {
+		return nil, fail("ecr_authorization_invalid", "expected one ECR authorization result", nil)
+	}
+	credentials, err := base64.StdEncoding.DecodeString(aws.ToString(authorization.AuthorizationData[0].AuthorizationToken))
+	if err != nil {
+		return nil, fail("ecr_authorization_invalid", "invalid ECR authorization encoding", nil)
+	}
+	username, password, ok := strings.Cut(string(credentials), ":")
+	if !ok || username != "AWS" || password == "" {
+		return nil, fail("ecr_authorization_invalid", "invalid ECR authorization", nil)
+	}
+	return authn.FromConfig(authn.AuthConfig{Username: username, Password: password}), nil
 }
 
 func printInstallNextSteps(out io.Writer, opts Options, outputs map[string]string, existing *cfntypes.Stack) {
@@ -257,7 +331,7 @@ func applicationStorageParameters(existing *cfntypes.Stack, assets map[string]st
 
 func checkAssetBindings(assets, application *cfntypes.Stack) error {
 	if assets == nil {
-		return fmt.Errorf("existing application has no MAR asset stack; refusing to create replacement storage")
+		return fail("assets_stack_missing", "existing application has no MAR asset stack; refusing to create replacement storage", nil)
 	}
 	outputs := map[string]string{}
 	for _, value := range assets.Outputs {
@@ -268,17 +342,17 @@ func checkAssetBindings(assets, application *cfntypes.Stack) error {
 		parameters[aws.ToString(value.ParameterKey)] = aws.ToString(value.ParameterValue)
 	}
 	if outputs["Bucket"] == "" || outputs["RepositoryName"] == "" || parameters["ArtifactsBucket"] != outputs["Bucket"] || parameters["ImageRepositoryName"] != outputs["RepositoryName"] {
-		return fmt.Errorf("existing application's storage references do not match MarAssets; refusing to redirect existing data")
+		return fail("storage_binding_mismatch", "existing application's storage references do not match MarAssets; refusing to redirect existing data", nil)
 	}
 	return nil
 }
 
 func requiredApplicationOutputs(outputs map[string]string) error {
 	if outputs["FixtureStateMachineArn"] == "" {
-		return fmt.Errorf("deployment completed without fixture workflow output")
+		return fail("application_outputs_missing", "deployment completed without fixture workflow output", nil)
 	}
 	if outputs["ManagementUrl"] == "" {
-		return fmt.Errorf("deployment completed without management URL output")
+		return fail("application_outputs_missing", "deployment completed without management URL output", nil)
 	}
 	return nil
 }

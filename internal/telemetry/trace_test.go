@@ -13,6 +13,10 @@ import (
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 type sqlFailure struct{}
@@ -43,7 +47,7 @@ func TestStartupAndStorageFailureRemainObservable(t *testing.T) {
 	}
 	Start(ctx, "acquire_github_credentials")(errors.New("PRIVATE_TOKEN"))
 	Start(ctx, "load_execution_input")(nil)
-	if err := trace.Finish(); err == nil || strings.Contains(err.Error(), "secret") {
+	if err := trace.Finish(); err == nil || failure.Message(err) != "stage timing evidence could not be retained" || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("unsafe or absent capture failure: %v", err)
 	}
 	got := logs.String()
@@ -158,5 +162,108 @@ func TestTraceMeasuresOperationAndDoesNotStoreErrorPayload(t *testing.T) {
 	raw, _ := json.Marshal(s.events)
 	if strings.Contains(string(raw), "secret") {
 		t.Fatal("stored opaque error contents")
+	}
+}
+
+func TestFailureTimingRetainsAuthoredMessageOnly(t *testing.T) {
+	var logs bytes.Buffer
+	prior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(prior)
+	ctx := Local(context.Background(), "prepare", "abcdefghijklmnop")
+	Start(ctx, "prepare_snapshot")(failure.Wrap("git submodules are not supported", errors.New("PRIVATE_GIT_OUTPUT")))
+	Start(ctx, "upload_snapshot")(errors.New("PRIVATE_UNAUTHORED_DETAIL"))
+	messages := map[string]string{}
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record struct {
+			Event Event `json:"event"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.Event.Phase == "completed" {
+			messages[record.Event.Name] = record.Event.Message
+		}
+	}
+	if messages["prepare_snapshot"] != "git submodules are not supported" || messages["upload_snapshot"] != "" {
+		t.Fatalf("messages=%v", messages)
+	}
+	if strings.Contains(logs.String(), "PRIVATE_") {
+		t.Fatalf("retained unauthored text: %s", logs.String())
+	}
+}
+
+func TestTraceIdentityCorrelatesRecordsLoggedWithItsContext(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-req-1"})
+	ctx = Local(ctx, "report", "")
+	ctx = BindRun(ctx, "abcdefghijklmnop")
+	ctx = Reviewer(ctx, "codex", "codex", "codexattempt0001")
+
+	// A record from shared code that knows nothing about the trace.
+	slog.WarnContext(ctx, "operation_failed", "operation", "s3_download")
+
+	var record map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record); err != nil {
+		t.Fatalf("want one JSON record: %v %q", err, logs.String())
+	}
+	for key, want := range map[string]string{"level": "WARN", "msg": "operation_failed", "run_id": "abcdefghijklmnop", "stage": "report", "lambda_request_id": "lambda-req-1", "provider": "codex", "reviewer_id": "codex", "attempt_id": "codexattempt0001"} {
+		if record[key] != want {
+			t.Fatalf("%s=%v want %s in %v", key, record[key], want, record)
+		}
+	}
+}
+
+// serviceFailureStore rejects uploads the way the S3 store does: it logs
+// service_failure with the context the upload received.
+type serviceFailureStore struct{ testStore }
+
+func (*serviceFailureStore) PutImmutable(ctx context.Context, _, key string, _ io.Reader, _ int64, _, _ string) error {
+	return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, errors.New("denied"))
+}
+
+// A failed timing upload, including the completion event Finish records
+// without a caller context, is correlated to the stage's run, branch and
+// invocation.
+func TestTimingStorageFailuresCarryStageCorrelation(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-one"})
+	ctx = Local(ctx, "review", "abcdefghijklmnop")
+	ctx, trace, err := With(ctx, &serviceFailureStore{}, "bucket", "run/review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The identity is bound after the durable trace starts, as review does.
+	ctx = Reviewer(ctx, "claude", "claude-high", "attempt00000001")
+	Start(ctx, "dependency")(nil)
+	if err := trace.Finish(); err == nil {
+		t.Fatal("failed timing storage reported success")
+	}
+	counts := map[string]int{}
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record map[string]any
+		if err := json.Unmarshal(line, &record); err != nil {
+			t.Fatal(err)
+		}
+		msg, _ := record["msg"].(string)
+		if msg != "service_failure" && msg != "stage_timing_storage_failed" {
+			continue
+		}
+		counts[msg]++
+		for key, want := range map[string]any{"level": "ERROR", "run_id": "abcdefghijklmnop", "stage": "review", "lambda_request_id": "lambda-one", "provider": "claude", "reviewer_id": "claude-high", "attempt_id": "attempt00000001"} {
+			if record[key] != want {
+				t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
+			}
+		}
+	}
+	// Only the first failure is uploaded and reported; later events log only.
+	if counts["service_failure"] != 1 || counts["stage_timing_storage_failed"] != 1 {
+		t.Fatalf("records = %v: %s", counts, logs.String())
 	}
 }

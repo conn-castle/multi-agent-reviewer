@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -12,11 +11,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 const maxValueBytes = 4096
 
-var ErrInvalid = errors.New("authentication handoff is invalid")
+var ErrInvalid = failure.New("authentication handoff is invalid")
 
 type SSMClient interface {
 	GetParameter(ctx context.Context, params *ssm.GetParameterInput, optFns ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
@@ -65,12 +67,14 @@ func New(client SSMClient, binding Binding) (*Handoff, error) {
 
 // Progress records fixed lifecycle labels only, never native output, URLs,
 // authorization codes, handoff IDs, credential contents, or error strings.
+// attrs may add allowlisted values such as a native exit code or signal name.
 // Absolute timestamps correlate browser submission with the separate task;
 // elapsed time is relative to this process's handoff initialization.
-func (h *Handoff) Progress(ctx context.Context, event string) {
-	slog.InfoContext(ctx, "provider_auth_progress", "provider", h.binding.Provider,
+func (h *Handoff) Progress(ctx context.Context, event string, attrs ...any) {
+	base := []any{"provider", h.binding.Provider,
 		"attempt_id", h.binding.AttemptID, "event", event,
-		"time_unix_ms", time.Now().UnixMilli(), "elapsed_ms", time.Since(h.started).Milliseconds())
+		"time_unix_ms", time.Now().UnixMilli(), "elapsed_ms", time.Since(h.started).Milliseconds()}
+	slog.InfoContext(ctx, "provider_auth_progress", append(base, attrs...)...)
 }
 
 // PublishConnected follows native success and durable credential persistence.
@@ -85,7 +89,7 @@ func (h *Handoff) PublishConnected(ctx context.Context) error {
 	}
 	_, err = h.client.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(h.binding.ResultParameter), Value: aws.String(string(body)), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(false)})
 	if err != nil {
-		return errors.New("saved connection could not be confirmed")
+		return ssmFailure(ctx, "saved connection could not be confirmed", "PutParameter", "result", err)
 	}
 	h.Progress(ctx, "connection_confirmed")
 	return nil
@@ -135,7 +139,7 @@ func (h *Handoff) Publish(ctx context.Context, checkpoint Checkpoint) error {
 		Overwrite: aws.Bool(true),
 	})
 	if err != nil {
-		return fmt.Errorf("authentication checkpoint could not be published: %w", err)
+		return ssmFailure(ctx, "authentication checkpoint could not be published", "PutParameter", "checkpoint", err)
 	}
 	h.Progress(ctx, "approval_ready")
 	return nil
@@ -191,7 +195,7 @@ func (h *Handoff) PutResponse(ctx context.Context, response string) error {
 		Overwrite: aws.Bool(true),
 	})
 	if err != nil {
-		return fmt.Errorf("authentication response could not be stored: %w", err)
+		return ssmFailure(ctx, "authentication response could not be stored", "PutParameter", "response", err)
 	}
 	h.Progress(ctx, "response_stored")
 	return nil
@@ -258,7 +262,7 @@ func (h *Handoff) get(ctx context.Context, name string) (string, bool, error) {
 		if errors.As(err, &notFound) {
 			return "", false, nil
 		}
-		return "", false, fmt.Errorf("authentication handoff could not be read: %w", err)
+		return "", false, ssmFailure(ctx, "authentication handoff could not be read", "GetParameter", h.role(name), err)
 	}
 	if out.Parameter == nil || out.Parameter.Value == nil {
 		return "", false, nil
@@ -278,7 +282,33 @@ func (h *Handoff) delete(ctx context.Context, name string) error {
 	if errors.As(err, &notFound) {
 		return nil
 	}
-	return fmt.Errorf("authentication handoff could not be deleted: %w", err)
+	return ssmFailure(ctx, "authentication handoff could not be deleted", "DeleteParameter", h.role(name), err)
+}
+
+// role names a handoff parameter by its function. Parameter paths embed the
+// attempt layout and never appear in failure text or logs.
+func (h *Handoff) role(name string) string {
+	switch name {
+	case h.binding.CheckpointParameter:
+		return "checkpoint"
+	case h.binding.ResponseParameter:
+		return "response"
+	case h.binding.ResultParameter:
+		return "result"
+	default:
+		return "parameter"
+	}
+}
+
+// ssmFailure keeps a fixed MAR message as Error() and the allowlisted SSM
+// metadata (error code, request ID, HTTP status, transport) in the chain, so
+// callers can log a distinct cause without rendering SDK error text. A
+// cancelled caller is not an SSM failure and returns the context error.
+func ssmFailure(ctx context.Context, message, operation, role string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return failure.Wrap(message, ctxErr)
+	}
+	return failure.Wrap(message, artifacts.ServiceFailure(ctx, "SSM", operation, "auth-handoff-"+role, err))
 }
 
 func validateCheckpoint(checkpoint Checkpoint) error {

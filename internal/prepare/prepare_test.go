@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -16,6 +17,10 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -54,43 +59,28 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 	if err := ValidateStandaloneManifest(ok); err != nil {
 		t.Fatal(err)
 	}
-	cases := []Manifest{
-		func() Manifest { m := ok; m.BaseCommit = strings.Repeat("A", 40); return m }(),
-		func() Manifest { m := ok; m.PreparedAt = "yesterday"; return m }(),
-		func() Manifest { m := ok; m.Repository.Owner = "../acme"; return m }(),
-		func() Manifest {
-			m := ok
-			m.Artifacts = append(append([]Artifact{}, ok.Artifacts...), Artifact{Path: "../secret", SizeBytes: 1, SHA256: strings.Repeat("d", 64)})
-			return m
-		}(),
-		func() Manifest {
-			m := ok
-			m.Artifacts = append(append([]Artifact{}, ok.Artifacts...), ok.Artifacts[0])
-			return m
-		}(),
-		func() Manifest { m := ok; m.Artifacts = m.Artifacts[:1]; return m }(),
-		func() Manifest { m := ok; m.HeadCommit = "not-a-commit"; return m }(),
-		func() Manifest {
-			m := ok
-			m.Artifacts = []Artifact{
-				{Path: "checkout.tar.gz", SizeBytes: -1, SHA256: strings.Repeat("a", 64)},
-				ok.Artifacts[1],
-			}
-			return m
-		}(),
-		func() Manifest {
-			m := ok
-			m.Artifacts = []Artifact{
-				{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("A", 64)},
-				ok.Artifacts[1],
-			}
-			return m
-		}(),
-		func() Manifest { m := ok; m.Repository.Name = ""; return m }(),
+	withArtifacts := func(arts ...Artifact) Manifest { m := ok; m.Artifacts = arts; return m }
+	cases := []struct {
+		m    Manifest
+		want string
+	}{
+		{func() Manifest { m := ok; m.BaseCommit = strings.Repeat("A", 40); return m }(), "run manifest commits are invalid"},
+		{func() Manifest { m := ok; m.PreparedAt = "yesterday"; return m }(), "run manifest timestamp is invalid"},
+		{func() Manifest { m := ok; m.Repository.Owner = "../acme"; return m }(), "run manifest repository is invalid"},
+		{withArtifacts(ok.Artifacts[0], ok.Artifacts[1], Artifact{Path: "../secret", SizeBytes: 1, SHA256: strings.Repeat("d", 64)}), "run manifest artifact path is invalid"},
+		{withArtifacts(ok.Artifacts[0], ok.Artifacts[1], ok.Artifacts[0]), "run manifest lists duplicate artifact paths"},
+		{withArtifacts(ok.Artifacts[0]), "run manifest is missing required input diff.patch"},
+		{func() Manifest { m := ok; m.HeadCommit = "not-a-commit"; return m }(), "run manifest commits are invalid"},
+		{withArtifacts(Artifact{Path: "checkout.tar.gz", SizeBytes: -1, SHA256: strings.Repeat("a", 64)}, ok.Artifacts[1]), "run manifest artifact metadata is invalid"},
+		{withArtifacts(Artifact{Path: "checkout.tar.gz", SizeBytes: 1, SHA256: strings.Repeat("A", 64)}, ok.Artifacts[1]), "run manifest artifact metadata is invalid"},
+		{func() Manifest { m := ok; m.Repository.Name = ""; return m }(), "run manifest repository is invalid"},
+		{func() Manifest { m := ok; m.Settings = &reviewsettings.Snapshot{RepositoryID: 0}; return m }(), "run settings are invalid: invalid settings snapshot identity"},
 	}
-	for i, m := range cases {
-		if err := ValidateStandaloneManifest(m); err == nil {
-			t.Fatalf("case %d was accepted", i)
+	for i, tc := range cases {
+		// Each rejection names its specific check, so a stage reports it
+		// instead of the generic "stage failed".
+		if err := ValidateStandaloneManifest(tc.m); err == nil || failure.Message(err) != tc.want || err.Error() != tc.want {
+			t.Fatalf("case %d: err=%v want %q", i, err, tc.want)
 		}
 	}
 }
@@ -216,7 +206,7 @@ func TestPrepareRejectsMismatchedAdmissionRepositoryBeforeClone(t *testing.T) {
 		ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
 		Admission: &reviewprogress.Admission{Head: head, Base: base},
 	}, Deps{Run: githubStub(t, base, head)})
-	if err == nil || !strings.Contains(err.Error(), "repository differs from admission") {
+	if err == nil || reviewer.FailureMessage(err) != "preparation repository differs from admission" {
 		t.Fatalf("err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(work, "checkout")); !os.IsNotExist(err) {
@@ -263,7 +253,9 @@ func TestPrepareFailsOnSubmoduleAndLFS(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = prepareAt(t, origin, base, head)
-		if err == nil || !strings.Contains(err.Error(), "submodule") {
+		// The stage outcome and stage_failure report MAR's specific reason,
+		// not the generic "stage failed".
+		if err == nil || reviewer.FailureMessage(err) != "git submodules are not supported" {
 			t.Fatalf("err=%v", err)
 		}
 	})
@@ -287,7 +279,7 @@ func TestPrepareFailsOnSubmoduleAndLFS(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = prepareAt(t, origin, base, head)
-		if err == nil || !strings.Contains(err.Error(), "LFS") {
+		if err == nil || reviewer.FailureMessage(err) != "unresolved Git LFS pointers are not supported" {
 			t.Fatalf("err=%v", err)
 		}
 	})
@@ -607,5 +599,71 @@ func writeTar(t *testing.T, path string, header tar.Header, body []byte) {
 	}
 	if err := gz.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPrepareInvalidPullResponseLogCarriesRunCorrelation(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	_, _, head := localRepo(t)
+	stub := githubStub(t, head, head) // base == head is an unusable pull response
+	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "stage", "prepare")
+	_, err := Prepare(ctx, Request{
+		Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: t.TempDir(),
+	}, Deps{Run: stub})
+	if err == nil {
+		t.Fatal("unusable pull response was accepted")
+	}
+	var found bool
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var record map[string]any
+		if json.Unmarshal([]byte(line), &record) != nil || record["msg"] != "github_invalid_response" {
+			continue
+		}
+		found = true
+		if record["level"] != "WARN" || record["run_id"] != "abcdefghijklmnop" || record["stage"] != "prepare" || record["endpoint"] != "repos/acme/widget/pulls/1" {
+			t.Fatalf("record=%v", record)
+		}
+	}
+	if !found {
+		t.Fatalf("no github_invalid_response record: %s", logs.String())
+	}
+}
+
+// A rejected GitHub read reports which resource failed, while the allowlisted
+// request diagnostics stay reachable for logging.
+func TestPrepareGitHubRejectionsNameTheResource(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		repoStatus int
+		pullStatus int
+		want       string
+	}{
+		{name: "missing repository", repoStatus: 404, want: "GitHub repository acme/widget was not found"},
+		{name: "missing pull request", repoStatus: 200, pullStatus: 404, want: "GitHub pull request acme/widget#1 was not found"},
+		{name: "unauthenticated", repoStatus: 401, want: "GitHub authentication is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(_ context.Context, name string, args []string, _ RunOpts) ([]byte, error) {
+				path := args[len(args)-1]
+				status := tc.repoStatus
+				if strings.Contains(path, "/pulls/") {
+					status = tc.pullStatus
+				}
+				if status == 200 {
+					return []byte(`{"id":1,"full_name":"acme/widget"}`), nil
+				}
+				return []byte(fmt.Sprintf("HTTP/2.0 %d Error\r\n\r\n{\"message\":\"PRIVATE body\"}", status)), &githubcli.CommandError{Name: "gh", ExitCode: 1}
+			}
+			_, err := Prepare(context.Background(), Request{
+				Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: t.TempDir(),
+			}, Deps{Run: run})
+			var request *githubcli.RequestError
+			if !strings.HasPrefix(reviewer.FailureMessage(err), tc.want+": GitHub GET repos/acme/widget") || !errors.As(err, &request) || strings.Contains(err.Error(), "PRIVATE") {
+				t.Fatalf("err=%v", err)
+			}
+		})
 	}
 }

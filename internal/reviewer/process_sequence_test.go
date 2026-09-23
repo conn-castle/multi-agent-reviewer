@@ -1,20 +1,25 @@
 package reviewer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 	for _, secret := range []string{"synthetic-private-token", "-----BEGIN PRIVATE KEY-----\nprivate payload\n-----END PRIVATE KEY-----"} {
 		t.Run(secret[:10], func(t *testing.T) {
 			dir := t.TempDir()
-			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"synthetic-private-token"}}}).NewProcessSequence()
+			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Secrets: []string{"synthetic-private-token"}}}).NewProcessSequence(context.Background())
 			body := strings.Repeat("x", (64<<10)-10) + secret + "\nafter\n"
 			// MultiReader forces the opening credential marker across 64 KiB;
 			// hide WriterTo so io.Copy must exercise multiple reader calls.
@@ -47,7 +52,7 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 
 func TestProcessSequenceReportsEvidenceFailureAfterNativeSuccess(t *testing.T) {
 	var ref EvidenceReference
-	sequence := (Config{Evidence: &EvidenceConfig{Prefix: "native", Result: &ref}}).NewProcessSequence()
+	sequence := (Config{Evidence: &EvidenceConfig{Prefix: "native", Result: &ref}}).NewProcessSequence(context.Background())
 	result, err := sequence.Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}})
 	defer result.Zero()
 	sequence.Record(result, "11111111-1111-4111-8111-111111111111", err)
@@ -61,5 +66,44 @@ func TestProcessSequenceReportsEvidenceFailureAfterNativeSuccess(t *testing.T) {
 	}
 	if string(result.Stdout) != "done\n" || ref.Complete || ref.Gap == "" {
 		t.Fatalf("native output or incomplete evidence reference lost: output=%q ref=%+v", result.Stdout, ref)
+	}
+}
+
+// Sequence captures (normalizer dispatch, fixture calls) keep the caller's
+// full correlation: a failed upload names the stage and Lambda request as
+// well as the evidence config's run and branch, even after the caller's
+// context ends.
+func TestProcessSequenceUploadFailuresCarryCallerCorrelation(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx, cancel := context.WithCancel(logctx.With(context.Background(), "stage", "extraction", "lambda_request_id", "req-7"))
+	cfg := Config{}
+	if err := cfg.ConfigureEvidence(EvidenceConfig{Store: deniedEvidenceStore{}, Bucket: "mar-test", Prefix: "runs/abcdefghijklmnop/extraction/codex/normattempt00001/evidence", Provider: Codex, Operation: "extract", Result: &EvidenceReference{},
+		RunID: "abcdefghijklmnop", ReviewerID: "codex", AttemptID: "providerattempt1"}); err != nil {
+		t.Fatal(err)
+	}
+	sequence := cfg.NewProcessSequence(ctx)
+	cancel()
+	sequence.Snapshot("fixture-output", []byte("output\n"))
+	if err := sequence.Finish(nil); err == nil {
+		t.Fatal("denied evidence uploads reported success")
+	}
+	found := 0
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var record map[string]any
+		if json.Unmarshal(line, &record) != nil || record["msg"] != "service_failure" {
+			continue
+		}
+		found++
+		for k, want := range map[string]any{"level": "ERROR", "stage": "extraction", "lambda_request_id": "req-7", "run_id": "abcdefghijklmnop", "reviewer_id": "codex", "provider": "codex"} {
+			if record[k] != want {
+				t.Fatalf("%s=%v want %v in %v", k, record[k], want, record)
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatalf("no service_failure records: %s", logs.String())
 	}
 }

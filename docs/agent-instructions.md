@@ -2,8 +2,9 @@
 
 This is the source-file inventory for reviewing instructions one file at a
 time. Paths are repository-relative. Invocation evidence retains executable,
-arguments, and a stdin size/digest with separately retained safe stdin; normalization
-call logs additionally retain the exact instruction, schema, and input.
+arguments, and a stdin size/digest with separately retained safe stdin; extraction
+and grouping call logs additionally retain the exact instruction, schema, and
+input, and extraction calls record the hash of the `reviewer findings --help` text.
 The reviewed checkout and mechanical diff are immutable run artifacts.
 
 ## Product instructions and native entrypoints
@@ -15,22 +16,27 @@ The reviewed checkout and mechanical diff are immutable run artifacts.
 | `internal/reviewer/claude.go` | Native `/review` with independent review intensity plus the review range; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
 | `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; native slash commands remain available, with model/effort and diagnostic flags. No MAR review rubric or findings schema. |
 | `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
-| `internal/normalize/instructions/extract.md` | Dedicated extraction agent's purpose and local finding CLI instructions. |
-| `internal/normalize/instructions/group.md` | Duplicate-selection instructions; preserves original representatives and every finding ID. |
+| `internal/normalize/instructions/extract.md` | Extraction prompt (`source-extraction.v5`): extract findings from `$MAR_FINDINGS_SOURCE`, write one clear comment for each through `reviewer findings`, and treat review text as data. |
+| `internal/normalize/instructions/findings-help.txt` | `reviewer findings --help`: the full CLI contract and the semantic extraction and comment-writing rules. The agent reads it as instructions; its hash is retained per call. |
+| `internal/normalize/instructions/correct-tool.md` | Same-session continuation when extraction is incomplete or invalid; accepted entries remain saved. |
+| `internal/normalize/instructions/group.md` | Grouping prompt (`duplicate-selection.v4`): group equivalent findings, select an existing comment without rewriting it, include every ID once, and report suspected meaning changes as nonblocking warnings. |
 | `internal/normalize/instructions/correct.md` | Same-session correction instructions for grouping JSON, with validator feedback. |
-| `internal/normalize/instructions/correct-tool.md` | Same-session instructions for finishing or repairing saved CLI findings. |
-| `internal/normalize/findings.go` | Host-generated `source-extraction.v3` artifact schema and `duplicate-selection.v1` grouping JSON schema; instructions are separate embedded files. |
-| `internal/normalize/finding_tool.go` | Local CLI, source matching, ordering, completion, and host revalidation; not native reviewer instructions. |
-| `internal/normalize/normalize.go` | Operation selection and combined retained instruction specification. |
-| `internal/normalize/codex.go` | Extraction references Markdown and the finding tool; grouping references mounted input/schema files. Validates results and sends correction feedback; no reviewed checkout. |
+| `internal/normalize/findings.go` | Host-owned `source-extraction.v4` document schema, `duplicate-selection.v2` grouping schema, grouping validation and deterministic review rendering (summary, attribution, placement). |
+| `internal/normalize/finding_tool.go` | Local CLI: exact byte-range validation, opaque entry IDs, union coverage, comment validation, and host revalidation; not native reviewer instructions. |
+| `internal/normalize/normalize.go` | Operation selection and per-operation instruction versions. |
+| `internal/normalize/codex.go` | Extraction references the native Markdown and the finding tool; grouping references mounted input/schema files. Validates results and sends correction feedback; no reviewed checkout. |
 | `internal/normalize/dispatch.go` | Isolated Agent Layer project, dispatch start/continue/wait/cancel, full artifact retention. Agent Layer owns native session handling; adds no review rubric. |
-| `internal/normalize/compose.go` | Labeled source/input envelope, including requested provider/model/attempt and availability. |
-| `internal/normalize/pipeline.go` | Materializes per-call instruction/schema/input/output and retains the resolved bytes. |
+| `internal/normalize/compose.go` | Reviewer source identity (instance, provider, model, attempt) and availability used for attribution and the host summary. |
+| `internal/normalize/pipeline.go` | `RunExtraction` and `RunGrouping`; materializes per-call instruction/schema/input/output and retains the resolved bytes. |
 
 Composition order is: native vendor behavior → review target invocation
-→ reviewed repository source material. Normalization is separate:
-extraction instructions → original Markdown → local finding tool. Grouping uses
-its separate instructions → retained findings and availability → required JSON schema.
+→ reviewed repository source material. Normalization is separate. Extraction,
+once per successful review: extraction prompt → `reviewer findings --help` →
+original Markdown file → local finding tool. Grouping, once per run: grouping
+prompt → verified findings with original text and normalized comments → required
+JSON schema. Extraction writes the only model-authored published wording;
+grouping selects among those comments, and the host renders the summary,
+attribution, and placement notes.
 
 Codex and Claude have explicit built-in review entrypoints. The pinned
 Antigravity/Grok integrations use their native general agent harnesses with
@@ -49,9 +55,11 @@ Do not claim that a particular file was read without emitted evidence.
 ## Transport and orchestration files, not additional review prompts
 
 - `cmd/reviewer/main.go`: in-container review/normalization entrypoints.
-- `internal/cloudstage/review.go`, `internal/cloudstage/normalize.go`,
-  `internal/cloudstage/child.go`: hosted inputs, identities, permissions, and
-  separate normalizer runtimes.
+- `internal/cloudstage/review.go`, `internal/cloudstage/extract.go`,
+  `internal/cloudstage/normalize.go`, `internal/cloudstage/child.go`: hosted
+  inputs, identities, permissions, and separate extraction/grouping runtimes.
+- `internal/stage/extraction.go`, `internal/stage/grouping.go`: shared
+  hosted/local extraction and grouping loading, validation, and commit.
 - `internal/reviewpr/run.go`, `internal/reviewpr/normalize.go`,
   `internal/containerrun/docker.go`, `internal/containerrun/names.go`: local
   container invocations, isolation, and model settings.

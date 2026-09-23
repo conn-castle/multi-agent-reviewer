@@ -3,7 +3,6 @@ package cloudstage
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -66,7 +65,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 
 	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 120})
 	if err != nil {
-		return fmt.Errorf("%w: %v", reviewerClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "native authentication could not start"), err)
+		return authClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "native authentication could not start", err)
 	}
 	defer terminal.Close()
 	handoff.Progress(ctx, "native_started")
@@ -96,11 +95,12 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 		case <-ctx.Done():
 			return ctx.Err()
 		case result := <-waited:
+			handoff.Progress(ctx, "native_exited", nativeExitAttrs(result)...)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if result != nil {
-				return reviewerClass(reviewer.Antigravity, reviewer.AuthenticationRequired, "auth", "native authentication failed")
+				return nativeAuthExit(reviewer.Antigravity, "native authentication failed", result)
 			}
 			current, digestErr := antigravityTokenDigest(authRoot)
 			if digestErr != nil {

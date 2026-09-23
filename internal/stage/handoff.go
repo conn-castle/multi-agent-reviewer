@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
@@ -22,11 +22,11 @@ func UploadRun(ctx context.Context, store artifacts.Store, bucket string, result
 		path := filepath.Join(workDir, filepath.FromSlash(art.Path))
 		file, info, err := artifacts.OpenRegular(path)
 		if err != nil {
-			return fmt.Errorf("prepared input %s could not be read for upload", art.Path)
+			return failure.New("prepared input " + art.Path + " could not be read for upload")
 		}
 		if info.Size() != art.SizeBytes {
 			_ = file.Close()
-			return fmt.Errorf("prepared input %s changed before upload", art.Path)
+			return failure.New("prepared input " + art.Path + " changed before upload")
 		}
 		err = artifacts.PutVerified(ctx, store, bucket, key, file, art.SizeBytes, art.SHA256, ContentType(art.Path))
 		closeErr := file.Close()
@@ -34,7 +34,7 @@ func UploadRun(ctx context.Context, store artifacts.Store, bucket string, result
 			return err
 		}
 		if closeErr != nil {
-			return fmt.Errorf("prepared input %s could not be uploaded", art.Path)
+			return failure.New("prepared input " + art.Path + " could not be uploaded")
 		}
 	}
 	key, err := artifacts.ManifestKey(result.Manifest.RunID)
@@ -68,13 +68,13 @@ func LoadRunManifest(ctx context.Context, store artifacts.Store, bucket, runID s
 	raw := buf.Bytes()
 	var manifest prepare.Manifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return LoadedRun{}, fmt.Errorf("run manifest was not valid JSON")
+		return LoadedRun{}, failure.New("run manifest was not valid JSON")
 	}
 	if err := prepare.ValidateStandaloneManifest(manifest); err != nil {
 		return LoadedRun{}, err
 	}
 	if manifest.RunID != runID {
-		return LoadedRun{}, fmt.Errorf("run manifest identity is invalid")
+		return LoadedRun{}, failure.New("run manifest identity is invalid")
 	}
 	return LoadedRun{Manifest: manifest, Size: size, SHA256: sum}, nil
 }
@@ -86,7 +86,7 @@ func ConsumePrepared(ctx context.Context, store artifacts.Store, bucket, dest st
 		return err
 	}
 	if loaded.Size != prepared.ManifestSize || loaded.SHA256 != prepared.ManifestSHA256 {
-		return fmt.Errorf("run manifest failed checksum or size verification")
+		return failure.New("run manifest failed checksum or size verification")
 	}
 	if err := prepare.MatchConsumedManifest(loaded.Manifest, prepared); err != nil {
 		return err
@@ -108,7 +108,7 @@ func ConsumeRun(ctx context.Context, store artifacts.Store, bucket, dest, runID 
 
 func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest string, loaded LoadedRun) error {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return fmt.Errorf("provider input directory could not be created")
+		return failure.New("provider input directory could not be created")
 	}
 	success := false
 	defer func() {
@@ -127,7 +127,7 @@ func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest str
 		path := filepath.Join(dest, filepath.FromSlash(art.Path))
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 		if err != nil {
-			return fmt.Errorf("provider input %s could not be created", art.Path)
+			return failure.New("provider input " + art.Path + " could not be created")
 		}
 		getErr := artifacts.ReadVerified(ctx, store, bucket, artKey, file, art.SizeBytes, art.SHA256)
 		closeErr := file.Close()
@@ -136,7 +136,7 @@ func materializeRun(ctx context.Context, store artifacts.Store, bucket, dest str
 			return getErr
 		}
 		if closeErr != nil {
-			return fmt.Errorf("provider input %s could not be written", art.Path)
+			return failure.New("provider input " + art.Path + " could not be written")
 		}
 	}
 	success = true

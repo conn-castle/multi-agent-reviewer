@@ -3,11 +3,14 @@ package githubonboarding
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,11 +20,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 )
 
-const Prefix = "/multi-agent-reviewer/github-app/onboarding/"
+const Prefix = AppParameterPrefix + "onboarding/"
 
 var statePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
@@ -79,40 +82,53 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	route := knownRoute(r.URL.Path)
+	unavailable := page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."}
 	if r.Method != http.MethodGet {
-		h.render(w, http.StatusMethodNotAllowed, page{Title: "Unable to continue", Message: "This address accepts GET requests only."})
+		h.reject(w, r, slog.LevelWarn, http.StatusMethodNotAllowed, route, "", fail("method_not_allowed", "onboarding route received a non-GET request", nil), page{Title: "Unable to continue", Message: "This address accepts GET requests only."})
 		return
 	}
 	state := r.URL.Query().Get("state")
 	if !statePattern.MatchString(state) {
-		h.render(w, http.StatusBadRequest, page{Title: "Unable to continue", Message: "This setup link is invalid."})
+		h.reject(w, r, slog.LevelWarn, http.StatusBadRequest, route, "", fail("state_invalid", "onboarding state is malformed", nil), page{Title: "Unable to continue", Message: "This setup link is invalid."})
 		return
 	}
 	req, err := h.loadRequest(r.Context(), state)
-	if err != nil || req.State != state || !req.valid(h.now()) {
-		h.render(w, http.StatusGone, page{Title: "Unable to continue", Message: "This setup link is invalid or expired. Rerun the installer command to resume."})
+	if err == nil && !req.valid(h.now()) {
+		err = fail("request_expired", "onboarding request is expired or outside its validity window", nil)
+		if !req.wellFormed() {
+			err = fail("request_invalid", "stored onboarding request is invalid", nil)
+		}
+	}
+	if err != nil {
+		var typed *Error
+		if errors.As(err, &typed) && typed.Reason == "request_read_failed" {
+			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, err, unavailable)
+			return
+		}
+		h.reject(w, r, slog.LevelWarn, http.StatusGone, route, state, err, page{Title: "Unable to continue", Message: "This setup link is invalid or expired. Rerun the installer command to resume."})
 		return
 	}
-	switch r.URL.Path {
+	switch route {
 	case "/github/setup":
 		complete, markerErr := h.converted(r.Context(), state)
 		if markerErr != nil {
-			h.render(w, http.StatusServiceUnavailable, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
+			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, markerErr, unavailable)
 			return
 		}
 		if complete {
 			failed, failedErr := h.marker(r.Context(), state, "failed")
 			if failedErr != nil {
-				h.render(w, http.StatusServiceUnavailable, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
+				h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, failedErr, unavailable)
 				return
 			}
 			if failed != "" {
-				h.render(w, http.StatusConflict, page{Title: "GitHub App needs attention", Message: "The created App did not match this installation. Return to the installer for the exact recovery step."})
+				h.reject(w, r, slog.LevelWarn, http.StatusConflict, route, state, fail("attempt_failed", "the installer recorded that the stored App result cannot complete this onboarding request", nil), page{Title: "GitHub App needs attention", Message: "The installer could not use the App GitHub created for this installation. Rerun the installer command; it names the exact recovery step."})
 				return
 			}
 			slug, readyErr := h.marker(r.Context(), state, "ready")
 			if readyErr != nil {
-				h.render(w, http.StatusServiceUnavailable, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
+				h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, readyErr, unavailable)
 				return
 			}
 			if slugPattern.MatchString(slug) {
@@ -120,32 +136,34 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if req.OwnerType == "Organization" {
 					logoSettingsURL = "https://github.com/organizations/" + url.PathEscape(req.Owner) + "/settings/apps/" + url.PathEscape(slug)
 				}
-				h.render(w, http.StatusOK, page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: logoSettingsURL})
+				h.render(r.Context(), w, http.StatusOK, page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: logoSettingsURL})
 			} else {
 				w.Header().Set("Refresh", "3")
-				h.render(w, http.StatusOK, page{Title: "Securing App credentials", Message: "The installer is storing and verifying the credentials GitHub returned. This page will continue automatically."})
+				h.render(r.Context(), w, http.StatusOK, page{Title: "Securing App credentials", Message: "The installer is storing and verifying the credentials GitHub returned. This page will continue automatically."})
 			}
 			return
 		}
 		manifest, err := json.Marshal(req.manifest())
 		if err != nil {
-			h.render(w, http.StatusServiceUnavailable, page{Title: "Unable to continue", Message: "The App configuration could not be prepared."})
+			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, fail("manifest_failed", "App manifest could not be encoded", err), page{Title: "Unable to continue", Message: "The App configuration could not be prepared."})
 			return
 		}
-		h.render(w, http.StatusOK, page{Title: "Connect GitHub", Message: "This creates the GitHub App required by Multi-Agent Reviewer.", Owner: req.Owner, State: state, Manifest: string(manifest), Action: req.action()})
+		h.render(r.Context(), w, http.StatusOK, page{Title: "Connect GitHub", Message: "This creates the GitHub App required by Multi-Agent Reviewer.", Owner: req.Owner, State: state, Manifest: string(manifest), Action: req.action()})
 	case "/github/manifest/callback":
 		h.callback(w, r, req)
 	case "/github/install/callback":
-		h.render(w, http.StatusOK, page{Title: "Repository access approved", Message: "The installer is validating the App and finishing configuration. You may close this page."})
+		h.render(r.Context(), w, http.StatusOK, page{Title: "Repository access approved", Message: "The installer is validating the App and finishing configuration. You may close this page."})
 	default:
-		h.render(w, http.StatusNotFound, page{Title: "Not found", Message: "This page does not exist."})
+		h.reject(w, r, slog.LevelWarn, http.StatusNotFound, route, state, fail("not_found", "unknown onboarding route", nil), page{Title: "Not found", Message: "This page does not exist."})
 	}
 }
 
 func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
+	const route = "/github/manifest/callback"
+	recovery := page{Title: "App created but setup needs recovery", Message: "The one-time credentials could not be retained. Do not create another App; return to the installer for recovery instructions."}
 	converted, err := h.converted(r.Context(), req.State)
 	if err != nil {
-		h.render(w, http.StatusServiceUnavailable, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
+		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, err, page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."})
 		return
 	}
 	if converted {
@@ -154,26 +172,26 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 	}
 	code := r.URL.Query().Get("code")
 	if code == "" || len(code) > 256 || strings.ContainsAny(code, "\r\n\x00") {
-		h.render(w, http.StatusBadRequest, page{Title: "Unable to continue", Message: "GitHub did not return a valid creation code."})
+		h.reject(w, r, slog.LevelWarn, http.StatusBadRequest, route, req.State, fail("code_invalid", "GitHub creation code is missing or malformed", nil), page{Title: "Unable to continue", Message: "GitHub did not return a valid creation code."})
 		return
 	}
 	result, err := h.GitHub.Convert(r.Context(), code)
 	if err != nil {
 		converted, markerErr := h.converted(r.Context(), req.State)
 		if markerErr == nil && converted {
-			h.render(w, http.StatusOK, page{Title: "GitHub App created", Message: "Return to the installer to resume setup."})
+			h.render(r.Context(), w, http.StatusOK, page{Title: "GitHub App created", Message: "Return to the installer to resume setup."})
 			return
 		}
-		h.render(w, http.StatusBadGateway, page{Title: "Unable to continue", Message: "GitHub App creation could not be completed. Return to the installer and retry."})
+		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, withReason("conversion_failed", "GitHub App conversion failed", err), page{Title: "Unable to continue", Message: "GitHub App creation could not be completed. Return to the installer and retry."})
 		return
 	}
 	if err = validateConvertibleResult(result); err != nil {
-		h.render(w, http.StatusBadGateway, page{Title: "Unable to continue", Message: "GitHub returned an invalid credential response. Return to the installer for recovery instructions."})
+		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, fail("result_invalid", "GitHub returned an invalid credential response", err), page{Title: "Unable to continue", Message: "GitHub returned an invalid credential response. Return to the installer for recovery instructions."})
 		return
 	}
 	raw, err := json.Marshal(result)
 	if err != nil || len(raw) > 4096 {
-		h.render(w, http.StatusBadGateway, page{Title: "Unable to continue", Message: "GitHub returned credentials too large for secure storage. Return to the installer for recovery instructions."})
+		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, fail("result_too_large", "GitHub credentials exceed secure parameter storage", err), page{Title: "Unable to continue", Message: "GitHub returned credentials too large for secure storage. Return to the installer for recovery instructions."})
 		return
 	}
 	var exists *types.ParameterAlreadyExists
@@ -194,31 +212,70 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 	if errors.As(err, &exists) {
 		stored, found, loadErr := h.loadResult(r.Context(), req.State)
 		if loadErr != nil || !found {
-			h.render(w, http.StatusServiceUnavailable, page{Title: "App created but setup needs recovery", Message: "The one-time credentials could not be retained. Do not create another App; return to the installer for recovery instructions."})
+			if loadErr == nil {
+				loadErr = fail("result_unreadable", "stored onboarding result disappeared after a conflicting write", nil)
+			}
+			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, withReason("result_unreadable", "stored onboarding result could not be read", loadErr), recovery)
 			return
 		}
 		if !sameConversion(stored, result) {
-			h.render(w, http.StatusConflict, page{Title: "App created but setup needs recovery", Message: "Credentials from an earlier App creation are already stored. Do not create another App; return to the installer for recovery instructions."})
+			h.reject(w, r, slog.LevelError, http.StatusConflict, route, req.State, fail("result_conflict", "credentials from an earlier App creation are already stored for this onboarding request", nil), page{Title: "App created but setup needs recovery", Message: "Credentials from an earlier App creation are already stored. Do not create another App; return to the installer for recovery instructions."})
 			return
 		}
 		result = stored
 	} else if err != nil {
-		h.render(w, http.StatusServiceUnavailable, page{Title: "App created but setup needs recovery", Message: "The one-time credentials could not be retained. Do not create another App; return to the installer for recovery instructions."})
+		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, awsFailure(r.Context(), "result_store_failed", "SSM", "PutParameter", "onboarding result", err, "GitHub App credentials could not be stored (%s)"), recovery)
 		return
 	}
 	if markerErr := h.markComplete(r.Context(), req.State, result.Slug); markerErr != nil {
-		h.render(w, http.StatusServiceUnavailable, page{Title: "App created; installer confirmation delayed", Message: "The credentials are safe. Return to the installer; it can resume setup."})
+		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, markerErr, page{Title: "App created; installer confirmation delayed", Message: "The credentials are safe. Return to the installer; it can resume setup."})
 		return
 	}
 	http.Redirect(w, r, "/github/setup?state="+url.QueryEscape(req.State), http.StatusSeeOther)
 }
 
+// reject records one structured failure before rendering a non-2xx page. The
+// record carries a digest of the state, never the state, code or credentials.
+func (h Handler) reject(w http.ResponseWriter, r *http.Request, level slog.Level, status int, route, state string, err error, p page) {
+	attrs := append([]any{"route", route, "response_status", status}, requestAttrs(state)...)
+	attrs = append(attrs, errorAttrs(err)...)
+	slog.Log(r.Context(), level, "github_onboarding_failed", attrs...)
+	h.render(r.Context(), w, status, p)
+}
+
+// knownRoute bounds the logged route to the handler's fixed paths.
+func knownRoute(p string) string {
+	switch p {
+	case "/github/setup", "/github/manifest/callback", "/github/install/callback":
+		return p
+	}
+	return "unknown"
+}
+
+// requestAttrs identifies the onboarding attempt. Request correlation
+// (request_id, lambda_request_id) comes from the management request context
+// through logctx, since this handler is served under management.
+func requestAttrs(state string) []any {
+	if state == "" {
+		return nil
+	}
+	return []any{"state_digest", stateDigest(state)}
+}
+
+// stateDigest correlates handler and installer records for one onboarding
+// attempt without logging the state, which authorizes the setup link.
+func stateDigest(state string) string {
+	sum := sha256.Sum256([]byte(state))
+	return hex.EncodeToString(sum[:6])
+}
+
 type page struct{ Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string }
 
-func (h Handler) render(w http.ResponseWriter, status int, p page) {
+func (h Handler) render(ctx context.Context, w http.ResponseWriter, status int, p page) {
 	w.WriteHeader(status)
 	if err := setupPage.Execute(w, p); err != nil {
-		return
+		attrs := append([]any{"response_status", status}, requestAttrs(p.State)...)
+		slog.ErrorContext(ctx, "github_onboarding_failed", append(attrs, errorAttrs(fail("render_failed", "onboarding page could not be rendered", err))...)...)
 	}
 }
 
@@ -232,8 +289,14 @@ func (h Handler) now() time.Time {
 func (h Handler) loadRequest(ctx context.Context, state string) (Request, error) {
 	var req Request
 	out, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(state, "request")), WithDecryption: aws.Bool(true)})
-	if err != nil || out == nil || out.Parameter == nil || out.Parameter.Value == nil || len(*out.Parameter.Value) > 4096 || json.Unmarshal([]byte(*out.Parameter.Value), &req) != nil {
-		return req, errors.New("onboarding request unavailable")
+	if err != nil {
+		if parameterNotFound(err) {
+			return req, fail("request_missing", "no onboarding request exists for this state", nil)
+		}
+		return req, awsFailure(ctx, "request_read_failed", "SSM", "GetParameter", "onboarding request", err, "onboarding request could not be read (%s)")
+	}
+	if out == nil || out.Parameter == nil || out.Parameter.Value == nil || len(*out.Parameter.Value) > 4096 || json.Unmarshal([]byte(*out.Parameter.Value), &req) != nil || req.State != state {
+		return req, fail("request_invalid", "stored onboarding request is invalid", nil)
 	}
 	return req, nil
 }
@@ -252,7 +315,11 @@ func (h Handler) converted(ctx context.Context, state string) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	_ = h.markComplete(ctx, state, stored.Slug)
+	// The stored result alone proves conversion; the marker only speeds later
+	// checks, so a failed write is recorded rather than failing the page.
+	if err = h.markComplete(ctx, state, stored.Slug); err != nil {
+		slog.WarnContext(ctx, "github_onboarding_marker_failed", append(requestAttrs(state), errorAttrs(err)...)...)
+	}
 	return true, nil
 }
 
@@ -263,20 +330,20 @@ func (h Handler) loadResult(ctx context.Context, state string) (Result, bool, er
 		if parameterNotFound(err) {
 			return result, false, nil
 		}
-		return result, false, err
+		return result, false, awsFailure(ctx, "result_read_failed", "SSM", "GetParameter", "onboarding result", err, "stored onboarding result could not be read (%s)")
 	}
 	if out == nil || out.Parameter == nil || out.Parameter.Value == nil || len(*out.Parameter.Value) > 4096 || json.Unmarshal([]byte(*out.Parameter.Value), &result) != nil {
-		return result, false, errors.New("stored conversion result is invalid")
+		return result, false, fail("stored_result_invalid", "stored conversion result is invalid", nil)
 	}
 	if err = validateConvertibleResult(result); err != nil {
-		return result, false, err
+		return result, false, fail("stored_result_invalid", "stored conversion result is invalid", err)
 	}
 	return result, true, nil
 }
 
 func (h Handler) markComplete(ctx context.Context, state, slug string) error {
 	if !slugPattern.MatchString(slug) {
-		return errors.New("complete marker slug is invalid")
+		return fail("complete_marker_invalid", "complete marker slug is invalid", nil)
 	}
 	_, err := h.Parameters.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(path(state, "complete")), Type: types.ParameterTypeString, Value: aws.String(slug), Overwrite: aws.Bool(false)})
 	if err == nil {
@@ -284,14 +351,14 @@ func (h Handler) markComplete(ctx context.Context, state, slug string) error {
 	}
 	var exists *types.ParameterAlreadyExists
 	if !errors.As(err, &exists) {
-		return err
+		return awsFailure(ctx, "complete_marker_failed", "SSM", "PutParameter", "onboarding complete marker", err, "onboarding complete marker could not be stored (%s)")
 	}
 	existing, markerErr := h.marker(ctx, state, "complete")
 	if markerErr != nil {
 		return markerErr
 	}
 	if existing != slug {
-		return errors.New("complete marker already records a different App")
+		return fail("complete_marker_conflict", "complete marker already records a different App", nil)
 	}
 	return nil
 }
@@ -303,22 +370,27 @@ func sameConversion(stored, incoming Result) bool {
 func (h Handler) marker(ctx context.Context, state, name string) (string, error) {
 	out, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(state, name))})
 	if err != nil {
-		var api smithy.APIError
-		if errors.As(err, &api) && api.ErrorCode() == "ParameterNotFound" {
+		if parameterNotFound(err) {
 			return "", nil
 		}
-		return "", err
+		return "", awsFailure(ctx, "marker_read_failed", "SSM", "GetParameter", "onboarding "+name+" marker", err, "onboarding marker could not be read (%s)")
 	}
 	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
-		return "", errors.New("invalid marker response")
+		return "", fail("marker_invalid", "onboarding marker response is invalid", nil)
 	}
 	return aws.ToString(out.Parameter.Value), nil
 }
 
 func path(state, name string) string { return Prefix + state + "/" + name }
 
+// valid reports a well-formed request inside its 24-hour window. The
+// unauthenticated handler routes always require it.
 func (r Request) valid(now time.Time) bool {
-	if !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 || now.After(r.ExpiresAt) || r.ExpiresAt.After(now.Add(25*time.Hour)) {
+	return r.wellFormed() && !now.After(r.ExpiresAt) && !r.ExpiresAt.After(now.Add(25*time.Hour))
+}
+
+func (r Request) wellFormed() bool {
+	if !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
 		return false
 	}
 	for _, raw := range []string{r.ManagementURL, r.WebhookURL} {
@@ -398,7 +470,7 @@ func (c Client) Convert(ctx context.Context, code string) (Result, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/app-manifests/"+url.PathEscape(code)+"/conversions", nil)
 	if err != nil {
-		return result, errors.New("GitHub conversion request could not be prepared")
+		return result, fail("github_request_invalid", "GitHub conversion request could not be prepared", err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -407,22 +479,155 @@ func (c Client) Convert(ctx context.Context, code string) (Result, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	resp, err := client.Do(req)
-	if err != nil || resp == nil {
-		return result, errors.New("GitHub conversion unavailable")
-	}
-	defer resp.Body.Close()
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10+1))
-	if readErr != nil || len(raw) > 256<<10 || resp.StatusCode != http.StatusCreated || json.Unmarshal(raw, &result) != nil {
-		return Result{}, fmt.Errorf("GitHub conversion rejected (HTTP %d)", resp.StatusCode)
+	if err = readGitHub(client, req, "convert_manifest", "GitHub conversion", &result, http.StatusCreated); err != nil {
+		return Result{}, err
 	}
 	return result, nil
 }
 
-func ErrorCode(err error) string {
-	var api smithy.APIError
-	if errors.As(err, &api) {
-		return api.ErrorCode()
+// readGitHub performs one GitHub API call. Failures name the operation, the
+// HTTP status and GitHub's request ID, never the response body. A rate limit
+// (429, or 403 with no remaining quota) is github_rate_limited and a 5xx or
+// transport failure is github_unavailable; any other status is
+// github_rejected.
+func readGitHub(client *http.Client, req *http.Request, operation, label string, result any, want int) error {
+	resp, err := client.Do(req)
+	if err != nil || resp == nil {
+		return &Error{Reason: "github_unavailable", Message: fmt.Sprintf("%s unavailable (%s)", label, operation), Operation: operation, Cause: err}
+	}
+	defer resp.Body.Close()
+	requestID := githubRequestID(resp.Header.Get("X-GitHub-Request-Id"))
+	failure := func(reason, message string, cause error) error {
+		return &Error{Reason: reason, Message: message, Operation: operation, HTTPStatus: resp.StatusCode, GitHubRequestID: requestID, Cause: cause}
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10+1))
+	if resp.StatusCode != want {
+		switch {
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0":
+			return failure("github_rate_limited", fmt.Sprintf("%s rate-limited by GitHub (HTTP %d, %s, request %s)", label, resp.StatusCode, operation, requestID), nil)
+		case resp.StatusCode >= 500:
+			return failure("github_unavailable", fmt.Sprintf("%s unavailable (HTTP %d, %s, request %s)", label, resp.StatusCode, operation, requestID), nil)
+		}
+		return failure("github_rejected", fmt.Sprintf("%s rejected (HTTP %d, %s, request %s)", label, resp.StatusCode, operation, requestID), nil)
+	}
+	if readErr != nil || len(raw) > 256<<10 {
+		return failure("github_response_invalid", fmt.Sprintf("%s response is unreadable or too large (%s, request %s)", label, operation, requestID), readErr)
+	}
+	if result != nil && json.Unmarshal(raw, result) != nil {
+		return failure("github_response_invalid", fmt.Sprintf("%s response is invalid (%s, request %s)", label, operation, requestID), nil)
+	}
+	return nil
+}
+
+var githubRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9:._-]{1,64}$`)
+
+func githubRequestID(value string) string {
+	if githubRequestIDPattern.MatchString(value) {
+		return value
 	}
 	return "unavailable"
+}
+
+// Error is a MAR-authored onboarding failure. Error() is only Message, which
+// never contains SDK text, GitHub response bodies, credentials or the
+// onboarding state. Reason is the stable category for structured logs;
+// Operation, HTTPStatus and GitHubRequestID identify a failed GitHub call.
+// StateDigest identifies the onboarding attempt the failure concerns.
+type Error struct {
+	Reason          string
+	Message         string
+	Operation       string
+	HTTPStatus      int
+	GitHubRequestID string
+	StateDigest     string
+	Cause           error
+}
+
+func (e *Error) Error() string {
+	if e == nil || e.Message == "" {
+		return "GitHub onboarding failed"
+	}
+	return e.Message
+}
+
+func (e *Error) Unwrap() error { return e.Cause }
+
+// AuthoredFailure marks the text as MAR-authored (see reviewer.FailureMessage).
+func (e *Error) AuthoredFailure() {}
+
+// GitHubCall reports the failed GitHub API call, if any, so management can
+// classify a readiness failure as upstream and log its identity.
+func (e *Error) GitHubCall() (operation string, status int, requestID string) {
+	return e.Operation, e.HTTPStatus, e.GitHubRequestID
+}
+
+func fail(reason, message string, cause error) error {
+	return &Error{Reason: reason, Message: message, Cause: cause}
+}
+
+// withReason re-categorizes err for its caller while keeping its message and
+// GitHub call details; the original reason is logged as cause_reason.
+func withReason(reason, message string, err error) error {
+	var typed *Error
+	if errors.As(err, &typed) {
+		copied := *typed
+		copied.Reason, copied.Cause = reason, err
+		return &copied
+	}
+	return fail(reason, message, err)
+}
+
+// withState records the onboarding attempt on the first onboarding failure in
+// err's chain that does not name one yet.
+func withState(err error, state string) error {
+	var typed *Error
+	if errors.As(err, &typed) && typed.StateDigest == "" {
+		typed.StateDigest = stateDigest(state)
+	}
+	return err
+}
+
+// awsFailure keeps only allowlisted SDK metadata (artifacts.ServiceFailure);
+// format receives the sanitized AWS error code.
+func awsFailure(ctx context.Context, reason, service, operation, target string, err error, format string) error {
+	cause := artifacts.ServiceFailure(ctx, service, operation, target, err)
+	d, _ := artifacts.ServiceDetails(cause)
+	return &Error{Reason: reason, Message: fmt.Sprintf(format, d.Code), Cause: cause}
+}
+
+// errorAttrs returns the structured fields that differentiate err without its
+// text: reason, the MAR message, the failed GitHub call and allowlisted AWS
+// metadata. Errors not authored here report reason "unclassified".
+func errorAttrs(err error) []any {
+	if err == nil {
+		return nil
+	}
+	var typed *Error
+	if !errors.As(err, &typed) {
+		return []any{"reason", "unclassified", "error_type", fmt.Sprintf("%T", err)}
+	}
+	attrs := []any{"reason", typed.Reason, "message", typed.Error()}
+	if typed.Operation != "" {
+		attrs = append(attrs, "github_operation", typed.Operation)
+	}
+	if typed.HTTPStatus != 0 {
+		attrs = append(attrs, "http_status", typed.HTTPStatus)
+	}
+	if typed.GitHubRequestID != "" {
+		attrs = append(attrs, "github_request_id", typed.GitHubRequestID)
+	}
+	if d, ok := artifacts.ServiceDetails(err); ok {
+		attrs = append(attrs, "aws_service", d.Service, "aws_operation", d.Operation, "error_code", d.Code, "service_request_id", d.RequestID, "transport", d.Transport)
+		if d.HTTPStatus != 0 && typed.HTTPStatus == 0 {
+			attrs = append(attrs, "http_status", d.HTTPStatus)
+		}
+	}
+	var inner *Error
+	if errors.As(typed.Cause, &inner) && inner.Reason != typed.Reason {
+		attrs = append(attrs, "cause_reason", inner.Reason)
+	}
+	if typed.Cause != nil {
+		attrs = append(attrs, "error_type", fmt.Sprintf("%T", typed.Cause))
+	}
+	return attrs
 }

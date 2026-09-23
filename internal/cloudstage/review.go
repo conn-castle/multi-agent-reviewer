@@ -2,6 +2,7 @@ package cloudstage
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -24,11 +27,12 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed}, err
 	}
-	telemetry.Reviewer(ctx, req.Provider, req.ReviewerKey(), req.ProviderAttemptID)
+	ctx = telemetry.Reviewer(ctx, req.Provider, req.ReviewerKey(), req.ProviderAttemptID)
 	ctx, cancel := withStageTimeout(ctx, reviewer.DefaultTimeout)
 	defer cancel()
-	if req.Fixture {
-		return fixtureReview(ctx, req, host)
+	if req.Fixture && req.ProductOutcome == "launch_failed" {
+		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(reviewer.LaunchFailed)}
+		return out, failure.New("launch_failed fixture must not reach the review container")
 	}
 	slog.InfoContext(ctx, "review_started", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), "attempt_id", req.ProviderAttemptID)
 	phase = telemetry.Start(ctx, "load_artifact_store")
@@ -46,14 +50,19 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
 	phase(err)
 	if err != nil {
-		out, failure := uncommittedReview(req, host, reviewer.LaunchFailed, err.Error())
+		out, failure := uncommittedReview(req, host, reviewer.LaunchFailed, reviewer.FailureMessage(err))
 		out.DiagnosticsIncomplete = true
 		return out, failure
 	}
 	defer finishStageTrace(&outcome, &retErr, trace)
-	inputDir := filepath.Join(WorkRoot, "input")
-	checkoutDir := filepath.Join(WorkRoot, "checkout")
-	outputDir := filepath.Join(WorkRoot, "output")
+	// Fixture reviews share the start event and durable timing above, so the
+	// fixture proves the review timing write path that live reviews use.
+	if req.Fixture {
+		return fixtureReview(ctx, req, host, store, started)
+	}
+	inputDir := filepath.Join(taskWorkRoot, "input")
+	checkoutDir := filepath.Join(taskWorkRoot, "checkout")
+	outputDir := filepath.Join(taskWorkRoot, "output")
 	phase = telemetry.Start(ctx, "create_output_directory")
 	err = os.MkdirAll(outputDir, 0o700)
 	phase(err)
@@ -61,7 +70,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "output", "private output directory could not be created"), nil)
 	}
 	phase = telemetry.Start(ctx, "prepare_native_runtime")
-	err = PrepareNativeRuntime()
+	err = host.PrepareRuntime()
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, nil, err, nil)
@@ -97,14 +106,14 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
 	phase = telemetry.Start(ctx, "configure_reviewer")
-	cfg, err := StageReviewerConfig(req.Provider)
+	cfg, err := host.ReviewerConfig(req.Provider)
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
 	}
 	evidence := &reviewer.EvidenceReference{}
 	phase = telemetry.Start(ctx, "configure_evidence")
-	err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Result: evidence, Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence/native", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, ReviewIntensity: selection.ReviewIntensity, Operation: "review"})
+	err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Result: evidence, Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence/native", Provider: req.Provider, Model: selection.Model, Reasoning: selection.Reasoning, ReviewIntensity: selection.ReviewIntensity, Operation: "review", RunID: req.RunID, ReviewerID: req.ReviewerKey(), AttemptID: req.ProviderAttemptID})
 	phase(err)
 	if err != nil {
 		return commitReview(ctx, host, store, req, started, &manifest, err, nil)
@@ -143,7 +152,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	checkCtx := ctx
 	if ctx.Err() != nil {
 		var cancel context.CancelFunc
-		checkCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 	}
 	phase = telemetry.Start(ctx, "check_checkout_integrity")
@@ -159,7 +168,10 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 
 func commitReview(ctx context.Context, host Host, store artifacts.Store, req ReviewRequest, started time.Time, manifest *stage.AttemptManifest, runErr error, inspected *reviewer.InspectedOutput) (Outcome, error) {
 	if manifest == nil {
-		m := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selectionFor(req.Provider).Model, selectionFor(req.Provider).Reasoning, "", 0, started)
+		// No snapshot or settings were resolved, so no selection is known. The
+		// configured selection is taken from the verified run manifest by
+		// consumers (prepare.Manifest.AttemptSelection); none is guessed here.
+		m := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, manifests.UnresolvedSelection, manifests.UnresolvedSelection, "", 0, started)
 		manifest = &m
 	}
 	manifest.ReviewerID = req.ReviewerID
@@ -194,7 +206,30 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 	if !stage.ManifestCommitted(committed) || committed.Manifest.Outcome == "failed" || capture == "incomplete" {
 		level = slog.LevelError
 	}
-	slog.Log(ctx, level, "review_completion", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), "attempt_id", req.ProviderAttemptID, "committed", stage.ManifestCommitted(committed), "classification", committed.Manifest.Classification, "phase", detail.Phase, "diagnostic", reviewer.FailureMessage(committed.Err), "exit_code", exitCode, "signal", detail.Signal, "evidence_status", capture, "evidence_gap", gap)
+	attrs := []any{"run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerKey(), "attempt_id", req.ProviderAttemptID, "committed", stage.ManifestCommitted(committed), "classification", committed.Manifest.Classification, "phase", detail.Phase, "diagnostic", reviewer.FailureMessage(committed.Err), "exit_code", exitCode, "signal", detail.Signal, "evidence_status", capture, "evidence_gap", gap}
+	var primary *reviewer.Error
+	if errors.As(committed.Err, &primary) {
+		if primary.Reason != "" {
+			attrs = append(attrs, "reason", primary.Reason)
+		}
+		if primary.Invocation > 0 {
+			attrs = append(attrs, "invocation", primary.Invocation)
+		}
+	}
+	// A failure joined behind the primary one (for example a replaced shared
+	// credential link after a native failure) is reported, not dropped.
+	if secondaries := reviewer.SecondaryFailures(committed.Err); len(secondaries) > 0 {
+		list := make([]map[string]any, 0, len(secondaries))
+		for _, s := range secondaries {
+			item := map[string]any{"classification": string(s.Classification), "phase": s.Phase, "message": reviewer.FailureMessage(s)}
+			if s.Reason != "" {
+				item["reason"] = s.Reason
+			}
+			list = append(list, item)
+		}
+		attrs = append(attrs, "secondary_failures", list)
+	}
+	slog.Log(ctx, level, "review_completion", attrs...)
 	if !stage.ManifestCommitted(committed) {
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: committed.Manifest.Classification}
 		if committed.Err != nil {

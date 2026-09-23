@@ -21,6 +21,9 @@ const (
 // durableAuthMount is the shared, provider-specific credential store. Tests may retarget it.
 var durableAuthMount = AuthMount
 
+// taskWorkRoot holds per-task model-call directories. Tests may retarget it.
+var taskWorkRoot = WorkRoot
+
 // NativeCredential drops to the unprivileged child. A nil Groups slice still
 // clears supplementary groups: Go calls setgroups(0) unless NoSetGroups is set.
 func NativeCredential() *syscall.Credential {

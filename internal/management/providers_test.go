@@ -86,8 +86,8 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 				t.Fatal("refresh destroys typed authorization code")
 			}
 			form := url.Values{"csrf": {token}, "attempt": {"stale"}, "action": {"respond"}, "response": {"synthetic-code"}}
-			if w = f.request("POST", path, form, cookie); w.Code == 303 {
-				t.Fatal("stale response accepted")
+			if w = f.request("POST", path, form, cookie); w.Code != 409 {
+				t.Fatalf("stale response: %d, want 409", w.Code)
 			}
 			form.Set("attempt", req.AttemptID)
 			if w = f.request("POST", path, form, cookie); w.Code != 303 {
@@ -104,7 +104,7 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 		} else {
 			before := len(cloud.values)
 			form := url.Values{"csrf": {token}, "action": {"respond"}, "attempt": {req.AttemptID}, "response": {"synthetic-code"}}
-			if w = f.request("POST", path, form, cookie); w.Code != 503 || len(cloud.values) != before {
+			if w = f.request("POST", path, form, cookie); w.Code != 400 || len(cloud.values) != before {
 				t.Fatal("device approval provider accepted a pasted authorization code")
 			}
 		}
@@ -123,8 +123,9 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 		return InstallationStatus{}, errors.New("GitHub unavailable")
 	}
 	w = f.request("GET", "/", nil, cookie)
-	if w.Code != 200 || strings.Contains(w.Body.String(), "Setup complete") || !strings.Contains(w.Body.String(), "GitHub unavailable") {
-		t.Fatal("GitHub failure hidden or page unusable")
+	// The page names the failure and its next step, never the unauthored text.
+	if w.Code != 200 || strings.Contains(w.Body.String(), "Setup complete") || !strings.Contains(w.Body.String(), "GitHub access needs attention") || strings.Contains(w.Body.String(), "GitHub unavailable") {
+		t.Fatal("GitHub failure hidden, raw, or page unusable")
 	}
 }
 

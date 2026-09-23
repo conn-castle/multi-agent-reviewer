@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -24,7 +25,7 @@ type PullIdentity struct {
 func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, repository string, number int) (_ PullIdentity, retErr error) {
 	owner, name, err := ParseRepository(repository)
 	if err != nil || number < 1 {
-		return PullIdentity{}, fmt.Errorf("invalid pull request identity")
+		return PullIdentity{}, failure.New("invalid pull request identity")
 	}
 	if apiURL == "" {
 		apiURL = "https://api.github.com"
@@ -35,7 +36,7 @@ func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, re
 	defer func() { finish(response, retErr) }()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+path, nil)
 	if err != nil {
-		return PullIdentity{}, fmt.Errorf("invalid GitHub API URL")
+		return PullIdentity{}, failure.New("invalid GitHub API URL")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -73,10 +74,10 @@ func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, re
 		} `json:"head"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&pull); err != nil {
-		return PullIdentity{}, fmt.Errorf("invalid GitHub pull request response")
+		return PullIdentity{}, failure.New("invalid GitHub pull request response")
 	}
 	if pull.Number != number || pull.Base.Repo.ID < 1 || !strings.EqualFold(pull.Base.Repo.FullName, owner+"/"+name) || !validCommit(pull.Head.SHA) || !validCommit(pull.Base.SHA) || pull.Head.SHA == pull.Base.SHA {
-		return PullIdentity{}, fmt.Errorf("GitHub pull request identity or commits are invalid")
+		return PullIdentity{}, failure.New("GitHub pull request identity or commits are invalid")
 	}
 	return PullIdentity{RepositoryID: pull.Base.Repo.ID, Head: pull.Head.SHA, Base: pull.Base.SHA}, nil
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	_ "embed"
 	"errors"
+	"fmt"
 	"html/template"
 	"log/slog"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -48,7 +50,10 @@ type page struct {
 	Providers            []connectionView
 	Installation         InstallationStatus
 	GitHubMessage        string
-	Ready                bool
+	// GitHubFailed marks a GitHub readiness failure, whose installation
+	// settings link (when known) is where the owner fixes it.
+	GitHubFailed bool
+	Ready        bool
 }
 
 func (h Handler) now() time.Time {
@@ -72,22 +77,44 @@ func readCookie(r *http.Request, name string) string {
 	return c.Value
 }
 
-func render(w http.ResponseWriter, status int, p page) {
+func render(ctx context.Context, w http.ResponseWriter, status int, p page) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := pageTemplate.Execute(w, p); err != nil {
-		slog.Error("management page rendering failed")
+		slog.ErrorContext(ctx, "management_page_render_failed", "reason", "template_execution_failed", "response_status", status, "error_types", []string{fmt.Sprintf("%T", err)})
 	}
 }
 
-func failure(w http.ResponseWriter, status int, message string) {
-	render(w, status, page{Title: "Unable to continue", Message: message})
+func failurePage(ctx context.Context, w http.ResponseWriter, status int, message string) {
+	render(ctx, w, status, page{Title: "Unable to continue", Message: message})
 }
 
-func unavailable(w http.ResponseWriter, err error) {
-	// Errors returned by our storage/config clients are deliberately credential-free.
-	slog.Error("management operation failed", "error", err.Error())
-	failure(w, 503, "The operation could not be completed. Retry shortly; if it persists, ask your AWS operator to inspect the management logs.")
+// unavailable logs a dependency failure under reason (unless err carries a
+// more specific one) and renders the generic 503 page.
+func unavailable(ctx context.Context, w http.ResponseWriter, reason string, err error, attrs ...any) {
+	operationFailed(ctx, 503, reason, err, attrs...)
+	failurePage(ctx, w, 503, "The operation could not be completed. Retry shortly; if it persists, ask your AWS operator to inspect the management logs.")
+}
+
+// githubFailed renders a GitHub failure by status class: GitHub rejecting the
+// input is a client outcome (400); a GitHub that is unavailable, rate-limited
+// or failing is an upstream failure (502). A rejection only an operator can
+// repair (this installation's OAuth configuration) stays 400 but logs ERROR.
+func githubFailed(ctx context.Context, w http.ResponseWriter, operation, message string, err error, attrs ...any) {
+	attrs = append(attrs, "operation", operation)
+	var g *GitHubError
+	if errors.As(err, &g) && !g.Upstream {
+		if g.OperatorAction {
+			operationFailed(ctx, 400, g.Reason, err, attrs...)
+		} else {
+			attrs = append(append(attrs, "response_status", 400), failureAttrs(g.Reason, err)...)
+			slog.WarnContext(ctx, "management_request_rejected", attrs...)
+		}
+		failurePage(ctx, w, 400, message)
+		return
+	}
+	operationFailed(ctx, 502, "github_unavailable", err, attrs...)
+	failurePage(ctx, w, 502, message)
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -117,9 +144,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(settingsScript)
 		return
 	}
+	ctx := r.Context()
 	if strings.HasPrefix(r.URL.Path, "/github/") {
 		if h.Onboarding == nil {
-			failure(w, 404, "This page does not exist.")
+			reject(ctx, w, 404, "page_not_found", "This page does not exist.")
 			return
 		}
 		h.Onboarding.ServeHTTP(w, r)
@@ -127,30 +155,33 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != "GET" && r.Method != "POST" {
 		w.Header().Set("Allow", "GET, POST")
-		failure(w, 405, "Method not allowed.")
+		reject(ctx, w, 405, "method_not_allowed", "Method not allowed.")
 		return
 	}
-	c, err := h.Config(r.Context())
+	c, err := h.Config(ctx)
 	if errors.Is(err, ErrMissing) {
-		render(w, 503, page{Title: "Connect GitHub", Message: "This installation is locked until its AWS operator completes mar github connect. The recovery-only mar access configure command can adopt an existing App. No visitor can claim access."})
+		// Setup in progress, not a failure: the operator has not run mar
+		// github connect yet.
+		slog.InfoContext(ctx, "management_setup_incomplete", "reason", "config_missing", "response_status", 503)
+		render(ctx, w, 503, page{Title: "Connect GitHub", Message: "This installation is locked until its AWS operator completes mar github connect. No visitor can claim access. (mar access configure only restores management sign-in for an App that is already connected; it does not connect one.)"})
 		return
 	}
-	if err != nil || !c.Valid() {
-		if err == nil {
-			err = errors.New("invalid auth configuration")
-		}
-		unavailable(w, err)
+	if err == nil && !c.Valid() {
+		err = fail("config_invalid", "management configuration is invalid", nil)
+	}
+	if err != nil {
+		unavailable(ctx, w, "config_load", err)
 		return
 	}
 	if r.Method == "POST" {
 		if r.Header.Get("Origin") != c.Origin {
-			failure(w, 403, "Request origin did not match this installation.")
+			reject(ctx, w, 403, "origin_mismatch", "Request origin did not match this installation.")
 			return
 		}
 		limit := requestBodyLimit(r.URL.Path)
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") || r.ParseForm() != nil {
-			failure(w, 400, "Invalid form submission.")
+			reject(ctx, w, 400, "form_invalid", "Invalid form submission.")
 			return
 		}
 	}
@@ -166,22 +197,26 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, ErrMissing) {
 		cookie(w, sessionCookie, "", -1)
 		if r.URL.Path == "/" && r.Method == "GET" {
-			render(w, 200, page{Title: "Your review workspace"})
+			render(ctx, w, 200, page{Title: "Your review workspace"})
 			return
 		}
 		if r.URL.Path == "/settings" && r.Method == "GET" {
-			render(w, 200, page{Title: "Sign in to configure reviews"})
+			render(ctx, w, 200, page{Title: "Sign in to configure reviews"})
 			return
 		}
-		failure(w, 401, "Sign in before accessing this page.")
+		reject(ctx, w, 401, "sign_in_required", "Sign in before accessing this page.")
 		return
 	}
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "session_read", err)
 		return
 	}
+	// Every later record of this request names the signed-in administrator,
+	// including records that dependencies log with this context.
+	ctx = logctx.With(ctx, "actor_id", s.User.ID)
+	r = r.WithContext(ctx)
 	if r.Method == "POST" && (len(s.CSRF) != 43 || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1) {
-		failure(w, 403, "This form has expired. Reload the page and try again.")
+		reject(ctx, w, 403, "csrf_mismatch", "This form has expired. Reload the page and try again.")
 		return
 	}
 	switch {
@@ -192,21 +227,21 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/" && r.Method == "GET":
 		h.home(w, r, c, s, nil)
 	case r.URL.Path == "/auth/logout" && r.Method == "POST":
-		_, err = h.Store.Take(r.Context(), "session:"+digest(readCookie(r, sessionCookie)), "value")
+		_, err = h.Store.Take(ctx, "session:"+digest(readCookie(r, sessionCookie)), "value")
 		if err != nil && !errors.Is(err, ErrMissing) {
-			unavailable(w, err)
+			unavailable(ctx, w, "logout", err)
 			return
 		}
 		cookie(w, sessionCookie, "", -1)
 		http.Redirect(w, r, "/", 303)
 	case (r.URL.Path == "/access/preview" || r.URL.Path == "/access/add") && r.Method == "POST":
-		u, lookupErr := h.GitHub.Lookup(r.Context(), strings.TrimSpace(r.PostForm.Get("username")))
+		u, lookupErr := h.GitHub.Lookup(ctx, strings.TrimSpace(r.PostForm.Get("username")))
 		if lookupErr != nil {
-			failure(w, 400, lookupErr.Error()+". Check the username or retry later.")
+			githubFailed(ctx, w, "access_lookup", lookupErr.Error()+". Check the username or retry later.", lookupErr)
 			return
 		}
 		if u.ID == c.Owner.ID {
-			failure(w, 409, "This account is already the installation owner.")
+			reject(ctx, w, 409, "grant_owner", "This account is already the installation owner.", "subject_id", u.ID)
 			return
 		}
 		if r.URL.Path == "/access/preview" {
@@ -214,39 +249,45 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if userKey(u.ID) != r.PostForm.Get("id") {
-			failure(w, 409, "The account changed. Look up the username again before granting access.")
+			reject(ctx, w, 409, "account_changed", "The account changed. Look up the username again before granting access.", "subject_id", u.ID)
 			return
 		}
-		err = h.Store.Create(r.Context(), grantsKey(c), userKey(u.ID), Record{User: u, Grant: secret()})
+		err = h.Store.Create(ctx, grantsKey(c), userKey(u.ID), Record{User: u, Grant: secret()})
 		if errors.Is(err, ErrExists) {
-			failure(w, 409, "This account already has administrator access.")
+			reject(ctx, w, 409, "grant_exists", "This account already has administrator access.", "subject_id", u.ID)
 			return
 		}
 		if err != nil {
-			unavailable(w, err)
+			unavailable(ctx, w, "grant_write", err, "subject_id", u.ID)
 			return
 		}
-		slog.Info("management access granted", "actor_id", s.User.ID, "subject_id", u.ID)
+		slog.InfoContext(ctx, "management_access_granted", "subject_id", u.ID)
 		http.Redirect(w, r, "/", 303)
 	case r.URL.Path == "/access/remove" && r.Method == "POST":
 		id, parseErr := strconv.ParseInt(r.PostForm.Get("id"), 10, 64)
 		if parseErr != nil || id <= 0 {
-			failure(w, 400, "The account to remove is missing or invalid.")
+			reject(ctx, w, 400, "grant_subject_invalid", "The account to remove is missing or invalid.")
 			return
 		}
 		if id == c.Owner.ID {
-			failure(w, 400, "The installation owner cannot be removed here.")
+			reject(ctx, w, 400, "owner_not_removable", "The installation owner cannot be removed here.", "subject_id", id)
 			return
 		}
-		_, err = h.Store.Take(r.Context(), grantsKey(c), userKey(id))
-		if err != nil && !errors.Is(err, ErrMissing) {
-			unavailable(w, err)
+		_, err = h.Store.Take(ctx, grantsKey(c), userKey(id))
+		if errors.Is(err, ErrMissing) {
+			// A double submit or stale page: nothing was revoked.
+			slog.InfoContext(ctx, "management_access_remove_noop", "reason", "grant_absent", "subject_id", id)
+			http.Redirect(w, r, "/", 303)
 			return
 		}
-		slog.Info("management access removed", "actor_id", s.User.ID, "subject_id", id)
+		if err != nil {
+			unavailable(ctx, w, "grant_remove", err, "subject_id", id)
+			return
+		}
+		slog.InfoContext(ctx, "management_access_removed", "subject_id", id)
 		http.Redirect(w, r, "/", 303)
 	default:
-		failure(w, 404, "Page not found.")
+		reject(ctx, w, 404, "page_not_found", "Page not found.")
 	}
 }
 
@@ -295,18 +336,19 @@ func clientIP(r *http.Request) string {
 }
 
 func (h Handler) login(w http.ResponseWriter, r *http.Request, c Config) {
+	ctx := r.Context()
 	if old := readCookie(r, flowCookie); old != "" {
-		f, err := h.Store.Get(r.Context(), "flow:"+digest(old), "value")
+		f, err := h.Store.Get(ctx, "flow:"+digest(old), "value")
 		if err == nil && f.Expires > h.now().Unix() && f.Generation == c.Generation && len(f.Verifier) == 43 {
 			http.Redirect(w, r, h.GitHub.Authorize(c, old, f.Verifier), 303)
 			return
 		}
 		if err != nil && !errors.Is(err, ErrMissing) {
-			unavailable(w, err)
+			unavailable(ctx, w, "flow_read", err)
 			return
 		}
-		if _, err = h.Store.Take(r.Context(), "flow:"+digest(old), "value"); err != nil && !errors.Is(err, ErrMissing) {
-			unavailable(w, err)
+		if _, err = h.Store.Take(ctx, "flow:"+digest(old), "value"); err != nil && !errors.Is(err, ErrMissing) {
+			unavailable(ctx, w, "flow_remove", err)
 			return
 		}
 	}
@@ -314,9 +356,9 @@ func (h Handler) login(w http.ResponseWriter, r *http.Request, c Config) {
 		return
 	}
 	state, verifier := secret(), secret()
-	err := h.Store.Create(r.Context(), "flow:"+digest(state), "value", Record{Verifier: verifier, Generation: c.Generation, Expires: h.now().Add(5 * time.Minute).Unix()})
+	err := h.Store.Create(ctx, "flow:"+digest(state), "value", Record{Verifier: verifier, Generation: c.Generation, Expires: h.now().Add(5 * time.Minute).Unix()})
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "flow_write", err)
 		return
 	}
 	cookie(w, flowCookie, state, 300)
@@ -324,95 +366,110 @@ func (h Handler) login(w http.ResponseWriter, r *http.Request, c Config) {
 }
 
 func (h Handler) admitLogin(w http.ResponseWriter, r *http.Request) bool {
+	ctx := r.Context()
 	ip := clientIP(r)
 	if ip == "" {
-		failure(w, 400, "Sign-in could not be started from this request.")
+		reject(ctx, w, 400, "client_address_missing", "Sign-in could not be started from this request.")
 		return false
 	}
 	key := "login-rate:" + digest(ip)
-	existing, err := h.Store.Get(r.Context(), key, "value")
+	existing, err := h.Store.Get(ctx, key, "value")
 	switch {
 	case err == nil && existing.Expires > h.now().Unix():
-		failure(w, 429, "Too many sign-in attempts. Retry shortly.")
+		reject(ctx, w, 429, "login_rate_limited", "Too many sign-in attempts. Retry shortly.")
 		return false
 	case err == nil:
-		if _, err = h.Store.Take(r.Context(), key, "value"); err != nil && !errors.Is(err, ErrMissing) {
-			unavailable(w, err)
+		if _, err = h.Store.Take(ctx, key, "value"); err != nil && !errors.Is(err, ErrMissing) {
+			unavailable(ctx, w, "login_rate_remove", err)
 			return false
 		}
 	case errors.Is(err, ErrMissing):
 	default:
-		unavailable(w, err)
+		unavailable(ctx, w, "login_rate_read", err)
 		return false
 	}
-	err = h.Store.Create(r.Context(), key, "value", Record{Expires: h.now().Add(5 * time.Second).Unix()})
+	err = h.Store.Create(ctx, key, "value", Record{Expires: h.now().Add(5 * time.Second).Unix()})
 	if errors.Is(err, ErrExists) {
-		failure(w, 429, "Too many sign-in attempts. Retry shortly.")
+		reject(ctx, w, 429, "login_rate_limited", "Too many sign-in attempts. Retry shortly.")
 		return false
 	}
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "login_rate_write", err)
 		return false
 	}
 	return true
 }
 
 func (h Handler) callback(w http.ResponseWriter, r *http.Request, c Config) {
+	ctx := r.Context()
 	state := r.URL.Query().Get("state")
 	if len(state) != 43 || subtle.ConstantTimeCompare([]byte(state), []byte(readCookie(r, flowCookie))) != 1 {
-		failure(w, 400, "Sign-in did not match this browser. Start again.")
+		reject(ctx, w, 400, "sign_in_state_mismatch", "Sign-in did not match this browser. Start again.")
 		return
 	}
-	f, err := h.Store.Take(r.Context(), "flow:"+digest(state), "value")
+	f, err := h.Store.Take(ctx, "flow:"+digest(state), "value")
 	if errors.Is(err, ErrMissing) {
-		failure(w, 400, "Sign-in was already used or expired. Start again.")
+		reject(ctx, w, 400, "sign_in_flow_missing", "Sign-in was already used or expired. Start again.")
 		return
 	}
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "flow_remove", err)
 		return
 	}
 	cookie(w, flowCookie, "", -1)
 	code := r.URL.Query().Get("code")
-	if f.Expires <= h.now().Unix() || f.Generation != c.Generation || len(f.Verifier) != 43 || code == "" || len(code) > 512 || r.URL.Query().Get("error") != "" {
-		failure(w, 400, "Sign-in expired or was cancelled. Start again.")
+	if oauthError := r.URL.Query().Get("error"); oauthError != "" {
+		// GitHub's documented error codes are identifier-shaped; anything else
+		// is logged only as unavailable.
+		if oauthConfigurationErrors[oauthError] {
+			// A suspended App or wrong callback URL fails every sign-in until
+			// an operator repairs it; the visitor cannot.
+			operationFailed(ctx, 400, "oauth_configuration_rejected", nil, "operation", "sign_in", "github_error", safeToken(oauthError))
+			failurePage(ctx, w, 400, "GitHub sign-in is not configured correctly for this installation. Ask your AWS operator to inspect the management logs.")
+			return
+		}
+		reject(ctx, w, 400, "sign_in_cancelled", "Sign-in expired or was cancelled. Start again.", "github_error", safeToken(oauthError))
 		return
 	}
-	u, err := h.GitHub.Authenticate(r.Context(), c, code, f.Verifier)
+	if f.Expires <= h.now().Unix() || f.Generation != c.Generation || len(f.Verifier) != 43 || code == "" || len(code) > 512 {
+		reject(ctx, w, 400, "sign_in_expired", "Sign-in expired or was cancelled. Start again.")
+		return
+	}
+	u, err := h.GitHub.Authenticate(ctx, c, code, f.Verifier)
 	if err != nil {
-		failure(w, 502, err.Error())
+		githubFailed(ctx, w, "sign_in", err.Error(), err)
 		return
 	}
-	g, err := h.grant(r.Context(), c, u)
+	g, err := h.grant(ctx, c, u)
 	if errors.Is(err, ErrMissing) {
-		failure(w, 403, "You signed in successfully, but this GitHub account has not been granted access. Ask the installation owner to add your username.")
+		reject(ctx, w, 403, "access_not_granted", "You signed in successfully, but this GitHub account has not been granted access. Ask the installation owner to add your username.", "user_id", u.ID)
 		return
 	}
 	if err != nil {
-		unavailable(w, err)
+		unavailable(ctx, w, "grant_read", err, "user_id", u.ID)
 		return
 	}
 	if old := readCookie(r, sessionCookie); old != "" {
-		if _, err = h.Store.Take(r.Context(), "session:"+digest(old), "value"); err != nil && !errors.Is(err, ErrMissing) {
-			unavailable(w, err)
+		if _, err = h.Store.Take(ctx, "session:"+digest(old), "value"); err != nil && !errors.Is(err, ErrMissing) {
+			unavailable(ctx, w, "session_remove", err, "user_id", u.ID)
 			return
 		}
 	}
 	token := secret()
 	s := Record{User: u, Generation: c.Generation, Grant: g, CSRF: secret(), Expires: h.now().Add(8 * time.Hour).Unix()}
-	if err = h.Store.Create(r.Context(), "session:"+digest(token), "value", s); err != nil {
-		unavailable(w, err)
+	if err = h.Store.Create(ctx, "session:"+digest(token), "value", s); err != nil {
+		unavailable(ctx, w, "session_write", err, "user_id", u.ID)
 		return
 	}
 	cookie(w, sessionCookie, token, 8*3600)
-	slog.Info("management sign-in succeeded", "user_id", u.ID)
+	slog.InfoContext(ctx, "management_sign_in_succeeded", "user_id", u.ID)
 	http.Redirect(w, r, "/", 303)
 }
 
 func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record, candidate *User) {
 	grants, err := h.Store.List(r.Context(), grantsKey(c))
 	if err != nil {
-		unavailable(w, err)
+		unavailable(r.Context(), w, "grant_list", err)
 		return
 	}
 	sort.Slice(grants, func(i, j int) bool { return grants[i].User.Login < grants[j].User.Login })
@@ -420,5 +477,5 @@ func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record
 	if h.Connections != nil {
 		h.readiness(r.Context(), &p)
 	}
-	render(w, 200, p)
+	render(r.Context(), w, 200, p)
 }

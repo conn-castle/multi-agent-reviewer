@@ -21,20 +21,11 @@ type CanonicalResult struct {
 // Canonicalize decodes published-review JSON, validates the v3 contract, and
 // reserializes it without changing comment locations.
 func Canonicalize(raw []byte) (CanonicalResult, error) {
-	return canonicalizeReview(raw, MaxInlineComments)
-}
-
-// CanonicalizeDraft validates a draft with the larger finding capacity.
-func CanonicalizeDraft(raw []byte) (CanonicalResult, error) {
-	return canonicalizeReview(raw, MaxDraftFindings)
-}
-
-func canonicalizeReview(raw []byte, maxInline int) (CanonicalResult, error) {
 	var decoded Review
 	if err := decodeExactlyOneJSON(raw, &decoded); err != nil {
 		return CanonicalResult{}, err
 	}
-	if err := validateReview(decoded, maxInline, MaxOverallMarkdownBytes); err != nil {
+	if err := validateReview(decoded, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return CanonicalResult{}, err
 	}
 	result := decoded
