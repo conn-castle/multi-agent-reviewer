@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -230,6 +231,40 @@ func TestReconcileAbsentManifestRetriesThenCommitsFailedOutcome(t *testing.T) {
 	got, err := r.Handle(context.Background(), event)
 	if err != nil || got.Status != "recorded" || len(store.objects) != before {
 		t.Fatalf("duplicate delivery was not idempotent: %+v %v objects=%d", got, err, len(store.objects))
+	}
+}
+
+// The Cause was captured from a dev Step Functions ECS .sync TaskFailed event
+// on 2026-09-12. Identifiers, image values, networking details, and the
+// MAR_CLOUD_REQUEST were replaced with test values; field presence and numeric
+// timestamp encoding come from the live record.
+func TestReconcileSanitizedLiveTaskFailedToStart(t *testing.T) {
+	store, event := fixture(t)
+	raw, err := os.ReadFile(filepath.Join("testdata", "live-task-failed-to-start.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Cause = string(raw)
+	event.LaunchAttempt = maxLaunchTry
+	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || got.Status != "recorded" || got.EvidencePath == "" {
+		t.Fatalf("live pre-start cause did not produce a failed outcome: %+v %v", got, err)
+	}
+	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	manifest, err := manifests.DecodeProviderAttempt(store.objects[manifestKey])
+	if err != nil || manifest.RecordedBy != "orchestration" || manifest.Classification != "launch_failed" || manifest.StartedAt != "2026-09-12T03:45:59.913Z" || manifest.CompletedAt != "2026-09-12T03:47:04.142Z" {
+		t.Fatalf("live pre-start cause produced wrong manifest: %+v %v", manifest, err)
+	}
+	evidence := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	var recorded launchEvidence
+	if err := json.Unmarshal(evidence, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if recorded.Task == nil || recorded.Task.StopCode != "TaskFailedToStart" || recorded.Task.StartedAt != "unavailable" || recorded.Task.ContainerStartedAt != "unavailable" || recorded.Task.ContainerReason != "unavailable" {
+		t.Fatalf("live pre-start cause lost task evidence: %+v", recorded.Task)
+	}
+	if bytes.Contains(evidence, []byte("MAR_CLOUD_REQUEST")) || bytes.Contains(evidence, []byte("Environment")) {
+		t.Fatal("private container request was retained in launch evidence")
 	}
 }
 
