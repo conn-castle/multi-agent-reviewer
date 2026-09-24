@@ -245,17 +245,30 @@ func TestReconcileSanitizedLiveTaskFailedToStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	event.Cause = string(raw)
+	r := Reconciler{Store: store, ECR: fakeECR{}}
+	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
+	for attempt := 0; attempt < maxLaunchTry; attempt++ {
+		event.LaunchAttempt = attempt
+		got, err := r.Handle(context.Background(), event)
+		if err != nil || got.Status != "retry" || got.LaunchAttempt != attempt+1 || got.EvidencePath == "" {
+			t.Fatalf("live pre-start cause attempt %d did not retry: %+v %v", attempt, got, err)
+		}
+		if _, exists := store.objects[manifestKey]; exists {
+			t.Fatalf("live pre-start cause attempt %d recorded a completion before retries were exhausted", attempt)
+		}
+		assertEvidenceSchema(t, "provider-launch-evidence.v1", store.objects["runs/"+event.RunID+"/"+got.EvidencePath])
+	}
 	event.LaunchAttempt = maxLaunchTry
-	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	got, err := r.Handle(context.Background(), event)
 	if err != nil || got.Status != "recorded" || got.EvidencePath == "" {
 		t.Fatalf("live pre-start cause did not produce a failed outcome: %+v %v", got, err)
 	}
-	manifestKey, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
 	manifest, err := manifests.DecodeProviderAttempt(store.objects[manifestKey])
 	if err != nil || manifest.RecordedBy != "orchestration" || manifest.Classification != "launch_failed" || manifest.StartedAt != "2026-09-12T03:45:59.913Z" || manifest.CompletedAt != "2026-09-12T03:47:04.142Z" {
 		t.Fatalf("live pre-start cause produced wrong manifest: %+v %v", manifest, err)
 	}
 	evidence := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	assertEvidenceSchema(t, "provider-launch-evidence.v1", evidence)
 	var recorded launchEvidence
 	if err := json.Unmarshal(evidence, &recorded); err != nil {
 		t.Fatal(err)
