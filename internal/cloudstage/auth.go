@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const (
@@ -47,6 +48,11 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	// Every record logged with ctx from here on (SSM handoff service
 	// failures, native progress) carries the validated attempt's correlation.
 	ctx = logctx.With(ctx, "provider", req.Provider, "attempt_id", req.AttemptID)
+	if taskARN, metadataErr := telemetry.TaskARN(ctx); metadataErr != nil {
+		slog.WarnContext(ctx, "auth_task_identity_unavailable", "reason", "metadata_unavailable", "detail", reviewer.FailureMessage(metadataErr))
+	} else if taskARN != "" {
+		ctx = logctx.With(ctx, "task_arn", taskARN)
+	}
 	started := time.Now()
 	// provider and attempt_id come from ctx, like every later record.
 	slog.InfoContext(ctx, "provider_auth_progress", "event", "task_entered", "time_unix_ms", started.UnixMilli())

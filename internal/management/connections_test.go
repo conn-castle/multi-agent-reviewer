@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -43,8 +44,9 @@ type connectionCloud struct {
 	failStart, failStatus, failCleanup bool
 	// startExists answers StartExecution as if an earlier submit had
 	// already started the execution.
-	startExists bool
-	stoppedAt   *time.Time
+	startExists    bool
+	stoppedAt      *time.Time
+	executionError string
 }
 
 func (c *connectionCloud) StartExecution(_ context.Context, in *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
@@ -73,7 +75,7 @@ func (c *connectionCloud) DescribeExecution(_ context.Context, in *sfn.DescribeE
 	if !ok {
 		return nil, &sfntypes.ExecutionDoesNotExist{}
 	}
-	return &sfn.DescribeExecutionOutput{Status: status, StopDate: c.stoppedAt}, nil
+	return &sfn.DescribeExecutionOutput{Status: status, StopDate: c.stoppedAt, Error: aws.String(c.executionError)}, nil
 }
 func (c *connectionCloud) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	c.mu.Lock()
@@ -336,5 +338,57 @@ func TestConnectionExpiryAndMissingHistoryAreNotSuccess(t *testing.T) {
 	v, err = f.h.Connections.status(ctx, r, f.now.Add(100*24*time.Hour))
 	if err != nil || !v.Start || v.State != "Status unavailable" {
 		t.Fatal("missing execution not explicit")
+	}
+}
+
+func TestReleaseInterruptedConnectionPreservesWriterSafetyAndSavedReceipt(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		for _, stopped := range []string{"missing", "recent", "safe"} {
+			t.Run(fmt.Sprintf("saved=%v/%s", saved, stopped), func(t *testing.T) {
+				f, cloud := connectionFixture(t)
+				cookie := f.login(t)
+				token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
+				f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie)
+				a := currentAttempt(t, f)
+				cloud.states[a.arn()] = sfntypes.ExecutionStatusAborted
+				cloud.executionError = "ReleaseInterrupted"
+				now := time.Now()
+				f.h.Now = func() time.Time { return now }
+				switch stopped {
+				case "recent":
+					cloud.stoppedAt = aws.Time(now.Add(-16 * time.Minute))
+				case "safe":
+					cloud.stoppedAt = aws.Time(now.Add(-17 * time.Minute))
+				}
+				if saved {
+					handoff, err := f.h.Connections.handoff(a)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := handoff.PublishConnected(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				response := f.request("GET", "/connections/codex", nil, cookie)
+				body := response.Body.String()
+				if response.Code != 200 || !strings.Contains(body, "release interrupted") && !strings.Contains(body, "Release interrupted") {
+					t.Fatalf("missing interruption message: %s", body)
+				}
+				if saved && (!strings.Contains(body, "<h2>Connected</h2>") || !strings.Contains(body, "saved connection is intact")) {
+					t.Fatal("saved connection was lost")
+				}
+				if !saved && !strings.Contains(body, "Release interrupted connection") {
+					t.Fatal("aborted connection mislabeled")
+				}
+				f.request("POST", "/connections/codex", url.Values{"csrf": {token}, "attempt": {a.ID}}, cookie)
+				want := 1
+				if stopped == "safe" {
+					want = 2
+				}
+				if len(cloud.starts) != want {
+					t.Fatalf("retry safety changed: starts=%d want=%d", len(cloud.starts), want)
+				}
+			})
+		}
 	}
 }

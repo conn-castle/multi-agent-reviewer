@@ -49,7 +49,7 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 					v, err = c.status(providerCtx, r, h.now())
 				}
 				if err != nil {
-					operationFailed(ctx, 200, "readiness_provider_status", err, "provider", provider, "action", "readiness")
+					providerReadinessFailed(ctx, provider, err)
 					v = connectionView{Provider: provider, Name: providerNames[provider], State: "Status unavailable", Message: "Open connection status to retry."}
 				}
 			}

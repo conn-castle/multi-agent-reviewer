@@ -1,0 +1,468 @@
+package install
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/release"
+)
+
+// releaseLifecycle is required for existing application stacks. Asset updates
+// and fresh creates do not interrupt work or replay reports.
+type releaseLifecycle interface {
+	interruptWork(context.Context, *cfntypes.Stack, string, io.Writer) error
+	reportInterruptions(context.Context, *cfntypes.Stack, io.Writer) error
+}
+type stackResources interface {
+	ListStackResources(context.Context, *cloudformation.ListStackResourcesInput, ...func(*cloudformation.Options)) (*cloudformation.ListStackResourcesOutput, error)
+}
+type releaseWorkflows interface {
+	ListExecutions(context.Context, *sfn.ListExecutionsInput, ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error)
+	DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
+	StopExecution(context.Context, *sfn.StopExecutionInput, ...func(*sfn.Options)) (*sfn.StopExecutionOutput, error)
+}
+type releaseTasks interface {
+	ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.Options)) (*ecs.ListTasksOutput, error)
+	DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error)
+	StopTask(context.Context, *ecs.StopTaskInput, ...func(*ecs.Options)) (*ecs.StopTaskOutput, error)
+}
+type releaseReporter interface {
+	Invoke(context.Context, *lambda.InvokeInput, ...func(*lambda.Options)) (*lambda.InvokeOutput, error)
+}
+type releaseCloud struct {
+	updateAPI
+	resources stackResources
+	workflows releaseWorkflows
+	tasks     releaseTasks
+	reporter  releaseReporter
+	// Only a local optimization for listings that lag. Recovery across installer
+	// invocations uses canonical ABORTED execution markers, never a new ledger.
+	stoppedReviews map[string]bool
+}
+type releaseInventory struct {
+	machines                  []string
+	review, cluster, reporter string
+}
+
+var releasePollInterval = 5 * time.Second
+
+const releaseStopTimeout = 20 * time.Minute
+
+var logicalSuffix = regexp.MustCompile(`^[A-F0-9]{8}$`)
+
+func logicalResource(id, construct string) bool {
+	return strings.HasPrefix(id, construct) && logicalSuffix.MatchString(strings.TrimPrefix(id, construct))
+}
+
+func inventoryFailure() error {
+	return fail("release_inventory_invalid", "release interruption requires the complete owned inventory: six known workflows, one dedicated cluster, and the Check reporter; inspect stack resources", nil)
+}
+
+func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (releaseInventory, error) {
+	var result releaseInventory
+	if err := checkStack(stack, releaseID(stack)); err != nil {
+		return result, err
+	}
+	owner, err := arn.Parse(aws.ToString(stack.StackId))
+	if err != nil || owner.Service != "cloudformation" || owner.Partition != "aws" || owner.Region == "" || !accountPattern.MatchString(owner.AccountID) || !strings.HasPrefix(owner.Resource, "stack/MultiAgentReviewer/") || aws.ToString(stack.StackName) != "MultiAgentReviewer" {
+		return result, inventoryFailure()
+	}
+	// Logical IDs come from the established CDK construct paths. Never select
+	// resources by account-wide name/prefix searches or by template input alone.
+	expected := map[string]bool{"ReviewMachine": false, "FixtureMachine": false, "CodexConnection": false, "ClaudeConnection": false, "AntigravityConnection": false, "GrokConnection": false}
+	seenPhysical := map[string]bool{}
+	seenTokens := map[string]bool{}
+	var token *string
+	for {
+		page, err := c.resources.ListStackResources(ctx, &cloudformation.ListStackResourcesInput{StackName: stack.StackId, NextToken: token})
+		if err != nil {
+			return result, awsFailure(ctx, "release_inventory_failed", "list owned release resources", "CloudFormation", "ListStackResources", "MultiAgentReviewer", err)
+		}
+		if page == nil {
+			return result, inventoryFailure()
+		}
+		for _, resource := range page.StackResourceSummaries {
+			kind, logical, physical := aws.ToString(resource.ResourceType), aws.ToString(resource.LogicalResourceId), aws.ToString(resource.PhysicalResourceId)
+			selected, service, prefix := "", "", ""
+			switch kind {
+			case "AWS::StepFunctions::StateMachine":
+				for name := range expected {
+					if logicalResource(logical, name) {
+						selected = name
+					}
+				}
+				if selected == "" || expected[selected] {
+					return result, inventoryFailure()
+				}
+				service, prefix = "states", "stateMachine:"
+			case "AWS::ECS::Cluster":
+				if !logicalResource(logical, "Cluster") || result.cluster != "" {
+					return result, inventoryFailure()
+				}
+				selected, service, prefix = "Cluster", "ecs", "cluster/"
+			case "AWS::Lambda::Function":
+				if !logicalResource(logical, "ReviewStatus") {
+					continue
+				}
+				if result.reporter != "" {
+					return result, inventoryFailure()
+				}
+				selected, service, prefix = "ReviewStatus", "lambda", "function:"
+			default:
+				continue
+			}
+			if physical == "" || (resource.ResourceStatus != cfntypes.ResourceStatusCreateComplete && resource.ResourceStatus != cfntypes.ResourceStatusUpdateComplete && resource.ResourceStatus != cfntypes.ResourceStatusUpdateRollbackComplete) {
+				return result, inventoryFailure()
+			}
+			// CloudFormation returns names for clusters/functions, ARNs for workflows.
+			if !strings.HasPrefix(physical, "arn:") && service != "states" {
+				if !safeName(physical, 255) || strings.ContainsAny(physical, ":/.") {
+					return result, inventoryFailure()
+				}
+				physical = fmt.Sprintf("arn:aws:%s:%s:%s:%s%s", service, owner.Region, owner.AccountID, prefix, physical)
+			}
+			parsed, err := arn.Parse(physical)
+			if err != nil || parsed.Partition != owner.Partition || parsed.Region != owner.Region || parsed.AccountID != owner.AccountID || parsed.Service != service || !strings.HasPrefix(parsed.Resource, prefix) || !safeName(strings.TrimPrefix(parsed.Resource, prefix), 255) || strings.ContainsAny(strings.TrimPrefix(parsed.Resource, prefix), ":/") || seenPhysical[physical] {
+				return result, inventoryFailure()
+			}
+			seenPhysical[physical] = true
+			switch selected {
+			case "Cluster":
+				result.cluster = physical
+			case "ReviewStatus":
+				result.reporter = physical
+			default:
+				expected[selected] = true
+				result.machines = append(result.machines, physical)
+				if selected == "ReviewMachine" {
+					result.review = physical
+				}
+			}
+		}
+		if aws.ToString(page.NextToken) == "" {
+			break
+		}
+		if seenTokens[*page.NextToken] {
+			return result, inventoryFailure()
+		}
+		seenTokens[*page.NextToken] = true
+		token = page.NextToken
+	}
+	if len(result.machines) != 6 || result.cluster == "" || result.reporter == "" {
+		return result, inventoryFailure()
+	}
+	sort.Strings(result.machines)
+	return result, nil
+}
+
+func executionBelongs(execution, machine string) bool {
+	prefix := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":"
+	name := strings.TrimPrefix(execution, prefix)
+	return strings.HasPrefix(execution, prefix) && safeName(name, 80) && !strings.ContainsAny(name, ":/")
+}
+
+func (c *releaseCloud) executions(ctx context.Context, machine string, status sfntypes.ExecutionStatus) ([]string, error) {
+	var result []string
+	var token *string
+	seen := map[string]bool{}
+	for {
+		page, err := c.workflows.ListExecutions(ctx, &sfn.ListExecutionsInput{StateMachineArn: aws.String(machine), StatusFilter: status, NextToken: token, MaxResults: 1000})
+		if err != nil {
+			return nil, awsFailure(ctx, "release_execution_list_failed", "list release executions; keep new starts paused and rerun", "StepFunctions", "ListExecutions", machine, err)
+		}
+		if page == nil {
+			return nil, fail("release_execution_list_invalid", "AWS returned no execution list; no update executed", nil)
+		}
+		for _, execution := range page.Executions {
+			id := aws.ToString(execution.ExecutionArn)
+			if !executionBelongs(id, machine) || aws.ToString(execution.StateMachineArn) != machine || execution.Status != status {
+				return nil, fail("release_execution_list_invalid", "AWS returned an unexpected execution identity/status", nil)
+			}
+			result = append(result, id)
+		}
+		if aws.ToString(page.NextToken) == "" {
+			return result, nil
+		}
+		if seen[*page.NextToken] {
+			return nil, fail("release_execution_list_invalid", "AWS repeated an execution page token", nil)
+		}
+		seen[*page.NextToken] = true
+		token = page.NextToken
+	}
+}
+
+func (c *releaseCloud) execution(ctx context.Context, id, machine string) (*sfn.DescribeExecutionOutput, error) {
+	result, err := c.workflows.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(id)})
+	if err != nil {
+		return nil, awsFailure(ctx, "release_execution_unconfirmed", "execution state could not be confirmed; keep new starts paused and rerun", "StepFunctions", "DescribeExecution", id, err)
+	}
+	if result == nil || aws.ToString(result.ExecutionArn) != id || aws.ToString(result.StateMachineArn) != machine {
+		return nil, fail("release_execution_unconfirmed", "AWS did not confirm the owned execution identity", nil)
+	}
+	switch result.Status {
+	case sfntypes.ExecutionStatusRunning, sfntypes.ExecutionStatusSucceeded, sfntypes.ExecutionStatusFailed, sfntypes.ExecutionStatusTimedOut, sfntypes.ExecutionStatusAborted:
+		return result, nil
+	default:
+		return nil, fail("release_execution_unconfirmed", "AWS returned an unexpected execution status", nil)
+	}
+}
+
+func releaseWait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return fail("release_stop_unconfirmed", "release interruption wait ended; work may already be stopped, keep new starts paused and rerun this release", ctx.Err())
+	case <-time.After(releasePollInterval):
+		return nil
+	}
+}
+
+func (c *releaseCloud) stopExecution(ctx context.Context, id, machine, targetRelease string) (bool, error) {
+	current, err := c.execution(ctx, id, machine)
+	if err != nil {
+		return false, err
+	}
+	if current.Status != sfntypes.ExecutionStatusRunning {
+		return false, nil
+	}
+	_, err = c.workflows.StopExecution(ctx, &sfn.StopExecutionInput{ExecutionArn: aws.String(id), Error: aws.String(release.Interrupted), Cause: aws.String(interruptionCause(targetRelease))})
+	if err != nil {
+		return false, awsFailure(ctx, "release_stop_failed", "execution stop failed; no update executed, keep new starts paused and rerun", "StepFunctions", "StopExecution", id, err)
+	}
+	for {
+		current, err = c.execution(ctx, id, machine)
+		if err != nil {
+			return false, err
+		}
+		if current.Status != sfntypes.ExecutionStatusRunning {
+			return true, nil
+		}
+		if err = releaseWait(ctx); err != nil {
+			return false, err
+		}
+	}
+}
+
+func taskBelongs(id, cluster string) bool {
+	// ECS long task ARNs encode the cluster. Refuse legacy/foreign task ARNs.
+	prefix := strings.Replace(cluster, ":cluster/", ":task/", 1) + "/"
+	name := strings.TrimPrefix(id, prefix)
+	return strings.HasPrefix(id, prefix) && safeName(name, 64) && !strings.ContainsAny(name, ":/.")
+}
+
+func (c *releaseCloud) clusterTasks(ctx context.Context, cluster string) ([]string, error) {
+	result := map[string]bool{}
+	// desired RUNNING includes tasks whose last status is PENDING. desired
+	// STOPPED includes tasks still stopping after best-effort SFN cancellation.
+	for _, status := range []ecstypes.DesiredStatus{ecstypes.DesiredStatusRunning, ecstypes.DesiredStatusStopped} {
+		var token *string
+		seen := map[string]bool{}
+		for {
+			page, err := c.tasks.ListTasks(ctx, &ecs.ListTasksInput{Cluster: aws.String(cluster), DesiredStatus: status, NextToken: token, MaxResults: aws.Int32(100)})
+			if err != nil {
+				return nil, awsFailure(ctx, "release_task_list_failed", "list dedicated-cluster tasks; no update executed", "ECS", "ListTasks", cluster, err)
+			}
+			if page == nil {
+				return nil, fail("release_task_list_invalid", "AWS returned no task list", nil)
+			}
+			for _, id := range page.TaskArns {
+				if !taskBelongs(id, cluster) {
+					return nil, fail("release_task_list_invalid", "AWS returned a task outside the dedicated cluster", nil)
+				}
+				result[id] = true
+			}
+			if aws.ToString(page.NextToken) == "" {
+				break
+			}
+			if seen[*page.NextToken] {
+				return nil, fail("release_task_list_invalid", "AWS repeated a task page token", nil)
+			}
+			seen[*page.NextToken] = true
+			token = page.NextToken
+		}
+	}
+	ids := make([]string, 0, len(result))
+	for id := range result {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+func (c *releaseCloud) task(ctx context.Context, id, cluster string) (*ecstypes.Task, error) {
+	result, err := c.tasks.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: []string{id}})
+	if err != nil {
+		return nil, awsFailure(ctx, "release_task_unconfirmed", "task stop could not be confirmed; no update executed", "ECS", "DescribeTasks", id, err)
+	}
+	if result == nil || len(result.Failures) != 0 || len(result.Tasks) != 1 || aws.ToString(result.Tasks[0].TaskArn) != id || aws.ToString(result.Tasks[0].ClusterArn) != cluster || aws.ToString(result.Tasks[0].LastStatus) == "" {
+		return nil, fail("release_task_unconfirmed", "AWS did not confirm the owned task's state; no update executed", nil)
+	}
+	return &result.Tasks[0], nil
+}
+
+func (c *releaseCloud) stopTask(ctx context.Context, id, cluster string) (bool, error) {
+	current, err := c.task(ctx, id, cluster)
+	if err != nil {
+		return false, err
+	}
+	if aws.ToString(current.LastStatus) == "STOPPED" {
+		return false, nil
+	}
+	_, err = c.tasks.StopTask(ctx, &ecs.StopTaskInput{Cluster: aws.String(cluster), Task: aws.String(id), Reason: aws.String(release.Interrupted)})
+	if err != nil {
+		return false, awsFailure(ctx, "release_stop_failed", "task stop failed; no update executed, keep new starts paused and rerun", "ECS", "StopTask", id, err)
+	}
+	return true, nil
+}
+
+func (c *releaseCloud) waitTaskStopped(ctx context.Context, id, cluster string) error {
+	for {
+		current, err := c.task(ctx, id, cluster)
+		if err != nil {
+			return err
+		}
+		if aws.ToString(current.LastStatus) == "STOPPED" {
+			return nil
+		}
+		if err = releaseWait(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack, targetRelease string, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, releaseStopTimeout)
+	defer cancel()
+	inventory, err := c.inventory(ctx, stack)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "Stopping ongoing MAR work for this release. Keep new webhook, CLI, and connection starts paused until installation finishes.")
+	if c.stoppedReviews == nil {
+		c.stoppedReviews = map[string]bool{}
+	}
+	// Two quiet sweeps are an observation, not an admission lock. The operator
+	// must keep the documented maintenance window in effect throughout.
+	for quiet := 0; quiet < 2; {
+		changed := false
+		for _, machine := range inventory.machines {
+			ids, err := c.executions(ctx, machine, sfntypes.ExecutionStatusRunning)
+			if err != nil {
+				return err
+			}
+			for _, id := range ids {
+				if machine == inventory.review {
+					c.stoppedReviews[id] = true
+				}
+				stopped, err := c.stopExecution(ctx, id, machine, targetRelease)
+				if err != nil {
+					return err
+				}
+				changed = changed || stopped
+			}
+		}
+		ids, err := c.clusterTasks(ctx, inventory.cluster)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			stopped, err := c.stopTask(ctx, id, inventory.cluster)
+			if err != nil {
+				return err
+			}
+			changed = changed || stopped
+		}
+		// Send every stop before waiting: each ECS task can take up to 120s
+		// to exit, and those shutdown windows should overlap.
+		for _, id := range ids {
+			if err := c.waitTaskStopped(ctx, id, inventory.cluster); err != nil {
+				return err
+			}
+		}
+		if changed {
+			quiet = 0
+		} else {
+			quiet++
+		}
+		if quiet < 2 {
+			if err := releaseWait(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Fprintln(out, "Observed terminal workflows and stopped tasks; applying the application update.")
+	return nil
+}
+
+// Scope recovery to the requested release so an old interruption (for example
+// on a since-deleted repository) cannot break every future installation.
+func interruptionCause(id string) string {
+	return release.InterruptionCause + " Target release: " + id
+}
+
+func (c *releaseCloud) reportInterruptions(ctx context.Context, stack *cfntypes.Stack, out io.Writer) error {
+	// Called only after ensureStack positively confirms the requested release.
+	// Re-inventory so a replaced reporter is invoked through its current identity.
+	inventory, err := c.inventory(ctx, stack)
+	if err != nil {
+		return err
+	}
+	ids, err := c.executions(ctx, inventory.review, sfntypes.ExecutionStatusAborted)
+	if err != nil {
+		return err
+	}
+	candidates := map[string]bool{}
+	for _, id := range ids {
+		candidates[id] = true
+	}
+	for id := range c.stoppedReviews {
+		candidates[id] = true
+	}
+	ids = ids[:0]
+	for id := range candidates {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		current, err := c.execution(ctx, id, inventory.review)
+		if err != nil {
+			return err
+		}
+		if current.Status == sfntypes.ExecutionStatusRunning {
+			return fail("release_report_unconfirmed", "release installed but interrupted execution state is not yet visible; rerun this exact release to retry reporting", nil)
+		}
+		if current.Status != sfntypes.ExecutionStatusAborted || aws.ToString(current.Error) != release.Interrupted || aws.ToString(current.Cause) != interruptionCause(releaseID(stack)) {
+			continue
+		}
+		payload, _ := json.Marshal(struct {
+			Execution string `json:"execution_arn"`
+		}{id})
+		result, err := c.reporter.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(inventory.reporter), InvocationType: lambdatypes.InvocationTypeRequestResponse, Payload: payload})
+		if err != nil {
+			return awsFailure(ctx, "release_report_failed", "release installed but interruption reporting failed; rerun this exact release to retry reporting without stopping new work", "Lambda", "Invoke", inventory.reporter, err)
+		}
+		// A successful Invoke HTTP response can still carry a handler failure.
+		// The reporter intentionally skips duplicate/limited runs; its successful
+		// handler return is authoritative, rather than requiring a Check for those.
+		if result == nil || result.StatusCode != 200 || aws.ToString(result.FunctionError) != "" {
+			return fail("release_report_failed", "release installed but interruption reporting failed; rerun this exact release to retry reporting without stopping new work", nil)
+		}
+		fmt.Fprintln(out, "Reported release interruption:", id)
+	}
+	return nil
+}

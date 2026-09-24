@@ -253,12 +253,19 @@ type reconciliationFailure struct {
 }
 
 func (e *reconciliationFailure) Error() string {
-	if e.Err == nil {
-		return e.Detail
-	}
-	return e.Detail + ": " + e.Err.Error()
+	return e.Detail
 }
 func (e *reconciliationFailure) Unwrap() error { return e.Err }
+
+// FailureCode exposes the reconciler's closed failure code to the Lambda
+// boundary without copying a dependency error into execution history.
+func FailureCode(err error) (string, string) {
+	var classified *reconciliationFailure
+	if errors.As(err, &classified) {
+		return classified.Code, classified.Detail
+	}
+	return "reconciliation_failed", "launch reconciliation failed"
+}
 
 func failure(phase, code, detail string, cause error) error {
 	return &reconciliationFailure{Phase: phase, Code: code, Detail: detail, Err: cause}
@@ -557,11 +564,11 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 }
 
 // logOutcome records why a validated invocation retried or recorded. A newly
-// committed launch_failed outcome is a degraded result and logs at WARN.
+// committed launch_failed outcome is a terminal provider failure and logs ERROR.
 func logOutcome(ctx context.Context, event Event, result Result, done outcome) {
 	level := slog.LevelInfo
 	if result.Status == "recorded" && done.reason != "existing_completion" {
-		level = slog.LevelWarn
+		level = slog.LevelError
 	}
 	attrs := []any{"status", result.Status, "reason", done.reason, "run_id", event.RunID,
 		"reviewer_id", manifests.ReviewerKey(event.Provider, event.ReviewerID), "provider", event.Provider,

@@ -337,6 +337,9 @@ func TestVerifyFixtureVerdict(t *testing.T) {
 			if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != test.reason || records[0]["execution_arn"] != inv.executionARN || records[0]["run_id"] != inv.runID || inv.runID == "" {
 				t.Fatalf("failure record: %v", records)
 			}
+			if test.reason == "fixture_verification_failed" && records[0]["phase"] != "verify_provider" {
+				t.Fatalf("verification failure phase missing: %v", records[0])
+			}
 			// The observed Step Functions status and error name are fields,
 			// never the Cause.
 			if test.status != "" && (records[0]["execution_status"] != test.status || records[0]["execution_error"] != test.errorName) {
@@ -575,6 +578,9 @@ func TestVerifyFailuresBeforeTheFixtureResult(t *testing.T) {
 			}
 			logFailure(context.Background(), inv, err)
 			records := logRecords(t, logs, "mar_command_failed")
+			if test.reason == "fixture_start_failed" && (inv.runID == "" || records[0]["run_id"] != inv.runID) {
+				t.Fatalf("minted fixture run ID missing from failure record: inv=%+v record=%v", inv, records)
+			}
 			if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != test.reason || records[0]["account"] != "123456789012" || !strings.Contains(records[0]["message"].(string), test.message) {
 				t.Fatalf("failure record: %v", records)
 			}

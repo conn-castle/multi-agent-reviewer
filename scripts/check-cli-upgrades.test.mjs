@@ -200,3 +200,18 @@ test('main fails closed on an unreadable event payload', async () => {
     assert.deepEqual([record(records,'cli_freshness_failed').reason,record(records,'cli_freshness_failed').detail],['invalid_event','Cannot read the GitHub event payload']);
   }
 });
+
+test('unexpected gate errors retain a safe category without logging arbitrary error text', async () => {
+  const lines = [];
+  const code = await main({
+    env: {},
+    readFile: () => { throw new Error('private filesystem path and token-value'); },
+    write: line => lines.push(line),
+  });
+  assert.equal(code, 1);
+  assert.deepEqual(lines.map(line => JSON.parse(line)), [{
+    level: 'ERROR', msg: 'cli_freshness_failed',
+    reason: 'unexpected_error', detail: 'Unexpected freshness-gate failure', error_type: 'Error',
+  }]);
+  assert.ok(!lines.join('\n').includes('private filesystem path and token-value'));
+});

@@ -160,6 +160,38 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 	}
 }
 
+func TestFixtureJoinRetainsVerdictWithoutGitHubReporting(t *testing.T) {
+	h := newHarness(t)
+	for i := range h.input.Providers {
+		h.input.Providers[i].ProductOutcome = "success"
+	}
+	raw, _ := json.Marshal(h.input)
+	h.execution.description.Input = aws.String(string(raw))
+	logs := captureLogs(t)
+	event := Event{ExecutionARN: executionARN, FixtureJoin: true, Join: &JoinObservation{Decision: "blocked", Results: []json.RawMessage{
+		json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
+		json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"unreconciled","extraction":"skipped_native_failure","unreconciled_error":"ReconciliationFailed.invalid_request"}`),
+	}}}
+	result, err := h.r.ReportResult(context.Background(), event)
+	if err != nil || result.Status != "recorded" || h.requests != 0 || len(h.checks) != 0 {
+		t.Fatalf("fixture join result=%+v err=%v GitHub requests=%d", result, err, h.requests)
+	}
+	if record := oneRecord(t, logs, "review_join"); record["level"] != "ERROR" {
+		t.Fatalf("fixture join record=%v", record)
+	}
+	found := false
+	for key := range h.store.objects {
+		found = found || strings.Contains(key, "/status/join/")
+	}
+	if !found {
+		t.Fatal("fixture join was not retained")
+	}
+	h = newHarness(t)
+	if _, err := h.r.ReportResult(context.Background(), event); reviewer.Classify(err) != reviewer.InvalidRequest {
+		t.Fatalf("live execution accepted as fixture: %v", err)
+	}
+}
+
 func TestJoinEvidenceFailureRemainsVisible(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()

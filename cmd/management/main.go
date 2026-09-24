@@ -33,6 +33,7 @@ func (e *startupError) Unwrap() error { return e.cause }
 
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	slog.SetLogLoggerLevel(slog.LevelError)
 	h, err := load(context.Background())
 	if err != nil {
 		logStartupFailure(slog.Default(), err)

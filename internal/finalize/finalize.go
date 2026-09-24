@@ -9,6 +9,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -76,17 +77,27 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		if errors.As(retErr, &failed) {
 			phase = failed.Phase
 		}
+		deadline := ""
+		switch ctx.Err() {
+		case context.DeadlineExceeded:
+			deadline = "stage_deadline"
+		case context.Canceled:
+			deadline = "task_canceled"
+		}
 		attrs := []any{"run_id", req.RunID,
 			"review_classification", result.Classification, "failed", retErr != nil, "phase", phase, "failure", reviewer.FailureMessage(retErr),
 			"publication_created", result.Created, "publication_reused", result.Reused, "review_id", reviewID,
 			"fidelity_warnings", result.FidelityWarnings,
-			"history_recorded", historyRecorded, "duration_ms", time.Since(started).Milliseconds()}
+			"history_recorded", historyRecorded, "duration_ms", time.Since(started).Milliseconds(), "deadline", deadline}
 		attrs = append(attrs, failureCategories(retErr)...)
 		slog.Log(ctx, level, "finalization_completed", attrs...)
 	}()
 	deps = deps.defaults()
 	if err := ValidateRequest(req); err != nil {
 		return Result{}, err
+	}
+	if id := normalizationAttemptID(req); id != "" {
+		ctx = logctx.With(ctx, "normalization_attempt_id", id)
 	}
 	if deps.Store == nil || deps.DB == nil {
 		return Result{}, fail("request", "finalizer dependencies are missing")

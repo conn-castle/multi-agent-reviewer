@@ -60,15 +60,17 @@ func runExtraction(ctx context.Context, opts Options, env Env, runDir string, sc
 	if err == nil {
 		adapter := &dockerNormalizer{
 			store: env.Store, bucket: opts.Bucket, run: env.RunNormalize, runID: id.RunID,
-			evidence: manifests.ExtractionPath(id.ReviewerKey(), id.NormalizationAttemptID, "evidence"),
-			name:     "extract-" + id.ReviewerKey(),
-			auth:     containerrun.AuthPath(opts.RepoRoot, reviewer.Codex),
+			evidence:         manifests.ExtractionPath(id.ReviewerKey(), id.NormalizationAttemptID, "evidence"),
+			name:             "extract-" + id.ReviewerKey(),
+			auth:             containerrun.AuthPath(opts.RepoRoot, reviewer.Codex),
+			reviewedProvider: id.Provider, reviewerID: id.ReviewerKey(), attemptID: id.ProviderAttemptID,
 		}
 		result, err = normalize.RunExtraction(ctx, adapter, normalize.PipelineWork{
 			Model:     work.Model,
 			Reasoning: work.Reasoning,
 			WorkDir:   filepath.Join(runDir, "extraction", id.ReviewerKey(), id.NormalizationAttemptID),
 			Schemas:   schemas,
+			RunID:     id.RunID, NormalizationAttemptID: id.NormalizationAttemptID,
 		}, work.Source)
 		var exit *containerrun.ExitError
 		if errors.As(err, &exit) {
@@ -146,14 +148,15 @@ func deadlineFailure(err error) error {
 // evidence is the run-relative evidence prefix of the calling stage (one
 // extraction or the grouping attempt); name keeps concurrent containers unique.
 type dockerNormalizer struct {
-	store    artifacts.Store
-	bucket   string
-	run      func(context.Context, containerrun.NormalizeJob) ([]int, error)
-	runID    string
-	evidence string
-	name     string
-	auth     string
-	call     atomic.Int64
+	store                                   artifacts.Store
+	bucket                                  string
+	run                                     func(context.Context, containerrun.NormalizeJob) ([]int, error)
+	runID                                   string
+	evidence                                string
+	name                                    string
+	auth                                    string
+	call                                    atomic.Int64
+	reviewedProvider, reviewerID, attemptID string
 }
 
 func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
@@ -186,7 +189,11 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 	}
 	if evidenceErr := finishEvidence(); evidenceErr != nil {
 		// Mirror failures are fixed MAR messages naming the specific cause.
-		slog.WarnContext(ctx, "evidence_mirror_failed", "run_id", d.runID, "provider", reviewer.Codex, "container", job.Name, "detail", evidenceErr.Error())
+		attrs := []any{"run_id", d.runID, "provider", reviewer.Codex, "container", job.Name, "detail", evidenceErr.Error()}
+		if req.Operation == normalize.OpExtract {
+			attrs = append(attrs, "reviewed_provider", d.reviewedProvider, "reviewer_id", d.reviewerID, "attempt_id", d.attemptID)
+		}
+		slog.WarnContext(ctx, "evidence_mirror_failed", attrs...)
 		if req.Evidence != nil {
 			req.Evidence.Complete = false
 			req.Evidence.Gap = "local evidence mirror failed: " + evidenceErr.Error()

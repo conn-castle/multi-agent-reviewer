@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -491,7 +492,8 @@ func TestCodexCorrectionExhaustsHistoryWithoutPublishing(t *testing.T) {
 	}}
 	cfg, req := correctionFixture(t, r)
 	err := NewCodex(cfg).Normalize(context.Background(), req)
-	if reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), "correction exhausted for session") {
+	var typed *reviewer.Error
+	if reviewer.Classify(err) != reviewer.InvalidOutput || !errors.As(err, &typed) || typed.Reason != "correction_exhausted" || strings.Contains(err.Error(), "test-conversation-") {
 		t.Fatalf("err=%v", err)
 	}
 	turns := readTurns(t, req.OutputPath)

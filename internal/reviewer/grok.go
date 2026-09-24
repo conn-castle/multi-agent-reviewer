@@ -56,7 +56,15 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		DiagnosticFiles: []string{diagnosticPath},
 	}
 	result, runErr := r.runner().Run(ctx, spec)
+	usageLimit := grokUsageCode(result.Stdout)
 	if err := classifyNativeFailure(provider, "single", result, runErr); err != nil {
+		if usageLimit && Classify(err) == NativeFailed {
+			if typed, ok := err.(*Error); ok {
+				typed.Classification = UsageLimit
+				typed.Message = "subscription usage limit was reached"
+				typed.Reason = "native_usage_limit"
+			}
+		}
 		result.zero()
 		return inv.finish(err)
 	}
@@ -70,8 +78,11 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 }
 
 func extractGrokStream(stdout []byte) ([]byte, error) {
+	if grokUsageCode(stdout) {
+		return nil, classifiedReason(Grok, "extract", UsageLimit, "subscription usage limit was reached", "native_usage_limit")
+	}
 	if len(bytes.TrimSpace(stdout)) == 0 {
-		return nil, classified(Grok, "extract", InvalidOutput, "native output is empty; consult execution evidence")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "native output is empty; consult execution evidence", "stream_empty")
 	}
 	var final map[string]any
 	var text strings.Builder
@@ -81,15 +92,15 @@ func extractGrokStream(stdout []byte) ([]byte, error) {
 		}
 		var event map[string]any
 		if json.Unmarshal(line, &event) != nil {
-			return nil, classified(Grok, "extract", InvalidOutput, "invalid native stream event")
+			return nil, classifiedReason(Grok, "extract", InvalidOutput, "invalid native stream event", "stream_event_invalid")
 		}
 		_, terminal := event["stopReason"]
 		if final != nil && !terminal {
-			return nil, classified(Grok, "extract", InvalidOutput, "native stream event after terminal result")
+			return nil, classifiedReason(Grok, "extract", InvalidOutput, "native stream event after terminal result", "event_after_terminal")
 		}
 		if terminal {
 			if final != nil {
-				return nil, classified(Grok, "extract", InvalidOutput, "multiple native terminal events")
+				return nil, classifiedReason(Grok, "extract", InvalidOutput, "multiple native terminal events", "terminal_duplicate")
 			}
 			final = event
 		}
@@ -103,32 +114,54 @@ func extractGrokStream(stdout []byte) ([]byte, error) {
 		}
 	}
 	if final == nil {
-		return nil, classified(Grok, "extract", InvalidOutput, "native terminal event missing; consult execution evidence")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "native terminal event missing; consult execution evidence", "terminal_missing")
 	}
 	if jsonString(final["type"]) == "error" {
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope is an error result")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope is an error result", "terminal_error")
 	}
 	switch jsonString(final["stopReason"]) {
 	case "end_turn":
 	case "":
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope is missing stopReason")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope is missing stopReason", "stop_reason_missing")
 	case "max_tokens":
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at max_tokens")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at max_tokens", "stop_max_tokens")
 	case "max_turn_requests":
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at max_turn_requests")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at max_turn_requests", "stop_max_turn_requests")
 	case "refusal":
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at refusal")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at refusal", "stop_refusal")
 	case "cancelled":
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope stopped at cancelled")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at cancelled", "stop_cancelled")
 	default:
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope has an unrecognized incomplete stopReason")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope has an unrecognized incomplete stopReason", "stop_reason_unrecognized")
 	}
 	body := text.String()
 	if value, present := final["text"]; present {
 		body = jsonString(value)
 	}
 	if strings.TrimSpace(body) == "" {
-		return nil, classified(Grok, "extract", InvalidOutput, "review envelope text is empty")
+		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope text is empty", "terminal_text_empty")
 	}
 	return []byte(body), nil
+}
+
+// The upstream free-usage code is recognized only in a native error event;
+// review text with the same words remains ordinary review text.
+func grokUsageCode(stdout []byte) bool {
+	const code = "subscription:free-usage-exhausted"
+	for _, line := range bytes.Split(stdout, []byte("\n")) {
+		var event map[string]json.RawMessage
+		if json.Unmarshal(line, &event) != nil || jsonRawString(event["type"]) != "error" {
+			continue
+		}
+		if jsonRawString(event["code"]) == code || strings.Contains(jsonRawString(event["message"]), code) {
+			return true
+		}
+		for _, field := range []string{"error", "data"} {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(event[field], &nested) == nil && jsonRawString(nested["code"]) == code {
+				return true
+			}
+		}
+	}
+	return false
 }

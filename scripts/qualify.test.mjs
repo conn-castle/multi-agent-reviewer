@@ -71,7 +71,7 @@ test('a command that cannot start is a spawn_error, not a step failure',()=>{
 });
 
 test('a candidate change during qualification is candidate_changed',()=>{
-  const repo=candidate({docker:': > scripts/changed-during-qualification.mjs',go:'exit 0',node:'exit 0'});
+  const repo=candidate({docker:': > scripts/changed-during-qualification.mjs',go:'exit 0',node:'exit 0',npm:'exit 0'});
   const {result,report}=qualify(repo,'local');
   assert.equal(result.status,1);
   assert.ok(report.steps.every(step=>step.exit===0));
@@ -86,7 +86,7 @@ test('skipped Go tests are recorded, not hidden inside a pass',()=>{
     {Action:'pass',Package:'example/pkg',Test:'TestPlain'},
   ].map(event=>"'"+JSON.stringify(event)+"'").join(' ');
   // printf is a shell builtin; the stub PATH holds no other tools.
-  const repo=candidate({docker:'exit 0',node:'exit 0',go:'if [ "$1" = test ]; then printf \'%s\\n\' '+events+'; fi\nexit 0'});
+  const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:'if [ "$1" = test ]; then printf \'%s\\n\' '+events+'; fi\nexit 0'});
   const {result,directory,report}=qualify(repo,'local');
   assert.equal(result.status,0,result.stderr);
   assert.equal(report.status,'passed');
@@ -96,11 +96,13 @@ test('skipped Go tests are recorded, not hidden inside a pass',()=>{
   assert.ok(readFileSync(join(directory,'go.log'),'utf8').includes('"Action":"skip"'),'raw go test -json output is retained');
 });
 
-test('local qualification runs every script test file',()=>{
-  const repo=candidate({docker:'exit 0',go:'exit 0',node:'printf \'%s\\n\' "$@" > "${0%/*}/node-args"'});
-  const {result}=qualify(repo,'local');
+test('local qualification runs every script test file and the management browser suite',()=>{
+  const repo=candidate({docker:'exit 0',go:'exit 0',node:'printf \'%s\\n\' "$@" > "${0%/*}/node-args"',npm:'printf \'%s\\n\' "$@" > "${0%/*}/npm-args"'});
+  const {result,report}=qualify(repo,'local');
   assert.equal(result.status,0,result.stderr);
   const ran=readFileSync(join(repo.bin,'node-args'),'utf8').trim().split('\n').filter(arg=>arg!=='--test').sort();
   const expected=readdirSync(join(root,'scripts')).filter(name=>name.endsWith('.test.mjs')).map(name=>'scripts/'+name).sort();
   assert.deepEqual(ran,expected);
+  assert.deepEqual(readFileSync(join(repo.bin,'npm-args'),'utf8').trim().split('\n'),['test','--prefix','browser-tests']);
+  assert.ok(report.steps.some(step=>step.name==='management-browser' && step.exit===0));
 });

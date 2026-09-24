@@ -9,6 +9,7 @@ const digest = body => createHash('sha256').update(body).digest('hex');
 const identity = value => typeof value === 'string' && /^[a-zA-Z0-9_./:+@ -]{1,250}$/.test(value) ? value : undefined;
 const timestamp = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+-]+Z?$/.test(value) ? value : undefined;
 const number = value => Number.isFinite(value) && value >= 0 ? value : undefined;
+const safeErrorCode = error => { const value=error?.code ?? error?.name; return typeof value==='string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value) ? value : 'unknown'; };
 // MAR-authored prose (for example a retained failure detail): a bounded string
 // without control characters, otherwise withheld.
 const authoredText = value => typeof value === 'string' && value.length >= 1 && value.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
@@ -20,7 +21,7 @@ const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagno
 function inspectionFailure(error) {
   if (error?.code === 'ENOENT') return 'evidence missing';
   if (error instanceof SyntaxError) return 'evidence JSON invalid';
-  return 'evidence inspection failed: ' + (error?.name ?? 'unknown');
+  return 'evidence inspection failed: ' + safeErrorCode({name:error?.name});
 }
 
 export function inspectRun(directory) {
@@ -332,6 +333,6 @@ export function inspectRun(directory) {
 }
 
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
-  if(process.argv.length!==3) { console.error('Usage: node scripts/review-diagnostics.mjs <downloaded-run-directory>');process.exitCode=2; }
-  else { try {const report=inspectRun(process.argv[2]);process.stdout.write(JSON.stringify(report,null,2)+'\n');if(report.gaps.length)process.exitCode=1;} catch(error) {console.error('Could not inspect run directory; verify path and read access ('+(error?.code ?? error?.name ?? 'unknown')+').');process.exitCode=2;} }
+  if(process.argv.length!==3) { console.error(JSON.stringify({level:'ERROR',msg:'review_diagnostics_failed',reason:'invalid_arguments',detail:'Usage: node scripts/review-diagnostics.mjs <downloaded-run-directory>'}));process.exitCode=2; }
+  else { try {const report=inspectRun(process.argv[2]);process.stdout.write(JSON.stringify(report,null,2)+'\n');if(report.gaps.length)process.exitCode=1;} catch(error) {console.error(JSON.stringify({level:'ERROR',msg:'review_diagnostics_failed',reason:'inspection_failed',detail:'Could not inspect run directory; verify path and read access',error_code:safeErrorCode(error)}));process.exitCode=2;} }
 }

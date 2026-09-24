@@ -120,6 +120,7 @@ func TestStageFailureIsOneStructuredErrorRecord(t *testing.T) {
 	record := onlyRecord(t, records(), "stage_failure")
 	for key, want := range map[string]any{
 		"level": "ERROR", "run_id": "abcdefghijklmnop", "stage": "review", "status": "review_failed", "classification": "native_failed",
+		"reason": "native_failed", "deadline_exceeded": false, "cancelled": false,
 		"provider": "claude", "phase": "review", "message": "native process failed", "exit_code": float64(3), "signal": "SIGKILL",
 		"diagnostics_incomplete": false, "committed_status": "", "publication": "", "history": "",
 	} {
@@ -135,6 +136,34 @@ func TestStageFailureIsOneStructuredErrorRecord(t *testing.T) {
 	}
 }
 
+func TestStageFailureNamesDeadlineWithoutRawErrorText(t *testing.T) {
+	records := captureStageLogs(t)
+	runErr := fmt.Errorf("PRIVATE_DEPENDENCY_TEXT: %w", context.DeadlineExceeded)
+	out := Outcome{Status: StatusFinalizerFailed}
+	describeStage("finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+	record := onlyRecord(t, records(), "stage_failure")
+	if record["reason"] != "stage_deadline" || record["deadline_exceeded"] != true || record["cancelled"] != false || strings.Contains(fmt.Sprint(record), "PRIVATE_DEPENDENCY_TEXT") {
+		t.Fatalf("stage failure = %v", record)
+	}
+}
+
+func TestPostStageLogIdentityScreensMalformedRequest(t *testing.T) {
+	attrs := StageLogAttrs([]byte(`{"run_id":"abcdefghijklmnop","provider":"claude","reviewer_id":"claude","provider_attempt_id":"qrstuvwxyzabcdef","normalization_attempt_id":"fedcba9876543210"}`))
+	got := map[string]any{}
+	for i := 0; i < len(attrs); i += 2 {
+		got[attrs[i].(string)] = attrs[i+1]
+	}
+	for key, want := range map[string]string{"run_id": "abcdefghijklmnop", "provider": "claude", "reviewer_id": "claude", "attempt_id": "qrstuvwxyzabcdef", "normalization_attempt_id": "fedcba9876543210"} {
+		if got[key] != want {
+			t.Fatalf("%s=%v, want %s", key, got[key], want)
+		}
+	}
+	unsafe := StageLogAttrs([]byte(`{"run_id":"PRIVATE TEXT","provider":"malicious provider","reviewer_id":"PRIVATE TEXT","provider_attempt_id":"PRIVATE TEXT"}`))
+	if strings.Contains(fmt.Sprint(unsafe), "PRIVATE TEXT") {
+		t.Fatalf("invalid request text entered log identity: %v", unsafe)
+	}
+}
+
 func TestStageFailureKeepsAuthoredMessageAndNamesUnauthoredTypes(t *testing.T) {
 	for _, tc := range []struct {
 		name, message string
@@ -142,7 +171,7 @@ func TestStageFailureKeepsAuthoredMessageAndNamesUnauthoredTypes(t *testing.T) {
 		types         []any
 	}{
 		{"authored", "stored execution input could not be verified", failure.Wrap("stored execution input could not be verified", errors.New("PRIVATE_SDK_TEXT")), []any{"*failure.Error", "*errors.errorString"}},
-		{"unauthored", "stage failed", fmt.Errorf("wrapped: %w", errors.Join(errors.New("PRIVATE_ONE"), context.Canceled)), []any{"*fmt.wrapError", "*errors.joinError", "*errors.errorString", "*errors.errorString"}},
+		{"unauthored", "task cancelled", fmt.Errorf("wrapped: %w", errors.Join(errors.New("PRIVATE_ONE"), context.Canceled)), []any{"*fmt.wrapError", "*errors.joinError", "*errors.errorString", "*errors.errorString"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			records := captureStageLogs(t)

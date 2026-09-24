@@ -34,7 +34,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "mar:", err)
+		fmt.Fprintln(os.Stderr, "mar:", reviewer.FailureMessage(err))
 		os.Exit(1)
 	}
 }
@@ -79,6 +79,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (err e
 	if len(args) > 0 {
 		inv.command = commandName(args[0])
 	}
+	ctx = logctx.With(ctx, "command", inv.command)
 	defer func() {
 		if err != nil {
 			logFailure(ctx, inv, err)
@@ -150,6 +151,7 @@ Destructive migrations and uninstallation are not supported.`)
 		return usage("--account and --region are required")
 	}
 	inv.account, inv.region = opts.Account, opts.Region
+	ctx = logctx.With(ctx, "account", safeToken(opts.Account), "region", safeToken(opts.Region))
 	if args[0] == "verify" {
 		// Verification sets its own wait from the deployed workflow deadline.
 		setupCtx, cancel := context.WithTimeout(ctx, verifySetupTimeout)
@@ -236,10 +238,13 @@ func verify(ctx context.Context, inv *invocation, clients hosted.Clients, out io
 func verifyFixture(ctx context.Context, inv *invocation, clients hosted.Clients, outputs hosted.Outputs, out io.Writer) error {
 	opts := hosted.StartOptions{Fixture: true, Stdout: out}
 	started, err := hosted.Start(ctx, opts, clients, outputs)
+	if started.RunID != "" {
+		inv.runID = started.RunID
+	}
 	if err != nil {
 		return categorize("fixture_start_failed", err)
 	}
-	inv.executionARN, inv.runID = started.ARN, started.RunID
+	inv.executionARN = started.ARN
 	// Records that shared code logs while waiting and verifying (such as
 	// service_failure) name this execution.
 	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
@@ -330,6 +335,10 @@ func logFailure(ctx context.Context, inv *invocation, err error) {
 		reason = onboardingErr.Reason
 	}
 	attrs := []any{"command", inv.command, "reason", reason, "message", reviewer.FailureMessage(err)}
+	var verification interface{ VerificationPhase() string }
+	if errors.As(err, &verification) {
+		attrs = append(attrs, "phase", verification.VerificationPhase())
+	}
 	for _, field := range [][2]string{{"account", inv.account}, {"region", inv.region}, {"release_id", inv.releaseID}, {"execution_arn", inv.executionARN}, {"run_id", inv.runID}, {"execution_status", inv.executionStatus}, {"execution_error", inv.executionError}, {"wait_end", inv.waitEnd}} {
 		if field[1] != "" {
 			attrs = append(attrs, field[0], field[1])

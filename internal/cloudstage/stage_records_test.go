@@ -144,7 +144,7 @@ func TestExtractionCompletionAndSkipRecords(t *testing.T) {
 		}
 		record := onlyRecord(t, records(), "extraction_completion")
 		identity(record, providers[0])
-		if record["level"] != "ERROR" || record["committed"] != true || record["status"] != string(manifests.ExtractionFailed) || !strings.Contains(record["diagnostic"].(string), "run manifest could not be verified") {
+		if record["level"] != "ERROR" || record["committed"] != true || record["status"] != string(manifests.ExtractionFailed) || record["phase"] == "" || !strings.Contains(record["diagnostic"].(string), "run manifest could not be verified") {
 			t.Fatalf("record=%v", record)
 		}
 	})

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/release"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -44,9 +46,13 @@ type Reporter struct {
 }
 
 type Event struct {
-	ExecutionARN string           `json:"execution_arn"`
-	Failed       bool             `json:"failed,omitempty"`
-	Join         *JoinObservation `json:"join,omitempty"`
+	ExecutionARN    string           `json:"execution_arn"`
+	Failed          bool             `json:"failed,omitempty"`
+	WorkflowFailure *WorkflowFailure `json:"workflow_failure,omitempty"`
+	Join            *JoinObservation `json:"join,omitempty"`
+	// FixtureJoin retains only the join verdict of a fixture execution. The
+	// execution's frozen provider outcomes must all be fixture outcomes.
+	FixtureJoin bool `json:"fixture_join,omitempty"`
 	// Extraction requests one branch's typed extraction result instead of a
 	// Check update. It never reaches the native-provider reconciler.
 	Extraction *ExtractionReport `json:"extraction,omitempty"`
@@ -59,6 +65,15 @@ type Event struct {
 		ExecutionARN string `json:"executionArn"`
 	} `json:"detail"`
 }
+
+// WorkflowFailure is the safe part of a caught Admission or Prepare task
+// failure. The workflow never forwards the task's free-form Cause.
+type WorkflowFailure struct {
+	Stage string `json:"stage"`
+	Error string `json:"error"`
+}
+
+var workflowErrorCode = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.]{0,95}$`)
 
 // Report always reloads current execution state, including for delayed events.
 // The deployed function has reserved concurrency one to serialize Check upserts.
@@ -150,6 +165,31 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	}
 	result.RunID = req.RunID
 	ctx = telemetry.BindRun(ctx, req.RunID)
+	if event.WorkflowFailure != nil {
+		failure := event.WorkflowFailure
+		if !event.Failed || (failure.Stage != "admission" && failure.Stage != "prepare") {
+			return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "workflow failure notification is invalid"}
+		}
+		code := failure.Error
+		if !workflowErrorCode.MatchString(code) {
+			code = "unclassified"
+		}
+		slog.ErrorContext(ctx, "workflow_stage_failure", "failed_stage", failure.Stage, "reason", "caught_task_failure", "error_code", code)
+	}
+	if event.FixtureJoin {
+		fixture := len(req.Providers) > 0
+		for _, provider := range req.Providers {
+			fixture = fixture && provider.ProductOutcome != ""
+		}
+		if !fixture || event.Join == nil || event.Extraction != nil {
+			return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "join", Message: "fixture join request does not match a fixture execution"}
+		}
+		if err := r.retainJoin(ctx, arn, req, *event.Join); err != nil {
+			return err
+		}
+		result.Status = "recorded"
+		return nil
+	}
 	slog.InfoContext(ctx, "review_report_execution", "run_id", req.RunID, "execution_arn", arn, "execution_status", execution.Status, "failure_notification", event.Failed)
 	if event.Extraction != nil && (event.Join != nil || event.Failed) {
 		logUnretainedJoin(ctx, arn, event.Join, "combined_with_extraction")
@@ -194,6 +234,12 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		}
 		finish(response, err)
 		slog.InfoContext(ctx, "review_report_artifact", "run_id", req.RunID, "key", key, "present", body != nil, "read_failed", err != nil)
+		if err != nil {
+			if detail := failure.Message(err); detail != "" {
+				return nil, &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "evidence", Message: detail, Cause: err}
+			}
+			return nil, evidenceFailure("reporting artifact "+key+" could not be read", err)
+		}
 		return body, err
 	}
 	if aws.ToString(execution.Output) == `"duplicate_head"` {
@@ -507,7 +553,13 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		}
 		if execution.Status == types.ExecutionStatusAborted {
 			check.Conclusion = "cancelled"
-			summary.WriteString("\nThe workflow was stopped.\n")
+			if aws.ToString(execution.Error) == release.Interrupted {
+				check.Conclusion = "failure"
+				check.Output.Title = "Release interrupted review"
+				summary.WriteString("\nRelease interrupted review: an application update stopped this workflow. Start a new review after the release finishes. Already published reviews and saved credentials are unchanged.\n")
+			} else {
+				summary.WriteString("\nThe workflow was stopped.\n")
+			}
 		}
 	}
 	summary.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
@@ -565,6 +617,8 @@ func evidenceFailure(message string, err error) error {
 		class = reviewer.ArtifactTransfer
 	}
 	if detail := failure.Message(err); detail != "" {
+		message += ": " + detail
+	} else if detail, ok := artifacts.ServiceMessage(err); ok {
 		message += ": " + detail
 	}
 	return &reviewer.Error{Classification: class, Phase: "evidence", Message: message, Cause: err}

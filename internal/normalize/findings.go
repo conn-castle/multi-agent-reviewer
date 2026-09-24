@@ -103,13 +103,13 @@ func validateGroups(findings []SourceFinding, grouping Grouping) error {
 		}
 		for _, id := range g.Members {
 			if !known[id] || seen[id] {
-				return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("unknown or repeated finding %q in grouping", id))
+				return classified(reviewer.InvalidOutput, "group", "unknown or repeated finding in grouping")
 			}
 			seen[id] = true
 			found = found || id == g.Representative
 		}
 		if !found {
-			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("representative %q is not a member of its group", g.Representative))
+			return classified(reviewer.InvalidOutput, "group", "representative is not a member of its group")
 		}
 	}
 	if len(seen) != len(known) {
@@ -117,10 +117,10 @@ func validateGroups(findings []SourceFinding, grouping Grouping) error {
 	}
 	for _, w := range grouping.Warnings {
 		if !known[w.FindingID] {
-			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("warning refers to unknown finding %q", w.FindingID))
+			return classified(reviewer.InvalidOutput, "group", "warning refers to unknown finding")
 		}
 		if strings.TrimSpace(w.Reason) == "" {
-			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("warning for finding %q requires a reason", w.FindingID))
+			return classified(reviewer.InvalidOutput, "group", "warning requires a reason")
 		}
 	}
 	return nil

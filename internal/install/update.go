@@ -89,6 +89,9 @@ func updateTags(previous []types.Tag, id string) []types.Tag {
 }
 
 func safeChanges(changes []types.Change, out io.Writer) error {
+	if len(changes) == 0 {
+		return fail("change_set_empty_unconfirmed", "update plan contains no resource changes; no work interrupted or update executed", nil)
+	}
 	for _, change := range changes {
 		r := change.ResourceChange
 		if r == nil || !safeName(aws.ToString(r.ResourceType), 256) || !safeName(aws.ToString(r.LogicalResourceId), 256) || !safeName(string(r.Action), 64) {
@@ -249,8 +252,25 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	if err != nil {
 		return planFailure(err)
 	}
-	if current == nil || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) {
+	if current == nil || aws.ToString(current.StackId) != aws.ToString(stack.StackId) || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) {
 		return planFailure(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
+	}
+	if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
+		lifecycle, ok := api.(releaseLifecycle)
+		if !ok {
+			return planFailure(fail("release_interruption_unavailable", "application update requires release interruption support", nil))
+		}
+		if err := lifecycle.interruptWork(ctx, stack, id, out); err != nil {
+			return planFailure(err)
+		}
+		// The sweep can take minutes. Recheck the base before executing its plan.
+		latest, err := findStack(ctx, api, aws.ToString(stack.StackId))
+		if err != nil {
+			return planFailure(err)
+		}
+		if latest == nil || aws.ToString(latest.StackId) != aws.ToString(stack.StackId) || latest.StackStatus != stack.StackStatus || !aws.ToTime(latest.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(latest) != releaseID(stack) {
+			return planFailure(fail("stack_changed_during_interruption", "stack changed while stopping work; no update executed, rerun to inspect", nil))
+		}
 	}
 	_, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)})
 	if err != nil {

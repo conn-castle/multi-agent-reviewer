@@ -477,6 +477,37 @@ func (s raceStore) Create(ctx context.Context, pk, sk string, r Record) error {
 	return s.memoryStore.Create(ctx, pk, sk, r)
 }
 
+type submitRaceStore struct{ *memoryStore }
+
+func (s submitRaceStore) Replace(context.Context, string, string, Record, Record) error {
+	return ErrExists
+}
+
+func TestSubmittedResponseRaceIsLogged(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	f.h.Connections.Machines = map[string]string{"claude": "arn:aws:states:us-east-1:123456789012:stateMachine:claude"}
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/connections/claude", nil, cookie))
+	if out := f.request("POST", "/connections/claude", url.Values{"csrf": {token}}, cookie); out.Code != 303 {
+		t.Fatalf("start status=%d", out.Code)
+	}
+	req, err := cloudstage.DecodeAuth([]byte(*cloud.starts[0].Input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := authhandoff.Checkpoint{ResponseShape: "authorization-code", URL: "https://claude.com/cai/oauth/authorize?code=true&response_type=code&state=synthetic&code_challenge=synthetic"}
+	raw, _ := json.Marshal(authhandoff.Envelope{Kind: "checkpoint", Provider: "claude", AttemptID: req.AttemptID, HandoffID: req.HandoffID, Checkpoint: &checkpoint})
+	cloud.values[req.CheckpointParameter] = string(raw)
+	f.h.Connections.Store = submitRaceStore{f.store}
+	logs := captureLogs(t)
+	form := url.Values{"csrf": {token}, "action": {"respond"}, "attempt": {req.AttemptID}, "response": {"synthetic-authorization-code"}}
+	if out := f.request("POST", "/connections/claude", form, cookie); out.Code != 303 {
+		t.Fatalf("respond status=%d", out.Code)
+	}
+	assertFields(t, logs.find("connection_respond_noop", "submit_race_lost"), map[string]any{"provider": "claude", "attempt_id": req.AttemptID, "level": "INFO"})
+	logs.excludes("synthetic-authorization-code")
+}
+
 func TestBenignConnectionStartNoopsAreLogged(t *testing.T) {
 	t.Run("execution already started", func(t *testing.T) {
 		f, cloud := connectionFixture(t)
@@ -797,7 +828,7 @@ func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {
 		{"POST", "/settings", url.Values{"csrf": {token}, "remove_inaccessible": {"55"}, "revision": {"0"}}, 403, "override_absent", nil},
 		{"POST", "/settings", url.Values{"csrf": {token}, "revision": {"not-a-revision"}}, 400, "settings_revision_invalid", nil},
 		{"POST", "/settings", url.Values{"csrf": {token}, "remove_inaccessible": {"77"}, "revision": {"9"}}, 409, "settings_revision_conflict", map[string]any{"repository_id": "77", "detail": "settings changed in another session; reload before saving"}},
-		{"POST", "/settings", url.Values{"csrf": {token}, "revision": {"0"}, "codex_model": {"--submitted-invalid"}}, 400, "settings_invalid", map[string]any{"repository_id": 0}},
+		{"POST", "/settings", url.Values{"csrf": {token}, "revision": {"0"}, "codex_model": {"--submitted-invalid"}}, 400, "settings_invalid", map[string]any{"repository_id": 0, "field": "model"}},
 	} {
 		if w := f.request(tc.method, tc.path, tc.form, owner); w.Code != tc.status {
 			t.Fatalf("%s %v status=%d, want %d", tc.path, tc.form, w.Code, tc.status)
@@ -907,6 +938,24 @@ func TestReadinessStatesUseTheirLevelAndShowTheirAction(t *testing.T) {
 				}
 				logs.excludes("raw readiness text")
 			}
+		})
+	}
+}
+
+func TestProviderReadinessGradesTransientAndPermissionFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, message, level string
+	}{
+		{"temporary throttle", "ThrottlingException", "management_readiness_not_ready", "WARN"},
+		{"permission denial", "AccessDeniedException", "management_operation_failed", "ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			cause := &smithy.GenericAPIError{Code: tc.code, Message: "PRIVATE_SDK_TEXT"}
+			providerReadinessFailed(context.Background(), "codex", failAttempt("connection_describe_failed", "connection status could not be read", "attempt1234567890", cause))
+			record := logs.find(tc.message, "connection_describe_failed")
+			assertFields(t, record, map[string]any{"level": tc.level, "provider": "codex", "action": "readiness", "response_status": 200, "attempt_id": "attempt1234567890"})
+			logs.excludes("PRIVATE_SDK_TEXT")
 		})
 	}
 }

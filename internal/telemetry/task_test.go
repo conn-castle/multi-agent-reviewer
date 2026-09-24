@@ -26,6 +26,10 @@ func TestTaskTimingRetainsTimestampsNotOtherMetadata(t *testing.T) {
 	if strings.Contains(string(body), "secret") || !strings.Contains(string(body), "00:00:12Z") || !strings.Contains(string(body), "00:00:14Z") {
 		t.Fatal("unsafe or missing task timings")
 	}
+	arn, err := readTaskARN(context.Background(), server.Client(), server.URL)
+	if err != nil || arn != "arn:aws:ecs:us-east-1:123456789012:task/cluster/task" {
+		t.Fatalf("task ARN=%q err=%v", arn, err)
+	}
 }
 
 type taskDeadlineStore struct {

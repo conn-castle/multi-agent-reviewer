@@ -49,6 +49,9 @@ func TestAuthenticateServiceFailuresCarryAttemptCorrelation(t *testing.T) {
 	if err == nil || attemptID == "" {
 		t.Fatalf("err=%v attempt=%q", err, attemptID)
 	}
+	if got := AuthFailureReason(err); got != "task_observation_failed" {
+		t.Fatalf("failure reason=%q", got)
+	}
 	got := records()
 	operations := map[string]bool{}
 	for _, record := range got {

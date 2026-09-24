@@ -299,9 +299,9 @@ A successful invocation logs `provider_launch_reconciliation` with `status`
 (`retry` or `recorded`) and `reason`: `existing_completion`,
 `bare_ecs_api_error`, `pull_failure_retryable`, `placement_failure_retryable`,
 `not_retryable`, or `final_attempt`. A newly recorded `launch_failed` outcome
-logs WARN; every other outcome logs INFO.
+logs ERROR; every other outcome logs INFO.
 
-The reporting Lambda retains each reconciliation gate decision as a
+The reporting Lambda retains each live or fixture reconciliation gate decision as a
 `review-join.v2` record under `status/join/` and logs it as `review_join`.
 Each instance records its reconciliation and extraction status, its
 `extraction_report_error` (`ReportFailed.<classification>` when the reporter
@@ -356,23 +356,24 @@ therefore carry the caller's IDs; a field the record sets itself wins. The
 reporter, reconciler, and webhook attach their execution, Lambda request, and
 delivery IDs the same way.
 
-One record in the Lambda logs is library output, not MAR's: when a Lambda
-handler returns an error, aws-lambda-go prints the returned Lambda error
-(`errorMessage` and `errorType`) with Go's standard `log` package, which the
-installed JSON logger records as an uncorrelated INFO record whose `msg` is
-that escaped JSON. It repeats the error the handler returned; the reporter and
-the reconciler return only a MAR-authored message and type
-(`ReportFailed.<class>` or `ReconciliationTransient`). Act on the handler's own correlated record logged
-before it, such as ERROR `review_status_update_failed`.
+When a Lambda handler returns an error, aws-lambda-go prints the returned
+Lambda error (`errorMessage` and `errorType`) with Go's standard `log` package.
+The installed JSON logger routes that library line at ERROR; it remains
+uncorrelated, so use the handler's preceding correlated record, such as
+`review_status_update_failed`. The reporter and reconciler return only
+MAR-authored messages and types (`ReportFailed.<class>`,
+`ReconciliationTransient`, or `ReconciliationFailed.<code>`).
 
 Common records:
 
 | Event | Level | Key fields |
 | --- | --- | --- |
-| `stage_failure` | ERROR | `run_id`, `stage`, `status`, `committed_status`, `classification`, `provider`, `phase`, `message`, `exit_code`, `signal`, `diagnostics_incomplete`, `publication`, `history`, `error_types`, plus `reviewer_id`, `attempt_id`, and `normalization_attempt_id` when the request carries them |
+| `stage_failure` | ERROR | `run_id`, `stage`, `status`, `committed_status`, `classification`, `provider`, `phase`, `reason`, `message`, `exit_code`, `signal`, `diagnostics_incomplete`, `publication`, `history`, `error_types`, plus `reviewer_id`, `attempt_id`, and `normalization_attempt_id` when the request carries them; allowlisted `service` and GitHub failure fields when available |
 | `stage_timing_storage_failed` | ERROR | `run_id`, `stage`, `prefix`, `sequence`, `error_type`, `service_failure` |
 | `admission_decision` | ERROR when admission failed, otherwise INFO | `run_id`, `repository`, `repository_id`, `pull_number`, `automatic`, `decision`, `operation`, resolved and admitted heads/bases, `ordinal`, `followups`, `duration_ms`, `lambda_request_id`; a failure adds `detail`, `error_type`, `error_types`, `deadline_exceeded`, `cancelled`, `service_failure`, `github_failure`, and `deadline=stage_deadline` when admission's own deadline ended the work |
-| `review_completion` | ERROR when uncommitted, failed, or with incomplete capture, otherwise INFO | `run_id`, `provider`, `reviewer_id`, `attempt_id`, `committed`, `classification`, `phase`, `diagnostic`, `exit_code`, `signal`, `evidence_status`, `evidence_gap`, `reason`, `invocation`, `secondary_failures` |
+| `workflow_stage_failure` | ERROR | `run_id`, `execution_arn`, `failed_stage` (`admission` or `prepare`), `reason=caught_task_failure`, and `error_code` from the caught Step Functions error name (or `unclassified` when it is not a safe code). This reporter record also covers a process crash or outer task timeout before the stage can log; the free-form task Cause is never forwarded. |
+| `review_completion` | ERROR when uncommitted, failed, or with incomplete capture, otherwise INFO | `run_id`, `provider`, `reviewer_id`, `attempt_id`, `committed`, `classification`, `phase`, `diagnostic`, `exit_code`, `signal`, `evidence_status`, `evidence_gap`, `reason`, `invocation`, `secondary_failures`; snapshot failures add `snapshot_cause` and allowlisted `service` details |
+| `extraction_completion` / `extraction_skipped` | ERROR on a failed extraction, otherwise INFO | `run_id`, `provider`, `reviewer_id`, `attempt_id`, `normalization_attempt_id`, `status`, `classification`, `phase`, `diagnostic`; completion also states whether its manifest was committed |
 | `service_failure` | ERROR (WARN for a 404, or when a retrying caller marked the failure as expected with `artifacts.WithExpectedFailure`; then `expected_failure=true`. The S3 store's own in-process retries (`s3_upload`, `s3_download`, `s3_read_exact`) mark every attempt but the last this way, for a transient failure while the context is live) | `service`, `operation`, `key`, `error_code`, `http_status`, `service_request_id`, `transport`, `cause_types`, plus the caller's context correlation IDs |
 | `stage_deadline_ended_work` | ERROR | `stage`, `deadline` (`stage_deadline` or `task_canceled`), `run_id`, `phase` |
 | `normalization_completion` | ERROR unless the committed aggregate succeeded or was skipped | `run_id`, `normalization_attempt_id`, `committed`, `outcome`, `classification`, `phase`, `diagnostic`, `provider_count`, `warning_count` |

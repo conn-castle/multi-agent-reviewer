@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/release"
 )
 
 const codexApprovalURL = "https://auth.openai.com/codex/device"
@@ -190,7 +191,11 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 		}
 		v.State, v.Message = "Connected", "Your account is connected and credentials are securely saved. You can return to the workspace."
 		if out.Status == sfntypes.ExecutionStatusFailed || out.Status == sfntypes.ExecutionStatusTimedOut || out.Status == sfntypes.ExecutionStatusAborted {
-			v.Message += " Background task cleanup did not finish successfully; your saved connection is intact."
+			if out.Status == sfntypes.ExecutionStatusAborted && aws.ToString(out.Error) == release.Interrupted {
+				v.Message += " An application release interrupted the background login task; your saved connection is intact."
+			} else {
+				v.Message += " Background task cleanup did not finish successfully; your saved connection is intact."
+			}
 		}
 		return v, nil
 	}
@@ -235,6 +240,17 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 			v.Message = fmt.Sprintf("The login expired. Allowing the native task time to stop before another login. Retry becomes available at %s; this page checks automatically.", out.StopDate.Add(17*time.Minute).UTC().Format("15:04 UTC"))
 		} else {
 			v.Message = "AWS has not reported when this execution stopped. Refresh status before retrying; no new login will be started until that is known."
+		}
+		if out.Status == sfntypes.ExecutionStatusAborted && aws.ToString(out.Error) == release.Interrupted {
+			v.State = "Release interrupted connection"
+			switch {
+			case v.Start:
+				v.Message = "An application release interrupted this login. Start a new connection attempt after the release finishes."
+			case out.StopDate != nil:
+				v.Message = fmt.Sprintf("An application release interrupted this login. Allowing the native task time to stop before another login. Retry becomes available at %s; wait until the release also finishes.", out.StopDate.Add(17*time.Minute).UTC().Format("15:04 UTC"))
+			default:
+				v.Message = "An application release interrupted this login. AWS has not confirmed when it stopped; refresh status before retrying after the release finishes."
+			}
 		}
 	default:
 		return v, failAttempt("connection_status_unexpected", name+" connection has an unexpected execution status", a.ID, nil)
@@ -431,6 +447,7 @@ func (c *Connections) respond(ctx context.Context, expected, response string, no
 	next.Connection = &a
 	err = c.Store.Replace(ctx, c.key(), "current", r, next)
 	if errors.Is(err, ErrExists) {
+		slog.InfoContext(ctx, "connection_respond_noop", "provider", c.provider(), "reason", "submit_race_lost", "attempt_id", attempt)
 		return nil
 	}
 	if err != nil {

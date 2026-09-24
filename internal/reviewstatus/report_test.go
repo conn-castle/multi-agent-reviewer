@@ -550,3 +550,51 @@ func TestFixtureLaunchAttemptStageNamesPopulateProviderState(t *testing.T) {
 		t.Fatalf("fixture launch attempt states were ignored: %+v", c)
 	}
 }
+
+func TestReleaseInterruptionUsesOnlyCanonicalAbortMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		status              types.ExecutionStatus
+		marker, cause, want string
+		interrupted         bool
+	}{
+		{"release", types.ExecutionStatusAborted, "ReleaseInterrupted", "untrusted cause must not be shown", "failure", true},
+		{"generic abort", types.ExecutionStatusAborted, "", "ReleaseInterrupted", "cancelled", false},
+		{"similar marker", types.ExecutionStatusAborted, "ReleaseInterruptedOther", "", "cancelled", false},
+		{"non-aborted marker", types.ExecutionStatusFailed, "ReleaseInterrupted", "", "action_required", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.provider(0, "authentication_required") // Release failure takes precedence.
+			h.execution.description.Status = tc.status
+			h.execution.description.Error = aws.String(tc.marker)
+			h.execution.description.Cause = aws.String(tc.cause)
+			c := h.report(t)
+			if c.Status != "completed" || c.Conclusion != tc.want {
+				t.Fatalf("unexpected Check: %+v", c)
+			}
+			if (c.Output.Title == "Release interrupted review") != tc.interrupted || strings.Contains(c.Output.Summary, "untrusted cause") {
+				t.Fatalf("incorrect release marker projection: %+v", c.Output)
+			}
+			if tc.interrupted && (!strings.Contains(c.Output.Summary, "Release interrupted review") || !strings.Contains(c.Output.Summary, "**claude:**")) {
+				t.Fatal("release reason or incomplete artifact accounting lost")
+			}
+			// Delayed notifications reload canonical state and update the same Check.
+			h.report(t)
+			if len(h.checks) != 1 {
+				t.Fatal("duplicate Check on re-report")
+			}
+		})
+	}
+}
+
+func TestReleaseInterruptedBeforePreparationStillReportsFailure(t *testing.T) {
+	h := newHarness(t)
+	h.execution.description.Status = types.ExecutionStatusAborted
+	h.execution.description.Error = aws.String("ReleaseInterrupted")
+	c := h.report(t)
+	if c.Output.Title != "Release interrupted review" || c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "does not indicate that this commit was reviewed") {
+		t.Fatalf("interruption before snapshot: %+v", c)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"syscall"
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
@@ -131,12 +132,23 @@ func newServiceFailure(service, operation, key string, err error) *storageError 
 	if errors.Is(err, context.DeadlineExceeded) {
 		transport = "timeout"
 	}
-	var dns *net.DNSError
-	var network net.Error
-	if errors.As(err, &dns) {
-		transport = "dns"
-	} else if errors.As(err, &network) && network.Timeout() {
-		transport = "timeout"
+	if transport == "service" {
+		var dns *net.DNSError
+		var network net.Error
+		switch {
+		case errors.As(err, &dns):
+			transport = "dns"
+		case errors.Is(err, syscall.ECONNRESET):
+			transport = "connection_reset"
+		case errors.Is(err, syscall.ECONNREFUSED):
+			transport = "connection_refused"
+		case errors.Is(err, syscall.EPIPE):
+			transport = "broken_pipe"
+		case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+			transport = "network_unreachable"
+		case errors.As(err, &network) && network.Timeout():
+			transport = "timeout"
+		}
 	}
 	var causes []string
 	for cause := err; cause != nil && len(causes) < 8; cause = errors.Unwrap(cause) {

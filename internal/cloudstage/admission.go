@@ -45,6 +45,18 @@ type AdmissionResult struct {
 	Handoff  manifests.FixedObjectIdentity `json:"handoff"`
 }
 
+// AdmissionFailure gives the Lambda a stable operation-specific error name
+// while retaining the original cause for local classification and diagnostics.
+// Error never copies an unauthored dependency message into execution history.
+type AdmissionFailure struct {
+	Reason string
+	Cause  error
+}
+
+func (e *AdmissionFailure) Error() string    { return reviewer.FailureMessage(e.Cause) }
+func (e *AdmissionFailure) Unwrap() error    { return e.Cause }
+func (e *AdmissionFailure) AuthoredFailure() {}
+
 func admissionInputHash(req PrepareRequest) string {
 	req.Admission = nil
 	raw, _ := json.Marshal(req)
@@ -55,7 +67,8 @@ func admissionInputHash(req PrepareRequest) string {
 // Admit runs in Lambda for both webhook and manual live workflow starts.
 func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
 	started := time.Now()
-	ctx = telemetry.Local(ctx, "admission", stageRunID(raw))
+	validatedRunID := stageRunID(raw)
+	ctx = telemetry.Local(ctx, "admission", validatedRunID)
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadlineCause(ctx, deadline.Add(-admissionDeadlineReserve), errStageDeadline)
@@ -71,7 +84,11 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	var identity prepare.PullIdentity
 	var a reviewprogress.Admission
 	req, err := DecodeExecutionInput(raw)
-	slog.InfoContext(ctx, "admission_received", "run_id", req.RunID)
+	if err != nil {
+		// DecodeExecutionInput may return partially decoded, unvalidated JSON.
+		req = PrepareRequest{RunID: validatedRunID}
+	}
+	slog.InfoContext(ctx, "admission_received", "run_id", validatedRunID)
 	defer func() {
 		// Work ended by admission's own deadline is named, not reported as an
 		// opaque context error; the record's operation names the stalled step.
@@ -96,7 +113,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			attrs = append(attrs, "handoff_sha256", result.Handoff.SHA256, "handoff_bytes", result.Handoff.SizeBytes)
 		}
 		if retErr != nil {
-			attrs = append(attrs, "detail", reviewer.FailureMessage(retErr), "error_type", fmt.Sprintf("%T", retErr), "error_types", errorTypes(retErr),
+			attrs = append(attrs, "reason", operation+"_failed", "detail", reviewer.FailureMessage(retErr), "error_type", fmt.Sprintf("%T", retErr), "error_types", errorTypes(retErr),
 				"deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
 			if stageDeadline {
 				attrs = append(attrs, "deadline", "stage_deadline")
@@ -110,6 +127,9 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			}
 		}
 		slog.Log(ctx, level, "admission_decision", attrs...)
+		if retErr != nil {
+			retErr = &AdmissionFailure{Reason: operation + "_failed", Cause: retErr}
+		}
 	}()
 	if err != nil {
 		return result, err

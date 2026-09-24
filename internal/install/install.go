@@ -16,8 +16,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -137,7 +139,8 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		return err
 	}
 	fmt.Fprintf(out, "Release %s → AWS account %s, region %s\n", b.Version, opts.Account, opts.Region)
-	cfn := cloudformation.NewFromConfig(cfg)
+	cfnClient := cloudformation.NewFromConfig(cfg)
+	cfn := &releaseCloud{updateAPI: cfnClient, resources: cfnClient, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), reporter: lambda.NewFromConfig(cfg)}
 	var assetsStack *cfntypes.Stack
 	// Inspect both names before creating anything. Never adopt existing resources
 	// just because they happen to have the expected names.
@@ -203,7 +206,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if existing == nil {
 		fmt.Fprintln(out, "This creates private S3/ECR storage, a VPC, EFS, Aurora, DynamoDB authentication storage, Fargate task definitions, workflows, and Lambda functions. AWS usage/storage charges apply. No GitHub or provider accounts are connected.")
 	} else {
-		fmt.Fprintln(out, "This updates the existing MAR installation using inspected CloudFormation change sets. Existing GitHub configuration and stored credentials are preserved. Resource removal and persistent-resource replacement are refused. AWS usage/storage charges apply.")
+		fmt.Fprintln(out, "This updates the existing MAR installation using inspected CloudFormation change sets. Existing GitHub configuration and stored credentials are preserved. Resource removal and persistent-resource replacement are refused. Application updates stop ongoing reviews, fixtures, and login tasks. Keep new webhook, CLI, and connection starts paused until installation finishes. AWS usage/storage charges apply.")
 	}
 	if !opts.Yes {
 		fmt.Fprintf(out, "Type %s to install into this account: ", opts.Account)

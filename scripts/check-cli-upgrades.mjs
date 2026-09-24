@@ -22,10 +22,15 @@ function gateError(message, fields) {
 }
 
 function failureFields(error) {
+  if (!error?.reason) {
+    return {
+      reason: 'unexpected_error', detail: 'Unexpected freshness-gate failure',
+      error_type: error instanceof TypeError ? 'TypeError' : error instanceof SyntaxError ? 'SyntaxError' : error instanceof Error ? 'Error' : 'non_error',
+    };
+  }
   return {
-    reason: error.reason ?? 'unexpected_error', detail: error.message,
+    reason: error.reason, detail: error.message,
     http_status: error.http_status, host: error.host, code: error.code,
-    error_type: error.reason ? undefined : error.name,
   };
 }
 

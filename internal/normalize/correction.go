@@ -2,7 +2,6 @@ package normalize
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -118,6 +117,6 @@ func readTurnHistory(path string) ([]TurnRecord, error) {
 	return turns, nil
 }
 
-func correctionExhausted(session string, err error) error {
-	return classified(reviewer.InvalidOutput, "correction", fmt.Sprintf("same-session correction exhausted for session %s: %s", session, reviewer.FailureMessage(err)))
+func correctionExhausted(_ string, _ error) error {
+	return &reviewer.Error{Provider: "normalizer", Classification: reviewer.InvalidOutput, Phase: "correction", Reason: "correction_exhausted", Message: "same-session correction exhausted; inspect correlated dispatch evidence"}
 }

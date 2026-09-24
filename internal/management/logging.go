@@ -203,6 +203,36 @@ func readinessFailed(ctx context.Context, status int, fallback string, err error
 	slog.Log(ctx, level, msg, attrs...)
 }
 
+// A transient provider-status read degrades a 200 workspace response; it is
+// expected to recover on reload. Permission and configuration failures still
+// need operator attention and retain ERROR severity.
+func providerReadinessFailed(ctx context.Context, provider string, err error) {
+	if transientProviderStatus(err) {
+		attrs := []any{"provider", provider, "action", "readiness", "response_status", 200, "readiness_reason", "provider_status_unavailable"}
+		slog.WarnContext(ctx, "management_readiness_not_ready", append(attrs, failureAttrs("readiness_provider_status", err)...)...)
+		return
+	}
+	operationFailed(ctx, 200, "readiness_provider_status", err, "provider", provider, "action", "readiness")
+}
+
+func transientProviderStatus(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		switch api.ErrorCode() {
+		case "Throttling", "ThrottlingException", "TooManyRequestsException", "RequestTimeout", "ServiceUnavailable", "ServiceUnavailableException", "InternalServerError", "InternalServerErrorException":
+			return true
+		}
+	}
+	var status interface{ HTTPStatusCode() int }
+	if errors.As(err, &status) {
+		return status.HTTPStatusCode() == 429 || status.HTTPStatusCode() >= 500
+	}
+	return false
+}
+
 // rejected logs a client or security outcome. Callers pass only MAR-derived
 // identifiers, never submitted values.
 func rejected(ctx context.Context, status int, reason string, attrs ...any) {

@@ -546,6 +546,24 @@ func TestClaudeRejectsSessionLimitBodyInsideSuccessEnvelope(t *testing.T) {
 	}
 }
 
+func TestNativeUsageDiagnosticsRequireProviderStderr(t *testing.T) {
+	for _, test := range []struct {
+		provider, diagnostic string
+	}{
+		{Codex, "ERROR: You've hit your usage limit. Try again later."},
+		{Grok, "You’ve reached your free Grok Build usage limit for now."},
+	} {
+		err := classifyNativeFailure(test.provider, "review", ProcessResult{ExitCode: 1, Stderr: []byte(test.diagnostic)}, nil)
+		var classified *Error
+		if !errors.As(err, &classified) || classified.Classification != UsageLimit || classified.Reason != "native_usage_limit" {
+			t.Fatalf("%s failure=%v", test.provider, err)
+		}
+		if got, _, ok := classifyProcessFailure(test.provider, ProcessResult{ExitCode: 1, Stdout: []byte(test.diagnostic)}); ok || got != "" {
+			t.Fatalf("%s review text was treated as a terminal diagnostic", test.provider)
+		}
+	}
+}
+
 func TestAdaptersRecordNativeExitCodeWithoutReturningNativeText(t *testing.T) {
 	bin := buildFakeCLI(t)
 	for _, provider := range IDs {
@@ -701,13 +719,37 @@ func envValue(spec ProcessSpec, name string) string {
 }
 
 type captureRunner struct {
-	spec   ProcessSpec
-	stdout []byte
+	spec     ProcessSpec
+	stdout   []byte
+	exitCode int
 }
 
 func (r *captureRunner) Run(_ context.Context, spec ProcessSpec) (ProcessResult, error) {
 	r.spec = spec
-	return ProcessResult{Stdout: r.stdout}, nil
+	return ProcessResult{Stdout: r.stdout, ExitCode: r.exitCode}, nil
+}
+
+func TestGrokStructuredQuotaErrorIsUsageLimit(t *testing.T) {
+	const code = "subscription:free-usage-exhausted"
+	for _, exitCode := range []int{0, 1} {
+		req, root := testRequest(t)
+		stream := `{"type":"error","error":{"code":"` + code + `"},"stopReason":"error"}`
+		adapter := testAdapter(t, Grok, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: &captureRunner{stdout: []byte(stream), exitCode: exitCode}})
+		err := adapter.Review(context.Background(), req)
+		var classified *Error
+		if !errors.As(err, &classified) || classified.Classification != UsageLimit || classified.Reason != "native_usage_limit" {
+			t.Fatalf("exit=%d failure=%v", exitCode, err)
+		}
+		if exitCode != 0 && (classified.ExitCode == nil || *classified.ExitCode != exitCode) {
+			t.Fatalf("exit=%d lost native exit code: %+v", exitCode, classified)
+		}
+		if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+			t.Fatal("quota error was published as review output")
+		}
+	}
+	if grokUsageCode([]byte(`{"type":"text","data":"subscription:free-usage-exhausted"}`)) {
+		t.Fatal("review prose was classified as a quota failure")
+	}
 }
 
 func TestMissingAuthSourceIsAuthenticationRequired(t *testing.T) {

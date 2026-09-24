@@ -79,13 +79,13 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	loaded, err := stage.ConsumeRun(ctx, store, req.Bucket, inputDir, req.RunID)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, stage.ClassificationArtifactTransfer, "s3-download", "verified S3 input could not be consumed"), nil)
+		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: stage.ClassificationArtifactTransfer, Phase: "s3-download", Reason: "snapshot_consumption_failed", Message: "verified S3 input could not be consumed", Cause: err}, nil)
 	}
 	phase = telemetry.Start(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "settings", err.Error()), nil)
+		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: reviewer.LaunchFailed, Phase: "settings", Reason: "settings_resolution_failed", Message: "verified run settings could not be resolved", Cause: err}, nil)
 	}
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selection.Model, selection.Reasoning, loaded.SHA256, loaded.Size, started)
 	manifest.ReviewIntensity = selection.ReviewIntensity
@@ -214,6 +214,12 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 		}
 		if primary.Invocation > 0 {
 			attrs = append(attrs, "invocation", primary.Invocation)
+		}
+		if primary.Reason == "snapshot_consumption_failed" {
+			attrs = append(attrs, "snapshot_cause", reviewer.FailureMessage(primary.Cause))
+			if service, ok := artifacts.ServiceDetails(primary.Cause); ok {
+				attrs = append(attrs, slog.Any("service", service))
+			}
 		}
 	}
 	// A failure joined behind the primary one (for example a replaced shared

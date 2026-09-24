@@ -45,7 +45,31 @@ type AuthOptions struct {
 	Progress func(attemptID, taskARN string)
 }
 
-func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, outputs Outputs) error {
+// AuthFailureReason is the stable step that failed during a hosted login.
+func AuthFailureReason(err error) string {
+	var typed *authFailure
+	if errors.As(err, &typed) {
+		return typed.reason
+	}
+	return "authentication_failed"
+}
+
+type authFailure struct {
+	reason string
+	cause  error
+}
+
+func (e *authFailure) Error() string    { return reviewer.FailureMessage(e.cause) }
+func (e *authFailure) Unwrap() error    { return e.cause }
+func (e *authFailure) AuthoredFailure() {}
+
+func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, outputs Outputs) (resultErr error) {
+	reason := "provider_invalid"
+	defer func() {
+		if resultErr != nil {
+			resultErr = &authFailure{reason: reason, cause: resultErr}
+		}
+	}()
 	authCtx, cancel := context.WithTimeout(ctx, hostedAuthTimeout)
 	defer cancel()
 	ctx = authCtx
@@ -56,21 +80,26 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 	}
 	provider := providers[0]
 	if provider == reviewer.Claude {
+		reason = "setup_token_store_failed"
 		return writeClaudeToken(ctx, clients.SSM, outputs.ClaudeSetupTokenParameter, opts.SetupToken)
 	}
+	reason = "task_unconfigured"
 	task, ok := outputs.Auth[provider]
 	if !ok || task.TaskDefinition == "" {
 		return failure.New("hosted auth task is not configured for " + provider + "; update this installation")
 	}
+	reason = "active_auth_check_failed"
 	if err := rejectActiveAuth(ctx, clients.ECS, outputs); err != nil {
 		return err
 	}
+	reason = "attempt_creation_failed"
 	attemptID, err := artifacts.NewID()
 	if err != nil {
 		return err
 	}
 	// Service failure records from here on carry the attempt's correlation.
 	ctx = logctx.With(ctx, "provider", provider, "attempt_id", attemptID)
+	reason = "handoff_creation_failed"
 	handoffID, err := NewHandoffID()
 	if err != nil {
 		return err
@@ -90,10 +119,12 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 	if provider == reviewer.Antigravity {
 		req.ResponseParameter = response
 	}
+	reason = "request_encoding_failed"
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return failure.Wrap("auth request could not be encoded", err)
 	}
+	reason = "task_start_failed"
 	run, err := clients.ECS.RunTask(ctx, &ecs.RunTaskInput{
 		Cluster:        aws.String(outputs.ClusterName),
 		TaskDefinition: aws.String(task.TaskDefinition),
@@ -126,6 +157,7 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 	if opts.Progress != nil {
 		opts.Progress(attemptID, taskARN)
 	}
+	reason = "handoff_setup_failed"
 	handoff, err := authhandoff.New(clients.SSM, authhandoff.Binding{
 		Provider:            provider,
 		AttemptID:           attemptID,
@@ -136,14 +168,17 @@ func Authenticate(ctx context.Context, opts AuthOptions, clients Clients, output
 	if err != nil {
 		return abortAuthTask(ctx, nil, clients.ECS, outputs.ClusterName, taskARN, err)
 	}
+	reason = "task_observation_failed"
 	observeErr := observeAuth(ctx, handoff, opts, taskARN, clients, outputs.ClusterName)
 	if observeErr != nil {
 		return abortAuthTask(ctx, handoff, clients.ECS, outputs.ClusterName, taskARN, observeErr)
 	}
+	reason = "task_wait_failed"
 	waitErr := waitTaskStop(ctx, clients.ECS, outputs.ClusterName, taskARN)
 	if waitErr != nil {
 		return abortAuthTask(ctx, handoff, clients.ECS, outputs.ClusterName, taskARN, waitErr)
 	}
+	reason = "handoff_cleanup_failed"
 	return cleanupHandoff(ctx, handoff)
 }
 

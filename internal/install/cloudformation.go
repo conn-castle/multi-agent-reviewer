@@ -141,6 +141,15 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 			return nil, withStack(err, aws.ToString(stack.StackId), aws.ToString(stack.ChangeSetId))
 		}
 		if (stack.StackStatus == types.StackStatusCreateComplete || stack.StackStatus == types.StackStatusUpdateComplete || stack.StackStatus == types.StackStatusUpdateRollbackComplete) && releaseID(stack) == bundleID {
+			if initial != nil && aws.ToString(stack.StackName) == "MultiAgentReviewer" {
+				lifecycle, ok := api.(releaseLifecycle)
+				if !ok {
+					return nil, withStack(fail("release_reporting_unavailable", "application release requires interruption reporting support", nil), identity, "")
+				}
+				if err := lifecycle.reportInterruptions(ctx, stack, out); err != nil {
+					return nil, withStack(err, identity, aws.ToString(stack.ChangeSetId))
+				}
+			}
 			result := map[string]string{}
 			for _, v := range stack.Outputs {
 				result[aws.ToString(v.OutputKey)] = aws.ToString(v.OutputValue)

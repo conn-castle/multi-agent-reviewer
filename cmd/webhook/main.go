@@ -25,6 +25,7 @@ import (
 
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	slog.SetLogLoggerLevel(slog.LevelError)
 	handler, err := configure(context.Background(), os.Getenv, func(ctx context.Context) (aws.Config, error) {
 		return config.LoadDefaultConfig(ctx)
 	})

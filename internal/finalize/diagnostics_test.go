@@ -243,6 +243,18 @@ func finalizationSummary(t *testing.T, run func(ctx context.Context)) map[string
 	return summary
 }
 
+func TestFinalizationSummaryCarriesAttemptAndDeadline(t *testing.T) {
+	fx := newFixture(t)
+	summary := finalizationSummary(t, func(ctx context.Context) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _ = Run(ctx, fx.request(true), Deps{})
+	})
+	if summary["normalization_attempt_id"] != fx.norm.NormalizationAttemptID || summary["deadline"] != "task_canceled" || summary["failed"] != true {
+		t.Fatalf("finalization summary = %v", summary)
+	}
+}
+
 func TestPublicationLookupFailureIsADatabaseFailure(t *testing.T) {
 	fx := newFixture(t)
 	cause := &pgconn.PgError{Code: "57014", Message: "PRIVATE_SERVER_TEXT"}

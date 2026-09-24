@@ -1,6 +1,7 @@
 package cloudstage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,8 +122,9 @@ type Outcome struct {
 
 // withFailureDetail retains only the adapter's secret-safe diagnosis, never
 // native streams or arbitrary underlying error strings. A MAR-authored failure
-// (internal/failure) keeps its fixed message; any other error is reported as
-// "stage failed" and identified in stage_failure by its error types. A phase
+// (internal/failure) keeps its fixed message; deadline and cancellation have
+// fixed messages; other errors are reported as "stage failed" and identified
+// in stage_failure by their error types. A phase
 // the stage already recorded is kept unless a classified error names its own.
 func withFailureDetail(out Outcome, err error) Outcome {
 	if err == nil {
@@ -147,12 +149,26 @@ func withFailureDetail(out Outcome, err error) Outcome {
 	}
 	var githubFailure *githubcli.RequestError
 	if errors.As(err, &githubFailure) {
-		out.Message = githubFailure.Error()
+		// A MAR-authored wrapper can say what preparation was trying to do;
+		// its text already contains the screened GitHub diagnosis.
+		if authored := failure.Message(err); authored != "" {
+			out.Message = reviewer.FailureMessage(err)
+		} else {
+			out.Message = githubFailure.Error()
+		}
 		return out
 	}
 	var authored reviewer.AuthoredFailure
 	if errors.As(err, &authored) {
 		out.Message = reviewer.FailureMessage(err)
+		return out
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		out.Message = "stage deadline exceeded"
+		return out
+	}
+	if errors.Is(err, context.Canceled) {
+		out.Message = "task cancelled"
 		return out
 	}
 	out.Message = "stage failed"

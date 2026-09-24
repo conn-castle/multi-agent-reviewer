@@ -23,7 +23,9 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: infrastructure/package-lock.json
+          cache-dependency-path: |
+            infrastructure/package-lock.json
+            browser-tests/package-lock.json
       - name: Require current bundled CLIs or merged PR human exception
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,6 +48,8 @@ jobs:
           # Qualification packages a real release, which synthesizes with the
           # infrastructure dependencies.
           npm ci --prefix infrastructure
+          npm ci --prefix browser-tests
+          browser-tests/node_modules/.bin/playwright install --with-deps chromium
           # Same local qualification as the required PR job, so a direct tag
           # cannot publish without service-integration, race and vet evidence.
           node scripts/qualify.mjs local

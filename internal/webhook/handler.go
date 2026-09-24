@@ -236,6 +236,7 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 		fields = append(fields, "action", event.Action)
 	}
 	if event.Installation.ID != h.InstallationID || h.InstallationID <= 0 {
+		fields = append(fields, "code", "installation_not_configured")
 		return reply(403, "installation not configured")
 	}
 	switch event.Action {
@@ -266,6 +267,7 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	}
 	delivery := headers["x-github-delivery"]
 	if delivery == "" || len(delivery) > 128 {
+		fields = append(fields, "code", "delivery_identity_invalid")
 		return reply(400, "delivery identity required")
 	}
 	if strings.TrimSpace(h.Machine) == "" {
@@ -365,7 +367,12 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	input, err := hosted.NewExecutionInput(hosted.StartOptions{Automatic: true, Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket, Settings: settings})
 	if err != nil {
 		cause = err
-		fields = append(fields, "operation", "create_execution_input")
+		code := "execution_input_creation_failed"
+		var selection *reviewsettings.SelectionError
+		if errors.As(err, &selection) {
+			code = "settings_invalid"
+		}
+		fields = append(fields, "operation", "create_execution_input", "code", code)
 		return reply(500, "review input could not be created")
 	}
 	input.RunID = runID

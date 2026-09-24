@@ -448,3 +448,10 @@ func TestUpdateFailuresCarryReasonAndCorrelation(t *testing.T) {
 		})
 	}
 }
+
+// Existing change-set tests isolate CloudFormation planning. Interruption's AWS
+// boundaries and lifecycle ordering are exercised in interruption_test.go.
+func (f *updateCloud) interruptWork(context.Context, *types.Stack, string, io.Writer) error {
+	return nil
+}
+func (f *updateCloud) reportInterruptions(context.Context, *types.Stack, io.Writer) error { return nil }

@@ -597,7 +597,7 @@ func runCloudStage(args []string) int {
 		return 2
 	}
 	if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
-		slog.Error("stage_outcome_write_failed", "stage", args[0], "status", out.Status)
+		slog.Error("stage_outcome_write_failed", append([]any{"stage", args[0], "status", out.Status, "reason", "stdout_write_failed"}, cloudstage.StageLogAttrs(raw)...)...)
 		return 1
 	}
 	if err != nil {
@@ -809,7 +809,7 @@ func runHostedAuth(args []string) int {
 		if attemptID != "" {
 			attrs = append(attrs, "attempt_id", attemptID, "task_arn", taskARN)
 		}
-		return hostedFailed(ctx, command, "authentication_failed", err, attrs...)
+		return hostedFailed(ctx, command, hosted.AuthFailureReason(err), err, attrs...)
 	}
 	return 0
 }

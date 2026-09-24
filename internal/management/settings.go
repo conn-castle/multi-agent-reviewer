@@ -212,6 +212,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	// one rejection record before rendering; 503s log their own failure.
 	var rejection string
 	var rejectionErr error
+	var rejectionField string
 	rejectionRepository := any(v.Repository.ID)
 	if r.Method == "POST" {
 		revision, parseErr := strconv.ParseInt(r.PostForm.Get("revision"), 10, 64)
@@ -273,6 +274,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				limit, parseErr := strconv.Atoi(v.Followups)
 				if parseErr != nil || limit < 0 {
 					v.Error = "Automatic follow-ups must be a non-negative whole number."
+					rejectionField = "automatic_followups"
 				} else if v.Repository.ID > 0 {
 					updated.AutomaticFollowups = &limit
 				} else {
@@ -319,6 +321,9 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					var fieldError *reviewsettings.SelectionError
 					if errors.As(validationErr, &fieldError) {
 						row.InvalidField = fieldError.Field
+						if rejectionField == "" {
+							rejectionField = fieldError.Field
+						}
 					}
 					v.HasFieldErrors = true
 					v.Error = "Settings were not saved. Check the highlighted rows below."
@@ -343,6 +348,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			if listForm && !v.ReviewersInherited {
 				if err := reviewsettings.ValidateInstances(instances); err != nil {
 					v.Error = err.Error()
+					rejectionField = "reviewer_list"
 				}
 				if v.Repository.ID > 0 {
 					updated.Instances = instances
@@ -350,6 +356,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				} else {
 					if err := doc.SetReviewerInstances(instances); err != nil {
 						v.Error = err.Error()
+						rejectionField = "reviewer_list"
 					}
 				}
 			}
@@ -396,6 +403,12 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			attrs := []any{"repository_id", rejectionRepository}
 			if rejection == "too_many_reviewers" {
 				attrs = append(attrs, "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
+			}
+			if rejection == "settings_invalid" {
+				if rejectionField == "" {
+					rejectionField = "document"
+				}
+				attrs = append(attrs, "field", rejectionField)
 			}
 			rejectedFailure(ctx, status, rejection, rejectionErr, attrs...)
 		}

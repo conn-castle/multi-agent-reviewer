@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
 func github(ctx context.Context, inv *invocation, args []string, _ io.Reader, out io.Writer) error {
@@ -38,6 +39,7 @@ func github(ctx context.Context, inv *invocation, args []string, _ io.Reader, ou
 		return usage("account, region, and exactly one of --personal or --organization are required")
 	}
 	inv.account, inv.region = awsOpts.Account, awsOpts.Region
+	ctx = logctx.With(ctx, "command", inv.command, "account", safeToken(awsOpts.Account), "region", safeToken(awsOpts.Region))
 	owner, ownerType := personal, "User"
 	if organization != "" {
 		owner, ownerType = organization, "Organization"

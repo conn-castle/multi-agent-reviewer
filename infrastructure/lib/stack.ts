@@ -792,6 +792,7 @@ export class ReviewerStack extends cdk.Stack {
       finalizerSg,
       fixture: true,
       bucket,
+      joinReporting: reporting,
       extractionStatus: reporting,
       reconciliation,
       fixtureLaunchFailedTask,
@@ -800,7 +801,7 @@ export class ReviewerStack extends cdk.Stack {
     });
     // Separate policy avoids a CloudFormation dependency cycle between the
     // function and the workflows that invoke it. Fixture executions report
-    // extraction status only.
+    // extraction status and the join verdict, without GitHub updates.
     new iam.Policy(this, "ReviewStatusExecutionRead", {
       roles: [reporting.role!],
       statements: [
@@ -1679,6 +1680,7 @@ function grantReadOnly(
 interface MachineOpts {
   admission?: lambda.IFunction;
   reporting?: lambda.IFunction;
+  joinReporting?: lambda.IFunction;
   // Trusted artifact reader that derives each branch's extraction status and
   // records caught extraction task failures. Never the native reconciler.
   extractionStatus: lambda.IFunction;
@@ -1745,6 +1747,7 @@ function stateMachine(
 
   const definition = reviewDefinition(scope, id, opts);
   if (opts.reporting) opts.reporting.grantInvoke(role);
+  if (opts.joinReporting) opts.joinReporting.grantInvoke(role);
   if (opts.admission) opts.admission.grantInvoke(role);
   opts.extractionStatus.grantInvoke(role);
   opts.reconciliation.grantInvoke(role);
@@ -1783,6 +1786,9 @@ function reviewDefinition(
   });
   map.itemProcessor(branch(scope, id, opts));
   const preserve: sfn.CatchProps = { outputs: "{% $states.input %}" };
+  const caughtStage = (stage: "admission" | "prepare"): sfn.CatchProps => ({
+    outputs: `{% $merge([$states.input, {"workflow_failure": {"stage": "${stage}", "error": $states.errorOutput.Error}}]) %}`,
+  });
   const normalize = ecsTask(
     scope,
     `${id}Normalize`,
@@ -1856,22 +1862,24 @@ function reviewDefinition(
     reportThen(
       scope,
       `${id}ReportJoined`,
-      opts.reporting,
+      opts.joinReporting ?? opts.reporting,
       normalize,
       false,
       false,
       "passed",
+      opts.fixture,
     ),
   );
   reconciliationGate.otherwise(
     reportThen(
       scope,
       `${id}ReportUnreconciled`,
-      opts.reporting,
+      opts.joinReporting ?? opts.reporting,
       unreconciled,
       true,
       false,
       "blocked",
+      opts.fixture,
     ),
   );
   map.next(reconciliationGate);
@@ -1950,8 +1958,8 @@ function reviewDefinition(
     preparationFailed,
     true,
   );
-  prepare.addCatch(reportPreparationFailure, preserve);
-  admit.addCatch(reportPreparationFailure, preserve);
+  prepare.addCatch(reportPreparationFailure, caughtStage("prepare"));
+  admit.addCatch(reportPreparationFailure, caughtStage("admission"));
   prepare.next(reportThen(scope, `${id}ReportPrepared`, opts.reporting, map));
   return admit.next(admissionDecision);
 }
@@ -2339,6 +2347,7 @@ function reportThen(
   failed = false,
   retainResult = false,
   joinDecision?: "passed" | "blocked",
+  fixtureJoin = false,
 ): sfn.IChainable {
   if (!fn) return next;
   const report = new sfn.CustomState(scope, id, {
@@ -2351,6 +2360,9 @@ function reportThen(
         Payload: {
           execution_arn: "{% $states.context.Execution.Id %}",
           failed,
+          workflow_failure:
+            "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
+          ...(fixtureJoin ? { fixture_join: true } : {}),
           ...(joinDecision
             ? {
                 join: {

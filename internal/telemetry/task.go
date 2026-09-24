@@ -39,17 +39,56 @@ type taskTiming struct {
 }
 
 func (t *Trace) captureTask(ctx context.Context) error {
+	endpoint, err := taskMetadataEndpoint()
+	if err != nil || endpoint == "" {
+		return err
+	}
+	client := taskMetadataClient()
+	defer client.CloseIdleConnections()
+	return t.captureTaskTiming(ctx, client, endpoint)
+}
+
+// TaskARN reads the Fargate task identity from the same allowlisted metadata
+// projection used by durable task timing. Local runs have no task identity.
+func TaskARN(ctx context.Context) (string, error) {
+	endpoint, err := taskMetadataEndpoint()
+	if err != nil || endpoint == "" {
+		return "", err
+	}
+	client := taskMetadataClient()
+	defer client.CloseIdleConnections()
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return readTaskARN(readCtx, client, endpoint)
+}
+
+func readTaskARN(ctx context.Context, client *http.Client, endpoint string) (string, error) {
+	body, err := readTaskTiming(ctx, client, endpoint)
+	if err != nil {
+		return "", err
+	}
+	var timing taskTiming
+	if err := json.Unmarshal(body, &timing); err != nil {
+		return "", failure.Wrap("task timing metadata identity could not be decoded", err)
+	}
+	return timing.TaskARN, nil
+}
+
+func taskMetadataEndpoint() (string, error) {
 	endpoint := os.Getenv("ECS_CONTAINER_METADATA_URI_V4")
 	if endpoint == "" {
-		return nil
+		return "", nil
 	} // Local and Lambda execution have no ECS metadata.
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "http" || u.Host != "169.254.170.2" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return failure.New("task timing metadata endpoint is invalid")
+		return "", failure.New("task timing metadata endpoint is invalid")
 	}
+	return strings.TrimSuffix(endpoint, "/") + "/task", nil
+}
+
+func taskMetadataClient() *http.Client {
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
-	defer client.CloseIdleConnections()
-	return t.captureTaskTiming(ctx, client, strings.TrimSuffix(endpoint, "/")+"/task")
+	return client
 }
 
 func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endpoint string) error {

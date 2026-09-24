@@ -560,5 +560,8 @@ test('the CLI names the failure code when a run directory cannot be inspected',(
   const script=join(import.meta.dirname,'review-diagnostics.mjs');
   const result=spawnSync(process.execPath,[script,join(import.meta.dirname,'..','.agent-layer/tmp/diagnostics-test-missing-run')],{encoding:'utf8'});
   assert.equal(result.status,2);
-  assert.match(result.stderr,/Could not inspect run directory; verify path and read access \(ENOENT\)\./);
+  const record=JSON.parse(result.stderr.trim());
+  assert.equal(record.msg,'review_diagnostics_failed');
+  assert.equal(record.reason,'inspection_failed');
+  assert.equal(record.error_code,'ENOENT');
 });

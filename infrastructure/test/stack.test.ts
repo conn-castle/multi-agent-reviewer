@@ -898,11 +898,19 @@ test("admission skips finish before Fargate and accepted work carries a verified
     {
       ErrorEquals: ["States.ALL"],
       Next: expect.stringMatching(/ReportPreparationFailure$/),
-      Output: "{% $states.input %}",
+      Output: expect.stringContaining('"stage": "admission"'),
     },
   ]);
   const report = states[admission.Catch[0].Next];
   expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
+  expect(admission.Catch[0].Output).toContain("$states.errorOutput.Error");
+  expect(report.Arguments.Payload.workflow_failure).toBe(
+    "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
+  );
+  const prepare = states[decision.Choices[0].Next];
+  expect(prepare.Catch[0].Output).toContain('"stage": "prepare"');
+  expect(prepare.Catch[0].Output).toContain("$states.errorOutput.Error");
+  expect(prepare.Catch[0].Next).toBe(admission.Catch[0].Next);
   expect(states[report.Next]).toMatchObject({
     Type: "Fail",
     Error: "prepare_failed",
@@ -935,6 +943,35 @@ test("admission skips finish before Fargate and accepted work carries a verified
   expect(objectPatterns(statements, "s3:GetObject")).toEqual(
     [...writes, "runs/*/execution-input.json", "deployments/*.json"].sort(),
   );
+});
+
+test("reporting payloads evaluate with and without a caught workflow failure", async () => {
+  for (const definition of machineDefinitions(synth()).filter((text) =>
+    text.includes("ReportPreparationFailure"),
+  )) {
+    const states = parseDefinition(definition).States as Record<string, any>;
+    const reports = Object.entries(states)
+      .filter(
+        ([name, state]) =>
+          name.includes("Report") && state.Arguments?.Payload?.workflow_failure,
+      )
+      .map(([, state]) => state);
+    expect(reports.length).toBeGreaterThan(0);
+    for (const report of reports) {
+      const expression = report.Arguments.Payload.workflow_failure;
+      const evaluate = (input: Record<string, unknown>) =>
+        jsonata(expression.slice(2, -2)).evaluate({}, { states: { input } });
+      expect(await evaluate({ run_id: "example" })).toBeNull();
+      expect(
+        await evaluate({
+          workflow_failure: { stage: "prepare", error: "AdmissionFailed" },
+        }),
+      ).toEqual({
+        stage: "prepare",
+        error: "AdmissionFailed",
+      });
+    }
+  }
 });
 
 test("status reporting is isolated, event-driven, and cannot fail a review", async () => {
@@ -1171,8 +1208,9 @@ test("join reports both decisions without changing the handoff or blocking on te
     text.includes("MachinePrepare"),
   )) {
     const states = parseDefinition(definition).States as Record<string, any>;
-    if (!Object.keys(states).some((name) => name.endsWith("Admission")))
-      continue;
+    const fixture = !Object.keys(states).some((name) =>
+      name.endsWith("Admission"),
+    );
     checked++;
     const gate = Object.entries(states).find(([name]) =>
       name.endsWith("ReconciliationGate"),
@@ -1191,6 +1229,9 @@ test("join reports both decisions without changing the handoff or blocking on te
       expect(report.Arguments.Payload.execution_arn).toBe(
         "{% $states.context.Execution.Id %}",
       );
+      expect(report.Arguments.Payload.fixture_join).toBe(
+        fixture ? true : undefined,
+      );
       expect(report.Output).toBe("{% $states.input %}");
       expect(report.Catch[0].Next).toBe(report.Next);
       expect(report.Catch[0].Output).toBe("{% $states.input %}");
@@ -1204,7 +1245,7 @@ test("join reports both decisions without changing the handoff or blocking on te
         );
     }
   }
-  expect(checked).toBe(1);
+  expect(checked).toBe(2);
 });
 
 // Runs the Go bridge that decodes payloads with the real reporting API types.
@@ -2037,7 +2078,7 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
     normalization_attempt_id: "n0000000000000001",
     providers,
   };
-  // Follows Choice states from the join gate to the first non-Choice state.
+  // Follows the join gate through its non-blocking reporting task.
   const afterGate = async (input: unknown) => {
     let name: string = map.Next;
     while (top[name].Type === "Choice") {
@@ -2050,7 +2091,10 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
         }
       name = next;
     }
-    return top[name];
+    const report = top[name];
+    expect(report.Type).toBe("Task");
+    expect(report.Arguments.Payload.fixture_join).toBe(true);
+    return top[report.Next];
   };
   for (const uncommitted of [true, false]) {
     const results = [];
@@ -2527,7 +2571,8 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
     //   plus 30 (10 + 20) for artifact transfer or AWS service failures,
     //   which share one retrier and so one rerun budget.
     // - Three reconciles of four 35 s attempts plus 14 s backoff.
-    // The fixture machine has no admission or progress reports.
+    // The fixture machine has no admission or progress reports, but retains
+    // the join through one reporting task.
     const reportExtraction = 7 * 100 + 90 + (2 * 100 + 30);
     const expected =
       machine === "live"
@@ -2549,6 +2594,7 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
           2700 +
           3 * 154 +
           reportExtraction +
+          (6 * 100 + 62) +
           (2700 + 155);
     expect({ machine, worstPath }).toEqual({ machine, worstPath: expected });
     expect(
@@ -4127,7 +4173,8 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
         for (const caught of catches) {
           if (
             caught.Output?.includes("launch_failure") ||
-            caught.Output?.includes("extraction_failure")
+            caught.Output?.includes("extraction_failure") ||
+            caught.Output?.includes("workflow_failure")
           ) {
             expect(caught.Output).toContain("$states.errorOutput");
           } else {
@@ -4347,4 +4394,31 @@ test("each task definition has a distinct task role", () => {
     roles.add(role);
   }
   expect(roles.size).toBe(Object.keys(tasks).length);
+});
+
+test("release interruption can inventory every workflow and the dedicated cluster", () => {
+  const template = synth();
+  const workflows = template.findResources("AWS::StepFunctions::StateMachine");
+  expect(Object.keys(workflows).sort()).toEqual(
+    [
+      "ReviewMachine",
+      "FixtureMachine",
+      "CodexConnection",
+      "ClaudeConnection",
+      "AntigravityConnection",
+      "GrokConnection",
+    ]
+      .sort()
+      .map((name) => expect.stringMatching(new RegExp(`^${name}[A-F0-9]{8}$`))),
+  );
+  for (const workflow of Object.values(workflows)) {
+    expect(workflow.Properties.StateMachineType).toBe("STANDARD");
+  }
+  const clusters = Object.keys(template.findResources("AWS::ECS::Cluster"));
+  expect(clusters).toEqual([expect.stringMatching(/^Cluster[A-F0-9]{8}$/)]);
+  const reporters = Object.keys(
+    template.findResources("AWS::Lambda::Function"),
+  ).filter((id) => /^ReviewStatus[A-F0-9]{8}$/.test(id));
+  expect(reporters).toHaveLength(1);
+  template.resourceCountIs("AWS::ECS::Service", 0);
 });

@@ -21,6 +21,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            infrastructure/package-lock.json
+            browser-tests/package-lock.json
       - name: Lint workflows
         run: |
           curl --fail --location --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$RUNNER_TEMP/actionlint.tar.gz"
@@ -37,6 +41,10 @@ jobs:
       # infrastructure dependencies.
       - name: Install infrastructure dependencies
         run: npm ci --prefix infrastructure
+      - name: Install management browser test dependencies
+        run: |
+          npm ci --prefix browser-tests
+          browser-tests/node_modules/.bin/playwright install --with-deps chromium
       - name: Local integration and regression tests (no cloud credentials)
         run: node scripts/qualify.mjs local
       - name: Infrastructure contracts

@@ -78,7 +78,7 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 			t.Fatalf("reconcile mode handler is %T", handler)
 		}
 		captureLogs(t)
-		if _, err := reconcile(context.Background(), json.RawMessage(`{`)); err == nil || err.Error() != "launch reconciliation request is not one JSON object" {
+		if _, err := reconcile(context.Background(), json.RawMessage(`{`)); invokeError(t, err).Type != "ReconciliationFailed.invalid_request" {
 			t.Fatalf("reconcile mode did not reach the reconciler: %v", err)
 		}
 	})
@@ -416,6 +416,20 @@ func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 	}
 }
 
+func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
+	logs := captureLogs(t)
+	err := githubcli.HTTPFailure("POST", "repos/acme/widget/check-runs", 503,
+		map[string][]string{"X-Github-Request-Id": {"request-123"}}, []byte(`{"message":"PRIVATE_GITHUB_TEXT"}`), nil)
+	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
+	logUpdateFailure(context.Background(), event, reviewstatus.Result{RunID: "testrun000000001"}, 1, false, "report_failed", "not_transient", err)
+	got := records(t, logs, "review_status_update_failed")
+	if len(got) != 1 || got[0]["classification"] != "github" || got[0]["github_operation"] != "POST" ||
+		got[0]["github_endpoint"] != "repos/acme/widget/check-runs" || got[0]["github_status"] != float64(503) ||
+		got[0]["github_request_id"] != "request-123" || strings.Contains(logs.String(), "PRIVATE_GITHUB_TEXT") {
+		t.Fatalf("GitHub failure record=%v", got)
+	}
+}
+
 // Storage failures on attempts this invocation retries are expected (WARN);
 // the final attempt's stays ERROR. Every record joins the invocation.
 func TestRetriedAttemptServiceFailuresAreExpected(t *testing.T) {
@@ -515,7 +529,8 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 		}
 		admit := handler.(func(context.Context, json.RawMessage) (cloudstage.AdmissionResult, error))
 		_, err = admit(ctx, input)
-		if reviewer.FailureMessage(err) != "admission GitHub App private key could not be read; check SSM permissions" {
+		var response messages.InvokeResponse_Error
+		if !errors.As(err, &response) || response.Type != "AdmissionFailed.mint_github_token_failed" || response.Message != "admission GitHub App private key could not be read; check SSM permissions" {
 			t.Fatalf("admission error = %v", err)
 		}
 		failures := records(t, logs, "service_failure")
@@ -587,12 +602,12 @@ func TestJoinedReportFailureNamesOnePrimaryFailure(t *testing.T) {
 	}
 	report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
 	_, err = report(context.Background(), reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run", Join: &reviewstatus.JoinObservation{Decision: "passed"}})
-	const primary = "reporting artifact runs/testrun000000001/preparation.json exceeds the status read limit"
-	if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.unclassified" || lambdaErr.Message != primary {
+	const primary = "reviewer evidence: invalid_output: reporting artifact runs/testrun000000001/preparation.json exceeds the status read limit"
+	if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.invalid_output" || lambdaErr.Message != primary {
 		t.Fatalf("err = %#v", lambdaErr)
 	}
 	got := records(t, logs, "review_status_update_failed")
-	if len(got) != 1 || got[0]["classification"] != "unclassified" || got[0]["failure"] != primary || got[0]["retry_skipped"] != "not_transient" {
+	if len(got) != 1 || got[0]["classification"] != "invalid_output" || got[0]["failure"] != primary || got[0]["retry_skipped"] != "not_transient" {
 		t.Fatalf("records = %v", got)
 	}
 	if completed := records(t, logs, "review_report_completed"); len(completed) != 1 || completed[0]["failure"] != primary {

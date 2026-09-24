@@ -11,9 +11,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -249,6 +252,31 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 			}
 			if message, ok := ServiceMessage(err); !ok || !strings.Contains(message, "code="+tc.code) {
 				t.Fatalf("returned diagnosis changed: %q", message)
+			}
+		})
+	}
+}
+
+func TestServiceFailureNamesWrappedNetworkTransportWithoutRawText(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		code      syscall.Errno
+		transport string
+	}{
+		{"reset", syscall.ECONNRESET, "connection_reset"},
+		{"refused", syscall.ECONNREFUSED, "connection_refused"},
+		{"unreachable", syscall.ENETUNREACH, "network_unreachable"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			cause := &url.Error{Op: "Put", URL: "https://private.example/secret", Err: &net.OpError{Op: "write", Err: &os.SyscallError{Syscall: "write", Err: test.code}}}
+			err := ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/timing/task.json", cause)
+			record := decodeServiceFailure(t, logs())
+			if record["transport"] != test.transport || record["error_code"] != "unavailable" || record["level"] != "ERROR" {
+				t.Fatalf("network diagnosis=%v", record)
+			}
+			if strings.Contains(logs(), "private.example") || strings.Contains(err.Error(), "private.example") {
+				t.Fatalf("raw endpoint leaked through service failure")
 			}
 		})
 	}

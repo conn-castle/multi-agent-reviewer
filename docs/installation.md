@@ -147,6 +147,56 @@ To update an existing MAR installation, download the desired release and run its
 management configuration, and provider credentials are not reset; GitHub onboarding
 flags are unnecessary for an already configured installation.
 
+Application updates deliberately interrupt ongoing work. Before running the new
+installer, arrange a maintenance window with no new webhook deliveries, CLI
+reviews/hosted-auth tasks, or management connection attempts. Keep it in effect
+until installation and interruption reporting finish. Disable webhook delivery at
+the source if necessary; MAR does not install a permanent admission gate. GitHub
+does not automatically redeliver missed deliveries: redeliver them or trigger a
+new review after the window.
+
+After validating a nonempty safe application change set, the installer inventories
+only the identified application's six workflows, dedicated ECS cluster, and Check
+reporter. It stops running reviews, fixtures, and connection workflows with
+`Error=ReleaseInterrupted`, then stops remaining cluster tasks, including pending
+and already-stopping tasks, with the same stop reason. It waits for positive
+terminal workflow and `STOPPED` task observations and repeats discovery until two
+quiet sweeps, five seconds apart. The stop phase has a 20-minute limit. Incomplete
+inventory, API failures, or unconfirmed stops prevent change-set execution. A
+failure can leave work already cancelled; keep starts paused and rerun the same
+release. Stopping work is irreversible even if the subsequent update rolls back.
+Repeated listings mitigate delayed discovery; they are not an atomic lock or a
+promise to catch starts made during the maintenance window.
+
+Affected review Checks complete with a `failure` conclusion and the title
+**Release interrupted review**. Generic aborts keep their existing cancelled
+behavior, and incomplete artifact details remain visible. Connection pages explain
+release interruption and retain the existing 17-minute retry interval after the
+workflow stop; saved connection receipts remain valid. Already saved credentials
+and published reviews are not undone. Direct hosted-auth tasks are stopped and
+observed through ECS; they do not gain a GitHub Check.
+
+After CloudFormation confirms the requested application release, the installer
+synchronously invokes its newly deployed reporter for interrupted reviews, so the
+first rollout repairs Checks even if the previous reporter handled the abort.
+A reporting failure fails the installer command even though the release is already
+installed. Rerun that exact release to retry reporting without stopping new work.
+The canonical execution error/cause records identify the interruption and target
+release; no deployment ledger is added. Recovery scans retained aborted review
+executions and selects only this target release. Complete recovery before moving
+to a different release; execution history is not retained indefinitely. EventBridge
+terminal notifications remain the fallback, subject to their configured retries.
+Fresh creates, asset-only operations, empty change sets, and exact-release reruns
+do not stop work. An exact-release rerun can still replay interruption reports.
+
+The installer identity needs `cloudformation:ListStackResources`,
+`states:ListExecutions`, `states:DescribeExecution`, `states:StopExecution`,
+`ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:StopTask`, and `lambda:InvokeFunction`
+in addition to its existing deployment permissions, scoped to the installation
+where the APIs support it. This policy is implemented by the new `mar install`;
+direct CDK/CloudFormation updates and older installers bypass it. Do not use those
+paths for an update with ongoing work.
+
 The installer updates only MAR-owned stacks. It preserves existing parameter values
 unless the release supplies a replacement image digest, preserves other stack tags,
 and inspects all pages of CloudFormation

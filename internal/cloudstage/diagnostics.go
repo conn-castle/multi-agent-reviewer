@@ -1,13 +1,13 @@
 package cloudstage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -58,27 +58,53 @@ func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
 			out.Message, out.Phase, out.ExitCode, out.Signal = previous.Message, previous.Phase, previous.ExitCode, previous.Signal
 		}
 	}
-	// A finalize.Error message already includes its GitHub request detail;
-	// replacing it with the request alone would drop the finalizer's reason.
-	var request *githubcli.RequestError
-	var finalizer *finalize.Error
-	if !previous.DiagnosticsIncomplete && errors.As(*runErr, &request) && !errors.As(*runErr, &finalizer) {
-		out.Message = request.Error()
-	}
+	// withFailureDetail retains a MAR-authored wrapper when it adds the
+	// operation's meaning to GitHub's screened request diagnosis.
 	var exitCode any
 	if out.ExitCode != nil {
 		exitCode = *out.ExitCode
 	}
 	attrs := []any{"run_id", out.RunID, "stage", out.Stage, "status", out.Status, "committed_status", out.CommittedStatus,
-		"classification", out.Classification, "provider", out.Provider, "phase", out.Phase, "message", out.Message,
+		"reason", stageFailureReason(*out, *runErr), "classification", out.Classification, "provider", out.Provider, "phase", out.Phase, "message", out.Message,
 		"exit_code", exitCode, "signal", out.Signal, "diagnostics_incomplete", out.DiagnosticsIncomplete,
-		"publication", out.Publication, "history", out.History, "error_types", errorTypes(*runErr)}
+		"publication", out.Publication, "history", out.History, "error_types", errorTypes(*runErr),
+		"deadline_exceeded", errors.Is(*runErr, context.DeadlineExceeded), "cancelled", errors.Is(*runErr, context.Canceled)}
+	var githubFailure *githubcli.RequestError
+	if errors.As(*runErr, &githubFailure) {
+		attrs = append(attrs, "github_reason", githubFailure.Diagnostic.Reason, "github_status", githubFailure.Diagnostic.Status, "github_code", githubFailure.Diagnostic.Code)
+	}
+	if service, ok := artifacts.ServiceDetails(*runErr); ok {
+		attrs = append(attrs, "service", service.Service, "operation", service.Operation, "error_code", service.Code, "http_status", service.HTTPStatus, "service_request_id", service.RequestID, "transport", service.Transport)
+	}
 	for _, id := range [][2]string{{"reviewer_id", identity.ReviewerKey}, {"attempt_id", identity.ProviderAttemptID}, {"normalization_attempt_id", identity.NormalizationAttemptID}} {
 		if id[1] != "" {
 			attrs = append(attrs, id[0], id[1])
 		}
 	}
 	slog.Error("stage_failure", attrs...)
+}
+
+func stageFailureReason(out Outcome, err error) string {
+	var classified *reviewer.Error
+	if errors.As(err, &classified) && classified.Reason != "" {
+		return classified.Reason
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "stage_deadline"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "task_canceled"
+	}
+	if out.Classification != "" {
+		return out.Classification
+	}
+	if out.Phase != "" {
+		return out.Phase + "_failed"
+	}
+	if out.Status != "" {
+		return out.Status
+	}
+	return "stage_failed"
 }
 
 // errorTypes names the dynamic types in err's chain (depth first, including
@@ -111,7 +137,24 @@ func errorTypes(err error) []string {
 // field is kept only when valid, so a malformed request never puts arbitrary
 // text into stage_failure.
 type stageCorrelation struct {
-	RunID, ReviewerKey, ProviderAttemptID, NormalizationAttemptID string
+	RunID, Provider, ReviewerKey, ProviderAttemptID, NormalizationAttemptID string
+}
+
+// StageLogAttrs returns only validated request identities for diagnostics
+// emitted by the command after the stage has returned.
+func StageLogAttrs(raw []byte) []any {
+	id := stageIdentity(raw)
+	attrs := []any{"run_id", id.RunID}
+	if id.Provider != "" {
+		attrs = append(attrs, "provider", id.Provider, "reviewer_id", id.ReviewerKey)
+	}
+	if id.ProviderAttemptID != "" {
+		attrs = append(attrs, "attempt_id", id.ProviderAttemptID)
+	}
+	if id.NormalizationAttemptID != "" {
+		attrs = append(attrs, "normalization_attempt_id", id.NormalizationAttemptID)
+	}
+	return attrs
 }
 
 func stageIdentity(raw []byte) stageCorrelation {
@@ -134,6 +177,7 @@ func stageIdentity(raw []byte) stageCorrelation {
 	}
 	out.RunID, out.ProviderAttemptID, out.NormalizationAttemptID = valid(request.RunID), valid(request.ProviderAttemptID), valid(request.NormalizationAttemptID)
 	if manifests.ValidReviewerKey(request.Provider, request.ReviewerID) {
+		out.Provider = request.Provider
 		out.ReviewerKey = request.ReviewerID
 		if out.ReviewerKey == "" {
 			out.ReviewerKey = request.Provider

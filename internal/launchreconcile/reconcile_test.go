@@ -503,7 +503,8 @@ func TestHandleRawLogsDiagnosticPersistenceFailureAndReturnsOriginalError(t *tes
 	store.putErr = artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "diagnostic-target", &smithy.GenericAPIError{Code: "AccessDenied", Message: "secret-value"})
 	raw, _ := json.Marshal(event)
 	_, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(context.Background(), raw)
-	if err == nil || !strings.Contains(err.Error(), "launch evidence could not be retained") || !strings.Contains(err.Error(), "code=AccessDenied") || strings.Contains(err.Error(), "secret-value") {
+	service, diagnosed := artifacts.ServiceDetails(err)
+	if err == nil || !strings.Contains(err.Error(), "launch evidence could not be retained") || !diagnosed || service.Code != "AccessDenied" || strings.Contains(err.Error(), "secret-value") {
 		t.Fatalf("original persistence failure was replaced or unsafe: %v", err)
 	}
 	assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"level": "ERROR", "phase": "launch_evidence_persistence", "code": "evidence_write_failed", "run_id": event.RunID, "provider_attempt_id": event.ProviderAttemptID})
@@ -637,13 +638,13 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 			t.Fatalf("probe result missing: %v", record)
 		}
 		event.LaunchAttempt = maxLaunchTry
-		assertFields(t, invoke(t, r, event), map[string]any{"level": "WARN", "status": "recorded", "reason": "final_attempt"})
+		assertFields(t, invoke(t, r, event), map[string]any{"level": "ERROR", "status": "recorded", "reason": "final_attempt"})
 		assertFields(t, invoke(t, r, event), map[string]any{"level": "INFO", "status": "recorded", "reason": "existing_completion"})
 	})
 	t.Run("deterministic absence records", func(t *testing.T) {
 		store, event := fixture(t)
 		record := invoke(t, Reconciler{Store: store, ECR: fakeECR{notFound: true}}, event)
-		assertFields(t, record, map[string]any{"level": "WARN", "status": "recorded", "reason": "not_retryable"})
+		assertFields(t, record, map[string]any{"level": "ERROR", "status": "recorded", "reason": "not_retryable"})
 		if probeStatus(record) != "not_found" || record["manifest_sha256"] == "" {
 			t.Fatalf("recorded outcome is not explained: %v", record)
 		}

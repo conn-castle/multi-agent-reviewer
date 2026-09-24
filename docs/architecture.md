@@ -1011,6 +1011,17 @@ separately reviewed migrations; unowned stacks are never adopted. TypeScript is 
 native interface; using CDK's Go bindings would still require the Node.js/JSII
 toolchain without improving the separate Go application runtime.
 
+Application releases use a coordinated maintenance window: the installer stops
+running executions of all six owned workflows, then stops and observes all active
+tasks in the dedicated cluster before executing a validated application change
+set. `ReleaseInterrupted` aborts produce failed Checks titled "Release interrupted
+review"; generic aborts remain cancelled. After confirmed deployment, the installer
+invokes the new reporter and can retry reporting on an exact-release rerun using
+the execution's target-release cause. There is no permanent admission gate,
+deployment ledger, or retained task-revision system. Repeated discovery cannot
+replace the operator's pause on new starts. Failed updates do not restart cancelled
+work. See [the update procedure](installation.md) for recovery and permissions.
+
 Keep the CDK source direct and inspectable:
 
 - do not introduce CDK Pipelines initially;

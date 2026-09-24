@@ -451,6 +451,6 @@ func TestSettingsSaveValidationFailureIsARejectedClientOutcome(t *testing.T) {
 	if w.Code != 400 || !strings.Contains(html.UnescapeString(w.Body.String()), "Settings were not saved: automatic follow-ups must be a non-negative whole number. Check the values below and save again.") {
 		t.Fatalf("status %d:\n%s", w.Code, w.Body.String())
 	}
-	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "WARN", "response_status": 400, "repository_id": 42, "detail": reviewsettings.ErrInvalid.Error()})
+	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"level": "WARN", "response_status": 400, "repository_id": 42, "field": "document", "detail": reviewsettings.ErrInvalid.Error()})
 	logs.none("management_operation_failed")
 }

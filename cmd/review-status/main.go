@@ -81,6 +81,8 @@ func (e *startupError) Unwrap() error { return e.Cause }
 
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	// aws-lambda-go reports handler failures through the standard log bridge.
+	slog.SetLogLoggerLevel(slog.LevelError)
 	mode := os.Getenv("MAR_HANDLER_MODE")
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
@@ -117,7 +119,18 @@ func logStartupFailure(mode string, err error) {
 func newHandler(mode string, env func(string) string, c awsClients) (any, error) {
 	if mode == "reconcile-launch" {
 		reconciler := launchreconcile.Reconciler{Store: &artifacts.S3{Client: c.S3}, ECR: c.ECR, Identity: env("MAR_RECONCILER_IDENTITY")}
-		return reconciler.HandleRaw, nil
+		return func(ctx context.Context, raw json.RawMessage) (launchreconcile.Result, error) {
+			result, err := reconciler.HandleRaw(ctx, raw)
+			if err == nil {
+				return result, nil
+			}
+			var transient *launchreconcile.ReconciliationTransient
+			if errors.As(err, &transient) {
+				return result, messages.InvokeResponse_Error{Type: "ReconciliationTransient", Message: transient.Error()}
+			}
+			code, detail := launchreconcile.FailureCode(err)
+			return result, messages.InvokeResponse_Error{Type: "ReconciliationFailed." + code, Message: detail}
+		}, nil
 	}
 	appID, err := strconv.ParseInt(env("MAR_GITHUB_APP_ID"), 10, 64)
 	if err != nil || appID <= 0 {
@@ -156,7 +169,15 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			},
 		}
 		return func(ctx context.Context, raw json.RawMessage) (cloudstage.AdmissionResult, error) {
-			return cloudstage.Admit(withInvocation(ctx), raw, host)
+			result, err := cloudstage.Admit(withInvocation(ctx), raw, host)
+			if err == nil {
+				return result, nil
+			}
+			var admission *cloudstage.AdmissionFailure
+			if errors.As(err, &admission) {
+				return result, messages.InvokeResponse_Error{Type: "AdmissionFailed." + admission.Reason, Message: admission.Error()}
+			}
+			return result, messages.InvokeResponse_Error{Type: "AdmissionFailed.unclassified", Message: reviewer.FailureMessage(err)}
 		}, nil
 	}
 	reporter := reviewstatus.Reporter{
@@ -438,6 +459,13 @@ func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result revi
 	}
 	if service, ok := artifacts.ServiceDetails(primary); ok {
 		attrs = append(attrs, slog.Any("service", service))
+	}
+	var githubFailure *githubcli.RequestError
+	if errors.As(primary, &githubFailure) {
+		attrs = append(attrs, "github_operation", githubFailure.Operation, "github_endpoint", githubFailure.Endpoint,
+			"github_status", githubFailure.Diagnostic.Status, "github_reason", githubFailure.Diagnostic.Reason,
+			"github_code", githubFailure.Diagnostic.Code, "github_request_id", githubFailure.RequestID,
+			"github_transport", githubFailure.Transport)
 	}
 	level := slog.LevelError
 	if retry || rerun {

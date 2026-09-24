@@ -99,11 +99,13 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 		}
 	}
 	level := slog.LevelInfo
+	failurePhase := ""
 	if committed.Status != manifests.ExtractionRecorded || capture == "incomplete" {
 		level = slog.LevelError
+		failurePhase = withFailureDetail(Outcome{Phase: "commit_extraction"}, committed.Err).Phase
 	}
 	slog.Log(ctx, level, "extraction_completion", "run_id", req.RunID, "provider", req.Provider, "reviewer_id", req.ReviewerID, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID,
-		"committed", stage.ExtractionCommitted(committed), "status", committed.Status, "classification", manifest.Classification, "diagnostic", reviewer.FailureMessage(committed.Err),
+		"committed", stage.ExtractionCommitted(committed), "status", committed.Status, "classification", manifest.Classification, "phase", failurePhase, "diagnostic", reviewer.FailureMessage(committed.Err),
 		"call_count", len(result.Log), "finding_count", len(committed.Findings), "evidence_status", capture, "evidence_gap", gap)
 	if !stage.ExtractionCommitted(committed) {
 		out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: manifest.Classification}

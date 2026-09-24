@@ -121,7 +121,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 			body, err = extractAntigravityResult(result.Stdout)
 		}
 		if err == nil && attempt == 2 && (session == "" || session != conversation) {
-			err = classified(provider, "extract", InvalidOutput, "continuation did not confirm the original conversation")
+			err = classifiedReason(provider, "extract", InvalidOutput, "continuation did not confirm the original conversation", "continuation_identity_mismatch")
 		}
 		if ctx.Err() != nil {
 			err = classifyRunError(provider, "print", ctx.Err())
@@ -187,7 +187,7 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest) error {
 	// at least one second of native execution, and a one-second bounded wait.
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Until(deadline) < 4*time.Second {
-		return classified(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation")
+		return classifiedReason(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation", "continuation_deadline_insufficient")
 	}
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
@@ -200,10 +200,10 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest) error {
 		if ctx.Err() != nil {
 			return classifyRunError(Antigravity, "continue", ctx.Err())
 		}
-		return classified(Antigravity, "continue", InvalidOutput, "stream interrupted; reviewed checkout changed before continuation")
+		return classifiedReason(Antigravity, "continue", InvalidOutput, "stream interrupted; reviewed checkout changed before continuation", "continuation_checkout_changed")
 	}
 	if time.Until(deadline) < 3*time.Second {
-		return classified(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation")
+		return classifiedReason(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation", "continuation_deadline_insufficient")
 	}
 	if err := ctx.Err(); err != nil {
 		return classifyRunError(Antigravity, "continue", err)
@@ -343,7 +343,7 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		}
 		payload, ok := antigravityObject(line)
 		if !ok {
-			return nil, classified(Antigravity, "extract", InvalidOutput, "stream line is not a JSON object")
+			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "stream line is not a JSON object", "stream_event_invalid")
 		}
 		kind := jsonRawString(payload["event"])
 		if kind == "" {
@@ -358,7 +358,7 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		results++
 		result, ok := antigravityObject(payload["result"])
 		if !ok {
-			return nil, classified(Antigravity, "extract", InvalidOutput, "result event is invalid")
+			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "result event is invalid", "result_event_invalid")
 		}
 		if jsonRawString(result["status"]) != "SUCCESS" {
 			if jsonRawString(result["status"]) == "ERROR" {
@@ -367,22 +367,22 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 				}
 				return nil, classifiedReason(Antigravity, "extract", NativeFailed, "native result reported ERROR; consult retained execution evidence", "native_error_result")
 			}
-			return nil, classified(Antigravity, "extract", InvalidOutput, "result status is not SUCCESS")
+			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "result status is not SUCCESS", "result_status_invalid")
 		}
 		text := jsonRawString(result["response"])
 		if strings.TrimSpace(text) == "" {
-			return nil, classified(Antigravity, "extract", InvalidOutput, "successful result response is empty")
+			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "successful result response is empty", "result_response_empty")
 		}
 		body = []byte(text)
 	}
 	if results == 0 {
 		if len(bytes.TrimSpace(stdout)) == 0 {
-			return nil, classified(Antigravity, "extract", InvalidOutput, "native output is empty; consult execution evidence")
+			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "native output is empty; consult execution evidence", "stream_empty")
 		}
-		return nil, classified(Antigravity, "extract", InvalidOutput, "missing result event")
+		return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "missing result event", "result_missing")
 	}
 	if results != 1 {
-		return nil, classified(Antigravity, "extract", InvalidOutput, "multiple result events")
+		return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "multiple result events", "result_duplicate")
 	}
 	return body, nil
 }

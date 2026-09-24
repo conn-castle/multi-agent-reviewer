@@ -27,7 +27,7 @@ function candidateHash() {
   if(files.status!==0) fail('candidate_unidentified','Cannot identify candidate files');
   const hash=createHash('sha256');
   for(const file of [...new Set(files.stdout.split('\0').filter(Boolean))].sort()) {
-    if(!/^(cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
+    if(!/^(browser-tests\/|cmd\/|internal\/|schemas\/|docker\/|infrastructure\/|scripts\/|fixtures\/|compose|go\.|\.github\/)/.test(file)) continue;
     hash.update(file+'\0');
     try { hash.update('present\0').update(readFileSync(join(root,file))); }
     catch(error) {
@@ -95,6 +95,7 @@ try {
     },goSkips);
     run('vet','go',['vet','./...']);
     run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs']);
+    run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {
     requireEnv('MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH');
     run('native-corpus','go',['test','./internal/normalize','-run','^TestNativePR24Qualification$','-count=1','-v','-timeout=12m'],{MAR_NATIVE_QUALIFICATION:'1'});

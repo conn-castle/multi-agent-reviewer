@@ -148,6 +148,12 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 	if provider == Claude && (strings.Contains(text, "you've hit your session limit") || strings.Contains(text, "hit your session limit")) {
 		return UsageLimit, "subscription usage limit was reached", true
 	}
+	if provider == Codex && (strings.Contains(text, "you've hit your usage limit") || strings.Contains(text, "you’ve hit your usage limit")) {
+		return UsageLimit, "subscription usage limit was reached", true
+	}
+	if provider == Grok && (strings.Contains(text, "you’ve reached your free grok build usage limit") || strings.Contains(text, "you've reached your free grok build usage limit") || strings.Contains(text, "you’ve hit the rate limit for your plan") || strings.Contains(text, "you've hit the rate limit for your plan")) {
+		return UsageLimit, "subscription usage limit was reached", true
+	}
 	return "", "", false
 }
 

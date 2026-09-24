@@ -15,6 +15,27 @@ import (
 
 const recoveryConversation = "7c0b7af6-9405-47a0-a42c-7042fb5b78ee"
 
+func TestAntigravityMalformedTerminalHasSpecificReason(t *testing.T) {
+	for _, test := range []struct {
+		name, stream, reason string
+	}{
+		{"empty", "", "stream_empty"},
+		{"missing result", `{"event":"init"}`, "result_missing"},
+		{"invalid result", `{"event":"result","result":null}`, "result_event_invalid"},
+		{"invalid status", `{"event":"result","result":{"status":"OTHER"}}`, "result_status_invalid"},
+		{"empty response", `{"event":"result","result":{"status":"SUCCESS","response":""}}`, "result_response_empty"},
+		{"duplicate", `{"event":"result","result":{"status":"SUCCESS","response":"a"}}` + "\n" + `{"event":"result","result":{"status":"SUCCESS","response":"b"}}`, "result_duplicate"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := extractAntigravityResult([]byte(test.stream))
+			var classified *Error
+			if !errors.As(err, &classified) || classified.Classification != InvalidOutput || classified.Reason != test.reason {
+				t.Fatalf("failure=%v, want reason=%s", err, test.reason)
+			}
+		})
+	}
+}
+
 func TestAntigravityServiceErrorIsNativeFailureNotMalformedOutput(t *testing.T) {
 	// Observed 1.2.7 result: valid envelope, exit zero, answer-shaped prose,
 	// but a terminal 503. Preserve the failure and do not publish or retry it.

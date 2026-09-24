@@ -21,6 +21,17 @@ type Request struct {
 	NormalizationAttempt *manifests.ObjectIdentity `json:"normalization_attempt,omitempty"`
 }
 
+func normalizationAttemptID(req Request) string {
+	if req.NormalizationAttempt == nil {
+		return ""
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(req.NormalizationAttempt.Path, "normalization/"), "/manifest.json")
+	if artifacts.ValidID(id) && req.NormalizationAttempt.Path == manifests.NormalizationAttemptPath(id) {
+		return id
+	}
+	return ""
+}
+
 // ProviderAttemptRef names one committed provider completion manifest.
 type ProviderAttemptRef struct {
 	ReviewerID string                   `json:"reviewer_id,omitempty"`

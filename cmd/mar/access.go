@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"golang.org/x/term"
 )
@@ -44,6 +45,7 @@ func access(ctx context.Context, inv *invocation, args []string, in io.Reader, o
 		return usage("owner username, client ID, account and region are required; no positional arguments")
 	}
 	inv.account, inv.region = opts.Account, opts.Region
+	ctx = logctx.With(ctx, "command", inv.command, "account", safeToken(opts.Account), "region", safeToken(opts.Region))
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	cfg, err := install.AWSConfig(ctx, opts)

@@ -31,7 +31,23 @@ import (
 // names which branch went unreconciled.
 //
 // Failures are failure.Error values whose message names the reason.
-func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, result WaitResult, opts StartOptions) error {
+type FixtureVerificationFailure struct {
+	Phase string
+	Cause error
+}
+
+func (e *FixtureVerificationFailure) Error() string             { return reviewer.FailureMessage(e.Cause) }
+func (e *FixtureVerificationFailure) Unwrap() error             { return e.Cause }
+func (e *FixtureVerificationFailure) AuthoredFailure()          {}
+func (e *FixtureVerificationFailure) VerificationPhase() string { return e.Phase }
+
+func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, result WaitResult, opts StartOptions) (resultErr error) {
+	phase := "validate_fixture"
+	defer func() {
+		if resultErr != nil {
+			resultErr = &FixtureVerificationFailure{Phase: phase, Cause: resultErr}
+		}
+	}()
 	// The verdict mode must match the outcomes Start injected; otherwise a
 	// failed execution could be verified against the wrong expectation.
 	injectedUncommitted := slices.ContainsFunc(started.Providers, func(work cloudstage.ProviderWork) bool { return work.ProductOutcome == "uncommitted" })
@@ -40,20 +56,24 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 		return failure.New("fixture verification input is invalid")
 	}
 	if opts.ExpectUnreconciledFailure {
+		phase = "verify_execution"
 		if !result.ProvedUnreconciledFailure() {
 			return failure.New("fixture unreconciled failure was not proved")
 		}
 	} else if result.Status != string(types.ExecutionStatusSucceeded) {
+		phase = "verify_execution"
 		return failure.New("fixture execution did not succeed")
 	}
 	expectSuccess := false
 	for _, work := range started.Providers {
 		if work.ProductOutcome == "uncommitted" {
+			phase = "verify_uncommitted_provider"
 			if err := verifyFixtureUncommitted(ctx, store, started, work); err != nil {
 				return err
 			}
 			continue
 		}
+		phase = "verify_provider"
 		if err := verifyFixtureProvider(ctx, store, started, work); err != nil {
 			return err
 		}
@@ -62,6 +82,7 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 	if opts.ExpectUnreconciledFailure || !expectSuccess {
 		return nil
 	}
+	phase = "verify_normalization"
 	return verifyFixtureNormalization(ctx, store, started)
 }
 

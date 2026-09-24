@@ -99,6 +99,31 @@ func TestEveryWebhookExitRecordsReceiptAndDecision(t *testing.T) {
 	}
 }
 
+func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		mutate     func(*Handler, *events.LambdaFunctionURLRequest)
+	}{
+		{"installation", "installation_not_configured", func(h *Handler, _ *events.LambdaFunctionURLRequest) { h.InstallationID = 999 }},
+		{"delivery", "delivery_identity_invalid", func(_ *Handler, r *events.LambdaFunctionURLRequest) { delete(r.Headers, "x-github-delivery") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			h := testHandler(&fakeStarter{})
+			h.Logger = logctx.NewJSONLogger(&logs)
+			r := signedRequest("opened")
+			tc.mutate(&h, &r)
+			if _, err := h.Handle(context.Background(), r); err != nil {
+				t.Fatal(err)
+			}
+			decision := lastRecord(t, &logs, "webhook_decision")
+			if decision["code"] != tc.code || decision["decision"] != "rejected" {
+				t.Fatalf("decision = %v", decision)
+			}
+		})
+	}
+}
+
 func TestAcceptedWebhookLogsEveryDependency(t *testing.T) {
 	var logs bytes.Buffer
 	h := testHandler(&fakeStarter{})
@@ -502,7 +527,7 @@ func TestInputCreationFailureNamesItsOperation(t *testing.T) {
 		t.Fatalf("response=%+v starts=%d err=%v", out, len(starter.calls), err)
 	}
 	decision := lastRecord(t, &logs, "webhook_decision")
-	if decision["level"] != "ERROR" || decision["operation"] != "create_execution_input" || decision["detail"] != "reviewer claude: Claude review reasoning must be low, medium, high, xhigh, or max" {
+	if decision["level"] != "ERROR" || decision["operation"] != "create_execution_input" || decision["code"] != "settings_invalid" || decision["detail"] != "reviewer claude: Claude review reasoning must be low, medium, high, xhigh, or max" {
 		t.Fatalf("decision = %v", decision)
 	}
 }

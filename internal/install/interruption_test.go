@@ -1,0 +1,476 @@
+package install
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+)
+
+const testCluster = "arn:aws:ecs:us-east-1:123456789012:cluster/dedicated"
+const testReview = "arn:aws:states:us-east-1:123456789012:stateMachine:ReviewMachine"
+const testReporter = "arn:aws:lambda:us-east-1:123456789012:function:reporter"
+
+// AWS boundary fake: pagination, transient observations, late discovery and
+// failures are independent of installer loops. Every mutating call is recorded.
+type interruptionCloud struct {
+	*updateCloud
+	t                                        *testing.T
+	resources                                []cfntypes.StackResourceSummary
+	workflows                                map[string]*sfn.DescribeExecutionOutput
+	tasks                                    map[string]*ecstypes.Task
+	events                                   []string
+	fail                                     string
+	reportError                              string
+	reportStatus                             int32
+	describeFailures                         bool
+	executionLag, taskLag                    map[string]int
+	late                                     bool
+	scans                                    int
+	resourcePages, executionPages, taskPages int
+}
+
+func newInterruptionCloud(t *testing.T) (*releaseCloud, *interruptionCloud) {
+	t.Helper()
+	old := releasePollInterval
+	releasePollInterval = time.Millisecond
+	t.Cleanup(func() { releasePollInterval = old })
+	f := &interruptionCloud{updateCloud: newUpdateCloud(), t: t, workflows: map[string]*sfn.DescribeExecutionOutput{}, tasks: map[string]*ecstypes.Task{}, executionLag: map[string]int{}, taskLag: map[string]int{}, reportStatus: 200}
+	f.stack.StackId = aws.String("arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/owned")
+	for _, name := range []string{"ReviewMachine", "FixtureMachine", "CodexConnection", "ClaudeConnection", "AntigravityConnection", "GrokConnection"} {
+		machine := "arn:aws:states:us-east-1:123456789012:stateMachine:" + name
+		f.resources = append(f.resources, cfntypes.StackResourceSummary{LogicalResourceId: aws.String(name + "1234ABCD"), PhysicalResourceId: aws.String(machine), ResourceType: aws.String("AWS::StepFunctions::StateMachine"), ResourceStatus: cfntypes.ResourceStatusCreateComplete})
+		f.addExecution(machine, "active", sfntypes.ExecutionStatusRunning, "")
+	}
+	f.resources = append(f.resources,
+		cfntypes.StackResourceSummary{LogicalResourceId: aws.String("Cluster1234ABCD"), PhysicalResourceId: aws.String("dedicated"), ResourceType: aws.String("AWS::ECS::Cluster"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
+		cfntypes.StackResourceSummary{LogicalResourceId: aws.String("ReviewStatus1234ABCD"), PhysicalResourceId: aws.String("reporter"), ResourceType: aws.String("AWS::Lambda::Function"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
+		cfntypes.StackResourceSummary{LogicalResourceId: aws.String("UnrelatedLambda1234ABCD"), PhysicalResourceId: aws.String("other"), ResourceType: aws.String("AWS::Lambda::Function"), ResourceStatus: cfntypes.ResourceStatusCreateComplete})
+	f.addExecution(testReview, "second-page", sfntypes.ExecutionStatusRunning, "")
+	f.addExecution(testReview, "generic-abort", sfntypes.ExecutionStatusAborted, "OtherReason")
+	f.addExecution(testReview, "old-release", sfntypes.ExecutionStatusAborted, "ReleaseInterrupted")
+	f.workflows[strings.Replace(testReview, ":stateMachine:", ":execution:", 1)+":old-release"].Cause = aws.String(interruptionCause("older-release"))
+	for _, item := range []struct{ name, desired, last string }{{"pending", "RUNNING", "PENDING"}, {"running", "RUNNING", "RUNNING"}, {"stopping", "STOPPED", "DEACTIVATING"}, {"finished", "STOPPED", "STOPPED"}} {
+		id := strings.Replace(testCluster, ":cluster/", ":task/", 1) + "/" + item.name
+		f.tasks[id] = &ecstypes.Task{TaskArn: aws.String(id), ClusterArn: aws.String(testCluster), DesiredStatus: aws.String(item.desired), LastStatus: aws.String(item.last)}
+	}
+	return &releaseCloud{updateAPI: f, resources: f, workflows: f, tasks: f, reporter: f}, f
+}
+func (f *interruptionCloud) addExecution(machine, name string, status sfntypes.ExecutionStatus, marker string) {
+	id := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":" + name
+	f.workflows[id] = &sfn.DescribeExecutionOutput{ExecutionArn: aws.String(id), StateMachineArn: aws.String(machine), Status: status, Error: aws.String(marker)}
+}
+func pageIndex(t *testing.T, token *string) int {
+	if token == nil {
+		return 0
+	}
+	n, err := strconv.Atoi(*token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+func (f *interruptionCloud) ListStackResources(_ context.Context, in *cloudformation.ListStackResourcesInput, _ ...func(*cloudformation.Options)) (*cloudformation.ListStackResourcesOutput, error) {
+	f.events = append(f.events, "inventory")
+	if f.fail == "inventory" {
+		return nil, errors.New("service failure")
+	}
+	if aws.ToString(in.StackName) != aws.ToString(f.stack.StackId) {
+		f.t.Fatal("inventory was not scoped to physical stack identity")
+	}
+	start := pageIndex(f.t, in.NextToken)
+	end := min(start+2, len(f.resources))
+	f.resourcePages++
+	out := &cloudformation.ListStackResourcesOutput{StackResourceSummaries: f.resources[start:end]}
+	if end < len(f.resources) {
+		out.NextToken = aws.String(strconv.Itoa(end))
+	}
+	return out, nil
+}
+func (f *interruptionCloud) ListExecutions(_ context.Context, in *sfn.ListExecutionsInput, _ ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error) {
+	if f.fail == "list executions" {
+		return nil, errors.New("service failure")
+	}
+	if aws.ToString(in.StateMachineArn) == testReview && in.StatusFilter == sfntypes.ExecutionStatusRunning && in.NextToken == nil {
+		f.scans++
+		if f.late && f.scans == 2 {
+			f.addExecution(testReview, "late", sfntypes.ExecutionStatusRunning, "")
+		}
+	}
+	var ids []string
+	for id, w := range f.workflows {
+		if aws.ToString(w.StateMachineArn) == aws.ToString(in.StateMachineArn) && w.Status == in.StatusFilter {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	start := pageIndex(f.t, in.NextToken)
+	end := min(start+1, len(ids))
+	f.executionPages++
+	out := &sfn.ListExecutionsOutput{}
+	for _, id := range ids[start:end] {
+		w := f.workflows[id]
+		out.Executions = append(out.Executions, sfntypes.ExecutionListItem{ExecutionArn: w.ExecutionArn, StateMachineArn: w.StateMachineArn, Status: w.Status})
+	}
+	if end < len(ids) {
+		out.NextToken = aws.String(strconv.Itoa(end))
+	}
+	return out, nil
+}
+func (f *interruptionCloud) DescribeExecution(_ context.Context, in *sfn.DescribeExecutionInput, _ ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+	if f.fail == "describe execution" {
+		return nil, errors.New("service failure")
+	}
+	id := aws.ToString(in.ExecutionArn)
+	w := f.workflows[id]
+	if w == nil {
+		f.t.Fatalf("foreign execution %s", id)
+	}
+	copy := *w
+	if f.executionLag[id] > 0 {
+		f.executionLag[id]--
+		copy.Status = sfntypes.ExecutionStatusRunning
+	}
+	if f.fail == "execution never stops" {
+		copy.Status = sfntypes.ExecutionStatusRunning
+	}
+	return &copy, nil
+}
+func (f *interruptionCloud) StopExecution(_ context.Context, in *sfn.StopExecutionInput, _ ...func(*sfn.Options)) (*sfn.StopExecutionOutput, error) {
+	id := aws.ToString(in.ExecutionArn)
+	f.events = append(f.events, "stop execution "+id)
+	if f.fail == "stop execution" {
+		return nil, errors.New("service failure")
+	}
+	if aws.ToString(in.Error) != "ReleaseInterrupted" || !strings.Contains(aws.ToString(in.Cause), "application update") {
+		f.t.Fatal("missing release marker/cause")
+	}
+	w := f.workflows[id]
+	w.Status = sfntypes.ExecutionStatusAborted
+	w.Error = in.Error
+	w.Cause = in.Cause
+	f.executionLag[id] = 1
+	return &sfn.StopExecutionOutput{}, nil
+}
+func (f *interruptionCloud) ListTasks(_ context.Context, in *ecs.ListTasksInput, _ ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	if f.fail == "list tasks" {
+		return nil, errors.New("service failure")
+	}
+	if aws.ToString(in.Cluster) != testCluster {
+		f.t.Fatal("foreign cluster")
+	}
+	if in.DesiredStatus != ecstypes.DesiredStatusRunning && in.DesiredStatus != ecstypes.DesiredStatusStopped {
+		f.t.Fatal("pending desired status misses tasks")
+	}
+	var ids []string
+	for id, task := range f.tasks {
+		if aws.ToString(task.DesiredStatus) == string(in.DesiredStatus) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	start := pageIndex(f.t, in.NextToken)
+	end := min(start+1, len(ids))
+	f.taskPages++
+	out := &ecs.ListTasksOutput{TaskArns: ids[start:end]}
+	if end < len(ids) {
+		out.NextToken = aws.String(strconv.Itoa(end))
+	}
+	return out, nil
+}
+func (f *interruptionCloud) DescribeTasks(_ context.Context, in *ecs.DescribeTasksInput, _ ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	if f.fail == "describe task" {
+		return nil, errors.New("service failure")
+	}
+	if f.describeFailures {
+		return &ecs.DescribeTasksOutput{Failures: []ecstypes.Failure{{Reason: aws.String("MISSING")}}}, nil
+	}
+	id := in.Tasks[0]
+	task := f.tasks[id]
+	if task == nil || aws.ToString(in.Cluster) != testCluster {
+		f.t.Fatal("foreign task")
+	}
+	copy := *task
+	if f.taskLag[id] > 0 {
+		for _, other := range f.tasks {
+			if aws.ToString(other.LastStatus) != "STOPPED" {
+				f.t.Fatal("waited on a task before issuing all stop requests")
+			}
+		}
+		f.taskLag[id]--
+		copy.LastStatus = aws.String("STOPPING")
+	}
+	if f.fail == "task never stops" {
+		copy.LastStatus = aws.String("RUNNING")
+	}
+	return &ecs.DescribeTasksOutput{Tasks: []ecstypes.Task{copy}}, nil
+}
+func (f *interruptionCloud) StopTask(_ context.Context, in *ecs.StopTaskInput, _ ...func(*ecs.Options)) (*ecs.StopTaskOutput, error) {
+	id := aws.ToString(in.Task)
+	f.events = append(f.events, "stop task "+id)
+	if f.fail == "stop task" {
+		return nil, errors.New("service failure")
+	}
+	if aws.ToString(in.Cluster) != testCluster || aws.ToString(in.Reason) != "ReleaseInterrupted" {
+		f.t.Fatal("unsafe task stop")
+	}
+	for _, w := range f.workflows {
+		if w.Status == sfntypes.ExecutionStatusRunning {
+			f.t.Fatal("tasks stopped before workflows")
+		}
+	}
+	f.tasks[id].LastStatus = aws.String("STOPPED")
+	f.tasks[id].DesiredStatus = aws.String("STOPPED")
+	f.taskLag[id] = 1
+	return &ecs.StopTaskOutput{}, nil
+}
+func (f *interruptionCloud) ExecuteChangeSet(ctx context.Context, in *cloudformation.ExecuteChangeSetInput, opts ...func(*cloudformation.Options)) (*cloudformation.ExecuteChangeSetOutput, error) {
+	f.events = append(f.events, "execute")
+	if aws.ToString(f.stack.StackName) == "MultiAgentReviewer" {
+		for id, w := range f.workflows {
+			if w.Status == sfntypes.ExecutionStatusRunning || f.executionLag[id] > 0 {
+				f.t.Fatal("executed before terminal workflow observation")
+			}
+		}
+		for id, task := range f.tasks {
+			if aws.ToString(task.LastStatus) != "STOPPED" || f.taskLag[id] > 0 {
+				f.t.Fatal("executed before STOPPED task observation")
+			}
+		}
+	}
+	return f.updateCloud.ExecuteChangeSet(ctx, in, opts...)
+}
+func (f *interruptionCloud) Invoke(_ context.Context, in *lambda.InvokeInput, _ ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
+	if releaseID(f.stack) != "new" || f.stack.StackStatus != cfntypes.StackStatusUpdateComplete {
+		f.t.Fatal("report before positive update completion")
+	}
+	if aws.ToString(in.FunctionName) != testReporter || in.InvocationType != lambdatypes.InvocationTypeRequestResponse {
+		f.t.Fatal("wrong reporter or asynchronous invoke")
+	}
+	var payload struct {
+		Execution string `json:"execution_arn"`
+	}
+	if json.Unmarshal(in.Payload, &payload) != nil {
+		f.t.Fatal("bad payload")
+	}
+	if f.workflows[payload.Execution].Status != sfntypes.ExecutionStatusAborted || aws.ToString(f.workflows[payload.Execution].Error) != "ReleaseInterrupted" {
+		f.t.Fatal("reported an unmarked execution")
+	}
+	if aws.ToString(f.workflows[payload.Execution].Cause) != interruptionCause("new") {
+		f.t.Fatal("replayed another release's interruption")
+	}
+	f.events = append(f.events, "report "+payload.Execution)
+	if f.fail == "invoke" {
+		return nil, errors.New("invoke failed")
+	}
+	return &lambda.InvokeOutput{StatusCode: f.reportStatus, FunctionError: aws.String(f.reportError), Payload: []byte(`{"status":"completed","conclusion":"failure"}`)}, nil
+}
+
+func TestReleaseUpdateStopsOwnedWorkBeforeExecuteAndReportsAfter(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	f.late = true
+	if _, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if f.executions != 1 || f.scans < 4 || f.resourcePages < 10 || f.executionPages < 10 || f.taskPages < 4 {
+		t.Fatalf("discovery/pagination incomplete: %+v", f)
+	}
+	execute := slices.Index(f.events, "execute")
+	stopped, reported := 0, 0
+	for i, event := range f.events {
+		if strings.HasPrefix(event, "stop ") {
+			stopped++
+			if i > execute {
+				t.Fatal("stop after execute")
+			}
+		}
+		if strings.HasPrefix(event, "report ") {
+			reported++
+			if i < execute {
+				t.Fatal("report before update")
+			}
+		}
+	}
+	if stopped != 11 || reported != 3 {
+		t.Fatalf("want 8 workflow stops, 3 task stops, 3 reports: %v", f.events)
+	}
+}
+
+func TestReleaseStopFailuresBlockExecution(t *testing.T) {
+	for _, operation := range []string{"inventory", "list executions", "describe execution", "stop execution", "execution never stops", "list tasks", "describe task", "stop task", "task never stops", "describe failures"} {
+		t.Run(operation, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			f.fail = operation
+			f.describeFailures = operation == "describe failures"
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			_, err := ensureStack(ctx, c, updateInput(), "new", io.Discard)
+			if err == nil || f.executions != 0 || releaseID(f.stack) != "old" {
+				t.Fatalf("stop failure allowed update: %v", err)
+			}
+			for _, event := range f.events {
+				if strings.HasPrefix(event, "report ") {
+					t.Fatal("report before deployment")
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseInventoryRefusesIncompleteOrForeignResourcesBeforeStopping(t *testing.T) {
+	for _, scenario := range []string{"missing", "foreign account", "foreign region", "extra workflow", "extra cluster", "duplicate", "unowned stack", "wrong stack", "missing physical", "deleted resource"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			switch scenario {
+			case "missing":
+				f.resources = f.resources[1:]
+			case "foreign account":
+				f.resources[0].PhysicalResourceId = aws.String(strings.Replace(testReview, "123456789012", "999999999999", 1))
+			case "foreign region":
+				f.resources[0].PhysicalResourceId = aws.String(strings.Replace(testReview, "us-east-1", "us-west-2", 1))
+			case "extra workflow":
+				r := f.resources[0]
+				r.LogicalResourceId = aws.String("Unknown1234ABCD")
+				f.resources = append(f.resources, r)
+			case "extra cluster":
+				r := f.resources[6]
+				r.LogicalResourceId = aws.String("OtherCluster1234ABCD")
+				f.resources = append(f.resources, r)
+			case "duplicate":
+				f.resources = append(f.resources, f.resources[0])
+			case "unowned stack":
+				f.stack.Tags[0].Value = aws.String("another-owner")
+			case "wrong stack":
+				f.stack.StackId = aws.String("arn:aws:cloudformation:us-east-1:123456789012:stack/Foreign/owned")
+			case "missing physical":
+				f.resources[0].PhysicalResourceId = nil
+			case "deleted resource":
+				f.resources[0].ResourceStatus = cfntypes.ResourceStatusDeleteComplete
+			}
+			_, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard)
+			if err == nil || f.executions != 0 {
+				t.Fatalf("invalid inventory accepted: %v", err)
+			}
+			for _, event := range f.events {
+				if strings.HasPrefix(event, "stop ") {
+					t.Fatal("partial inventory used to stop work")
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseNoopCreateAssetsAndEmptyPlanDoNotStopWork(t *testing.T) {
+	for _, scenario := range []string{"exact release", "create", "assets", "empty plan", "unsafe plan"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			input := updateInput()
+			wantErr := false
+			switch scenario {
+			case "exact release":
+				f.stack.Tags = updateTags(f.stack.Tags, "new")
+			case "create":
+				f.stack = nil
+			case "assets":
+				f.stack.StackName = aws.String("MarAssets")
+				input.StackName = aws.String("MarAssets")
+			case "empty plan":
+				f.pages = [][]cfntypes.Change{{}}
+				wantErr = true
+			case "unsafe plan":
+				f.pages = [][]cfntypes.Change{{resourceChange("Data", "AWS::S3::Bucket", cfntypes.ChangeActionRemove, cfntypes.ReplacementFalse)}}
+				wantErr = true
+			}
+			_, err := ensureStack(context.Background(), c, input, "new", io.Discard)
+			if (err != nil) != wantErr {
+				t.Fatalf("unexpected result %v", err)
+			}
+			for _, event := range f.events {
+				if strings.HasPrefix(event, "stop ") {
+					t.Fatal("unexpected interruption")
+				}
+			}
+			if scenario != "assets" && f.executions != 0 {
+				t.Fatal("unexpected update")
+			}
+		})
+	}
+}
+
+func TestReleaseReportFailureCanRecoverOnExactRerunWithoutStoppingNewWork(t *testing.T) {
+	for _, scenario := range []string{"invoke", "handler", "status"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			switch scenario {
+			case "invoke":
+				f.fail = "invoke"
+			case "handler":
+				f.reportError = "Unhandled"
+			case "status":
+				f.reportStatus = 202
+			}
+			_, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard)
+			var typed *Error
+			if !errors.As(err, &typed) || typed.Reason != "release_report_failed" || f.executions != 1 || releaseID(f.stack) != "new" {
+				t.Fatalf("report failure hidden: %v", err)
+			}
+			// A new process has no in-memory stop list. Execution markers recover it.
+			c.stoppedReviews = nil
+			f.fail = ""
+			f.reportError = ""
+			f.reportStatus = 200
+			f.events = nil
+			f.addExecution(testReview, "new-after-release", sfntypes.ExecutionStatusRunning, "")
+			if _, err = ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			reports := 0
+			for _, event := range f.events {
+				if strings.HasPrefix(event, "stop ") {
+					t.Fatal("exact rerun stopped new work")
+				}
+				if strings.HasPrefix(event, "report ") {
+					reports++
+				}
+			}
+			if reports != 2 || f.executions != 1 {
+				t.Fatalf("retry did not recover reports: %v", f.events)
+			}
+		})
+	}
+}
+
+func TestReleaseRollbackAndUncertainExecuteNeverReportSuccess(t *testing.T) {
+	for _, scenario := range []string{"rollback", "execute error"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			f.rollback = scenario == "rollback"
+			if scenario == "execute error" {
+				f.executeErr = errors.New("lost response")
+			}
+			if _, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err == nil {
+				t.Fatal("failed update accepted")
+			}
+			for _, event := range f.events {
+				if strings.HasPrefix(event, "report ") {
+					t.Fatal("report before successful deployment")
+				}
+			}
+		})
+	}
+}

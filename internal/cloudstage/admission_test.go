@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -194,8 +195,32 @@ func TestAdmissionFailureLogsSafeDiagnosis(t *testing.T) {
 	if !errors.Is(err, want) {
 		t.Fatal(err)
 	}
+	var admission *AdmissionFailure
+	if !errors.As(err, &admission) || admission.Reason != "mint_github_token_failed" || strings.Contains(err.Error(), want.Message) {
+		t.Fatalf("unsafe admission error: %v", err)
+	}
 	if strings.Contains(logs.String(), want.Message) || !strings.Contains(logs.String(), `"error_code":"AccessDeniedException"`) || !strings.Contains(logs.String(), `"operation":"mint_github_token"`) || !strings.Contains(logs.String(), `"decision":"failed"`) {
 		t.Fatalf("unsafe or unactionable admission log: %s", logs.String())
+	}
+}
+
+func TestInvalidAdmissionInputCannotBecomeLogCorrelation(t *testing.T) {
+	records := captureStageLogs(t)
+	req := admissionRequest()
+	req.RunID = "PRIVATE_INVALID_RUN_ID"
+	req.Repository = "PRIVATE_INVALID_REPOSITORY"
+	raw, _ := json.Marshal(req)
+	if _, err := Admit(context.Background(), raw, Host{}); err == nil {
+		t.Fatal("invalid request accepted")
+	}
+	for _, record := range records() {
+		if strings.Contains(fmt.Sprint(record), "PRIVATE_INVALID_") {
+			t.Fatalf("unvalidated request copied into logs: %v", record)
+		}
+	}
+	decision := onlyRecord(t, records(), "admission_decision")
+	if decision["reason"] != "decode_input_failed" || decision["run_id"] != "" || decision["repository"] != "" {
+		t.Fatalf("invalid identity not rejected: %v", decision)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -84,6 +85,36 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			}
 			if !invocationFound || !absentFound {
 				t.Fatal("missing invocation/artifact diagnostic")
+			}
+		})
+	}
+}
+
+func TestCaughtWorkflowFailureHasCorrelatedSafeRecord(t *testing.T) {
+	for _, tc := range []struct{ stage, code, want string }{
+		{"admission", "Sandbox.Timedout", "Sandbox.Timedout"},
+		{"prepare", "States.Timeout", "States.Timeout"},
+		{"admission", "PRIVATE_CAUSE with spaces", "unclassified"},
+	} {
+		t.Run(tc.stage+"/"+tc.want, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			var logs bytes.Buffer
+			prior := slog.Default()
+			slog.SetDefault(logctx.NewJSONLogger(&logs))
+			defer slog.SetDefault(prior)
+			_, _ = h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: true,
+				WorkflowFailure: &WorkflowFailure{Stage: tc.stage, Error: tc.code}})
+			record := oneRecord(t, &logs, "workflow_stage_failure")
+			for k, want := range map[string]any{"level": "ERROR", "run_id": runID,
+				"execution_arn": executionARN, "failed_stage": tc.stage,
+				"reason": "caught_task_failure", "error_code": tc.want} {
+				if record[k] != want {
+					t.Fatalf("%s = %v, want %v", k, record[k], want)
+				}
+			}
+			if strings.Contains(logs.String(), "PRIVATE_CAUSE") {
+				t.Fatal("unsafe caught error text logged")
 			}
 		})
 	}

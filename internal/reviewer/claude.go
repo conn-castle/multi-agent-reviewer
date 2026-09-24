@@ -82,35 +82,35 @@ func extractClaudeStream(stdout []byte) ([]byte, error) {
 		}
 		var envelope map[string]any
 		if json.Unmarshal(line, &envelope) != nil {
-			return nil, classified(Claude, "extract", InvalidOutput, "invalid native stream event")
+			return nil, classifiedReason(Claude, "extract", InvalidOutput, "invalid native stream event", "stream_event_invalid")
 		}
 		if kind := envelope["type"]; kind != nil {
 			if _, ok := kind.(string); !ok {
-				return nil, classified(Claude, "extract", InvalidOutput, "invalid native stream event")
+				return nil, classifiedReason(Claude, "extract", InvalidOutput, "invalid native stream event", "stream_event_invalid")
 			}
 		}
 		if jsonString(envelope["type"]) == "result" {
 			if terminal != nil {
-				return nil, classified(Claude, "extract", InvalidOutput, "multiple native result events")
+				return nil, classifiedReason(Claude, "extract", InvalidOutput, "multiple native result events", "terminal_duplicate")
 			}
 			terminal = envelope
 		}
 	}
 	if terminal == nil {
 		if len(bytes.TrimSpace(stdout)) == 0 {
-			return nil, classified(Claude, "extract", InvalidOutput, "native output is empty")
+			return nil, classifiedReason(Claude, "extract", InvalidOutput, "native output is empty", "stream_empty")
 		}
-		return nil, classified(Claude, "extract", InvalidOutput, "native terminal event missing; consult execution evidence")
+		return nil, classifiedReason(Claude, "extract", InvalidOutput, "native terminal event missing; consult execution evidence", "terminal_missing")
 	}
 	if jsonString(terminal["subtype"]) != "success" {
-		return nil, classified(Claude, "extract", InvalidOutput, "review envelope is not a successful result")
+		return nil, classifiedReason(Claude, "extract", InvalidOutput, "review envelope is not a successful result", "terminal_unsuccessful")
 	}
 	if flag, ok := terminal["is_error"].(bool); ok && flag {
-		return nil, classified(Claude, "extract", InvalidOutput, "review envelope is an error result")
+		return nil, classifiedReason(Claude, "extract", InvalidOutput, "review envelope is an error result", "terminal_error")
 	}
 	text := jsonString(terminal["result"])
 	if strings.TrimSpace(text) == "" {
-		return nil, classified(Claude, "extract", InvalidOutput, "review envelope result is empty")
+		return nil, classifiedReason(Claude, "extract", InvalidOutput, "review envelope result is empty", "terminal_text_empty")
 	}
 	return []byte(text), nil
 }
