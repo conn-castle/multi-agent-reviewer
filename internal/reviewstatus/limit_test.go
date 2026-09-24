@@ -34,3 +34,13 @@ func TestLimitWithoutResolvedHeadDoesNotPublishCheck(t *testing.T) {
 		t.Fatal("limit check published without a head")
 	}
 }
+
+func TestNoChangesIsSilentOnNewHead(t *testing.T) {
+	h := newHarness(t)
+	h.put("preparation.json", map[string]bool{"duplicate_head": false, "review_limit_reached": false, "no_changes": true})
+	h.put("head.json", map[string]string{"head_commit": strings.Repeat("c", 40)})
+	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
+	if err != nil || result.Status != "skipped" || result.Conclusion != "" || len(h.checks) != 0 || h.eyes != 0 {
+		t.Fatalf("result=%+v err=%v checks=%+v eyes=%d", result, err, h.checks, h.eyes)
+	}
+}

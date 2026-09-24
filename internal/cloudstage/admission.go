@@ -178,14 +178,24 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if err != nil {
 		return result, err
 	}
+	compare := host.CompareChanges
+	if compare == nil {
+		compare = func(ctx context.Context, token, repository, previous, head string) (bool, error) {
+			return prepare.NoChanges(ctx, nil, "", token, repository, previous, head)
+		}
+	}
 	step("claim_admission")
-	a, err = progress.Admit(ctx, reviewprogress.Request{RepositoryID: identity.RepositoryID, PullNumber: req.PullNumber, RunID: req.RunID, Head: identity.Head, Base: identity.Base, Automatic: req.Automatic, Limit: settings.FollowupLimit()})
+	a, err = progress.Admit(ctx, reviewprogress.Request{RepositoryID: identity.RepositoryID, PullNumber: req.PullNumber, RunID: req.RunID, Head: identity.Head, Base: identity.Base, Automatic: req.Automatic, Limit: settings.FollowupLimit(), NoChanges: func(ctx context.Context, previous, head string) (bool, error) {
+		return compare(ctx, token, req.Repository, previous, head)
+	}})
 	result.Decision = "accepted"
 	switch {
 	case errors.Is(err, reviewprogress.ErrDuplicate):
 		result.Decision = "duplicate_head"
 	case errors.Is(err, reviewprogress.ErrLimit):
 		result.Decision = "review_limit_reached"
+	case errors.Is(err, reviewprogress.ErrNoChanges):
+		result.Decision = "no_changes"
 	case err != nil:
 		return result, err
 	}
@@ -231,6 +241,9 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 	if result.Decision != "accepted" {
 		step("write_policy_result")
 		body = []byte(fmt.Sprintf(`{"duplicate_head":%t,"review_limit_reached":%t}`, result.Decision == "duplicate_head", result.Decision == "review_limit_reached"))
+		if result.Decision == "no_changes" {
+			body = []byte(`{"duplicate_head":false,"review_limit_reached":false,"no_changes":true}`)
+		}
 		size, sum = artifacts.HashBytes(body)
 		key = artifacts.RunPrefix(req.RunID) + "/preparation.json"
 		err = store.PutImmutable(ctx, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")

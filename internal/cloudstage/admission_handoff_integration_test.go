@@ -44,6 +44,7 @@ func TestSavedAdmissionHandoff(t *testing.T) {
 		{"accepted_incremental", "accepted", true},
 		{"duplicate_head", "duplicate_head", false},
 		{"review_limit_reached", "review_limit_reached", false},
+		{"no_changes", "no_changes", false},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

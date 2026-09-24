@@ -26,6 +26,7 @@ const Key = "review-progress"
 
 var ErrDuplicate = errors.New("automatic review already admitted for this head")
 var ErrLimit = errors.New("automatic review follow-up limit reached; request a manual review or raise the repository limit")
+var ErrNoChanges = errors.New("automatic review has no changes since the last successful review")
 
 // Failure classes a caller distinguishes with errors.Is. Each returned failure
 // keeps its own specific MAR-authored message (which operation failed).
@@ -69,6 +70,9 @@ type Request struct {
 	RunID, Head, Base string
 	Automatic         bool
 	Limit             int
+	// NoChanges compares the successful checkpoint with Head. It is called
+	// only for an automatic follow-up on the same PR base, before the claim.
+	NoChanges func(context.Context, string, string) (bool, error)
 }
 type Store interface {
 	Admit(context.Context, Request) (Admission, error)
@@ -160,6 +164,8 @@ func admissionResult(a Admission) (Admission, error) {
 		return a, ErrDuplicate
 	case "review_limit_reached":
 		return a, ErrLimit
+	case "no_changes":
+		return a, ErrNoChanges
 	default:
 		return Admission{}, failure.New("stored review admission outcome is invalid")
 	}
@@ -192,6 +198,15 @@ func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 			}
 			if found {
 				rejection = "duplicate_head"
+			}
+			if rejection == "" && st.Checkpoint != nil && st.Checkpoint.Base == r.Base && st.Checkpoint.Head != r.Head && r.NoChanges != nil {
+				unchanged, err := r.NoChanges(ctx, st.Checkpoint.Head, r.Head)
+				if err != nil {
+					return a, failure.Wrap("review changes could not be compared", err)
+				}
+				if unchanged {
+					rejection = "no_changes"
+				}
 			}
 			if rejection == "" && st.Initial && st.Followups >= r.Limit {
 				rejection = "review_limit_reached"

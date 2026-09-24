@@ -164,4 +164,50 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	if _, err = s.Admit(ctx, zero); !errors.Is(err, ErrLimit) {
 		t.Fatalf("zero allows followup: %v", err)
 	}
+	// An empty automatic follow-up is recorded for replay but consumes neither
+	// a review ordinal nor the follow-up allowance, even when the cap is zero.
+	initial := request(6, 80, true)
+	initial.Limit = 0
+	covered, err := s.Admit(ctx, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Complete(ctx, 1, 6, covered); err != nil {
+		t.Fatal(err)
+	}
+	noChange := request(6, 81, true)
+	noChange.Limit = 0
+	noChange.NoChanges = func(_ context.Context, previous, head string) (bool, error) {
+		if previous != initial.Head || head != noChange.Head {
+			t.Fatalf("compared %s to %s", previous, head)
+		}
+		return true, nil
+	}
+	skipped, err := s.Admit(ctx, noChange)
+	if !errors.Is(err, ErrNoChanges) || skipped.Ordinal != covered.Ordinal || skipped.Followups != 0 || skipped.Checkpoint == nil || skipped.Checkpoint.Head != covered.Head {
+		t.Fatalf("no-change admission=%+v err=%v", skipped, err)
+	}
+	noChange.NoChanges = func(context.Context, string, string) (bool, error) {
+		t.Fatal("saved no-change decision was recomputed")
+		return false, nil
+	}
+	replay, err := s.Admit(ctx, noChange)
+	if !errors.Is(err, ErrNoChanges) || replay.Rejection != skipped.Rejection {
+		t.Fatalf("no-change replay=%+v err=%v", replay, err)
+	}
+	changed := request(6, 82, true)
+	changed.Limit = 1
+	changed.NoChanges = func(context.Context, string, string) (bool, error) { return false, nil }
+	accepted, err := s.Admit(ctx, changed)
+	if err != nil || accepted.Ordinal != covered.Ordinal+1 || accepted.Followups != 1 {
+		t.Fatalf("first changed follow-up=%+v err=%v", accepted, err)
+	}
+	manualEmpty := request(6, 83, false)
+	manualEmpty.NoChanges = func(context.Context, string, string) (bool, error) {
+		t.Fatal("manual review was compared")
+		return true, nil
+	}
+	if _, err := s.Admit(ctx, manualEmpty); err != nil {
+		t.Fatal(err)
+	}
 }

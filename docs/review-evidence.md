@@ -319,6 +319,12 @@ with the structured `service` diagnosis and `lambda_request_id`.
 Checks show workflow admission time and link other PR commits/Checks. Admitted runs
 finish and attempt otherwise-valid publication against their original head even
 after updates or merge. GitHub rejection is an explicit failure, not a silent skip.
+Automatic no-change triggers are decided during admission against the last
+successful head on the same PR base. They retain a `no_changes` policy result
+without starting reviewer tasks or creating a Check, review, or reaction; they do
+not consume a follow-up slot. A missing prior commit gets the existing full
+review fallback; other GitHub comparison failures stop admission explicitly
+instead of assuming there are no changes.
 Workflow success output separates orchestration completion from the artifact-derived
 Check status/conclusion. If terminal reporting is unavailable (including the fixture
 workflow without a reporter), review status is explicitly unknown and points to retained

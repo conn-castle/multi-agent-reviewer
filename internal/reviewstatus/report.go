@@ -249,11 +249,12 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	if err != nil {
 		return err
 	}
-	limitReached := false
+	silentSkip := false
 	if preparation != nil {
 		var result struct {
 			Duplicate bool `json:"duplicate_head"`
 			Limit     bool `json:"review_limit_reached"`
+			NoChanges bool `json:"no_changes"`
 		}
 		if json.Unmarshal(preparation, &result) != nil {
 			return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "preparation result is invalid"}
@@ -261,9 +262,9 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		if result.Duplicate {
 			return nil
 		}
-		limitReached = result.Limit
+		silentSkip = result.Limit || result.NoChanges
 	}
-	if limitReached {
+	if silentSkip {
 		*result = Result{RunID: req.RunID, Status: "skipped"}
 		return nil
 	}

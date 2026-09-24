@@ -116,6 +116,23 @@ func TestAdmitGivesUpAfter32Conflicts(t *testing.T) {
 	}
 }
 
+func TestAdmissionComparisonFailureDoesNotClaimReview(t *testing.T) {
+	base, previous := strings.Repeat("b", 40), strings.Repeat("c", 40)
+	api := &fakeAPI{items: map[string]string{"1/2/state": `{"revision":2,"ordinal":1,"initial":true,"checkpoint":{"ordinal":1,"head":"` + previous + `","base":"` + base + `"}}`}}
+	req := admissionRequest()
+	req.NoChanges = func(context.Context, string, string) (bool, error) {
+		return false, errors.New("comparison unavailable")
+	}
+	_, err := (DynamoStore{API: api, Table: "mar-progress"}).Admit(context.Background(), req)
+	if err == nil || failure.Message(err) != "review changes could not be compared" || api.transactCalls != 0 {
+		t.Fatalf("err=%v writes=%d", err, api.transactCalls)
+	}
+	req.Base = strings.Repeat("d", 40)
+	if _, err := (DynamoStore{API: api, Table: "mar-progress"}).Admit(context.Background(), req); err != nil || api.transactCalls != 1 {
+		t.Fatalf("base change should get a full review: err=%v writes=%d", err, api.transactCalls)
+	}
+}
+
 func TestCompleteGivesUpAfter32ConflictsAsBusy(t *testing.T) {
 	admitted := Admission{RunID: "abcdefghijklmnop", Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}
 	raw, _ := json.Marshal(admitted)

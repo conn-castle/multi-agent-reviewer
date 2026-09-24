@@ -25,6 +25,7 @@ import (
 
 type Host struct {
 	ResolveIdentity func(context.Context, string, string, int) (prepare.PullIdentity, error)
+	CompareChanges  func(context.Context, string, string, string, string) (bool, error)
 	Progress        reviewprogress.Store
 	Schemas         func() (normalize.OperationSchemas, error)
 	Store           artifacts.Store

@@ -574,9 +574,12 @@ attempts consume the allowance even when they fail. Each reviewer instance revie
 its own last successful head when that history and its settings still apply;
 otherwise it performs a full review. Explicit `hosted-start` requests bypass the
 limit and automatic same-head deduplication without consuming or resetting the
-allowance. Saving settings does not rerun a commit; raising the limit permits
-later automatic triggers. Exhaustion is silent: MAR creates no check, comment, or
-reaction for that trigger. Admitted failures remain explicit. Draft behavior, timeouts and no cancellation on newer
+allowance. An automatic trigger with no file changes since the last successful
+review of the same PR base also does not consume the allowance or start a review;
+MAR records the skip but creates no Check, comment, or reaction on that new
+commit. Explicit `hosted-start` requests still run. Saving settings does not
+rerun a commit; raising the limit permits later automatic triggers. Exhaustion
+is also silent. Admitted failures remain explicit. Draft behavior, timeouts and no cancellation on newer
 commits remain unchanged.
 
 <a id="connect-codex-in-the-browser"></a>

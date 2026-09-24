@@ -891,6 +891,14 @@ test("admission skips finish before Fargate and accepted work carries a verified
       expect(next.Next).toBeUndefined();
     }
   }
+  const noChange = decision.Choices.find((choice: any) =>
+    choice.Condition.includes('"no_changes"'),
+  );
+  expect(noChange).toBeDefined();
+  expect(states[noChange.Next]).toMatchObject({
+    Type: "Succeed",
+    Output: '{% "no_changes" %}',
+  });
   expect(states[decision.Default].Type).toBe("Fail");
   // Any admission failure, including an exhausted Lambda retry, is reported
   // and ends the execution as prepare_failed; only Lambda service errors retry.

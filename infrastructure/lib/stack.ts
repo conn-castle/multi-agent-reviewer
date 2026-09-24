@@ -1943,6 +1943,15 @@ function reviewDefinition(
       outputs: '{% "review_limit_reached" %}',
     }),
   );
+  admissionDecision.when(
+    sfn.Condition.jsonata(
+      '{% $states.input.admission_result.decision = "no_changes" %}',
+    ),
+    new sfn.Succeed(scope, `${id}AdmissionNoChanges`, {
+      queryLanguage: sfn.QueryLanguage.JSONATA,
+      outputs: '{% "no_changes" %}',
+    }),
+  );
   admissionDecision.otherwise(
     new sfn.Fail(scope, `${id}InvalidAdmission`, {
       error: "invalid_admission_result",

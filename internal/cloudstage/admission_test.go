@@ -129,7 +129,7 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 	for _, tc := range []struct {
 		reason string
 		err    error
-	}{{"duplicate_head", reviewprogress.ErrDuplicate}, {"review_limit_reached", reviewprogress.ErrLimit}} {
+	}{{"duplicate_head", reviewprogress.ErrDuplicate}, {"review_limit_reached", reviewprogress.ErrLimit}, {"no_changes", reviewprogress.ErrNoChanges}} {
 		t.Run(tc.reason, func(t *testing.T) {
 			req := admissionRequest()
 			req.Automatic = true
