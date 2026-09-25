@@ -132,6 +132,70 @@ type causeRequest struct {
 	Fixture           bool   `json:"fixture,omitempty"`
 }
 
+// ExtractionPullFailure proves that an extraction task failed while pulling
+// its pinned image, before its container or model process could start. The
+// workflow may retry only this case; other task failures remain terminal.
+type ExtractionPullFailure struct {
+	RunID                  string
+	Bucket                 string
+	Provider               string
+	ReviewerID             string
+	ProviderAttemptID      string
+	NormalizationAttemptID string
+	ClusterARN             string
+	TaskDefinitionARN      string
+	Image                  string
+}
+
+func RetryableExtractionPull(errorName, rawCause string, expected ExtractionPullFailure) bool {
+	if errorName != "States.TaskFailed" || len(rawCause) == 0 || len(rawCause) > maxCauseBytes ||
+		expected.RunID == "" || expected.Bucket == "" || expected.Provider == "" ||
+		expected.ProviderAttemptID == "" || expected.NormalizationAttemptID == "" ||
+		expected.ClusterARN == "" || expected.TaskDefinitionARN == "" || expected.Image == "" {
+		return false
+	}
+	var task taskCause
+	if json.Unmarshal([]byte(rawCause), &task) != nil ||
+		task.StopCode != "TaskFailedToStart" || !task.StartedAt.IsZero() ||
+		task.TaskARN == "" || task.CreatedAt.IsZero() || task.StoppedAt.IsZero() ||
+		task.ClusterARN != expected.ClusterARN || task.TaskDefinitionARN != expected.TaskDefinitionARN ||
+		len(task.Containers) != 1 || !strings.Contains(task.StoppedReason, "CannotPullContainerError") {
+		return false
+	}
+	container := task.Containers[0]
+	if container.Name != "host" || container.Image != expected.Image ||
+		container.ExitCode != nil || !container.StartedAt.IsZero() ||
+		(container.LastStatus != "STOPPED" && container.LastStatus != "PENDING") {
+		return false
+	}
+	var request struct {
+		RunID                  string `json:"run_id"`
+		Bucket                 string `json:"bucket"`
+		Provider               string `json:"provider"`
+		ReviewerID             string `json:"reviewer_id"`
+		ProviderAttemptID      string `json:"provider_attempt_id"`
+		NormalizationAttemptID string `json:"normalization_attempt_id"`
+	}
+	rawRequest := ""
+	for _, override := range task.Overrides.ContainerOverrides {
+		for _, item := range override.Environment {
+			if item.Name == "MAR_CLOUD_REQUEST" {
+				if override.Name != "host" || rawRequest != "" || item.Value == "" {
+					return false
+				}
+				rawRequest = item.Value
+			}
+		}
+	}
+	if rawRequest == "" || json.Unmarshal([]byte(rawRequest), &request) != nil {
+		return false
+	}
+	return request.RunID == expected.RunID && request.Bucket == expected.Bucket &&
+		request.Provider == expected.Provider && request.ReviewerID == expected.ReviewerID &&
+		request.ProviderAttemptID == expected.ProviderAttemptID &&
+		request.NormalizationAttemptID == expected.NormalizationAttemptID
+}
+
 type taskContainer struct {
 	ContainerARN string       `json:"ContainerArn"`
 	ExitCode     *int         `json:"ExitCode"`

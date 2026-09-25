@@ -85,10 +85,11 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 // Result is the same artifact-derived health projection sent to GitHub, not a
 // second persisted status. Unknown remains explicit when reporting cannot finish.
 type Result struct {
-	RunID      string        `json:"run_id,omitempty"`
-	Status     string        `json:"status,omitempty"`
-	Conclusion string        `json:"conclusion,omitempty"`
-	Branch     *BranchResult `json:"branch,omitempty"`
+	RunID           string        `json:"run_id,omitempty"`
+	Status          string        `json:"status,omitempty"`
+	Conclusion      string        `json:"conclusion,omitempty"`
+	Branch          *BranchResult `json:"branch,omitempty"`
+	ExtractionRetry *bool         `json:"extraction_retry,omitempty"`
 }
 
 // ServiceFailureClass is the report classification of an unclassified AWS

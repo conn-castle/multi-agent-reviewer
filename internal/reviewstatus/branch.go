@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
@@ -27,10 +28,19 @@ import (
 // when present, the orchestration failure is durably recorded first. Run and
 // attempt identities come from the execution input, not this payload.
 type ExtractionReport struct {
-	ReviewerID        string       `json:"reviewer_id"`
-	Provider          string       `json:"provider"`
-	ProviderAttemptID string       `json:"provider_attempt_id"`
-	TaskFailure       *TaskFailure `json:"task_failure,omitempty"`
+	ReviewerID        string                `json:"reviewer_id"`
+	Provider          string                `json:"provider"`
+	ProviderAttemptID string                `json:"provider_attempt_id"`
+	TaskFailure       *TaskFailure          `json:"task_failure,omitempty"`
+	RetryProbe        *ExtractionRetryProbe `json:"retry_probe,omitempty"`
+}
+
+// ExtractionRetryProbe is used before recording a caught task failure. Static
+// workflow identities bind the AWS task cause to the exact extraction task.
+type ExtractionRetryProbe struct {
+	ClusterARN        string `json:"cluster_arn"`
+	TaskDefinitionARN string `json:"task_definition_arn"`
+	Image             string `json:"image"`
 }
 
 // TaskFailure is a caught Step Functions task error name and cause.
@@ -80,6 +90,21 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 	}
 	ctx = telemetry.Reviewer(ctx, branch.Provider, branch.ReviewerKey(), branch.ProviderAttemptID)
 	ctx = logctx.With(ctx, "provider_attempt_id", branch.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
+	if probe := report.RetryProbe; probe != nil {
+		if report.TaskFailure == nil {
+			return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "extraction retry probe requires a task failure"}
+		}
+		retry := launchreconcile.RetryableExtractionPull(report.TaskFailure.Error, report.TaskFailure.Cause, launchreconcile.ExtractionPullFailure{
+			RunID: req.RunID, Bucket: req.Bucket, Provider: branch.Provider, ReviewerID: branch.ReviewerKey(),
+			ProviderAttemptID: branch.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID,
+			ClusterARN: probe.ClusterARN, TaskDefinitionARN: probe.TaskDefinitionARN, Image: probe.Image,
+		})
+		if retry {
+			slog.WarnContext(ctx, "extraction_prestart_pull_retry", "run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider, "provider_attempt_id", branch.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(report.TaskFailure.Cause))
+		}
+		*result = Result{RunID: req.RunID, ExtractionRetry: &retry}
+		return nil
+	}
 	var recordErr error
 	taskARN := ""
 	if f := report.TaskFailure; f != nil {

@@ -1107,6 +1107,71 @@ func TestReconcileAcceptsAmazonECSUnknownTaskFailedToStartCause(t *testing.T) {
 	}
 }
 
+func TestRetryableExtractionPullFromLiveECSCause(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "live-task-failed-to-start.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var live map[string]any
+	if err := json.Unmarshal(raw, &live); err != nil {
+		t.Fatal(err)
+	}
+	expected := ExtractionPullFailure{
+		RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Provider: "claude", ReviewerID: "claude-low",
+		ProviderAttemptID: "claudeattempt01", NormalizationAttemptID: "normalization0001",
+		ClusterARN: live["ClusterArn"].(string), TaskDefinitionARN: live["TaskDefinitionArn"].(string),
+		Image: live["Containers"].([]any)[0].(map[string]any)["Image"].(string),
+	}
+	request, _ := json.Marshal(map[string]any{
+		"run_id": expected.RunID, "bucket": expected.Bucket, "provider": expected.Provider,
+		"reviewer_id": expected.ReviewerID, "provider_attempt_id": expected.ProviderAttemptID,
+		"normalization_attempt_id": expected.NormalizationAttemptID, "fixture": false,
+	})
+	live["Overrides"].(map[string]any)["ContainerOverrides"].([]any)[0].(map[string]any)["Environment"].([]any)[0].(map[string]any)["Value"] = string(request)
+	encode := func(task map[string]any) string {
+		b, e := json.Marshal(task)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return string(b)
+	}
+	cause := encode(live)
+	if !RetryableExtractionPull("States.TaskFailed", cause, expected) {
+		t.Fatal("live pre-start image-pull cause was not retryable")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(map[string]any, *ExtractionPullFailure)
+	}{
+		{"container started", func(task map[string]any, _ *ExtractionPullFailure) {
+			task["Containers"].([]any)[0].(map[string]any)["StartedAt"] = 1789184801158
+		}},
+		{"task started", func(task map[string]any, _ *ExtractionPullFailure) { task["StartedAt"] = 1789184801158 }},
+		{"container exited", func(task map[string]any, _ *ExtractionPullFailure) {
+			task["Containers"].([]any)[0].(map[string]any)["ExitCode"] = 1
+		}},
+		{"different task definition", func(_ map[string]any, want *ExtractionPullFailure) { want.TaskDefinitionARN += ":other" }},
+		{"different image", func(_ map[string]any, want *ExtractionPullFailure) { want.Image += "other" }},
+		{"different branch", func(_ map[string]any, want *ExtractionPullFailure) { want.ProviderAttemptID = "otherattempt0001" }},
+		{"not a pull failure", func(task map[string]any, _ *ExtractionPullFailure) { task["StoppedReason"] = "OutOfMemoryError" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var task map[string]any
+			if err := json.Unmarshal([]byte(cause), &task); err != nil {
+				t.Fatal(err)
+			}
+			want := expected
+			tc.change(task, &want)
+			if RetryableExtractionPull("States.TaskFailed", encode(task), want) {
+				t.Fatal("unproven pre-start image pull was retried")
+			}
+		})
+	}
+	if RetryableExtractionPull("AmazonECS.Unknown", cause, expected) || RetryableExtractionPull("States.TaskFailed", "{", expected) {
+		t.Fatal("wrong error or malformed cause was retried")
+	}
+}
+
 func TestReconcileAcceptsPendingContainerAndZeroStartedAt(t *testing.T) {
 	store, event := fixture(t)
 	var cause map[string]any
