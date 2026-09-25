@@ -88,7 +88,11 @@ jobs:
             docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
               --target "$target" --file docker/Dockerfile --tag "$image" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              --metadata-file ".agent-layer/tmp/release-images/$target.json" --push .
+              --metadata-file ".agent-layer/tmp/release-images/$target.json" \
+              --output type=registry,oci-mediatypes=false .
+            digest="$(jq -r '."containerimage.digest"' ".agent-layer/tmp/release-images/$target.json")"
+            docker buildx imagetools inspect --raw "$image@$digest" \
+              | jq -e '.mediaType == "application/vnd.docker.distribution.manifest.v2+json"' > /dev/null
             # GITHUB_TOKEN omits repository metadata from this API response.
             # The authenticated push above verifies workflow write access.
             node scripts/package-release-privacy.mjs after_push --target "$target"
