@@ -1,0 +1,104 @@
+{
+  "Attachments": [
+    {
+      "Details": [
+        {
+          "Name": "redacted",
+          "Value": "redacted"
+        },
+        {
+          "Name": "redacted",
+          "Value": "redacted"
+        },
+        {
+          "Name": "redacted",
+          "Value": "redacted"
+        },
+        {
+          "Name": "redacted",
+          "Value": "redacted"
+        },
+        {
+          "Name": "redacted",
+          "Value": "redacted"
+        }
+      ],
+      "Id": "redacted",
+      "Status": "redacted",
+      "Type": "redacted"
+    }
+  ],
+  "Attributes": [
+    {
+      "Name": "redacted",
+      "Value": "redacted"
+    }
+  ],
+  "AvailabilityZone": "us-east-1a",
+  "ClusterArn": "arn:aws:ecs:us-east-1:123456789012:cluster/cluster",
+  "Connectivity": "redacted",
+  "ConnectivityAt": 1789184765388,
+  "Containers": [
+    {
+      "ContainerArn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id/host",
+      "Cpu": "redacted",
+      "GpuIds": [],
+      "Image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/mar-images@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "ImageDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "LastStatus": "STOPPED",
+      "ManagedAgents": [],
+      "Name": "host",
+      "NetworkBindings": [],
+      "NetworkInterfaces": [
+        {
+          "AttachmentId": "redacted",
+          "PrivateIpv4Address": "redacted"
+        }
+      ],
+      "RuntimeId": "redacted",
+      "TaskArn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id"
+    }
+  ],
+  "Cpu": "redacted",
+  "CreatedAt": 1789184759913,
+  "DesiredStatus": "STOPPED",
+  "EnableExecuteCommand": false,
+  "EphemeralStorage": {
+    "SizeInGiB": 20
+  },
+  "ExecutionStoppedAt": 1789184801063,
+  "Group": "redacted",
+  "InferenceAccelerators": [],
+  "LastStatus": "STOPPED",
+  "LaunchType": "FARGATE",
+  "Memory": "redacted",
+  "Overrides": {
+    "ContainerOverrides": [
+      {
+        "Command": [],
+        "Environment": [
+          {
+            "Name": "MAR_CLOUD_REQUEST",
+            "Value": "{\"run_id\":\"abcdefghijklmnop\",\"repository\":\"acme/widget\",\"pull_number\":1,\"bucket\":\"mar-dev-bucket\",\"provider\":\"antigravity\",\"provider_attempt_id\":\"antigravity00001\"}"
+          }
+        ],
+        "EnvironmentFiles": [],
+        "Name": "host",
+        "ResourceRequirements": []
+      }
+    ],
+    "InferenceAcceleratorOverrides": []
+  },
+  "PlatformVersion": "1.4.0",
+  "PullStartedAt": 1789184770370,
+  "PullStoppedAt": 1789184801158,
+  "StartedBy": "redacted",
+  "StopCode": "TaskFailedToStart",
+  "StoppedAt": 1789184824142,
+  "StoppedReason": "CannotPullContainerError: image manifest unavailable",
+  "StoppingAt": 1789184811108,
+  "Tags": [],
+  "TaskArn": "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id",
+  "TaskDefinitionArn": "arn:aws:ecs:us-east-1:123456789012:task-definition/antigravity:29",
+  "Version": 5
+}

@@ -1133,6 +1133,16 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         ]);
         continue;
       }
+      if (name.includes("ExtractRetryProbe")) {
+        expect(state.Output).toContain('"extraction_retry"');
+        expect(state.Catch).toEqual([
+          expect.objectContaining({
+            ErrorEquals: ["States.ALL"],
+            Output: "{% $states.input %}",
+          }),
+        ]);
+        continue;
+      }
       expect(state.Output).toBe(
         name.endsWith("ReportComplete")
           ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
@@ -1192,7 +1202,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   for (const [name, state] of Object.entries(branches)) {
     if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") continue;
     const next = branches[String(state.Next)];
-    if (name.endsWith("Extract")) {
+    if (/Extract(?:Retry\d)?$/.test(name)) {
       expect(String(state.Next)).toMatch(/ReportExtraction$/);
       continue;
     }
@@ -1534,6 +1544,10 @@ async function runBranch(
       name = next;
       continue;
     }
+    if (state.Type === "Wait") {
+      name = state.Next;
+      continue;
+    }
     if (state.Type === "Pass") {
       input = plain(
         await evaluateField(state.Output ?? "{% $states.input %}", states),
@@ -1829,7 +1843,10 @@ test("each branch extracts after its own review and maps every outcome to a type
         extracts: scenario.extracted ? 1 : 0,
       });
       const reports = calls.filter(
-        (call) => call.kind === "reporting" && call.args.Payload.extraction,
+        (call) =>
+          call.kind === "reporting" &&
+          call.args.Payload.extraction &&
+          !call.args.Payload.extraction.retry_probe,
       );
       expect(reports).toHaveLength(scenario.extracted ? 1 : 0);
       if (!scenario.extracted) continue;
@@ -1870,6 +1887,84 @@ test("each branch extracts after its own review and maps every outcome to a type
     }
   }
   expect(simulated).toBe(2 * scenarios.filter((s) => s.extracted).length);
+});
+
+test("a proven pre-start extraction pull retries without retaining the old failure", async () => {
+  const identity = {
+    provider: "claude",
+    reviewer_id: "claude-low",
+    provider_attempt_id: "a0000000000000001",
+  };
+  const execution = {
+    run_id: "r0000000000000001",
+    bucket: "mar-artifacts",
+    repository: "acme/widgets",
+    pull_number: 7,
+    normalization_attempt_id: "n0000000000000001",
+    providers: [identity],
+  };
+  for (const definition of Object.values(boundMachines(synth()))) {
+    for (const recover of [true, false]) {
+      const { result, calls } = await runBranch(
+        definition,
+        execution,
+        identity,
+        (call) => {
+          if (call.kind === "extract" && (call.index === 0 || !recover)) {
+            return {
+              error: {
+                Error: "States.TaskFailed",
+                Cause: `pre-start-${call.index}`,
+              },
+            };
+          }
+          if (
+            call.kind === "reporting" &&
+            call.args.Payload.extraction?.retry_probe
+          ) {
+            reportContract([], call.args.Payload);
+            return { result: { Payload: { extraction_retry: true } } };
+          }
+          if (call.kind === "reporting" && call.args.Payload.extraction) {
+            return {
+              result: {
+                Payload: {
+                  branch: {
+                    ...identity,
+                    reconciliation: "recorded",
+                    extraction: recover ? "recorded" : "failed",
+                  },
+                },
+              },
+            };
+          }
+          return { result: {} };
+        },
+      );
+      expect(calls.filter((call) => call.kind === "extract")).toHaveLength(
+        recover ? 2 : 3,
+      );
+      expect(
+        calls.filter(
+          (call) =>
+            call.kind === "reporting" &&
+            call.args.Payload.extraction?.retry_probe,
+        ),
+      ).toHaveLength(recover ? 1 : 2);
+      const reports = calls.filter((call) =>
+        call.state.endsWith("ReportExtraction"),
+      );
+      expect(reports).toHaveLength(1);
+      expect(reports[0].args.Payload.extraction.task_failure).toEqual(
+        recover ? null : { error: "States.TaskFailed", cause: "pre-start-2" },
+      );
+      expect(result).toEqual({
+        ...identity,
+        reconciliation: "recorded",
+        extraction: recover ? "recorded" : "failed",
+      });
+    }
+  }
 });
 
 test("relaunch loop is bounded by the launch-attempt contract and names each unreconciled cause", async () => {
@@ -2516,10 +2611,15 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
     const ecs: Record<string, number> = {};
     walkStates(definition, (name, state) => {
       if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
-      const stage = /(Prepare|Review\d|Extract|Normalize|Finalize)$/.exec(
-        name,
-      )![1];
-      const key = stage.startsWith("Review") ? "Review" : stage;
+      const stage =
+        /(Prepare|Review\d|Extract(?:Retry\d)?|Normalize|Finalize)$/.exec(
+          name,
+        )![1];
+      const key = stage.startsWith("Review")
+        ? "Review"
+        : stage.startsWith("Extract")
+          ? "Extract"
+          : stage;
       ecs[key] = Math.max(ecs[key] ?? 0, state.TimeoutSeconds as number);
     });
     expect(ecs).toEqual({
@@ -2605,8 +2705,41 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
           (6 * 100 + 62) +
           (2700 + 155);
     expect({ machine, worstPath }).toEqual({ machine, worstPath: expected });
+    const extractRetryProbes = Object.entries(branch)
+      .filter(([name]) => /ExtractRetryProbe\d+$/.test(name))
+      .map(([, state]) => {
+        // Probes contend for the same serialized reporter as terminal
+        // extraction reports, so they need the same invocation retry policy.
+        expect(state.Retry).toEqual([
+          {
+            ErrorEquals: [
+              "Lambda.TooManyRequestsException",
+              "Lambda.ServiceException",
+              "Lambda.AWSLambdaException",
+              "Lambda.SdkClientException",
+            ],
+            IntervalSeconds: 2,
+            BackoffRate: 2,
+            MaxDelaySeconds: 30,
+            JitterStrategy: "FULL",
+            MaxAttempts: 6,
+          },
+        ]);
+        return worstCase(state);
+      });
+    const extractRetryWaits = Object.entries(branch)
+      .filter(([name]) => /ExtractRetryWait\d+$/.test(name))
+      .map(([, state]) => state.Seconds as number);
+    expect(extractRetryProbes).toHaveLength(2);
+    expect(extractRetryWaits).toEqual([15, 30]);
+    const retryBudget =
+      extractRetryProbes.reduce((sum, seconds) => sum + seconds, 0) +
+      extractRetryWaits.reduce((sum, seconds) => sum + seconds, 0) +
+      2 * one(/Extract$/);
     expect(
-      worstPath + failedLaunches * FAILED_LAUNCH_ALLOWANCE_SECONDS,
+      worstPath +
+        retryBudget +
+        failedLaunches * FAILED_LAUNCH_ALLOWANCE_SECONDS,
     ).toBeLessThan(definition.TimeoutSeconds);
   }
 });
@@ -3768,7 +3901,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
   });
   expect(snapshot.functions.reporting.reserved_concurrency).toBe(1);
   expect(snapshot.workflow).toEqual({
-    timeout_seconds: 18000,
+    timeout_seconds: 25200,
     provider_concurrency: 40,
     platform_version: "LATEST",
   });
@@ -4202,7 +4335,7 @@ test("workflow controls fixture mode and leaves deadline headroom", () => {
     def.includes("MachinePrepare"),
   )) {
     const parsed = parseDefinition(def);
-    expect(parsed.TimeoutSeconds).toBe(5 * 60 * 60);
+    expect(parsed.TimeoutSeconds).toBe(7 * 60 * 60);
     const fixtureMachine = def.includes("FixtureMachinePrepare");
     walkStates(parsed, (name, state) => {
       if (
@@ -4246,7 +4379,7 @@ test("workflow controls fixture mode and leaves deadline headroom", () => {
         expect(state.TimeoutSeconds).toBe(
           name.includes("Finalize") ? 5 * 60 : 45 * 60,
         );
-      } else if (name.endsWith("Extract")) {
+      } else if (/Extract(?:Retry\d)?$/.test(name)) {
         expect(request).toContain(`"fixture": ${fixtureMachine}`);
         for (const forbidden of [
           "product_outcome",

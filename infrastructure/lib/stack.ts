@@ -75,7 +75,7 @@ interface StageTask {
 // whose duration ECS rather than this stack decides. The roster limit of 10
 // enabled reviewers keeps every branch in one Map wave.
 const WORKFLOW_RUNTIME = {
-  timeout_seconds: 5 * 60 * 60,
+  timeout_seconds: 7 * 60 * 60,
   provider_concurrency: 40,
   platform_version: "LATEST",
 };
@@ -425,6 +425,9 @@ export class ReviewerStack extends cdk.Stack {
       authFs,
       accessPoint: accessPoints.codex,
     });
+    extractTask.expectedImage = repository.repositoryUriForDigest(
+      props.imageDigests.codex,
+    );
     const normalizeTask = providerStage(this, "NormalizeTask", {
       cpu: 512,
       memory: 2048,
@@ -489,6 +492,9 @@ export class ReviewerStack extends cdk.Stack {
       s3ReadPatterns: extractionReads,
       s3WritePrefix: "runs/*/extraction/",
     });
+    fixtureExtractTask.expectedImage = repository.repositoryUriForDigest(
+      props.imageDigests.trusted,
+    );
     const fixtureNormalizeTask = trustedStage(this, "FixtureNormalizeTask", {
       cpu: 256,
       memory: 512,
@@ -2034,22 +2040,75 @@ function branch(
     opts.extractionStatus,
     result,
   );
-  const extract = ecsTask(
-    scope,
-    `${id}Extract`,
-    opts.cluster,
-    opts.vpc,
-    opts.extract,
-    opts.modelSg,
-    45 * 60,
-    false,
-    extractRequest(opts.fixture),
-  );
-  extract.addCatch(report, {
-    outputs:
-      '{% $merge([$states.input, {"extraction_failure": $states.errorOutput}]) %}',
-  });
-  extract.next(report);
+  if (!opts.extract.expectedImage) {
+    throw new Error(`${id} extraction is missing its pinned image identity`);
+  }
+  let firstExtract: sfn.CustomState | undefined;
+  let previousRetryInput: sfn.Pass | undefined;
+  // A failed extraction is retried only after the trusted reporter proves from
+  // the ECS task Cause that image pull failed before the container started.
+  // Other failures go straight to the ordinary extraction report.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const extract = ecsTask(
+      scope,
+      attempt === 0 ? `${id}Extract` : `${id}ExtractRetry${attempt + 1}`,
+      opts.cluster,
+      opts.vpc,
+      opts.extract,
+      opts.modelSg,
+      45 * 60,
+      false,
+      extractRequest(opts.fixture),
+    );
+    if (!firstExtract) firstExtract = extract;
+    if (previousRetryInput) previousRetryInput.next(extract);
+    extract.next(report);
+    if (attempt === 2) {
+      extract.addCatch(report, {
+        outputs:
+          '{% $merge([$states.input, {"extraction_failure": $states.errorOutput}]) %}',
+      });
+      break;
+    }
+    const probe = extractionRetryProbe(
+      scope,
+      `${id}ExtractRetryProbe${attempt + 1}`,
+      opts,
+    );
+    extract.addCatch(probe, {
+      outputs:
+        '{% $merge([$states.input, {"extraction_failure": $states.errorOutput}]) %}',
+    });
+    const decision = new sfn.Choice(
+      scope,
+      `${id}ExtractRetryChoice${attempt + 1}`,
+      {
+        queryLanguage: sfn.QueryLanguage.JSONATA,
+      },
+    );
+    probe.next(decision);
+    const wait = new sfn.Wait(scope, `${id}ExtractRetryWait${attempt + 1}`, {
+      time: sfn.WaitTime.duration(cdk.Duration.seconds(15 * (attempt + 1))),
+      queryLanguage: sfn.QueryLanguage.JSONATA,
+    });
+    decision.when(
+      sfn.Condition.jsonata("{% $states.input.extraction_retry = true %}"),
+      wait,
+    );
+    decision.otherwise(report);
+    probe.addCatch(report, { outputs: "{% $states.input %}" });
+    const retryInput = new sfn.Pass(
+      scope,
+      `${id}ExtractRetryInput${attempt + 1}`,
+      {
+        queryLanguage: sfn.QueryLanguage.JSONATA,
+        outputs:
+          '{% $sift($states.input, function($v, $k) {$k != "extraction_failure" and $k != "extraction_retry"}) %}',
+      },
+    );
+    wait.next(retryInput);
+    previousRetryInput = retryInput;
+  }
   const extraction = new sfn.Choice(scope, `${id}ExtractionChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
@@ -2057,7 +2116,7 @@ function branch(
     sfn.Condition.jsonata(
       "{% $states.input.reconciliation.status = 'recorded' %}",
     ),
-    extract,
+    firstExtract!,
   );
   extraction.otherwise(unreconciled);
   const reported = reportThen(
@@ -2119,6 +2178,22 @@ const REPORT_SERVICE_FAILED = "ReportFailed.service";
 // in-process attempt logs WARN while a rerun will follow.
 const REPORT_RETRY_ATTEMPTS = 2;
 
+// Extraction reports and retry probes invoke the same serialized reporter.
+// Keep their Lambda invocation retries aligned; handler failures are separate.
+const REPORTER_INVOCATION_RETRY = {
+  ErrorEquals: [
+    "Lambda.TooManyRequestsException",
+    "Lambda.ServiceException",
+    "Lambda.AWSLambdaException",
+    "Lambda.SdkClientException",
+  ],
+  IntervalSeconds: 2,
+  BackoffRate: 2,
+  MaxDelaySeconds: 30,
+  JitterStrategy: "FULL",
+  MaxAttempts: 6,
+};
+
 // The extraction task exits 0 for verified success, a committed failed
 // manifest, and a skipped native failure alike, so the trusted reporting reader
 // derives the status from durable artifacts. It records a caught task failure
@@ -2155,19 +2230,7 @@ function reportExtraction(
       // Reporting runs with reserved concurrency one; jitter spreads branches
       // that finish together instead of retrying them in lockstep.
       Retry: [
-        {
-          ErrorEquals: [
-            "Lambda.TooManyRequestsException",
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-          ],
-          IntervalSeconds: 2,
-          BackoffRate: 2,
-          MaxDelaySeconds: 30,
-          JitterStrategy: "FULL",
-          MaxAttempts: 6,
-        },
+        REPORTER_INVOCATION_RETRY,
         {
           // The reporter retries a storage or AWS service failure in process
           // for only a few seconds. A longer S3 outage or Step Functions
@@ -2192,6 +2255,50 @@ function reportExtraction(
   });
   report.next(next);
   return report;
+}
+
+function extractionRetryProbe(
+  scope: Construct,
+  id: string,
+  opts: MachineOpts,
+): sfn.CustomState {
+  const probe = new sfn.CustomState(scope, id, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: {
+        FunctionName: opts.extractionStatus.functionArn,
+        Payload: {
+          execution_arn: "{% $states.context.Execution.Id %}",
+          extraction: {
+            reviewer_id: "{% $states.input.reviewer_id %}",
+            provider: "{% $states.input.provider %}",
+            provider_attempt_id: "{% $states.input.provider_attempt_id %}",
+            task_failure: {
+              error: "{% $states.input.extraction_failure.Error %}",
+              cause:
+                "{% $exists($states.input.extraction_failure.Cause) ? $states.input.extraction_failure.Cause : '' %}",
+            },
+            retry_probe: {
+              cluster_arn: opts.cluster.clusterArn,
+              task_definition_arn: opts.extract.definition.taskDefinitionArn,
+              image: opts.extract.expectedImage,
+            },
+          },
+        },
+      },
+      Output:
+        '{% $merge([$states.input, {"extraction_retry": $states.result.Payload.extraction_retry = true}]) %}',
+      TimeoutSeconds: 100,
+      // Probes share the serialized reporter; spread correlated pull failures
+      // across the same bounded invocation retry window as extraction reports.
+      Retry: [REPORTER_INVOCATION_RETRY],
+    },
+  });
+  (probe as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
+    sfn.QueryLanguage.JSONATA;
+  return probe;
 }
 
 function providerLaunchFlow(

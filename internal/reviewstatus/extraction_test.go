@@ -119,6 +119,40 @@ func TestBranchExtractionResultIsDerivedFromArtifacts(t *testing.T) {
 	}
 }
 
+func TestBranchExtractionRetriesOnlyProvenPrestartPull(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "success")
+	probe := &ExtractionRetryProbe{
+		ClusterARN:        "arn:aws:ecs:us-east-1:123456789012:cluster/review",
+		TaskDefinitionARN: "arn:aws:ecs:us-east-1:123456789012:task-definition/extract:1",
+		Image:             "123456789012.dkr.ecr.us-east-1.amazonaws.com/images@sha256:" + strings.Repeat("a", 64),
+	}
+	request, _ := json.Marshal(map[string]any{
+		"run_id": runID, "bucket": h.input.Bucket, "provider": "codex", "reviewer_id": "codex",
+		"provider_attempt_id": "codexattempt0001", "normalization_attempt_id": normID, "fixture": false,
+	})
+	cause, _ := json.Marshal(map[string]any{
+		"TaskArn": taskARN, "ClusterArn": probe.ClusterARN, "TaskDefinitionArn": probe.TaskDefinitionARN,
+		"CreatedAt": 1789184759913, "StoppedAt": 1789184824142, "StopCode": "TaskFailedToStart",
+		"StoppedReason": "CannotPullContainerError: image manifest unavailable",
+		"Containers":    []any{map[string]any{"Name": "host", "Image": probe.Image, "LastStatus": "STOPPED"}},
+		"Overrides":     map[string]any{"ContainerOverrides": []any{map[string]any{"Name": "host", "Environment": []any{map[string]any{"Name": "MAR_CLOUD_REQUEST", "Value": string(request)}}}}},
+	})
+	event := branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed", Cause: string(cause)})
+	event.Extraction.RetryProbe = probe
+	result, err := h.r.ReportResult(context.Background(), event)
+	if err != nil || result.ExtractionRetry == nil || !*result.ExtractionRetry || result.Branch != nil {
+		t.Fatalf("pre-start retry verdict = %+v %v", result, err)
+	}
+	if _, recorded := h.store.objects[extractionKey("codex")]; recorded {
+		t.Fatal("retry probe recorded a terminal extraction failure")
+	}
+	if h.requests != 0 {
+		t.Fatal("retry probe contacted GitHub")
+	}
+}
+
 func TestBranchExtractionReportFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
