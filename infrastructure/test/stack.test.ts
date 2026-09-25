@@ -2707,7 +2707,26 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
     expect({ machine, worstPath }).toEqual({ machine, worstPath: expected });
     const extractRetryProbes = Object.entries(branch)
       .filter(([name]) => /ExtractRetryProbe\d+$/.test(name))
-      .map(([, state]) => worstCase(state));
+      .map(([, state]) => {
+        // Probes contend for the same serialized reporter as terminal
+        // extraction reports, so they need the same invocation retry policy.
+        expect(state.Retry).toEqual([
+          {
+            ErrorEquals: [
+              "Lambda.TooManyRequestsException",
+              "Lambda.ServiceException",
+              "Lambda.AWSLambdaException",
+              "Lambda.SdkClientException",
+            ],
+            IntervalSeconds: 2,
+            BackoffRate: 2,
+            MaxDelaySeconds: 30,
+            JitterStrategy: "FULL",
+            MaxAttempts: 6,
+          },
+        ]);
+        return worstCase(state);
+      });
     const extractRetryWaits = Object.entries(branch)
       .filter(([name]) => /ExtractRetryWait\d+$/.test(name))
       .map(([, state]) => state.Seconds as number);

@@ -2287,6 +2287,8 @@ function extractionRetryProbe(
       Output:
         '{% $merge([$states.input, {"extraction_retry": $states.result.Payload.extraction_retry = true}]) %}',
       TimeoutSeconds: 100,
+      // Probes share the serialized reporter; spread correlated pull failures
+      // across the same bounded retry window as extraction reports.
       Retry: [
         {
           ErrorEquals: [
@@ -2297,7 +2299,9 @@ function extractionRetryProbe(
           ],
           IntervalSeconds: 2,
           BackoffRate: 2,
-          MaxAttempts: 3,
+          MaxDelaySeconds: 30,
+          JitterStrategy: "FULL",
+          MaxAttempts: 6,
         },
       ],
     },
