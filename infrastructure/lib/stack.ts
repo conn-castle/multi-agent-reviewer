@@ -2178,6 +2178,22 @@ const REPORT_SERVICE_FAILED = "ReportFailed.service";
 // in-process attempt logs WARN while a rerun will follow.
 const REPORT_RETRY_ATTEMPTS = 2;
 
+// Extraction reports and retry probes invoke the same serialized reporter.
+// Keep their Lambda invocation retries aligned; handler failures are separate.
+const REPORTER_INVOCATION_RETRY = {
+  ErrorEquals: [
+    "Lambda.TooManyRequestsException",
+    "Lambda.ServiceException",
+    "Lambda.AWSLambdaException",
+    "Lambda.SdkClientException",
+  ],
+  IntervalSeconds: 2,
+  BackoffRate: 2,
+  MaxDelaySeconds: 30,
+  JitterStrategy: "FULL",
+  MaxAttempts: 6,
+};
+
 // The extraction task exits 0 for verified success, a committed failed
 // manifest, and a skipped native failure alike, so the trusted reporting reader
 // derives the status from durable artifacts. It records a caught task failure
@@ -2214,19 +2230,7 @@ function reportExtraction(
       // Reporting runs with reserved concurrency one; jitter spreads branches
       // that finish together instead of retrying them in lockstep.
       Retry: [
-        {
-          ErrorEquals: [
-            "Lambda.TooManyRequestsException",
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-          ],
-          IntervalSeconds: 2,
-          BackoffRate: 2,
-          MaxDelaySeconds: 30,
-          JitterStrategy: "FULL",
-          MaxAttempts: 6,
-        },
+        REPORTER_INVOCATION_RETRY,
         {
           // The reporter retries a storage or AWS service failure in process
           // for only a few seconds. A longer S3 outage or Step Functions
@@ -2288,22 +2292,8 @@ function extractionRetryProbe(
         '{% $merge([$states.input, {"extraction_retry": $states.result.Payload.extraction_retry = true}]) %}',
       TimeoutSeconds: 100,
       // Probes share the serialized reporter; spread correlated pull failures
-      // across the same bounded retry window as extraction reports.
-      Retry: [
-        {
-          ErrorEquals: [
-            "Lambda.TooManyRequestsException",
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-          ],
-          IntervalSeconds: 2,
-          BackoffRate: 2,
-          MaxDelaySeconds: 30,
-          JitterStrategy: "FULL",
-          MaxAttempts: 6,
-        },
-      ],
+      // across the same bounded invocation retry window as extraction reports.
+      Retry: [REPORTER_INVOCATION_RETRY],
     },
   });
   (probe as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
