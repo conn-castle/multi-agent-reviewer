@@ -58,11 +58,11 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.101.0_linux_amd64
 
 FROM runtime-base AS codex
-ENV MAR_NATIVE_VERSION=codex-0.156.1
+ENV MAR_NATIVE_VERSION=codex-0.157.1
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:ded9840babeb511e79738ae708044ae489fbce50db7002b943b3195cf5ae6a25 \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.156.1-linux-x64.tgz \
+ADD --checksum=sha256:7f12677740f439fe4884c7031d9d703e571cecf5ea9fa3a05abd1bbccc2162a8 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.157.1-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -77,21 +77,21 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.282
+ENV MAR_NATIVE_VERSION=claude-2.1.283
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:3afe8535c0cc33f0e24f7b25dab7a1727b8b592196f8496a8bc302ba2161eed3 \
+ADD --checksum=sha256:1859583ce32920595c61ef868bee52e1b1594f7486db209935e01f1e5e804ae2 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.282/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.283/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.2.10-4751581200121856
+ENV MAR_NATIVE_VERSION=antigravity-1.2.11-6016716732497920
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:77cb69251292aa35b0b662f91f704f06dd787b72f7902a62db8c6d692989203e \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.10-4751581200121856/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:c91c62c5e6fa954f5a7e1d7b9ad417d749db4aa60a4ba0b3d604dec1b645d190 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.11-6016716732497920/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \

@@ -26,6 +26,20 @@ func hasSelectedOption(page, id, value string) bool {
 	return end >= 0 && strings.Contains(page[start:start+end], `value="`+value+`" selected`)
 }
 
+func openTag(page, id string) string {
+	needle := `id="` + id + `"`
+	start := strings.Index(page, needle)
+	if start < 0 {
+		return ""
+	}
+	tagStart := strings.LastIndex(page[:start], "<")
+	tagEnd := strings.Index(page[start:], ">")
+	if tagStart < 0 || tagEnd < 0 {
+		return ""
+	}
+	return page[tagStart : start+tagEnd]
+}
+
 func TestCustomSelectorChoiceSavesNativeValues(t *testing.T) {
 	f := newFixture(t)
 	store := &settingsMemory{doc: reviewsettings.Empty()}
@@ -60,16 +74,18 @@ func TestCustomSelectorChoiceSavesNativeValues(t *testing.T) {
 	}
 }
 
-func TestAntigravityVariantEditingDerivesEffortAndPreservesOtherModels(t *testing.T) {
-	for _, tc := range []struct{ model, effort, wantModel, wantEffort string }{
-		{"Gemini 3.8 Flash (High)", "low", "gemini-3.8-flash-high", "high"},
-		{"Gemini 3.8 Flash (Medium)", "", "gemini-3.8-flash-medium", "medium"},
-		{"gemini-3.8-flash-low", "forged", "gemini-3.8-flash-low", "low"},
-		{"Gemini 3.1 Pro (High)", "low", "gemini-3.1-pro-high", "high"},
-		{"claude-opus-4-6-thinking", "medium", "claude-opus-4-6-thinking", "medium"},
+func TestAntigravityFixedEffortRejectsConflictsAndHidesTheControl(t *testing.T) {
+	for _, tc := range []struct {
+		model, effort, wantModel, wantEffort string
+		omitEffort                           bool
+	}{
+		{model: "Gemini 3.8 Flash (High)", wantModel: "gemini-3.8-flash-high", wantEffort: "high", omitEffort: true},
+		{model: "Gemini 3.8 Flash (High)", effort: "high", wantModel: "gemini-3.8-flash-high", wantEffort: "high"},
+		{model: "gemini-3.8-flash-medium", effort: "medium", wantModel: "gemini-3.8-flash-medium", wantEffort: "medium"},
+		{model: "claude-opus-4-6-thinking", effort: "medium", wantModel: "claude-opus-4-6-thinking", wantEffort: "medium"},
 	} {
 		for _, repo := range []string{"", "42"} {
-			t.Run(tc.model+"/"+repo, func(t *testing.T) {
+			t.Run(tc.model+"/"+tc.effort+"/"+repo, func(t *testing.T) {
 				f := newFixture(t)
 				store := &settingsMemory{doc: reviewsettings.Empty()}
 				f.h.Settings = store
@@ -78,8 +94,19 @@ func TestAntigravityVariantEditingDerivesEffortAndPreservesOtherModels(t *testin
 				}
 				cookie := f.login(t)
 				page := f.request("GET", "/settings?repository="+repo, nil, cookie)
-				if !hasSelectedOption(page.Body.String(), "antigravity_model", "gemini-3.8-flash-low") {
+				body := page.Body.String()
+				if !hasSelectedOption(body, "antigravity_model", "gemini-3.8-flash-low") {
 					t.Fatal("fixed variant was not selected")
+				}
+				custom := openTag(body, "antigravity_model_custom")
+				if !strings.Contains(custom, `value="gemini-3.8-flash-low"`) || strings.Contains(custom, "Gemini ") {
+					t.Fatalf("custom model input is not the stored native ID: %s", custom)
+				}
+				if !strings.Contains(openTag(body, "antigravity_effort_field"), "hidden") || !strings.Contains(openTag(body, "antigravity_reasoning"), "disabled") {
+					t.Fatal("matching fixed effort was editable on the initial page")
+				}
+				if strings.Contains(openTag(body, "codex_reasoning"), "disabled") {
+					t.Fatal("independent effort was disabled")
 				}
 				form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {repo}}
 				for p, v := range store.doc.Defaults.Reviewers {
@@ -97,7 +124,11 @@ func TestAntigravityVariantEditingDerivesEffortAndPreservesOtherModels(t *testin
 				}
 				form.Del("antigravity_inherit")
 				form.Set("antigravity_model", tc.model)
-				form.Set("antigravity_reasoning", tc.effort)
+				if tc.omitEffort {
+					form.Del("antigravity_reasoning")
+				} else {
+					form.Set("antigravity_reasoning", tc.effort)
+				}
 				response := f.request("POST", "/settings", form, cookie)
 				if response.Code != 303 {
 					t.Fatal(response.Code, response.Body.String())
@@ -121,11 +152,63 @@ func TestAntigravityVariantEditingDerivesEffortAndPreservesOtherModels(t *testin
 					t.Fatal("unrelated provider changed")
 				}
 				page = f.request("GET", "/settings?repository="+repo, nil, cookie)
-				if tc.wantModel == "claude-opus-4-6-thinking" && strings.Contains(page.Body.String(), `id="antigravity_effort_field" hidden`) {
+				body = page.Body.String()
+				effortHidden := strings.Contains(openTag(body, "antigravity_effort_field"), "hidden")
+				effortDisabled := strings.Contains(openTag(body, "antigravity_reasoning"), "disabled")
+				if reviewsettings.AntigravityModelEffort(tc.wantModel) == tc.wantEffort {
+					if !effortHidden || !effortDisabled {
+						t.Fatal("matching fixed effort stayed editable")
+					}
+				} else if effortHidden || effortDisabled {
 					t.Fatal("independent effort hidden")
 				}
 			})
 		}
+	}
+}
+
+func TestAntigravityConflictingEffortIsRejected(t *testing.T) {
+	for _, tc := range []struct{ model, effort, message string }{
+		{"Gemini 3.8 Flash (High)", "low", "fixes reasoning to high"},
+		{"gemini-3.8-flash-low", "forged", "fixes reasoning to low"},
+		{"Gemini 3.1 Pro (High)", "low", "fixes reasoning to high"},
+		{"gemini-3.8-flash-high", "", "reasoning must be a provider effort value"},
+	} {
+		t.Run(tc.model+"/"+tc.effort, func(t *testing.T) {
+			f := newFixture(t)
+			store := &settingsMemory{doc: reviewsettings.Empty()}
+			f.h.Settings = store
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
+			cookie := f.login(t)
+			page := f.request("GET", "/settings", nil, cookie)
+			form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}}
+			for p, v := range store.doc.Defaults.Reviewers {
+				form.Set(p+"_model", v.Model)
+				form.Set(p+"_reasoning", v.Reasoning)
+				form.Set(p+"_enabled", "on")
+			}
+			form.Set("synthesis_model", "gpt-5.6-luna")
+			form.Set("synthesis_reasoning", "low")
+			form.Set("antigravity_model", tc.model)
+			form.Set("antigravity_reasoning", tc.effort)
+			response := f.request("POST", "/settings", form, cookie)
+			body := response.Body.String()
+			if response.Code != 400 || store.saves != 0 || !strings.Contains(body, tc.message) {
+				t.Fatalf("conflict was not rejected: %d saves=%d %s", response.Code, store.saves, body)
+			}
+			if got := store.doc.Defaults.Reviewers["antigravity"]; got.Model != "gemini-3.8-flash-low" || got.Reasoning != "low" {
+				t.Fatalf("rejected save changed stored settings: %+v", got)
+			}
+			if strings.Contains(openTag(body, "antigravity_effort_field"), "hidden") || strings.Contains(openTag(body, "antigravity_reasoning"), "disabled") {
+				t.Fatal("rejected effort stayed hidden")
+			}
+			if tc.effort == "forged" && !strings.Contains(body, `value="forged"`) {
+				t.Fatal("rejected custom effort was not preserved")
+			}
+			if tc.effort == "low" && !hasSelectedOption(body, "antigravity_reasoning", "low") {
+				t.Fatal("rejected effort selection was not preserved")
+			}
+		})
 	}
 }
 

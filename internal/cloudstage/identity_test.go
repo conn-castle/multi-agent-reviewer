@@ -17,7 +17,7 @@ func TestSavedAccountUsesNativeSignInIdentity(t *testing.T) {
 	tests := []struct {
 		provider, path, body, email, id, plan string
 	}{
-		{reviewer.Codex, "auth.json", `{"tokens":{"id_token":"` + testJWT(`{"email":"codex@example.test","https://api.openai.com/auth":{"chatgpt_plan_type":"pro","chatgpt_account_id":"claim-account"}}`) + `","account_id":"selected-account","access_token":"private"}}`, "codex@example.test", "selected-account", "pro"},
+		{reviewer.Codex, "auth.json", `{"tokens":{"id_token":"` + testJWT(`{"email":"codex@example.test","email_verified":true,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro","chatgpt_account_id":"claim-account"}}`) + `","account_id":"selected-account","access_token":"private"}}`, "codex@example.test", "selected-account", "pro"},
 		{reviewer.Grok, "auth.json", `{"https://auth.x.ai::user":{"email":"grok@example.test","user_id":"grok-user","refresh_token":"private"}}`, "grok@example.test", "grok-user", ""},
 		{reviewer.Antigravity, filepath.Join("antigravity-cli", "antigravity-oauth-token"), `{"id_token":"` + testJWT(`{"email":"google@example.test","email_verified":true,"sub":"google-user"}`) + `","token":{"access_token":"private"}}`, "google@example.test", "google-user", ""},
 	}
@@ -34,6 +34,25 @@ func TestSavedAccountUsesNativeSignInIdentity(t *testing.T) {
 			account, err := savedAccount(tt.provider, root)
 			if err != nil || account == nil || account.Email != tt.email || account.ID != tt.id || account.Plan != tt.plan {
 				t.Fatalf("identity not captured from %s sign-in: %+v %v", tt.provider, account, err)
+			}
+		})
+	}
+}
+
+func TestSavedAccountOmitsUnverifiedCodexEmail(t *testing.T) {
+	for _, payload := range []string{
+		`{"email":"unverified@example.test","email_verified":false,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}`,
+		`{"email":"unverified@example.test","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}`,
+	} {
+		t.Run(payload, func(t *testing.T) {
+			root := t.TempDir()
+			body := `{"tokens":{"id_token":"` + testJWT(payload) + `","account_id":"selected-account","access_token":"private"}}`
+			if err := os.WriteFile(filepath.Join(root, "auth.json"), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			account, err := savedAccount(reviewer.Codex, root)
+			if err != nil || account == nil || account.Email != "" || account.ID != "selected-account" || account.Plan != "pro" {
+				t.Fatalf("unverified email was displayed: %+v %v", account, err)
 			}
 		})
 	}

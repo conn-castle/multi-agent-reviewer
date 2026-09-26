@@ -2,6 +2,16 @@
 
 const form = document.getElementById("review-settings-form");
 const fieldsValue = (fields) => [...fields.querySelectorAll("input[name],select[name]")].map(input => input.type === "checkbox" ? input.checked : input.value);
+// Inactive custom inputs stay in place for inheritance restore-by-index, but
+// they are not submitted, so they must not keep the page dirty.
+const submissionValue = (fields) => [...fields.querySelectorAll("input[name],select[name]")].map(input => {
+  if (input.type === "checkbox") return input.checked;
+  if (input.id.endsWith("_custom")) {
+    const choice = document.getElementById(input.id.slice(0, -"_custom".length));
+    if (!choice || choice.value !== "__custom__") return "";
+  }
+  return input.value;
+});
 
 const selectedValue = (id, kind) => {
   const choice = document.getElementById(`${id}_${kind}`);
@@ -19,13 +29,15 @@ const syncCustomChoices = () => {
 
 const syncAntigravityVariant = () => {
   for (const row of form.querySelectorAll('[data-provider="antigravity"]')) {
-  const id = row.dataset.reviewerId;
-  const model = selectedValue(id, "model");
-  const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(/^gemini-.+-(low|medium|high)$/);
-  const effort = document.getElementById(`${id}_reasoning`);
-  const fixed = match ? match[1].toLowerCase() : "";
-  document.getElementById(`${id}_effort_field`).hidden = !!fixed;
-  if (fixed) effort.value = fixed;
+    const id = row.dataset.reviewerId;
+    const model = selectedValue(id, "model");
+    const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(/^gemini-.+-(low|medium|high)$/);
+    const effort = document.getElementById(`${id}_reasoning`);
+    const field = document.getElementById(`${id}_effort_field`);
+    const fixed = match ? match[1].toLowerCase() : "";
+    field.hidden = !!fixed;
+    if (fixed) effort.value = fixed;
+    for (const input of field.querySelectorAll("input,select")) input.disabled = !!fixed;
   }
 };
 syncCustomChoices();
@@ -59,11 +71,11 @@ for (const checkbox of document.querySelectorAll("[data-inherit]")) {
   fields.disabled = checkbox.checked;
 }
 
-const initial = JSON.stringify(fieldsValue(form));
+const initial = JSON.stringify(submissionValue(form));
 const saveButton = form.querySelector("button[type=submit]");
 const saveLabel = saveButton.textContent;
 let submitting = false;
-const changed = () => form.dataset.unsaved === "true" || JSON.stringify(fieldsValue(form)) !== initial;
+const changed = () => form.dataset.unsaved === "true" || JSON.stringify(submissionValue(form)) !== initial;
 const updateSummary = () => {
   syncCustomChoices();
   syncAntigravityVariant();

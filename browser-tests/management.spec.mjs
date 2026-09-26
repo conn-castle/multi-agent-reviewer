@@ -120,6 +120,14 @@ test('installation settings edit reviewer order and derive Antigravity effort', 
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${baseURL}/settings`);
+  const codex = page.locator('[data-provider="codex"]').first();
+  const originalModel = await codex.getByLabel('Model', { exact: true }).inputValue();
+  await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+  await codex.getByLabel('Model', { exact: true }).selectOption('__custom__');
+  await codex.getByLabel('Custom model ID').fill('temporary-model');
+  await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
+  await codex.getByLabel('Model', { exact: true }).selectOption(originalModel);
+  await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
   const rows = page.locator('#review-settings-form [data-reviewer-id]');
   const originalCount = await rows.count();
   await page.locator('#new-reviewer-provider').selectOption('claude');
@@ -144,6 +152,7 @@ test('installation settings edit reviewer order and derive Antigravity effort', 
   await antigravity.getByLabel('Model variant').selectOption('gemini-3.8-flash-high');
   await expect(antigravity.getByLabel('Reasoning effort')).toHaveValue('high');
   await expect(antigravity.getByLabel('Reasoning effort')).toBeHidden();
+  await expect(antigravity.getByLabel('Reasoning effort')).toBeDisabled();
   await expect(antigravity.getByLabel('Custom model ID')).toBeHidden();
   await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
   expect(errors).toEqual([]);
@@ -167,7 +176,9 @@ test('custom model and effort remain editable without JavaScript', async ({ brow
     expect(body.get('codex_reasoning')).toBe('__custom__');
     expect(body.get('codex_reasoning_custom')).toBe('custom-effort');
     const antigravity = page.locator('[data-provider="antigravity"]').first();
-    await expect(antigravity.getByLabel('Reasoning effort', { exact: true })).toBeVisible();
+    await expect(antigravity.getByLabel('Reasoning effort', { exact: true })).toBeHidden();
+    await expect(antigravity.locator('#antigravity_reasoning')).toBeDisabled();
+    await expect(antigravity.locator('#antigravity_model_custom')).toHaveValue('gemini-3.8-flash-low');
   } finally {
     await context.close();
   }

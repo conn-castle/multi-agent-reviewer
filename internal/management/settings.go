@@ -52,7 +52,7 @@ type settingsRow struct {
 	DefaultEnabled                          bool
 	Error                                   string
 	InvalidField                            string
-	ModelDisplay, DefaultModelDisplay       string
+	EffortFixed                             bool
 	ModelChoices, EffortChoices             []string
 	ModelChoice, DefaultModelChoice         string
 	EffortChoice, DefaultEffortChoice       string
@@ -334,7 +334,10 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				row.Reasoning = submittedChoice(r, row.ID+"_reasoning")
 				if row.Provider == "antigravity" {
 					row.Model = antigravityModelID(row.Model)
-					if fixed := reviewsettings.AntigravityModelEffort(row.Model); fixed != "" {
+					// A fixed Gemini variant has no effort control. Use its effort
+					// only when the control was omitted; a submitted conflict must
+					// fail validation instead of being replaced.
+					if fixed := reviewsettings.AntigravityModelEffort(row.Model); fixed != "" && !r.PostForm.Has(row.ID+"_reasoning") {
 						row.Reasoning = fixed
 					}
 				}
@@ -455,10 +458,13 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	title := "Review settings"
 	for i := range v.Rows {
 		row := &v.Rows[i]
-		row.ModelDisplay, row.DefaultModelDisplay = row.Model, row.DefaultModel
+		fixedEffort := ""
 		if row.Provider == "antigravity" {
-			row.ModelDisplay, row.DefaultModelDisplay = antigravityModelLabel(row.Model), antigravityModelLabel(row.DefaultModel)
+			fixedEffort = reviewsettings.AntigravityModelEffort(row.Model)
 		}
+		// Hide the control only when the stored effort already matches. A
+		// conflict stays visible so saving cannot replace it unnoticed.
+		row.EffortFixed = fixedEffort != "" && row.Reasoning == fixedEffort && row.InvalidField != "reasoning"
 		provider := row.Provider
 		if row.Synthesis {
 			provider = "codex"
@@ -602,18 +608,4 @@ func antigravityModelID(value string) string {
 		}
 	}
 	return value
-}
-
-func antigravityModelLabel(model string) string {
-	level := reviewsettings.AntigravityModelEffort(model)
-	if level == "" {
-		return model
-	}
-	parts := strings.Split(strings.TrimSuffix(model, "-"+level), "-")
-	for i, part := range parts {
-		if part != "" {
-			parts[i] = strings.ToUpper(part[:1]) + part[1:]
-		}
-	}
-	return strings.Join(parts, " ") + " (" + strings.ToUpper(level[:1]) + level[1:] + ")"
 }

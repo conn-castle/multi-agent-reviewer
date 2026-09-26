@@ -1633,7 +1633,8 @@ check) is logged at the level of its state, with `readiness_reason` set to the
 readiness check's category: INFO `management_readiness_not_ready` while GitHub
 is not yet connected (`setup_incomplete`); WARN `management_readiness_not_ready`
 when the GitHub owner must change the installation (`installation_unavailable`,
-`installation_scope_invalid`, `installation_permissions`), the repository list
+`installation_scope_invalid`, `installation_permissions`,
+`installation_permissions_extra`), the repository list
 changed while being read (`repository_list_changed`), or MAR is waiting on an
 external service (`github_unavailable`, `github_rate_limited`, or
 `credentials_unreadable` because Parameter Store throttled, failed with a 5xx,

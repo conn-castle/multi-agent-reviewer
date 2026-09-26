@@ -82,17 +82,17 @@
               <option value="__custom__" {{if eq .ModelChoice "__custom__"}}selected{{end}}>Custom model ID…</option>
             </select>
             <label for="{{.ID}}_model_custom" class="custom-choice">Custom model ID (when Custom selected)</label>
-            <input id="{{.ID}}_model_custom" name="{{.ID}}_model_custom" class="custom-choice" value="{{.ModelDisplay}}" data-default="{{.DefaultModelDisplay}}" maxlength="140" spellcheck="false" autocomplete="off" {{if eq .ModelChoice "__custom__"}}required{{end}}>
+            <input id="{{.ID}}_model_custom" name="{{.ID}}_model_custom" class="custom-choice" value="{{.Model}}" data-default="{{.DefaultModel}}" maxlength="140" spellcheck="false" autocomplete="off" {{if eq .ModelChoice "__custom__"}}required{{end}}>
             {{if eq .Provider "antigravity"}}<small class="input-help">Gemini model variants determine reasoning effort automatically.</small>{{end}}
           </div>
-          <div id="{{.ID}}_effort_field">
+          <div id="{{.ID}}_effort_field"{{if .EffortFixed}} hidden{{end}}>
             <label for="{{.ID}}_reasoning">Reasoning effort</label>
-            <select id="{{.ID}}_reasoning" name="{{.ID}}_reasoning" data-choice="reasoning" data-default="{{.DefaultEffortChoice}}" required {{if eq .InvalidField "reasoning"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
+            <select id="{{.ID}}_reasoning" name="{{.ID}}_reasoning" data-choice="reasoning" data-default="{{.DefaultEffortChoice}}"{{if .EffortFixed}} disabled{{end}} required {{if eq .InvalidField "reasoning"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
               {{range .EffortChoices}}<option value="{{.}}" {{if eq . $row.EffortChoice}}selected{{end}}>{{.}}</option>{{end}}
               <option value="__custom__" {{if eq .EffortChoice "__custom__"}}selected{{end}}>Custom effort…</option>
             </select>
             <label for="{{.ID}}_reasoning_custom" class="custom-choice">Custom effort (when Custom selected)</label>
-            <input id="{{.ID}}_reasoning_custom" name="{{.ID}}_reasoning_custom" class="custom-choice" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" spellcheck="false" autocomplete="off" {{if eq .EffortChoice "__custom__"}}required{{end}}>
+            <input id="{{.ID}}_reasoning_custom" name="{{.ID}}_reasoning_custom" class="custom-choice" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" spellcheck="false" autocomplete="off"{{if .EffortFixed}} disabled{{end}} {{if eq .EffortChoice "__custom__"}}required{{end}}>
           </div>
           {{if eq .Provider "claude"}}<div>
             <label for="{{.ID}}_review_intensity">Review intensity</label>

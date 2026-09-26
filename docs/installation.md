@@ -539,13 +539,16 @@ fix. Removing the field only from live settings does not make newer immutable
 run snapshots readable by old code. Do not rewrite or delete retained review
 artifacts as a rollback workaround.
 
-Antigravity Gemini variants are a single model selection, displayed as, for
-example, **Gemini 3.8 Flash (High)**. MAR stores the native ID
-`gemini-3.8-flash-high` and derives the matching effort automatically; there is
-no separate effort choice for these variants. Native IDs are also accepted through Custom.
-Other Antigravity models retain
-their independent effort field. The native adapter still sends the matching
-`--model` and `--effort` flags.
+Antigravity Gemini variants are selected by native model ID, for example
+`gemini-3.8-flash-high`. The settings page shows those IDs, not display labels.
+The `-low`, `-medium`, or `-high` suffix fixes reasoning effort, and the effort
+control is omitted while the stored effort already matches. Saving a fixed
+variant without an effort uses that suffix. An explicitly submitted effort that
+conflicts with it is rejected and left unchanged. Custom is prefilled with the
+stored native model ID; a label such as "Gemini 3.8 Flash (High)" is accepted
+only as that same ID. Other Antigravity models keep an independent effort
+field. The native adapter still sends the matching `--model` and `--effort`
+flags.
 
 Repositories use the installation reviewer list until **Use the installation
 reviewer list** is unchecked. A customization replaces the entire list; synthesis

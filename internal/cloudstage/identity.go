@@ -65,7 +65,9 @@ func savedAccount(provider, root string) (*authhandoff.Account, error) {
 		if err != nil {
 			return nil, err
 		}
-		account.Email, _ = claims["email"].(string)
+		if claims["email_verified"] == true {
+			account.Email, _ = claims["email"].(string)
+		}
 		account.ID = tokens.AccountID
 		if namespace, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
 			account.Plan, _ = namespace["chatgpt_plan_type"].(string)
