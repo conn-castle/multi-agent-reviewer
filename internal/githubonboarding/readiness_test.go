@@ -233,6 +233,7 @@ func TestEveryReadinessStateHasItsLevelAndAction(t *testing.T) {
 		{&Error{Reason: "installation_unavailable"}, slog.LevelWarn, "Unsuspend or reinstall"},
 		{&Error{Reason: "installation_scope_invalid"}, slog.LevelWarn, "Only select repositories"},
 		{&Error{Reason: "installation_permissions"}, slog.LevelWarn, "approve any pending permission request; the App must have exactly checks:write, contents:read, pull_requests:write (plus metadata:read)"},
+		{&Error{Reason: "installation_permissions_extra"}, slog.LevelWarn, "Permissions & events, set the unexpected permissions to No access"},
 		{&Error{Reason: "repository_list_changed"}, slog.LevelWarn, "Reload this page"},
 		{&Error{Reason: "credentials_missing"}, slog.LevelError, "GitHub connection recovery"},
 		{&Error{Reason: "credentials_invalid"}, slog.LevelError, "GitHub connection recovery"},
@@ -344,11 +345,15 @@ func TestInstallationCheckLogsOwnerChoicesAsWarnings(t *testing.T) {
 	}
 	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	for _, test := range []struct {
-		name, reason string
-		installation map[string]any
+		name, reason, settingsURL string
+		installation              map[string]any
+		appOwner                  Owner
 	}{
-		{"suspended", "installation_unavailable", map[string]any{"suspended_at": "2026-09-08T00:00:00Z"}},
-		{"unapproved permission", "installation_permissions", map[string]any{"permissions": map[string]string{"metadata": "read"}}},
+		{"suspended", "installation_unavailable", "https://github.com/organizations/acme/settings/installations/2", map[string]any{"suspended_at": "2026-09-08T00:00:00Z"}, Owner{}},
+		{"unapproved permission", "installation_permissions", "https://github.com/organizations/acme/settings/installations/2", map[string]any{"permissions": map[string]string{"metadata": "read"}}, Owner{}},
+		{"extra permissions", "installation_permissions_extra", "https://github.com/organizations/acme/settings/apps/mar-dev/permissions", map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}, Owner{Login: "acme", Type: "Organization"}},
+		{"personal app installed in organization", "installation_permissions_extra", "https://github.com/settings/apps/mar-dev/permissions", map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}, Owner{Login: "publisher", Type: "User"}},
+		{"other organization owns app", "installation_permissions_extra", "https://github.com/organizations/publisher/settings/apps/mar-dev/permissions", map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}, Owner{Login: "publisher", Type: "Organization"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body := map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()}
@@ -356,10 +361,14 @@ func TestInstallationCheckLogsOwnerChoicesAsWarnings(t *testing.T) {
 				body[k] = v
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/app/installations/2" {
+				switch r.URL.Path {
+				case "/app/installations/2":
+					json.NewEncoder(w).Encode(body)
+				case "/app":
+					json.NewEncoder(w).Encode(map[string]any{"id": 1, "slug": "mar-dev", "owner": test.appOwner})
+				default:
 					t.Errorf("unexpected endpoint %s", r.URL.Path)
 				}
-				json.NewEncoder(w).Encode(body)
 			}))
 			defer server.Close()
 			logs := captureLogs(t)
@@ -368,8 +377,7 @@ func TestInstallationCheckLogsOwnerChoicesAsWarnings(t *testing.T) {
 			if err == nil {
 				t.Fatal("unusable installation accepted")
 			}
-			// The owner fixes these in the installation's GitHub settings.
-			if status.SettingsURL != "https://github.com/organizations/acme/settings/installations/2" {
+			if status.SettingsURL != test.settingsURL {
 				t.Fatalf("settings link: %q", status.SettingsURL)
 			}
 			records := logRecords(t, logs, "github_readiness_failed")

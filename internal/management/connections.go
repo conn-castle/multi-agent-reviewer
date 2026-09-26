@@ -64,6 +64,8 @@ type connectionView struct {
 	Refresh, Start, Resume             bool
 	Provider, Name                     string
 	Response, Connected                bool
+	Account                            *authhandoff.Account
+	AccountNote                        string
 }
 
 // Client outcomes of a connection request. The handler renders them as 409
@@ -180,12 +182,22 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 	if err != nil {
 		return v, err
 	}
-	connected, err := handoff.Connected(ctx)
+	connected, account, err := handoff.Connection(ctx)
 	if err != nil {
 		return v, failAttempt("connection_result_read_failed", name+" saved connection could not be read", a.ID, err)
 	}
 	if connected {
 		v.Connected, v.Start = true, out.Status == sfntypes.ExecutionStatusSucceeded || out.Status == sfntypes.ExecutionStatusFailed
+		v.Account = account
+		if account == nil {
+			if c.provider() == "claude" {
+				v.AccountNote = "Claude does not provide account identity through this setup-token sign-in."
+			} else {
+				v.AccountNote = "Account identity is unavailable for this sign-in. Older connections did not record it, and some provider credentials do not include it."
+			}
+		} else if account.Email == "" {
+			v.AccountNote = "This provider did not include an email in the saved sign-in credential."
+		}
 		if (out.Status == sfntypes.ExecutionStatusTimedOut || out.Status == sfntypes.ExecutionStatusAborted) && out.StopDate != nil {
 			v.Start = !now.Before(out.StopDate.Add(17 * time.Minute))
 		}
@@ -226,6 +238,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v co
 	case sfntypes.ExecutionStatusSucceeded:
 		v.Connected = true
 		v.State, v.Message = "Codex sign-in completed", "The native login task completed and stored its credentials in this installation. This confirms the last sign-in, not ongoing account access or that GitHub review setup is complete."
+		v.AccountNote = "Account identity was not captured for this older sign-in. Reconnect to check whether the provider supplies it."
 	case sfntypes.ExecutionStatusFailed:
 		v.State, v.Message = "Connection task failed", "The login task did not complete all steps successfully. Credentials may have been saved if only checkpoint cleanup failed. You can retry; if it keeps failing, ask your AWS operator to inspect the Codex authentication task logs."
 	case sfntypes.ExecutionStatusTimedOut, sfntypes.ExecutionStatusAborted:

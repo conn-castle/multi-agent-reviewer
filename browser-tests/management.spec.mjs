@@ -138,11 +138,37 @@ test('installation settings edit reviewer order and derive Antigravity effort', 
   await expect(rows).toHaveCount(originalCount + 1);
 
   const antigravity = page.locator('[data-provider="antigravity"]').first();
-  await antigravity.getByLabel('Model variant').fill('gemini-custom');
-  await expect(antigravity.getByLabel('Reasoning effort')).toBeEditable();
-  await antigravity.getByLabel('Model variant').fill('Gemini 3.8 Flash (High)');
+  await antigravity.getByLabel('Model variant').selectOption('__custom__');
+  await antigravity.getByLabel('Custom model ID').fill('gemini-custom');
+  await expect(antigravity.getByLabel('Reasoning effort')).toBeVisible();
+  await antigravity.getByLabel('Model variant').selectOption('gemini-3.8-flash-high');
   await expect(antigravity.getByLabel('Reasoning effort')).toHaveValue('high');
-  await expect(antigravity.getByLabel('Reasoning effort')).toHaveAttribute('readonly', '');
+  await expect(antigravity.getByLabel('Reasoning effort')).toBeHidden();
+  await expect(antigravity.getByLabel('Custom model ID')).toBeHidden();
   await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
   expect(errors).toEqual([]);
+});
+
+test('custom model and effort remain editable without JavaScript', async ({ browser }) => {
+  const context = await browser.newContext({ javaScriptEnabled: false });
+  try {
+    const page = await context.newPage();
+    await page.goto(`${baseURL}/settings`);
+    const codex = page.locator('[data-provider="codex"]').first();
+    await codex.getByLabel('Model', { exact: true }).selectOption('__custom__');
+    await codex.getByLabel('Custom model ID').fill('custom-model-id');
+    await codex.getByLabel('Reasoning effort', { exact: true }).selectOption('__custom__');
+    await codex.getByLabel('Custom effort').fill('custom-effort');
+    const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
+    await page.getByRole('button', { name: 'Save installation defaults' }).click();
+    const body = new URLSearchParams((await submitted).postData());
+    expect(body.get('codex_model')).toBe('__custom__');
+    expect(body.get('codex_model_custom')).toBe('custom-model-id');
+    expect(body.get('codex_reasoning')).toBe('__custom__');
+    expect(body.get('codex_reasoning_custom')).toBe('custom-effort');
+    const antigravity = page.locator('[data-provider="antigravity"]').first();
+    await expect(antigravity.getByLabel('Reasoning effort', { exact: true })).toBeVisible();
+  } finally {
+    await context.close();
+  }
 });

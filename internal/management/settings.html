@@ -3,7 +3,7 @@
   <p class="back-link"><a href="/">← Back to workspace</a></p>
   <section class="card settings-scope" aria-labelledby="scope-heading">
     <h2 id="scope-heading">{{if .Settings.Repository.ID}}{{.Settings.Repository.Name}}{{else}}Installation defaults{{end}}</h2>
-    <form method="get" action="/settings" id="settings-scope-form">
+    {{if .Settings.Repositories}}<form method="get" action="/settings" id="settings-scope-form">
       <label for="repository">Installation or repository</label>
       <div class="scope-controls">
         <select id="repository" name="repository">
@@ -13,9 +13,9 @@
         <button class="secondary">View settings</button>
       </div>
       <small id="scope-switch-help" class="muted" hidden>Choosing a different scope opens its saved settings.</small>
-    </form>
+    </form>{{end}}
     <p class="muted">{{if .Settings.Repository.ID}}Changes here affect <strong>{{.Settings.Repository.Name}}</strong> only. Inherit the installation reviewer list or customize the whole list for this repository.{{else}}Set the starting configuration for every repository. Repository overrides stay unchanged.{{end}}</p>
-    {{if .Settings.RepositoryError}}<p class="settings-notice warning" role="status">{{.Settings.RepositoryError}}{{if .Settings.RepositorySettingsURL}} <a href="{{.Settings.RepositorySettingsURL}}" target="_blank" rel="noopener noreferrer">Open GitHub installation settings</a>{{end}}</p>{{end}}
+    {{if .Settings.RepositoryError}}<p class="settings-notice warning" role="status">{{.Settings.RepositoryError}}{{if .Settings.RepositorySettingsURL}} <a href="{{.Settings.RepositorySettingsURL}}" target="_blank" rel="noopener noreferrer">Open GitHub settings</a>{{end}}</p>{{end}}
     {{if .Settings.ListTruncated}}<p class="settings-notice warning" role="status">The GitHub App can access more repositories than this page lists ({{.Settings.MaxListedRepositories}}). Repositories beyond the list, and stored overrides for repositories the App can no longer access, cannot be edited or removed here; limit the App to fewer repositories in its GitHub installation settings to manage them.</p>{{else if .Settings.ListIncomplete}}<p class="settings-notice warning" role="status">The GitHub repository list is incomplete. Reload this page to retry. Repository overrides that are not listed yet cannot be edited or removed until the full list loads.</p>{{end}}
   </section>
   {{if and (not .Settings.Repository.ID) .Settings.Inaccessible}}
@@ -39,9 +39,9 @@
   {{if .Settings.Saved}}<div class="settings-notice success" role="status"><strong>Settings saved.</strong> New reviews will use this configuration. Running reviews are unchanged.</div>{{end}}
   {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}<p>Your entries are still shown below. <a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a> to discard them.</p></div>{{end}}
 
+  <div id="reviewer-option-catalog" hidden>{{range .Settings.ProviderChoices}}<div data-options-provider="{{.Provider}}"><select data-options-kind="model">{{range .Models}}<option value="{{.}}">{{.}}</option>{{end}}</select><select data-options-kind="reasoning">{{range .Efforts}}<option value="{{.}}">{{.}}</option>{{end}}</select></div>{{end}}</div>
   <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if .Settings.Error}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <datalist id="claude-review-intensities"><option value="low"><option value="medium"><option value="high"></datalist>
     <input type="hidden" name="revision" value="{{.Settings.Revision}}">
     <input type="hidden" name="reviewer_list_version" value="1">
     <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
@@ -74,18 +74,42 @@
         {{if not .Synthesis}}<input type="hidden" name="reviewer_order" value="{{.ID}}"><input type="hidden" name="{{.ID}}_provider" value="{{.Provider}}"><label for="{{.ID}}_label">Label</label><input id="{{.ID}}_label" name="{{.ID}}_label" value="{{.Label}}" data-reviewer-label required><p class="muted">Reviewer ID: <code>{{.ID}}</code>. Each entry runs independently, even with identical settings.</p>{{end}}
         {{if not .Synthesis}}<label class="checkbox-label enabled-control"><input type="checkbox" name="{{.ID}}_enabled" data-reviewer-enabled data-default="{{.DefaultEnabled}}" {{if .Enabled}}checked{{end}}> Reviewer enabled</label>{{end}}
         <div class="model-fields">
-          <div><label for="{{.ID}}_model">{{if eq .Provider "antigravity"}}Model variant{{else}}Model{{end}}</label><input id="{{.ID}}_model" name="{{.ID}}_model" value="{{.ModelDisplay}}" data-default="{{.DefaultModelDisplay}}" maxlength="140" required spellcheck="false" autocomplete="off" {{if eq .Provider "antigravity"}}list="antigravity-model-suggestions" aria-describedby="{{.ID}}_model_help{{if eq .InvalidField "model"}} {{.ID}}_error{{end}}"{{else}}{{if eq .InvalidField "model"}}aria-describedby="{{.ID}}_error"{{end}}{{end}} {{if eq .InvalidField "model"}}aria-invalid="true"{{end}}>{{if eq .Provider "antigravity"}}<small class="input-help" id="{{.ID}}_model_help">Gemini variants include reasoning: choose Low, Medium, or High in the model name. Native model IDs are also accepted.</small>{{end}}</div>
-          <div id="{{.ID}}_effort_field" {{if .FixedReasoning}}hidden{{end}}><label for="{{.ID}}_reasoning">Reasoning effort</label><input id="{{.ID}}_reasoning" name="{{.ID}}_reasoning" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" {{if .FixedReasoning}}readonly{{else}}required{{end}} spellcheck="false" autocomplete="off" list="effort-suggestions" aria-describedby="{{.ID}}_effort_help{{if eq .InvalidField "reasoning"}} {{.ID}}_error{{end}}" {{if eq .InvalidField "reasoning"}}aria-invalid="true"{{end}}><small class="input-help" id="{{.ID}}_effort_help">Native effort, e.g. low, medium, high.</small></div>
-          {{if eq .Provider "claude"}}<div><label for="{{.ID}}_review_intensity">Review intensity</label><input id="{{.ID}}_review_intensity" name="{{.ID}}_review_intensity" value="{{.ReviewIntensity}}" data-default="{{.DefaultReviewIntensity}}" required maxlength="6" pattern="low|medium|high" list="claude-review-intensities" spellcheck="false" autocomplete="off" aria-describedby="{{.ID}}_review_intensity_help{{if eq .InvalidField "review_intensity"}} {{.ID}}_error{{end}}" {{if eq .InvalidField "review_intensity"}}aria-invalid="true"{{end}}><small class="input-help" id="{{.ID}}_review_intensity_help">Native /review level: low, medium, or high. Does not change reasoning effort.</small></div>{{end}}
+          {{$row := .}}
+          <div>
+            <label for="{{.ID}}_model">{{if eq .Provider "antigravity"}}Model variant{{else}}Model{{end}}</label>
+            <select id="{{.ID}}_model" name="{{.ID}}_model" data-choice="model" data-default="{{.DefaultModelChoice}}" required {{if eq .InvalidField "model"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
+              {{range .ModelChoices}}<option value="{{.}}" {{if eq . $row.ModelChoice}}selected{{end}}>{{.}}</option>{{end}}
+              <option value="__custom__" {{if eq .ModelChoice "__custom__"}}selected{{end}}>Custom model ID…</option>
+            </select>
+            <label for="{{.ID}}_model_custom" class="custom-choice">Custom model ID (when Custom selected)</label>
+            <input id="{{.ID}}_model_custom" name="{{.ID}}_model_custom" class="custom-choice" value="{{.ModelDisplay}}" data-default="{{.DefaultModelDisplay}}" maxlength="140" spellcheck="false" autocomplete="off" {{if eq .ModelChoice "__custom__"}}required{{end}}>
+            {{if eq .Provider "antigravity"}}<small class="input-help">Gemini model variants determine reasoning effort automatically.</small>{{end}}
+          </div>
+          <div id="{{.ID}}_effort_field">
+            <label for="{{.ID}}_reasoning">Reasoning effort</label>
+            <select id="{{.ID}}_reasoning" name="{{.ID}}_reasoning" data-choice="reasoning" data-default="{{.DefaultEffortChoice}}" required {{if eq .InvalidField "reasoning"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
+              {{range .EffortChoices}}<option value="{{.}}" {{if eq . $row.EffortChoice}}selected{{end}}>{{.}}</option>{{end}}
+              <option value="__custom__" {{if eq .EffortChoice "__custom__"}}selected{{end}}>Custom effort…</option>
+            </select>
+            <label for="{{.ID}}_reasoning_custom" class="custom-choice">Custom effort (when Custom selected)</label>
+            <input id="{{.ID}}_reasoning_custom" name="{{.ID}}_reasoning_custom" class="custom-choice" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" spellcheck="false" autocomplete="off" {{if eq .EffortChoice "__custom__"}}required{{end}}>
+          </div>
+          {{if eq .Provider "claude"}}<div>
+            <label for="{{.ID}}_review_intensity">Review intensity</label>
+            <select id="{{.ID}}_review_intensity" name="{{.ID}}_review_intensity" data-default="{{.DefaultReviewIntensity}}" required {{if eq .InvalidField "review_intensity"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
+              <option value="low" {{if eq .ReviewIntensity "low"}}selected{{end}}>low</option>
+              <option value="medium" {{if eq .ReviewIntensity "medium"}}selected{{end}}>medium</option>
+              <option value="high" {{if eq .ReviewIntensity "high"}}selected{{end}}>high</option>
+            </select>
+            <small class="input-help">Native /review level, independent of reasoning effort.</small>
+          </div>{{end}}
         </div>
       </fieldset>
       {{if not .Synthesis}}<div class="actions" data-reviewer-actions><button type="button" data-action="duplicate">Duplicate</button><button type="button" data-action="up" aria-label="Move {{.Label}} up">Move up</button><button type="button" data-action="down" aria-label="Move {{.Label}} down">Move down</button><button type="button" data-action="remove">Remove</button></div>{{end}}
       {{if .Error}}<p class="field-error" id="{{.ID}}_error">{{.Error}}</p>{{end}}
     </section>
     {{end}}
-    <datalist id="effort-suggestions"><option value="low"></option><option value="medium"></option><option value="high"></option></datalist>
-    <datalist id="antigravity-model-suggestions"><option value="Gemini 3.8 Flash (High)"></option><option value="Gemini 3.8 Flash (Medium)"></option><option value="Gemini 3.8 Flash (Low)"></option></datalist>
-    <details class="settings-help"><summary>About models and reasoning</summary><p>Use the model ID and reasoning effort accepted by that provider’s native tool. Antigravity Gemini variants determine their own effort; it is saved automatically. Suggestions are not a complete model catalog. Saving checks format and known variant constraints. Availability and account access are checked when a review runs.</p><p>Models can differ in quality, speed, and subscription usage. No model call is made when you save settings.</p></details>
+    <details class="settings-help"><summary>About models and reasoning</summary><p>Suggested choices were captured from Agent Layer dispatch options. Choose Custom for another native model ID or effort. Gemini variants determine their own effort. Saving checks format and known variant constraints; availability and account access are checked when a review runs.</p><p>Models can differ in quality, speed, and subscription usage. No model call is made when you save settings.</p></details>
     <div class="settings-save-bar" data-dirty="{{if .Settings.Error}}true{{else}}false{{end}}">
       <div><strong id="settings-dirty" role="status">{{if .Settings.Error}}Not saved{{else}}No unsaved changes{{end}}</strong><small>Applies to new reviews only</small></div>
       <div class="actions"><a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}" id="settings-discard">Discard changes</a><button type="submit">Save {{if .Settings.Repository.ID}}repository settings{{else}}installation defaults{{end}}</button></div>

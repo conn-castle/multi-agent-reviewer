@@ -50,6 +50,29 @@ func TestConnectedReceiptSurvivesCleanupAndRejectsWrongBinding(t *testing.T) {
 	}
 }
 
+func TestConnectedReceiptCarriesOnlyAccountMetadata(t *testing.T) {
+	client := &fakeSSM{}
+	h := testHandoff(t, client)
+	h.binding.ResultParameter = "/test/result"
+	account := &Account{Email: "person@example.test", ID: "account-123", Plan: "pro"}
+	if err := h.PublishConnectedAccount(context.Background(), account); err != nil {
+		t.Fatal(err)
+	}
+	connected, got, err := h.Connection(context.Background())
+	if err != nil || !connected || got == nil || *got != *account {
+		t.Fatalf("account receipt mismatch: %+v %v", got, err)
+	}
+	raw := client.values[h.binding.ResultParameter]
+	for _, secret := range []string{"access_token", "refresh_token", "id_token"} {
+		if strings.Contains(raw, secret) {
+			t.Fatal("credential material leaked into result")
+		}
+	}
+	if err := h.PublishConnectedAccount(context.Background(), &Account{Email: "bad\naddress"}); err == nil {
+		t.Fatal("unsafe account metadata accepted")
+	}
+}
+
 func TestLifecycleLogsCorrelateWithoutSecrets(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()

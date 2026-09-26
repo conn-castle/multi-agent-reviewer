@@ -3,6 +3,7 @@ package management
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +22,26 @@ var settingsScript []byte
 //go:embed settings.html
 var settingsHTML string
 
+//go:embed reviewer-options.json
+var reviewerOptionsJSON []byte
+
+type reviewerChoices struct {
+	Models  []string `json:"models"`
+	Efforts []string `json:"efforts"`
+}
+
+var reviewerOptionCatalog = func() map[string]reviewerChoices {
+	var catalog struct {
+		Providers map[string]reviewerChoices `json:"providers"`
+	}
+	if err := json.Unmarshal(reviewerOptionsJSON, &catalog); err != nil {
+		panic("invalid generated reviewer options: " + err.Error())
+	}
+	return catalog.Providers
+}()
+
+const customChoice = "__custom__"
+
 type settingsRow struct {
 	Provider, Label                         string
 	ID, Name                                string
@@ -32,11 +53,20 @@ type settingsRow struct {
 	Error                                   string
 	InvalidField                            string
 	ModelDisplay, DefaultModelDisplay       string
-	FixedReasoning                          string
+	ModelChoices, EffortChoices             []string
+	ModelChoice, DefaultModelChoice         string
+	EffortChoice, DefaultEffortChoice       string
+}
+
+type providerChoiceSet struct {
+	Provider string
+	Models   []string
+	Efforts  []string
 }
 
 type settingsView struct {
 	ProviderDefaults            []reviewsettings.Instance
+	ProviderChoices             []providerChoiceSet
 	ReviewersInherited          bool
 	Followups, DefaultFollowups string
 	FollowupsInherited          bool
@@ -72,6 +102,10 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		return
 	}
 	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
+	for _, provider := range reviewsettings.Providers {
+		choices := reviewerOptionCatalog[provider]
+		v.ProviderChoices = append(v.ProviderChoices, providerChoiceSet{Provider: provider, Models: choices.Models, Efforts: choices.Efforts})
+	}
 	id := r.URL.Query().Get("repository")
 	removeID := ""
 	if r.Method == "POST" {
@@ -296,8 +330,8 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					continue
 				}
 				row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
-				row.Model = strings.TrimSpace(r.PostForm.Get(row.ID + "_model"))
-				row.Reasoning = strings.TrimSpace(r.PostForm.Get(row.ID + "_reasoning"))
+				row.Model = submittedChoice(r, row.ID+"_model")
+				row.Reasoning = submittedChoice(r, row.ID+"_reasoning")
 				if row.Provider == "antigravity" {
 					row.Model = antigravityModelID(row.Model)
 					if fixed := reviewsettings.AntigravityModelEffort(row.Model); fixed != "" {
@@ -424,13 +458,55 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		row.ModelDisplay, row.DefaultModelDisplay = row.Model, row.DefaultModel
 		if row.Provider == "antigravity" {
 			row.ModelDisplay, row.DefaultModelDisplay = antigravityModelLabel(row.Model), antigravityModelLabel(row.DefaultModel)
-			row.FixedReasoning = reviewsettings.AntigravityModelEffort(row.Model)
 		}
+		provider := row.Provider
+		if row.Synthesis {
+			provider = "codex"
+		}
+		choices := reviewerOptionCatalog[provider]
+		selectedModel, selectedEffort := row.Model, row.Reasoning
+		if row.InvalidField == "model" {
+			selectedModel = ""
+		}
+		if row.InvalidField == "reasoning" {
+			selectedEffort = ""
+		}
+		row.ModelChoices = choicesWithSaved(choices.Models, selectedModel, row.DefaultModel)
+		row.EffortChoices = choicesWithSaved(choices.Efforts, selectedEffort, row.DefaultReasoning)
+		row.ModelChoice, row.DefaultModelChoice = catalogChoice(row.ModelChoices, row.Model), catalogChoice(row.ModelChoices, row.DefaultModel)
+		row.EffortChoice, row.DefaultEffortChoice = catalogChoice(row.EffortChoices, row.Reasoning), catalogChoice(row.EffortChoices, row.DefaultReasoning)
 		if !row.Synthesis && row.Enabled {
 			v.EnabledCount++
 		}
 	}
 	render(ctx, w, status, page{Title: title, User: session.User, Owner: c.Owner, CSRF: session.CSRF, Settings: &v})
+}
+
+func submittedChoice(r *http.Request, name string) string {
+	value := strings.TrimSpace(r.PostForm.Get(name))
+	if value == customChoice {
+		value = strings.TrimSpace(r.PostForm.Get(name + "_custom"))
+	}
+	return value
+}
+
+func catalogChoice(choices []string, value string) string {
+	for _, choice := range choices {
+		if choice == value {
+			return value
+		}
+	}
+	return customChoice
+}
+
+func choicesWithSaved(catalog []string, values ...string) []string {
+	choices := append([]string(nil), catalog...)
+	for _, value := range values {
+		if value != "" && catalogChoice(choices, value) == customChoice {
+			choices = append(choices, value)
+		}
+	}
+	return choices
 }
 
 // listIncomplete refuses an action that needs a repository missing from an

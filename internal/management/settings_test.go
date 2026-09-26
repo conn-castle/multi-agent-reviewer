@@ -17,6 +17,49 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
+func hasSelectedOption(page, id, value string) bool {
+	start := strings.Index(page, `id="`+id+`"`)
+	if start < 0 {
+		return false
+	}
+	end := strings.Index(page[start:], "</select>")
+	return end >= 0 && strings.Contains(page[start:start+end], `value="`+value+`" selected`)
+}
+
+func TestCustomSelectorChoiceSavesNativeValues(t *testing.T) {
+	f := newFixture(t)
+	store := &settingsMemory{doc: reviewsettings.Empty()}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
+	cookie := f.login(t)
+	page := f.request("GET", "/settings", nil, cookie)
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "synthesis_model": {"gpt-5.6-luna"}, "synthesis_reasoning": {"low"}}
+	for provider, reviewer := range store.doc.Defaults.Reviewers {
+		form.Set(provider+"_model", reviewer.Model)
+		form.Set(provider+"_reasoning", reviewer.Reasoning)
+		form.Set(provider+"_enabled", "on")
+	}
+	form.Set("grok_model", customChoice)
+	form.Set("grok_model_custom", "grok-future")
+	form.Set("grok_reasoning", customChoice)
+	form.Set("grok_reasoning_custom", "bad effort")
+	response := f.request("POST", "/settings", form, cookie)
+	if response.Code != 400 || !hasSelectedOption(response.Body.String(), "grok_reasoning", customChoice) || !strings.Contains(response.Body.String(), `value="bad effort"`) {
+		t.Fatal("invalid custom effort did not remain editable after rejection")
+	}
+	form.Set("grok_reasoning_custom", "future")
+	if response = f.request("POST", "/settings", form, cookie); response.Code != 303 {
+		t.Fatalf("custom selector was not saved: %d %s", response.Code, response.Body.String())
+	}
+	if got := store.doc.Defaults.Reviewers["grok"]; got.Model != "grok-future" || got.Reasoning != "future" {
+		t.Fatalf("custom choice changed during save: %+v", got)
+	}
+	page = f.request("GET", "/settings", nil, cookie)
+	if !hasSelectedOption(page.Body.String(), "grok_model", "grok-future") {
+		t.Fatal("saved custom model was not available as a selected option")
+	}
+}
+
 func TestAntigravityVariantEditingDerivesEffortAndPreservesOtherModels(t *testing.T) {
 	for _, tc := range []struct{ model, effort, wantModel, wantEffort string }{
 		{"Gemini 3.8 Flash (High)", "low", "gemini-3.8-flash-high", "high"},
@@ -35,8 +78,8 @@ func TestAntigravityVariantEditingDerivesEffortAndPreservesOtherModels(t *testin
 				}
 				cookie := f.login(t)
 				page := f.request("GET", "/settings?repository="+repo, nil, cookie)
-				if !strings.Contains(page.Body.String(), `value="Gemini 3.8 Flash (Low)"`) || !strings.Contains(page.Body.String(), `id="antigravity_effort_field" hidden`) {
-					t.Fatal("fixed variant not shown as one friendly selection")
+				if !hasSelectedOption(page.Body.String(), "antigravity_model", "gemini-3.8-flash-low") {
+					t.Fatal("fixed variant was not selected")
 				}
 				form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {repo}}
 				for p, v := range store.doc.Defaults.Reviewers {
@@ -122,7 +165,7 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	}
 	cookie := f.login(t)
 	page := f.request("GET", "/settings", nil, cookie)
-	if !strings.Contains(page.Body.String(), `id="claude_reasoning" name="claude_reasoning" value="high"`) || !strings.Contains(page.Body.String(), `id="claude_review_intensity" name="claude_review_intensity" value="medium"`) {
+	if !hasSelectedOption(page.Body.String(), "claude_reasoning", "high") || !hasSelectedOption(page.Body.String(), "claude_review_intensity", "medium") {
 		t.Fatal("new installation did not display independent high reasoning / medium review intensity")
 	}
 	if strings.Contains(page.Body.String(), "recommends approval or changes") || !strings.Contains(page.Body.String(), "advisory COMMENT review") {
@@ -141,10 +184,14 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	if response.Code != 400 || !strings.Contains(response.Body.String(), `value="--invalid"`) || !strings.Contains(response.Body.String(), `id="codex_error"`) || store.saves != 0 {
 		t.Fatal("invalid form was not preserved", response.Code)
 	}
+	if !hasSelectedOption(response.Body.String(), "codex_model", customChoice) {
+		t.Fatal("invalid custom model did not remain editable after rejection")
+	}
 	if !strings.Contains(response.Body.String(), `<option value="42"`) {
 		t.Fatal("invalid defaults submission lost repository selector")
 	}
-	form.Set("codex_model", "new-default")
+	form.Set("codex_model", customChoice)
+	form.Set("codex_model_custom", "new-default")
 	store.err = errors.New("database unavailable")
 	response = f.request("POST", "/settings", form, cookie)
 	if response.Code != 503 || !strings.Contains(response.Body.String(), `value="new-default"`) || !strings.Contains(response.Body.String(), "edits are preserved") || store.saves != 0 {
@@ -216,7 +263,7 @@ func TestClaudeSettingsSaveIndependentIntensityAndPreserveOldForms(t *testing.T)
 		t.Fatalf("coupled settings: %+v", got)
 	}
 	page = f.request("GET", "/settings", nil, cookie)
-	if !strings.Contains(page.Body.String(), `name="claude_review_intensity" value="low"`) || !strings.Contains(page.Body.String(), `name="claude_reasoning" value="high"`) {
+	if !hasSelectedOption(page.Body.String(), "claude_review_intensity", "low") || !hasSelectedOption(page.Body.String(), "claude_reasoning", "high") {
 		t.Fatal("saved controls not displayed independently")
 	}
 	form.Set("revision", "1")

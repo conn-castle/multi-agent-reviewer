@@ -430,6 +430,12 @@ You never download or copy provider credential files. Claude's native `setup-tok
 command generates its subscription token inside the private task and stores it directly
 in SSM SecureString. The other providers store only their credentials in private EFS.
 No provider credentials are displayed in the workspace or copied to application logs.
+After a new successful sign-in, the workspace shows the account email reported by
+Codex, Grok, or Antigravity's saved sign-in credential, when available. It also
+shows Codex's reported plan and account ID. These details describe the last
+sign-in, not current entitlement; older connections have no captured identity
+until reconnected. Claude's hosted setup-token flow does not provide an account
+email, so its account identity is shown as unavailable.
 
 While waiting, connection status updates in place every two seconds without
 reloading the page. Code-entry forms stay untouched; browsers without JavaScript
@@ -456,8 +462,10 @@ When GitHub access needs attention, the workspace says what is wrong and the ste
 that unblocks it: ask the AWS operator to run `mar github connect` (GitHub not yet
 connected, or App credentials missing or invalid; see
 [GitHub connection recovery](#github-connection-recovery)); unsuspend or
-reinstall the App, choose repository access, or approve pending permissions in
-the App's GitHub installation settings (the page links to them); reload the page
+reinstall the App, choose repository access, approve pending permissions in
+the App's GitHub installation settings, or remove unexpected permissions in
+the GitHub App registration's Permissions & events page (the workspace links to
+the relevant settings when GitHub supplies the App owner); reload the page
 (the repository list changed while loading); or retry shortly (GitHub or Parameter
 Store did not answer correctly). GitHub and AWS error text is never shown.
 If the repository list cannot be loaded completely, the workspace still reports GitHub
@@ -514,7 +522,7 @@ already stored with more than 10 reviewers, the stored input cannot change, so
 the message says it is refused on every redelivery: fix the settings, then
 trigger a new delivery by pushing a commit or reopening the pull request. Because the hosted review Map runs up to 40 reviewers concurrently,
 every allowed roster runs in one wave. Each reviewer row controls enablement, native model ID, and reasoning
-effort. **Final review · Codex** separately controls the model and reasoning used to
+effort through dropdowns with suggestions captured from Agent Layer dispatch options. Select **Custom** to enter another valid native model ID or effort; the suggestions are not a complete catalog, and saving does not prove account access. **Final review · Codex** separately controls the model and reasoning used to
 combine findings; disabling the Codex reviewer does not disable synthesis.
 
 Claude defaults to high **Reasoning effort** and medium **Review intensity**.
@@ -534,8 +542,8 @@ artifacts as a rollback workaround.
 Antigravity Gemini variants are a single model selection, displayed as, for
 example, **Gemini 3.8 Flash (High)**. MAR stores the native ID
 `gemini-3.8-flash-high` and derives the matching effort automatically; there is
-no separate effort choice for these variants. Native IDs are also accepted.
-Suggestions are not an exhaustive catalog. Other Antigravity models retain
+no separate effort choice for these variants. Native IDs are also accepted through Custom.
+Other Antigravity models retain
 their independent effort field. The native adapter still sends the matching
 `--model` and `--effort` flags.
 

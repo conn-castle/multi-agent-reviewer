@@ -776,13 +776,18 @@ func validateInstallation(i installation) error {
 			return fail("installation_permissions", fmt.Sprintf("GitHub App installation is missing %s:%s approval", k, v), nil)
 		}
 	}
+	var extra []string
 	for k, v := range i.Permissions {
 		if k == "metadata" && v == "read" {
 			continue
 		}
 		if expected[k] != v {
-			return fail("installation_permissions", fmt.Sprintf("GitHub App installation has unexpected %s permission", permissionLabel(k)), nil)
+			extra = append(extra, permissionLabel(k))
 		}
+	}
+	if len(extra) != 0 {
+		sort.Strings(extra)
+		return fail("installation_permissions_extra", "GitHub App installation has unexpected permissions: "+strings.Join(extra, ", "), nil)
 	}
 	return nil
 }
