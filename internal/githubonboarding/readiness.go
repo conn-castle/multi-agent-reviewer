@@ -63,7 +63,7 @@ func (e *Error) ReadinessLevel() slog.Level {
 	switch e.Reason {
 	case "setup_incomplete":
 		return slog.LevelInfo
-	case "installation_unavailable", "installation_scope_invalid", "installation_permissions", "repository_list_changed", "github_unavailable", "github_rate_limited":
+	case "installation_unavailable", "installation_scope_invalid", "installation_permissions", "installation_permissions_extra", "repository_list_changed", "github_unavailable", "github_rate_limited":
 		return slog.LevelWarn
 	case "credentials_unreadable":
 		if awsOutage(e) {
@@ -108,6 +108,8 @@ func (e *Error) ReadinessAction() string {
 		return "In the App's GitHub installation settings, choose All repositories or Only select repositories, then reload this page."
 	case "installation_permissions":
 		return "In the App's GitHub installation settings, approve any pending permission request; the App must have exactly " + requiredPermissions() + " (plus metadata:read). Then reload this page."
+	case "installation_permissions_extra":
+		return "In the GitHub App registration's Permissions & events, set the unexpected permissions to No access and save changes; the App must have exactly " + requiredPermissions() + " (plus metadata:read). Then reload this page."
 	case "repository_list_changed":
 		return "Reload this page."
 	case "github_rejected":
@@ -176,6 +178,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	var current struct {
 		installation
 		AppID       int64   `json:"app_id"`
+		AppSlug     string  `json:"app_slug"`
 		SuspendedAt *string `json:"suspended_at"`
 	}
 	if err = a.request(ctx, "read_installation", "GET", fmt.Sprintf("/app/installations/%d", installationID), jwt, nil, &current, http.StatusOK); err != nil {
@@ -191,6 +194,27 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 		return management.InstallationStatus{SettingsURL: settingsURL}, fail("installation_unavailable", "GitHub App installation is unavailable or suspended", nil)
 	}
 	if err = validateInstallation(current.installation); err != nil {
+		var state *Error
+		if errors.As(err, &state) && state.Reason == "installation_permissions_extra" {
+			settingsURL = ""
+			var app struct {
+				ID    int64  `json:"id"`
+				Slug  string `json:"slug"`
+				Owner Owner  `json:"owner"`
+			}
+			if appErr := a.request(ctx, "read_app", "GET", "/app", jwt, nil, &app, http.StatusOK); appErr != nil {
+				slog.WarnContext(ctx, "github_registration_link_unavailable", append([]any{"reason", "read_app_failed"}, errorAttrs(appErr)...)...)
+			} else if app.ID == appID && app.Slug == current.AppSlug && slugPattern.MatchString(app.Slug) && validOwner(app.Owner.Login) {
+				switch app.Owner.Type {
+				case "User":
+					settingsURL = "https://github.com/settings/apps/" + app.Slug + "/permissions"
+				case "Organization":
+					settingsURL = "https://github.com/organizations/" + app.Owner.Login + "/settings/apps/" + app.Slug + "/permissions"
+				}
+			} else {
+				slog.WarnContext(ctx, "github_registration_link_unavailable", "reason", "app_identity_invalid")
+			}
+		}
 		return management.InstallationStatus{SettingsURL: settingsURL}, err
 	}
 	var token struct {

@@ -93,7 +93,14 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	authErr := completeLogin(runErr)
 	if authErr == nil {
 		handoff.Progress(ctx, "credentials_saved")
-		authErr = handoff.PublishConnected(ctx)
+		account, identityErr := savedAccount(req.Provider, durableAuthMount)
+		if identityErr != nil {
+			// Identity is display metadata, not a prerequisite for using saved
+			// credentials. Keep the cause out of logs because it may contain
+			// private credential-path information.
+			slog.WarnContext(ctx, "provider_auth_identity_unavailable", "reason", "credential_metadata_unavailable")
+		}
+		authErr = handoff.PublishConnectedAccount(ctx, account)
 	}
 	handoff.Progress(ctx, "cleanup_starting")
 	return finishNativeAuth(ctx, req.Provider, authErr, handoff.Cleanup)

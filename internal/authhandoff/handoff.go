@@ -41,6 +41,15 @@ type Envelope struct {
 	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 	Response   string      `json:"response,omitempty"`
 	Result     string      `json:"result,omitempty"`
+	Account    *Account    `json:"account,omitempty"`
+}
+
+// Account is non-secret identity information reported by the native sign-in
+// credential. It describes that sign-in, not current subscription entitlement.
+type Account struct {
+	Email string `json:"email,omitempty"`
+	ID    string `json:"id,omitempty"`
+	Plan  string `json:"plan,omitempty"`
 }
 
 type Binding struct {
@@ -80,11 +89,18 @@ func (h *Handoff) Progress(ctx context.Context, event string, attrs ...any) {
 // PublishConnected follows native success and durable credential persistence.
 // This receipt survives temporary approval cleanup.
 func (h *Handoff) PublishConnected(ctx context.Context) error {
+	return h.PublishConnectedAccount(ctx, nil)
+}
+
+func (h *Handoff) PublishConnectedAccount(ctx context.Context, account *Account) error {
 	if h.binding.ResultParameter == "" {
 		return nil
 	}
-	body, err := json.Marshal(Envelope{Kind: "result", Provider: h.binding.Provider, AttemptID: h.binding.AttemptID, HandoffID: h.binding.HandoffID, Result: "connected"})
-	if err != nil {
+	if account != nil && !validAccount(*account) {
+		return ErrInvalid
+	}
+	body, err := json.Marshal(Envelope{Kind: "result", Provider: h.binding.Provider, AttemptID: h.binding.AttemptID, HandoffID: h.binding.HandoffID, Result: "connected", Account: account})
+	if err != nil || len(body) > maxValueBytes {
 		return ErrInvalid
 	}
 	_, err = h.client.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(h.binding.ResultParameter), Value: aws.String(string(body)), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(false)})
@@ -96,18 +112,32 @@ func (h *Handoff) PublishConnected(ctx context.Context) error {
 }
 
 func (h *Handoff) Connected(ctx context.Context) (bool, error) {
+	connected, _, err := h.Connection(ctx)
+	return connected, err
+}
+
+func (h *Handoff) Connection(ctx context.Context) (bool, *Account, error) {
 	if h.binding.ResultParameter == "" {
-		return false, nil
+		return false, nil, nil
 	}
 	raw, found, err := h.get(ctx, h.binding.ResultParameter)
 	if err != nil || !found {
-		return false, err
+		return false, nil, err
 	}
 	env, err := h.decodeEnvelope(raw, "result")
-	if err != nil || env.Result != "connected" || env.Checkpoint != nil || env.Response != "" {
-		return false, ErrInvalid
+	if err != nil || env.Result != "connected" || env.Checkpoint != nil || env.Response != "" || env.Account != nil && !validAccount(*env.Account) {
+		return false, nil, ErrInvalid
 	}
-	return true, nil
+	return true, env.Account, nil
+}
+
+func validAccount(a Account) bool {
+	for _, value := range []string{a.Email, a.ID, a.Plan} {
+		if len(value) > 254 || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\r\n\x00") {
+			return false
+		}
+	}
+	return a.Email != "" || a.ID != "" || a.Plan != ""
 }
 
 // ForgetResult retires a terminal attempt, never a running task's receipt.

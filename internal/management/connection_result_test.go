@@ -73,3 +73,27 @@ func TestSavedConnectionVisibleBeforeTaskExit(t *testing.T) {
 		t.Fatal("foreign result accepted")
 	}
 }
+
+func TestConnectedAccountIdentityAppearsOnlyAfterAuthenticatedSignIn(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
+	f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie)
+	a := currentAttempt(t, f)
+	h, err := f.h.Connections.handoff(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PublishConnectedAccount(context.Background(), &authhandoff.Account{Email: "owner@example.test", ID: "account-42", Plan: "pro"}); err != nil {
+		t.Fatal(err)
+	}
+	cloud.states[a.arn()] = types.ExecutionStatusSucceeded
+	w := f.request("GET", "/connections/codex", nil, cookie)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "owner@example.test") || !strings.Contains(w.Body.String(), "account-42") || !strings.Contains(w.Body.String(), "pro") {
+		t.Fatalf("connected account details absent: HTTP %d", w.Code)
+	}
+	visitor := f.request("GET", "/connections/codex", nil)
+	if strings.Contains(visitor.Body.String(), "owner@example.test") {
+		t.Fatal("account email shown without management session")
+	}
+}
