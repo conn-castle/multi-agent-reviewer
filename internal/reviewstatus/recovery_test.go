@@ -106,7 +106,13 @@ func TestPublishedMarkerRequiresSubmittedExactIdentity(t *testing.T) {
 			}))
 			defer server.Close()
 			found, err := (GitHub{URL: server.URL}).Published(context.Background(), "acme/widget", 7, marker, head, "mar[bot]")
-			if scenario == "other-author" || scenario == "other-commit" {
+			if scenario == "other-author" {
+				if err != nil || found {
+					t.Fatalf("other author blocked reporting: found=%v err=%v", found, err)
+				}
+				return
+			}
+			if scenario == "other-commit" {
 				if err == nil {
 					t.Fatal("accepted ambiguous marker")
 				}

@@ -434,6 +434,28 @@ func (p *publisher) Create(_ context.Context, _, _ string, _ int, r finalize.Rev
 	return p.p, nil
 }
 
+func TestOfferDefersWhileExecutionRunning(t *testing.T) {
+	f := newFixture(t)
+	before := f.tasks.describes
+	f.ex.mu.Lock()
+	f.ex.status[originalARN] = st.ExecutionStatusRunning
+	f.ex.mu.Unlock()
+	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+	if err != nil || ok {
+		t.Fatalf("running execution offer=%v err=%v", ok, err)
+	}
+	if f.tasks.describes != before {
+		t.Fatalf("running execution inspected tasks: before=%d after=%d", before, f.tasks.describes)
+	}
+	f.ex.mu.Lock()
+	f.ex.status[originalARN] = st.ExecutionStatusFailed
+	f.ex.mu.Unlock()
+	ok, err = f.controller.Offer(context.Background(), f.request, originalARN)
+	if err == nil || ok || !strings.Contains(err.Error(), "not confirmed successfully stopped") {
+		t.Fatalf("terminal non-success offer=%v err=%v", ok, err)
+	}
+}
+
 func TestResumePR31Corpus(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

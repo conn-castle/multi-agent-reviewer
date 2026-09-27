@@ -287,7 +287,7 @@ retained in the call history, alongside one native evidence index covering all
 processes. The host still validates source extraction, grouping, and final
 publication.
 
-Agent Layer v0.22.0 is checksum-pinned in the runtime image. It runs under the
+Agent Layer v0.23.0 is checksum-pinned in the runtime image. It runs under the
 same restricted identity and filtered environment as native tools, in a generated
 call-local project and empty Git repository (required by native Codex), with no
 reviewed PR files, repository instructions, or external MCP servers.
@@ -741,13 +741,17 @@ retry state. The finalizer does not add a transactional outbox or a
 delivery of an intent, but would not make GitHub's create-review operation
 idempotent.
 
-Only one finalizer may run for a given run at a time. Step Functions invokes
+Only one finalizer may publish a given run at a time. Step Functions invokes
 it with the synchronous ECS integration and retries the same input only after
 the preceding task has stopped. The initial local driver must enforce the same
-rule. Manually overlapping finalizers are unsupported. Retry verification
-compares only immutable run identity. The guarded terminal update accepts an
-absent or identical GitHub identity and preserves the original successful
-publication identity.
+rule. Recovery is a concurrent redrive of that run, started only after the
+predecessor has stopped. Every finalizer, including that redrive, holds the
+per-run PostgreSQL transaction advisory lock through marker reconciliation,
+GitHub publication, and history recording
+([Manual recovery after a usage limit](#manual-recovery-after-a-usage-limit)).
+Retry verification compares only immutable run identity. The guarded terminal
+update accepts an absent or identical GitHub identity and preserves the
+original successful publication identity.
 
 On every publishable invocation, the finalizer:
 
@@ -780,10 +784,13 @@ interpret it.
 
 Because GitHub does not provide a documented idempotency key for creating pull
 request reviews, this provides effectively-once publication for sequential
-retries, not an exactly-once guarantee. Concurrent finalizers could both miss
-the marker and create duplicates, so a database lock or lease is deferred until
-the product introduces a real concurrent redrive path. Losing or failing to
-discover the marker is another explicit residual duplicate risk.
+retries, not an exactly-once guarantee. Recovery is the concurrent redrive path.
+The per-run PostgreSQL transaction advisory lock serializes finalizers through
+marker reconciliation, GitHub publication, and history recording, as described
+in [Manual recovery after a usage limit](#manual-recovery-after-a-usage-limit),
+so concurrent finalizers cannot both miss the marker. The residual duplicate
+risk is an ambiguous GitHub acceptance, not overlapping finalizers. Losing or
+failing to discover the marker is that same residual.
 
 ### Selected relational database target
 
@@ -1546,10 +1553,13 @@ continues to use the existing workflow/task inventory and terminal reporter.
 All finalizers use the original publication marker and a PostgreSQL transaction
 advisory lock. Submitted-review readback and database reconciliation recover a
 GitHub acceptance whose response or history write was lost. Pending drafts and
-substring copies of the marker are not publication proof; conflicting author,
-commit or duplicate markers fail explicitly. GitHub review creation has no
-transactional idempotency key: an ambiguous external acceptance remains a residual
-risk, not a strict exactly-once guarantee.
+substring copies of the marker are not publication proof. Finalization fails
+closed on a conflicting author, commit, or duplicate marker. Check reporting
+counts only the publishing App's submitted reviews: another author's copy of
+the marker is not this run's publication and does not block reporting, while a
+second marker from that App, or one on a different commit, remains ambiguous.
+GitHub review creation has no transactional idempotency key: an ambiguous
+external acceptance remains a residual risk, not a strict exactly-once guarantee.
 
 Each recovery creates a new **Multi-Agent Review** Check on the original commit.
 Attempt zero keeps the root run as its `external_id`; recovery N uses

@@ -481,11 +481,32 @@ the setup checklist alone does not prove those things.
 
 If the check requests sign-in or reports a subscription limit, reconnect that
 provider to use another account, or wait for its allowance to reset. Reconnecting
-does not retry an already claimed commit; an operator can start a new review of
-the same PR with `hosted-start`, which runs every selected reviewer again rather
-than resuming the failed run. Missing checks require webhook investigation.
+does not retry an already claimed commit. For an eligible usage-limit failure,
+use **Resume review** on that check first: it reuses successful native reviews
+instead of rerunning every reviewer
+([Recover an eligible usage-limit failure](#recover-an-eligible-usage-limit-failure)).
+An operator can start a new review of the same PR with `hosted-start`, which
+runs every selected reviewer again rather than resuming the failed run. Missing
+checks require webhook investigation.
 Operator CLI authentication remains available for recovery; do not use CLI and browser
 login simultaneously for the same provider.
+
+## Recover an eligible usage-limit failure
+
+For an eligible current-format usage-limit failure, the failed Multi-Agent Review
+Check offers **Resume review**. GitHub's **Re-run** control requests the same
+bounded recovery. Only the numeric GitHub identity of the MAR owner or a current
+management administrator can start it. Restore capacity by reconnecting or
+switching the account on the linked management page, or wait for reset, then
+request recovery. The original commit, settings and successful native reviews
+remain pinned; all extractions run again. A different failure or missing evidence
+requires operator investigation. Recovery uses the deployed release and incurs
+provider usage. Each attempt gets a new **Multi-Agent Review** Check with accurate
+running status; the previous Check retains its failure and links to its successor.
+Use **Resume review** or **Re-run** on the latest failed Check; old controls cannot
+start another attempt. Button delivery and required-check mergeability still need
+the private-canary qualification described in
+[review qualification](review-qualification.md#resume-review-qualification).
 
 ## Configure reviews
 
@@ -679,19 +700,3 @@ the workflow identifiers, a MAR-authored `detail`, and `reason` `usage`,
 `archive_failed`, or `unexpected_error` (named by `error_type`); build tools
 keep their own output. The `targets` list in `scripts/package-release.mjs` is
 the only release target list.
-
-
-For an eligible current-format usage-limit failure, the failed Multi-Agent Review
-Check offers **Resume review**. GitHub's **Re-run** control requests the same
-bounded recovery. Only the numeric GitHub identity of the MAR owner or a current
-management administrator can start it. Restore capacity by reconnecting or
-switching the account on the linked management page, or wait for reset, then
-request recovery. The original commit, settings and successful native reviews
-remain pinned; all extractions run again. A different failure or missing evidence
-requires operator investigation. Recovery uses the deployed release and incurs
-provider usage. Each attempt gets a new **Multi-Agent Review** Check with accurate
-running status; the previous Check retains its failure and links to its successor.
-Use **Resume review** or **Re-run** on the latest failed Check; old controls cannot
-start another attempt. Button delivery and required-check mergeability still need
-the private-canary qualification described in
-[review qualification](review-qualification.md#resume-review-qualification).

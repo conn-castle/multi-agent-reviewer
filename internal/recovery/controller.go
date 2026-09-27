@@ -56,6 +56,16 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 		}
 		return false, err
 	}
+	// A failed-report event can arrive while Step Functions still reports
+	// RUNNING, before the execution reaches a terminal state. Stopped rejects
+	// that, and the reporter would record "Resume unavailable" with no action.
+	described, err := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
+	if err != nil {
+		return false, artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
+	}
+	if described.Status == st.ExecutionStatusRunning {
+		return false, nil
+	}
 	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID); err != nil {
 		return false, err
 	}

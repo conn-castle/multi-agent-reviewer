@@ -84,10 +84,12 @@ func (g GitHub) Published(ctx context.Context, repo string, pr int, marker, head
 			return false, err
 		}
 		for _, r := range reviews {
-			if strings.EqualFold(r.State, "PENDING") || r.Submitted == "" || !finalize.HasExactMarker(r.Body, marker) {
+			// Another author's copy of the marker is not this App's publication.
+			// Only the publishing login can make the marker ambiguous.
+			if strings.EqualFold(r.State, "PENDING") || r.Submitted == "" || r.User.Login != login || !finalize.HasExactMarker(r.Body, marker) {
 				continue
 			}
-			if r.ID <= 0 || r.User.Login != login || r.Commit != head || found {
+			if r.ID <= 0 || r.Commit != head || found {
 				return false, failure.New("existing review marker has ambiguous publication identity")
 			}
 			found = true
