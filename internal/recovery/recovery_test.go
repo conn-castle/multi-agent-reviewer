@@ -202,9 +202,10 @@ func (s *executions) GetExecutionHistory(context.Context, *sfn.GetExecutionHisto
 }
 
 type tasks struct {
-	stopping  bool
-	active    bool
-	describes int
+	stopping    bool
+	active      bool
+	noOverrides bool
+	describes   int
 }
 
 func (t *tasks) ListTasks(_ context.Context, in *ecs.ListTasksInput, _ ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
@@ -215,7 +216,11 @@ func (t *tasks) ListTasks(_ context.Context, in *ecs.ListTasksInput, _ ...func(*
 }
 func (t *tasks) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
 	t.describes++
-	return &ecs.DescribeTasksOutput{Tasks: []et.Task{{LastStatus: aws.String("RUNNING"), Overrides: &et.TaskOverride{ContainerOverrides: []et.ContainerOverride{{Environment: []et.KeyValuePair{{Name: aws.String("MAR_CLOUD_REQUEST"), Value: aws.String(`{"run_id":"` + runID + `"}`)}}}}}}}}, nil
+	task := et.Task{LastStatus: aws.String("RUNNING")}
+	if !t.noOverrides {
+		task.Overrides = &et.TaskOverride{ContainerOverrides: []et.ContainerOverride{{Environment: []et.KeyValuePair{{Name: aws.String("MAR_CLOUD_REQUEST"), Value: aws.String(`{"run_id":"` + runID + `"}`)}}}}}
+	}
+	return &ecs.DescribeTasksOutput{Tasks: []et.Task{task}}, nil
 }
 
 type fixture struct {
@@ -435,24 +440,57 @@ func (p *publisher) Create(_ context.Context, _, _ string, _ int, r finalize.Rev
 }
 
 func TestOfferDefersWhileExecutionRunning(t *testing.T) {
+	for _, status := range []st.ExecutionStatus{st.ExecutionStatusRunning, st.ExecutionStatusFailed, st.ExecutionStatusTimedOut, st.ExecutionStatusAborted} {
+		t.Run(string(status), func(t *testing.T) {
+			f := newFixture(t)
+			before := f.tasks.describes
+			for k := range f.s.objects {
+				if strings.Contains(k, "/providers/") && strings.HasSuffix(k, "/manifest.json") {
+					delete(f.s.objects, k)
+					break
+				}
+			}
+			f.ex.mu.Lock()
+			f.ex.status[originalARN] = status
+			f.ex.mu.Unlock()
+			ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+			if err != nil || ok {
+				t.Fatalf("offer=%v err=%v", ok, err)
+			}
+			if f.tasks.describes != before {
+				t.Fatalf("unresumable execution inspected tasks: before=%d after=%d", before, f.tasks.describes)
+			}
+		})
+	}
+}
+
+func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
 	f := newFixture(t)
-	before := f.tasks.describes
-	f.ex.mu.Lock()
-	f.ex.status[originalARN] = st.ExecutionStatusRunning
-	f.ex.mu.Unlock()
+	for k := range f.s.objects {
+		if strings.Contains(k, "/providers/") && strings.HasSuffix(k, "/manifest.json") {
+			delete(f.s.objects, k)
+			break
+		}
+	}
 	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
 	if err != nil || ok {
-		t.Fatalf("running execution offer=%v err=%v", ok, err)
+		t.Fatalf("missing reviewer record offer=%v err=%v", ok, err)
 	}
-	if f.tasks.describes != before {
-		t.Fatalf("running execution inspected tasks: before=%d after=%d", before, f.tasks.describes)
+}
+
+func TestOfferRetriesUntilOriginalCheckExists(t *testing.T) {
+	f := newFixture(t)
+	f.pr.r = reviewprogress.Recovery{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"check_runs":[]}`)
+	}))
+	t.Cleanup(server.Close)
+	f.controller.GitHub = func(context.Context, string) (reviewstatus.GitHub, error) {
+		return reviewstatus.GitHub{URL: server.URL, AppID: 9}, nil
 	}
-	f.ex.mu.Lock()
-	f.ex.status[originalARN] = st.ExecutionStatusFailed
-	f.ex.mu.Unlock()
-	ok, err = f.controller.Offer(context.Background(), f.request, originalARN)
-	if err == nil || ok || !strings.Contains(err.Error(), "not confirmed successfully stopped") {
-		t.Fatalf("terminal non-success offer=%v err=%v", ok, err)
+	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+	if err == nil || ok || !strings.Contains(err.Error(), "original Check identity has not been recorded yet") {
+		t.Fatalf("offer=%v err=%v", ok, err)
 	}
 }
 
@@ -587,7 +625,7 @@ func TestRecoveryDuplicateAndLaterGeneration(t *testing.T) {
 	}
 }
 func TestRecoveryAuthorizationAndInvalidEvidence(t *testing.T) {
-	for _, scenario := range []string{"unauthorized", "mixed", "corrupt", "active-task", "wrong-check", "published"} {
+	for _, scenario := range []string{"unauthorized", "corrupt", "active-task", "wrong-check", "published"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFixture(t)
 			ctx := context.Background()
@@ -595,9 +633,6 @@ func TestRecoveryAuthorizationAndInvalidEvidence(t *testing.T) {
 			switch scenario {
 			case "unauthorized":
 				f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, nil }
-			case "mixed":
-				k := "runs/" + runID + "/" + manifests.ProviderAttemptPath("codex", f.request.Providers[5].ProviderAttemptID)
-				f.s.objects[k] = bytes.ReplaceAll(f.s.objects[k], []byte("usage_limit"), []byte("authentication_required"))
 			case "corrupt":
 				k := "runs/" + runID + "/" + manifests.ProviderOutputPath(f.request.Providers[0].Provider, f.request.Providers[0].ProviderAttemptID)
 				f.s.objects[k] = []byte("corrupt")
@@ -618,6 +653,42 @@ func TestRecoveryAuthorizationAndInvalidEvidence(t *testing.T) {
 		})
 	}
 }
+func TestIneligibleRerunDoesNotFailReporter(t *testing.T) {
+	t.Run("successful check", func(t *testing.T) {
+		f := newFixture(t)
+		f.pr.r = reviewprogress.Recovery{}
+		a := f.action
+		a.Action = "rerequested"
+		arn, err := f.controller.Handle(context.Background(), a)
+		if err != nil || arn != "" || f.ex.starts != 0 || !f.pr.receipts[a.Delivery] {
+			t.Fatalf("arn=%q err=%v starts=%d receipt=%v", arn, err, f.ex.starts, f.pr.receipts[a.Delivery])
+		}
+		if arn, err = f.controller.Handle(context.Background(), a); err != nil || arn != "" || f.ex.starts != 0 {
+			t.Fatalf("redelivery arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+		}
+	})
+	t.Run("authentication required", func(t *testing.T) {
+		f := newFixture(t)
+		k := "runs/" + runID + "/" + manifests.ProviderAttemptPath("codex", f.request.Providers[5].ProviderAttemptID)
+		f.s.objects[k] = bytes.ReplaceAll(f.s.objects[k], []byte("usage_limit"), []byte("authentication_required"))
+		a := f.action
+		a.Action = "rerequested"
+		arn, err := f.controller.Handle(context.Background(), a)
+		if err != nil || arn != "" || f.ex.starts != 0 || !f.pr.receipts[a.Delivery] {
+			t.Fatalf("arn=%q err=%v starts=%d receipt=%v", arn, err, f.ex.starts, f.pr.receipts[a.Delivery])
+		}
+	})
+}
+
+func TestStoppedIgnoresTasksWithoutOverrides(t *testing.T) {
+	f := newFixture(t)
+	f.tasks.active = true
+	f.tasks.noOverrides = true
+	if err := Stopped(context.Background(), f.ex, f.tasks, "cluster", originalARN, runID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRecoveryAmbiguousLaunchReusesClaim(t *testing.T) {
 	for _, started := range []bool{false, true} {
 		t.Run(fmt.Sprint(started), func(t *testing.T) {

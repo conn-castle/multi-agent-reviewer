@@ -327,7 +327,9 @@ capacity. Its success verdict means the injected outcomes were retained.
 
 Development deployment before `ship-pr` does not require these live recovery
 checks to have already passed. Before claiming recovery is fully qualified,
-separately qualify signed requested-action delivery, numeric
+the canary App must subscribe to Check run as well as Pull request; otherwise
+GitHub never delivers the button or Re-run. Separately qualify signed
+requested-action delivery, numeric
 administrator authorization, button removal/reappearance and Check presentation
 against the private canary. A completed Check cannot return to `in_progress`;
 each recovery therefore creates a same-name Check with a distinct attempt identity.

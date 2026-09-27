@@ -50,21 +50,22 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 	if req.StoredInput == nil {
 		return false, nil
 	}
-	if _, err := Inspect(ctx, c.Store, req); err != nil {
-		if errors.Is(err, ErrIneligible) {
-			return false, nil
-		}
-		return false, err
-	}
-	// A failed-report event can arrive while Step Functions still reports
-	// RUNNING, before the execution reaches a terminal state. Stopped rejects
-	// that, and the reporter would record "Resume unavailable" with no action.
+	// Only a successfully finished execution can be resumed. Running, failed,
+	// timed-out, and aborted executions are not eligible, and a reviewer record
+	// missing after the workflow has finished will not appear later. Returning
+	// those as errors would fail every later terminal report.
 	described, err := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 	if err != nil {
 		return false, artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
 	}
-	if described.Status == st.ExecutionStatusRunning {
+	if described.Status != st.ExecutionStatusSucceeded {
 		return false, nil
+	}
+	if _, err := Inspect(ctx, c.Store, req); err != nil {
+		if errors.Is(err, ErrIneligible) || errors.Is(err, stage.ErrMissing) {
+			return false, nil
+		}
+		return false, err
 	}
 	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID); err != nil {
 		return false, err
@@ -90,6 +91,10 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 			return false, e
 		}
 		if check == nil {
+			// This report creates the Check after Offer returns. The error makes
+			// that invocation retry; the retry finds the Check and can attach
+			// Resume. Success here would publish the Check with no action and
+			// no further attempt.
 			return false, failure.New("original Check identity has not been recorded yet")
 		}
 		root = reviewprogress.Recovery{CheckID: check.ID, RunID: req.RunID, OriginalExecution: arn, Execution: arn, Input: manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: req.StoredInput.SizeBytes, SHA256: req.StoredInput.SHA256}}
@@ -119,7 +124,14 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		return "", err
 	}
 	if root.RunID == "" {
-		return "", failure.New("this Check has no recoverable root record")
+		// A Re-run on a Check that was never eligible has nothing to resume.
+		// Remember the delivery so a later root cannot spend this stale click,
+		// and do not fail the serialized reporter.
+		if err := c.Progress.RememberRecoveryDelivery(ctx, reviewprogress.Recovery{RunID: a.RunID}, a.Delivery); err != nil {
+			return "", err
+		}
+		slog.InfoContext(ctx, "review_resume_stale_check", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "no_recovery_root")
+		return "", nil
 	}
 	if !strings.Contains(root.OriginalExecution, ":execution:") {
 		return "", failure.New("original workflow identity is invalid")
@@ -204,6 +216,13 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	}
 	evidence, err := Inspect(ctx, c.Store, req)
 	if err != nil {
+		if errors.Is(err, ErrIneligible) {
+			if e := c.Progress.RememberRecoveryDelivery(ctx, root, a.Delivery); e != nil {
+				return "", e
+			}
+			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation)
+			return "", nil
+		}
 		return "", err
 	}
 	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, root.Execution, a.RunID); err != nil {

@@ -1259,7 +1259,12 @@ A scale-to-zero Go Lambda Function URL receives GitHub App webhooks. It verifies
 the SHA-256 HMAC over the original request bytes using an SSM SecureString secret
 and checks the configured installation. `pull_request` actions `opened`,
 `reopened`, `synchronize`, and `ready_for_review` on open PRs trigger the enabled
-reviewer instances, including draft PRs. Other actions do not start work.
+reviewer instances, including draft PRs. Other pull request actions do not start
+work. The App also subscribes to `check_run`. `requested_action` with identifier
+`resume_review`, and `rerequested`, request manual recovery of an eligible
+usage-limit failure; they do not start a fresh review. An App created before
+that subscription receives neither event until Check run is enabled in its
+GitHub App settings.
 Each handled request emits a structured receipt and terminal decision with safe delivery
 correlation, HTTP status, reason, duration, and run/execution identity when started.
 Payloads, signatures, and credentials are excluded. Receipt without a decision is
@@ -1508,7 +1513,10 @@ provider runners.
 
 `check_run.requested_action` with identifier `resume_review` and GitHub's
 `check_run.rerequested` both request bounded recovery of the original logical
-review. The signed webhook queues the event to the serialized reporter; it does
+review. New Apps subscribe to `pull_request` and `check_run`. An App connected
+earlier receives only pull request events until Check run is enabled under
+Permissions & events; until then these controls never reach the webhook. The
+signed webhook queues the event to the serialized reporter; it does
 not turn either event into a fresh `hosted-start`. An IAM-only authorizer, using
 the management image in `authorize-review` mode, checks the numeric sender against
 the current installation owner or current-generation administrator grant. It

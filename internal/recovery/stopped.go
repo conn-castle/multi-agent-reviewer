@@ -101,6 +101,10 @@ func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, clus
 					return failure.New("active task inventory is incomplete")
 				}
 				for _, t := range details.Tasks {
+					// DescribeTasks omits overrides when a task has none.
+					if t.Overrides == nil {
+						continue
+					}
 					for _, c := range t.Overrides.ContainerOverrides {
 						for _, v := range c.Environment {
 							if aws.ToString(v.Name) == "MAR_CLOUD_REQUEST" {

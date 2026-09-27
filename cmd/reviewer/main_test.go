@@ -726,10 +726,17 @@ type manifestStore struct {
 	objects map[string][]byte
 }
 
+// absentObject is an authoritative S3 miss. A plain "object not found" is not:
+// artifacts.IsNotFound accepts only NoSuchKey/NotFound or HTTP 404.
+type absentObject struct{}
+
+func (absentObject) Error() string       { return "NoSuchKey" }
+func (absentObject) HTTPStatusCode() int { return 404 }
+
 func (s manifestStore) GetExact(_ context.Context, _ string, key string, dest io.Writer, _ int64) (int64, string, error) {
 	raw, ok := s.objects[key]
 	if !ok {
-		return 0, "", errors.New("object not found")
+		return 0, "", absentObject{}
 	}
 	_, _ = dest.Write(raw)
 	size, sum := artifacts.HashBytes(raw)
@@ -776,7 +783,7 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 			"normalization: usage_limit",
 			"hosted review incomplete: codex usage_limit, normalization usage_limit",
 		}},
-		{name: "missing normalization record", codex: reviewer.Success, wantCode: 1, wantReason: "verification_failed", wantLines: []string{"review verification failed: normalization manifest could not be read"}},
+		{name: "missing normalization record", codex: reviewer.Success, wantCode: 1, wantReason: "verification_failed", wantLines: []string{"review verification failed: normalization manifest is missing"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objects := map[string][]byte{}

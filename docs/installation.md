@@ -508,6 +508,14 @@ start another attempt. Button delivery and required-check mergeability still nee
 the private-canary qualification described in
 [review qualification](review-qualification.md#resume-review-qualification).
 
+Those controls are Check run events. An App created by this release subscribes to
+Pull request and Check run. An App connected earlier subscribes only to Pull
+request, so **Resume review** and **Re-run** never arrive until Check run is
+enabled: open the App's GitHub settings, choose **Permissions & events**, subscribe
+to **Check run** as well as **Pull request**, and save. `mar github connect`
+accepts either subscription. It rejects any other event list, and it does not
+treat Check run as unexpected access.
+
 ## Configure reviews
 
 In the signed-in workspace, choose **Configure reviews**. Installation defaults
