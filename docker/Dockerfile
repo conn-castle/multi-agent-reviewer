@@ -36,9 +36,9 @@ RUN apt-get update \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
-ADD --checksum=sha256:ea16cc701e4ce62eb079e1d0520a56eb05f1d406fa6a72adda1998f79ff656e0 \
+ADD --checksum=sha256:5867674036cf2384b7adc2a5b61a8bbd9bfe3e4aafbac83f288131b65a4baa50 \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v0.22.0/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v0.23.0/al-linux-amd64 \
     /usr/local/bin/al
 COPY schemas /opt/mar/schemas
 WORKDIR /checkout
@@ -87,11 +87,11 @@ ADD --checksum=sha256:1859583ce32920595c61ef868bee52e1b1594f7486db209935e01f1e5e
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.2.11-6016716732497920
+ENV MAR_NATIVE_VERSION=antigravity-1.2.12-5784551402897408
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:c91c62c5e6fa954f5a7e1d7b9ad417d749db4aa60a4ba0b3d604dec1b645d190 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.11-6016716732497920/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:26c7c4c661d6c9beda734fcf305031056a6ea46e697c4533e8151179724e2950 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.12-5784551402897408/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \

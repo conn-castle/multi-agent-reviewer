@@ -32,8 +32,8 @@ jobs:
         run: node scripts/check-cli-upgrades.mjs
       - name: Install pinned Agent Layer CLI for hermetic integration tests
         run: |
-          curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v0.22.0/al-linux-amd64 --output "$RUNNER_TEMP/al"
-          echo "ea16cc701e4ce62eb079e1d0520a56eb05f1d406fa6a72adda1998f79ff656e0  $RUNNER_TEMP/al" | sha256sum --check
+          curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v0.23.0/al-linux-amd64 --output "$RUNNER_TEMP/al"
+          echo "5867674036cf2384b7adc2a5b61a8bbd9bfe3e4aafbac83f288131b65a4baa50  $RUNNER_TEMP/al" | sha256sum --check
           chmod 0555 "$RUNNER_TEMP/al"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Validate and test

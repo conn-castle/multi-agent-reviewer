@@ -25,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewpr"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -717,4 +718,100 @@ func (emptyStore) GetVerified(context.Context, string, string, io.Writer, int64,
 }
 func (emptyStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
 	return 0, "", errors.New("object not found")
+}
+
+// manifestStore serves committed manifests by exact key.
+type manifestStore struct {
+	emptyStore
+	objects map[string][]byte
+}
+
+// absentObject is an authoritative S3 miss. A plain "object not found" is not:
+// artifacts.IsNotFound accepts only NoSuchKey/NotFound or HTTP 404.
+type absentObject struct{}
+
+func (absentObject) Error() string       { return "NoSuchKey" }
+func (absentObject) HTTPStatusCode() int { return 404 }
+
+func (s manifestStore) GetExact(_ context.Context, _ string, key string, dest io.Writer, _ int64) (int64, string, error) {
+	raw, ok := s.objects[key]
+	if !ok {
+		return 0, "", absentObject{}
+	}
+	_, _ = dest.Write(raw)
+	size, sum := artifacts.HashBytes(raw)
+	return size, sum, nil
+}
+
+// PR 31 runs SUCCEEDED, but the Codex review and every extraction hit the
+// Codex usage limit and no review was published. As a readiness canary,
+// hosted-start must fail and name the committed failures.
+func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
+	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:live:abcdefghijklmnop", RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", NormalizationAttemptID: "normattempt00001",
+		Providers: []cloudstage.ProviderWork{{Provider: reviewer.Codex, ReviewerID: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}, {Provider: reviewer.Claude, ReviewerID: "claude-low", ProviderAttemptID: "claudeattempt001"}}}
+	digest := strings.Repeat("a", 64)
+	commit := func(objects map[string][]byte, path string, value any) {
+		raw, _ := json.Marshal(value)
+		key, err := artifacts.RunKey(started.RunID, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects[key] = raw
+	}
+	attempt := func(work cloudstage.ProviderWork, class reviewer.Classification, detail string) manifests.ProviderAttempt {
+		m := manifests.ProviderAttempt{SchemaVersion: manifests.ProviderAttemptSchema, RunID: started.RunID, ReviewerID: work.ReviewerID, ProviderAttemptID: work.ProviderAttemptID, Provider: work.Provider,
+			Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: digest, RunManifestSizeBytes: 10},
+			Model: "m", Reasoning: "r", Outcome: "failed", Classification: string(class), Failure: detail, StartedAt: "2026-09-26T12:38:12Z", CompletedAt: "2026-09-26T12:38:17Z", ElapsedMS: 4529}
+		if class == reviewer.Success {
+			m.Outcome = "success"
+			m.NativeOutput = &manifests.RetainedObject{Path: "native-output", SizeBytes: 10, SHA256: digest}
+		}
+		return m
+	}
+	for _, tc := range []struct {
+		name       string
+		codex      reviewer.Classification
+		norm       bool
+		wantCode   int
+		wantLines  []string
+		wantReason string
+	}{
+		{name: "pr31 usage limit", codex: reviewer.UsageLimit, norm: true, wantCode: 1, wantReason: "review_incomplete", wantLines: []string{
+			"review status: SUCCEEDED",
+			"codex: usage_limit — codex exec-review: usage_limit: subscription usage limit was reached (exit code 1)",
+			"claude-low: success",
+			"normalization: usage_limit",
+			"hosted review incomplete: codex usage_limit, normalization usage_limit",
+		}},
+		{name: "missing normalization record", codex: reviewer.Success, wantCode: 1, wantReason: "verification_failed", wantLines: []string{"review verification failed: normalization manifest is missing"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := map[string][]byte{}
+			detail := ""
+			if tc.codex != reviewer.Success {
+				detail = "codex exec-review: usage_limit: subscription usage limit was reached (exit code 1)"
+			}
+			commit(objects, manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"), attempt(started.Providers[0], tc.codex, detail))
+			commit(objects, manifests.ProviderAttemptPath(reviewer.Claude, "claudeattempt001"), attempt(started.Providers[1], reviewer.Success, ""))
+			if tc.norm {
+				commit(objects, manifests.NormalizationAttemptPath(started.NormalizationAttemptID), manifests.NormalizationAttempt{SchemaVersion: manifests.NormalizationAttemptSchema, RunID: started.RunID, NormalizationAttemptID: started.NormalizationAttemptID,
+					Model: "m", Reasoning: "r", Outcome: "failed", Classification: string(reviewer.UsageLimit), StartedAt: "2026-09-26T12:56:24Z", CompletedAt: "2026-09-26T12:56:25Z", ElapsedMS: 688})
+			}
+			logs := captureLogs(t)
+			var out bytes.Buffer
+			code := reviewVerdict(context.Background(), execution(sfntypes.ExecutionStatusSucceeded, ""), manifestStore{objects: objects}, started, &out)
+			if code != tc.wantCode {
+				t.Fatalf("exit=%d out=%s", code, out.String())
+			}
+			for _, want := range tc.wantLines {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("missing %q in %s", want, out.String())
+				}
+			}
+			record := findRecord(t, jsonRecords(t, logs.Bytes()), "hosted_command_failed")
+			if record["reason"] != tc.wantReason || record["command"] != "hosted-start" {
+				t.Fatalf("record=%v", record)
+			}
+		})
+	}
 }

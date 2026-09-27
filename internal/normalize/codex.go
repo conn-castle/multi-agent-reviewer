@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -87,7 +88,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 		turn.SessionID, turn.InvocationID, turn.ProviderSessionID = dispatch.handle, dispatch.invocation, dispatch.turnProviderSession
 		runErr = reviewer.WithSecondary(runErr, evidenceErr)
 		if runErr == nil && observation.State != "completed" {
-			runErr = classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")
+			runErr = dispatchFailure(observation)
 		}
 		var raw InspectedRaw
 		var readErr error
@@ -151,6 +152,17 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 			return err
 		}
 	}
+}
+
+// dispatchFailure classifies an invocation that ended without completing.
+// Agent Layer reports the Codex terminal failure reason in its error field.
+func dispatchFailure(observation dispatchObservation) error {
+	if reason, ok := strings.CutPrefix(observation.Error, "codex dispatch did not complete: "); ok && observation.State == "failed" {
+		if message, limited := reviewer.CodexUsageLimitMessage(reason); limited {
+			return classified(reviewer.UsageLimit, "dispatch", "Codex "+message)
+		}
+	}
+	return classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")
 }
 
 func buildPrompt(req Request) ([]byte, error) {

@@ -26,7 +26,15 @@ const (
 	AuthHandoffPrefix = "/multi-agent-reviewer/auth-handoff"
 )
 
+type RecoveryReference struct {
+	RequestedBy   int64                         `json:"requested_by"`
+	Generation    int64                         `json:"generation"`
+	OriginalInput manifests.FixedObjectIdentity `json:"original_input"`
+	PreviousInput manifests.ObjectIdentity      `json:"previous_input"`
+}
+
 type ProviderWork struct {
+	ReuseNative       bool   `json:"reuse_native,omitempty"`
 	ReviewerID        string `json:"reviewer_id,omitempty"`
 	Provider          string `json:"provider"`
 	ProviderAttemptID string `json:"provider_attempt_id"`
@@ -34,6 +42,8 @@ type ProviderWork struct {
 }
 
 type PrepareRequest struct {
+	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
+	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
 	Deployment             *manifests.FixedObjectIdentity `json:"deployment,omitempty"`
 	Admission              *manifests.FixedObjectIdentity `json:"admission,omitempty"`
 	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
@@ -62,6 +72,7 @@ type ReviewRequest struct {
 // ExtractRequest identifies one branch's extraction. It carries identities
 // only: the source, model and reasoning come from committed run artifacts.
 type ExtractRequest struct {
+	ProductOutcome         string `json:"product_outcome,omitempty"`
 	RunID                  string `json:"run_id"`
 	Bucket                 string `json:"bucket"`
 	ReviewerID             string `json:"reviewer_id,omitempty"`
@@ -72,6 +83,8 @@ type ExtractRequest struct {
 }
 
 type NormalizeRequest struct {
+	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
+	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
 	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
 	RunID                  string                         `json:"run_id"`
 	Repository             string                         `json:"repository,omitempty"`
@@ -84,6 +97,8 @@ type NormalizeRequest struct {
 }
 
 type FinalizeRequest struct {
+	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
+	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
 	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
 	RunID                  string                         `json:"run_id"`
 	Repository             string                         `json:"repository,omitempty"`
@@ -336,6 +351,12 @@ func validateReview(req ReviewRequest) error {
 }
 
 func validateExtract(req ExtractRequest) error {
+	if err := validProductOutcome(req.ProductOutcome); err != nil {
+		return err
+	}
+	if err := requireFixtureMode(req.Fixture, false, req.ProductOutcome); err != nil {
+		return err
+	}
 	if !artifacts.ValidBucket(req.Bucket) {
 		return failure.New("S3 bucket name is invalid")
 	}
@@ -449,7 +470,7 @@ func (p ReviewRequest) ReviewerKey() string {
 
 func validProductOutcome(value string) error {
 	switch value {
-	case "", "success", "native_failed", "uncommitted", "launch_failed":
+	case "", "success", "native_failed", "usage_limit", "extraction_usage_limit", "uncommitted", "launch_failed":
 		return nil
 	default:
 		return failure.New("product outcome is invalid")

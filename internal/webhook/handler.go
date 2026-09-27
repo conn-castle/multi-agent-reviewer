@@ -28,6 +28,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
 type Starter interface {
@@ -35,6 +36,7 @@ type Starter interface {
 }
 
 type Handler struct {
+	Resume          func(context.Context, reviewstatus.CheckActionRequest) error
 	Deployment      func(context.Context) (deployment.Snapshot, error)
 	Logger          *slog.Logger
 	Store           artifacts.Store
@@ -197,6 +199,26 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	fields = append(fields, "body_sha256", hex.EncodeToString(bodyHash[:]))
 	if headers["x-github-event"] == "ping" {
 		return reply(200, "pong")
+	}
+	if headers["x-github-event"] == "check_run" {
+		a, err := decodeCheckAction(body, headers["x-github-delivery"])
+		if err != nil {
+			return reply(400, "invalid Check action")
+		}
+		if a == nil {
+			return reply(200, "Check action ignored")
+		}
+		if a.InstallationID != h.InstallationID || h.InstallationID <= 0 {
+			return reply(403, "installation not configured")
+		}
+		if h.Resume == nil {
+			return reply(503, "review recovery is unavailable")
+		}
+		if err = h.Resume(ctx, *a); err != nil {
+			cause = err
+			return reply(503, "resume request could not be queued; redeliver from GitHub")
+		}
+		return reply(202, "resume request queued for administrator authorization")
 	}
 	if headers["x-github-event"] != "pull_request" {
 		return reply(200, "event ignored")

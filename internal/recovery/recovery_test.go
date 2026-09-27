@@ -1,0 +1,850 @@
+package recovery
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+)
+
+const bucket = "resume-test-bucket"
+const runID = "resumetest000001"
+const originalARN = "arn:aws:states:us-east-1:123456789012:execution:review:original"
+
+type missing struct{}
+
+func (missing) Error() string       { return "missing" }
+func (missing) HTTPStatusCode() int { return 404 }
+
+type memory struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+}
+
+func (s *memory) HeadBucket(context.Context, string) error { return nil }
+func (s *memory) PutImmutable(_ context.Context, _, k string, r io.Reader, n int64, h, _ string) error {
+	b, e := io.ReadAll(r)
+	if e != nil {
+		return e
+	}
+	nn, hh := artifacts.HashBytes(b)
+	if n != nn || h != hh {
+		return artifacts.ErrIntegrity
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.objects[k]; ok {
+		return artifacts.ErrAlreadyExists
+	}
+	s.objects[k] = b
+	return nil
+}
+func (s *memory) GetExact(_ context.Context, _, k string, w io.Writer, max int64) (int64, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.objects[k]
+	if !ok {
+		return 0, "", missing{}
+	}
+	if int64(len(b)) > max {
+		return 0, "", errors.New("too large")
+	}
+	n, h := artifacts.HashBytes(b)
+	_, e := w.Write(b)
+	return n, h, e
+}
+func (s *memory) GetVerified(ctx context.Context, b, k string, w io.Writer, n int64, h string) error {
+	var buf bytes.Buffer
+	nn, hh, e := s.GetExact(ctx, b, k, &buf, n)
+	if e != nil {
+		return e
+	}
+	if nn != n || hh != h {
+		return artifacts.ErrIntegrity
+	}
+	_, e = w.Write(buf.Bytes())
+	return e
+}
+func (s *memory) ExactObjectExists(_ context.Context, _, k string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.objects[k]
+	return ok, nil
+}
+func put(t *testing.T, s *memory, p string, b []byte) {
+	t.Helper()
+	n, h := artifacts.HashBytes(b)
+	if e := s.PutImmutable(context.Background(), bucket, "runs/"+runID+"/"+p, bytes.NewReader(b), n, h, "application/json"); e != nil {
+		t.Fatal(e)
+	}
+}
+func encoded(v any) []byte {
+	b, e := json.Marshal(v)
+	if e != nil {
+		panic(e)
+	}
+	return b
+}
+
+type progress struct {
+	mu       sync.Mutex
+	r        reviewprogress.Recovery
+	receipts map[string]bool
+}
+
+func (p *progress) Recovery(context.Context, string) (reviewprogress.Recovery, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.r, nil
+}
+func (p *progress) RegisterRecovery(_ context.Context, r reviewprogress.Recovery) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.r.RunID == "" {
+		p.r = r
+	}
+	return nil
+}
+func (p *progress) ClaimRecovery(_ context.Context, r reviewprogress.Recovery, d string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.receipts[d] || r.Generation != p.r.Generation+1 {
+		return false, nil
+	}
+	p.r = r
+	p.receipts[d] = true
+	return true, nil
+}
+func (p *progress) RecoveryDelivery(_ context.Context, _, d string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.receipts[d], nil
+}
+func (p *progress) RememberRecoveryDelivery(_ context.Context, _ reviewprogress.Recovery, d string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.receipts[d] = true
+	return nil
+}
+
+type executions struct {
+	mu     sync.Mutex
+	input  map[string]string
+	status map[string]st.ExecutionStatus
+	starts int
+	lost   bool
+}
+
+func (s *executions) DescribeExecution(_ context.Context, in *sfn.DescribeExecutionInput, _ ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := aws.ToString(in.ExecutionArn)
+	v, ok := s.input[a]
+	if !ok {
+		return nil, &st.ExecutionDoesNotExist{}
+	}
+	return &sfn.DescribeExecutionOutput{Input: aws.String(v), Status: s.status[a]}, nil
+}
+func (s *executions) StartExecution(_ context.Context, in *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := executionARN(aws.ToString(in.StateMachineArn), aws.ToString(in.Name))
+	if old, ok := s.input[a]; ok {
+		if old != aws.ToString(in.Input) {
+			return nil, &st.ExecutionAlreadyExists{}
+		}
+		return &sfn.StartExecutionOutput{ExecutionArn: &a}, nil
+	}
+	s.starts++
+	s.input[a] = aws.ToString(in.Input)
+	s.status[a] = st.ExecutionStatusRunning
+	if s.lost {
+		return nil, errors.New("lost launch response")
+	}
+	return &sfn.StartExecutionOutput{ExecutionArn: &a}, nil
+}
+func (s *executions) GetExecutionHistory(context.Context, *sfn.GetExecutionHistoryInput, ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
+	return &sfn.GetExecutionHistoryOutput{Events: []st.HistoryEvent{
+		{TaskSubmittedEventDetails: &st.TaskSubmittedEventDetails{ResourceType: aws.String("ecs"), Output: aws.String(`{"TaskArn":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`)}},
+		{TaskSucceededEventDetails: &st.TaskSucceededEventDetails{ResourceType: aws.String("ecs"), Output: aws.String(`{"TaskArn":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task","LastStatus":"STOPPED","DesiredStatus":"STOPPED","StoppedAt":123}`)}},
+	}}, nil
+}
+
+type tasks struct {
+	stopping    bool
+	active      bool
+	noOverrides bool
+	describes   int
+}
+
+func (t *tasks) ListTasks(_ context.Context, in *ecs.ListTasksInput, _ ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	if t.active || (t.stopping && in.DesiredStatus == et.DesiredStatusStopped) {
+		return &ecs.ListTasksOutput{TaskArns: []string{"active"}}, nil
+	}
+	return &ecs.ListTasksOutput{}, nil
+}
+func (t *tasks) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	t.describes++
+	task := et.Task{LastStatus: aws.String("RUNNING")}
+	if !t.noOverrides {
+		task.Overrides = &et.TaskOverride{ContainerOverrides: []et.ContainerOverride{{Environment: []et.KeyValuePair{{Name: aws.String("MAR_CLOUD_REQUEST"), Value: aws.String(`{"run_id":"` + runID + `"}`)}}}}}
+	}
+	return &ecs.DescribeTasksOutput{Tasks: []et.Task{task}}, nil
+}
+
+type fixture struct {
+	s          *memory
+	request    cloudstage.PrepareRequest
+	controller Controller
+	ex         *executions
+	pr         *progress
+	tasks      *tasks
+	action     reviewstatus.CheckActionRequest
+	native     map[string]int
+	published  bool
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	ctx := context.Background()
+	f := &fixture{s: &memory{objects: map[string][]byte{}}, native: map[string]int{}, tasks: &tasks{}}
+	settings := reviewsettings.Defaults()
+	settings.Instances = []reviewsettings.Instance{}
+	var work []cloudstage.ProviderWork
+	for i, provider := range []string{"antigravity", "antigravity", "claude", "claude", "grok", "codex"} {
+		id := fmt.Sprintf("reviewer%d", i)
+		settings.Instances = append(settings.Instances, reviewsettings.Instance{ID: id, Label: id, Provider: provider, Reviewer: settings.Reviewers[provider]})
+		work = append(work, cloudstage.ProviderWork{ReviewerID: id, Provider: provider, ProviderAttemptID: fmt.Sprintf("nativeattempt%03d", i)})
+	}
+	settings.Reviewers = nil
+	snapshot := &reviewsettings.Snapshot{Revision: 1, RepositoryID: 42, Settings: settings}
+	manifest := prepare.Manifest{SchemaVersion: manifests.RunManifestSchema, RunID: runID, Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "repo", ID: 42}, PullRequest: 31, BaseCommit: strings.Repeat("b", 40), HeadCommit: strings.Repeat("a", 40), MergeBaseCommit: strings.Repeat("b", 40), PreparedAt: "2026-09-26T12:00:00Z", Settings: snapshot, SelectedReviewers: cloudstage.SelectedReviewers(work)}
+	for p, b := range map[string][]byte{"checkout.tar.gz": []byte("pinned checkout"), "diff.patch": []byte("diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-old\n+new\n")} {
+		put(t, f.s, p, b)
+		n, h := artifacts.HashBytes(b)
+		manifest.Artifacts = append(manifest.Artifacts, prepare.Artifact{Path: p, SizeBytes: n, SHA256: h})
+	}
+	if err := prepare.ValidateStandaloneManifest(manifest); err != nil {
+		t.Fatal(err)
+	}
+	put(t, f.s, "run-manifest.json", encoded(manifest))
+	input := hosted.ExecutionInput{RunID: runID, Repository: "acme/repo", PullNumber: 31, Bucket: bucket, Settings: snapshot, Providers: work, NormalizationAttemptID: "normaloriginal01"}
+	raw, err := hosted.EncodeExecution(ctx, input, f.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.request, err = cloudstage.DecodeExecutionInput(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ex = &executions{input: map[string]string{originalARN: string(raw)}, status: map[string]st.ExecutionStatus{originalARN: st.ExecutionStatusSucceeded}}
+	f.pr = &progress{receipts: map[string]bool{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/commits/") {
+			fmt.Fprintf(w, `{"check_runs":[{"id":7,"name":"Multi-Agent Review","external_id":%q,"head_sha":%q,"app":{"id":9,"slug":"mar"}}]}`, runID, manifest.HeadCommit)
+			return
+		}
+		if strings.Contains(r.URL.Path, "check-runs") {
+			var id int64
+			fmt.Sscanf(r.URL.Path, "/repos/acme/repo/check-runs/%d", &id)
+			fmt.Fprintf(w, `{"id":%d,"name":"Multi-Agent Review","external_id":%q,"head_sha":%q,"app":{"id":9,"slug":"mar"}}`, id, reviewstatus.CheckExternalID(runID, id-7), manifest.HeadCommit)
+			return
+		}
+		if f.published {
+			fmt.Fprintf(w, `[{"id":21,"body":%q,"state":"COMMENTED","submitted_at":"2026-09-26T12:00:00Z","commit_id":%q,"user":{"login":"mar[bot]"}}]`, finalize.MarkerLine(runID), manifest.HeadCommit)
+			return
+		}
+		io.WriteString(w, "[]")
+	}))
+	t.Cleanup(server.Close)
+	f.controller = Controller{Store: f.s, Progress: f.pr, SFN: f.ex, Tasks: f.tasks, Cluster: "cluster", Machine: "arn:aws:states:us-east-1:123456789012:stateMachine:review", Bucket: bucket, AppID: 9, InstallationID: 8, Authorize: func(context.Context, int64) (bool, error) { return true, nil }, GitHub: func(context.Context, string) (reviewstatus.GitHub, error) {
+		return reviewstatus.GitHub{URL: server.URL, AppID: 9}, nil
+	}, Deployment: func(context.Context) (deployment.Snapshot, error) {
+		return deployment.Snapshot{SchemaVersion: 1, ImageRepository: "repo", Images: map[string]string{"trusted": "sha256:" + strings.Repeat("c", 64)}, Tasks: map[string]deployment.Task{"review": {Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/task:1", Image: "trusted", CPU: 256, MemoryMiB: 512, TimeoutSeconds: 10}}, Functions: map[string]deployment.Function{"report": {MemoryMiB: 256, TimeoutSeconds: 90}}, Workflow: deployment.Workflow{TimeoutSeconds: 600, ProviderConcurrency: 10, PlatformVersion: "LATEST"}}, nil
+	}}
+	f.action = reviewstatus.CheckActionRequest{Action: "requested_action", Identifier: reviewstatus.ResumeAction, Delivery: strings.Repeat("d", 64), SenderID: 1, InstallationID: 8, RepositoryID: 42, AppID: 9, CheckID: 7, RunID: runID, Repository: "acme/repo", Head: manifest.HeadCommit}
+	for _, p := range work {
+		outcome := "success"
+		if p.Provider == "codex" {
+			outcome = "usage_limit"
+		}
+		f.nativeReview(t, p, outcome)
+		if outcome == "success" {
+			f.extract(t, p, input.NormalizationAttemptID, true)
+		}
+	}
+	f.group(t, work, input.NormalizationAttemptID)
+	if ok, err := f.controller.Offer(ctx, f.request, originalARN); err != nil || !ok {
+		t.Fatalf("offer=%v error=%v", ok, err)
+	}
+	return f
+}
+func (f *fixture) nativeReview(t *testing.T, p cloudstage.ProviderWork, outcome string) {
+	t.Helper()
+	f.native[p.ReviewerKey()]++
+	r := cloudstage.ReviewRequest{RunID: runID, Bucket: bucket, Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, Fixture: true, ProductOutcome: outcome}
+	if _, e := cloudstage.Review(context.Background(), encoded(r), cloudstage.Host{Store: f.s}); e != nil {
+		t.Fatal(e)
+	}
+}
+
+type model struct {
+	evidence string
+	calls    *int
+}
+
+func (m model) Normalize(_ context.Context, r normalize.Request) error {
+	if m.calls != nil {
+		*m.calls++
+	}
+	var out []byte
+	if r.Operation == normalize.OpExtract {
+		body, e := os.ReadFile(r.InputPath)
+		if e != nil {
+			return e
+		}
+		_, h := artifacts.HashBytes(body)
+		doc := normalize.FindingDocument{Version: normalize.ExtractionSchemaVersion, SourceSHA256: h, Complete: true, NextID: 2, Selections: []normalize.FindingSelection{{ID: "entry-1", Start: 0, End: len(strings.TrimSpace(string(body))), Kind: "finding", Comment: "### Fixture finding\n\n" + strings.TrimSpace(string(body))}}}
+		out = encoded(doc)
+	} else {
+		body, e := os.ReadFile(r.InputPath)
+		if e != nil {
+			return e
+		}
+		var input struct {
+			Findings []normalize.SourceFinding `json:"findings"`
+		}
+		if e = json.Unmarshal(body, &input); e != nil {
+			return e
+		}
+		grouping := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
+		for _, f := range input.Findings {
+			grouping.Groups = append(grouping.Groups, normalize.FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "distinct concern"})
+		}
+		out = encoded(grouping)
+	}
+	if r.Evidence != nil {
+		*r.Evidence = reviewer.EvidenceReference{Path: m.evidence, Gap: "controlled model has no native process"}
+	}
+	return os.WriteFile(r.OutputPath, out, 0600)
+}
+func (f *fixture) extract(t *testing.T, p cloudstage.ProviderWork, norm string, limit bool) {
+	t.Helper()
+	ctx := context.Background()
+	id := stage.ExtractionIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: norm}
+	work, e := stage.PrepareExtraction(ctx, f.s, bucket, id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var result normalize.PipelineResult
+	if limit {
+		e = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture quota exhausted"}
+	} else {
+		result, e = normalize.RunExtraction(ctx, model{evidence: "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), norm, "evidence/index.json")}, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
+		for i := range result.Log {
+			if result.Log[i].ExecutionEvidence != nil {
+				result.Log[i].ExecutionEvidence.Path = "runs/" + runID + "/" + manifests.ExtractionPath(p.ReviewerKey(), norm, "evidence/index.json")
+			}
+		}
+	}
+	r := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: f.s, Work: work, Started: time.Now(), Result: result, RunErr: e})
+	if !stage.ExtractionCommitted(r) {
+		t.Fatal(r.Err)
+	}
+	if !limit && r.Manifest.Outcome != "success" {
+		t.Fatal(r.Err)
+	}
+}
+func (f *fixture) group(t *testing.T, ps []cloudstage.ProviderWork, norm string) stage.NormalizationResult {
+	t.Helper()
+	var ids []stage.ProviderAttemptIdentity
+	for _, p := range ps {
+		ids = append(ids, stage.ProviderAttemptIdentity{ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID})
+	}
+	schemas, e := normalize.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := stage.ExecuteGrouping(context.Background(), stage.GroupingRequest{Store: f.s, Bucket: bucket, RunID: runID, NormalizationAttemptID: norm, Providers: ids, Schemas: schemas, Normalizer: model{evidence: "runs/" + runID + "/normalization/" + norm + "/evidence/index.json"}, WorkDir: t.TempDir()})
+	if !stage.ManifestCommittedNormalization(r) {
+		t.Fatal(r.Err)
+	}
+	return r
+}
+
+type database struct {
+	mu          sync.Mutex
+	publication *postgres.Publication
+}
+
+func (d *database) LockPublication(context.Context, string) (func(), error) {
+	d.mu.Lock()
+	return d.mu.Unlock, nil
+}
+func (d *database) ExistingPublication(context.Context, string) (*postgres.Publication, error) {
+	return d.publication, nil
+}
+func (d *database) Record(_ context.Context, r postgres.Record) error {
+	if r.Run.GitHubReviewID != nil {
+		d.publication = &postgres.Publication{ReviewID: *r.Run.GitHubReviewID, URL: r.Run.GitHubReviewURL, Commit: r.Run.GitHubReviewCommit, Login: r.Run.PublisherLogin}
+	}
+	return nil
+}
+
+type publisher struct {
+	calls  int
+	review finalize.ReviewRequest
+	p      *postgres.Publication
+}
+
+func (p *publisher) Identity(context.Context) (string, error) { return "mar[bot]", nil }
+func (p *publisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
+	return p.p, nil
+}
+func (p *publisher) Create(_ context.Context, _, _ string, _ int, r finalize.ReviewRequest) (*postgres.Publication, error) {
+	p.calls++
+	p.review = r
+	p.p = &postgres.Publication{ReviewID: 22, URL: "https://github.com/acme/repo/pull/31#pullrequestreview-22", Commit: r.CommitID, Login: "mar[bot]"}
+	return p.p, nil
+}
+
+func TestOfferIneligibleWhileRunningOrTerminalNonSuccess(t *testing.T) {
+	// Eligible evidence stays in place. Stopped rejects every non-success
+	// status, so skipping the gate makes Offer return that error.
+	for _, status := range []st.ExecutionStatus{st.ExecutionStatusRunning, st.ExecutionStatusFailed, st.ExecutionStatusTimedOut, st.ExecutionStatusAborted} {
+		t.Run(string(status), func(t *testing.T) {
+			f := newFixture(t)
+			f.ex.mu.Lock()
+			f.ex.status[originalARN] = status
+			f.ex.mu.Unlock()
+			ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+			if err != nil || ok {
+				t.Fatalf("offer=%v err=%v", ok, err)
+			}
+		})
+	}
+}
+
+func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
+	f := newFixture(t)
+	for k := range f.s.objects {
+		if strings.Contains(k, "/providers/") && strings.HasSuffix(k, "/manifest.json") {
+			delete(f.s.objects, k)
+			break
+		}
+	}
+	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+	if err != nil || ok {
+		t.Fatalf("missing reviewer record offer=%v err=%v", ok, err)
+	}
+}
+
+func TestOfferTreatsMissingGroupingRecordAsIneligible(t *testing.T) {
+	f := newFixture(t)
+	key := "runs/" + runID + "/" + manifests.NormalizationAttemptPath(f.request.NormalizationAttemptID)
+	if _, ok := f.s.objects[key]; !ok {
+		t.Fatalf("grouping record absent: %s", key)
+	}
+	delete(f.s.objects, key)
+	_, inspectErr := Inspect(context.Background(), f.s, f.request)
+	if !errors.Is(inspectErr, stage.ErrMissing) {
+		t.Fatalf("inspect err=%v", inspectErr)
+	}
+	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+	if err != nil || ok {
+		t.Fatalf("missing grouping offer=%v err=%v", ok, err)
+	}
+}
+
+func TestOfferRetriesUntilOriginalCheckExists(t *testing.T) {
+	f := newFixture(t)
+	f.pr.r = reviewprogress.Recovery{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"check_runs":[]}`)
+	}))
+	t.Cleanup(server.Close)
+	f.controller.GitHub = func(context.Context, string) (reviewstatus.GitHub, error) {
+		return reviewstatus.GitHub{URL: server.URL, AppID: 9}, nil
+	}
+	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+	if err == nil || ok || !strings.Contains(err.Error(), "original Check identity has not been recorded yet") {
+		t.Fatalf("offer=%v err=%v", ok, err)
+	}
+}
+
+func TestResumePR31Corpus(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	original := append([]byte(nil), f.s.objects["runs/"+runID+"/execution-input.json"]...)
+	arn, e := f.controller.Handle(ctx, f.action)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if arn == originalARN || f.ex.starts != 1 {
+		t.Fatalf("execution=%s starts=%d", arn, f.ex.starts)
+	}
+	req, _, e := f.controller.input(ctx, f.pr.r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	reruns := 0
+	for _, p := range req.Providers {
+		if !p.ReuseNative {
+			reruns++
+			f.nativeReview(t, p, "success")
+		}
+		f.extract(t, p, req.NormalizationAttemptID, false)
+	}
+	if reruns != 1 {
+		t.Fatalf("native reruns=%d", reruns)
+	}
+	for id, count := range f.native {
+		want := 1
+		if id == "reviewer5" {
+			want = 2
+		}
+		if count != want {
+			t.Fatalf("%s calls=%d", id, count)
+		}
+	}
+	grouped := f.group(t, req.Providers, req.NormalizationAttemptID)
+	if grouped.Manifest.Outcome != "success" {
+		t.Fatal(grouped.Err)
+	}
+	finalReq, e := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.FinalizeRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, NormalizationAttemptID: req.NormalizationAttemptID})
+	if e != nil {
+		t.Fatal(e)
+	}
+	pub := &publisher{}
+	db := &database{}
+	deps := finalize.Deps{Store: f.s, DB: db, Publisher: pub}
+	result, e := finalize.Run(ctx, finalReq, deps)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if result.Publication == nil || pub.calls != 1 || pub.review.CommitID != f.action.Head {
+		t.Fatalf("publication=%+v calls=%d", result.Publication, pub.calls)
+	}
+	if _, e = finalize.Run(ctx, finalReq, deps); e != nil || pub.calls != 1 {
+		t.Fatalf("repeat publication: %v calls=%d", e, pub.calls)
+	}
+	if !bytes.Equal(original, f.s.objects["runs/"+runID+"/execution-input.json"]) {
+		t.Fatal("original input overwritten")
+	}
+	extracts := 0
+	for k := range f.s.objects {
+		if strings.Contains(k, "/extraction/") && strings.Contains(k, req.NormalizationAttemptID) && strings.HasSuffix(k, "/manifest.json") {
+			extracts++
+		}
+	}
+	if extracts != 6 {
+		t.Fatalf("fresh extractions=%d", extracts)
+	}
+}
+func TestRecoveryDuplicateAndLaterGeneration(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	arn, e := f.controller.Handle(ctx, f.action)
+	if e != nil {
+		t.Fatal(e)
+	}
+	joined := f.action
+	joined.Delivery = strings.Repeat("e", 64)
+	if _, e = f.controller.Handle(ctx, joined); e != nil {
+		t.Fatal(e)
+	}
+	req, _, _ := f.controller.input(ctx, f.pr.r)
+	// Native Codex now succeeds, but extraction still has no capacity.
+	for _, p := range req.Providers {
+		if !p.ReuseNative {
+			f.nativeReview(t, p, "success")
+		}
+		f.extract(t, p, req.NormalizationAttemptID, true)
+	}
+	f.group(t, req.Providers, req.NormalizationAttemptID)
+	f.ex.status[arn] = st.ExecutionStatusSucceeded
+	for _, a := range []reviewstatus.CheckActionRequest{f.action, joined} {
+		if _, e = f.controller.Handle(ctx, a); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if f.ex.starts != 1 {
+		t.Fatal("redelivered click spent again")
+	}
+	// The reporter has recorded the successor; the old Check is now stale.
+	f.pr.r.LatestCheckID = 8
+	stale := joined
+	stale.Delivery = strings.Repeat("a", 64)
+	for i := 0; i < 2; i++ {
+		if arn, err := f.controller.Handle(ctx, stale); err != nil || arn != "" {
+			t.Fatalf("stale action: %s %v", arn, err)
+		}
+	}
+	if f.ex.starts != 1 {
+		t.Fatal("old Check started paid work")
+	}
+	// The reporter records the distinct Check for the latest attempt.
+	f.pr.r.LatestCheckID = 8
+	later := joined
+	later.Generation = 1
+	later.CheckID = 8
+	later.Delivery = strings.Repeat("f", 64)
+	if _, e = f.controller.Handle(ctx, later); e != nil {
+		t.Fatal(e)
+	}
+	next, _, _ := f.controller.input(ctx, f.pr.r)
+	if next.NormalizationAttemptID == req.NormalizationAttemptID || f.pr.r.Generation != 2 {
+		t.Fatal("normalization generation not advanced")
+	}
+	for _, p := range next.Providers {
+		if !p.ReuseNative {
+			t.Fatal("newly successful native review not reused")
+		}
+	}
+}
+func TestRecoveryAuthorizationAndInvalidEvidence(t *testing.T) {
+	for _, scenario := range []string{"unauthorized", "corrupt", "active-task", "wrong-check", "published"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			a := f.action
+			switch scenario {
+			case "unauthorized":
+				f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, nil }
+			case "corrupt":
+				k := "runs/" + runID + "/" + manifests.ProviderOutputPath(f.request.Providers[0].Provider, f.request.Providers[0].ProviderAttemptID)
+				f.s.objects[k] = []byte("corrupt")
+			case "active-task":
+				f.tasks.active = true
+			case "wrong-check":
+				a.CheckID = 99
+			case "published":
+				f.published = true
+			}
+			_, e := f.controller.Handle(ctx, a)
+			if scenario != "unauthorized" && scenario != "published" && e == nil {
+				t.Fatal("unsafe recovery accepted")
+			}
+			if f.ex.starts != 0 {
+				t.Fatal("invalid request started paid work")
+			}
+		})
+	}
+}
+func TestRerunBeforeRootRegistrationStaysRetryable(t *testing.T) {
+	f := newFixture(t)
+	root := f.pr.r
+	if root.RunID == "" {
+		t.Fatal("fixture did not register a root")
+	}
+	f.pr.r = reviewprogress.Recovery{}
+	rerun := f.action
+	rerun.Action = "rerequested"
+	rerun.Delivery = strings.Repeat("e", 64)
+	requested := f.action
+	requested.Delivery = strings.Repeat("c", 64)
+	for _, a := range []reviewstatus.CheckActionRequest{rerun, rerun, requested} {
+		arn, err := f.controller.Handle(context.Background(), a)
+		if err == nil || !strings.Contains(err.Error(), "recovery root is not registered yet") || arn != "" || f.ex.starts != 0 || f.pr.receipts[a.Delivery] {
+			t.Fatalf("arn=%q err=%v starts=%d receipt=%v", arn, err, f.ex.starts, f.pr.receipts[a.Delivery])
+		}
+	}
+	f.pr.r = root
+	arn, err := f.controller.Handle(context.Background(), rerun)
+	if err != nil || arn == "" || arn == originalARN || f.ex.starts != 1 {
+		t.Fatalf("retry after registration: arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+	}
+}
+
+func TestIneligibleRerunDoesNotFailReporter(t *testing.T) {
+	t.Run("authentication required", func(t *testing.T) {
+		f := newFixture(t)
+		k := "runs/" + runID + "/" + manifests.ProviderAttemptPath("codex", f.request.Providers[5].ProviderAttemptID)
+		f.s.objects[k] = bytes.ReplaceAll(f.s.objects[k], []byte("usage_limit"), []byte("authentication_required"))
+		a := f.action
+		a.Action = "rerequested"
+		arn, err := f.controller.Handle(context.Background(), a)
+		if err != nil || arn != "" || f.ex.starts != 0 || !f.pr.receipts[a.Delivery] {
+			t.Fatalf("arn=%q err=%v starts=%d receipt=%v", arn, err, f.ex.starts, f.pr.receipts[a.Delivery])
+		}
+	})
+}
+
+func TestStoppedIgnoresTasksWithoutOverrides(t *testing.T) {
+	f := newFixture(t)
+	f.tasks.active = true
+	f.tasks.noOverrides = true
+	if err := Stopped(context.Background(), f.ex, f.tasks, "cluster", originalARN, runID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryAmbiguousLaunchReusesClaim(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprint(started), func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			f.ex.lost = true
+			_, err := f.controller.Handle(ctx, f.action)
+			if err == nil {
+				t.Fatal("expected ambiguous response")
+			}
+			claimed := f.pr.r
+			if !started {
+				delete(f.ex.input, claimed.Execution)
+				delete(f.ex.status, claimed.Execution)
+				f.ex.starts = 0
+			}
+			f.ex.lost = false
+			if !started {
+				retry := f.action
+				retry.Delivery = strings.Repeat("a", 64)
+				if arn, e := f.controller.Handle(ctx, retry); e != nil || arn != claimed.Execution {
+					t.Fatalf("fresh click failed to repair claim: %q %v", arn, e)
+				}
+				if f.ex.starts != 1 || f.pr.r.Generation != claimed.Generation {
+					t.Fatal("fresh click forked instead of repairing claim")
+				}
+				f.pr.r.LatestCheckID = 8
+				claimed = f.pr.r
+				retry.Delivery = strings.Repeat("b", 64)
+				for i := 0; i < 2; i++ {
+					if arn, e := f.controller.Handle(ctx, retry); e != nil || arn != "" {
+						t.Fatalf("recorded successor did not obsolete predecessor: %q %v", arn, e)
+					}
+				}
+			}
+			if _, err = f.controller.Handle(ctx, f.action); err != nil {
+				t.Fatal(err)
+			}
+			if f.ex.starts != 1 || f.pr.r != claimed {
+				t.Fatal("ambiguous launch forked recovery")
+			}
+		})
+	}
+}
+func TestStoppedUsesDurableCompletionAfterECSTaskExpiry(t *testing.T) {
+	f := newFixture(t)
+	if err := Stopped(context.Background(), f.ex, f.tasks, "cluster", originalARN, runID); err != nil {
+		t.Fatal(err)
+	}
+	if f.tasks.describes != 0 {
+		t.Fatal("required expired stopped task API record despite retained STOPPED proof")
+	}
+}
+
+type simultaneousClaims struct {
+	*progress
+	arrived atomic.Int32
+	ready   chan struct{}
+}
+
+func (p *simultaneousClaims) ClaimRecovery(ctx context.Context, r reviewprogress.Recovery, d string) (bool, error) {
+	if p.arrived.Add(1) == 2 {
+		close(p.ready)
+	}
+	<-p.ready
+	return p.progress.ClaimRecovery(ctx, r, d)
+}
+func TestConcurrentClicksJoinAndConsumeBothDeliveries(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.controller.Progress = &simultaneousClaims{progress: f.pr, ready: make(chan struct{})}
+	second := f.action
+	second.Delivery = strings.Repeat("e", 64)
+	done := make(chan error, 2)
+	for _, a := range []reviewstatus.CheckActionRequest{f.action, second} {
+		go func(a reviewstatus.CheckActionRequest) { _, err := f.controller.Handle(ctx, a); done <- err }(a)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.ex.starts != 1 {
+		t.Fatalf("concurrent clicks started %d workflows", f.ex.starts)
+	}
+	f.ex.status[f.pr.r.Execution] = st.ExecutionStatusSucceeded
+	for _, a := range []reviewstatus.CheckActionRequest{f.action, second} {
+		if _, err := f.controller.Handle(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.ex.starts != 1 {
+		t.Fatal("concurrent losing delivery spent again after termination")
+	}
+}
+func TestPendingRecoveryRefusesChangedDeployment(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.ex.lost = true
+	_, _ = f.controller.Handle(ctx, f.action)
+	delete(f.ex.input, f.pr.r.Execution)
+	delete(f.ex.status, f.pr.r.Execution)
+	f.ex.starts = 0
+	prior := f.controller.Deployment
+	f.controller.Deployment = func(ctx context.Context) (deployment.Snapshot, error) {
+		s, e := prior(ctx)
+		s.Images["trusted"] = "sha256:" + strings.Repeat("b", 64)
+		return s, e
+	}
+	if _, err := f.controller.Handle(ctx, f.action); err == nil || !strings.Contains(err.Error(), "release changed") {
+		t.Fatalf("changed release accepted: %v", err)
+	}
+	if f.ex.starts != 0 {
+		t.Fatal("old claim started under new release")
+	}
+}
+func TestGrantRevocationBeforeLaunchStartsNoPaidWork(t *testing.T) {
+	f := newFixture(t)
+	calls := 0
+	f.controller.Authorize = func(context.Context, int64) (bool, error) { calls++; return calls == 1, nil }
+	if _, err := f.controller.Handle(context.Background(), f.action); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || f.ex.starts != 0 {
+		t.Fatalf("authorization calls=%d starts=%d", calls, f.ex.starts)
+	}
+}
+
+func TestDesiredStoppedTaskStillRunningBlocksRecovery(t *testing.T) {
+	f := newFixture(t)
+	f.tasks.stopping = true
+	if _, err := f.controller.Handle(context.Background(), f.action); err == nil {
+		t.Fatal("desired STOPPED inventory omitted a live task")
+	}
+	if f.ex.starts != 0 {
+		t.Fatal("started while predecessor still stopping")
+	}
+}

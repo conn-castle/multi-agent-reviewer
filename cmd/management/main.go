@@ -34,6 +34,24 @@ func (e *startupError) Unwrap() error { return e.cause }
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	slog.SetLogLoggerLevel(slog.LevelError)
+	if os.Getenv("MAR_HANDLER_MODE") == "authorize-review" {
+		cfg, err := config.LoadDefaultConfig(context.Background())
+		if err != nil {
+			logStartupFailure(slog.Default(), err)
+			os.Exit(1)
+		}
+		p := ssm.NewFromConfig(cfg)
+		store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}
+		lambda.Start(func(ctx context.Context, req management.PaidAuthorization) (management.PaidAuthorizationResult, error) {
+			c, err := management.LoadConfig(ctx, p)
+			if err != nil {
+				return management.PaidAuthorizationResult{}, err
+			}
+			allowed, err := management.AuthorizePaid(ctx, c, store, req.SenderID)
+			return management.PaidAuthorizationResult{Allowed: allowed}, err
+		})
+		return
+	}
 	h, err := load(context.Background())
 	if err != nil {
 		logStartupFailure(slog.Default(), err)

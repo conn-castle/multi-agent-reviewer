@@ -155,9 +155,18 @@ func newHarness(t *testing.T) *harness {
 		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/check-runs"):
 			items := []any{}
 			for i, c := range h.checks {
-				items = append(items, map[string]any{"id": i + 1, "external_id": c.RunID, "head_sha": c.Head, "app": map[string]int{"id": 17}})
+				items = append(items, map[string]any{"id": i + 1, "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "app": map[string]int{"id": 17}})
 			}
 			json.NewEncoder(w).Encode(map[string]any{"check_runs": items})
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/check-runs/"):
+			var id int
+			fmt.Sscanf(r.URL.Path, "/repos/acme/widget/check-runs/%d", &id)
+			if id < 1 || id > len(h.checks) {
+				http.Error(w, "unknown", 404)
+				return
+			}
+			c := h.checks[id-1]
+			json.NewEncoder(w).Encode(map[string]any{"id": id, "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "app": map[string]int{"id": 17}})
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/check-runs"):
 			var c Check
 			if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
@@ -165,10 +174,26 @@ func newHarness(t *testing.T) *harness {
 			}
 			h.checks = append(h.checks, c)
 			w.WriteHeader(201)
-		case r.Method == "PATCH" && strings.HasSuffix(r.URL.Path, "/check-runs/1"):
-			if err := json.NewDecoder(r.Body).Decode(&h.checks[0]); err != nil {
+			json.NewEncoder(w).Encode(map[string]any{"id": len(h.checks), "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "app": map[string]int{"id": 17}})
+		case r.Method == "PATCH" && strings.Contains(r.URL.Path, "/check-runs/"):
+			var id int
+			fmt.Sscanf(r.URL.Path, "/repos/acme/widget/check-runs/%d", &id)
+			if id < 1 || id > len(h.checks) {
+				t.Errorf("unknown Check %d", id)
+				http.Error(w, "unknown", 404)
+				return
+			}
+			before := h.checks[id-1]
+			if err := json.NewDecoder(r.Body).Decode(&h.checks[id-1]); err != nil {
 				t.Error(err)
 			}
+			// Match GitHub: a completed Check cannot be reopened.
+			if before.Status == "completed" && h.checks[id-1].Status != "completed" {
+				h.checks[id-1].Status = before.Status
+				h.checks[id-1].Conclusion = before.Conclusion
+			}
+			c := h.checks[id-1]
+			json.NewEncoder(w).Encode(map[string]any{"id": id, "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "app": map[string]int{"id": 17}})
 		case r.Method == "POST" && r.URL.Path == "/repos/acme/widget/issues/7/reactions":
 			if h.eyesStatus != 0 {
 				http.Error(w, "reaction rejected", h.eyesStatus)
@@ -443,6 +468,33 @@ func TestOperationalOutcomes(t *testing.T) {
 				t.Fatalf("check = %+v", c)
 			}
 		})
+	}
+}
+
+// PR 31: the shared Codex subscription limit failed the Codex review and every
+// extraction, so nothing published. The Check must ask for operator action and
+// name the limited normalizer instead of a generic provider-process failure.
+func TestCodexUsageLimitDuringExtractionRequiresAction(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "usage_limit")
+	h.provider(1, "success")
+	h.extraction(1, &reviewer.Error{Provider: "normalizer", Classification: reviewer.UsageLimit, Phase: "dispatch", Message: "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"})
+	h.normalized("usage_limit")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
+	c := h.report(t)
+	if c.Conclusion != "action_required" || c.Output.Title != "Review incomplete — action required" {
+		t.Fatalf("check = %+v", c)
+	}
+	for _, want := range []string{
+		"**claude extraction:** subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically",
+		"Diagnostic: normalizer dispatch: usage_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM",
+		"no review published",
+	} {
+		if !strings.Contains(c.Output.Summary, want) {
+			t.Fatalf("summary lacks %q:\n%s", want, c.Output.Summary)
+		}
 	}
 }
 

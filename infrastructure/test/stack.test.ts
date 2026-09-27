@@ -420,7 +420,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(5);
+  expect(functions).toHaveLength(6);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -582,7 +582,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 5);
+  template.resourceCountIs("AWS::Lambda::Function", 6);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -867,7 +867,9 @@ test("admission skips finish before Fargate and accepted work carries a verified
     )!,
   );
   const states = live.States as Record<string, Record<string, any>>;
-  const admission = states[String(live.StartAt)];
+  const mode = states[String(live.StartAt)];
+  expect(mode.Type).toBe("Choice");
+  const admission = states[mode.Default];
   expect(admission.Resource).toBe("arn:aws:states:::lambda:invoke");
   expect(admission.Output).toContain("$states.result.Payload.handoff");
   const decision = states[admission.Next];
@@ -1046,6 +1048,11 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   const reportingReads = objectPatterns(reportingStatements, "s3:GetObject");
   expect(reportingReads).toEqual(
     [
+      "deployments/*.json",
+      "runs/*/execution-input.json",
+      "runs/*/recovery/*/execution-input.json",
+      "runs/*/checkout.tar.gz",
+      "runs/*/diff.patch",
       "runs/*/head.json",
       "runs/*/preparation.json",
       "runs/*/run-manifest.json",
@@ -1062,19 +1069,30 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/normalization/*/warnings",
     ].sort(),
   );
-  expect(listPrefixes(reportingStatements)).toEqual([reportingReads]);
+  expect(listPrefixes(reportingStatements)).toEqual([
+    reportingReads.filter(
+      (p) =>
+        ![
+          "deployments/*.json",
+          "runs/*/execution-input.json",
+          "runs/*/recovery/*/execution-input.json",
+          "runs/*/checkout.tar.gz",
+          "runs/*/diff.patch",
+        ].includes(p),
+    ),
+  ]);
   const reportingWrites = objectPatterns(reportingStatements, "s3:PutObject");
   // Status, plus only the evidence and failed manifest for a caught
   // extraction task failure: never extraction output or native artifacts.
   expect(reportingWrites).toEqual([
+    "deployments/*",
     "runs/*/extraction/*/*/launch-evidence",
     "runs/*/extraction/*/*/manifest.json",
+    "runs/*/recovery/*",
     "runs/*/status/*",
   ]);
   for (const forbidden of [
     "normalized-output",
-    "ecs:",
-    "states:StartExecution",
     "secretsmanager:",
     "elasticfilesystem:",
   ])
@@ -1428,6 +1446,7 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
           normalization_attempt_id: input.normalization_attempt_id,
           providers: stored ? null : input.providers,
           stored_input: stored ? input.stored_input : null,
+          stored_input_path: "",
           fixture: false,
           skip_github: false,
         });
@@ -1856,6 +1875,7 @@ test("each branch extracts after its own review and maps every outcome to a type
         ...identity,
         normalization_attempt_id: "n0000000000000001",
         fixture,
+        ...(fixture ? { product_outcome: "success" } : {}),
       });
       // The unmodified Step Functions error reaches the reporter; run, bucket
       // and attempt come from the execution input, not the payload.
@@ -2457,6 +2477,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   // Grouping reads committed extractions and the diff but cannot write them.
   expect(access("NormalizeTask")).toEqual({
     reads: [
+      "runs/*/recovery/*/execution-input.json",
       "deployments/*.json",
       "runs/*/diff.patch",
       "runs/*/execution-input.json",
@@ -2631,7 +2652,9 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
     });
     // Every top-level Task on the success path. A failure report is followed
     // only by its Fail state, replacing (never adding to) the later stages.
-    const path = Object.values(top)
+    const path = Object.entries(top)
+      .filter(([name]) => !name.endsWith("ReportRecovery"))
+      .map(([, state]) => state)
       .filter(
         (state) => state.Type === "Task" && top[state.Next]?.Type !== "Fail",
       )
@@ -3414,6 +3437,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     FixtureExtractTask: { reads: ["run_manifest", ...native], probes: native },
     NormalizeTask: {
       reads: [
+        "recovery_input",
         "run_manifest",
         "stored_input",
         "deployment",
@@ -3448,6 +3472,11 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     },
     ReviewStatus: {
       reads: [
+        "deployment",
+        "stored_input",
+        "recovery_input",
+        "checkout",
+        "diff",
         "head",
         "preparation",
         "run_manifest",
@@ -3658,6 +3687,7 @@ test("log groups keep their documented retention", () => {
   const retention: Array<[RegExp, number, string]> = [
     [/^Webhook/, 30, "Retain"],
     [/^ReviewStatus/, 7, "Retain"],
+    [/^ReviewAuthorizer/, 7, "Retain"],
     [/^Management/, 7, "Retain"],
     [/^ReviewAdmission/, 14, "Retain"],
     [/^LaunchReconciliation/, 14, "Retain"],
@@ -3665,7 +3695,7 @@ test("log groups keep their documented retention", () => {
     [/Task/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 6);
+  expect(groups).toHaveLength(tasks.length + 7);
   for (const [id, resource] of groups) {
     const rule = retention.find(([pattern]) => pattern.test(id));
     expect({
@@ -4381,8 +4411,9 @@ test("workflow controls fixture mode and leaves deadline headroom", () => {
         );
       } else if (/Extract(?:Retry\d)?$/.test(name)) {
         expect(request).toContain(`"fixture": ${fixtureMachine}`);
+        if (fixtureMachine) expect(request).toContain('"product_outcome":');
+        else expect(request).not.toContain('"product_outcome":');
         for (const forbidden of [
-          "product_outcome",
           "repository",
           "pull_number",
           "providers",
@@ -4562,4 +4593,95 @@ test("release interruption can inventory every workflow and the dedicated cluste
   ).filter((id) => /^ReviewStatus[A-F0-9]{8}$/.test(id));
   expect(reporters).toHaveLength(1);
   template.resourceCountIs("AWS::ECS::Service", 0);
+});
+
+test("recovery skips admission and retained native work but schedules every extraction", async () => {
+  const live = boundMachines(synth()).live;
+  const top = live.States;
+  const mode = top[live.StartAt];
+  const recover = { recovery: { generation: 1 } };
+  expect(
+    await evaluateField(mode.Choices[0].Condition, { input: recover }),
+  ).toBe(true);
+  expect(await evaluateField(mode.Choices[0].Condition, { input: {} })).toBe(
+    false,
+  );
+  expect(top[mode.Default].Resource).toBe("arn:aws:states:::lambda:invoke");
+  const recoveryReport = top[mode.Choices[0].Next];
+  const map = top[recoveryReport.Next];
+  expect(map.Type).toBe("Map");
+  const branch = map.ItemProcessor;
+  const choice = branch.States[branch.StartAt];
+  for (const reuse_native of [true, false]) {
+    const reuse = await evaluateField(choice.Choices[0].Condition, {
+      input: { reuse_native },
+    });
+    expect(reuse).toBe(reuse_native);
+    const next = branch.States[reuse ? choice.Choices[0].Next : choice.Default];
+    if (reuse) {
+      expect(next.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+      expect(JSON.stringify(next.Arguments)).toContain("ExtractTask");
+    } else {
+      expect(next.Type).toBe("Choice");
+      expect(next.Choices).toHaveLength(4);
+    }
+  }
+  const normalize = Object.values(top).find(
+    (s: any) =>
+      s.Resource === "arn:aws:states:::ecs:runTask.sync" &&
+      JSON.stringify(s.Arguments).includes("NormalizeTask"),
+  ) as any;
+  const request =
+    normalize.Arguments.Overrides.ContainerOverrides[0].Environment.find(
+      (v: any) => v.Name === "MAR_CLOUD_REQUEST",
+    ).Value;
+  const input = {
+    run_id: "abcdefghijklmnop",
+    repository: "acme/widget",
+    pull_number: 7,
+    bucket: "test-artifacts",
+    normalization_attempt_id: "normalattempt001",
+    stored_input: { size_bytes: 100, sha256: "a".repeat(64) },
+    stored_input_path: "recovery/3/execution-input.json",
+  };
+  const decoded = JSON.parse(
+    (await evaluateField(request, { input })) as string,
+  );
+  expect(decoded.stored_input_path).toBe("recovery/3/execution-input.json");
+  expect(decoded.stored_input).toEqual(input.stored_input);
+});
+
+test("paid resume authorization has no public URL and keeps OAuth out of webhook and reporter", () => {
+  const template = synth();
+  const functions = Object.entries(
+    template.findResources("AWS::Lambda::Function"),
+  );
+  const [authorizerID, authorizer] = functions.find(([id]) =>
+    id.startsWith("ReviewAuthorizer"),
+  )!;
+  expect(authorizer.Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
+    "authorize-review",
+  );
+  const policies = statementsForRole(
+    template,
+    authorizer.Properties.Role["Fn::GetAtt"][0],
+  );
+  const text = JSON.stringify(policies);
+  expect(text).toContain("management/oauth");
+  expect(text).toContain("grants:*");
+  for (const forbidden of ["states:", "ecs:", "s3:", "dynamodb:PutItem"]) {
+    expect(text).not.toContain(forbidden);
+  }
+  expect(
+    JSON.stringify(template.findResources("AWS::Lambda::Url")),
+  ).not.toContain(authorizerID);
+  for (const prefix of ["Webhook", "ReviewStatus"]) {
+    const [, fn] = functions.find(([id]) => id.startsWith(prefix))!;
+    const access = JSON.stringify(
+      statementsForRole(template, fn.Properties.Role["Fn::GetAtt"][0]),
+    );
+    expect(access).not.toContain("management/oauth");
+    if (prefix === "ReviewStatus")
+      expect(fn.Properties.ReservedConcurrentExecutions).toBe(1);
+  }
 });

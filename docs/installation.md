@@ -479,11 +479,42 @@ or push a new commit to an existing PR in one of the listed repositories. Follow
 verifies current subscription access, webhook delivery, review execution, and publication;
 the setup checklist alone does not prove those things.
 
-If the check requests sign-in, reconnect that provider. Reconnecting does not retry
-an already claimed commit: push a new commit to test again. For a subscription limit,
-wait for the provider allowance to reset. Missing checks require webhook investigation.
+If the check requests sign-in or reports a subscription limit, reconnect that
+provider to use another account, or wait for its allowance to reset. Reconnecting
+does not retry an already claimed commit. For an eligible usage-limit failure,
+use **Resume review** on that check first: it reuses successful native reviews
+instead of rerunning every reviewer
+([Recover an eligible usage-limit failure](#recover-an-eligible-usage-limit-failure)).
+An operator can start a new review of the same PR with `hosted-start`, which
+runs every selected reviewer again rather than resuming the failed run. Missing
+checks require webhook investigation.
 Operator CLI authentication remains available for recovery; do not use CLI and browser
 login simultaneously for the same provider.
+
+## Recover an eligible usage-limit failure
+
+For an eligible current-format usage-limit failure, the failed Multi-Agent Review
+Check offers **Resume review**. GitHub's **Re-run** control requests the same
+bounded recovery. Only the numeric GitHub identity of the MAR owner or a current
+management administrator can start it. Restore capacity by reconnecting or
+switching the account on the linked management page, or wait for reset, then
+request recovery. The original commit, settings and successful native reviews
+remain pinned; all extractions run again. A different failure or missing evidence
+requires operator investigation. Recovery uses the deployed release and incurs
+provider usage. Each attempt gets a new **Multi-Agent Review** Check with accurate
+running status; the previous Check retains its failure and links to its successor.
+Use **Resume review** or **Re-run** on the latest failed Check; old controls cannot
+start another attempt. Button delivery and required-check mergeability still need
+the private-canary qualification described in
+[review qualification](review-qualification.md#resume-review-qualification).
+
+Those controls are Check run events. An App created by this release subscribes to
+Pull request and Check run. An App connected earlier subscribes only to Pull
+request, so **Resume review** and **Re-run** never arrive until Check run is
+enabled: open the App's GitHub settings, choose **Permissions & events**, subscribe
+to **Check run** as well as **Pull request**, and save. `mar github connect`
+accepts either subscription. It rejects any other event list, and it does not
+treat Check run as unexpected access.
 
 ## Configure reviews
 

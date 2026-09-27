@@ -28,13 +28,14 @@ import (
 )
 
 type StartOptions struct {
-	Automatic  bool
-	Settings   *reviewsettings.Snapshot
-	Repository string
-	PullNumber int
-	Providers  []string
-	Bucket     string
-	Fixture    bool
+	Automatic         bool
+	Settings          *reviewsettings.Snapshot
+	Repository        string
+	PullNumber        int
+	Providers         []string
+	Bucket            string
+	Fixture           bool
+	UsageLimitFixture bool
 	// ExpectUnreconciledFailure injects an uncommitted Grok branch. The
 	// reconciler cannot prove its outcome, so the fixture execution must fail
 	// with provider_reconciliation_failed before normalization.
@@ -55,6 +56,8 @@ type Started struct {
 }
 
 type ExecutionInput struct {
+	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
+	Recovery               *cloudstage.RecoveryReference  `json:"recovery,omitempty"`
 	Deployment             *manifests.FixedObjectIdentity `json:"deployment,omitempty"`
 	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
 	Automatic              bool                           `json:"automatic"`
@@ -193,6 +196,9 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 			}
 		}
 	}
+	if opts.UsageLimitFixture && (!opts.Fixture || opts.ExpectUnreconciledFailure || opts.LaunchFailedProvider != "" || !slices.Contains(providers, reviewer.Codex)) {
+		return ExecutionInput{}, failure.New("usage-limit proof requires an otherwise unmodified fixture with Codex selected")
+	}
 	if opts.ExpectUnreconciledFailure && !opts.Fixture {
 		return ExecutionInput{}, failure.New("unreconciled-failure proof requires a fixture execution")
 	}
@@ -236,6 +242,12 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 		}
 		if opts.Fixture {
 			item.ProductOutcome = fixtureOutcome(provider, opts.ExpectUnreconciledFailure, opts.LaunchFailedProvider)
+			if opts.UsageLimitFixture {
+				item.ProductOutcome = "extraction_usage_limit"
+				if provider == reviewer.Codex {
+					item.ProductOutcome = "usage_limit"
+				}
+			}
 		}
 		work = append(work, item)
 	}

@@ -129,6 +129,14 @@ const FINALIZE_EXACT_OBJECTS = [
 // Every object the review-status Lambda reads. Its ListBucket is conditioned
 // to the same keys: an exact-key list probe distinguishes an absent object
 // from denied access without enumerating unrelated keys.
+const RECOVERY_READS = [
+  "runs/*/execution-input.json",
+  "runs/*/recovery/*/execution-input.json",
+  "runs/*/checkout.tar.gz",
+  "runs/*/diff.patch",
+  "deployments/*.json",
+];
+
 const REPORTING_READS = [
   "runs/*/head.json",
   "runs/*/preparation.json",
@@ -407,6 +415,7 @@ export class ReviewerStack extends cdk.Stack {
       ...NATIVE_SOURCE_OBJECTS,
     ];
     const groupingReads = [
+      "runs/*/recovery/*/execution-input.json",
       "runs/*/run-manifest.json",
       "runs/*/execution-input.json",
       "runs/*/diff.patch",
@@ -502,7 +511,9 @@ export class ReviewerStack extends cdk.Stack {
       command: ["cloud-stage", "normalize"],
       securityGroup: modelSg,
       bucket,
-      s3ReadPatterns: groupingReads,
+      s3ReadPatterns: groupingReads.filter(
+        (p) => p !== "runs/*/recovery/*/execution-input.json",
+      ),
       s3WritePrefix: "runs/*/normalization/",
     });
     // Loaders tell a missing provider manifest, native source, diff, or
@@ -626,7 +637,10 @@ export class ReviewerStack extends cdk.Stack {
     grantCreateOnly(bucket, reporting.role!, "runs/*/status/");
     // Reporting derives each branch's extraction status from verified
     // artifacts, which revalidates extraction against the native source.
-    grantReadOnly(bucket, reporting.role!, REPORTING_READS);
+    grantReadOnly(bucket, reporting.role!, [
+      ...REPORTING_READS,
+      ...RECOVERY_READS,
+    ]);
     reporting.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
@@ -858,6 +872,8 @@ export class ReviewerStack extends cdk.Stack {
       repository.repositoryUriForDigest(props.imageDigests.webhook),
     );
     webhookSecret.grantRead(webhook);
+    reporting.grantInvoke(webhook);
+    webhook.addEnvironment("MAR_REPORT_FUNCTION", reporting.functionArn);
     webhook.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject", "s3:GetObject"],
@@ -1103,6 +1119,72 @@ export class ReviewerStack extends cdk.Stack {
         },
       }),
     );
+    const authorizer = new lambda.DockerImageFunction(
+      this,
+      "ReviewAuthorizer",
+      {
+        code: lambda.DockerImageCode.fromEcr(repository, {
+          tagOrDigest: props.imageDigests.management,
+        }),
+        architecture: lambda.Architecture.X86_64,
+        memorySize: 128,
+        timeout: cdk.Duration.seconds(15),
+        environment: {
+          MAR_HANDLER_MODE: "authorize-review",
+          MAR_AUTH_TABLE: authTable.tableName,
+        },
+        logGroup: new logs.LogGroup(this, "ReviewAuthorizerLogs", {
+          retention: logs.RetentionDays.ONE_WEEK,
+        }),
+      },
+    );
+    (authorizer.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests.management),
+    );
+    authorizer.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameters"],
+        resources: ["oauth", "outputs"].map((name) =>
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: `multi-agent-reviewer/management/${name}`,
+          }),
+        ),
+      }),
+    );
+    authorizer.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem"],
+        resources: [authTable.tableArn],
+        conditions: {
+          "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["grants:*"] },
+        },
+      }),
+    );
+    authorizer.grantInvoke(reporting);
+    reporting.addEnvironment("MAR_RESUME_AUTHORIZER", authorizer.functionArn);
+    reporting.addEnvironment("MAR_CLUSTER_ARN", cluster.clusterArn);
+
+    new iam.Policy(this, "ReviewResumeStart", {
+      roles: [reporting.role!],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ["states:StartExecution"],
+          resources: [reviewMachine.stateMachineArn],
+        }),
+      ],
+    });
+    reporting.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:ListTasks", "ecs:DescribeTasks"],
+        resources: ["*"],
+        conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+      }),
+    );
+    grantCreateOnly(bucket, reporting.role!, "runs/*/recovery/");
+    grantCreateOnly(bucket, reporting.role!, "deployments/");
     const management = new lambda.DockerImageFunction(this, "Management", {
       code: lambda.DockerImageCode.fromEcr(repository, {
         tagOrDigest: props.imageDigests.management,
@@ -1251,6 +1333,7 @@ export class ReviewerStack extends cdk.Stack {
       }),
     });
     new cdk.CfnOutput(this, "ManagementUrl", { value: managementURL.url });
+    reporting.addEnvironment("MAR_MANAGEMENT_URL", managementURL.url);
 
     // Retain only explicit non-secret runtime properties from their canonical
     // constructs. Webhook and CLI freeze this snapshot before scheduling;
@@ -1303,6 +1386,7 @@ export class ReviewerStack extends cdk.Stack {
       },
     );
     deploymentParameter.grantRead(webhook);
+    deploymentParameter.grantRead(reporting);
     grantReadOnly(bucket, admission.role!, ["deployments/*.json"]);
     for (const task of [prepareTask, normalizeTask, finalizeTask]) {
       grantReadOnly(bucket, task.definition.taskRole, ["deployments/*.json"]);
@@ -1976,7 +2060,17 @@ function reviewDefinition(
   prepare.addCatch(reportPreparationFailure, caughtStage("prepare"));
   admit.addCatch(reportPreparationFailure, caughtStage("admission"));
   prepare.next(reportThen(scope, `${id}ReportPrepared`, opts.reporting, map));
-  return admit.next(admissionDecision);
+  admit.next(admissionDecision);
+  const mode = new sfn.Choice(scope, `${id}RecoveryMode`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+  });
+  mode.when(
+    sfn.Condition.jsonata(
+      "{% $exists($states.input.recovery.generation) and $states.input.recovery.generation > 0 %}",
+    ),
+    reportThen(scope, `${id}ReportRecovery`, opts.reporting, map),
+  );
+  return mode.otherwise(admit);
 }
 
 function itemSelector(fixture: boolean): string {
@@ -1991,6 +2085,7 @@ function itemSelector(fixture: boolean): string {
     "provider": $states.context.Map.Item.Value.provider,
     "reviewer_id": $exists($states.context.Map.Item.Value.reviewer_id) ? $states.context.Map.Item.Value.reviewer_id : $states.context.Map.Item.Value.provider,
     "provider_attempt_id": $states.context.Map.Item.Value.provider_attempt_id,
+ "reuse_native": $exists($states.context.Map.Item.Value.reuse_native) ? $states.context.Map.Item.Value.reuse_native : false,
     "normalization_attempt_id": $states.input.normalization_attempt_id,
     "product_outcome": ${productOutcome},
     "fixture": ${fixture}
@@ -2163,7 +2258,15 @@ function branch(
       review,
     );
   }
-  return reviewChoice.otherwise(unreconciled);
+  reviewChoice.otherwise(unreconciled);
+  const reuse = new sfn.Choice(scope, `${id}ReuseNative`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+  });
+  reuse.when(
+    sfn.Condition.jsonata("{% $states.input.reuse_native = true %}"),
+    firstExtract!,
+  );
+  return reuse.otherwise(reviewChoice);
 }
 
 // The reporter's Lambda error types for its transient failures
@@ -2599,6 +2702,7 @@ function prepareRequest(): string {
     "automatic": $exists($states.input.automatic) ? $states.input.automatic : false,
     "settings": $exists($states.input.settings) ? $states.input.settings : null,
     "stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null,
+ "stored_input_path": $exists($states.input.stored_input_path) ? $states.input.stored_input_path : "",
     "run_id": $states.input.run_id,
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,
@@ -2624,8 +2728,12 @@ function reviewRequest(fixture: boolean): string {
 
 // Identity only: the source, model and effort come from committed artifacts.
 function extractRequest(fixture: boolean): string {
+  const injected = fixture
+    ? '"product_outcome": $exists($states.input.product_outcome) ? $states.input.product_outcome : "",'
+    : "";
   return `{% $string({
     "run_id": $states.input.run_id,
+ ${injected}
     "bucket": $states.input.bucket,
     "reviewer_id": $states.input.reviewer_id,
     "provider": $states.input.provider,
@@ -2644,6 +2752,7 @@ function aggregateRequest(fixture: boolean): string {
     "normalization_attempt_id": $states.input.normalization_attempt_id,
     "providers": $exists($states.input.stored_input) ? null : $states.input.providers,
     "stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null,
+ "stored_input_path": $exists($states.input.stored_input_path) ? $states.input.stored_input_path : "",
     "fixture": ${fixture},
     "skip_github": ${fixture}
   }) %}`;

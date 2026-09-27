@@ -32,6 +32,7 @@ every provider-internal failure can be diagnosed.
 | Native containers | Current provider images, all four actual tools, configured models/efforts, credential projection, local git fixture, output admission and retained results | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality. |
 | Native end-to-end | Actual git/gh preparation, four provider containers, containerized native normalization, S3 handoffs, finalization, PostgreSQL, GitHub publication and readback | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate. |
 | Hosted integration | Candidate image digests, IAM, EFS credentials, Fargate, Step Functions, Lambda/Checks and Aurora | Optional deployment compatibility check. LocalStack cannot prove AWS IAM, scheduling, encryption-at-rest or failure behavior. No release tag is needed to deploy a candidate to dev. |
+| Hosted live canary | The deployed stack's images, stored native credentials and current subscription allowances through every selected reviewer, extraction, grouping and GitHub publication on a private canary PR | Optional targeted qualification (below), not a prerequisite to `ship-pr` or part of the automated suite. Proves allowance only when run; a subscription can be exhausted afterward. Consumes provider usage and writes a real review. |
 
 Required automated tests must be hermetic: no real GitHub repository, provider
 subscription, AWS account or operator approval. Use local services and controlled
@@ -43,7 +44,7 @@ failed provider, missing evidence or wrong model is **not a pass** for that chec
 Do not switch models, weaken assertions or keep retrying until a model produces
 a passing answer. Investigate each failure and retain it.
 
-Local integration requires the pinned Agent Layer executable (v0.22.0) on
+Local integration requires the pinned Agent Layer executable (v0.23.0) on
 `PATH`, as CI installs it—not a version launcher that needs the developer's
 home/cache. Native fixtures deliberately use isolated homes and disable network
 access. A launcher reporting "version is not cached" in that environment is a
@@ -99,7 +100,7 @@ diagnostics, qualification, CLI-freshness and release-packaging tests
 The release-packaging tests include a real packaging run (CDK synthesis and
 four cross-builds), so run `npm ci --prefix infrastructure` first; the test
 fails with that instruction when the dependencies are missing.
-The ordinary PR/push Tests workflow installs checksum-pinned Agent Layer v0.22.0
+The ordinary PR/push Tests workflow installs checksum-pinned Agent Layer v0.23.0
 and the infrastructure dependencies, lints the workflows with checksum-pinned
 actionlint v1.7.12 (a step in the `local-integration` job, not a separate
 job), and runs this command, independently of releases. Local runs require that CLI on
@@ -191,6 +192,30 @@ known fixture findings, pinned commit, PostgreSQL publication identity, and
 exact GitHub body/comment readback. GitHub interaction uses the existing
 credential handling; never place tokens in the settings file.
 
+For development, deploy the current local candidate and verify installation,
+webhook, reviewer configuration and provider connection state before `ship-pr`.
+The shipping PR is normally the first real end-to-end validation. Setup checks
+establish readiness to try that PR; they do not prove provider quota or successful
+review publication. Resolve known account or configuration blockers first.
+
+When the user requests separate qualification or a concrete blocker needs an
+isolated check, run a live canary through the deployed candidate on a private
+canary PR:
+
+```bash
+go run ./cmd/reviewer hosted-start --repo your-org/example-integration-tests --pr 1
+```
+
+It passes only when every selected reviewer and normalization commit success; a
+SUCCEEDED execution alone is not a pass (see `docs/agent-layer/COMMANDS.md`).
+`hosted-fixture` is credential-free and cannot prove native authentication or
+subscription allowance. Extraction and grouping always use the Codex
+subscription, so a Codex `usage_limit` blocks publication even when Codex is
+not a selected reviewer. A `usage_limit` result is not a pass: wait for the
+reported reset or update the subscription. An administrator may explicitly
+reconnect or switch the provider account to restore capacity while keeping the
+selected models, providers and reviewer roster unchanged.
+
 Each invocation retains logs, durations and a candidate-content hash under
 `.agent-layer/tmp/qualification-*/`. Native runs also retain their own
 artifacts. The local `go.log` is raw `go test -json` output, and the `go` step in
@@ -280,3 +305,41 @@ output. It is not automatically continued. Other successful reviewers still
 proceed through extraction, grouping and publication; the failed reviewer is explicitly
 identified by the existing availability summary. If no reviewer succeeds, the
 run remains failed. This contains the native rendering defect; it does not fix it.
+
+## Resume review qualification
+
+The offline recovery corpus represents PR 31's evidence shape: five successful
+native reviewers, one Codex usage-limit failure and five usage-limit extractions.
+It exercises the production recovery controller, immutable storage boundaries,
+stage extraction/grouping and finalizer. It requires five retained native attempts,
+one newly executed Codex attempt, six fresh extraction manifests, one combined
+review pinned to the original commit and reuse of that publication on repetition.
+Tests also cover concurrent claims/clicks, delivery receipts after termination,
+new deliberate generations, corrupt retained output, revoked authorization,
+active predecessor tasks, lost launch responses and a deployment change during
+an unstarted claim. Real conditional DynamoDB transactions are covered by the
+loopback service qualification suite; ordinary unit tests skip that service test.
+
+`hosted-fixture --usage-limit` is a credential-free failure injection: Codex's
+native attempt and other reviewers' extractions commit usage-limit failures. It
+uses the fixture workflow and does not publish GitHub reviews or prove provider
+capacity. Its success verdict means the injected outcomes were retained.
+
+Development deployment before `ship-pr` does not require these live recovery
+checks to have already passed. Before claiming recovery is fully qualified,
+the canary App must subscribe to Check run as well as Pull request; otherwise
+GitHub never delivers the button or Re-run. Separately qualify signed
+requested-action delivery, numeric
+administrator authorization, button removal/reappearance and Check presentation
+against the private canary. A completed Check cannot return to `in_progress`;
+each recovery therefore creates a same-name Check with a distinct attempt identity.
+Verify a failed original, a running recovery and a successful recovery under a
+required-check ruleset: running must block merging and successful must permit it
+without altering the original failure or weakening the ruleset. If the old failure
+still blocks, stop for a user decision rather than changing it to neutral. Primary
+GitHub docs do not establish latest-same-name App Check mergeability, so local
+fixtures cannot satisfy this gate. Visible button delivery is also still unproven.
+After candidate deployment, verify a
+manual recovery through publication/readback, then a distinct real-provider canary
+with available Codex capacity. Offline replay and injected failures do not satisfy
+those live gates. Required CI never calls a live account.

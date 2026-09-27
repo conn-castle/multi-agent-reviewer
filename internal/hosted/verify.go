@@ -3,6 +3,7 @@ package hosted
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 // VerifyFixture checks the committed artifacts of a fixture execution after
@@ -21,7 +23,8 @@ import (
 //
 // A SUCCEEDED execution requires every provider attempt manifest to record the
 // outcome its fixture injected, and, when any provider was expected to
-// succeed, a successful normalization manifest. (All-native-failure runs skip
+// succeed, a successful normalization manifest (or the explicitly injected
+// usage-limit grouping failure). (All-native-failure runs skip
 // grouping by policy, so no normalization manifest exists to check.)
 //
 // With ExpectUnreconciledFailure the execution must instead have failed with
@@ -77,7 +80,7 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 		if err := verifyFixtureProvider(ctx, store, started, work); err != nil {
 			return err
 		}
-		expectSuccess = expectSuccess || work.ProductOutcome == "success"
+		expectSuccess = expectSuccess || (work.ProductOutcome == "success" || work.ProductOutcome == "extraction_usage_limit")
 	}
 	if opts.ExpectUnreconciledFailure || !expectSuccess {
 		return nil
@@ -90,8 +93,10 @@ func VerifyFixture(ctx context.Context, store artifacts.Store, started Started, 
 // provider attempt it must produce.
 func fixtureExpectation(productOutcome string) (outcome string, class reviewer.Classification, ok bool) {
 	switch productOutcome {
-	case "success":
+	case "success", "extraction_usage_limit":
 		return "success", reviewer.Success, true
+	case "usage_limit":
+		return "failed", reviewer.UsageLimit, true
 	case "native_failed":
 		return "failed", reviewer.NativeFailed, true
 	case "launch_failed":
@@ -111,9 +116,9 @@ func verifyFixtureProvider(ctx context.Context, store artifacts.Store, started S
 	if err != nil {
 		return failure.Wrap("fixture provider identity is invalid: "+name, err)
 	}
-	raw, err := readFixtureManifest(ctx, store, started.Bucket, key)
+	raw, err := readManifest(ctx, store, started.Bucket, key)
 	if err != nil {
-		return fixtureReadFailure("fixture provider manifest", name, err)
+		return manifestReadFailure("fixture provider manifest", name, err)
 	}
 	manifest, err := manifests.DecodeProviderAttempt(raw)
 	if err != nil {
@@ -126,6 +131,21 @@ func verifyFixtureProvider(ctx context.Context, store artifacts.Store, started S
 	// not the review container, recorded it.
 	if manifest.Outcome != outcome || manifest.Classification != string(class) || (class == reviewer.LaunchFailed) != (manifest.RecordedBy == "orchestration") {
 		return failure.New("fixture provider outcome mismatch: " + name)
+	}
+	if work.ProductOutcome == "extraction_usage_limit" {
+		run, err := stage.LoadRunManifest(ctx, store, started.Bucket, started.RunID)
+		if err != nil {
+			return err
+		}
+		providers, err := stage.LoadProviderAttempts(ctx, store, started.Bucket, started.RunID, []stage.ProviderAttemptIdentity{{ReviewerID: work.ReviewerID, Provider: work.Provider, AttemptID: work.ProviderAttemptID}})
+		if err != nil {
+			return err
+		}
+		_, err = stage.LoadExtraction(ctx, store, started.Bucket, run, providers[0], started.NormalizationAttemptID)
+		var failed *stage.ExtractionLoadError
+		if !errors.As(err, &failed) || failed.Reason != stage.ExtractionNotOK || failed.Classification != reviewer.UsageLimit {
+			return failure.New("fixture extraction did not retain the injected usage limit")
+		}
 	}
 	return nil
 }
@@ -146,7 +166,7 @@ func verifyFixtureUncommitted(ctx context.Context, store artifacts.Store, starte
 		return failure.Wrap("fixture uncommitted provider manifest could not be checked: "+name, err)
 	}
 	if !probed {
-		_, err := readFixtureManifest(ctx, store, started.Bucket, key)
+		_, err := readManifest(ctx, store, started.Bucket, key)
 		if err != nil && !artifacts.IsNotFound(err) {
 			return failure.Wrap("fixture uncommitted provider manifest could not be checked: "+name, err)
 		}
@@ -163,9 +183,9 @@ func verifyFixtureNormalization(ctx context.Context, store artifacts.Store, star
 	if err != nil {
 		return failure.Wrap("fixture normalization identity is invalid", err)
 	}
-	raw, err := readFixtureManifest(ctx, store, started.Bucket, key)
+	raw, err := readManifest(ctx, store, started.Bucket, key)
 	if err != nil {
-		return fixtureReadFailure("fixture normalization manifest", "", err)
+		return manifestReadFailure("fixture normalization manifest", "", err)
 	}
 	manifest, err := manifests.DecodeNormalizationAttempt(raw)
 	if err != nil {
@@ -174,13 +194,23 @@ func verifyFixtureNormalization(ctx context.Context, store artifacts.Store, star
 	if manifest.RunID != started.RunID || manifest.NormalizationAttemptID != started.NormalizationAttemptID {
 		return failure.New("fixture normalization manifest identity mismatch")
 	}
+	expectLimit := false
+	for _, p := range started.Providers {
+		expectLimit = expectLimit || p.ProductOutcome == "extraction_usage_limit"
+	}
+	if expectLimit {
+		if manifest.Outcome != "failed" || manifest.Classification != "usage_limit" {
+			return failure.New("fixture grouping did not retain the injected usage limit")
+		}
+		return nil
+	}
 	if manifest.Outcome != "success" {
 		return failure.New("fixture normalization failed")
 	}
 	return nil
 }
 
-func readFixtureManifest(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, error) {
+func readManifest(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, error) {
 	var buf bytes.Buffer
 	if _, _, err := store.GetExact(ctx, bucket, key, &buf, artifacts.MaxManifestBytes); err != nil {
 		return nil, err
@@ -188,9 +218,9 @@ func readFixtureManifest(ctx context.Context, store artifacts.Store, bucket, key
 	return buf.Bytes(), nil
 }
 
-// fixtureReadFailure distinguishes an authoritative absence from a read that
+// manifestReadFailure distinguishes an authoritative absence from a read that
 // failed; AccessDenied and transport failures are never reported as missing.
-func fixtureReadFailure(object, name string, err error) error {
+func manifestReadFailure(object, name string, err error) error {
 	suffix := ""
 	if name != "" {
 		suffix = ": " + name
@@ -199,4 +229,67 @@ func fixtureReadFailure(object, name string, err error) error {
 		return failure.Wrap(fmt.Sprintf("%s is missing%s", object, suffix), err)
 	}
 	return failure.Wrap(fmt.Sprintf("%s could not be read%s", object, suffix), err)
+}
+
+// ReviewOutcome is one committed component outcome of a live review:
+// a reviewer (by reviewer key) or "normalization". Failure is the committed,
+// credential-screened MAR diagnostic.
+type ReviewOutcome struct {
+	Component      string
+	Classification string
+	Failure        string
+}
+
+// VerifyReview reads the committed outcomes of a SUCCEEDED live execution.
+// The workflow also succeeds when a reviewer fails or grouping commits a
+// failed aggregate, which publishes no review, so the execution status alone
+// does not show that a complete review was published. The error reports only
+// missing, unreadable or mismatched records; a committed failure is an
+// outcome whose Classification is not success. Grouping is skipped by policy
+// when no reviewer succeeded, so normalization is then not read.
+func VerifyReview(ctx context.Context, store artifacts.Store, started Started) ([]ReviewOutcome, error) {
+	if started.Fixture || store == nil || !artifacts.ValidID(started.RunID) || !artifacts.ValidBucket(started.Bucket) || len(started.Providers) == 0 {
+		return nil, failure.New("review verification input is invalid")
+	}
+	var outcomes []ReviewOutcome
+	succeeded := false
+	for _, work := range started.Providers {
+		name := manifests.ReviewerKey(work.Provider, work.ReviewerID)
+		key, err := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(work.Provider, work.ProviderAttemptID))
+		if err != nil {
+			return outcomes, failure.Wrap("reviewer identity is invalid: "+name, err)
+		}
+		raw, err := readManifest(ctx, store, started.Bucket, key)
+		if err != nil {
+			return outcomes, manifestReadFailure("reviewer manifest", name, err)
+		}
+		manifest, err := manifests.DecodeProviderAttempt(raw)
+		if err != nil {
+			return outcomes, failure.Wrap("reviewer manifest is invalid: "+name, err)
+		}
+		if manifest.RunID != started.RunID || manifest.Provider != work.Provider || manifest.ProviderAttemptID != work.ProviderAttemptID || manifest.ReviewerKey() != name {
+			return outcomes, failure.New("reviewer manifest identity mismatch: " + name)
+		}
+		succeeded = succeeded || manifest.Outcome == "success"
+		outcomes = append(outcomes, ReviewOutcome{Component: name, Classification: manifest.Classification, Failure: manifest.Failure})
+	}
+	if !succeeded {
+		return outcomes, nil
+	}
+	key, err := artifacts.NormalizationKey(started.RunID, started.NormalizationAttemptID, "manifest.json")
+	if err != nil {
+		return outcomes, failure.Wrap("normalization identity is invalid", err)
+	}
+	raw, err := readManifest(ctx, store, started.Bucket, key)
+	if err != nil {
+		return outcomes, manifestReadFailure("normalization manifest", "", err)
+	}
+	manifest, err := manifests.DecodeNormalizationAttempt(raw)
+	if err != nil {
+		return outcomes, failure.Wrap("normalization manifest is invalid", err)
+	}
+	if manifest.RunID != started.RunID || manifest.NormalizationAttemptID != started.NormalizationAttemptID {
+		return outcomes, failure.New("normalization manifest identity mismatch")
+	}
+	return append(outcomes, ReviewOutcome{Component: "normalization", Classification: manifest.Classification, Failure: manifest.Failure}), nil
 }

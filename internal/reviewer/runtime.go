@@ -1,6 +1,8 @@
 package reviewer
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"regexp"
 	"strings"
@@ -148,8 +150,13 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 	if provider == Claude && (strings.Contains(text, "you've hit your session limit") || strings.Contains(text, "hit your session limit")) {
 		return UsageLimit, "subscription usage limit was reached", true
 	}
-	if provider == Codex && (strings.Contains(text, "you've hit your usage limit") || strings.Contains(text, "you’ve hit your usage limit")) {
-		return UsageLimit, "subscription usage limit was reached", true
+	if provider == Codex {
+		if message, ok := CodexUsageLimitMessage(stderr); ok {
+			return UsageLimit, message, true
+		}
+		if message, ok := codexUsageLimitEvent(result.Stdout); ok {
+			return UsageLimit, message, true
+		}
 	}
 	if provider == Grok && (strings.Contains(text, "you’ve reached your free grok build usage limit") || strings.Contains(text, "you've reached your free grok build usage limit") || strings.Contains(text, "you’ve hit the rate limit for your plan") || strings.Contains(text, "you've hit the rate limit for your plan")) {
 		return UsageLimit, "subscription usage limit was reached", true
@@ -170,4 +177,49 @@ func processResultError(provider, phase string, class Classification, message st
 		err.ExitCode = &code
 	}
 	return err
+}
+
+var codexRetryAt = regexp.MustCompile(`try again at [A-Z][a-z]{2,8} [0-9]{1,2}(?:st|nd|rd|th)?, [0-9]{4},? [0-9]{1,2}:[0-9]{2} ?(?:AM|PM)`)
+
+// CodexUsageLimitMessage recognizes Codex's own usage-limit notice and returns
+// MAR's message, including the vendor's retry time when it has the known form.
+func CodexUsageLimitMessage(notice string) (string, bool) {
+	text := strings.ToLower(notice)
+	if !strings.Contains(text, "you've hit your usage limit") && !strings.Contains(text, "you’ve hit your usage limit") {
+		return "", false
+	}
+	message := "subscription usage limit was reached"
+	if retry := codexRetryAt.FindString(notice); retry != "" {
+		message += "; vendor reports " + retry
+	}
+	return message, true
+}
+
+// codexUsageLimitEvent finds the notice in `codex exec --json` output, where
+// Codex reports it only as an error or turn.failed event and leaves stderr
+// empty. Agent messages with the same words remain ordinary review text.
+func codexUsageLimitEvent(stdout []byte) (string, bool) {
+	for _, line := range bytes.Split(stdout, []byte("\n")) {
+		var event struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+			Error   struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(line, &event) != nil {
+			continue
+		}
+		notice := ""
+		switch event.Type {
+		case "error":
+			notice = event.Message
+		case "turn.failed":
+			notice = event.Error.Message
+		}
+		if message, ok := CodexUsageLimitMessage(notice); ok {
+			return message, true
+		}
+	}
+	return "", false
 }

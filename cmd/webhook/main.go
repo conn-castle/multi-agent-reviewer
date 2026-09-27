@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"log/slog"
 	"os"
 	"strconv"
@@ -60,6 +64,14 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 	parameters := ssm.NewFromConfig(cfg)
 	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
 	return webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: getenv("MAR_STATE_MACHINE_ARN"), Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
+		Resume: func(ctx context.Context, a reviewstatus.CheckActionRequest) error {
+			raw, err := json.Marshal(reviewstatus.Event{CheckAction: &a})
+			if err != nil {
+				return err
+			}
+			_, err = awslambda.NewFromConfig(cfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_REPORT_FUNCTION")), InvocationType: lambdatypes.InvocationTypeEvent, Payload: raw})
+			return err
+		},
 		Deployment: func(ctx context.Context) (deployment.Snapshot, error) {
 			return hosted.LoadDeployment(ctx, parameters, deployment.Parameter)
 		},

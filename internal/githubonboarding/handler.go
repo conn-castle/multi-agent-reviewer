@@ -423,7 +423,7 @@ func (r Request) manifest() map[string]any {
 		"name": r.AppName, "url": r.ManagementURL, "hook_attributes": map[string]any{"url": r.WebhookURL, "active": true},
 		"redirect_url": strings.TrimRight(r.ManagementURL, "/") + "/github/manifest/callback", "callback_urls": []string{strings.TrimRight(r.ManagementURL, "/") + "/auth/callback"},
 		"setup_url": strings.TrimRight(r.ManagementURL, "/") + "/github/install/callback?state=" + url.QueryEscape(r.State), "setup_on_update": false,
-		"request_oauth_on_install": false, "public": false, "default_permissions": permissions(), "default_events": []string{"pull_request"},
+		"request_oauth_on_install": false, "public": false, "default_permissions": permissions(), "default_events": []string{"pull_request", "check_run"},
 	}
 }
 
@@ -431,7 +431,7 @@ func validateResult(req Request, result Result) error {
 	if validateConvertibleResult(result) != nil || !strings.EqualFold(result.Owner.Login, req.Owner) || result.Owner.Type != req.OwnerType {
 		return errors.New("invalid conversion response")
 	}
-	if len(result.Events) != 1 || result.Events[0] != "pull_request" || (len(result.Permissions) != len(permissions()) && len(result.Permissions) != len(permissions())+1) {
+	if !acceptedEvents(result.Events) || (len(result.Permissions) != len(permissions()) && len(result.Permissions) != len(permissions())+1) {
 		return errors.New("unexpected App access")
 	}
 	for k, v := range permissions() {
@@ -448,6 +448,21 @@ func validateResult(req Request, result Result) error {
 		}
 	}
 	return nil
+}
+
+// Pull-request-only remains valid for Apps that have not subscribed to Check run.
+func acceptedEvents(events []string) bool {
+	seen := map[string]bool{}
+	for _, event := range events {
+		if seen[event] {
+			return false
+		}
+		seen[event] = true
+	}
+	if !seen["pull_request"] || len(seen) > 2 {
+		return false
+	}
+	return len(seen) == 1 || seen["check_run"]
 }
 
 func validateConvertibleResult(result Result) error {

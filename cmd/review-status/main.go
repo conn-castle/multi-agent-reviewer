@@ -22,17 +22,22 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/recovery"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
@@ -62,6 +67,10 @@ type parameterClient interface {
 
 // awsClients are the SDK clients a handler mode may use.
 type awsClients struct {
+	ECS    recovery.Tasks
+	Lambda interface {
+		Invoke(context.Context, *awslambda.InvokeInput, ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error)
+	}
 	S3       objectClient
 	ECR      launchreconcile.ECRAPI
 	DynamoDB reviewprogress.API
@@ -91,7 +100,7 @@ func main() {
 	}
 	handler, err := newHandler(mode, os.Getenv, awsClients{
 		S3: s3.NewFromConfig(cfg), ECR: ecr.NewFromConfig(cfg), DynamoDB: dynamodb.NewFromConfig(cfg),
-		SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg),
+		SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: awslambda.NewFromConfig(cfg),
 	})
 	if err != nil {
 		logStartupFailure(mode, err)
@@ -199,7 +208,57 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			return reviewstatus.GitHub{Token: token, AppID: appID}, err
 		},
 	}
-	retrying := retryingReporter{report: reporter.ReportResult, backoff: reportBackoff}
+	report := reporter.ReportResult
+	if env("MAR_RESUME_AUTHORIZER") != "" {
+		executions, ok := c.SFN.(recovery.Executions)
+		if !ok {
+			return nil, &startupError{Reason: "recovery_executions_unavailable"}
+		}
+		controller := recovery.Controller{Store: reporter.Evidence, Progress: progress, SFN: executions, Tasks: c.ECS, Cluster: env("MAR_CLUSTER_ARN"), Machine: env("MAR_STATE_MACHINE_ARN"), Bucket: bucket, AppID: appID, InstallationID: installation, GitHub: reporter.GitHub,
+			Authorize: func(ctx context.Context, id int64) (bool, error) {
+				raw, _ := json.Marshal(management.PaidAuthorization{SenderID: id})
+				out, err := c.Lambda.Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(env("MAR_RESUME_AUTHORIZER")), Payload: raw})
+				if err != nil {
+					return false, artifacts.ServiceFailure(ctx, "Lambda", "Invoke", env("MAR_RESUME_AUTHORIZER"), err)
+				}
+				if out == nil || out.FunctionError != nil {
+					return false, failure.New("resume administrator authorization failed")
+				}
+				var result management.PaidAuthorizationResult
+				if json.Unmarshal(out.Payload, &result) != nil {
+					return false, failure.New("resume authorization result is invalid")
+				}
+				return result.Allowed, nil
+			}, Deployment: func(ctx context.Context) (deployment.Snapshot, error) {
+				out, err := c.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(deployment.Parameter)})
+				if err != nil {
+					return deployment.Snapshot{}, artifacts.ServiceFailure(ctx, "SSM", "GetParameter", deployment.Parameter, err)
+				}
+				if out == nil || out.Parameter == nil {
+					return deployment.Snapshot{}, failure.New("deployment snapshot unavailable")
+				}
+				return deployment.Decode([]byte(aws.ToString(out.Parameter.Value)))
+			}}
+		reporter.Published = controller.Published
+		reporter.Recovery = progress.Recovery
+		reporter.RecordRecoveryCheck = progress.RecordRecoveryCheck
+		reporter.OfferResume = controller.Offer
+		reporter.ManagementURL = env("MAR_MANAGEMENT_URL")
+		report = func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
+			if event.CheckAction != nil {
+				arn, err := controller.Handle(ctx, *event.CheckAction)
+				if err != nil {
+					return reviewstatus.Result{}, err
+				}
+				if arn == "" {
+					return reviewstatus.Result{Status: "ignored"}, nil
+				}
+				event = reviewstatus.Event{ExecutionARN: arn}
+			}
+			return reporter.ReportResult(ctx, event)
+		}
+	}
+	retrying := retryingReporter{report: report, backoff: reportBackoff}
 	return retrying.handle, nil
 }
 

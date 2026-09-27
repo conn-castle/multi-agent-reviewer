@@ -67,7 +67,7 @@ func TestSetupRendersExactNoScriptManifest(t *testing.T) {
 	if w.Code != 200 || strings.Contains(body, "<script") || !strings.Contains(body, "https://github.com/organizations/conn-castle/settings/apps/new") {
 		t.Fatalf("unexpected setup: %d %s", w.Code, body)
 	}
-	for _, want := range []string{"github/manifest/callback", "github/install/callback", "auth/callback", "pull_request", "checks", "webhook.example"} {
+	for _, want := range []string{"github/manifest/callback", "github/install/callback", "auth/callback", "pull_request", "check_run", "checks", "webhook.example"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("manifest missing %q", want)
 		}
@@ -235,6 +235,22 @@ func TestCallbackRejectsMismatchedOrOversizedResult(t *testing.T) {
 				t.Fatalf("unsafe result stored: %d", w.Code)
 			}
 		})
+	}
+}
+
+func TestValidateResultAcceptsCheckRunSubscription(t *testing.T) {
+	_, _, g, _, req := fixture(t)
+	for _, events := range [][]string{{"pull_request"}, {"pull_request", "check_run"}, {"check_run", "pull_request"}} {
+		g.result.Events = events
+		if err := validateResult(req, g.result); err != nil {
+			t.Fatalf("events %v: %v", events, err)
+		}
+	}
+	for _, events := range [][]string{{"check_run"}, {"pull_request", "issues"}, {"pull_request", "check_run", "issues"}, {"pull_request", "pull_request"}} {
+		g.result.Events = events
+		if validateResult(req, g.result) == nil {
+			t.Fatalf("accepted unexpected events %v", events)
+		}
 	}
 }
 

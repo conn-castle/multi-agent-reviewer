@@ -70,6 +70,9 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)
 	}
+	if req.Fixture && req.ProductOutcome == "extraction_usage_limit" {
+		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, reviewerClass(reviewer.Codex, reviewer.UsageLimit, "extract", "fixture subscription usage limit"))
+	}
 	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "extraction", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex, Model: work.Model, Reasoning: work.Reasoning, Operation: string(normalize.OpExtract), RunID: req.RunID, ReviewerID: id.ReviewerKey(), AttemptID: req.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID})
 	if err != nil {
 		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)

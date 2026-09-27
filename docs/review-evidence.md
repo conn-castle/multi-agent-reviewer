@@ -435,12 +435,21 @@ points the operator to that record.
 `native_stream_error_event`, `native_stream_interrupted`,
 `native_process_failed`, `review_deadline_exceeded`, `review_cancelled`,
 `native_authentication_required`, `native_sandbox_start_failed`, or
-`native_usage_limit`. `invocation` names the Antigravity invocation that
+`native_usage_limit`. Codex runs with `--json` report a usage limit only as a
+stdout `error` or `turn.failed` event, so those events (not review text) are
+recognized; the failure appends the vendor's "try again at …" time when it has
+the known form. `invocation` names the Antigravity invocation that
 failed. A failure joined behind the primary one (for example a replaced shared
 credential link after a native failure) is listed in `secondary_failures`
 (`classification`, `phase`, `message`, `reason`), and the provider manifest's
 `failure` appends each distinct secondary message after the primary, separated
 by `; `.
+
+Extraction and grouping run on the Codex subscription through Agent Layer. When
+Agent Layer reports that Codex failed with its usage-limit notice, the call is
+`usage_limit` ("Codex subscription usage limit was reached", with the vendor
+retry time when known), not a generic `native_failed`, and the Check asks for
+operator action. The failed aggregate names every failed extraction.
 
 A failed extraction manifest names a missing input as "provider completion
 manifest is missing" or "native source is missing". A credential-bearing
@@ -597,3 +606,30 @@ other reviewers can still run. MAR never silently changes either setting.
 
 See [architecture](architecture.md#normalizer) for finding accounting and
 [all instruction sources](agent-instructions.md) for the prompt-review inventory.
+
+## Recovery evidence
+
+A manual usage-limit recovery retains the original run manifest, checkout/diff,
+settings and publication marker. Each generation stores an immutable input at
+`runs/<root>/recovery/<generation>/execution-input.json`, linked by size and SHA-256
+from the conditional progress record and linked to its predecessor and original
+input. It records the selected native attempt per reviewer, a fresh normalization
+attempt, requester ID and deployed snapshot. Missing or corrupt claimed successes
+stop recovery; they are never silently replaced with a full rerun.
+
+Native successes keep their attempt IDs and provenance. Failed native reviewers
+get new attempt IDs. All selected successful native outputs receive new extraction
+manifests under the generation's normalization attempt, including outputs reused
+from earlier generations. The finalizer verifies this same-generation relationship.
+The deployment snapshot describes the release used for recovery; it does not
+rewrite the original run's deployment or claim that old native output used it.
+
+The progress record retains both the original Check ID and latest attempt Check ID. Check external IDs distinguish
+attempts without changing the root publication marker. Late Check assignments
+cannot overwrite a newer generation. Permanent receipts include ignored stale
+clicks and clicks that joined active work. A claim
+without an observed execution or recorded successor Check can be retried from its
+immediate predecessor with its exact frozen input; a changed release or uncertain prior task termination blocks it. Publication remains bound
+to the root marker and pinned commit, with PostgreSQL locking and submitted-review
+readback. A pending draft or arbitrary marker substring is insufficient evidence
+that publication finished.
