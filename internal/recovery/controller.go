@@ -22,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -50,14 +51,7 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 	if req.StoredInput == nil {
 		return false, nil
 	}
-	// ReportFailure and ReportComplete invoke reporting before the execution
-	// leaves RUNNING, so a failed report can still describe as RUNNING. That
-	// call must not surface as an eligibility error. The terminal EventBridge
-	// rule invokes this reporter again after SUCCEEDED, FAILED, TIMED_OUT, or
-	// ABORTED, and only SUCCEEDED can be resumed. Failed, timed-out, and
-	// aborted executions are not eligible, and a reviewer record missing after
-	// the workflow has finished will not appear later. Returning those as
-	// errors would fail every later terminal report.
+	// Non-success is not resumable and must not fail a later terminal report.
 	described, err := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 	if err != nil {
 		return false, artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
@@ -66,7 +60,8 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 		return false, nil
 	}
 	if _, err := Inspect(ctx, c.Store, req); err != nil {
-		if errors.Is(err, ErrIneligible) || errors.Is(err, stage.ErrMissing) {
+		// A missing reviewer record after the workflow has finished will not appear later.
+		if errors.Is(err, ErrIneligible) || errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err
@@ -128,14 +123,13 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		return "", err
 	}
 	if root.RunID == "" {
-		// A Re-run on a Check that was never eligible has nothing to resume.
-		// Remember the delivery so a later root cannot spend this stale click,
-		// and do not fail the serialized reporter.
-		if err := c.Progress.RememberRecoveryDelivery(ctx, reviewprogress.Recovery{RunID: a.RunID}, a.Delivery); err != nil {
-			return "", err
-		}
+		// The completed Check can exist before Offer registers a root. Do not
+		// record this delivery: success would drop the click, and a receipt
+		// would stop the asynchronous retry from spending it once the root
+		// exists. The same applies to requested_action. A Check that never
+		// gets a root exhausts those retries unused.
 		slog.InfoContext(ctx, "review_resume_stale_check", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "no_recovery_root")
-		return "", nil
+		return "", failure.New("recovery root is not registered yet")
 	}
 	if !strings.Contains(root.OriginalExecution, ":execution:") {
 		return "", failure.New("original workflow identity is invalid")
@@ -224,7 +218,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 			if e := c.Progress.RememberRecoveryDelivery(ctx, root, a.Delivery); e != nil {
 				return "", e
 			}
-			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation)
+			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", reviewer.FailureMessage(err))
 			return "", nil
 		}
 		return "", err

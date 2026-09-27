@@ -450,9 +450,7 @@ func validateResult(req Request, result Result) error {
 	return nil
 }
 
-// acceptedEvents allows the current Pull request and Check run subscription,
-// and a Pull-request-only App connected before Check recovery existed.
-// Any other event is unexpected access.
+// Pull-request-only remains valid for Apps that have not subscribed to Check run.
 func acceptedEvents(events []string) bool {
 	seen := map[string]bool{}
 	for _, event := range events {

@@ -439,26 +439,18 @@ func (p *publisher) Create(_ context.Context, _, _ string, _ int, r finalize.Rev
 	return p.p, nil
 }
 
-func TestOfferDefersWhileExecutionRunning(t *testing.T) {
+func TestOfferIneligibleWhileRunningOrTerminalNonSuccess(t *testing.T) {
+	// Eligible evidence stays in place. Stopped rejects every non-success
+	// status, so skipping the gate makes Offer return that error.
 	for _, status := range []st.ExecutionStatus{st.ExecutionStatusRunning, st.ExecutionStatusFailed, st.ExecutionStatusTimedOut, st.ExecutionStatusAborted} {
 		t.Run(string(status), func(t *testing.T) {
 			f := newFixture(t)
-			before := f.tasks.describes
-			for k := range f.s.objects {
-				if strings.Contains(k, "/providers/") && strings.HasSuffix(k, "/manifest.json") {
-					delete(f.s.objects, k)
-					break
-				}
-			}
 			f.ex.mu.Lock()
 			f.ex.status[originalARN] = status
 			f.ex.mu.Unlock()
 			ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
 			if err != nil || ok {
 				t.Fatalf("offer=%v err=%v", ok, err)
-			}
-			if f.tasks.describes != before {
-				t.Fatalf("unresumable execution inspected tasks: before=%d after=%d", before, f.tasks.describes)
 			}
 		})
 	}
@@ -475,6 +467,23 @@ func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
 	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
 	if err != nil || ok {
 		t.Fatalf("missing reviewer record offer=%v err=%v", ok, err)
+	}
+}
+
+func TestOfferTreatsMissingGroupingRecordAsIneligible(t *testing.T) {
+	f := newFixture(t)
+	key := "runs/" + runID + "/" + manifests.NormalizationAttemptPath(f.request.NormalizationAttemptID)
+	if _, ok := f.s.objects[key]; !ok {
+		t.Fatalf("grouping record absent: %s", key)
+	}
+	delete(f.s.objects, key)
+	_, inspectErr := Inspect(context.Background(), f.s, f.request)
+	if !errors.Is(inspectErr, stage.ErrMissing) {
+		t.Fatalf("inspect err=%v", inspectErr)
+	}
+	ok, err := f.controller.Offer(context.Background(), f.request, originalARN)
+	if err != nil || ok {
+		t.Fatalf("missing grouping offer=%v err=%v", ok, err)
 	}
 }
 
@@ -653,20 +662,32 @@ func TestRecoveryAuthorizationAndInvalidEvidence(t *testing.T) {
 		})
 	}
 }
-func TestIneligibleRerunDoesNotFailReporter(t *testing.T) {
-	t.Run("successful check", func(t *testing.T) {
-		f := newFixture(t)
-		f.pr.r = reviewprogress.Recovery{}
-		a := f.action
-		a.Action = "rerequested"
+func TestRerunBeforeRootRegistrationStaysRetryable(t *testing.T) {
+	f := newFixture(t)
+	root := f.pr.r
+	if root.RunID == "" {
+		t.Fatal("fixture did not register a root")
+	}
+	f.pr.r = reviewprogress.Recovery{}
+	rerun := f.action
+	rerun.Action = "rerequested"
+	rerun.Delivery = strings.Repeat("e", 64)
+	requested := f.action
+	requested.Delivery = strings.Repeat("c", 64)
+	for _, a := range []reviewstatus.CheckActionRequest{rerun, rerun, requested} {
 		arn, err := f.controller.Handle(context.Background(), a)
-		if err != nil || arn != "" || f.ex.starts != 0 || !f.pr.receipts[a.Delivery] {
+		if err == nil || !strings.Contains(err.Error(), "recovery root is not registered yet") || arn != "" || f.ex.starts != 0 || f.pr.receipts[a.Delivery] {
 			t.Fatalf("arn=%q err=%v starts=%d receipt=%v", arn, err, f.ex.starts, f.pr.receipts[a.Delivery])
 		}
-		if arn, err = f.controller.Handle(context.Background(), a); err != nil || arn != "" || f.ex.starts != 0 {
-			t.Fatalf("redelivery arn=%q err=%v starts=%d", arn, err, f.ex.starts)
-		}
-	})
+	}
+	f.pr.r = root
+	arn, err := f.controller.Handle(context.Background(), rerun)
+	if err != nil || arn == "" || arn == originalARN || f.ex.starts != 1 {
+		t.Fatalf("retry after registration: arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+	}
+}
+
+func TestIneligibleRerunDoesNotFailReporter(t *testing.T) {
 	t.Run("authentication required", func(t *testing.T) {
 		f := newFixture(t)
 		k := "runs/" + runID + "/" + manifests.ProviderAttemptPath("codex", f.request.Providers[5].ProviderAttemptID)

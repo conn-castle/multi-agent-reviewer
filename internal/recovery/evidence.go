@@ -142,6 +142,13 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 		var b bytes.Buffer
 		key, _ := artifacts.RunKey(req.RunID, manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
 		if _, _, err := store.GetExact(ctx, req.Bucket, key, &b, artifacts.MaxManifestBytes); err != nil {
+			absent, probeErr := artifacts.Absent(ctx, store, req.Bucket, key, err)
+			if probeErr != nil {
+				return out, failure.Wrap("normalization attempt manifest could not be read", errors.Join(err, probeErr))
+			}
+			if absent {
+				return out, failure.Wrap("normalization attempt manifest is missing", errors.Join(stage.ErrMissing, err))
+			}
 			return out, err
 		}
 		m, err := manifests.DecodeNormalizationAttempt(b.Bytes())
