@@ -758,3 +758,30 @@ func Reason(err error) string {
 func SQLState(err error) string {
 	return sqlState(err)
 }
+
+// LockPublication holds a PostgreSQL transaction advisory lock on a dedicated
+// connection through marker reconciliation, GitHub publication and history write.
+// A dead worker releases the lock when its database session closes; no wall-clock
+// expiry can hand publication to another live worker.
+func (db *DB) LockPublication(ctx context.Context, run string) (func(), error) {
+	conn, err := db.pool.Acquire(ctx)
+	if err != nil {
+		return nil, databaseError("publication lock connection failed", err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		conn.Release()
+		return nil, databaseError("publication lock transaction failed", err)
+	}
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "mar-publication/"+run); err != nil {
+		_ = tx.Rollback(ctx)
+		conn.Release()
+		return nil, databaseError("publication lock failed", err)
+	}
+	return func() {
+		release, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(release)
+		conn.Release()
+	}, nil
+}

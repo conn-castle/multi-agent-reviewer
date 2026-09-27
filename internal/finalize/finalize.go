@@ -22,6 +22,7 @@ const DefaultTimeout = 2 * time.Minute
 
 // Database records immutable run history and GitHub publication identities.
 type Database interface {
+	LockPublication(context.Context, string) (func(), error)
 	ExistingPublication(ctx context.Context, runID string) (*postgres.Publication, error)
 	Record(ctx context.Context, rec postgres.Record) error
 }
@@ -105,6 +106,11 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	if !publicationReserveOK() {
 		return Result{}, fail("render", "publication marker reserve is insufficient")
 	}
+	unlock, err := deps.DB.LockPublication(ctx, req.RunID)
+	if err != nil {
+		return Result{}, failCause("database", "publication lock failed", err)
+	}
+	defer unlock()
 	phase := telemetry.Start(ctx, "verify_artifacts")
 	verified, err := verify(ctx, req, deps.Store)
 	phase(err)

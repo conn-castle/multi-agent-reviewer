@@ -10,10 +10,11 @@ import (
 
 // MemoryDB is an in-memory Database used by tests.
 type MemoryDB struct {
-	mu         sync.Mutex
-	Runs       map[string]postgres.RunRow
-	Attempts   map[string]postgres.AttemptRow
-	FailCommit bool
+	publication sync.Mutex
+	mu          sync.Mutex
+	Runs        map[string]postgres.RunRow
+	Attempts    map[string]postgres.AttemptRow
+	FailCommit  bool
 }
 
 // NewMemoryDB returns an empty in-memory history store.
@@ -197,4 +198,9 @@ func (p *FakePublisher) AddReview(body, login, state, commit string, id int64, p
 		Login:   login,
 		Pending: pending,
 	})
+}
+
+func (db *MemoryDB) LockPublication(context.Context, string) (func(), error) {
+	db.publication.Lock()
+	return db.publication.Unlock, nil
 }

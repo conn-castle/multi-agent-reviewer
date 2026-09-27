@@ -752,6 +752,40 @@ func TestGrokStructuredQuotaErrorIsUsageLimit(t *testing.T) {
 	}
 }
 
+// PR 31 runs 944ab1533cf68c80 and 9699ff7cdda152b4: `codex exec --json`
+// reported the usage limit only as stdout error/turn.failed events, left stderr
+// empty and exited 1. The retained stdout is testdata/pr31-codex-usage-limit.jsonl
+// (evidence chunk sha256 dcacdb15…); MAR classified it native_failed.
+func TestCodexJSONUsageLimitEventIsUsageLimit(t *testing.T) {
+	stream, err := os.ReadFile(filepath.Join("testdata", "pr31-codex-usage-limit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, root := testRequest(t)
+	adapter := testAdapter(t, Codex, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: &captureRunner{stdout: stream, exitCode: 1}})
+	err = adapter.Review(context.Background(), req)
+	var classified *Error
+	if !errors.As(err, &classified) || classified.Classification != UsageLimit || classified.Reason != "native_usage_limit" {
+		t.Fatalf("failure=%v", err)
+	}
+	if classified.ExitCode == nil || *classified.ExitCode != 1 {
+		t.Fatalf("lost native exit code: %+v", classified)
+	}
+	if message := FailureMessage(err); !strings.Contains(message, "usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM") {
+		t.Fatalf("manifest diagnostic lacks the vendor retry time: %q", message)
+	}
+	if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+		t.Fatal("usage-limit notice was published as review output")
+	}
+	// A failed run whose review text discusses the same notice is not a quota failure.
+	prose := []byte(`{"type":"item.completed","item":{"type":"agent_message","text":"You’ve hit your usage limit."}}` + "\n" + `{"type":"turn.failed","error":{"message":"stream disconnected"}}`)
+	req, root = testRequest(t)
+	adapter = testAdapter(t, Codex, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: &captureRunner{stdout: prose, exitCode: 1}})
+	if err := adapter.Review(context.Background(), req); Classify(err) != NativeFailed {
+		t.Fatalf("review prose was classified as a quota failure: %v", err)
+	}
+}
+
 func TestMissingAuthSourceIsAuthenticationRequired(t *testing.T) {
 	req, root := testRequest(t)
 	adapter, err := Lookup(Codex, Config{

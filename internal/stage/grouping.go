@@ -184,11 +184,18 @@ func extractionAggregateFailure(err error) error {
 	return aggregateFailure(class, "extraction", strings.Join(parts, "; "))
 }
 
+// flattenJoined lists the leaves of err's errors.Join tree; accumulating with
+// errors.Join nests one join per failure.
 func flattenJoined(err error) []error {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		return joined.Unwrap()
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return []error{err}
 	}
-	return []error{err}
+	var leaves []error
+	for _, child := range joined.Unwrap() {
+		leaves = append(leaves, flattenJoined(child)...)
+	}
+	return leaves
 }
 
 func persistGroupingConfig(ctx context.Context, work *groupingWork) error {

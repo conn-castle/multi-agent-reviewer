@@ -521,3 +521,22 @@ func TestHostedConfigurationAndStartRejectionsAreAuthored(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageLimitFixturePreservesSelectedNativeSuccesses(t *testing.T) {
+	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "test-artifacts", Providers: []string{"codex", "claude", "grok"}, Fixture: true, UsageLimitFixture: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range input.Providers {
+		want := "extraction_usage_limit"
+		if p.Provider == "codex" {
+			want = "usage_limit"
+		}
+		if p.ProductOutcome != want {
+			t.Fatalf("provider=%+v", p)
+		}
+	}
+	if _, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "test-artifacts", Providers: []string{"codex"}, UsageLimitFixture: true}); err == nil {
+		t.Fatal("failure injection accepted for live workflow")
+	}
+}

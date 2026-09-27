@@ -178,6 +178,7 @@ func keys(out io.Writer) error {
 	relative := map[string]string{
 		"run_manifest":               "run-manifest.json",
 		"stored_input":               cloudstage.StoredInputPath,
+		"recovery_input":             cloudstage.RecoveryInputPath(1),
 		"admission":                  "admission.json",
 		"head":                       "head.json",
 		"preparation":                "preparation.json",

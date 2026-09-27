@@ -85,7 +85,7 @@ func usage(w io.Writer) {
   reviewer cloud-stage prepare|review|extract|normalize|finalize|auth|fixture-prepare
   reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>]
   reviewer hosted-auth --provider <provider>
-  reviewer hosted-fixture [--providers <provider,...>] [--expect-unreconciled-failure] [--launch-failed-provider <provider>]
+  reviewer hosted-fixture [--providers <provider,...>] [--expect-unreconciled-failure] [--launch-failed-provider <provider>] [--usage-limit]
 `)
 }
 
@@ -695,14 +695,22 @@ func startHostedReview(ctx context.Context, clients hosted.Clients, outputs host
 	}
 	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
 	slog.InfoContext(ctx, "hosted_review_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
-	result, err := hosted.Wait(ctx, clients.SFN, started.ARN)
-	fmt.Fprintln(os.Stdout, "review status:", result.Status)
+	return reviewVerdict(ctx, clients.SFN, clients.Store, started, os.Stdout)
+}
+
+// reviewVerdict waits for a started live review and passes only when every
+// reviewer and normalization committed success. A SUCCEEDED execution can
+// still have failed reviewers or published nothing.
+func reviewVerdict(ctx context.Context, api hosted.SFNAPI, store artifacts.Store, started hosted.Started, out io.Writer) int {
+	const command = "hosted-start"
+	result, err := hosted.Wait(ctx, api, started.ARN)
+	fmt.Fprintln(out, "review status:", result.Status)
 	if result.Error != "" {
 		// The Step Functions error name only; Cause can hold raw task text.
-		fmt.Fprintln(os.Stdout, "review error:", stepFunctionsName(result.Error))
+		fmt.Fprintln(out, "review error:", stepFunctionsName(result.Error))
 	}
 	if result.Output != "" {
-		fmt.Fprintln(os.Stdout, "review outcome:", result.Output)
+		fmt.Fprintln(out, "review outcome:", result.Output)
 	}
 	if err != nil {
 		reason := "execution_unobserved"
@@ -710,6 +718,27 @@ func startHostedReview(ctx context.Context, clients hosted.Clients, outputs host
 			reason = "execution_failed"
 		}
 		return hostedFailed(ctx, command, reason, err, "status", stepFunctionsName(result.Status), "error", stepFunctionsName(result.Error))
+	}
+	outcomes, err := hosted.VerifyReview(ctx, store, started)
+	var incomplete []string
+	for _, outcome := range outcomes {
+		line := outcome.Component + ": " + outcome.Classification
+		if outcome.Failure != "" {
+			line += " — " + outcome.Failure
+		}
+		fmt.Fprintln(out, line)
+		if outcome.Classification != string(reviewer.Success) {
+			incomplete = append(incomplete, outcome.Component+" "+outcome.Classification)
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(out, "review verification failed:", reviewer.FailureMessage(err))
+		return hostedFailed(ctx, command, "verification_failed", err)
+	}
+	if len(incomplete) > 0 {
+		err := failure.New("hosted review incomplete: " + strings.Join(incomplete, ", "))
+		fmt.Fprintln(out, err.Error())
+		return hostedFailed(ctx, command, "review_incomplete", err)
 	}
 	return 0
 }
@@ -847,6 +876,7 @@ func runHostedFixture(args []string) int {
 	const command = "hosted-fixture"
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	providers := fs.String("providers", "", "comma-separated providers to run (default: all)")
+	usageLimitFixture := fs.Bool("usage-limit", false, "inject Codex native and extraction usage limits without provider calls")
 	expectUnreconciledFailure := fs.Bool("expect-unreconciled-failure", false, "prove that an uncommitted Grok branch fails the execution with provider_reconciliation_failed while its siblings commit")
 	launchFailedProvider := fs.String("launch-failed-provider", "", "exercise a true pre-start image-pull failure for one selected provider")
 	if err := parseFlags(fs, args); err != nil {
@@ -873,6 +903,7 @@ func runHostedFixture(args []string) int {
 		PullNumber:                1,
 		Providers:                 selected,
 		Fixture:                   true,
+		UsageLimitFixture:         *usageLimitFixture,
 		ExpectUnreconciledFailure: *expectUnreconciledFailure,
 		LaunchFailedProvider:      *launchFailedProvider,
 		Stdout:                    os.Stdout,

@@ -26,14 +26,15 @@ type GitHub struct {
 }
 
 type Check struct {
-	StartedAt  string `json:"started_at,omitempty"`
-	Name       string `json:"name"`
-	Head       string `json:"head_sha,omitempty"`
-	RunID      string `json:"external_id"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
-	DetailsURL string `json:"details_url,omitempty"`
-	Output     Output `json:"output"`
+	Actions    []Action `json:"actions"`
+	StartedAt  string   `json:"started_at,omitempty"`
+	Name       string   `json:"name"`
+	Head       string   `json:"head_sha,omitempty"`
+	RunID      string   `json:"external_id"`
+	Status     string   `json:"status"`
+	Conclusion string   `json:"conclusion,omitempty"`
+	DetailsURL string   `json:"details_url,omitempty"`
+	Output     Output   `json:"output"`
 }
 
 type Output struct {
@@ -89,34 +90,70 @@ func (g GitHub) request(ctx context.Context, method, path string, body, result a
 
 // Upsert recovers a previously created Check after an ambiguous POST response.
 // Its caller serializes reporting invocations; review workers remain parallel.
-func (g GitHub) Upsert(ctx context.Context, repository string, check Check) error {
+func (g GitHub) FindCheck(ctx context.Context, repository, head, run string) (*CheckIdentity, error) {
+	var found *CheckIdentity
 	for page := 1; ; page++ {
 		var list struct {
-			Runs []struct {
-				ID    int64  `json:"id"`
-				RunID string `json:"external_id"`
-				Head  string `json:"head_sha"`
-				App   struct {
-					ID int64 `json:"id"`
-				} `json:"app"`
-			} `json:"check_runs"`
+			Runs []CheckIdentity `json:"check_runs"`
 		}
-		path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?check_name=%s&filter=all&per_page=100&page=%d", repository, check.Head, url.QueryEscape(CheckName), page)
+		path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?check_name=%s&filter=all&per_page=100&page=%d", repository, head, url.QueryEscape(CheckName), page)
 		if err := g.request(ctx, "GET", path, nil, &list); err != nil {
-			return err
+			return nil, err
 		}
 		for _, item := range list.Runs {
-			if item.RunID == check.RunID && item.Head == check.Head && item.App.ID == g.AppID {
-				update := check
-				update.Head = "" // The update endpoint cannot change a Check's commit.
-				return g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, item.ID), update, nil)
+			if item.RunID == run && item.Head == head && item.App.ID == g.AppID {
+				if found != nil {
+					return nil, failure.New("multiple Checks claim the same review identity")
+				}
+				copy := item
+				found = &copy
 			}
 		}
 		if len(list.Runs) < 100 {
-			break
+			return found, nil
 		}
 	}
-	return g.request(ctx, "POST", "/repos/"+repository+"/check-runs", check, nil)
+}
+
+// Upsert uses the mutation response directly: a successful POST must not be
+// retried merely because a subsequent list has not caught up with creation.
+func (g GitHub) Upsert(ctx context.Context, repository string, check Check, knownID int64) (CheckIdentity, error) {
+	if check.Actions == nil {
+		check.Actions = []Action{}
+	}
+	var found *CheckIdentity
+	var err error
+	if knownID > 0 {
+		var stored CheckIdentity
+		stored, err = g.ReadCheck(ctx, repository, knownID)
+		if err == nil && (stored.ID != knownID || stored.RunID != check.RunID || stored.Head != check.Head || stored.App.ID != g.AppID) {
+			err = failure.New("recorded Check differs from this attempt")
+		}
+		found = &stored
+	} else {
+		found, err = g.FindCheck(ctx, repository, check.Head, check.RunID)
+	}
+	if err != nil {
+		return CheckIdentity{}, err
+	}
+	if found != nil && found.Status == "completed" && check.Status != "completed" {
+		return *found, nil
+	}
+	head := check.Head
+	var result CheckIdentity
+	if found != nil {
+		check.Head = ""
+		err = g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, found.ID), check, &result)
+	} else {
+		err = g.request(ctx, "POST", "/repos/"+repository+"/check-runs", check, &result)
+	}
+	if err != nil {
+		return result, err
+	}
+	if result.ID <= 0 || result.App.ID != g.AppID || result.Head != head || result.RunID != check.RunID || (found != nil && result.ID != found.ID) {
+		return result, failure.New("GitHub Check response has an unexpected identity")
+	}
+	return result, nil
 }
 
 func (g GitHub) Eyes(ctx context.Context, repository string, pr int) error {
@@ -149,4 +186,27 @@ func validHead(head string) bool {
 		}
 	}
 	return true
+}
+
+// SupersedePrevious preserves the old outcome as history. The caller has
+// confirmed the replacement Check exists before removing the previous action.
+func (g GitHub) SupersedePrevious(ctx context.Context, repository, head, run string, generation, currentID int64) error {
+	previous, err := g.FindCheck(ctx, repository, head, CheckExternalID(run, generation-1))
+	if err != nil {
+		return err
+	}
+	if previous == nil || previous.ID <= 0 || previous.ID == currentID || previous.Status != "completed" {
+		return failure.New("previous recovery Check is missing or not completed")
+	}
+	title := fmt.Sprintf("Superseded by recovery attempt %d", generation)
+	if previous.Output.Title == title {
+		return nil
+	}
+	output := Output{Title: title, Summary: fmt.Sprintf("**[Recovery attempt %d](https://github.com/%s/runs/%d) continues this review.** This attempt retains its original failure below; use the linked Check for current status and Resume review.\n\n%s", generation, repository, currentID, previous.Output.Summary)}
+	// Do not send status or conclusion: changing history to neutral could hide
+	// an unresolved failure in GitHub's required-check evaluation.
+	return g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, previous.ID), struct {
+		Actions []Action `json:"actions"`
+		Output  Output   `json:"output"`
+	}{Actions: []Action{}, Output: output}, nil)
 }

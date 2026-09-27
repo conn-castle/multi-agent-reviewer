@@ -1,0 +1,240 @@
+package reviewstatus
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type generationExecutions struct {
+	executionStub
+	latest   string
+	old, new string
+	seen     []string
+}
+
+func (e *generationExecutions) DescribeExecution(_ context.Context, in *sfn.DescribeExecutionInput, _ ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+	a := aws.ToString(in.ExecutionArn)
+	e.seen = append(e.seen, a)
+	if a == e.latest {
+		return &sfn.DescribeExecutionOutput{Input: &e.new, Status: types.ExecutionStatusRunning}, nil
+	}
+	return &sfn.DescribeExecutionOutput{Input: &e.old, Status: types.ExecutionStatusFailed}, nil
+}
+func TestLateFailureDoesNotTouchLatestRecovery(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	latest := executionARN + "-recovery"
+	next := h.input
+	next.Recovery = &cloudstage.RecoveryReference{Generation: 2}
+	next.NormalizationAttemptID = "newnormal0000001"
+	raw, _ := json.Marshal(next)
+	api := &generationExecutions{latest: latest, old: aws.ToString(h.execution.description.Input), new: string(raw)}
+	h.r.SFN = api
+	h.r.Recovery = func(context.Context, string) (reviewprogress.Recovery, error) {
+		return reviewprogress.Recovery{Execution: latest, Generation: 2}, nil
+	}
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN, Failed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.checks) != 0 || h.requests != 0 {
+		t.Fatalf("stale report touched GitHub: checks=%+v requests=%d", h.checks, h.requests)
+	}
+	if len(api.seen) != 1 || api.seen[0] != executionARN {
+		t.Fatalf("described %v", api.seen)
+	}
+}
+func TestResumeActionAndManagementLinkProjection(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "usage_limit")
+	h.provider(1, "usage_limit")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.r.ManagementURL = "https://mar.example"
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return true, nil }
+	check := h.report(t)
+	if len(check.Actions) != 1 || check.Actions[0].Identifier != ResumeAction || !strings.Contains(check.Output.Summary, "https://mar.example/connections/codex") || !strings.Contains(check.Output.Summary, "GitHub **Re-run**") {
+		t.Fatalf("check=%+v", check)
+	}
+}
+func TestPublicationReadbackOverridesFailedHistory(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "usage_limit")
+	h.provider(1, "usage_limit")
+	h.execution.description.Status = types.ExecutionStatusFailed
+	h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return true, nil }
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
+		t.Fatal("published run offered paid recovery")
+		return false, nil
+	}
+	c := h.report(t)
+	if c.Conclusion != "success" || len(c.Actions) != 0 || c.Output.Title != "Review published" {
+		t.Fatalf("check=%+v", c)
+	}
+}
+func TestPublishedMarkerRequiresSubmittedExactIdentity(t *testing.T) {
+	marker := finalize.MarkerLine(runID)
+	head := strings.Repeat("a", 40)
+	for _, scenario := range []string{"pending", "substring", "other-author", "other-commit", "submitted"} {
+		t.Run(scenario, func(t *testing.T) {
+			body, state, submitted, login, commit := marker, "COMMENTED", "2026-09-26T12:00:00Z", "mar[bot]", head
+			switch scenario {
+			case "pending":
+				state = "PENDING"
+				submitted = ""
+			case "substring":
+				body = "copied " + marker + " suffix"
+			case "other-author":
+				login = "someone"
+			case "other-commit":
+				commit = strings.Repeat("b", 40)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `[{"id":42,"body":%q,"state":%q,"submitted_at":%q,"commit_id":%q,"user":{"login":%q}}]`, body, state, submitted, commit, login)
+			}))
+			defer server.Close()
+			found, err := (GitHub{URL: server.URL}).Published(context.Background(), "acme/widget", 7, marker, head, "mar[bot]")
+			if scenario == "other-author" || scenario == "other-commit" {
+				if err == nil {
+					t.Fatal("accepted ambiguous marker")
+				}
+				return
+			}
+			if err != nil || found != (scenario == "submitted") {
+				t.Fatalf("found=%v err=%v", found, err)
+			}
+		})
+	}
+}
+
+func TestResumeEligibilityFailureUpdatesCheckAndRemainsRetryable(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "usage_limit")
+	h.provider(1, "usage_limit")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	calls := 0
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, reviewprogress.ErrStorage
+		}
+		return true, nil
+	}
+	err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN})
+	if !errors.Is(err, reviewprogress.ErrStorage) || len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "Resume unavailable") {
+		t.Fatalf("error=%v checks=%+v", err, h.checks)
+	}
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.checks) != 1 || len(h.checks[0].Actions) != 1 {
+		t.Fatal("retry did not restore action on original Check")
+	}
+}
+func TestOrdinarySuccessDoesNotRequestRecoveryEligibility(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "success")
+	h.provider(1, "success")
+	h.extraction(0, nil)
+	h.extraction(1, nil)
+	h.normalized("success")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
+		t.Fatal("ordinary success tried to register recovery")
+		return false, nil
+	}
+	c := h.report(t)
+	if strings.Contains(c.Output.Summary, "Resume unavailable") {
+		t.Fatal("success gained recovery failure text")
+	}
+}
+
+func TestRecoveryUsesDistinctCheckAndPreservesFailureHistory(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "usage_limit")
+	h.provider(1, "usage_limit")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return true, nil }
+	first := h.report(t)
+	if first.RunID != runID || first.Conclusion != "action_required" {
+		t.Fatalf("original Check=%+v", first)
+	}
+	oldSummary := first.Output.Summary
+	next := h.input
+	next.Recovery = &cloudstage.RecoveryReference{Generation: 1}
+	next.NormalizationAttemptID = "newnormal0000001"
+	raw, _ := json.Marshal(next)
+	h.execution.description.Input = aws.String(string(raw))
+	h.execution.description.Status = types.ExecutionStatusRunning
+	recorded := 0
+	knownID := int64(0)
+	h.r.Recovery = func(context.Context, string) (reviewprogress.Recovery, error) {
+		return reviewprogress.Recovery{Execution: executionARN, Generation: 1, LatestCheckID: knownID}, nil
+	}
+	h.r.RecordRecoveryCheck = func(_ context.Context, run string, generation, id int64) error {
+		recorded++
+		knownID = id
+		if run != runID || generation != 1 || id != 2 || len(h.checks) != 2 {
+			t.Fatalf("record before creation: %s %d %d", run, generation, id)
+		}
+		return nil
+	}
+	for i := 0; i < 2; i++ {
+		if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(h.checks) != 2 || recorded != 2 {
+		t.Fatalf("checks=%d recorded=%d", len(h.checks), recorded)
+	}
+	old, current := h.checks[0], h.checks[1]
+	if old.Status != "completed" || old.Conclusion != "action_required" || len(old.Actions) != 0 || !strings.Contains(old.Output.Summary, "/runs/2") || !strings.Contains(old.Output.Summary, oldSummary) {
+		t.Fatalf("lost old failure: %+v", old)
+	}
+	if current.Status != "in_progress" || current.Conclusion != "" || current.RunID != CheckExternalID(runID, 1) || current.Name != first.Name || current.Head != first.Head || !strings.Contains(current.Output.Summary, "PR head has changed") {
+		t.Fatalf("recovery Check=%+v", current)
+	}
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+		t.Fatal(err)
+	}
+	if h.checks[1].Conclusion != "action_required" || len(h.checks[1].Actions) != 1 || len(h.checks[0].Actions) != 0 {
+		t.Fatalf("wrong resume target: %+v", h.checks)
+	}
+	h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return true, nil }
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.checks) != 2 || h.checks[1].Conclusion != "success" || len(h.checks[1].Actions) != 0 || h.checks[0].Conclusion != "action_required" {
+		t.Fatalf("final checks=%+v", h.checks)
+	}
+}
+
+func TestCheckAttemptIdentityRejectsMalformedGenerations(t *testing.T) {
+	for _, id := range []string{runID, CheckExternalID(runID, 1), CheckExternalID(runID, 123)} {
+		root, generation, err := ParseCheckExternalID(id)
+		if err != nil || root != runID || CheckExternalID(root, generation) != id {
+			t.Fatalf("identity %q: %s %d %v", id, root, generation, err)
+		}
+	}
+	for _, id := range []string{runID + "/recovery/0", runID + "/recovery/-1", runID + "/recovery/+1", runID + "/recovery/01", runID + "/recovery/1/2", runID + "/recovery/999999999999999999999", "bad/recovery/1"} {
+		if _, _, err := ParseCheckExternalID(id); err == nil {
+			t.Fatalf("accepted %q", id)
+		}
+	}
+}

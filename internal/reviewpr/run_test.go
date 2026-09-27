@@ -1297,3 +1297,5 @@ func attrMap(attrs []slog.Attr) map[string]string {
 	}
 	return out
 }
+
+func (*testDatabase) LockPublication(context.Context, string) (func(), error) { return func() {}, nil }

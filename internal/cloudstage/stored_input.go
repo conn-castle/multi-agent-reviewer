@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"bytes"
 	"context"
+	"fmt"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
@@ -39,11 +40,18 @@ func validateStoredRequest(run, bucket string, ref *manifests.FixedObjectIdentit
 	return nil
 }
 
-func loadStoredInput(ctx context.Context, store artifacts.Store, run, bucket string, ref *manifests.FixedObjectIdentity) (PrepareRequest, error) {
+func loadStoredInput(ctx context.Context, store artifacts.Store, run, bucket string, ref *manifests.FixedObjectIdentity, paths ...string) (PrepareRequest, error) {
 	if err := validateStoredRequest(run, bucket, ref, true); err != nil {
 		return PrepareRequest{}, err
 	}
-	key, _ := artifacts.RunKey(run, StoredInputPath)
+	path := StoredInputPath
+	if len(paths) > 0 && paths[0] != "" {
+		path = paths[0]
+	}
+	key, err := artifacts.RunKey(run, path)
+	if err != nil {
+		return PrepareRequest{}, err
+	}
 	var body bytes.Buffer
 	if err := store.GetVerified(ctx, bucket, key, &body, ref.SizeBytes, ref.SHA256); err != nil {
 		return PrepareRequest{}, failure.Wrap("stored execution input could not be verified", err)
@@ -60,6 +68,13 @@ func loadStoredInput(ctx context.Context, store artifacts.Store, run, bucket str
 			return input, err
 		}
 	}
+	if input.Recovery != nil {
+		if input.Recovery.Generation < 1 || path != RecoveryInputPath(input.Recovery.Generation) || !artifacts.ValidSHA256(input.Recovery.OriginalInput.SHA256) {
+			return input, failure.New("recovery input lineage is invalid")
+		}
+	} else if path != StoredInputPath {
+		return input, failure.New("recovery input lacks lineage")
+	}
 	return input, validatePrepare(input)
 }
 
@@ -67,7 +82,7 @@ func (r *PrepareRequest) hydrate(ctx context.Context, store artifacts.Store) err
 	if r.StoredInput == nil {
 		return nil
 	}
-	input, err := loadStoredInput(ctx, store, r.RunID, r.Bucket, r.StoredInput)
+	input, err := loadStoredInput(ctx, store, r.RunID, r.Bucket, r.StoredInput, r.StoredInputPath)
 	if err != nil {
 		return err
 	}
@@ -82,7 +97,7 @@ func (r *NormalizeRequest) hydrate(ctx context.Context, store artifacts.Store) e
 	if r.StoredInput == nil {
 		return nil
 	}
-	input, err := loadStoredInput(ctx, store, r.RunID, r.Bucket, r.StoredInput)
+	input, err := loadStoredInput(ctx, store, r.RunID, r.Bucket, r.StoredInput, r.StoredInputPath)
 	if err != nil {
 		return err
 	}
@@ -96,7 +111,7 @@ func (r *FinalizeRequest) hydrate(ctx context.Context, store artifacts.Store) er
 	if r.StoredInput == nil {
 		return nil
 	}
-	input, err := loadStoredInput(ctx, store, r.RunID, r.Bucket, r.StoredInput)
+	input, err := loadStoredInput(ctx, store, r.RunID, r.Bucket, r.StoredInput, r.StoredInputPath)
 	if err != nil {
 		return err
 	}
@@ -105,4 +120,13 @@ func (r *FinalizeRequest) hydrate(ctx context.Context, store artifacts.Store) er
 	}
 	r.Providers, r.StoredInput = input.Providers, nil
 	return validateFinalize(*r)
+}
+
+func RecoveryInputPath(generation int64) string {
+	return fmt.Sprintf("recovery/%d/execution-input.json", generation)
+}
+
+// HydrateExecution verifies the exact immutable input selected by the schedule.
+func HydrateExecution(ctx context.Context, store artifacts.Store, req *PrepareRequest) error {
+	return req.hydrate(ctx, store)
 }

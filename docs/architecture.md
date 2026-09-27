@@ -1497,6 +1497,83 @@ Codex credential. That cost is accepted for independent per-review progress,
 narrower credential and storage permissions, full raw history, and simpler
 provider runners.
 
+## Manual recovery after a usage limit
+
+`check_run.requested_action` with identifier `resume_review` and GitHub's
+`check_run.rerequested` both request bounded recovery of the original logical
+review. The signed webhook queues the event to the serialized reporter; it does
+not turn either event into a fresh `hosted-start`. An IAM-only authorizer, using
+the management image in `authorize-review` mode, checks the numeric sender against
+the current installation owner or current-generation administrator grant. It
+checks again immediately before starting paid work. The webhook and reporter have
+no access to the management OAuth secret. Unauthorized requests leave the Check
+unchanged and start no work.
+
+Only current-format, fully reconciled usage-limit failures qualify. Independent
+authentication, infrastructure, credential, unknown, invalid-output or missing
+outcomes prevent recovery. Retained successful native output, source hashes,
+original checkout/diff, model selection and input lineage are verified before
+claiming work. The original PR number, commit, base/range, settings and admission
+ordinal remain authoritative even when the PR advances or merges. A changed head
+is called out in the Check summary. Publication rejection against the pinned
+commit is an error, never permission to substitute the current head.
+
+The existing `review-progress` partition stores one conditional generation record
+and permanent delivery receipts. Each generation uses a deterministic execution
+name and a separate `runs/<root>/recovery/<generation>/execution-input.json`.
+That immutable input links the original input checksum, previous generation,
+selected native attempts, requester ID, new normalization attempt and deployed
+snapshot. The original `execution-input.json` is never rewritten. A duplicate
+or concurrent click joins the winning generation; redelivery after it terminates
+cannot spend again. A crash between claim and launch retries that same immutable
+input. A changed deployment blocks an unstarted old claim explicitly.
+
+Recovery enters the existing hosted state machine after admission/preparation.
+Only failed native reviewers run again. Every selected successful native output
+is extracted again, including outputs newly obtained by earlier recovery attempts.
+Grouping and finalization consume only that generation's extractions. Successful
+reviewer evidence may update the original admission checkpoint; its ordinal cannot
+regress a newer checkpoint or consume another admission.
+
+Before a recovery starts, Step Functions must have successfully terminated and
+all predecessor tasks must be proven stopped. Typed `ecs:runTask.sync` completion
+history can prove STOPPED after ECS's transient task records expire. Unresolved
+launches require live inspection; desired RUNNING and desired STOPPED inventories
+are both checked for tasks still shutting down. Timeout, abort, missing history
+or uncertain termination requires operator investigation. Release interruption
+continues to use the existing workflow/task inventory and terminal reporter.
+
+All finalizers use the original publication marker and a PostgreSQL transaction
+advisory lock. Submitted-review readback and database reconciliation recover a
+GitHub acceptance whose response or history write was lost. Pending drafts and
+substring copies of the marker are not publication proof; conflicting author,
+commit or duplicate markers fail explicitly. GitHub review creation has no
+transactional idempotency key: an ambiguous external acceptance remains a residual
+risk, not a strict exactly-once guarantee.
+
+Each recovery creates a new **Multi-Agent Review** Check on the original commit.
+Attempt zero keeps the root run as its `external_id`; recovery N uses
+`<run>/recovery/<N>`. The reporter finds by head, external ID and App before
+creating, uses the mutation response to record the latest Check ID in the existing
+progress record, and then reads that ID directly for later updates. Only then does it remove the previous Check's actions and link
+that historical Check to its successor. The previous conclusion and failure
+summary remain intact; failures are never relabeled neutral or successful.
+Repeated reporting reconciles interrupted creation/linking by recorded ID or
+identity lookup; duplicate identities fail explicitly rather than being guessed.
+
+Delayed reporting for superseded executions retains any join evidence but does
+not create or update Checks. Stale clicks/re-runs are recorded and ignored; only
+the latest recorded Check can request another paid attempt. Until the successor
+Check is recorded, a fresh click on its immediate predecessor can finish or join
+that same interrupted claim, but cannot allocate another generation.
+The PR remains the Check details URL; Codex capacity failures additionally link
+to `/connections/codex`, without exposing account identity in public output.
+There is no additional run-list UI. GitHub cannot reopen a completed Check;
+separate attempts provide a truthful running badge. A required-check canary must
+still verify failed-old → running-new → successful-new mergeability before release;
+no rules are weakened and no old failures are neutralized to force it to pass.
+Historical PR 31 runs are not migrated or retroactively made eligible.
+
 ## GitHub Operational Status
 
 One trusted reporting Lambda projects Step Functions execution history and
@@ -1517,16 +1594,19 @@ permissions read the live workflow's execution history, completion metadata, and
 App private key. To derive each branch's extraction status from verified
 artifacts, it also reads provider manifests, native output, and extraction
 artifacts, and it can create only an extraction `launch-evidence` object and
-failed extraction manifest for a caught extraction task failure. It cannot write
-other review artifacts. Its `s3:ListBucket` is conditioned to exactly the keys
+failed extraction manifest for a caught extraction task failure. For authorized
+recovery it can also retain deployment snapshots and immutable recovery inputs;
+it cannot write native outputs or successful extraction/grouping artifacts. Its `s3:ListBucket` is conditioned to exactly the keys
 it reads, so it can prove an object absent without enumerating other keys. Fidelity warnings are shown as nonblocking run
 diagnostics without changing the review outcome.
 
-Only reporting invocations are serialized, using Lambda reserved concurrency one.
+Reporting and resume coordination share Lambda reserved concurrency one.
+Finalizers additionally hold a per-root PostgreSQL transaction advisory lock
+through marker reconciliation, publication, and history persistence.
 Each invocation reloads canonical state and finds the Check by App identity, head,
-and run ID before creating or updating it. This also recovers a Check whose create
+and attempt external ID before creating or updating it. This also recovers a Check whose create
 response was lost. Provider reviews remain concurrent. No second status database,
-continuously running service, or review/authentication lock is introduced.
+continuously running service, or provider authentication lock is introduced.
 
 A terminal Step Functions EventBridge rule additionally reports execution timeout
 and operator abort, when ordinary workflow steps may not run. This is event-driven,

@@ -129,3 +129,26 @@ func TestAcceptedReviewWithUnverifiableResponseIsReportedCreated(t *testing.T) {
 		})
 	}
 }
+
+// Both finalizers may have verified publishable evidence before either writes.
+// Publication remains serialized across marker lookup and the database record.
+func TestConcurrentFinalizersPublishOneRootReview(t *testing.T) {
+	fx := newFixture(t)
+	db := NewMemoryDB()
+	gh := newPublicationGitHub(t)
+	deps := Deps{Store: fx.store, DB: db, Publisher: gh.publisher()}
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { <-start; _, err := Run(context.Background(), fx.request(true), deps); done <- err }()
+	}
+	close(start)
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gh.creates != 1 {
+		t.Fatalf("concurrent finalizers created %d reviews", gh.creates)
+	}
+}

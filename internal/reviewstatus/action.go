@@ -1,0 +1,115 @@
+package reviewstatus
+
+import (
+	"context"
+	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"strconv"
+	"strings"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+)
+
+const ResumeAction = "resume_review"
+
+// CheckExternalID separates a GitHub attempt from its unchanged logical run.
+func CheckExternalID(run string, generation int64) string {
+	if generation == 0 {
+		return run
+	}
+	return fmt.Sprintf("%s/recovery/%d", run, generation)
+}
+
+func ParseCheckExternalID(id string) (string, int64, error) {
+	run, suffix, recovery := strings.Cut(id, "/recovery/")
+	if !artifacts.ValidID(run) {
+		return "", 0, failure.New("invalid Check run identity")
+	}
+	if !recovery {
+		return run, 0, nil
+	}
+	generation, err := strconv.ParseInt(suffix, 10, 64)
+	if err != nil || generation < 1 || CheckExternalID(run, generation) != id {
+		return "", 0, failure.New("invalid Check recovery identity")
+	}
+	return run, generation, nil
+}
+
+type Action struct {
+	Label       string `json:"label"`
+	Description string `json:"description"`
+	Identifier  string `json:"identifier"`
+}
+
+// CheckIdentity reads back trusted GitHub identity; event text is never authority.
+type CheckIdentity struct {
+	ID         int64  `json:"id"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	Output     Output `json:"output"`
+	Name       string `json:"name"`
+	RunID      string `json:"external_id"`
+	Head       string `json:"head_sha"`
+	App        struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	} `json:"app"`
+}
+
+func (g GitHub) ReadCheck(ctx context.Context, repo string, id int64) (CheckIdentity, error) {
+	var c CheckIdentity
+	if id <= 0 {
+		return c, failure.New("invalid Check identity")
+	}
+	err := g.request(ctx, "GET", fmt.Sprintf("/repos/%s/check-runs/%d", repo, id), nil, &c)
+	return c, err
+}
+
+// Published also reconciles a review accepted before finalizer history was saved.
+func (g GitHub) Published(ctx context.Context, repo string, pr int, marker, head, login string) (bool, error) {
+	found := false
+	for page := 1; ; page++ {
+		var reviews []struct {
+			Body      string `json:"body"`
+			State     string `json:"state"`
+			Submitted string `json:"submitted_at"`
+			Commit    string `json:"commit_id"`
+			ID        int64  `json:"id"`
+			User      struct {
+				Login string `json:"login"`
+			} `json:"user"`
+		}
+		if err := g.request(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100&page=%d", repo, pr, page), nil, &reviews); err != nil {
+			return false, err
+		}
+		for _, r := range reviews {
+			if strings.EqualFold(r.State, "PENDING") || r.Submitted == "" || !finalize.HasExactMarker(r.Body, marker) {
+				continue
+			}
+			if r.ID <= 0 || r.User.Login != login || r.Commit != head || found {
+				return false, failure.New("existing review marker has ambiguous publication identity")
+			}
+			found = true
+		}
+		if len(reviews) < 100 {
+			return found, nil
+		}
+	}
+}
+
+// CheckActionRequest is produced only after webhook signature verification.
+type CheckActionRequest struct {
+	Generation     int64  `json:"generation"`
+	Action         string `json:"action"`
+	Identifier     string `json:"identifier"`
+	Delivery       string `json:"delivery"`
+	SenderID       int64  `json:"sender_id"`
+	InstallationID int64  `json:"installation_id"`
+	RepositoryID   int64  `json:"repository_id"`
+	AppID          int64  `json:"app_id"`
+	CheckID        int64  `json:"check_id"`
+	RunID          string `json:"run_id"`
+	Repository     string `json:"repository"`
+	Head           string `json:"head"`
+}

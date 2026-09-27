@@ -252,3 +252,7 @@ func TestFinalizeCommandNamesEachFailureWithItsRun(t *testing.T) {
 		})
 	}
 }
+
+func (*finalizeTestDB) LockPublication(context.Context, string) (func(), error) {
+	return func() {}, nil
+}

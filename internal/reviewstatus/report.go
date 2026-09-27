@@ -35,21 +35,27 @@ type Executions interface {
 }
 
 type Reporter struct {
-	Progress        reviewprogress.Store
-	Evidence        artifacts.Store
-	SFN             Executions
-	ExecutionPrefix string
-	Bucket          string
+	Published           func(context.Context, cloudstage.PrepareRequest) (bool, error)
+	Recovery            func(context.Context, string) (reviewprogress.Recovery, error)
+	RecordRecoveryCheck func(context.Context, string, int64, int64) error
+	OfferResume         func(context.Context, cloudstage.PrepareRequest, string) (bool, error)
+	ManagementURL       string
+	Progress            reviewprogress.Store
+	Evidence            artifacts.Store
+	SFN                 Executions
+	ExecutionPrefix     string
+	Bucket              string
 	// Read returns nil only for a missing object, never for an access/transport error.
 	Read   func(context.Context, string) ([]byte, error)
 	GitHub func(context.Context, string) (GitHub, error)
 }
 
 type Event struct {
-	ExecutionARN    string           `json:"execution_arn"`
-	Failed          bool             `json:"failed,omitempty"`
-	WorkflowFailure *WorkflowFailure `json:"workflow_failure,omitempty"`
-	Join            *JoinObservation `json:"join,omitempty"`
+	CheckAction     *CheckActionRequest `json:"check_action,omitempty"`
+	ExecutionARN    string              `json:"execution_arn"`
+	Failed          bool                `json:"failed,omitempty"`
+	WorkflowFailure *WorkflowFailure    `json:"workflow_failure,omitempty"`
+	Join            *JoinObservation    `json:"join,omitempty"`
 	// FixtureJoin retains only the join verdict of a fixture execution. The
 	// execution's frozen provider outcomes must all be fixture outcomes.
 	FixtureJoin bool `json:"fixture_join,omitempty"`
@@ -163,6 +169,28 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	if err != nil || req.Bucket != r.Bucket {
 		logUnretainedJoin(ctx, arn, event.Join, "invalid_input")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}
+	}
+	// Extraction/join evidence stays with its own generation. Superseded
+	// executions cannot create Checks or overwrite the latest attempt.
+	knownCheckID := int64(0)
+	if event.Extraction == nil && r.Recovery != nil {
+		latest, e := r.Recovery(ctx, req.RunID)
+		if e != nil {
+			return e
+		}
+		if latest.Execution != "" && latest.Execution != arn {
+			if event.Join != nil {
+				if err := r.retainJoin(ctx, arn, req, *event.Join); err != nil {
+					return err
+				}
+			}
+			slog.InfoContext(ctx, "review_report_superseded", "run_id", req.RunID, "execution_arn", arn, "latest_execution_arn", latest.Execution)
+			*result = Result{RunID: req.RunID, Status: "superseded"}
+			return nil
+		}
+		if req.Recovery != nil && latest.Generation == req.Recovery.Generation {
+			knownCheckID = latest.LatestCheckID
+		}
 	}
 	result.RunID = req.RunID
 	ctx = telemetry.BindRun(ctx, req.RunID)
@@ -315,7 +343,11 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	}
 	terminal := execution.Status != types.ExecutionStatusRunning || event.Failed
 	finished := terminal || states["Finalize"] == "success"
-	check := Check{Name: CheckName, RunID: req.RunID, Status: "in_progress", Output: Output{Title: "Review in progress"}}
+	generation := int64(0)
+	if req.Recovery != nil {
+		generation = req.Recovery.Generation
+	}
+	check := Check{Name: CheckName, RunID: CheckExternalID(req.RunID, generation), Status: "in_progress", Output: Output{Title: "Review in progress"}}
 	// An omitted details URL defaults to the App's homepage, which can be an
 	// obsolete installation callback. Keep the Check linked to the actual PR.
 	check.DetailsURL = fmt.Sprintf("https://github.com/%s/pull/%d", req.Repository, req.PullNumber)
@@ -372,8 +404,17 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		summary.WriteString("Preparation failed before a review snapshot was recorded. This Check is attached to the PR's current head; it does not indicate that this commit was reviewed.\n\n")
 	} else {
 		fmt.Fprintf(&summary, "Review snapshot: `%s`\n\n", check.Head)
+		if req.Recovery != nil {
+			fmt.Fprintf(&summary, "**Recovery attempt %d** uses this original pinned commit and the currently deployed release.\n\n", req.Recovery.Generation)
+			for _, p := range req.Providers {
+				if p.ReuseNative {
+					fmt.Fprintf(&summary, "- Reused native review: %s; extraction runs again in this recovery.\n", p.ReviewerKey())
+				}
+			}
+		}
 	}
 	failures, action := 0, false
+	codexBlocked := false
 	addText := func(label, class, text string) {
 		level := slog.LevelInfo
 		if class != "success" && class != "pending" && class != "running" && class != "not_started" {
@@ -444,6 +485,9 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		if runRaw != nil {
 			label = normalize.EscapeMarkdown(run.ReviewerDisplay(provider.ReviewerKey()))
 		}
+		if provider.Provider == "codex" && (class == "usage_limit" || class == "authentication_required") {
+			codexBlocked = true
+		}
 		add(label, class)
 		if detail != "" {
 			fmt.Fprintf(&summary, "  Diagnostic: %s\n", detail)
@@ -474,6 +518,9 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 				// started and then crashed, so the Check does not claim which.
 				text = "ended without a completion record"
 			}
+			if class == "usage_limit" || class == "authentication_required" {
+				codexBlocked = true
+			}
 			addText(label+" extraction", class, text)
 			if m := state.manifest; m != nil {
 				if m.Failure != "" {
@@ -503,6 +550,9 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		} else {
 			m := *norm
 			normSuccess = m.Outcome == "success"
+			if m.Classification == "usage_limit" || m.Classification == "authentication_required" {
+				codexBlocked = true
+			}
 			add("Normalization", m.Classification)
 			if m.Failure != "" {
 				fmt.Fprintf(&summary, "  Diagnostic: %s\n", m.Failure)
@@ -564,6 +614,35 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			}
 		}
 	}
+	published := false
+	if r.Published != nil && runRaw != nil {
+		var e error
+		published, e = r.Published(ctx, req)
+		if e != nil {
+			return e
+		}
+	}
+	if published {
+		check.Status = "completed"
+		check.Conclusion = "success"
+		check.Output.Title = "Review published"
+		summary.WriteString("\nGitHub publication was verified for this original run and pinned commit. No further recovery work will start.\n")
+	}
+	if !published && action && !normSuccess && finished && terminal && r.OfferResume != nil {
+		eligible, e := r.OfferResume(ctx, req, arn)
+		if e != nil {
+			evidenceErr = joinFailures(evidenceErr, evidenceFailure("recovery eligibility could not be established", e))
+			slog.ErrorContext(ctx, "review_resume_unavailable", "run_id", req.RunID, "execution_arn", arn, "detail", reviewer.FailureMessage(e), "error_type", fmt.Sprintf("%T", e))
+			fmt.Fprintf(&summary, "\nResume unavailable: %s\n", reviewer.FailureMessage(e))
+		}
+		if eligible {
+			check.Actions = []Action{{Label: "Resume review", Description: "Retry after restoring provider capacity", Identifier: ResumeAction}}
+			summary.WriteString("\nNo combined review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action. GitHub **Re-run** requests the same bounded recovery; it never starts a fresh full review.\n")
+		}
+	}
+	if codexBlocked && r.ManagementURL != "" {
+		fmt.Fprintf(&summary, "\n[Reconnect or switch Codex account](%s/connections/codex). Management shows identity from last sign-in, not live quota. You may instead wait for the provider reset.\n", strings.TrimSuffix(r.ManagementURL, "/"))
+	}
 	summary.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
 	check.Output.Summary = summary.String()
 	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
@@ -583,7 +662,31 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			return err
 		}
 	}
-	checkErr := github.Upsert(ctx, req.Repository, check)
+	if req.Recovery != nil {
+		current, e := github.Head(ctx, req.Repository, req.PullNumber)
+		if e != nil {
+			return e
+		}
+		if current != check.Head {
+			check.Output.Summary = "**The PR head has changed. This recovery reviews the original pinned commit, not the current head.**\n\n" + check.Output.Summary
+		}
+	}
+	current, checkErr := github.Upsert(ctx, req.Repository, check, knownCheckID)
+	if checkErr == nil && generation > 0 {
+		if (current.Status != check.Status && !(check.Status == "in_progress" && current.Status == "completed")) || (check.Status == "completed" && current.Conclusion != check.Conclusion) {
+			checkErr = failure.New("recovery Check state was not confirmed by GitHub")
+		}
+		if checkErr == nil && r.RecordRecoveryCheck != nil {
+			checkErr = r.RecordRecoveryCheck(ctx, req.RunID, generation, current.ID)
+		}
+		if checkErr == nil {
+			checkErr = github.SupersedePrevious(ctx, req.Repository, check.Head, req.RunID, generation, current.ID)
+		}
+	}
+	if checkErr == nil {
+		result.Status = current.Status
+		result.Conclusion = current.Conclusion
+	}
 	checkPhase(checkErr)
 	// Acknowledgment is persistent, not a live-running indicator. Do not react
 	// to a run that failed before producing a prepared review snapshot.
@@ -615,7 +718,7 @@ func evidenceFailure(message string, err error) error {
 	_, service := artifacts.ServiceDetails(err)
 	switch {
 	case errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err) || errors.Is(err, artifacts.ErrIntegrity):
-	case service || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+	case service || errors.Is(err, reviewprogress.ErrStorage) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		class = reviewer.ArtifactTransfer
 	}
 	if detail := failure.Message(err); detail != "" {
@@ -731,7 +834,7 @@ func outcomeText(class string) string {
 	case "authentication_required":
 		return "login required — ask the operator to reconnect this provider account"
 	case "usage_limit":
-		return "subscription usage limit reached — wait for the provider allowance to reset or update the subscription"
+		return "subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically"
 	case "timed_out":
 		return "timed out — ask the operator to inspect the execution"
 	case "cancelled":

@@ -128,6 +128,9 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store arti
 		manifest.ReviewerLabel = item.Label
 	}
 	manifest.CheckoutIntegrity = "clean"
+	if req.ProductOutcome == "usage_limit" {
+		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.UsageLimit, "review", "fixture subscription usage limit"), nil)
+	}
 	if req.ProductOutcome == "native_failed" {
 		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.NativeFailed, "review", "fixture native failure"), nil)
 	}

@@ -414,6 +414,51 @@ sleep 60
 	}
 }
 
+// PR 31: every extraction ran through Agent Layer while the hosted Codex
+// subscription was exhausted. Codex's retained stream (testdata, evidence
+// sha256 d8084dd8…) ended at its usage-limit error event; Agent Layer's wait
+// reported state failed with that reason, and MAR recorded native_failed.
+func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
+	stream, err := filepath.Abs(filepath.Join("testdata", "pr31-dispatch-codex-usage-limit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	auth := filepath.Join(root, "auth")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, auth, "auth.json", `{"auth_mode":"test"}`)
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, bin, "codex", "#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.156.1'; exit; fi\ncat >/dev/null\ncat '"+stream+"'\nexit 1\n")
+	if err := os.Chmod(filepath.Join(bin, "codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	req := Request{Operation: OpExtract, Model: "gpt-5.6-luna", Reasoning: "xhigh", InputPath: writeFile(t, root, "source.md", "native review body\n"), SchemaPath: writeFile(t, root, "schema.json", extractionSchema), OutputPath: filepath.Join(root, "output.json")}
+	cfg := reviewer.Config{AuthSource: auth, Runtime: filepath.Join(root, "runtime")}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err = NewCodex(cfg).Normalize(ctx, req)
+	if reviewer.Classify(err) != reviewer.UsageLimit {
+		logFixtureDispatchFailures(t, cfg.Runtime)
+		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+	}
+	if message := reviewer.FailureMessage(err); !strings.Contains(message, "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM") {
+		t.Fatalf("manifest diagnostic does not name the Codex limit: %q", message)
+	}
+	// A provider quota is terminal: the model is not asked to correct it.
+	if turns := readTurns(t, req.OutputPath); len(turns) != 1 || turns[0].Classification != string(reviewer.UsageLimit) {
+		t.Fatalf("turns=%+v", turns)
+	}
+	if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("failed extraction published output")
+	}
+}
+
 func logFixtureDispatchFailures(t *testing.T, root string) {
 	t.Helper()
 	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {

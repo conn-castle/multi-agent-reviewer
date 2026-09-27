@@ -77,7 +77,7 @@ func commitProvider(t *testing.T, store *fixtureStore, started Started, work clo
 
 func providerManifest(started Started, work cloudstage.ProviderWork, outcome string, class reviewer.Classification) manifests.ProviderAttempt {
 	m := manifests.ProviderAttempt{
-		SchemaVersion: manifests.ProviderAttemptSchema, RunID: started.RunID, ProviderAttemptID: work.ProviderAttemptID, Provider: work.Provider,
+		SchemaVersion: manifests.ProviderAttemptSchema, RunID: started.RunID, ReviewerID: work.ReviewerID, ProviderAttemptID: work.ProviderAttemptID, Provider: work.Provider,
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: digest, RunManifestSizeBytes: 10},
 		Model: "fixture-model", Reasoning: "fixture-reasoning", Outcome: outcome, Classification: string(class),
 		StartedAt: "2026-09-22T00:00:00Z", CompletedAt: "2026-09-22T00:00:01Z", ElapsedMS: 1000,
@@ -416,4 +416,73 @@ func TestVerifyFixtureRejectsInvalidInput(t *testing.T) {
 	wantVerifyFailure(t, VerifyFixture(context.Background(), store, started, unreconciled(), StartOptions{ExpectUnreconciledFailure: true}), "fixture verification input is invalid")
 	injected := startFixture(t, StartOptions{ExpectUnreconciledFailure: true})
 	wantVerifyFailure(t, VerifyFixture(context.Background(), store, injected, succeeded(), StartOptions{}), "fixture verification input is invalid")
+}
+
+// liveStarted is a live execution's identity: no fixture outcomes are injected.
+func liveStarted() Started {
+	return Started{ARN: "arn:live", RunID: "abcdefghijklmnop", Bucket: fixtureBucket, NormalizationAttemptID: "normattempt00001",
+		Providers: []cloudstage.ProviderWork{
+			{Provider: reviewer.Codex, ReviewerID: reviewer.Codex, ProviderAttemptID: "codexattempt0001"},
+			{Provider: reviewer.Claude, ReviewerID: "claude-low", ProviderAttemptID: "claudeattempt001"},
+		}}
+}
+
+// PR 31 runs SUCCEEDED while the Codex review and grouping committed
+// usage_limit failures and no review was published.
+func TestVerifyReviewReportsCommittedFailuresOfASucceededExecution(t *testing.T) {
+	started := liveStarted()
+	store := &fixtureStore{objects: map[string][]byte{}}
+	codex := providerManifest(started, started.Providers[0], "failed", reviewer.UsageLimit)
+	codex.Failure = "codex exec-review: usage_limit: subscription usage limit was reached (exit code 1)"
+	storeProvider(t, store, started, started.Providers[0], codex)
+	commitProvider(t, store, started, started.Providers[1], "success", reviewer.Success)
+	commitNormalization(t, store, started, "failed", reviewer.UsageLimit)
+	outcomes, err := VerifyReview(context.Background(), store, started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ReviewOutcome{{"codex", "usage_limit", codex.Failure}, {"claude-low", "success", ""}, {"normalization", "usage_limit", ""}}
+	if len(outcomes) != len(want) {
+		t.Fatalf("outcomes=%+v", outcomes)
+	}
+	for i := range want {
+		if outcomes[i] != want[i] {
+			t.Fatalf("outcome %d = %+v, want %+v", i, outcomes[i], want[i])
+		}
+	}
+}
+
+func TestVerifyReviewRequiresCommittedRecords(t *testing.T) {
+	started := liveStarted()
+	// Grouping is skipped when no reviewer succeeded; there is nothing to read.
+	store := &fixtureStore{objects: map[string][]byte{}}
+	for _, work := range started.Providers {
+		commitProvider(t, store, started, work, "failed", reviewer.NativeFailed)
+	}
+	if outcomes, err := VerifyReview(context.Background(), store, started); err != nil || len(outcomes) != 2 || outcomes[0].Classification != "native_failed" {
+		t.Fatalf("outcomes=%+v err=%v", outcomes, err)
+	}
+	// A successful reviewer requires a committed normalization record.
+	commitProvider(t, store, started, started.Providers[1], "success", reviewer.Success)
+	_, err := VerifyReview(context.Background(), store, started)
+	wantVerifyFailure(t, err, "normalization manifest is missing")
+	// A denied read is not reported as absence.
+	key, _ := artifacts.RunKey(started.RunID, manifests.ProviderAttemptPath(reviewer.Codex, "codexattempt0001"))
+	store.denied = map[string]bool{key: true}
+	_, err = VerifyReview(context.Background(), store, started)
+	wantVerifyFailure(t, err, "reviewer manifest could not be read: codex")
+}
+
+func TestVerifyReviewReportsACompleteReview(t *testing.T) {
+	started := liveStarted()
+	store := &fixtureStore{objects: map[string][]byte{}}
+	for i := range started.Providers {
+		started.Providers[i].ProductOutcome = "success" // links each extraction in the committed grouping input
+		commitProvider(t, store, started, started.Providers[i], "success", reviewer.Success)
+	}
+	commitNormalization(t, store, started, "success", reviewer.Success)
+	outcomes, err := VerifyReview(context.Background(), store, started)
+	if err != nil || len(outcomes) != 3 || outcomes[2] != (ReviewOutcome{Component: "normalization", Classification: "success"}) {
+		t.Fatalf("outcomes=%+v err=%v", outcomes, err)
+	}
 }

@@ -451,6 +451,29 @@ func TestGroupingBlocksPublicationWithoutVerifiedExtraction(t *testing.T) {
 	}
 }
 
+// PR 31 run 944ab1533cf68c80 had five failed extractions, but the aggregate
+// named only the first and last: nested errors.Join values hid the rest.
+func TestGroupingNamesEveryFailedExtraction(t *testing.T) {
+	store := newMemStore()
+	natives := []nativeFixture{{reviewer.Codex, codexReview}, {reviewer.Claude, codexReview}, {reviewer.Grok, codexReview}, {reviewer.Antigravity, codexReview}}
+	ids := seedRun(t, store, natives...)
+	limited := agent{fail: &reviewer.Error{Provider: "normalizer", Classification: reviewer.UsageLimit, Phase: "dispatch", Message: "Codex subscription usage limit was reached"}}
+	for _, id := range ids {
+		if r := extract(t, store, id, limited); r.Status != manifests.ExtractionFailed || !ExtractionCommitted(r) {
+			t.Fatalf("failed extraction was not durably recorded: %+v", r)
+		}
+	}
+	m := loadNormalization(t, store, group(t, store, ids, reviewAgent))
+	if m.Outcome != "failed" || m.Classification != string(reviewer.UsageLimit) {
+		t.Fatalf("outcome=%s class=%s", m.Outcome, m.Classification)
+	}
+	for _, n := range natives {
+		if !strings.Contains(m.Failure, "reviewer "+n.provider+" extraction failed (usage_limit)") {
+			t.Fatalf("aggregate failure omits %s: %q", n.provider, m.Failure)
+		}
+	}
+}
+
 func TestInvalidNativeSourceIsNotAZeroFindingReview(t *testing.T) {
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview})
