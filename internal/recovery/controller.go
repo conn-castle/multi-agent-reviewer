@@ -50,10 +50,14 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 	if req.StoredInput == nil {
 		return false, nil
 	}
-	// Only a successfully finished execution can be resumed. Running, failed,
-	// timed-out, and aborted executions are not eligible, and a reviewer record
-	// missing after the workflow has finished will not appear later. Returning
-	// those as errors would fail every later terminal report.
+	// ReportFailure and ReportComplete invoke reporting before the execution
+	// leaves RUNNING, so a failed report can still describe as RUNNING. That
+	// call must not surface as an eligibility error. The terminal EventBridge
+	// rule invokes this reporter again after SUCCEEDED, FAILED, TIMED_OUT, or
+	// ABORTED, and only SUCCEEDED can be resumed. Failed, timed-out, and
+	// aborted executions are not eligible, and a reviewer record missing after
+	// the workflow has finished will not appear later. Returning those as
+	// errors would fail every later terminal report.
 	described, err := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 	if err != nil {
 		return false, artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)

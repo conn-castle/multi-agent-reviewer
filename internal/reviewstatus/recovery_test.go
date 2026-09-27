@@ -87,9 +87,14 @@ func TestPublicationReadbackOverridesFailedHistory(t *testing.T) {
 func TestPublishedMarkerRequiresSubmittedExactIdentity(t *testing.T) {
 	marker := finalize.MarkerLine(runID)
 	head := strings.Repeat("a", 40)
-	for _, scenario := range []string{"pending", "substring", "other-author", "other-commit", "submitted"} {
+	appReview := func(id int64) string {
+		return fmt.Sprintf(`{"id":%d,"body":%q,"state":"COMMENTED","submitted_at":"2026-09-26T12:00:00Z","commit_id":%q,"user":{"login":"mar[bot]"}}`, id, marker, head)
+	}
+	otherAuthor := fmt.Sprintf(`{"id":43,"body":%q,"state":"COMMENTED","submitted_at":"2026-09-26T12:00:00Z","commit_id":%q,"user":{"login":"someone"}}`, marker, head)
+	for _, scenario := range []string{"pending", "substring", "other-author", "other-commit", "submitted", "app-and-other-author", "two-publishing-markers"} {
 		t.Run(scenario, func(t *testing.T) {
 			body, state, submitted, login, commit := marker, "COMMENTED", "2026-09-26T12:00:00Z", "mar[bot]", head
+			listing := ""
 			switch scenario {
 			case "pending":
 				state = "PENDING"
@@ -100,9 +105,18 @@ func TestPublishedMarkerRequiresSubmittedExactIdentity(t *testing.T) {
 				login = "someone"
 			case "other-commit":
 				commit = strings.Repeat("b", 40)
+			case "app-and-other-author":
+				// The App's match is listed first so a second exact marker is
+				// visible after found is already true.
+				listing = "[" + appReview(42) + "," + otherAuthor + "]"
+			case "two-publishing-markers":
+				listing = "[" + appReview(42) + "," + appReview(43) + "]"
+			}
+			if listing == "" {
+				listing = fmt.Sprintf(`[{"id":42,"body":%q,"state":%q,"submitted_at":%q,"commit_id":%q,"user":{"login":%q}}]`, body, state, submitted, commit, login)
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `[{"id":42,"body":%q,"state":%q,"submitted_at":%q,"commit_id":%q,"user":{"login":%q}}]`, body, state, submitted, commit, login)
+				fmt.Fprint(w, listing)
 			}))
 			defer server.Close()
 			found, err := (GitHub{URL: server.URL}).Published(context.Background(), "acme/widget", 7, marker, head, "mar[bot]")
@@ -112,7 +126,13 @@ func TestPublishedMarkerRequiresSubmittedExactIdentity(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "other-commit" {
+			if scenario == "app-and-other-author" {
+				if err != nil || !found {
+					t.Fatalf("app marker beside another author: found=%v err=%v", found, err)
+				}
+				return
+			}
+			if scenario == "other-commit" || scenario == "two-publishing-markers" {
 				if err == nil {
 					t.Fatal("accepted ambiguous marker")
 				}

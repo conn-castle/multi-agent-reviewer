@@ -86,7 +86,7 @@ func (g GitHub) Published(ctx context.Context, repo string, pr int, marker, head
 		for _, r := range reviews {
 			// Another author's copy of the marker is not this App's publication.
 			// Only the publishing login can make the marker ambiguous.
-			if strings.EqualFold(r.State, "PENDING") || r.Submitted == "" || r.User.Login != login || !finalize.HasExactMarker(r.Body, marker) {
+			if strings.EqualFold(r.State, "PENDING") || r.Submitted == "" || !strings.EqualFold(r.User.Login, login) || !finalize.HasExactMarker(r.Body, marker) {
 				continue
 			}
 			if r.ID <= 0 || r.Commit != head || found {
