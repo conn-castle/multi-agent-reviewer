@@ -175,8 +175,13 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	// admission writes preparation or head records. That input repository may
 	// not be the canary repository, so this is not a preparation failure and
 	// must not open a Check on its current head. The execution stays failed.
+	// This rejection is not an admitted review, so the result names no run.
+	// Status ignored is this skip; leaving the initial unknown status would
+	// look like a report that did not finish.
 	if aws.ToString(execution.Error) == "resume_canary_target_rejected" {
+		slog.InfoContext(ctx, "review_report_canary_target_rejected", "execution_arn", arn)
 		logUnretainedJoin(ctx, arn, event.Join, "canary_target_rejected")
+		result.Status = "ignored"
 		return nil
 	}
 	req, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(execution.Input)))

@@ -534,11 +534,27 @@ func TestRejectedResumeCanaryTargetOpensNoCheck(t *testing.T) {
 	h.execution.description.Input = aws.String(string(raw))
 	h.execution.description.Status = types.ExecutionStatusFailed
 	h.execution.description.Error = aws.String("resume_canary_target_rejected")
-	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+	logs := captureLogs(t)
+	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if result.RunID != "" || result.Status != "ignored" || result.Conclusion != "" {
+		t.Fatalf("result=%+v", result)
 	}
 	if h.requests != 0 || len(h.checks) != 0 {
 		t.Fatalf("requests=%d checks=%d", h.requests, len(h.checks))
+	}
+	rejected := oneRecord(t, logs, "review_report_canary_target_rejected")
+	if rejected["level"] != "INFO" || rejected["execution_arn"] != executionARN {
+		t.Fatalf("rejection record = %v", rejected)
+	}
+	completed := oneRecord(t, logs, "review_report_completed")
+	if completed["run_id"] != "" || completed["status"] != "ignored" || completed["reporting_failed"] != false {
+		t.Fatalf("completion record = %v", completed)
+	}
+	if strings.Contains(logs.String(), "review_join_unretained") {
+		t.Fatal("join log without a join observation")
 	}
 }
 

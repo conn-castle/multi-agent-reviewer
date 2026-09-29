@@ -143,9 +143,8 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	}
 	// A recovery runs on its original execution's workflow, so it never moves
 	// a review between the live and resume-canary workflows; IAM limits the
-	// workflows it can start. A configured Machine must match. machine stays
-	// local: reporting serves both workflows, and storing it on Controller
-	// would pin the first request if Handle had a pointer receiver.
+	// workflows it can start. A configured Machine must match. Keep machine
+	// local because this Lambda reports both live and canary workflows.
 	machine := strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
 	if c.Machine != "" && machine != c.Machine {
 		return "", failure.New("original execution is not on the configured recovery workflow")

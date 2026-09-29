@@ -430,9 +430,8 @@ func validateComment(comment string) error {
 }
 
 // escapedBlockBreak is two escaped line breaks in a row, as a shell-built
-// string leaves "\n\n" or "\r\n\r\n" once a JSON encoder escapes it. Each
-// break is an escaped newline optionally preceded by an escaped CR. The
-// "?" has to quantify that pair: quantifying only "r" would match a doubled
+// string leaves "\n\n" or "\r\n\r\n" once a JSON encoder escapes it. The "?"
+// quantifies the escaped-CR group; quantifying only "r" matches a doubled
 // backslash instead of the paragraph break. A single backslash-n, as in a
 // Windows path, is ordinary text.
 var escapedBlockBreak = regexp.MustCompile(`(?:(?:\\r)?\\n){2}`)

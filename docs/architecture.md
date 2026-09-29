@@ -1625,8 +1625,10 @@ Preparation retains the resolved head before cloning when possible; the complete
 run manifest remains the canonical review snapshot. A failed early preparation
 with no recorded snapshot is labeled explicitly as not having reviewed the
 current head. A `resume_canary_target_rejected` execution is not that
-preparation failure and produces no Check. Successful duplicate-head
-suppression produces no additional Check.
+preparation failure and produces no Check. The reporter logs
+`review_report_canary_target_rejected` and returns status `ignored` without
+naming a run, because this rejection is not an admitted review. Successful
+duplicate-head suppression produces no additional Check.
 
 The workflow invokes reporting after preparation, after each provider finishes,
 after each extraction, after grouping, and after finalization (including caught
