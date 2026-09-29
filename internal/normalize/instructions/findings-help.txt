@@ -68,6 +68,7 @@ Rules
     Prose containing an escaped paragraph break, such as backslash-n written
     twice, is rejected; that happens when a shell string holding \n is given
     to a JSON encoder. Escapes inside Markdown code are kept as written.
+    Raw HTML is not code: the same break inside an HTML block is rejected.
   - Introductions, positive checks and repeated summaries that add no new
     concern are context, with a reason. Context may not overlap a finding or
     other context.

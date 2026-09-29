@@ -506,7 +506,7 @@ running status; the previous Check retains its failure and links to its successo
 Use **Resume review** or **Re-run** on the latest failed Check; old controls cannot
 start another attempt. Live button delivery and recovery still need the
 qualification described in
-[review qualification](review-qualification.md#resume-review-qualification).
+[Hosted resume canary](review-qualification.md#hosted-resume-canary).
 
 Those controls are Check run events. GitHub automatically subscribes an App with
 Checks write permission, which MAR requires, to Check run events, so no settings

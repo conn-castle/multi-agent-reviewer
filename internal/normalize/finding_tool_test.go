@@ -552,21 +552,28 @@ func (e *testToolError) Error() string { return e.message }
 // backslash-n separators a JSON encoder then preserved; the tool accepted all
 // three and two were published showing "\n\n". An escaped paragraph break in
 // Markdown prose is rejected wherever it appears, even beside real line
-// breaks. Code that CommonMark parses as a span or block keeps its escapes,
-// and single escapes such as Windows paths or Markdown-escaped backslashes
-// are ordinary text, on one line or many.
+// breaks. Code that CommonMark parses as a span or block keeps its escapes.
+// A raw HTML block is not code: its source is checked, including tags and
+// comments. Single escapes such as Windows paths or Markdown-escaped
+// backslashes are ordinary text, on one line or many.
 func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
 	issue := "Offer calls DescribeExecution twice for the same ARN."
 	s := newToolSession(t, issue+"\n")
 	for name, comment := range map[string]string{
-		"retained shape":          "### Minor Observation (Duplicate `DescribeExecution` Call)" + `\n\n` + "`Controller.Offer` calls it twice.",
-		"trailing real newline":   "### Duplicate call" + `\n\n` + "Offer calls it twice.\n",
-		"after real heading":      "### Duplicate call\n\nFirst paragraph." + `\n\n` + "Second paragraph.\n",
-		"escaped CRLF":            "### Line endings" + `\r\n\r\n` + "Normalize them.",
-		"in quoted prose":         "> Finding" + `\n\n` + "Actual paragraph.",
-		"in list item prose":      "### Two issues\n\n- first" + `\n\n` + "second\n",
-		"beside a real code span": "### Split\n\nUse `a" + `\n\n` + "b`." + `\n\n` + "Then retry.\n",
-		"before separated code":   "First" + `\n\n` + "second `code`" + `\n` + " third.",
+		"retained shape":            "### Minor Observation (Duplicate `DescribeExecution` Call)" + `\n\n` + "`Controller.Offer` calls it twice.",
+		"trailing real newline":     "### Duplicate call" + `\n\n` + "Offer calls it twice.\n",
+		"after real heading":        "### Duplicate call\n\nFirst paragraph." + `\n\n` + "Second paragraph.\n",
+		"escaped CRLF":              "### Line endings" + `\r\n\r\n` + "Normalize them.",
+		"in quoted prose":           "> Finding" + `\n\n` + "Actual paragraph.",
+		"in list item prose":        "### Two issues\n\n- first" + `\n\n` + "second\n",
+		"beside a real code span":   "### Split\n\nUse `a" + `\n\n` + "b`." + `\n\n` + "Then retry.\n",
+		"before separated code":     "First" + `\n\n` + "second `code`" + `\n` + " third.",
+		"in details html":           "<details>\ntext" + `\n\n` + "more\n</details>\n",
+		"html block swallows prose": "<br/>\ntext" + `\n\n` + "more\n",
+		"in pre html":               "<pre>text" + `\n\n` + "more</pre>\n",
+		"in html attribute":         "<div title=\"a" + `\n\n` + "b\">visible</div>\n",
+		"in html comment":           "<!--\nexample " + `\n\n` + "hidden\n-->\n",
+		"between inline html tags":  "See <span>a" + `\n\n` + "b</span> now.\n",
 	} {
 		response := s.fail("comment", entryJSON(t, s.finding(issue, comment)), "add")
 		if !strings.Contains(response["error"].(string), "real newline") {
@@ -583,6 +590,10 @@ func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
 		"### Indented\n\n    s = \"" + `\n\n` + "\"\n",
 		"### List and quote\n\n- Example:\n\n  ```text\n  " + `\n\n` + "\n  ```\n\n> ```text\n> " + `\n\n` + "\n> ```\n",
 		"### Paths\n\nPath " + `C:\new\notes\file.txt` + " and escaped " + `\\n\\n` + " stay as written; café ✓.",
+		"<details>\n<summary>Notes</summary>\n\nA real paragraph.\n</details>\n",
+		"<div>\nPath " + `C:\new\notes` + "\n</div>\n",
+		"### Fenced html\n\n```html\n<details>\ntext" + `\n\n` + "more\n</details>\n```\n",
+		"See <span>a" + `\n` + "b</span> now.\n",
 	} {
 		id := s.add(s.finding(issue, comment))
 		s.ok("", "remove", "--id", id)

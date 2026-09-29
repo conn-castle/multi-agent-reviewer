@@ -418,7 +418,7 @@ func validateComment(comment string) error {
 		return rejected("comment", "%s", reviewer.FailureMessage(err))
 	}
 	if escapedParagraphBreak(comment) {
-		return rejected("comment", `comment prose contains an escaped paragraph break (backslash-n written twice, such as \n\n), which GitHub shows as text: separate paragraphs with real newline characters. In the JSON string, write the escape \n, which decodes to a newline; never put \n in a shell string that a JSON encoder then escapes. Escapes inside Markdown code are kept as written`)
+		return rejected("comment", `comment prose contains an escaped paragraph break (backslash-n written twice, such as \n\n), which GitHub shows as text: separate paragraphs with real newline characters. In the JSON string, write the escape \n, which decodes to a newline; never put \n in a shell string that a JSON encoder then escapes. Escapes inside Markdown code are kept as written. The same break inside a raw HTML block is rejected, because that text is not Markdown code`)
 	}
 	if strings.Contains(comment, MarkerSentinel) {
 		return rejected("comment", "comment contains the reserved MAR publication marker %q", MarkerSentinel)
@@ -434,10 +434,12 @@ func validateComment(comment string) error {
 // single backslash-n, as in a Windows path, is ordinary text.
 var escapedBlockBreak = regexp.MustCompile(`\\n(?:\\r)?\\n`)
 
-// escapedParagraphBreak reports whether any prose block of the CommonMark
-// comment contains an escaped paragraph break. Code spans, code blocks and
-// raw HTML are skipped as parsed; only prose text is examined, and the
-// comment is never rewritten.
+// escapedParagraphBreak reports whether prose in the CommonMark comment
+// contains an escaped paragraph break. Markdown code spans and code blocks
+// are skipped. A raw HTML block is not: CommonMark leaves its contents
+// unparsed, and GitHub may render that text, so the block source is checked
+// like prose. An inline raw HTML tag only separates the text around it;
+// visible text between tags is ordinary prose. The comment is never rewritten.
 func escapedParagraphBreak(comment string) bool {
 	source := []byte(comment)
 	var prose bytes.Buffer
@@ -445,12 +447,20 @@ func escapedParagraphBreak(comment string) bool {
 	_ = ast.Walk(goldmark.DefaultParser().Parse(text.NewReader(source)), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		switch node := n.(type) {
 		case *ast.CodeSpan, *ast.RawHTML:
-			// Skipped inline code still separates the prose around it, so
-			// escapes on either side are never joined into one break.
-			prose.WriteByte(0)
+			// Skipped inline code, and an inline HTML tag, still separate the
+			// prose around them, so escapes on either side are never joined
+			// into one break. Text between inline tags is a sibling text node.
+			if entering {
+				prose.WriteByte(0)
+			}
 			return ast.WalkSkipChildren, nil
-		case *ast.CodeBlock, *ast.FencedCodeBlock, *ast.HTMLBlock:
+		case *ast.CodeBlock, *ast.FencedCodeBlock:
 			return ast.WalkSkipChildren, nil
+		case *ast.HTMLBlock:
+			if entering {
+				prose.Write(htmlBlockSource(node, source))
+				return ast.WalkSkipChildren, nil
+			}
 		case *ast.Text:
 			if entering {
 				prose.Write(node.Segment.Value(source))
@@ -469,6 +479,21 @@ func escapedParagraphBreak(comment string) bool {
 		return ast.WalkContinue, nil
 	})
 	return found
+}
+
+// htmlBlockSource is the raw CommonMark HTML block, including its closing
+// line when the block has one. The whole source is scanned: tags, attributes
+// and comments are not separated from visible text.
+func htmlBlockSource(node *ast.HTMLBlock, source []byte) []byte {
+	raw := node.Lines().Value(source)
+	if !node.HasClosure() {
+		return raw
+	}
+	closure := node.ClosureLine.Value(source)
+	out := make([]byte, 0, len(raw)+len(closure))
+	out = append(out, raw...)
+	out = append(out, closure...)
+	return out
 }
 
 func validateLocation(body string, e FindingSelection) error {
