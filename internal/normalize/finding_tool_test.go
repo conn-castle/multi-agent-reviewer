@@ -554,8 +554,9 @@ func (e *testToolError) Error() string { return e.message }
 // Markdown prose is rejected wherever it appears, even beside real line
 // breaks. Code that CommonMark parses as a span or block keeps its escapes.
 // A raw HTML block is not code: its source is checked, including tags and
-// comments. Single escapes such as Windows paths or Markdown-escaped
-// backslashes are ordinary text, on one line or many.
+// comments. Single escapes such as Windows paths, Markdown-escaped
+// backslashes, or one backslash-n on each side of an autolink are ordinary
+// text, on one line or many.
 func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
 	issue := "Offer calls DescribeExecution twice for the same ARN."
 	s := newToolSession(t, issue+"\n")
@@ -595,6 +596,7 @@ func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
 		"<div>\nPath " + `C:\new\notes` + "\n</div>\n",
 		"### Fenced html\n\n```html\n<details>\ntext" + `\n\n` + "more\n</details>\n```\n",
 		"See <span>a" + `\n` + "b</span> now.\n",
+		"first" + `\n` + "<https://example.com>" + `\n` + "last",
 	} {
 		id := s.add(s.finding(issue, comment))
 		s.ok("", "remove", "--id", id)

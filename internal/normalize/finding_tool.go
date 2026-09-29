@@ -440,18 +440,20 @@ var escapedBlockBreak = regexp.MustCompile(`(?:(?:\\r)?\\n){2}`)
 // contains an escaped paragraph break. Markdown code spans and code blocks
 // are skipped. A raw HTML block is not: CommonMark leaves its contents
 // unparsed, and GitHub may render that text, so the block source is checked
-// like prose. An inline raw HTML tag only separates the text around it;
-// visible text between tags is ordinary prose. The comment is never rewritten.
+// like prose. An inline raw HTML tag or autolink only separates the text
+// around it; visible text between tags is ordinary prose. The comment is
+// never rewritten.
 func escapedParagraphBreak(comment string) bool {
 	source := []byte(comment)
 	var prose bytes.Buffer
 	found := false
 	_ = ast.Walk(goldmark.DefaultParser().Parse(text.NewReader(source)), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		switch node := n.(type) {
-		case *ast.CodeSpan, *ast.RawHTML:
-			// Skipped inline code, and an inline HTML tag, still separate the
-			// prose around them, so escapes on either side are never joined
-			// into one break. Text between inline tags is a sibling text node.
+		case *ast.CodeSpan, *ast.RawHTML, *ast.AutoLink:
+			// Skipped inline code, an inline HTML tag, and an autolink still
+			// separate the prose around them, so escapes on either side are
+			// never joined into one break. An autolink has no child text
+			// node. Text between inline tags is a sibling text node.
 			if entering {
 				prose.WriteByte(0)
 			}
