@@ -1,0 +1,260 @@
+package recovery
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aws/aws-lambda-go/events"
+	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
+)
+
+// githubState is a stateful GitHub API substitute for the Check and review
+// endpoints MAR uses. It keeps what GitHub would show: Check runs with their
+// actions and outputs, and submitted reviews.
+type githubState struct {
+	mu      sync.Mutex
+	head    string
+	checks  []map[string]any
+	reviews []map[string]any
+}
+
+func (g *githubState) serve(t *testing.T) *httptest.Server {
+	identity := func(c map[string]any) map[string]any {
+		out := map[string]any{"app": map[string]any{"id": 9, "slug": "mar"}}
+		for k, v := range c {
+			out[k] = v
+		}
+		return out
+	}
+	checkPath := regexp.MustCompile(`^/repos/acme/repo/check-runs/([0-9]+)$`)
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		var id int
+		switch {
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/acme/repo/commits/"):
+			runs := []any{}
+			for _, c := range g.checks {
+				if c["head_sha"] == strings.Split(r.URL.Path, "/")[5] {
+					runs = append(runs, identity(c))
+				}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"check_runs": runs})
+		case r.Method == "POST" && r.URL.Path == "/repos/acme/repo/check-runs":
+			var c map[string]any
+			json.NewDecoder(r.Body).Decode(&c)
+			c["id"] = len(g.checks) + 100
+			g.checks = append(g.checks, c)
+			json.NewEncoder(w).Encode(identity(c))
+		case checkPath.MatchString(r.URL.Path):
+			id, _ = strconv.Atoi(checkPath.FindStringSubmatch(r.URL.Path)[1])
+			if id < 100 || id-100 >= len(g.checks) {
+				http.Error(w, "not found", 404)
+				return
+			}
+			c := g.checks[id-100]
+			if r.Method == "PATCH" {
+				var patch map[string]any
+				json.NewDecoder(r.Body).Decode(&patch)
+				completed := c["status"] == "completed"
+				for k, v := range patch {
+					// GitHub never reopens a completed Check.
+					if completed && (k == "status" || k == "conclusion") {
+						continue
+					}
+					c[k] = v
+				}
+			}
+			json.NewEncoder(w).Encode(identity(c))
+		case r.Method == "POST" && r.URL.Path == "/repos/acme/repo/issues/31/reactions":
+			w.WriteHeader(201)
+			w.Write([]byte("{}"))
+		case r.Method == "GET" && r.URL.Path == "/repos/acme/repo/pulls/31":
+			json.NewEncoder(w).Encode(map[string]any{"head": map[string]string{"sha": g.head}})
+		case r.Method == "GET" && r.URL.Path == "/repos/acme/repo/pulls/31/reviews":
+			json.NewEncoder(w).Encode(g.reviews)
+		default:
+			t.Errorf("unexpected GitHub request %s %s", r.Method, r.URL)
+			http.Error(w, "unexpected", 400)
+		}
+	}))
+}
+
+// chainPublisher is the finalizer's GitHub write: one submitted review on the pinned commit.
+type chainPublisher struct{ g *githubState }
+
+func (p chainPublisher) Identity(context.Context) (string, error) { return "mar[bot]", nil }
+func (p chainPublisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
+	return nil, nil
+}
+func (p chainPublisher) Create(_ context.Context, _, _ string, _ int, r finalize.ReviewRequest) (*postgres.Publication, error) {
+	p.g.mu.Lock()
+	defer p.g.mu.Unlock()
+	id := int64(len(p.g.reviews) + 500)
+	p.g.reviews = append(p.g.reviews, map[string]any{"id": id, "body": r.Body, "state": "COMMENTED", "submitted_at": "2026-09-28T12:00:00Z", "commit_id": r.CommitID, "user": map[string]string{"login": "mar[bot]"}})
+	return &postgres.Publication{ReviewID: id, URL: fmt.Sprintf("https://github.com/acme/repo/pull/31#pullrequestreview-%d", id), Commit: r.CommitID, Login: "mar[bot]"}, nil
+}
+
+// The local recovery qualification chain: PR 31's eligible usage-limit
+// failure is reported to a GitHub substitute, a synthetic HMAC-signed
+// check_run.requested_action for the Check the reporter created passes the
+// production webhook, and the review-status composition (controller, then
+// reporter) starts one recovery generation that reuses the five native
+// successes, supersedes the old Check and publishes once. Repeated and stale
+// clicks start nothing more. Controlled provider outcomes are test-only;
+// real GitHub delivery and UI remain the live qualification.
+func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	head := f.action.Head
+	f.pr.r = reviewprogress.Recovery{} // No root until the reporter offers Resume.
+	put(t, f.s, "preparation.json", []byte(`{"duplicate_head":false,"review_limit_reached":false}`))
+	gh := &githubState{head: head}
+	server := gh.serve(t)
+	t.Cleanup(server.Close)
+	client := func(context.Context, string) (reviewstatus.GitHub, error) {
+		return reviewstatus.GitHub{URL: server.URL, AppID: 9}, nil
+	}
+	f.controller.GitHub = client
+	reporter := reviewstatus.Reporter{SFN: f.ex, Evidence: f.s, ExecutionPrefix: "arn:aws:states:us-east-1:123456789012:execution:", Bucket: bucket, GitHub: client,
+		Read: func(ctx context.Context, key string) ([]byte, error) {
+			f.s.mu.Lock()
+			defer f.s.mu.Unlock()
+			return f.s.objects[key], nil
+		},
+		Published: f.controller.Published, Recovery: f.pr.Recovery, OfferResume: f.controller.Offer,
+		RecordRecoveryCheck: func(_ context.Context, run string, generation, check int64) error {
+			f.pr.mu.Lock()
+			defer f.pr.mu.Unlock()
+			if f.pr.r.RunID != run || f.pr.r.Generation != generation {
+				return fmt.Errorf("recovery Check for generation %d does not match the root", generation)
+			}
+			f.pr.r.LatestCheckID = check
+			return nil
+		}}
+	// cmd/review-status composes the controller and reporter the same way.
+	reviewStatus := func(a reviewstatus.CheckActionRequest) {
+		t.Helper()
+		arn, err := f.controller.Handle(ctx, a)
+		if err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		if arn != "" {
+			if _, err := reporter.ReportResult(ctx, reviewstatus.Event{ExecutionARN: arn}); err != nil {
+				t.Fatalf("report %s: %v", arn, err)
+			}
+		}
+	}
+	var queued []reviewstatus.CheckActionRequest
+	hook := webhook.Handler{InstallationID: 8, Secret: func(context.Context) ([]byte, error) { return []byte("synthetic-webhook-secret"), nil },
+		Resume: func(_ context.Context, a reviewstatus.CheckActionRequest) error {
+			queued = append(queued, a)
+			return nil
+		}}
+	click := func(sender, checkID int64, externalID, delivery string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"action":"requested_action","requested_action":{"identifier":"resume_review"},"sender":{"id":%d},"installation":{"id":8},"repository":{"id":42,"full_name":"acme/repo"},"check_run":{"id":%d,"name":"Multi-Agent Review","external_id":%q,"head_sha":%q,"app":{"id":9}}}`, sender, checkID, externalID, head)
+		mac := hmac.New(sha256.New, []byte("synthetic-webhook-secret"))
+		mac.Write([]byte(body))
+		resp, err := hook.Handle(ctx, events.LambdaFunctionURLRequest{Body: body, Headers: map[string]string{"x-github-event": "check_run", "x-github-delivery": delivery, "x-hub-signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))},
+			RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST"}}})
+		if err != nil || resp.StatusCode != 202 {
+			t.Fatalf("webhook: %+v %v", resp, err)
+		}
+		for _, a := range queued {
+			reviewStatus(a)
+		}
+		queued = nil
+	}
+
+	// The terminal report creates the failed Check, then its retry finds that
+	// Check, registers the root and attaches Resume.
+	if _, err := reporter.ReportResult(ctx, reviewstatus.Event{ExecutionARN: originalARN}); err == nil || !strings.Contains(err.Error(), "original Check identity has not been recorded yet") {
+		t.Fatalf("first terminal report: %v", err)
+	}
+	if _, err := reporter.ReportResult(ctx, reviewstatus.Event{ExecutionARN: originalARN}); err != nil {
+		t.Fatal(err)
+	}
+	original := gh.checks[0]
+	if len(gh.checks) != 1 || original["conclusion"] != "action_required" || !strings.Contains(fmt.Sprint(original["actions"]), reviewstatus.ResumeAction) {
+		t.Fatalf("original Check=%v", gh.checks)
+	}
+	originalID := int64(original["id"].(int))
+
+	// Only the MAR owner or a management administrator may start paid work.
+	f.controller.Authorize = func(_ context.Context, sender int64) (bool, error) { return sender == 1, nil }
+	click(2, originalID, runID, "delivery-resume-0")
+	if f.ex.starts != 0 || len(gh.checks) != 1 {
+		t.Fatalf("unauthorized click started recovery: starts=%d", f.ex.starts)
+	}
+	click(1, originalID, runID, "delivery-resume-1")
+	if f.ex.starts != 1 || f.pr.r.Generation != 1 || len(gh.checks) != 2 {
+		t.Fatalf("starts=%d root=%+v checks=%d", f.ex.starts, f.pr.r, len(gh.checks))
+	}
+	recoveryCheck := gh.checks[1]
+	if recoveryCheck["status"] != "in_progress" || recoveryCheck["external_id"] != reviewstatus.CheckExternalID(runID, 1) || !strings.HasPrefix(fmt.Sprint(gh.checks[0]["output"]), "map[summary:**[Recovery attempt 1]") || fmt.Sprint(gh.checks[0]["actions"]) != "[]" {
+		t.Fatalf("checks=%v", gh.checks)
+	}
+	// A repeated click on the superseded Check starts nothing.
+	click(1, originalID, runID, "delivery-resume-2")
+	if f.ex.starts != 1 {
+		t.Fatal("stale Check started another recovery")
+	}
+
+	// Recovery execution: only Codex runs natively; every reviewer extracts.
+	req, _, err := f.controller.input(ctx, f.pr.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range req.Providers {
+		if !p.ReuseNative {
+			f.nativeReview(t, p, "success")
+		}
+		f.extract(t, p, req.NormalizationAttemptID, false)
+	}
+	f.group(t, req.Providers, req.NormalizationAttemptID)
+	finalReq, err := cloudstage.RequestFromExactKeys(ctx, f.s, cloudstage.FinalizeRequest{RunID: runID, Bucket: bucket, Providers: req.Providers, NormalizationAttemptID: req.NormalizationAttemptID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := finalize.Run(ctx, finalReq, finalize.Deps{Store: f.s, DB: &database{}, Publisher: chainPublisher{gh}}); err != nil {
+		t.Fatal(err)
+	}
+	f.ex.mu.Lock()
+	f.ex.status[f.pr.r.Execution] = st.ExecutionStatusSucceeded
+	f.ex.mu.Unlock()
+	if _, err := reporter.ReportResult(ctx, reviewstatus.Event{ExecutionARN: f.pr.r.Execution}); err != nil {
+		t.Fatal(err)
+	}
+	recoveryCheck = gh.checks[1]
+	if recoveryCheck["conclusion"] != "success" || !strings.Contains(fmt.Sprint(recoveryCheck["output"]), "Review published") {
+		t.Fatalf("recovery Check=%v", recoveryCheck)
+	}
+	// Clicking the published recovery Check again reuses its publication.
+	click(1, int64(recoveryCheck["id"].(int)), reviewstatus.CheckExternalID(runID, 1), "delivery-resume-3")
+	if f.ex.starts != 1 || len(gh.reviews) != 1 || gh.reviews[0]["commit_id"] != head || len(gh.checks) != 2 {
+		t.Fatalf("starts=%d reviews=%v checks=%d", f.ex.starts, gh.reviews, len(gh.checks))
+	}
+	for id, count := range f.native {
+		if want := map[bool]int{true: 2, false: 1}[id == "reviewer5"]; count != want {
+			t.Fatalf("%s native calls=%d", id, count)
+		}
+	}
+}

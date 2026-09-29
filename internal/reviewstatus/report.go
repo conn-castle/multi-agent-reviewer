@@ -3,6 +3,7 @@
 package reviewstatus
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -62,6 +63,10 @@ type Event struct {
 	// Extraction requests one branch's typed extraction result instead of a
 	// Check update. It never reaches the native-provider reconciler.
 	Extraction *ExtractionReport `json:"extraction,omitempty"`
+	// ProviderBranch names the branch whose native review this Check update
+	// follows; the result then also carries that branch's verified native
+	// outcome, so the workflow need not launch extraction to skip a failure.
+	ProviderBranch *BranchIdentity `json:"provider_branch,omitempty"`
 	// RetriesRemaining is how many more times the workflow will rerun this
 	// report after a failure it retries (the extraction-report state reruns
 	// ReportFailed.artifact_transfer_failed and ReportFailed.service). Absent
@@ -91,11 +96,12 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 // Result is the same artifact-derived health projection sent to GitHub, not a
 // second persisted status. Unknown remains explicit when reporting cannot finish.
 type Result struct {
-	RunID           string        `json:"run_id,omitempty"`
-	Status          string        `json:"status,omitempty"`
-	Conclusion      string        `json:"conclusion,omitempty"`
-	Branch          *BranchResult `json:"branch,omitempty"`
-	ExtractionRetry *bool         `json:"extraction_retry,omitempty"`
+	RunID           string         `json:"run_id,omitempty"`
+	Status          string         `json:"status,omitempty"`
+	Conclusion      string         `json:"conclusion,omitempty"`
+	Branch          *BranchResult  `json:"branch,omitempty"`
+	ExtractionRetry *bool          `json:"extraction_retry,omitempty"`
+	Native          *NativeOutcome `json:"native,omitempty"`
 }
 
 // ServiceFailureClass is the report classification of an unclassified AWS
@@ -169,6 +175,18 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	if err != nil || req.Bucket != r.Bucket {
 		logUnretainedJoin(ctx, arn, event.Join, "invalid_input")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}
+	}
+	if event.ProviderBranch != nil {
+		branch, found := branchOf(req, *event.ProviderBranch)
+		if !found || event.Extraction != nil || event.Join != nil || event.Failed {
+			return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "provider report does not name a branch of this execution"}
+		}
+		// Deciding the branch's route never fails or replaces the Check update.
+		defer func() {
+			if retErr == nil {
+				result.Native = r.nativeOutcome(ctx, req, branch)
+			}
+		}()
 	}
 	// Extraction/join evidence stays with its own generation. Superseded
 	// executions cannot create Checks or overwrite the latest attempt.
@@ -278,24 +296,26 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	if err != nil {
 		return err
 	}
-	silentSkip := false
 	if preparation != nil {
-		var result struct {
-			Duplicate bool `json:"duplicate_head"`
-			Limit     bool `json:"review_limit_reached"`
-			NoChanges bool `json:"no_changes"`
+		var policy struct {
+			Duplicate  bool            `json:"duplicate_head"`
+			Limit      bool            `json:"review_limit_reached"`
+			NoChanges  bool            `json:"no_changes"`
+			Checkpoint json.RawMessage `json:"checkpoint"`
 		}
-		if json.Unmarshal(preparation, &result) != nil {
+		if json.Unmarshal(preparation, &policy) != nil {
 			return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "preparation result is invalid"}
 		}
-		if result.Duplicate {
+		if policy.Duplicate {
 			return nil
 		}
-		silentSkip = result.Limit || result.NoChanges
-	}
-	if silentSkip {
-		*result = Result{RunID: req.RunID, Status: "skipped"}
-		return nil
+		if policy.NoChanges {
+			*result = Result{RunID: req.RunID, Status: "skipped"}
+			return nil
+		}
+		if policy.Limit {
+			return r.reportLimit(ctx, req, readKey, policy.Checkpoint, result)
+		}
 	}
 	// Admission must resolve before any visible Check or reaction. A head
 	// record alone does not establish that the automatic allowance admitted it.
@@ -391,7 +411,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			fmt.Fprintf(&summary, "%s review `%s...%s` (range selected before this run: %s).\n", scope.Scope, scope.BaseCommit, run.HeadCommit, scope.Reason)
 		}
 		if run.ReviewRange != nil && run.ReviewRange.Scope == "incremental" {
-			summary.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved.\n\n")
+			summary.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved. " + prepare.SharedCheckpointNote + "\n\n")
 		}
 	}
 	fmt.Fprintf(&summary, "Run `%s` · PR #%d\n\n", req.RunID, req.PullNumber)
@@ -700,6 +720,70 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		return checkErr
 	}
 	return reactionErr
+}
+
+const limitTitle = "Not reviewed — automatic review limit reached"
+
+// reportLimit makes an automatic-review cap visible on the resolved head
+// without starting review work or offering recovery. Repeated reports and
+// other triggers for the same capped head reuse its one skipped Check.
+func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest, read func(string) ([]byte, error), rawCheckpoint json.RawMessage, result *Result) error {
+	invalid := func(message string) error {
+		return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: message}
+	}
+	raw, err := read("runs/" + req.RunID + "/head.json")
+	if err != nil {
+		return err
+	}
+	var head struct {
+		Head string `json:"head_commit"`
+	}
+	if raw == nil || json.Unmarshal(raw, &head) != nil || !validHead(head.Head) {
+		return invalid("review limit head record is missing or invalid")
+	}
+	// The checkpoint admission saw; absent, partial or unknown fields are
+	// invalid evidence, and null means no reviewer had succeeded.
+	var checkpoint *reviewprogress.Checkpoint
+	decoder := json.NewDecoder(bytes.NewReader(rawCheckpoint))
+	decoder.DisallowUnknownFields()
+	if len(rawCheckpoint) == 0 || decoder.Decode(&checkpoint) != nil || decoder.More() ||
+		checkpoint != nil && (checkpoint.Ordinal < 1 || !validHead(checkpoint.Head) || !validHead(checkpoint.Base)) {
+		return invalid("review limit checkpoint record is missing or invalid")
+	}
+	// Statements describe this automatic trigger's admission-time snapshot;
+	// a later manual review of the same commit is reported by its own Check.
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "**Not reviewed by this automatic trigger.** When commit `%s` was evaluated, the automatic review limit for PR #%d had been reached, so no reviewer ran and no allowance was used.\n\n", head.Head, req.PullNumber)
+	if checkpoint == nil {
+		summary.WriteString("At that time no reviewer had succeeded on this pull request, so there was no shared review checkpoint.\n\n")
+	} else {
+		fmt.Fprintf(&summary, "Shared review checkpoint at that time: `%s`. This trigger reviewed no changes after it; a review still running then, or a later manual review, may cover them. %s\n\n", checkpoint.Head, prepare.SharedCheckpointNote)
+	}
+	fmt.Fprintf(&summary, "To review newer changes, an operator can start a manual review of PR #%d, or raise the automatic follow-up limit in review settings and push a new commit; raising the limit does not review commits already skipped. GitHub **Re-run** does not start a review.\n\n", req.PullNumber)
+	fmt.Fprintf(&summary, "Run `%s` · PR #%d\n\nThis Check records a skipped automatic review. It does not certify review coverage or whether the code should merge.\n", req.RunID, req.PullNumber)
+	check := Check{Name: CheckName, RunID: CheckExternalID(req.RunID, 0), Head: head.Head, Status: "completed", Conclusion: "skipped",
+		DetailsURL: fmt.Sprintf("https://github.com/%s/pull/%d", req.Repository, req.PullNumber),
+		Output:     Output{Title: limitTitle, Summary: summary.String()}}
+	finish := telemetry.Start(ctx, "github_check_update")
+	github, err := r.GitHub(ctx, req.Repository)
+	if err == nil {
+		var skipped []CheckIdentity
+		// Another trigger for this PR's capped head already reported it; a
+		// skipped Check for another PR on the same commit does not count.
+		skipped, err = github.checks(ctx, req.Repository, head.Head, func(c CheckIdentity) bool {
+			return c.Status == "completed" && c.Conclusion == "skipped" && c.Output.Title == limitTitle && c.DetailsURL == check.DetailsURL
+		})
+		if err == nil && len(skipped) == 0 {
+			_, err = github.Upsert(ctx, req.Repository, check, 0)
+		}
+	}
+	finish(err)
+	if err != nil {
+		return err
+	}
+	slog.InfoContext(ctx, "review_limit_reported", "run_id", req.RunID, "head", head.Head, "checkpoint_recorded", checkpoint != nil)
+	*result = Result{RunID: req.RunID, Status: "completed", Conclusion: "skipped"}
+	return nil
 }
 
 // timingFailure classifies a reporting timing-evidence failure.

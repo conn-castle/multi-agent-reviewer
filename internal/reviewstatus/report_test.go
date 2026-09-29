@@ -155,7 +155,7 @@ func newHarness(t *testing.T) *harness {
 		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/check-runs"):
 			items := []any{}
 			for i, c := range h.checks {
-				items = append(items, map[string]any{"id": i + 1, "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "app": map[string]int{"id": 17}})
+				items = append(items, map[string]any{"id": i + 1, "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "details_url": c.DetailsURL, "app": map[string]int{"id": 17}})
 			}
 			json.NewEncoder(w).Encode(map[string]any{"check_runs": items})
 		case r.Method == "GET" && strings.Contains(r.URL.Path, "/check-runs/"):
@@ -275,7 +275,9 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 			run.ReviewRange = tc.ranges
 			h.put("run-manifest.json", run)
 			check := h.report(t)
-			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote {
+			// A shared checkpoint must not read as every reviewer's coverage.
+			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote ||
+				strings.Contains(check.Output.Summary, "a reviewer that failed or was added since then does not separately review the earlier changes") != tc.wantNote {
 				t.Fatalf("summary=%s", check.Output.Summary)
 			}
 		})

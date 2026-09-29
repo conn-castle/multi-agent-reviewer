@@ -687,6 +687,21 @@ func TestRerunBeforeRootRegistrationStaysRetryable(t *testing.T) {
 	}
 }
 
+// A capped head's skipped Check never gets a recovery root. Re-run on it is
+// ignored instead of failing the serialized reporter until retries run out;
+// an ordinary run without a root stays retryable (above).
+func TestRerunOfCappedHeadIsIgnored(t *testing.T) {
+	f := newFixture(t)
+	f.pr.r = reviewprogress.Recovery{}
+	put(t, f.s, "preparation.json", []byte(`{"duplicate_head":false,"review_limit_reached":true,"checkpoint":null}`))
+	rerun := f.action
+	rerun.Action = "rerequested"
+	arn, err := f.controller.Handle(context.Background(), rerun)
+	if err != nil || arn != "" || f.ex.starts != 0 || f.pr.receipts[rerun.Delivery] {
+		t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+	}
+}
+
 func TestIneligibleRerunDoesNotFailReporter(t *testing.T) {
 	t.Run("authentication required", func(t *testing.T) {
 		f := newFixture(t)
@@ -846,5 +861,37 @@ func TestDesiredStoppedTaskStillRunningBlocksRecovery(t *testing.T) {
 	}
 	if f.ex.starts != 0 {
 		t.Fatal("started while predecessor still stopping")
+	}
+}
+
+// Recovery starts on the workflow that ran the original review, so a resume
+// canary's recovery stays on the canary workflow and a live review's stays
+// live; a configured workflow that differs from the original refuses to start.
+func TestRecoveryStaysOnOriginalWorkflow(t *testing.T) {
+	const canaryARN = "arn:aws:states:us-east-1:123456789012:execution:canary:original"
+	for _, tc := range []struct {
+		name, machine, want string
+	}{
+		{"canary original", "", "arn:aws:states:us-east-1:123456789012:execution:canary:resume-" + runID + "-1"},
+		{"configured live workflow", "arn:aws:states:us-east-1:123456789012:stateMachine:review", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.ex.mu.Lock()
+			f.ex.input[canaryARN], f.ex.status[canaryARN] = f.ex.input[originalARN], st.ExecutionStatusSucceeded
+			f.ex.mu.Unlock()
+			f.pr.r.OriginalExecution, f.pr.r.Execution = canaryARN, canaryARN
+			f.controller.Machine = tc.machine
+			arn, err := f.controller.Handle(context.Background(), f.action)
+			if tc.want == "" {
+				if err == nil || f.ex.starts != 0 {
+					t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+				}
+				return
+			}
+			if err != nil || arn != tc.want || f.ex.starts != 1 || f.pr.r.Execution != tc.want {
+				t.Fatalf("arn=%q err=%v starts=%d root=%+v", arn, err, f.ex.starts, f.pr.r)
+			}
+		})
 	}
 }

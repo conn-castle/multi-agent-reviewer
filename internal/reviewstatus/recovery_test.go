@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"net/http"
 	"net/http/httptest"
@@ -262,5 +263,31 @@ func TestCheckAttemptIdentityRejectsMalformedGenerations(t *testing.T) {
 		if _, _, err := ParseCheckExternalID(id); err == nil {
 			t.Fatalf("accepted %q", id)
 		}
+	}
+}
+
+// A described native failure reaches the Check as its diagnostic, but a clearer
+// cause is not a usage limit: no recovery eligibility is requested or offered.
+func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.provider(0, "native_failed")
+	const cause = "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired"
+	key := manifests.ProviderAttemptPath(h.input.Providers[0].Provider, h.input.Providers[0].ProviderAttemptID)
+	var m manifests.ProviderAttempt
+	if err := json.Unmarshal(h.objects[key], &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Failure = cause
+	h.put(key, m)
+	h.provider(1, "success")
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
+		t.Fatal("native failure requested recovery eligibility")
+		return false, nil
+	}
+	check := h.report(t)
+	if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, "  Diagnostic: "+cause+"\n") {
+		t.Fatalf("check=%+v", check)
 	}
 }

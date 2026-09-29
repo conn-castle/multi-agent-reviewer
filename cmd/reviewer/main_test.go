@@ -815,3 +815,28 @@ func TestReviewVerdictRequiresCommittedReviewSuccess(t *testing.T) {
 		})
 	}
 }
+
+// Committed canary artifacts are not a Check or a Resume action: the verdict
+// says what was verified and sends the operator to confirm the action on
+// GitHub, never claiming it is ready.
+func TestResumeCanaryVerdictDoesNotClaimTheResumeAction(t *testing.T) {
+	started := hosted.Started{ARN: "arn:aws:states:us-east-1:123456789012:execution:canary:abcdefghijklmnop", RunID: "abcdefghijklmnop", Fixture: true}
+	for _, tc := range []struct {
+		name      string
+		verifyErr error
+		wantCode  int
+	}{{"verified", nil, 0}, {"not verified", failure.New("fixture provider outcome mismatch: codex"), 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureLogs(t)
+			var out bytes.Buffer
+			code := resumeCanaryVerdict(context.Background(), execution(sfntypes.ExecutionStatusSucceeded, ""), func(context.Context, hosted.WaitResult) error { return tc.verifyErr }, started, "acme/canary", 5, &out)
+			text := out.String()
+			if code != tc.wantCode || strings.Contains(strings.ToLower(text), "ready:") || strings.Contains(text, "can choose Resume") {
+				t.Fatalf("code=%d out=%s", code, text)
+			}
+			if confirm := strings.Contains(text, "confirm on GitHub that acme/canary#5 has a Multi-Agent Review Check"); confirm != (tc.wantCode == 0) {
+				t.Fatalf("next step shown=%t out=%s", confirm, text)
+			}
+		})
+	}
+}

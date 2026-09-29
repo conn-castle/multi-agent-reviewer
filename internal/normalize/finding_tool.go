@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 )
 
 // FindingSelection is one accepted tool entry. Offsets address the immutable
@@ -413,6 +417,9 @@ func validateComment(comment string) error {
 	if err := validateMarkdown(comment, "comment"); err != nil {
 		return rejected("comment", "%s", reviewer.FailureMessage(err))
 	}
+	if escapedParagraphBreak(comment) {
+		return rejected("comment", `comment prose contains an escaped paragraph break (backslash-n written twice, such as \n\n), which GitHub shows as text: separate paragraphs with real newline characters. In the JSON string, write the escape \n, which decodes to a newline; never put \n in a shell string that a JSON encoder then escapes. Escapes inside Markdown code are kept as written`)
+	}
 	if strings.Contains(comment, MarkerSentinel) {
 		return rejected("comment", "comment contains the reserved MAR publication marker %q", MarkerSentinel)
 	}
@@ -420,6 +427,48 @@ func validateComment(comment string) error {
 		return rejected("credential", "comment appears to contain a credential; remove it")
 	}
 	return nil
+}
+
+// escapedBlockBreak is two escaped line breaks in a row, as a shell-built
+// string leaves "\n\n" or "\r\n\r\n" once a JSON encoder escapes it. A
+// single backslash-n, as in a Windows path, is ordinary text.
+var escapedBlockBreak = regexp.MustCompile(`\\n(?:\\r)?\\n`)
+
+// escapedParagraphBreak reports whether any prose block of the CommonMark
+// comment contains an escaped paragraph break. Code spans, code blocks and
+// raw HTML are skipped as parsed; only prose text is examined, and the
+// comment is never rewritten.
+func escapedParagraphBreak(comment string) bool {
+	source := []byte(comment)
+	var prose bytes.Buffer
+	found := false
+	_ = ast.Walk(goldmark.DefaultParser().Parse(text.NewReader(source)), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		switch node := n.(type) {
+		case *ast.CodeSpan, *ast.RawHTML:
+			// Skipped inline code still separates the prose around it, so
+			// escapes on either side are never joined into one break.
+			prose.WriteByte(0)
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeBlock, *ast.FencedCodeBlock, *ast.HTMLBlock:
+			return ast.WalkSkipChildren, nil
+		case *ast.Text:
+			if entering {
+				prose.Write(node.Segment.Value(source))
+				if node.SoftLineBreak() || node.HardLineBreak() {
+					prose.WriteByte('\n')
+				}
+			}
+		}
+		if n.Type() == ast.TypeBlock && !entering {
+			if escapedBlockBreak.Match(prose.Bytes()) {
+				found = true
+				return ast.WalkStop, nil
+			}
+			prose.Reset()
+		}
+		return ast.WalkContinue, nil
+	})
+	return found
 }
 
 func validateLocation(body string, e FindingSelection) error {

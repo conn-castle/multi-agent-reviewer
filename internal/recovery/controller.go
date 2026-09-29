@@ -123,6 +123,13 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		return "", err
 	}
 	if root.RunID == "" {
+		// A capped head's skipped Check never gets a root: nothing ran.
+		if capped, err := c.limitReached(ctx, a.RunID); err != nil || capped {
+			if capped {
+				slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "review_limit_reached")
+			}
+			return "", err
+		}
 		// The completed Check can exist before Offer registers a root. Do not
 		// record this delivery: success would drop the click, and a receipt
 		// would stop the asynchronous retry from spending it once the root
@@ -134,9 +141,14 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	if !strings.Contains(root.OriginalExecution, ":execution:") {
 		return "", failure.New("original workflow identity is invalid")
 	}
-	if c.Machine == "" {
-		c.Machine = strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
+	// A recovery runs on its original execution's workflow, so it never moves
+	// a review between the live and resume-canary workflows; IAM limits the
+	// workflows it can start. A configured Machine must match.
+	machine := strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
+	if c.Machine != "" && machine != c.Machine {
+		return "", failure.New("original execution is not on the configured recovery workflow")
 	}
+	c.Machine = machine
 	req, raw, err := c.input(ctx, root)
 	if err != nil {
 		return "", err
@@ -311,6 +323,33 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	}
 	return next.Execution, c.start(ctx, next, raw)
 }
+
+// limitReached reports whether admission recorded this run as a capped head.
+// An absent policy result is not a cap.
+func (c Controller) limitReached(ctx context.Context, run string) (bool, error) {
+	key, err := artifacts.RunKey(run, "preparation.json")
+	if err != nil {
+		return false, err
+	}
+	if found, probed, err := artifacts.ProbeExists(ctx, c.Store, c.Bucket, key); err != nil || probed && !found {
+		return false, err
+	}
+	var body bytes.Buffer
+	if _, _, err := c.Store.GetExact(ctx, c.Bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
+		if absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err); absent || absentErr != nil {
+			return false, absentErr
+		}
+		return false, err
+	}
+	var policy struct {
+		Limit bool `json:"review_limit_reached"`
+	}
+	if json.Unmarshal(body.Bytes(), &policy) != nil {
+		return false, failure.New("preparation result is invalid")
+	}
+	return policy.Limit, nil
+}
+
 func attemptID(run string, generation int64, label string) string {
 	h := sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%s", run, generation, label)))
 	return hex.EncodeToString(h[:8])

@@ -43,6 +43,11 @@ export interface ReviewerStackProps extends cdk.StackProps {
   artifactBucketName: string;
   imageRepositoryName: string;
   imageDigests: Record<ImageTarget, string>;
+  // Recovery qualification, opt-in for development: when set (owner/name), a
+  // resume-canary workflow serves only that repository. It is absent unless a
+  // synthesis sets the resumeCanaryRepository context; release packaging sets
+  // none.
+  resumeCanaryRepository?: string;
 }
 
 export const IMAGE_TARGETS = [
@@ -783,22 +788,6 @@ export class ReviewerStack extends cdk.Stack {
       imageRepository: props.imageRepositoryName,
       imageRepositoryURI: repository.repositoryUri,
     });
-    new events.Rule(this, "ReviewStatusTerminal", {
-      eventPattern: {
-        source: ["aws.states"],
-        detailType: ["Step Functions Execution Status Change"],
-        detail: {
-          stateMachineArn: [reviewMachine.stateMachineArn],
-          status: ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"],
-        },
-      },
-      targets: [
-        new targets.LambdaFunction(reporting, {
-          retryAttempts: 3,
-          maxEventAge: cdk.Duration.hours(1),
-        }),
-      ],
-    });
     const fixtureMachine = stateMachine(this, "FixtureMachine", {
       vpc,
       cluster,
@@ -819,6 +808,63 @@ export class ReviewerStack extends cdk.Stack {
       imageRepository: props.imageRepositoryName,
       imageRepositoryURI: repository.repositoryUri,
     });
+    // Recovery qualification: live admission, preparation, Checks, recovery
+    // and publication with fixture reviewers. Only an operator can start it,
+    // only for the one configured repository; its injected Codex usage limit
+    // applies to the original attempt, so recovery succeeds without provider
+    // or model calls.
+    const canaryRepository = props.resumeCanaryRepository;
+    if (
+      canaryRepository !== undefined &&
+      !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(canaryRepository)
+    ) {
+      throw new Error("resumeCanaryRepository must be owner/name");
+    }
+    const canaryMachine =
+      canaryRepository === undefined
+        ? undefined
+        : stateMachine(this, "ResumeCanaryMachine", {
+            vpc,
+            cluster,
+            prepare: prepareTask,
+            prepareSg,
+            reviewTasks: fixtureReviewTasks,
+            modelSg,
+            extract: fixtureExtractTask,
+            normalize: fixtureNormalizeTask,
+            finalize: finalizeTask,
+            finalizerSg,
+            fixture: false,
+            canaryRepository,
+            bucket,
+            reporting,
+            extractionStatus: reporting,
+            reconciliation,
+            admission,
+            imageRepository: props.imageRepositoryName,
+            imageRepositoryURI: repository.repositoryUri,
+          });
+    const reportedMachines = canaryMachine
+      ? [reviewMachine, canaryMachine]
+      : [reviewMachine];
+    new events.Rule(this, "ReviewStatusTerminal", {
+      eventPattern: {
+        source: ["aws.states"],
+        detailType: ["Step Functions Execution Status Change"],
+        detail: {
+          stateMachineArn: reportedMachines.map(
+            (machine) => machine.stateMachineArn,
+          ),
+          status: ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"],
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(reporting, {
+          retryAttempts: 3,
+          maxEventAge: cdk.Duration.hours(1),
+        }),
+      ],
+    });
     // Separate policy avoids a CloudFormation dependency cycle between the
     // function and the workflows that invoke it. Fixture executions report
     // extraction status and the join verdict, without GitHub updates.
@@ -827,7 +873,7 @@ export class ReviewerStack extends cdk.Stack {
       statements: [
         new iam.PolicyStatement({
           actions: ["states:DescribeExecution", "states:GetExecutionHistory"],
-          resources: [reviewMachine, fixtureMachine].map((machine) =>
+          resources: [...reportedMachines, fixtureMachine].map((machine) =>
             this.formatArn({
               service: "states",
               resource: "execution",
@@ -1172,7 +1218,7 @@ export class ReviewerStack extends cdk.Stack {
       statements: [
         new iam.PolicyStatement({
           actions: ["states:StartExecution"],
-          resources: [reviewMachine.stateMachineArn],
+          resources: reportedMachines.map((machine) => machine.stateMachineArn),
         }),
       ],
     });
@@ -1399,6 +1445,12 @@ export class ReviewerStack extends cdk.Stack {
       githubInstallationId: githubIdString(props.githubInstallationId),
       stateMachineArn: reviewMachine.stateMachineArn,
       fixtureStateMachineArn: fixtureMachine.stateMachineArn,
+      ...(canaryMachine
+        ? {
+            resumeCanaryStateMachineArn: canaryMachine.stateMachineArn,
+            resumeCanaryRepository: canaryRepository,
+          }
+        : {}),
       clusterName: cluster.clusterName,
       bucket: props.artifactBucketName,
       claudeSetupTokenParameter: "/multi-agent-reviewer/claude/setup-token",
@@ -1789,7 +1841,16 @@ interface MachineOpts {
   finalize: StageTask;
   finalizerSg: ec2.ISecurityGroup;
   fixture: boolean;
+  // Resume canary: live topology with fixture stage outcomes, limited to
+  // this repository.
+  canaryRepository?: string;
   fixtureLaunchFailedTask?: StageTask;
+}
+
+// Fixture stage outcomes run in the fixture workflow and the resume canary,
+// never in the live review workflow.
+function injectsOutcomes(opts: MachineOpts): boolean {
+  return opts.fixture || opts.canaryRepository !== undefined;
 }
 
 function stateMachine(
@@ -1870,7 +1931,10 @@ function reviewDefinition(
     maxConcurrency: WORKFLOW_RUNTIME.provider_concurrency,
     queryLanguage: sfn.QueryLanguage.JSONATA,
     items: sfn.ProvideItems.jsonata("{% $states.input.providers %}"),
-    jsonataItemSelector: itemSelector(opts.fixture),
+    jsonataItemSelector: itemSelector(
+      injectsOutcomes(opts),
+      opts.canaryRepository !== undefined,
+    ),
     outputs:
       '{% $merge([$states.input, {"provider_results": $states.result}]) %}',
   });
@@ -1888,7 +1952,7 @@ function reviewDefinition(
     opts.modelSg,
     45 * 60,
     false,
-    aggregateRequest(opts.fixture),
+    aggregateRequest(injectsOutcomes(opts), opts.fixture),
   );
   const finalize = ecsTask(
     scope,
@@ -1899,7 +1963,7 @@ function reviewDefinition(
     opts.finalizerSg,
     5 * 60,
     true,
-    aggregateRequest(opts.fixture),
+    aggregateRequest(injectsOutcomes(opts), opts.fixture),
   );
   const failed = new sfn.Fail(scope, `${id}Failed`, {
     error: "finalizer_failed",
@@ -2070,13 +2134,36 @@ function reviewDefinition(
     ),
     reportThen(scope, `${id}ReportRecovery`, opts.reporting, map),
   );
-  return mode.otherwise(admit);
+  mode.otherwise(admit);
+  if (opts.canaryRepository === undefined) return mode;
+  // Operator starts and their recoveries serve only the configured
+  // repository; anything else fails before any stage runs.
+  const target = new sfn.Choice(scope, `${id}CanaryTarget`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+  });
+  target.when(
+    sfn.Condition.jsonata(
+      `{% $type($states.input.repository) = 'string' and $lowercase($states.input.repository) = '${opts.canaryRepository.toLowerCase()}' and $not($exists($states.input.automatic) and $states.input.automatic = true) %}`,
+    ),
+    mode,
+  );
+  return target.otherwise(
+    new sfn.Fail(scope, `${id}CanaryTargetRejected`, {
+      error: "resume_canary_target_rejected",
+    }),
+  );
 }
 
-function itemSelector(fixture: boolean): string {
-  const productOutcome = fixture
-    ? '$exists($states.context.Map.Item.Value.product_outcome) ? $states.context.Map.Item.Value.product_outcome : "success"'
-    : '""';
+function itemSelector(fixture: boolean, canary = false): string {
+  // A resume canary injects failures into its original attempt only; every
+  // recovery generation then succeeds.
+  const injected =
+    '$exists($states.context.Map.Item.Value.product_outcome) ? $states.context.Map.Item.Value.product_outcome : "success"';
+  const productOutcome = !fixture
+    ? '""'
+    : canary
+      ? `($exists($states.input.recovery.generation) and $states.input.recovery.generation > 0) ? "success" : (${injected})`
+      : injected;
   return `{% {
     "run_id": $states.input.run_id,
     "bucket": $states.input.bucket,
@@ -2153,7 +2240,7 @@ function branch(
       opts.modelSg,
       45 * 60,
       false,
-      extractRequest(opts.fixture),
+      extractRequest(injectsOutcomes(opts)),
     );
     if (!firstExtract) firstExtract = extract;
     if (previousRetryInput) previousRetryInput.next(extract);
@@ -2207,6 +2294,16 @@ function branch(
   const extraction = new sfn.Choice(scope, `${id}ExtractionChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
+  // The provider report verified a committed native failure for this branch:
+  // report its skipped extraction without launching a task. Any other recorded
+  // outcome, including an unverified one, extracts and the task's own guard
+  // still skips a failure.
+  extraction.when(
+    sfn.Condition.jsonata(
+      "{% $states.input.reconciliation.status = 'recorded' and $states.input.native_outcome = 'failed' %}",
+    ),
+    report,
+  );
   extraction.when(
     sfn.Condition.jsonata(
       "{% $states.input.reconciliation.status = 'recorded' %}",
@@ -2219,6 +2316,11 @@ function branch(
     `${id}ReportProvider`,
     opts.reporting,
     extraction,
+    false,
+    false,
+    undefined,
+    false,
+    true,
   );
   const reviewChoice = new sfn.Choice(scope, `${id}ReviewChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
@@ -2438,7 +2540,7 @@ function providerLaunchFlow(
       opts.modelSg,
       45 * 60,
       false,
-      reviewRequest(opts.fixture),
+      reviewRequest(injectsOutcomes(opts)),
       false,
     );
     const reconcile = reconcileLaunch(
@@ -2567,8 +2669,15 @@ function reportThen(
   retainResult = false,
   joinDecision?: "passed" | "blocked",
   fixtureJoin = false,
+  branchOutcome = false,
 ): sfn.IChainable {
   if (!fn) return next;
+  // Only the reporter's verified outcome for this exact branch is kept.
+  const output = branchOutcome
+    ? '{% $merge([$states.input, {"native_outcome": ($n := $states.result.Payload.native; $n.reviewer_id = $states.input.reviewer_id and $n.provider = $states.input.provider and $n.provider_attempt_id = $states.input.provider_attempt_id and $n.outcome in ["success", "failed"] ? $n.outcome : "unverified")}]) %}'
+    : retainResult
+      ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
+      : "{% $states.input %}";
   const report = new sfn.CustomState(scope, id, {
     stateJson: {
       Type: "Task",
@@ -2582,6 +2691,12 @@ function reportThen(
           workflow_failure:
             "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
           ...(fixtureJoin ? { fixture_join: true } : {}),
+          ...(branchOutcome
+            ? {
+                provider_branch:
+                  '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id} %}',
+              }
+            : {}),
           ...(joinDecision
             ? {
                 join: {
@@ -2592,9 +2707,7 @@ function reportThen(
             : {}),
         },
       },
-      Output: retainResult
-        ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
-        : "{% $states.input %}",
+      Output: output,
       TimeoutSeconds: 100,
       Retry: [
         {
@@ -2743,7 +2856,7 @@ function extractRequest(fixture: boolean): string {
   }) %}`;
 }
 
-function aggregateRequest(fixture: boolean): string {
+function aggregateRequest(fixture: boolean, skipGitHub = fixture): string {
   return `{% $string({
     "run_id": $states.input.run_id,
     "repository": $states.input.repository,
@@ -2754,6 +2867,6 @@ function aggregateRequest(fixture: boolean): string {
     "stored_input": $exists($states.input.stored_input) ? $states.input.stored_input : null,
  "stored_input_path": $exists($states.input.stored_input_path) ? $states.input.stored_input_path : "",
     "fixture": ${fixture},
-    "skip_github": ${fixture}
+    "skip_github": ${skipGitHub}
   }) %}`;
 }

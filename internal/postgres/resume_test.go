@@ -135,6 +135,39 @@ func TestOpenWithResumeDeadlineKeepsAttemptCause(t *testing.T) {
 	}
 }
 
+// Model the interval after a deadline but before its cancellation is delivered.
+type delayedDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c delayedDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+type deadlineLogWriter struct {
+	bytes.Buffer
+	deadline time.Time
+}
+
+func (w *deadlineLogWriter) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	time.Sleep(time.Until(w.deadline))
+	return n, err
+}
+
+func TestOpenWithResumeDeadlineBeforeCancellationPreservesBothCauses(t *testing.T) {
+	ctx := delayedDeadlineContext{Context: context.Background(), deadline: time.Now().Add(100 * time.Millisecond)}
+	logs := &deadlineLogWriter{deadline: ctx.deadline}
+	_, err := OpenWithResume(ctx, fmt.Sprintf("postgres://mar:mar@%s/db?sslmode=disable", closedPort(t)), slog.New(slog.NewJSONHandler(logs, nil)))
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("deadline and last connection cause must both survive: %v", err)
+	}
+	records := connectRecords(t, &logs.Buffer)
+	if len(records) != 1 || records[0].Reason != "connection_refused" {
+		t.Fatalf("attempt records=%+v", records)
+	}
+	assertAuthored(t, err, "database connection failed (connection_refused) after 1 attempt")
+}
+
 func TestConfigurationFailuresAreAuthored(t *testing.T) {
 	for _, tc := range []struct {
 		name string

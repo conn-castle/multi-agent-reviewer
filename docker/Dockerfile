@@ -58,11 +58,11 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.101.0_linux_amd64
 
 FROM runtime-base AS codex
-ENV MAR_NATIVE_VERSION=codex-0.157.1
+ENV MAR_NATIVE_VERSION=codex-0.158.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:7f12677740f439fe4884c7031d9d703e571cecf5ea9fa3a05abd1bbccc2162a8 \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.157.1-linux-x64.tgz \
+ADD --checksum=sha256:3fe84106aaf2fbfc13299068510d34b3d0157eeb9af4b37be8cf5416f485a6bb \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.158.0-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -77,12 +77,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.283
+ENV MAR_NATIVE_VERSION=claude-2.1.284
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:1859583ce32920595c61ef868bee52e1b1594f7486db209935e01f1e5e804ae2 \
+ADD --checksum=sha256:5cd90aabd83f8a15136c35aa37bb1d92b348993573316643dc3fe4e04afbf88f \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.283/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.284/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 

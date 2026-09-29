@@ -36,6 +36,11 @@ type StartOptions struct {
 	Bucket            string
 	Fixture           bool
 	UsageLimitFixture bool
+	// ResumeCanary starts the deployment's resume-canary workflow on its one
+	// configured repository: live preparation, Checks, recovery and
+	// publication, with fixture reviewers whose Codex review and extractions
+	// hit an injected usage limit on the original attempt only.
+	ResumeCanary bool
 	// ExpectUnreconciledFailure injects an uncommitted Grok branch. The
 	// reconciler cannot prove its outcome, so the fixture execution must fail
 	// with provider_reconciliation_failed before normalization.
@@ -52,7 +57,8 @@ type Started struct {
 	Bucket                 string
 	NormalizationAttemptID string
 	Providers              []cloudstage.ProviderWork
-	Fixture                bool
+	// Fixture reports injected provider outcomes, including a resume canary's.
+	Fixture bool
 }
 
 type ExecutionInput struct {
@@ -93,6 +99,9 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 	machine := outputs.StateMachineArn
 	if opts.Fixture {
 		machine = outputs.FixtureStateMachineArn
+	}
+	if opts.ResumeCanary {
+		machine = outputs.ResumeCanaryStateMachineArn
 	}
 	input, err := NewExecutionInput(opts)
 	if err != nil {
@@ -145,7 +154,7 @@ func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outp
 		Bucket:                 input.Bucket,
 		NormalizationAttemptID: input.NormalizationAttemptID,
 		Providers:              input.Providers,
-		Fixture:                opts.Fixture,
+		Fixture:                opts.Fixture || opts.ResumeCanary,
 	}, nil
 }
 
@@ -196,6 +205,11 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 			}
 		}
 	}
+	// Codex's injected failure makes the run recoverable; a successful
+	// sibling is what recovery must reuse, so both are required.
+	if opts.ResumeCanary && (opts.Fixture || opts.UsageLimitFixture || opts.ExpectUnreconciledFailure || opts.LaunchFailedProvider != "" || opts.Automatic || opts.Settings == nil || !slices.Contains(providers, reviewer.Codex) || len(providers) < 2) {
+		return ExecutionInput{}, failure.New("resume canary requires a manual start with repository settings that enable Codex and at least one other reviewer")
+	}
 	if opts.UsageLimitFixture && (!opts.Fixture || opts.ExpectUnreconciledFailure || opts.LaunchFailedProvider != "" || !slices.Contains(providers, reviewer.Codex)) {
 		return ExecutionInput{}, failure.New("usage-limit proof requires an otherwise unmodified fixture with Codex selected")
 	}
@@ -240,9 +254,9 @@ func NewExecutionInput(opts StartOptions) (ExecutionInput, error) {
 			Provider:          provider,
 			ProviderAttemptID: providerAttempt,
 		}
-		if opts.Fixture {
+		if opts.Fixture || opts.ResumeCanary {
 			item.ProductOutcome = fixtureOutcome(provider, opts.ExpectUnreconciledFailure, opts.LaunchFailedProvider)
-			if opts.UsageLimitFixture {
+			if opts.UsageLimitFixture || opts.ResumeCanary {
 				item.ProductOutcome = "extraction_usage_limit"
 				if provider == reviewer.Codex {
 					item.ProductOutcome = "usage_limit"
@@ -353,6 +367,15 @@ func validateStart(opts StartOptions, outputs Outputs) error {
 	if opts.Fixture {
 		if outputs.FixtureStateMachineArn == "" {
 			return failure.New("fixture state machine is not configured")
+		}
+		return nil
+	}
+	if opts.ResumeCanary {
+		if outputs.ResumeCanaryStateMachineArn == "" {
+			return failure.New("this deployment has no resume canary; synthesize it with the resumeCanaryRepository context")
+		}
+		if !strings.EqualFold(opts.Repository, outputs.ResumeCanaryRepository) {
+			return failure.New("resume canary serves only " + outputs.ResumeCanaryRepository)
 		}
 		return nil
 	}

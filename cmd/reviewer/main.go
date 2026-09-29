@@ -83,7 +83,7 @@ func usage(w io.Writer) {
   reviewer normalize --input --schema --output --model --reasoning --operation
   reviewer findings add|list|remove|finish
   reviewer cloud-stage prepare|review|extract|normalize|finalize|auth|fixture-prepare
-  reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>]
+  reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>] [--resume-canary]
   reviewer hosted-auth --provider <provider>
   reviewer hosted-fixture [--providers <provider,...>] [--expect-unreconciled-failure] [--launch-failed-provider <provider>] [--usage-limit]
 `)
@@ -638,6 +638,7 @@ func runHostedStart(args []string) int {
 	pr := fs.Int("pr", 0, "pull request number")
 	bucket := fs.String("bucket", "", "artifact bucket (defaults to the deployed bucket)")
 	providers := fs.String("providers", "", "comma-separated providers to run (default: reviewers enabled for this repository)")
+	resumeCanary := fs.Bool("resume-canary", false, "start the deployment's resume canary on its configured repository: fixture reviewers (Codex and at least one other) with an injected Codex usage limit, no provider or model calls")
 	if err := parseFlags(fs, args); err != nil {
 		return commandInvalid(command, err)
 	}
@@ -669,6 +670,11 @@ func runHostedStart(args []string) int {
 	if err != nil {
 		return hostedFailed(ctx, command, "settings_unavailable", err)
 	}
+	if *resumeCanary {
+		return startResumeCanary(ctx, clients, outputs, hosted.StartOptions{
+			Settings: settings, Repository: *repo, PullNumber: *pr, Providers: selected, Bucket: *bucket, ResumeCanary: true, Stdout: os.Stdout,
+		})
+	}
 	return startHostedReview(ctx, clients, outputs, hosted.StartOptions{
 		Settings:   settings,
 		Repository: *repo,
@@ -696,6 +702,34 @@ func startHostedReview(ctx context.Context, clients hosted.Clients, outputs host
 	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
 	slog.InfoContext(ctx, "hosted_review_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
 	return reviewVerdict(ctx, clients.SFN, clients.Store, started, os.Stdout)
+}
+
+// startResumeCanary starts the eligible usage-limit failure that recovery
+// qualification resumes from GitHub.
+func startResumeCanary(ctx context.Context, clients hosted.Clients, outputs hosted.Outputs, opts hosted.StartOptions) int {
+	const command = "hosted-start"
+	started, err := hosted.Start(ctx, opts, clients, outputs)
+	if err != nil {
+		return hostedFailed(logctx.With(ctx, "run_id", started.RunID), command, "start_failed", err)
+	}
+	ctx = logctx.With(ctx, "execution_arn", started.ARN, "run_id", started.RunID)
+	slog.InfoContext(ctx, "hosted_resume_canary_started", "normalization_attempt_id", started.NormalizationAttemptID, "providers", len(started.Providers))
+	verify := func(ctx context.Context, result hosted.WaitResult) error {
+		return hosted.VerifyFixture(ctx, clients.Store, started, result, opts)
+	}
+	return resumeCanaryVerdict(ctx, clients.SFN, verify, started, opts.Repository, opts.PullNumber, os.Stdout)
+}
+
+// resumeCanaryVerdict passes when the injected outcomes are committed. That
+// proves only the retained artifacts: Check reporting failures are isolated
+// from the workflow, so the Check and its Resume action are confirmed on
+// GitHub before anyone chooses it.
+func resumeCanaryVerdict(ctx context.Context, api hosted.SFNAPI, verify func(context.Context, hosted.WaitResult) error, started hosted.Started, repository string, pull int, out io.Writer) int {
+	status := fixtureVerdict(ctx, api, verify, started, false, out)
+	if status == 0 {
+		fmt.Fprintf(out, "injected usage-limit artifacts verified for run %s. Next, confirm on GitHub that %s#%d has a Multi-Agent Review Check for this run with \"Review incomplete — action required\" and Resume review. If it is missing, investigate the run's review_report_completed and review_resume_unavailable records; do not treat this run as ready.\n", started.RunID, repository, pull)
+	}
+	return status
 }
 
 // reviewVerdict waits for a started live review and passes only when every

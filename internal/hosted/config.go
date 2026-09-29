@@ -27,18 +27,23 @@ type AuthTask struct {
 	SecurityGroups []string `json:"securityGroups"`
 }
 
+// Outputs are the deployed operational identities. The resume canary
+// exists only in a deployment synthesized with the resumeCanaryRepository
+// context, and serves only that repository.
 type Outputs struct {
-	DeploymentParameter       string              `json:"deploymentParameter"`
-	SettingsTable             string              `json:"settingsTable"`
-	GitHubAppID               int64               `json:"githubAppId"`
-	GitHubInstallationID      int64               `json:"githubInstallationId"`
-	StateMachineArn           string              `json:"stateMachineArn"`
-	FixtureStateMachineArn    string              `json:"fixtureStateMachineArn"`
-	ClusterName               string              `json:"clusterName"`
-	Bucket                    string              `json:"bucket"`
-	ClaudeSetupTokenParameter string              `json:"claudeSetupTokenParameter"`
-	AuthHandoffPrefix         string              `json:"authHandoffPrefix"`
-	Auth                      map[string]AuthTask `json:"auth"`
+	DeploymentParameter         string              `json:"deploymentParameter"`
+	SettingsTable               string              `json:"settingsTable"`
+	GitHubAppID                 int64               `json:"githubAppId"`
+	GitHubInstallationID        int64               `json:"githubInstallationId"`
+	StateMachineArn             string              `json:"stateMachineArn"`
+	FixtureStateMachineArn      string              `json:"fixtureStateMachineArn"`
+	ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
+	ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
+	ClusterName                 string              `json:"clusterName"`
+	Bucket                      string              `json:"bucket"`
+	ClaudeSetupTokenParameter   string              `json:"claudeSetupTokenParameter"`
+	AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
+	Auth                        map[string]AuthTask `json:"auth"`
 }
 
 type Clients struct {
@@ -96,19 +101,21 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		return Outputs{}, failure.New("hosted operational configuration could not be read")
 	}
 	var decoded struct {
-		DeploymentParameter       string              `json:"deploymentParameter"`
-		SettingsTable             string              `json:"settingsTable"`
-		GitHubAppID               json.RawMessage     `json:"githubAppId"`
-		GitHubInstallationID      json.RawMessage     `json:"githubInstallationId"`
-		StateMachineArn           string              `json:"stateMachineArn"`
-		FixtureStateMachineArn    string              `json:"fixtureStateMachineArn"`
-		ClusterName               string              `json:"clusterName"`
-		Bucket                    string              `json:"bucket"`
-		ClaudeSetupTokenParameter string              `json:"claudeSetupTokenParameter"`
-		AuthHandoffPrefix         string              `json:"authHandoffPrefix"`
-		Auth                      map[string]AuthTask `json:"auth"`
+		DeploymentParameter         string              `json:"deploymentParameter"`
+		SettingsTable               string              `json:"settingsTable"`
+		GitHubAppID                 json.RawMessage     `json:"githubAppId"`
+		GitHubInstallationID        json.RawMessage     `json:"githubInstallationId"`
+		StateMachineArn             string              `json:"stateMachineArn"`
+		FixtureStateMachineArn      string              `json:"fixtureStateMachineArn"`
+		ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
+		ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
+		ClusterName                 string              `json:"clusterName"`
+		Bucket                      string              `json:"bucket"`
+		ClaudeSetupTokenParameter   string              `json:"claudeSetupTokenParameter"`
+		AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
+		Auth                        map[string]AuthTask `json:"auth"`
 	}
-	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.StateMachineArn == "" || decoded.FixtureStateMachineArn == "" || decoded.Bucket == "" {
+	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.StateMachineArn == "" || decoded.FixtureStateMachineArn == "" || decoded.Bucket == "" || (decoded.ResumeCanaryStateMachineArn == "") != (decoded.ResumeCanaryRepository == "") {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
 	appID, appErr := parseGitHubID(decoded.GitHubAppID)
@@ -117,17 +124,19 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
 	return Outputs{
-		DeploymentParameter:       decoded.DeploymentParameter,
-		SettingsTable:             decoded.SettingsTable,
-		GitHubAppID:               appID,
-		GitHubInstallationID:      installationID,
-		StateMachineArn:           decoded.StateMachineArn,
-		FixtureStateMachineArn:    decoded.FixtureStateMachineArn,
-		ClusterName:               decoded.ClusterName,
-		Bucket:                    decoded.Bucket,
-		ClaudeSetupTokenParameter: decoded.ClaudeSetupTokenParameter,
-		AuthHandoffPrefix:         decoded.AuthHandoffPrefix,
-		Auth:                      decoded.Auth,
+		DeploymentParameter:         decoded.DeploymentParameter,
+		SettingsTable:               decoded.SettingsTable,
+		GitHubAppID:                 appID,
+		GitHubInstallationID:        installationID,
+		StateMachineArn:             decoded.StateMachineArn,
+		FixtureStateMachineArn:      decoded.FixtureStateMachineArn,
+		ResumeCanaryStateMachineArn: decoded.ResumeCanaryStateMachineArn,
+		ResumeCanaryRepository:      decoded.ResumeCanaryRepository,
+		ClusterName:                 decoded.ClusterName,
+		Bucket:                      decoded.Bucket,
+		ClaudeSetupTokenParameter:   decoded.ClaudeSetupTokenParameter,
+		AuthHandoffPrefix:           decoded.AuthHandoffPrefix,
+		Auth:                        decoded.Auth,
 	}, nil
 }
 

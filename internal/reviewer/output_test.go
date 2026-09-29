@@ -237,7 +237,7 @@ func TestGrokRejectsErrorEmptyReasonAndEmptyStream(t *testing.T) {
 			adapter := testAdapter(t, Grok, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: &captureRunner{stdout: []byte(tc.stdout)}})
 			err := adapter.Review(context.Background(), req)
 			var failed *Error
-			if !errors.As(err, &failed) || failed.Classification != InvalidOutput || failed.Phase != "extract" || !strings.HasPrefix(failed.Message, tc.want) {
+			if !errors.As(err, &failed) || failed.Classification != InvalidOutput || failed.Phase != "native_result" || !strings.HasPrefix(failed.Message, tc.want) {
 				t.Fatalf("err=%v", err)
 			}
 			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {

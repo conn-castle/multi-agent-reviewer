@@ -100,7 +100,7 @@ func TestPreparationUsesCommonCheckpointAndFullPostableDiff(t *testing.T) {
 	if err != nil || frozen.HeadCommit != previous {
 		t.Fatalf("pinned preparation %s %v", frozen.HeadCommit, err)
 	}
-	if frozen.Manifest.ReviewRange.Reason != "no prior successful review" {
+	if frozen.Manifest.ReviewRange.Reason != "no shared review checkpoint for this PR" {
 		t.Fatalf("initial scope must describe prior history, not current reviewer results: %+v", frozen.Manifest.ReviewRange)
 	}
 }
@@ -173,7 +173,7 @@ func TestRangesFallBackForChangedHistory(t *testing.T) {
 		c      reviewprogress.Checkpoint
 		reason string
 	}{
-		{"ancestor", reviewprogress.Checkpoint{Head: base, Base: base}, "changes since successful review"},
+		{"ancestor", reviewprogress.Checkpoint{Head: base, Base: base}, "changes since the shared review checkpoint"},
 		{"same head", reviewprogress.Checkpoint{Head: head, Base: base}, "same head already reviewed"},
 		{"base changed", reviewprogress.Checkpoint{Head: base, Base: head}, "PR base changed"},
 		{"non ancestor", reviewprogress.Checkpoint{Head: divergent, Base: base}, "prior reviewed commit is not an ancestor of this head"},

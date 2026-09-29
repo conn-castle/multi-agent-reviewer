@@ -115,13 +115,27 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		diagnostic := strings.ToLower(string(result.Stderr))
 		terminalDiagnostic := authFailure || strings.Contains(diagnostic, "permission denied") ||
 			strings.Contains(diagnostic, "invalid model") || strings.Contains(diagnostic, "unknown model")
+		// Some CLI versions exit nonzero after a terminal model API failure;
+		// its declared ERROR result still explains that exit. Read it before
+		// classification zeroes the captured streams.
+		var exitResult error
+		if result.ExitCode != 0 && result.Signal == "" {
+			var unused []byte
+			unused, exitResult = extractAntigravityResult(result.Stdout)
+			zero(unused)
+		}
 		err := classifyNativeFailure(provider, "print", result, runErr)
+		var exited, exitFailure *Error
+		if errors.As(exitResult, &exited) && exited.Classification == NativeFailed && errors.As(err, &exitFailure) && exitFailure.Reason == "native_exit_nonzero" {
+			exited.ExitCode = exitFailure.ExitCode
+			err = exited
+		}
 		var body []byte
 		if err == nil {
 			body, err = extractAntigravityResult(result.Stdout)
 		}
 		if err == nil && attempt == 2 && (session == "" || session != conversation) {
-			err = classifiedReason(provider, "extract", InvalidOutput, "continuation did not confirm the original conversation", "continuation_identity_mismatch")
+			err = classifiedReason(provider, "native_result", InvalidOutput, "continuation did not confirm the original conversation", "continuation_identity_mismatch")
 		}
 		if ctx.Err() != nil {
 			err = classifyRunError(provider, "print", ctx.Err())
@@ -181,6 +195,42 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 }
 
 const antigravityStreamInterrupted = "The stream was interrupted. Please continue the task you were working on."
+
+// antigravityAPIError matches the terminal result error the native CLI
+// declares for a failed model API request, for example
+// "API error (attempt 1): UNAVAILABLE (code 503): Deadline expired before
+// operation could complete." Only an allowlisted canonical status, its numeric
+// code and a recognized detail are republished; other native text stays private.
+var antigravityAPIError = regexp.MustCompile(`^API error \(attempt [0-9]{1,3}\): ([A-Z_]{1,32}) \(code ([0-9]{3})\): (.{0,512})$`)
+
+var antigravityAPIStatus = map[string]string{
+	"UNAVAILABLE":        "upstream model service unavailable",
+	"DEADLINE_EXCEEDED":  "upstream model request deadline exceeded",
+	"RESOURCE_EXHAUSTED": "upstream model capacity or rate limit exhausted",
+	"INTERNAL":           "upstream model service internal error",
+}
+
+var antigravityAPIDetail = map[string]string{
+	"Deadline expired before operation could complete.": "request deadline expired",
+}
+
+// antigravityResultError describes a declared ERROR result. The
+// classification stays native_failed: a clearer description never changes
+// recovery eligibility.
+func antigravityResultError(nativeError string) error {
+	if nativeError == antigravityStreamInterrupted {
+		return classifiedReason(Antigravity, "native_result", NativeFailed, antigravityStreamInterrupted, "native_stream_interrupted")
+	}
+	match := antigravityAPIError.FindStringSubmatch(nativeError)
+	if match == nil || antigravityAPIStatus[match[1]] == "" {
+		return classifiedReason(Antigravity, "native_result", NativeFailed, "native result reported ERROR; consult retained execution evidence", "native_error_result")
+	}
+	message := fmt.Sprintf("%s (%s, code %s)", antigravityAPIStatus[match[1]], match[1], match[2])
+	if detail := antigravityAPIDetail[match[3]]; detail != "" {
+		message += "; " + detail
+	}
+	return classifiedReason(Antigravity, "native_result", NativeFailed, message, "native_api_error")
+}
 
 func waitAntigravityContinuation(ctx context.Context, req ReviewRequest) error {
 	// Reserve the same two-second termination margin used by --print-timeout,
@@ -343,7 +393,7 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		}
 		payload, ok := antigravityObject(line)
 		if !ok {
-			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "stream line is not a JSON object", "stream_event_invalid")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "stream line is not a JSON object", "stream_event_invalid")
 		}
 		kind := jsonRawString(payload["event"])
 		if kind == "" {
@@ -351,38 +401,35 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		}
 		if kind != "result" {
 			if kind == "error" {
-				return nil, classifiedReason(Antigravity, "extract", NativeFailed, "native stream reported an error event", "native_stream_error_event")
+				return nil, classifiedReason(Antigravity, "native_result", NativeFailed, "native stream reported an error event", "native_stream_error_event")
 			}
 			continue
 		}
 		results++
 		result, ok := antigravityObject(payload["result"])
 		if !ok {
-			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "result event is invalid", "result_event_invalid")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "result event is invalid", "result_event_invalid")
 		}
 		if jsonRawString(result["status"]) != "SUCCESS" {
 			if jsonRawString(result["status"]) == "ERROR" {
-				if jsonRawString(result["error"]) == antigravityStreamInterrupted {
-					return nil, classifiedReason(Antigravity, "extract", NativeFailed, antigravityStreamInterrupted, "native_stream_interrupted")
-				}
-				return nil, classifiedReason(Antigravity, "extract", NativeFailed, "native result reported ERROR; consult retained execution evidence", "native_error_result")
+				return nil, antigravityResultError(jsonRawString(result["error"]))
 			}
-			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "result status is not SUCCESS", "result_status_invalid")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "result status is not SUCCESS", "result_status_invalid")
 		}
 		text := jsonRawString(result["response"])
 		if strings.TrimSpace(text) == "" {
-			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "successful result response is empty", "result_response_empty")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "successful result response is empty", "result_response_empty")
 		}
 		body = []byte(text)
 	}
 	if results == 0 {
 		if len(bytes.TrimSpace(stdout)) == 0 {
-			return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "native output is empty; consult execution evidence", "stream_empty")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "native output is empty; consult execution evidence", "stream_empty")
 		}
-		return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "missing result event", "result_missing")
+		return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "missing result event", "result_missing")
 	}
 	if results != 1 {
-		return nil, classifiedReason(Antigravity, "extract", InvalidOutput, "multiple result events", "result_duplicate")
+		return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "multiple result events", "result_duplicate")
 	}
 	return body, nil
 }

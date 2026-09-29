@@ -71,7 +71,8 @@ The CDK stack exposes a `WebhookUrl` backed by a scale-to-zero Lambda so the
 installer can include the exact URL in the App Manifest. Before onboarding it is
 inert: missing authentication/configuration cannot start a review. The installer
 receives and stores the matching SSM webhook secret automatically and subscribes
-only to **Pull request** events. No secret appears in source, command arguments,
+to **Pull request** and **Check run** events; GitHub also delivers Check run events
+to any App with Checks write permission. No secret appears in source, command arguments,
 files, or logs.
 
 Opening, reopening, updating, or marking an open PR ready starts enabled agents,

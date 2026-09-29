@@ -51,6 +51,7 @@ type CheckIdentity struct {
 	Name       string `json:"name"`
 	RunID      string `json:"external_id"`
 	Head       string `json:"head_sha"`
+	DetailsURL string `json:"details_url"`
 	App        struct {
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`

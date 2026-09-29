@@ -70,18 +70,55 @@ type BranchResult struct {
 	UnreconciledError string                     `json:"unreconciled_error,omitempty"`
 }
 
+// BranchIdentity names one Map branch; run and attempt identities are checked
+// against the trusted execution input.
+type BranchIdentity struct {
+	ReviewerID        string `json:"reviewer_id"`
+	Provider          string `json:"provider"`
+	ProviderAttemptID string `json:"provider_attempt_id"`
+}
+
+// NativeOutcome is a branch's verified native review outcome: success or
+// failed. Only a committed failure lets the workflow skip extraction.
+type NativeOutcome struct {
+	BranchIdentity
+	Outcome string `json:"outcome"`
+}
+
+func branchOf(req cloudstage.PrepareRequest, id BranchIdentity) (cloudstage.ProviderWork, bool) {
+	for _, p := range req.Providers {
+		if p.ReviewerKey() == id.ReviewerID && p.Provider == id.Provider && p.ProviderAttemptID == id.ProviderAttemptID {
+			return p, true
+		}
+	}
+	return cloudstage.ProviderWork{}, false
+}
+
+// nativeOutcome applies the extraction stage's rule to one branch. An attempt
+// that cannot be verified yields no outcome: the workflow then runs the
+// extraction task, whose own guard classifies it.
+func (r Reporter) nativeOutcome(ctx context.Context, req cloudstage.PrepareRequest, branch cloudstage.ProviderWork) *NativeOutcome {
+	if r.Evidence == nil {
+		return nil
+	}
+	loaded, err := stage.LoadProviderAttempts(ctx, r.Evidence, req.Bucket, req.RunID, []stage.ProviderAttemptIdentity{{ReviewerID: branch.ReviewerID, Provider: branch.Provider, AttemptID: branch.ProviderAttemptID}})
+	if err != nil {
+		slog.WarnContext(ctx, "review_native_outcome_unverified", "run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider,
+			"provider_attempt_id", branch.ProviderAttemptID, "detail", reviewer.FailureMessage(err))
+		return nil
+	}
+	outcome := "success"
+	if stage.AllProvidersFailed(loaded) {
+		outcome = "failed"
+	}
+	return &NativeOutcome{BranchIdentity: BranchIdentity{ReviewerID: branch.ReviewerKey(), Provider: branch.Provider, ProviderAttemptID: branch.ProviderAttemptID}, Outcome: outcome}
+}
+
 // reportBranch derives the typed result from artifacts. The payload identity
 // must name a branch of this execution; run and attempt identities come from
 // the trusted execution input.
 func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.PrepareRequest, report ExtractionReport, result *Result) error {
-	var branch cloudstage.ProviderWork
-	found := false
-	for _, p := range req.Providers {
-		if p.ReviewerKey() == report.ReviewerID && p.Provider == report.Provider && p.ProviderAttemptID == report.ProviderAttemptID {
-			branch, found = p, true
-			break
-		}
-	}
+	branch, found := branchOf(req, BranchIdentity{ReviewerID: report.ReviewerID, Provider: report.Provider, ProviderAttemptID: report.ProviderAttemptID})
 	if !found {
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "extraction report does not name a branch of this execution"}
 	}

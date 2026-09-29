@@ -2,36 +2,110 @@ package reviewstatus
 
 import (
 	"context"
+	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 )
 
-func TestLimitIsSilentOnResolvedHeadWithoutProviders(t *testing.T) {
+// A capped nonempty head gets one visible skipped Check: it names the cap and
+// the shared checkpoint admission saw, starts no work, offers no recovery, and
+// is reused by repeated reports and by another trigger for the same head.
+func TestLimitReportsOneSkippedCheckOnResolvedHead(t *testing.T) {
 	h := newHarness(t)
-	h.put("preparation.json", map[string]bool{"duplicate_head": false, "review_limit_reached": true})
-	head := strings.Repeat("c", 40)
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	head, checkpoint := strings.Repeat("c", 40), strings.Repeat("d", 40)
+	h.objects["preparation.json"] = []byte(`{"duplicate_head":false,"review_limit_reached":true,"checkpoint":{"ordinal":3,"head":"` + checkpoint + `","base":"` + strings.Repeat("e", 40) + `"}}`)
 	h.put("head.json", map[string]string{"head_commit": head})
-	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
-	if err != nil {
-		t.Fatal(err)
+	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
+		t.Fatal("capped head requested recovery eligibility")
+		return false, nil
 	}
-	if result.Conclusion != "" || result.Status != "skipped" || len(h.checks) != 0 || h.eyes != 0 {
-		t.Fatalf("result %+v checks %+v eyes %d", result, h.checks, h.eyes)
+	anyRun := regexp.MustCompile(`^runs/[a-z0-9]+/`)
+	h.r.Read = func(_ context.Context, key string) ([]byte, error) {
+		return h.objects[anyRun.ReplaceAllString(key, "")], nil
+	}
+	for _, run := range []string{runID, runID, "otherdelivery001"} {
+		input := h.input
+		input.RunID = run
+		raw, _ := json.Marshal(input)
+		h.execution.description.Input = aws.String(string(raw))
+		result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
+		if err != nil || result.Status != "completed" || result.Conclusion != "skipped" {
+			t.Fatalf("run %s: result=%+v err=%v", run, result, err)
+		}
+	}
+	if len(h.checks) != 1 || h.eyes != 0 {
+		t.Fatalf("checks=%+v eyes=%d", h.checks, h.eyes)
+	}
+	c := h.checks[0]
+	if c.Head != head || c.RunID != runID || c.Status != "completed" || c.Conclusion != "skipped" || len(c.Actions) != 0 || c.Output.Title != "Not reviewed — automatic review limit reached" {
+		t.Fatalf("check=%+v", c)
+	}
+	// Statements are scoped to this trigger's admission-time snapshot, which a
+	// later manual review of the same commit cannot make false.
+	for _, want := range []string{"Not reviewed by this automatic trigger", "no reviewer ran", "Shared review checkpoint at that time: `" + checkpoint + "`", "This trigger reviewed no changes after it", "a reviewer that failed or was added since then does not separately review", "does not certify review coverage"} {
+		if !strings.Contains(c.Output.Summary, want) {
+			t.Fatalf("summary lacks %q: %s", want, c.Output.Summary)
+		}
 	}
 }
 
-func TestLimitWithoutResolvedHeadDoesNotPublishCheck(t *testing.T) {
+// Only this PR's cap Check is reused: a skipped Check for another pull
+// request containing the same commit does not suppress this PR's cap report.
+func TestLimitCheckIsAttributedToItsPullRequest(t *testing.T) {
 	h := newHarness(t)
-	h.execution.description.Status = types.ExecutionStatusSucceeded
-	h.put("preparation.json", map[string]bool{"duplicate_head": false, "review_limit_reached": true})
-	_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
-	if err != nil {
-		t.Fatalf("err=%v", err)
+	head := strings.Repeat("c", 40)
+	h.checks = append(h.checks, Check{Name: CheckName, RunID: "otherprrun000001", Head: head, Status: "completed", Conclusion: "skipped",
+		DetailsURL: "https://github.com/acme/widget/pull/8", Output: Output{Title: "Not reviewed — automatic review limit reached"}})
+	h.objects["preparation.json"] = []byte(`{"duplicate_head":false,"review_limit_reached":true,"checkpoint":null}`)
+	h.put("head.json", map[string]string{"head_commit": head})
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+		t.Fatal(err)
 	}
-	if len(h.checks) != 0 {
-		t.Fatal("limit check published without a head")
+	if len(h.checks) != 2 || h.checks[1].DetailsURL != "https://github.com/acme/widget/pull/7" || h.checks[1].RunID != runID || h.checks[0].RunID != "otherprrun000001" {
+		t.Fatalf("checks=%+v", h.checks)
+	}
+}
+
+func TestLimitWithoutCheckpointSaysNoneExists(t *testing.T) {
+	h := newHarness(t)
+	h.objects["preparation.json"] = []byte(`{"duplicate_head":false,"review_limit_reached":true,"checkpoint":null}`)
+	h.put("head.json", map[string]string{"head_commit": strings.Repeat("c", 40)})
+	check := h.report(t)
+	if check.Conclusion != "skipped" || !strings.Contains(check.Output.Summary, "there was no shared review checkpoint") {
+		t.Fatalf("check=%+v", check)
+	}
+}
+
+// Missing or corrupt cap evidence fails the report instead of guessing a head
+// or claiming a checkpoint.
+func TestLimitRequiresValidEvidence(t *testing.T) {
+	head := `{"head_commit":"` + strings.Repeat("c", 40) + `"}`
+	for name, objects := range map[string]map[string]string{
+		"missing head":        {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true,"checkpoint":null}`},
+		"invalid head":        {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true,"checkpoint":null}`, "head.json": `{"head_commit":"HEAD"}`},
+		"unrecorded snapshot": {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true}`, "head.json": head},
+		"invalid checkpoint":  {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true,"checkpoint":{"head":"main"}}`, "head.json": head},
+		"checkpoint no base":  {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true,"checkpoint":{"ordinal":2,"head":"` + strings.Repeat("d", 40) + `"}}`, "head.json": head},
+		"checkpoint ordinal":  {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true,"checkpoint":{"ordinal":0,"head":"` + strings.Repeat("d", 40) + `","base":"` + strings.Repeat("e", 40) + `"}}`, "head.json": head},
+		"checkpoint extra":    {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true,"checkpoint":{"ordinal":2,"head":"` + strings.Repeat("d", 40) + `","base":"` + strings.Repeat("e", 40) + `","reviewers":["codex"]}}`, "head.json": head},
+		"checkpoint scalar":   {"preparation.json": `{"duplicate_head":false,"review_limit_reached":true,"checkpoint":"` + strings.Repeat("d", 40) + `"}`, "head.json": head},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.execution.description.Status = types.ExecutionStatusSucceeded
+			for key, value := range objects {
+				h.objects[key] = []byte(value)
+			}
+			if _, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN}); err == nil || len(h.checks) != 0 {
+				t.Fatalf("err=%v checks=%+v", err, h.checks)
+			}
+		})
 	}
 }
 

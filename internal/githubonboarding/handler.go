@@ -450,7 +450,8 @@ func validateResult(req Request, result Result) error {
 	return nil
 }
 
-// Pull-request-only remains valid for Apps that have not subscribed to Check run.
+// Pull-request-only remains valid: GitHub subscribes Apps with Checks write
+// permission to Check run events whether or not the event list names them.
 func acceptedEvents(events []string) bool {
 	seen := map[string]bool{}
 	for _, event := range events {

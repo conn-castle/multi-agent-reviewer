@@ -7,6 +7,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
+// SharedCheckpointNote explains incremental coverage wherever a range is shown.
+const SharedCheckpointNote = "The shared review checkpoint advances when any one reviewer succeeds, so a reviewer that failed or was added since then does not separately review the earlier changes."
+
 type ReviewRange struct {
 	Scope      string `json:"scope"`
 	BaseCommit string `json:"base_commit"`
@@ -24,7 +27,7 @@ func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir st
 	if req.Admission == nil {
 		return nil, nil
 	}
-	r := &ReviewRange{Scope: "full", BaseCommit: pr.BaseCommit, Reason: "no prior successful review"}
+	r := &ReviewRange{Scope: "full", BaseCommit: pr.BaseCommit, Reason: "no shared review checkpoint for this PR"}
 	c := req.Admission.Checkpoint
 	switch {
 	case c == nil:
@@ -46,7 +49,7 @@ func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir st
 		} else {
 			_, err = d.Run(ctx, "git", []string{"merge-base", "--is-ancestor", c.Head, pr.HeadCommit}, RunOpts{Dir: dir, Env: gitEnv()})
 			if err == nil {
-				r = &ReviewRange{Scope: "incremental", BaseCommit: c.Head, Reason: "changes since successful review"}
+				r = &ReviewRange{Scope: "incremental", BaseCommit: c.Head, Reason: "changes since the shared review checkpoint"}
 			} else {
 				var ce *CommandError
 				if !errors.As(err, &ce) || ce.ExitCode != 1 {

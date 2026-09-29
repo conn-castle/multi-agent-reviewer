@@ -51,6 +51,50 @@ func TestAntigravityServiceErrorIsNativeFailureNotMalformedOutput(t *testing.T) 
 	}
 }
 
+// A declared native ERROR result is described at the adapter from allowlisted
+// status fields only. PR #32's 1.2.11 result exited zero; CLI 1.2.10 notes
+// say other headless API failures exit 3. Both keep native_failed, so no
+// usage-limit recovery is offered, and unrecognized native text stays private.
+func TestAntigravityDeclaredErrorDescription(t *testing.T) {
+	const observed = "API error (attempt 1): UNAVAILABLE (code 503): Deadline expired before operation could complete."
+	for _, tc := range []struct {
+		name, nativeError, exit, want, reason string
+		exitCode                              *int
+	}{
+		{"observed exit zero", observed, "0", "upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired", "native_api_error", nil},
+		{"observed exit three", observed, "3", "upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired", "native_api_error", ptr(3)},
+		{"unrecognized detail", "API error (attempt 2): RESOURCE_EXHAUSTED (code 429): quota for project private-project-7 exceeded", "0", "upstream model capacity or rate limit exhausted (RESOURCE_EXHAUSTED, code 429)", "native_api_error", nil},
+		{"unrecognized status", "API error (attempt 1): PERMISSION_DENIED (code 403): caller private@example.test lacks access", "3", "native result reported ERROR; consult retained execution evidence", "native_error_result", ptr(3)},
+		{"free-form error", "backend said: token ya29.private-value rejected", "0", "native result reported ERROR; consult retained execution evidence", "native_error_result", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			process := successfulRecoveryProcess()
+			process.initial = recoveryStream(recoveryConversation, "ERROR", "Private answer-shaped review text.", tc.nativeError)
+			process.exitCode = tc.exit
+			adapter, req, _, _ := recoveryAdapter(t, process)
+			err := adapter.Review(context.Background(), req)
+			var failed *Error
+			if !errors.As(err, &failed) || failed.Classification != NativeFailed || failed.Phase != "native_result" || failed.Message != tc.want || failed.Reason != tc.reason || len(process.specs) != 1 {
+				t.Fatalf("err=%v invocations=%d", err, len(process.specs))
+			}
+			if (tc.exitCode == nil) != (failed.ExitCode == nil) || tc.exitCode != nil && *failed.ExitCode != *tc.exitCode {
+				t.Fatalf("exit code=%v", failed.ExitCode)
+			}
+			summary := FailureSummary(err)
+			for _, private := range []string{"private", "Private", "ya29", "quota for project"} {
+				if strings.Contains(summary, private) {
+					t.Fatalf("native text copied into diagnostic: %q", summary)
+				}
+			}
+			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+				t.Fatal("failed native result published output")
+			}
+		})
+	}
+}
+
+func ptr(v int) *int { return &v }
+
 // The observed 1.1.25 envelope had an init identity, a result identity, an
 // answer-shaped response, ERROR, and this exact interruption diagnostic.
 func recoveryStream(id, status, body, message string) string {

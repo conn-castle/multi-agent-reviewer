@@ -242,3 +242,57 @@ func TestCommitProviderRejectsMalformedCompletionBeforePublishingManifest(t *tes
 		})
 	}
 }
+
+// PR #32's Antigravity terminal result, reduced to its envelope: the native
+// process declares a 503 deadline failure. The adapter's authored cause must
+// be what the committed manifest records, for the observed zero exit and the
+// nonzero exit newer CLIs use, without the private partial review.
+func TestAntigravityDeclaredAPIErrorReachesProviderManifest(t *testing.T) {
+	const conversation = "dddbc794-037c-4596-8e11-b37d65c34498"
+	stream := `{"event":"init","conversation_id":"` + conversation + `","init":{"model":"test-model"}}
+{"event":"result","result":{"conversation_id":"` + conversation + `","status":"ERROR","response":"Private partial review.","error":"API error (attempt 1): UNAVAILABLE (code 503): Deadline expired before operation could complete."}}
+`
+	for _, tc := range []struct {
+		exit    string
+		failure string
+		code    *int
+	}{
+		{"0", "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired", nil},
+		{"3", "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired (exit code 3)", func() *int { v := 3; return &v }()},
+	} {
+		t.Run("exit "+tc.exit, func(t *testing.T) {
+			req, cfg := nativeContractRequest(t, reviewer.Antigravity)
+			cfg.Binary = filepath.Join(t.TempDir(), "agy")
+			script := "#!/bin/sh\ncat <<'STREAM'\n" + stream + "STREAM\nexit " + tc.exit + "\n"
+			if err := os.WriteFile(cfg.Binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			adapter, err := reviewer.Lookup(reviewer.Antigravity, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reviewErr := adapter.Review(context.Background(), req)
+			inspected, _ := reviewer.InspectNativeFile(reviewer.Antigravity, req.OutputPath)
+			store := &contractStore{objects: map[string][]byte{}}
+			commit := contractCommit(reviewer.Antigravity, store)
+			commit.Inspected, commit.RunErr = &inspected, reviewErr
+			if result := CommitProvider(context.Background(), commit); !ManifestCommitted(result) {
+				t.Fatalf("not committed: %v", result.Err)
+			}
+			key, _ := artifacts.AttemptKey(commit.Manifest.RunID, reviewer.Antigravity, commit.Manifest.ProviderAttemptID, "manifest.json")
+			manifest, err := manifests.DecodeProviderAttempt(store.objects[key])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if manifest.Outcome != "failed" || manifest.Classification != string(reviewer.NativeFailed) || manifest.Failure != tc.failure || manifest.NativeOutput != nil {
+				t.Fatalf("manifest=%+v", manifest)
+			}
+			if (tc.code == nil) != (manifest.NativeExitCode == nil) || tc.code != nil && *manifest.NativeExitCode != *tc.code {
+				t.Fatalf("exit code=%v", manifest.NativeExitCode)
+			}
+			if strings.Contains(string(store.objects[key]), "Private") {
+				t.Fatal("native partial review reached the manifest")
+			}
+		})
+	}
+}

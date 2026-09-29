@@ -504,17 +504,16 @@ requires operator investigation. Recovery uses the deployed release and incurs
 provider usage. Each attempt gets a new **Multi-Agent Review** Check with accurate
 running status; the previous Check retains its failure and links to its successor.
 Use **Resume review** or **Re-run** on the latest failed Check; old controls cannot
-start another attempt. Button delivery and required-check mergeability still need
-the private-canary qualification described in
+start another attempt. Live button delivery and recovery still need the
+qualification described in
 [review qualification](review-qualification.md#resume-review-qualification).
 
-Those controls are Check run events. An App created by this release subscribes to
-Pull request and Check run. An App connected earlier subscribes only to Pull
-request, so **Resume review** and **Re-run** never arrive until Check run is
-enabled: open the App's GitHub settings, choose **Permissions & events**, subscribe
-to **Check run** as well as **Pull request**, and save. `mar github connect`
-accepts either subscription. It rejects any other event list, and it does not
-treat Check run as unexpected access.
+Those controls are Check run events. GitHub automatically subscribes an App with
+Checks write permission, which MAR requires, to Check run events, so no settings
+change is needed. An App created by this release also lists Check run next to Pull
+request; an App connected earlier lists only Pull request and still receives these
+events. `mar github connect` accepts either event list. It rejects any other event
+list, and it does not treat Check run as unexpected access.
 
 ## Configure reviews
 
@@ -612,16 +611,23 @@ development commands and credential-free `mar verify` fixtures keep their defaul
 
 Automatic reviews allow one initial review and two follow-ups by default. Set
 the follow-up limit to zero to allow only the initial automatic review. Admitted
-attempts consume the allowance even when they fail. Each reviewer instance reviews from
-its own last successful head when that history and its settings still apply;
-otherwise it performs a full review. Explicit `hosted-start` requests bypass the
+attempts consume the allowance even when they fail. All reviewers share one
+review checkpoint per PR: once any one reviewer succeeds, later automatic reviews
+cover only changes since that commit while the PR base is unchanged and the
+commit remains in the PR's history; otherwise they perform a full review. A
+reviewer that failed or was added since then does not separately review the
+earlier changes. Explicit `hosted-start` requests bypass the
 limit and automatic same-head deduplication without consuming or resetting the
-allowance. An automatic trigger with no file changes since the last successful
-review of the same PR base also does not consume the allowance or start a review;
+allowance. An automatic trigger with no file changes since the shared review
+checkpoint on the same PR base also does not consume the allowance or start a review;
 MAR records the skip but creates no Check, comment, or reaction on that new
 commit. Explicit `hosted-start` requests still run. Saving settings does not
-rerun a commit; raising the limit permits later automatic triggers. Exhaustion
-is also silent. Admitted failures remain explicit. Draft behavior, timeouts and no cancellation on newer
+rerun a commit; raising the limit permits later automatic triggers. Once the
+allowance is exhausted, each later commit with changes gets one completed
+**Multi-Agent Review** Check with conclusion skipped, titled "Not reviewed —
+automatic review limit reached", naming the shared checkpoint when that trigger
+was evaluated. No reviewer runs, no allowance is used, it offers no recovery, and it does
+not certify review coverage. Admitted failures remain explicit. Draft behavior, timeouts and no cancellation on newer
 commits remain unchanged.
 
 <a id="connect-codex-in-the-browser"></a>

@@ -466,6 +466,7 @@ func TestValidateExtractionRejectsCorruptedResults(t *testing.T) {
 		"uncovered text":       mutate(func(d *FindingDocument) { d.Selections = d.Selections[1:] }),
 		"missing comment":      mutate(func(d *FindingDocument) { d.Selections[1].Comment = "" }),
 		"marker comment":       mutate(func(d *FindingDocument) { d.Selections[1].Comment = MarkerSentinel }),
+		"escaped newline":      mutate(func(d *FindingDocument) { d.Selections[1].Comment = `### Last token dropped\n\nThe parser drops it.` }),
 		"missing side":         mutate(func(d *FindingDocument) { d.Selections[1].Side = "" }),
 		"unknown field":        bytes.Replace(valid, []byte(`"complete":`), []byte(`"extra":1,"complete":`), 1),
 		"trailing data":        append(append([]byte(nil), valid...), []byte(" {}")...),
@@ -546,3 +547,51 @@ func saveTestFinding(sourcePath, statePath string) error {
 type testToolError struct{ message string }
 
 func (e *testToolError) Error() string { return e.message }
+
+// PR #32's extraction built comments in shell strings whose literal
+// backslash-n separators a JSON encoder then preserved; the tool accepted all
+// three and two were published showing "\n\n". An escaped paragraph break in
+// Markdown prose is rejected wherever it appears, even beside real line
+// breaks. Code that CommonMark parses as a span or block keeps its escapes,
+// and single escapes such as Windows paths or Markdown-escaped backslashes
+// are ordinary text, on one line or many.
+func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
+	issue := "Offer calls DescribeExecution twice for the same ARN."
+	s := newToolSession(t, issue+"\n")
+	for name, comment := range map[string]string{
+		"retained shape":          "### Minor Observation (Duplicate `DescribeExecution` Call)" + `\n\n` + "`Controller.Offer` calls it twice.",
+		"trailing real newline":   "### Duplicate call" + `\n\n` + "Offer calls it twice.\n",
+		"after real heading":      "### Duplicate call\n\nFirst paragraph." + `\n\n` + "Second paragraph.\n",
+		"escaped CRLF":            "### Line endings" + `\r\n\r\n` + "Normalize them.",
+		"in quoted prose":         "> Finding" + `\n\n` + "Actual paragraph.",
+		"in list item prose":      "### Two issues\n\n- first" + `\n\n` + "second\n",
+		"beside a real code span": "### Split\n\nUse `a" + `\n\n` + "b`." + `\n\n` + "Then retry.\n",
+		"before separated code":   "First" + `\n\n` + "second `code`" + `\n` + " third.",
+	} {
+		response := s.fail("comment", entryJSON(t, s.finding(issue, comment)), "add")
+		if !strings.Contains(response["error"].(string), "real newline") {
+			t.Errorf("%s: correction guidance missing: %v", name, response)
+		}
+	}
+	for _, comment := range []string{
+		"### Minor Observation (Duplicate `DescribeExecution` Call)\n\n`Controller.Offer` calls it twice.",
+		"Use `" + `\n` + "` as a delimiter.",
+		"Use " + `\n` + "`separator`" + `\n` + " literally.",
+		"The " + `C:\new\notes` + " path is unavailable.",
+		"### Split\n\nUse `strings.Split(s, \"" + `\n\n` + "\")` or ``a`" + `\n\n` + "`` instead.",
+		"### Fenced\n\n```go\nfmt.Print(\"" + `\n\n` + "\")\n```\n\n~~~\nprintf '" + `\n\n` + "'\n~~~\n",
+		"### Indented\n\n    s = \"" + `\n\n` + "\"\n",
+		"### List and quote\n\n- Example:\n\n  ```text\n  " + `\n\n` + "\n  ```\n\n> ```text\n> " + `\n\n` + "\n> ```\n",
+		"### Paths\n\nPath " + `C:\new\notes\file.txt` + " and escaped " + `\\n\\n` + " stay as written; café ✓.",
+	} {
+		id := s.add(s.finding(issue, comment))
+		s.ok("", "remove", "--id", id)
+	}
+	fixed := "### Minor Observation (Duplicate `DescribeExecution` Call)\n\n`Controller.Offer` calls it twice."
+	s.add(s.finding(issue, fixed))
+	s.ok("", "finish")
+	findings, err := s.result(ProviderSource{Provider: "antigravity"})
+	if err != nil || len(findings) != 1 || findings[0].Comment != fixed {
+		t.Fatalf("findings=%+v err=%v", findings, err)
+	}
+}

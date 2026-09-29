@@ -26,7 +26,7 @@ const Key = "review-progress"
 
 var ErrDuplicate = errors.New("automatic review already admitted for this head")
 var ErrLimit = errors.New("automatic review follow-up limit reached; request a manual review or raise the repository limit")
-var ErrNoChanges = errors.New("automatic review has no changes since the last successful review")
+var ErrNoChanges = errors.New("automatic review has no changes since the shared review checkpoint")
 
 // Failure classes a caller distinguishes with errors.Is. Each returned failure
 // keeps its own specific MAR-authored message (which operation failed).

@@ -79,10 +79,10 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 
 func extractGrokStream(stdout []byte) ([]byte, error) {
 	if grokUsageCode(stdout) {
-		return nil, classifiedReason(Grok, "extract", UsageLimit, "subscription usage limit was reached", "native_usage_limit")
+		return nil, classifiedReason(Grok, "native_result", UsageLimit, "subscription usage limit was reached", "native_usage_limit")
 	}
 	if len(bytes.TrimSpace(stdout)) == 0 {
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "native output is empty; consult execution evidence", "stream_empty")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "native output is empty; consult execution evidence", "stream_empty")
 	}
 	var final map[string]any
 	var text strings.Builder
@@ -92,15 +92,15 @@ func extractGrokStream(stdout []byte) ([]byte, error) {
 		}
 		var event map[string]any
 		if json.Unmarshal(line, &event) != nil {
-			return nil, classifiedReason(Grok, "extract", InvalidOutput, "invalid native stream event", "stream_event_invalid")
+			return nil, classifiedReason(Grok, "native_result", InvalidOutput, "invalid native stream event", "stream_event_invalid")
 		}
 		_, terminal := event["stopReason"]
 		if final != nil && !terminal {
-			return nil, classifiedReason(Grok, "extract", InvalidOutput, "native stream event after terminal result", "event_after_terminal")
+			return nil, classifiedReason(Grok, "native_result", InvalidOutput, "native stream event after terminal result", "event_after_terminal")
 		}
 		if terminal {
 			if final != nil {
-				return nil, classifiedReason(Grok, "extract", InvalidOutput, "multiple native terminal events", "terminal_duplicate")
+				return nil, classifiedReason(Grok, "native_result", InvalidOutput, "multiple native terminal events", "terminal_duplicate")
 			}
 			final = event
 		}
@@ -114,32 +114,32 @@ func extractGrokStream(stdout []byte) ([]byte, error) {
 		}
 	}
 	if final == nil {
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "native terminal event missing; consult execution evidence", "terminal_missing")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "native terminal event missing; consult execution evidence", "terminal_missing")
 	}
 	if jsonString(final["type"]) == "error" {
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope is an error result", "terminal_error")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope is an error result", "terminal_error")
 	}
 	switch jsonString(final["stopReason"]) {
 	case "end_turn":
 	case "":
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope is missing stopReason", "stop_reason_missing")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope is missing stopReason", "stop_reason_missing")
 	case "max_tokens":
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at max_tokens", "stop_max_tokens")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope stopped at max_tokens", "stop_max_tokens")
 	case "max_turn_requests":
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at max_turn_requests", "stop_max_turn_requests")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope stopped at max_turn_requests", "stop_max_turn_requests")
 	case "refusal":
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at refusal", "stop_refusal")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope stopped at refusal", "stop_refusal")
 	case "cancelled":
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope stopped at cancelled", "stop_cancelled")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope stopped at cancelled", "stop_cancelled")
 	default:
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope has an unrecognized incomplete stopReason", "stop_reason_unrecognized")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope has an unrecognized incomplete stopReason", "stop_reason_unrecognized")
 	}
 	body := text.String()
 	if value, present := final["text"]; present {
 		body = jsonString(value)
 	}
 	if strings.TrimSpace(body) == "" {
-		return nil, classifiedReason(Grok, "extract", InvalidOutput, "review envelope text is empty", "terminal_text_empty")
+		return nil, classifiedReason(Grok, "native_result", InvalidOutput, "review envelope text is empty", "terminal_text_empty")
 	}
 	return []byte(body), nil
 }

@@ -319,8 +319,8 @@ with the structured `service` diagnosis and `lambda_request_id`.
 Checks show workflow admission time and link other PR commits/Checks. Admitted runs
 finish and attempt otherwise-valid publication against their original head even
 after updates or merge. GitHub rejection is an explicit failure, not a silent skip.
-Automatic no-change triggers are decided during admission against the last
-successful head on the same PR base. They retain a `no_changes` policy result
+Automatic no-change triggers are decided during admission against the shared
+review checkpoint on the same PR base. They retain a `no_changes` policy result
 without starting reviewer tasks or creating a Check, review, or reaction; they do
 not consume a follow-up slot. A missing prior commit gets the existing full
 review fallback; other GitHub comparison failures stop admission explicitly
@@ -435,7 +435,16 @@ points the operator to that record.
 `native_stream_error_event`, `native_stream_interrupted`,
 `native_process_failed`, `review_deadline_exceeded`, `review_cancelled`,
 `native_authentication_required`, `native_sandbox_start_failed`, or
-`native_usage_limit`. Codex runs with `--json` report a usage limit only as a
+`native_usage_limit`, or `native_api_error`. An Antigravity result that declares
+`ERROR` with a recognized model API status, such as
+`API error (attempt 1): UNAVAILABLE (code 503): …`, is described in phase
+`native_result` from allowlisted fields only (for example "upstream model
+service unavailable (UNAVAILABLE, code 503); request deadline expired"), with
+the exit code when the CLI exited nonzero. It stays `native_failed`, so it is
+never offered usage-limit recovery; unrecognized native error text stays in
+private evidence and gets the generic `native_error_result` description.
+Claude, Grok and Antigravity native-result parsing failures use phase `native_result`,
+not the later extraction stage. Codex runs with `--json` report a usage limit only as a
 stdout `error` or `turn.failed` event, so those events (not review text) are
 recognized; the failure appends the vendor's "try again at …" time when it has
 the known form. `invocation` names the Antigravity invocation that
