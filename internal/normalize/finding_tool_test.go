@@ -564,6 +564,7 @@ func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
 		"trailing real newline":     "### Duplicate call" + `\n\n` + "Offer calls it twice.\n",
 		"after real heading":        "### Duplicate call\n\nFirst paragraph." + `\n\n` + "Second paragraph.\n",
 		"escaped CRLF":              "### Line endings" + `\r\n\r\n` + "Normalize them.",
+		"escaped LF then CRLF":      "### Line endings" + `\n\r\n` + "Normalize them.",
 		"in quoted prose":           "> Finding" + `\n\n` + "Actual paragraph.",
 		"in list item prose":        "### Two issues\n\n- first" + `\n\n` + "second\n",
 		"beside a real code span":   "### Split\n\nUse `a" + `\n\n` + "b`." + `\n\n` + "Then retry.\n",

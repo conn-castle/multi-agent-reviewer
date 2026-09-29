@@ -171,6 +171,14 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		logUnretainedJoin(ctx, arn, event.Join, "describe_failed")
 		return artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
 	}
+	// The canary rejects another repository, or an automatic start, before
+	// admission writes preparation or head records. That input repository may
+	// not be the canary repository, so this is not a preparation failure and
+	// must not open a Check on its current head. The execution stays failed.
+	if aws.ToString(execution.Error) == "resume_canary_target_rejected" {
+		logUnretainedJoin(ctx, arn, event.Join, "canary_target_rejected")
+		return nil
+	}
 	req, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(execution.Input)))
 	if err != nil || req.Bucket != r.Bucket {
 		logUnretainedJoin(ctx, arn, event.Join, "invalid_input")

@@ -883,6 +883,9 @@ func TestRecoveryStaysOnOriginalWorkflow(t *testing.T) {
 			f.pr.r.OriginalExecution, f.pr.r.Execution = canaryARN, canaryARN
 			f.controller.Machine = tc.machine
 			arn, err := f.controller.Handle(context.Background(), f.action)
+			if f.controller.Machine != tc.machine {
+				t.Fatalf("Handle pinned machine %q; controller was %q", f.controller.Machine, tc.machine)
+			}
 			if tc.want == "" {
 				if err == nil || f.ex.starts != 0 {
 					t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)

@@ -143,12 +143,13 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	}
 	// A recovery runs on its original execution's workflow, so it never moves
 	// a review between the live and resume-canary workflows; IAM limits the
-	// workflows it can start. A configured Machine must match.
+	// workflows it can start. A configured Machine must match. machine stays
+	// local: reporting serves both workflows, and storing it on Controller
+	// would pin the first request if Handle had a pointer receiver.
 	machine := strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
 	if c.Machine != "" && machine != c.Machine {
 		return "", failure.New("original execution is not on the configured recovery workflow")
 	}
-	c.Machine = machine
 	req, raw, err := c.input(ctx, root)
 	if err != nil {
 		return "", err
@@ -202,7 +203,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		}
 		// The claim may have succeeded before launch response was lost. Never
 		// allocate another generation; start this exact immutable input again.
-		if err := c.predecessorStopped(ctx, req, root); err != nil {
+		if err := c.predecessorStopped(ctx, machine, req, root); err != nil {
 			return "", err
 		}
 		if allowed, e := c.Authorize(ctx, a.SenderID); e != nil {
@@ -210,7 +211,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		} else if !allowed {
 			return "", nil
 		}
-		return root.Execution, c.start(ctx, root, raw)
+		return root.Execution, c.start(ctx, machine, root, raw)
 	}
 	if err != nil {
 		return "", artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", root.Execution, err)
@@ -294,7 +295,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	if err != nil {
 		return "", err
 	}
-	next := reviewprogress.Recovery{CheckID: root.CheckID, RunID: a.RunID, Generation: generation, OriginalExecution: root.OriginalExecution, Execution: executionARN(c.Machine, fmt.Sprintf("resume-%s-%d", a.RunID, generation)), Input: manifests.ObjectIdentity{Path: req.StoredInputPath, SizeBytes: size, SHA256: sum}}
+	next := reviewprogress.Recovery{CheckID: root.CheckID, RunID: a.RunID, Generation: generation, OriginalExecution: root.OriginalExecution, Execution: executionARN(machine, fmt.Sprintf("resume-%s-%d", a.RunID, generation)), Input: manifests.ObjectIdentity{Path: req.StoredInputPath, SizeBytes: size, SHA256: sum}}
 	claimed, err := c.Progress.ClaimRecovery(ctx, next, a.Delivery)
 	if err != nil {
 		return "", err
@@ -321,7 +322,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	} else if !allowed {
 		return "", nil
 	}
-	return next.Execution, c.start(ctx, next, raw)
+	return next.Execution, c.start(ctx, machine, next, raw)
 }
 
 // limitReached reports whether admission recorded this run as a capped head.
@@ -357,7 +358,7 @@ func attemptID(run string, generation int64, label string) string {
 func executionARN(machine, name string) string {
 	return strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":" + name
 }
-func (c Controller) start(ctx context.Context, r reviewprogress.Recovery, raw []byte) error {
+func (c Controller) start(ctx context.Context, machine string, r reviewprogress.Recovery, raw []byte) error {
 	req, err := cloudstage.DecodeExecutionInput(raw)
 	if err != nil {
 		return err
@@ -381,7 +382,7 @@ func (c Controller) start(ctx context.Context, r reviewprogress.Recovery, raw []
 	}
 
 	name := r.Execution[strings.LastIndex(r.Execution, ":")+1:]
-	_, err = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
+	_, err = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(name), Input: aws.String(string(raw))})
 	var exists *st.ExecutionAlreadyExists
 	if errors.As(err, &exists) {
 		ex, e := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(r.Execution)})
@@ -394,7 +395,7 @@ func (c Controller) start(ctx context.Context, r reviewprogress.Recovery, raw []
 		return nil
 	}
 	if err != nil {
-		return artifacts.ServiceFailure(ctx, "StepFunctions", "StartExecution", c.Machine, err)
+		return artifacts.ServiceFailure(ctx, "StepFunctions", "StartExecution", machine, err)
 	}
 	return err
 }
@@ -430,13 +431,13 @@ func (c Controller) input(ctx context.Context, r reviewprogress.Recovery) (cloud
 	raw, err := json.Marshal(req)
 	return req, raw, err
 }
-func (c Controller) predecessorStopped(ctx context.Context, req cloudstage.PrepareRequest, r reviewprogress.Recovery) error {
+func (c Controller) predecessorStopped(ctx context.Context, machine string, req cloudstage.PrepareRequest, r reviewprogress.Recovery) error {
 	if req.Recovery == nil || req.Recovery.Generation != r.Generation {
 		return failure.New("missing recovery lineage")
 	}
 	previous := r.OriginalExecution
 	if r.Generation > 1 {
-		previous = executionARN(c.Machine, fmt.Sprintf("resume-%s-%d", r.RunID, r.Generation-1))
+		previous = executionARN(machine, fmt.Sprintf("resume-%s-%d", r.RunID, r.Generation-1))
 	}
 	return Stopped(ctx, c.SFN, c.Tasks, c.Cluster, previous, r.RunID)
 }

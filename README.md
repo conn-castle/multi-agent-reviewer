@@ -101,7 +101,9 @@ verdicts. Repository rules still determine mergeability.
 Duplicate-head runs do not create another Check. Preparation failures use the
 resolved head when available. If preparation failed before a snapshot identity
 was recorded, the Check explicitly states that it is attached to the PR's current
-head and does **not** claim that commit was reviewed.
+head and does **not** claim that commit was reviewed. A resume-canary start
+rejected before admission (`resume_canary_target_rejected`) is not this case
+and opens no Check.
 
 Reporting runs in a separate scale-to-zero Lambda. Status requests have bounded
 retries; unresolved errors appear in its CloudWatch logs and failed invocations

@@ -523,6 +523,25 @@ func TestPreparationFailureBeforeAndAfterHeadResolution(t *testing.T) {
 	}
 }
 
+func TestRejectedResumeCanaryTargetOpensNoCheck(t *testing.T) {
+	h := newHarness(t)
+	h.input.Repository = "other/repo"
+	h.input.PullNumber = 99
+	raw, err := json.Marshal(h.input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.execution.description.Input = aws.String(string(raw))
+	h.execution.description.Status = types.ExecutionStatusFailed
+	h.execution.description.Error = aws.String("resume_canary_target_rejected")
+	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+		t.Fatal(err)
+	}
+	if h.requests != 0 || len(h.checks) != 0 {
+		t.Fatalf("requests=%d checks=%d", h.requests, len(h.checks))
+	}
+}
+
 func TestNoCheckForUnresolvedRunningOrDuplicateHead(t *testing.T) {
 	for _, duplicate := range []bool{false, true} {
 		t.Run(fmt.Sprint(duplicate), func(t *testing.T) {

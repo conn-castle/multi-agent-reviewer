@@ -354,8 +354,9 @@ usage-limit extractions, the eligible PR 31 shape; every recovery generation
 runs the same fixture tasks with success. Only an operator with AWS
 permission to start it can do so, only for that repository and only as a
 manual start: the webhook cannot start it, its first state rejects any other
-repository or an automatic start, and a recovery always runs on the workflow of
-its original execution. AWS resources used by the run are billed normally.
+repository or an automatic start, that rejection opens no Check, and a
+recovery always runs on the workflow of its original execution. AWS resources
+used by the run are billed normally.
 
 Check run events need no App setting: GitHub subscribes an App with Checks
 write permission automatically. Prerequisites: a private canary repository with

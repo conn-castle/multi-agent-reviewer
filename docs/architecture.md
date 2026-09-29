@@ -1529,9 +1529,13 @@ a resume-canary workflow for recovery qualification: the live workflow's
 admission, preparation, reporting and finalizer with the credential-free fixture
 review, extraction and grouping tasks. Only an operator can start it (the
 webhook role cannot), its first state accepts only the configured repository
-and non-automatic input, its fixture outcomes fail only the original attempt,
-and recoveries start on the original execution's workflow. It is absent unless
-a synthesis sets that context; `scripts/package-release.mjs` sets none.
+and non-automatic input. Rejection fails the execution as
+`resume_canary_target_rejected` before admission and writes no preparation or
+head record; the terminal reporter returns without a Check, because the input
+repository may not be the canary repository. Its fixture outcomes fail only
+the original attempt, and recoveries start on the original execution's
+workflow. It is absent unless a synthesis sets that context;
+`scripts/package-release.mjs` sets none.
 
 `check_run.requested_action` with identifier `resume_review` and GitHub's
 `check_run.rerequested` both request bounded recovery of the original logical
@@ -1620,7 +1624,9 @@ immutable S3 completion manifests onto one `Multi-Agent Review` Check per run.
 Preparation retains the resolved head before cloning when possible; the complete
 run manifest remains the canonical review snapshot. A failed early preparation
 with no recorded snapshot is labeled explicitly as not having reviewed the
-current head. Successful duplicate-head suppression produces no additional Check.
+current head. A `resume_canary_target_rejected` execution is not that
+preparation failure and produces no Check. Successful duplicate-head
+suppression produces no additional Check.
 
 The workflow invokes reporting after preparation, after each provider finishes,
 after each extraction, after grouping, and after finalization (including caught
