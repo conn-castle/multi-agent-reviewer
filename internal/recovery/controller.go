@@ -123,6 +123,13 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		return "", err
 	}
 	if root.RunID == "" {
+		// A capped head's skipped Check never gets a root: nothing ran.
+		if capped, err := c.limitReached(ctx, a.RunID); err != nil || capped {
+			if capped {
+				slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "review_limit_reached")
+			}
+			return "", err
+		}
 		// The completed Check can exist before Offer registers a root. Do not
 		// record this delivery: success would drop the click, and a receipt
 		// would stop the asynchronous retry from spending it once the root
@@ -134,8 +141,13 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	if !strings.Contains(root.OriginalExecution, ":execution:") {
 		return "", failure.New("original workflow identity is invalid")
 	}
-	if c.Machine == "" {
-		c.Machine = strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
+	// A recovery runs on its original execution's workflow, so it never moves
+	// a review between the live and resume-canary workflows; IAM limits the
+	// workflows it can start. A configured Machine must match. Keep machine
+	// local because this Lambda reports both live and canary workflows.
+	machine := strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
+	if c.Machine != "" && machine != c.Machine {
+		return "", failure.New("original execution is not on the configured recovery workflow")
 	}
 	req, raw, err := c.input(ctx, root)
 	if err != nil {
@@ -190,7 +202,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		}
 		// The claim may have succeeded before launch response was lost. Never
 		// allocate another generation; start this exact immutable input again.
-		if err := c.predecessorStopped(ctx, req, root); err != nil {
+		if err := c.predecessorStopped(ctx, machine, req, root); err != nil {
 			return "", err
 		}
 		if allowed, e := c.Authorize(ctx, a.SenderID); e != nil {
@@ -198,7 +210,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		} else if !allowed {
 			return "", nil
 		}
-		return root.Execution, c.start(ctx, root, raw)
+		return root.Execution, c.start(ctx, machine, root, raw)
 	}
 	if err != nil {
 		return "", artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", root.Execution, err)
@@ -282,7 +294,7 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	if err != nil {
 		return "", err
 	}
-	next := reviewprogress.Recovery{CheckID: root.CheckID, RunID: a.RunID, Generation: generation, OriginalExecution: root.OriginalExecution, Execution: executionARN(c.Machine, fmt.Sprintf("resume-%s-%d", a.RunID, generation)), Input: manifests.ObjectIdentity{Path: req.StoredInputPath, SizeBytes: size, SHA256: sum}}
+	next := reviewprogress.Recovery{CheckID: root.CheckID, RunID: a.RunID, Generation: generation, OriginalExecution: root.OriginalExecution, Execution: executionARN(machine, fmt.Sprintf("resume-%s-%d", a.RunID, generation)), Input: manifests.ObjectIdentity{Path: req.StoredInputPath, SizeBytes: size, SHA256: sum}}
 	claimed, err := c.Progress.ClaimRecovery(ctx, next, a.Delivery)
 	if err != nil {
 		return "", err
@@ -309,8 +321,35 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	} else if !allowed {
 		return "", nil
 	}
-	return next.Execution, c.start(ctx, next, raw)
+	return next.Execution, c.start(ctx, machine, next, raw)
 }
+
+// limitReached reports whether admission recorded this run as a capped head.
+// An absent policy result is not a cap.
+func (c Controller) limitReached(ctx context.Context, run string) (bool, error) {
+	key, err := artifacts.RunKey(run, "preparation.json")
+	if err != nil {
+		return false, err
+	}
+	if found, probed, err := artifacts.ProbeExists(ctx, c.Store, c.Bucket, key); err != nil || probed && !found {
+		return false, err
+	}
+	var body bytes.Buffer
+	if _, _, err := c.Store.GetExact(ctx, c.Bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
+		if absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err); absent || absentErr != nil {
+			return false, absentErr
+		}
+		return false, err
+	}
+	var policy struct {
+		Limit bool `json:"review_limit_reached"`
+	}
+	if json.Unmarshal(body.Bytes(), &policy) != nil {
+		return false, failure.New("preparation result is invalid")
+	}
+	return policy.Limit, nil
+}
+
 func attemptID(run string, generation int64, label string) string {
 	h := sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%s", run, generation, label)))
 	return hex.EncodeToString(h[:8])
@@ -318,7 +357,7 @@ func attemptID(run string, generation int64, label string) string {
 func executionARN(machine, name string) string {
 	return strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":" + name
 }
-func (c Controller) start(ctx context.Context, r reviewprogress.Recovery, raw []byte) error {
+func (c Controller) start(ctx context.Context, machine string, r reviewprogress.Recovery, raw []byte) error {
 	req, err := cloudstage.DecodeExecutionInput(raw)
 	if err != nil {
 		return err
@@ -342,7 +381,7 @@ func (c Controller) start(ctx context.Context, r reviewprogress.Recovery, raw []
 	}
 
 	name := r.Execution[strings.LastIndex(r.Execution, ":")+1:]
-	_, err = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
+	_, err = c.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(name), Input: aws.String(string(raw))})
 	var exists *st.ExecutionAlreadyExists
 	if errors.As(err, &exists) {
 		ex, e := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(r.Execution)})
@@ -355,7 +394,7 @@ func (c Controller) start(ctx context.Context, r reviewprogress.Recovery, raw []
 		return nil
 	}
 	if err != nil {
-		return artifacts.ServiceFailure(ctx, "StepFunctions", "StartExecution", c.Machine, err)
+		return artifacts.ServiceFailure(ctx, "StepFunctions", "StartExecution", machine, err)
 	}
 	return err
 }
@@ -391,13 +430,13 @@ func (c Controller) input(ctx context.Context, r reviewprogress.Recovery) (cloud
 	raw, err := json.Marshal(req)
 	return req, raw, err
 }
-func (c Controller) predecessorStopped(ctx context.Context, req cloudstage.PrepareRequest, r reviewprogress.Recovery) error {
+func (c Controller) predecessorStopped(ctx context.Context, machine string, req cloudstage.PrepareRequest, r reviewprogress.Recovery) error {
 	if req.Recovery == nil || req.Recovery.Generation != r.Generation {
 		return failure.New("missing recovery lineage")
 	}
 	previous := r.OriginalExecution
 	if r.Generation > 1 {
-		previous = executionARN(c.Machine, fmt.Sprintf("resume-%s-%d", r.RunID, r.Generation-1))
+		previous = executionARN(machine, fmt.Sprintf("resume-%s-%d", r.RunID, r.Generation-1))
 	}
 	return Stopped(ctx, c.SFN, c.Tasks, c.Cluster, previous, r.RunID)
 }

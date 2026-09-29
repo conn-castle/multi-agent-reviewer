@@ -155,7 +155,7 @@ func newHarness(t *testing.T) *harness {
 		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/check-runs"):
 			items := []any{}
 			for i, c := range h.checks {
-				items = append(items, map[string]any{"id": i + 1, "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "app": map[string]int{"id": 17}})
+				items = append(items, map[string]any{"id": i + 1, "external_id": c.RunID, "head_sha": c.Head, "name": c.Name, "status": c.Status, "conclusion": c.Conclusion, "output": c.Output, "details_url": c.DetailsURL, "app": map[string]int{"id": 17}})
 			}
 			json.NewEncoder(w).Encode(map[string]any{"check_runs": items})
 		case r.Method == "GET" && strings.Contains(r.URL.Path, "/check-runs/"):
@@ -275,7 +275,9 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 			run.ReviewRange = tc.ranges
 			h.put("run-manifest.json", run)
 			check := h.report(t)
-			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote {
+			// A shared checkpoint must not read as every reviewer's coverage.
+			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote ||
+				strings.Contains(check.Output.Summary, "a reviewer that failed or was added since then does not separately review the earlier changes") != tc.wantNote {
 				t.Fatalf("summary=%s", check.Output.Summary)
 			}
 		})
@@ -518,6 +520,41 @@ func TestPreparationFailureBeforeAndAfterHeadResolution(t *testing.T) {
 				t.Fatal("missing unresolved-head explanation")
 			}
 		})
+	}
+}
+
+func TestRejectedResumeCanaryTargetOpensNoCheck(t *testing.T) {
+	h := newHarness(t)
+	h.input.Repository = "other/repo"
+	h.input.PullNumber = 99
+	raw, err := json.Marshal(h.input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.execution.description.Input = aws.String(string(raw))
+	h.execution.description.Status = types.ExecutionStatusFailed
+	h.execution.description.Error = aws.String("resume_canary_target_rejected")
+	logs := captureLogs(t)
+	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RunID != "" || result.Status != "ignored" || result.Conclusion != "" {
+		t.Fatalf("result=%+v", result)
+	}
+	if h.requests != 0 || len(h.checks) != 0 {
+		t.Fatalf("requests=%d checks=%d", h.requests, len(h.checks))
+	}
+	rejected := oneRecord(t, logs, "review_report_canary_target_rejected")
+	if rejected["level"] != "INFO" || rejected["execution_arn"] != executionARN {
+		t.Fatalf("rejection record = %v", rejected)
+	}
+	completed := oneRecord(t, logs, "review_report_completed")
+	if completed["run_id"] != "" || completed["status"] != "ignored" || completed["reporting_failed"] != false {
+		t.Fatalf("completion record = %v", completed)
+	}
+	if strings.Contains(logs.String(), "review_join_unretained") {
+		t.Fatal("join log without a join observation")
 	}
 }
 

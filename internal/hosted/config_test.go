@@ -105,6 +105,13 @@ func TestLoadOutputsInvalidJSONOrMissingFields(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "invalid") {
 		t.Fatalf("unexpected err=%v", err)
 	}
+	// A resume canary is deployed with its one repository or not at all.
+	for _, canary := range []string{`"resumeCanaryStateMachineArn":"arn:canary"`, `"resumeCanaryRepository":"acme/canary"`} {
+		half := &fakeSSM{val: aws.String(`{"stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fx","bucket":"b","githubAppId":1,"githubInstallationId":2,` + canary + `}`)}
+		if _, err := LoadOutputs(context.Background(), half); err == nil || !strings.Contains(err.Error(), "invalid") {
+			t.Fatalf("%s: err=%v", canary, err)
+		}
+	}
 }
 
 func TestLoadOutputsAcceptsNumericOrStringGitHubIDs(t *testing.T) {

@@ -63,6 +63,12 @@ Rules
     attribution and location notes; do not add them. Comments must fit one
     GitHub comment and must not contain control characters, credentials or
     "<!-- mar-review".
+  - Separate the heading and paragraphs with real newlines. In the JSON
+    string, the escape \n decodes to a newline, as in the example above.
+    Prose containing an escaped paragraph break, such as backslash-n written
+    twice, is rejected; that happens when a shell string holding \n is given
+    to a JSON encoder. Escapes inside Markdown code are kept as written.
+    Raw HTML is not code: the same break inside an HTML block is rejected.
   - Introductions, positive checks and repeated summaries that add no new
     concern are context, with a reason. Context may not overlap a finding or
     other context.

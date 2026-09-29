@@ -17,7 +17,8 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Event != "COMMENT" || !strings.Contains(r.Body, body) || !strings.Contains(r.Body, "Earlier findings are not reassessed or resolved") || !strings.Contains(r.Body, "incremental review") {
+	if r.Event != "COMMENT" || !strings.Contains(r.Body, body) || !strings.Contains(r.Body, "Earlier findings are not reassessed or resolved") || !strings.Contains(r.Body, "incremental review") ||
+		!strings.Contains(r.Body, "advances when any one reviewer succeeds, so a reviewer that failed or was added since then does not separately review the earlier changes") {
 		t.Fatal("publication changed native text or omitted advisory scope")
 	}
 	if len(r.Body) > normalize.GitHubReviewBodyLimit || !HasExactMarker(r.Body, MarkerLine("abcdefghijklmnop")) {

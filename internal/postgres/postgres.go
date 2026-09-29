@@ -105,10 +105,14 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 		if err := ctx.Err(); err != nil {
 			return nil, connectionError(err)
 		}
-		return nil, &dbError{message: "database connection failed: no time remained to connect", reason: "timeout"}
+		return nil, &dbError{message: "database connection failed: no time remained to connect", reason: "timeout", cause: context.DeadlineExceeded}
 	}
 	if err := ctx.Err(); err != nil && !errors.Is(last, err) {
 		last = errors.Join(err, last)
+	} else if !time.Now().Before(deadline) && !errors.Is(last, context.DeadlineExceeded) {
+		// The clock can reach the deadline before the context's timer runs;
+		// the internal resume budget also expires without cancelling ctx.
+		last = errors.Join(context.DeadlineExceeded, last)
 	}
 	return nil, resumeFailure(attempts, last)
 }

@@ -63,6 +63,9 @@ export function releaseStacks(app: cdk.App): {
     githubInstallationId: number("GitHubInstallationId"),
     githubPrivateKeyParameterName:
       "/multi-agent-reviewer/github-app/private-key",
+    // Opt-in for development: `cdk synth -c resumeCanaryRepository=owner/name`.
+    // scripts/package-release.mjs passes no context, so releases omit it.
+    resumeCanaryRepository: app.node.tryGetContext("resumeCanaryRepository"),
   });
   // Installer updates resubmit every previously deployed parameter name.
   // Removing a CfnParameter below makes CloudFormation reject the change set.

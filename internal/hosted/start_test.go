@@ -540,3 +540,58 @@ func TestUsageLimitFixturePreservesSelectedNativeSuccesses(t *testing.T) {
 		t.Fatal("failure injection accepted for live workflow")
 	}
 }
+
+// The resume canary starts only its deployment's canary workflow, only for the
+// configured repository, from an operator start with repository settings. Its
+// original attempt injects the Codex usage limit that makes it recoverable.
+func TestResumeCanaryStartIsConfinedToItsWorkflowAndRepository(t *testing.T) {
+	snapshot, err := reviewsettings.Empty().Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs := Outputs{DeploymentParameter: deployment.Parameter, StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", FixtureStateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:fixture",
+		ResumeCanaryStateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:canary", ResumeCanaryRepository: "acme/canary", Bucket: "mar-dev-bucket"}
+	opts := StartOptions{Settings: &snapshot, Repository: "Acme/Canary", PullNumber: 5, Providers: []string{reviewer.Codex, reviewer.Grok}, ResumeCanary: true}
+	api := &fakeSFN{}
+	started, err := Start(context.Background(), opts, liveStartClients(api), outputs)
+	if err != nil || api.machine != outputs.ResumeCanaryStateMachineArn || !started.Fixture {
+		t.Fatalf("started=%+v machine=%q err=%v", started, api.machine, err)
+	}
+	var input ExecutionInput
+	if err := json.Unmarshal([]byte(api.input), &input); err != nil {
+		t.Fatal(err)
+	}
+	outcomes := map[string]string{}
+	for _, p := range input.Providers {
+		outcomes[p.Provider] = p.ProductOutcome
+	}
+	if input.Automatic || input.StoredInput == nil || outcomes[reviewer.Codex] != "usage_limit" || outcomes[reviewer.Grok] != "extraction_usage_limit" {
+		t.Fatalf("input=%+v", input)
+	}
+	for name, change := range map[string]func(*StartOptions, *Outputs){
+		"other repository": func(o *StartOptions, _ *Outputs) { o.Repository = "acme/widget" },
+		"no canary deployed": func(_ *StartOptions, out *Outputs) {
+			out.ResumeCanaryStateMachineArn, out.ResumeCanaryRepository = "", ""
+		},
+		"automatic":             func(o *StartOptions, _ *Outputs) { o.Automatic = true },
+		"without Codex":         func(o *StartOptions, _ *Outputs) { o.Providers = []string{reviewer.Grok} },
+		"Codex without sibling": func(o *StartOptions, _ *Outputs) { o.Providers = []string{reviewer.Codex} },
+		"without settings":      func(o *StartOptions, _ *Outputs) { o.Settings = nil },
+		"with fixture":          func(o *StartOptions, _ *Outputs) { o.Fixture = true },
+	} {
+		o, out := opts, outputs
+		change(&o, &out)
+		api := &fakeSFN{}
+		if _, err := Start(context.Background(), o, liveStartClients(api), out); err == nil || api.started != 0 {
+			t.Errorf("%s: started=%d err=%v", name, api.started, err)
+		}
+	}
+	// An ordinary live start never carries injected outcomes.
+	live := opts
+	live.ResumeCanary = false
+	live.Repository = "acme/canary"
+	api = &fakeSFN{}
+	if _, err := Start(context.Background(), live, liveStartClients(api), outputs); err != nil || api.machine != outputs.StateMachineArn || strings.Contains(api.input, "product_outcome") {
+		t.Fatalf("live start machine=%q err=%v input=%s", api.machine, err, api.input)
+	}
+}

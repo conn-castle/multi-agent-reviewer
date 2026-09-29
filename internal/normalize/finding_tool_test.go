@@ -466,6 +466,7 @@ func TestValidateExtractionRejectsCorruptedResults(t *testing.T) {
 		"uncovered text":       mutate(func(d *FindingDocument) { d.Selections = d.Selections[1:] }),
 		"missing comment":      mutate(func(d *FindingDocument) { d.Selections[1].Comment = "" }),
 		"marker comment":       mutate(func(d *FindingDocument) { d.Selections[1].Comment = MarkerSentinel }),
+		"escaped newline":      mutate(func(d *FindingDocument) { d.Selections[1].Comment = `### Last token dropped\n\nThe parser drops it.` }),
 		"missing side":         mutate(func(d *FindingDocument) { d.Selections[1].Side = "" }),
 		"unknown field":        bytes.Replace(valid, []byte(`"complete":`), []byte(`"extra":1,"complete":`), 1),
 		"trailing data":        append(append([]byte(nil), valid...), []byte(" {}")...),
@@ -546,3 +547,65 @@ func saveTestFinding(sourcePath, statePath string) error {
 type testToolError struct{ message string }
 
 func (e *testToolError) Error() string { return e.message }
+
+// PR #32's extraction built comments in shell strings whose literal
+// backslash-n separators a JSON encoder then preserved; the tool accepted all
+// three and two were published showing "\n\n". An escaped paragraph break in
+// Markdown prose is rejected wherever it appears, even beside real line
+// breaks. Code that CommonMark parses as a span or block keeps its escapes.
+// A raw HTML block is not code: its source is checked, including tags and
+// comments. Single escapes such as Windows paths, Markdown-escaped
+// backslashes, or one backslash-n on each side of an autolink are ordinary
+// text, on one line or many.
+func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
+	issue := "Offer calls DescribeExecution twice for the same ARN."
+	s := newToolSession(t, issue+"\n")
+	for name, comment := range map[string]string{
+		"retained shape":            "### Minor Observation (Duplicate `DescribeExecution` Call)" + `\n\n` + "`Controller.Offer` calls it twice.",
+		"trailing real newline":     "### Duplicate call" + `\n\n` + "Offer calls it twice.\n",
+		"after real heading":        "### Duplicate call\n\nFirst paragraph." + `\n\n` + "Second paragraph.\n",
+		"escaped CRLF":              "### Line endings" + `\r\n\r\n` + "Normalize them.",
+		"escaped LF then CRLF":      "### Line endings" + `\n\r\n` + "Normalize them.",
+		"in quoted prose":           "> Finding" + `\n\n` + "Actual paragraph.",
+		"in list item prose":        "### Two issues\n\n- first" + `\n\n` + "second\n",
+		"beside a real code span":   "### Split\n\nUse `a" + `\n\n` + "b`." + `\n\n` + "Then retry.\n",
+		"before separated code":     "First" + `\n\n` + "second `code`" + `\n` + " third.",
+		"in details html":           "<details>\ntext" + `\n\n` + "more\n</details>\n",
+		"html block swallows prose": "<br/>\ntext" + `\n\n` + "more\n",
+		"in pre html":               "<pre>text" + `\n\n` + "more</pre>\n",
+		"in html attribute":         "<div title=\"a" + `\n\n` + "b\">visible</div>\n",
+		"in html comment":           "<!--\nexample " + `\n\n` + "hidden\n-->\n",
+		"between inline html tags":  "See <span>a" + `\n\n` + "b</span> now.\n",
+	} {
+		response := s.fail("comment", entryJSON(t, s.finding(issue, comment)), "add")
+		if !strings.Contains(response["error"].(string), "real newline") {
+			t.Errorf("%s: correction guidance missing: %v", name, response)
+		}
+	}
+	for _, comment := range []string{
+		"### Minor Observation (Duplicate `DescribeExecution` Call)\n\n`Controller.Offer` calls it twice.",
+		"Use `" + `\n` + "` as a delimiter.",
+		"Use " + `\n` + "`separator`" + `\n` + " literally.",
+		"The " + `C:\new\notes` + " path is unavailable.",
+		"### Split\n\nUse `strings.Split(s, \"" + `\n\n` + "\")` or ``a`" + `\n\n` + "`` instead.",
+		"### Fenced\n\n```go\nfmt.Print(\"" + `\n\n` + "\")\n```\n\n~~~\nprintf '" + `\n\n` + "'\n~~~\n",
+		"### Indented\n\n    s = \"" + `\n\n` + "\"\n",
+		"### List and quote\n\n- Example:\n\n  ```text\n  " + `\n\n` + "\n  ```\n\n> ```text\n> " + `\n\n` + "\n> ```\n",
+		"### Paths\n\nPath " + `C:\new\notes\file.txt` + " and escaped " + `\\n\\n` + " stay as written; café ✓.",
+		"<details>\n<summary>Notes</summary>\n\nA real paragraph.\n</details>\n",
+		"<div>\nPath " + `C:\new\notes` + "\n</div>\n",
+		"### Fenced html\n\n```html\n<details>\ntext" + `\n\n` + "more\n</details>\n```\n",
+		"See <span>a" + `\n` + "b</span> now.\n",
+		"first" + `\n` + "<https://example.com>" + `\n` + "last",
+	} {
+		id := s.add(s.finding(issue, comment))
+		s.ok("", "remove", "--id", id)
+	}
+	fixed := "### Minor Observation (Duplicate `DescribeExecution` Call)\n\n`Controller.Offer` calls it twice."
+	s.add(s.finding(issue, fixed))
+	s.ok("", "finish")
+	findings, err := s.result(ProviderSource{Provider: "antigravity"})
+	if err != nil || len(findings) != 1 || findings[0].Comment != fixed {
+		t.Fatalf("findings=%+v err=%v", findings, err)
+	}
+}

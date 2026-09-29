@@ -2,7 +2,9 @@
 // API types so TypeScript mocks cannot conceal a Go wire mismatch.
 //
 // With no argument it decodes an extraction report Payload and prints the
-// branch result reporting would return with the decoded retries_remaining. With "join" it decodes a join report Payload
+// branch result reporting would return with the decoded retries_remaining.
+// "provider OUTCOME" decodes a provider Check-update Payload and prints a
+// result carrying that verified native outcome. With "join" it decodes a join report Payload
 // and each branch result, then prints the decoded decision and results.
 // "outputs" decodes the HostedOutputs parameter value through
 // hosted.LoadOutputs, and "deployment" decodes the deployment snapshot through
@@ -39,6 +41,8 @@ func main() {
 	switch {
 	case len(os.Args) == 1:
 		err = extraction(os.Stdin, os.Stdout)
+	case len(os.Args) == 3 && os.Args[1] == "provider":
+		err = provider(os.Stdin, os.Stdout, os.Args[2])
 	case len(os.Args) == 2 && os.Args[1] == "join":
 		err = join(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "outputs":
@@ -55,7 +59,7 @@ func main() {
 			"service":           "ReportFailed." + reviewstatus.ServiceFailureClass,
 		})
 	default:
-		err = fmt.Errorf("usage: reportcontract [join|outputs|deployment|keys|report-errors]")
+		err = fmt.Errorf("usage: reportcontract [provider OUTCOME|join|outputs|deployment|keys|report-errors]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -98,6 +102,19 @@ func extraction(in io.Reader, out io.Writer) error {
 		RetriesRemaining *int                      `json:"retries_remaining"`
 		Branch           reviewstatus.BranchResult `json:"branch"`
 	}{event.ExecutionARN, event.RetriesRemaining, branch})
+}
+
+// provider decodes a provider Check-update Payload and prints the result
+// reporting returns when it verifies the named branch's native outcome.
+func provider(in io.Reader, out io.Writer, outcome string) error {
+	var event reviewstatus.Event
+	if err := strict(in, &event); err != nil {
+		return err
+	}
+	if event.ProviderBranch == nil {
+		return fmt.Errorf("provider report has no branch identity")
+	}
+	return json.NewEncoder(out).Encode(reviewstatus.Result{Status: "in_progress", Native: &reviewstatus.NativeOutcome{BranchIdentity: *event.ProviderBranch, Outcome: outcome}})
 }
 
 func join(in io.Reader, out io.Writer) error {

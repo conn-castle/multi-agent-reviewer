@@ -1,8 +1,9 @@
 # Review qualification
 
 A successful infrastructure fixture is **not** evidence that MAR produces a
-complete, useful, correctly published review. A shipping PR must not be the
-first test of native review, extraction, or GitHub publication.
+complete, useful, correctly published review. Local qualification and deployment readbacks establish readiness to try the
+shipping PR, which is normally the first real end-to-end validation of the
+normal PR path. Qualify changed native CLI invocations before deployment.
 
 ## Gates
 
@@ -320,26 +321,89 @@ active predecessor tasks, lost launch responses and a deployment change during
 an unstarted claim. Real conditional DynamoDB transactions are covered by the
 loopback service qualification suite; ordinary unit tests skip that service test.
 
+`TestSignedResumeRecoversOnceThroughPublication` (`internal/recovery`) chains
+the production boundaries locally: the reporter creates the failed Check, its
+retry registers the recovery root and attaches **Resume review**, a synthetic
+HMAC-signed `check_run.requested_action` for that Check passes the production
+webhook, and the review-status composition (controller, then reporter) starts
+exactly one recovery generation. The new attempt Check supersedes the old one,
+five native results are reused, Codex runs once more, six extractions and
+grouping run, and the finalizer publishes one review on the pinned commit. The
+reporter then reads that publication back as **Review published**; clicks on the
+superseded or published Check start nothing. GitHub is an in-process
+substitute, provider outcomes are controlled test fixtures and storage is in
+memory, so it proves MAR's contracts, not GitHub delivery or UI.
+
 `hosted-fixture --usage-limit` is a credential-free failure injection: Codex's
 native attempt and other reviewers' extractions commit usage-limit failures. It
 uses the fixture workflow and does not publish GitHub reviews or prove provider
 capacity. Its success verdict means the injected outcomes were retained.
 
-Development deployment before `ship-pr` does not require these live recovery
-checks to have already passed. Before claiming recovery is fully qualified,
-the canary App must subscribe to Check run as well as Pull request; otherwise
-GitHub never delivers the button or Re-run. Separately qualify signed
-requested-action delivery, numeric
-administrator authorization, button removal/reappearance and Check presentation
-against the private canary. A completed Check cannot return to `in_progress`;
-each recovery therefore creates a same-name Check with a distinct attempt identity.
-Verify a failed original, a running recovery and a successful recovery under a
-required-check ruleset: running must block merging and successful must permit it
-without altering the original failure or weakening the ruleset. If the old failure
-still blocks, stop for a user decision rather than changing it to neutral. Primary
-GitHub docs do not establish latest-same-name App Check mergeability, so local
-fixtures cannot satisfy this gate. Visible button delivery is also still unproven.
-After candidate deployment, verify a
-manual recovery through publication/readback, then a distinct real-provider canary
-with available Codex capacity. Offline replay and injected failures do not satisfy
-those live gates. Required CI never calls a live account.
+### Hosted resume canary
+
+The repeatable hosted qualification is the resume canary, an opt-in
+development workflow that exists only when the stack is synthesized with
+`-c resumeCanaryRepository=<owner>/<name>`. It is absent by default, and
+`scripts/package-release.mjs` passes no such context when it builds release
+templates.
+It runs the live admission, preparation, Check reporting, recovery controller
+and finalizer publication against real GitHub, but its reviewers, extraction
+and grouping are the credential-free fixture tasks: no provider or model is
+called. Its original attempt commits an injected Codex usage limit and
+usage-limit extractions, the eligible PR 31 shape; every recovery generation
+runs the same fixture tasks with success. Only an operator with AWS
+permission to start it can do so, only for that repository and only as a
+manual start: the webhook cannot start it, its first state rejects any other
+repository or an automatic start, that rejection opens no Check, and a
+recovery always runs on the workflow of its original execution. AWS resources
+used by the run are billed normally.
+
+Check run events need no App setting: GitHub subscribes an App with Checks
+write permission automatically. Prerequisites: a private canary repository with
+the MAR App installed, review settings for it enabling Codex and at least one
+other reviewer (the start refuses anything less, because recovery can only
+prove reuse of a sibling that succeeded), a disposable pull request, and a
+signed-in GitHub account that is the MAR owner or a management administrator.
+
+1. `go run ./cmd/reviewer hosted-start --resume-canary --repo <owner>/<name> --pr <number> --providers codex,<sibling>`
+   passes only when the injected outcomes are committed and prints the run
+   ID. It checks retained artifacts only, not GitHub.
+2. On the pull request, confirm the **Multi-Agent Review** Check for that run
+   shows "Review incomplete — action required" with **Resume review**. If it
+   does not, investigate the run's `review_report_completed` and
+   `review_resume_unavailable` records; the run is not ready. Otherwise choose
+   **Resume review** and confirm a `webhook_decision` record with status `202`
+   for that `check_run` delivery.
+3. Confirm exactly one `resume-<run-id>-1` execution on the canary workflow.
+   `--providers` selects provider types, so every enabled instance of them
+   runs. In `runs/<run-id>/recovery/1/execution-input.json`, each successful
+   sibling instance has `reuse_native: true` and its original
+   `provider_attempt_id`, and each failed Codex instance has a new attempt ID;
+   that execution's history shows one review task per failed Codex instance,
+   none for reused siblings, and an extraction task for every instance.
+4. Confirm the new attempt Check runs and then shows "Review published", the
+   old Check reads "Superseded by recovery attempt 1" without its button, and
+   exactly one submitted review exists on the pinned commit
+   (`gh api repos/<owner>/<name>/pulls/<number>/reviews`). The fixture review
+   text is not assessed.
+5. Choose **Resume review** or **Re-run** again on both Checks, and from an
+   account without management access; no `resume-<run-id>-2` execution starts.
+6. Close the pull request without merging (`gh pr close <number> --repo
+   <owner>/<name>`).
+
+This proves GitHub delivery, authorization, recovery lineage, native-output
+reuse, Check transitions and single publication on the deployed candidate. It
+does not prove a provider's own usage-limit wording, real provider capacity or
+provider review content; normal `ship-pr` remains the first real review
+validation, and the canary is not a prerequisite for it.
+
+A completed Check cannot return to `in_progress`; each recovery therefore
+creates a same-name Check with a distinct attempt identity. MAR is not a
+required check here. Only if requiring it is proposed, separately verify under
+a required-check ruleset that a running recovery blocks merging and a successful
+one permits it without altering the original failure or weakening the ruleset;
+primary GitHub docs do not establish latest-same-name App Check mergeability.
+If the old failure still blocks, stop for a user decision rather than changing
+it to neutral. Offline replay does not satisfy these live gates, and the
+canary's injected failures qualify recovery, not provider behavior. Required CI
+never calls a live account.

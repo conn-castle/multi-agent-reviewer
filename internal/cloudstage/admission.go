@@ -236,13 +236,24 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 		return result, err
 	}
 	result.Handoff = manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
-	// Reporting already understands this policy artifact; no GitHub check is
-	// created for a review that was never admitted.
+	// Reporting reads this policy artifact. Duplicate and unchanged heads stay
+	// silent; a capped head gets a skipped Check naming the shared checkpoint
+	// this decision saw, which is the reporter's only source for it.
 	if result.Decision != "accepted" {
 		step("write_policy_result")
 		body = []byte(fmt.Sprintf(`{"duplicate_head":%t,"review_limit_reached":%t}`, result.Decision == "duplicate_head", result.Decision == "review_limit_reached"))
 		if result.Decision == "no_changes" {
 			body = []byte(`{"duplicate_head":false,"review_limit_reached":false,"no_changes":true}`)
+		}
+		if result.Decision == "review_limit_reached" {
+			body, err = json.Marshal(struct {
+				Duplicate  bool                       `json:"duplicate_head"`
+				Limit      bool                       `json:"review_limit_reached"`
+				Checkpoint *reviewprogress.Checkpoint `json:"checkpoint"`
+			}{Limit: true, Checkpoint: a.Checkpoint})
+			if err != nil {
+				return result, failure.Wrap("admission policy result could not be encoded", err)
+			}
 		}
 		size, sum = artifacts.HashBytes(body)
 		key = artifacts.RunPrefix(req.RunID) + "/preparation.json"

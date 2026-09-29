@@ -592,7 +592,11 @@ Map selected reviewer instances
     task error -> catch and continue so siblings finish
   reconcile the native outcome
   unreconciled -> extraction skipped_native_failure
-  run extraction task (a failed native review commits no extraction)
+  report the provider Check; it returns this branch's verified native outcome
+  verified committed native failure -> report extraction skipped_native_failure
+    without launching a task
+  otherwise run extraction task (its own guard still skips a failed native
+    review, which commits no extraction)
     task error -> record extraction launch failure with task ARN and cause
   derive extraction status from verified artifacts
 after every branch ends
@@ -1260,11 +1264,11 @@ the SHA-256 HMAC over the original request bytes using an SSM SecureString secre
 and checks the configured installation. `pull_request` actions `opened`,
 `reopened`, `synchronize`, and `ready_for_review` on open PRs trigger the enabled
 reviewer instances, including draft PRs. Other pull request actions do not start
-work. The App also subscribes to `check_run`. `requested_action` with identifier
+work. GitHub automatically subscribes Apps with Checks write permission to
+`check_run`; new Apps also list it explicitly, and older pull-request-only Apps
+receive it without a settings change. `requested_action` with identifier
 `resume_review`, and `rerequested`, request manual recovery of an eligible
-usage-limit failure; they do not start a fresh review. An App created before
-that subscription receives neither event until Check run is enabled in its
-GitHub App settings.
+usage-limit failure; they do not start a fresh review.
 Each handled request emits a structured receipt and terminal decision with safe delivery
 correlation, HTTP status, reason, duration, and run/execution identity when started.
 Payloads, signatures, and credentials are excluded. Receipt without a decision is
@@ -1331,8 +1335,13 @@ Automatic triggers for an already admitted head finish as `duplicate_head`.
 Explicit `hosted-start` requests bypass head deduplication and the limit, neither
 consuming nor resetting the automatic allowance. Increasing the limit permits
 future automatic triggers; it does not rerun previous rejected executions.
-An exhausted allowance is silent: no GitHub check, comment, or reaction is
-created for that trigger. Neither limit nor duplicate-head exits launch Fargate.
+An exhausted allowance is reported, not reviewed: admission's policy result
+records the shared checkpoint it saw, and the reporter creates one completed
+skipped Check on the resolved head, attributed to the PR and reused by later
+triggers for the same PR and head, with no comment, reaction, recovery action or
+review work. Its text describes that automatic trigger's admission-time
+snapshot. A missing or invalid head or checkpoint record fails the report. Duplicate heads and no-change commits stay
+silent. Neither limit nor duplicate-head exits launch Fargate.
 Status reporting waits for the preparation result before opening a check.
 Admitted failures still report explicitly;
 silence is not a successful review of the current head.
@@ -1362,11 +1371,14 @@ each provider and on later workflow transitions/failures. No container task can
 write review progress. Checkpoint errors remain explicit, but do not suppress
 GitHub status reporting or prevent publication/history work from being attempted.
 An older admission finishing late cannot replace a newer checkpoint. Preparation
-selects one common native-review range using the previous successful head only
+selects one common native-review range using the shared checkpoint head only
 when it remains an ancestor and the PR base is unchanged. Otherwise all reviewers
 perform a full review with a recorded reason. Model/reasoning changes do not
 invalidate the shared checkpoint. The complete checkout and full postable PR diff remain available. Manifests, published bodies and Checks identify
-the shared range; a clean incremental review does not reassess earlier findings.
+the shared range as "changes since the shared review checkpoint"; a clean
+incremental review does not reassess earlier findings, and Checks and published
+bodies say that a failed or newly added reviewer does not separately review the
+earlier changes.
 Provider types are derived from selected reviewer instances and their frozen
 settings rather than repeated in new `run-manifest.v2` preparation manifests.
 Historical examples remain unchanged; the obsolete v1 schema and runtime contract
@@ -1403,8 +1415,9 @@ is required; the configuration document uses Standard SSM and existing S3.
 
 Step Functions branches on the admission Lambda's returned decision. Admission
 writes `runs/<run-id>/preparation.json` for policy skips; preparation writes it
-for preparation outcomes. The reporter reads this artifact. Successful policy
-skips stay silent and do not open or update a GitHub Check. Missing/invalid
+for preparation outcomes. The reporter reads this artifact. Duplicate-head and
+no-change skips stay silent and do not open or update a GitHub Check; a capped
+head gets the skipped Check described above. Missing/invalid
 results and S3 failures fail the workflow and remain visible; they are not
 interpreted as successful policy skips.
 Full native review history remains in S3/Aurora, independently of admission state.
@@ -1511,11 +1524,23 @@ provider runners.
 
 ## Manual recovery after a usage limit
 
+A development stack synthesized with the `resumeCanaryRepository` context adds
+a resume-canary workflow for recovery qualification: the live workflow's
+admission, preparation, reporting and finalizer with the credential-free fixture
+review, extraction and grouping tasks. Only an operator can start it (the
+webhook role cannot), its first state accepts only the configured repository
+and non-automatic input. Rejection fails the execution as
+`resume_canary_target_rejected` before admission and writes no preparation or
+head record; the terminal reporter returns without a Check, because the input
+repository may not be the canary repository. Its fixture outcomes fail only
+the original attempt, and recoveries start on the original execution's
+workflow. It is absent unless a synthesis sets that context;
+`scripts/package-release.mjs` sets none.
+
 `check_run.requested_action` with identifier `resume_review` and GitHub's
 `check_run.rerequested` both request bounded recovery of the original logical
-review. New Apps subscribe to `pull_request` and `check_run`. An App connected
-earlier receives only pull request events until Check run is enabled under
-Permissions & events; until then these controls never reach the webhook. The
+review. Checks write permission subscribes every MAR App to `check_run`
+automatically; new Apps also list it next to `pull_request`. The
 signed webhook queues the event to the serialized reporter; it does
 not turn either event into a fresh `hosted-start`. An IAM-only authorizer, using
 the management image in `authorize-review` mode, checks the numeric sender against
@@ -1599,7 +1624,11 @@ immutable S3 completion manifests onto one `Multi-Agent Review` Check per run.
 Preparation retains the resolved head before cloning when possible; the complete
 run manifest remains the canonical review snapshot. A failed early preparation
 with no recorded snapshot is labeled explicitly as not having reviewed the
-current head. Successful duplicate-head suppression produces no additional Check.
+current head. A `resume_canary_target_rejected` execution is not that
+preparation failure and produces no Check. The reporter logs
+`review_report_canary_target_rejected` and returns status `ignored` without
+naming a run, because this rejection is not an admitted review. Successful
+duplicate-head suppression produces no additional Check.
 
 The workflow invokes reporting after preparation, after each provider finishes,
 after each extraction, after grouping, and after finalization (including caught

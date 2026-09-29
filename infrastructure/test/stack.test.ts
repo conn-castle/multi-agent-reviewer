@@ -1161,11 +1161,21 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         ]);
         continue;
       }
-      expect(state.Output).toBe(
-        name.endsWith("ReportComplete")
-          ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
-          : "{% $states.input %}",
-      );
+      if (name.endsWith("ReportProvider")) {
+        // The only result kept is this branch's verified native outcome;
+        // a failed report keeps the input and the branch extracts.
+        expect(state.Output).toContain('"native_outcome"');
+        expect(
+          (state.Arguments as { Payload: Record<string, unknown> }).Payload
+            .provider_branch,
+        ).toBeDefined();
+      } else {
+        expect(state.Output).toBe(
+          name.endsWith("ReportComplete")
+            ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
+            : "{% $states.input %}",
+        );
+      }
       const catches = state.Catch as Array<Record<string, unknown>>;
       expect(catches).toEqual(
         expect.arrayContaining([
@@ -1663,15 +1673,95 @@ test("each branch extracts after its own review and maps every outcome to a type
   // Expected results are authored from the branch contract: only the trusted
   // reader's typed status for this branch survives; every other outcome is an
   // explicit failure.
+  // The provider report's verified native outcome for this branch.
+  const native = (
+    outcome: string,
+    overrides: Record<string, unknown> = {},
+  ): TaskOutcome => ({
+    result: {
+      Payload: {
+        run_id: "r0000000000000001",
+        native: { ...identity, outcome, ...overrides },
+      },
+    },
+  });
   const scenarios: Array<{
     name: string;
     responses: Partial<Record<BranchCall["kind"] | "progress", TaskOutcome>>;
     reconciliation: string;
     extraction: string;
     extracted: boolean;
+    reported?: boolean;
     failure?: Failure;
     unreconciledError?: string;
   }> = [
+    {
+      name: "verified native failure reports its skip without a task",
+      responses: {
+        progress: native("failed"),
+        reporting: derived("skipped_native_failure"),
+      },
+      reconciliation: "recorded",
+      extraction: "skipped_native_failure",
+      extracted: false,
+      reported: true,
+    },
+    {
+      name: "reconciled launch failure reports its skip without a task",
+      responses: {
+        review: { error: { Error: "States.TaskFailed", Cause: "pull" } },
+        reconciler: {
+          result: { Payload: { status: "recorded", launch_attempt: 0 } },
+        },
+        progress: native("failed"),
+        reporting: derived("skipped_native_failure"),
+      },
+      reconciliation: "recorded",
+      extraction: "skipped_native_failure",
+      extracted: false,
+      reported: true,
+    },
+    {
+      name: "skip report unavailable after retries",
+      responses: {
+        progress: native("failed"),
+        reporting: { error: { Error: "ReportFailed.service" } },
+      },
+      reconciliation: "recorded",
+      extraction: "failed",
+      extracted: false,
+      reported: true,
+    },
+    {
+      name: "verified native success extracts",
+      responses: {
+        progress: native("success"),
+        reporting: derived("recorded"),
+      },
+      reconciliation: "recorded",
+      extraction: "recorded",
+      extracted: true,
+    },
+    {
+      name: "failure verified for another attempt still extracts",
+      responses: {
+        progress: native("failed", { provider_attempt_id: "a2" }),
+        reporting: derived("skipped_native_failure"),
+      },
+      reconciliation: "recorded",
+      extraction: "skipped_native_failure",
+      extracted: true,
+    },
+    {
+      name: "untyped native outcome still extracts",
+      responses: {
+        progress: native("skipped"),
+        reporting: derived("recorded"),
+      },
+      reconciliation: "recorded",
+      extraction: "recorded",
+      extracted: true,
+    },
     {
       name: "verified extraction",
       responses: { reporting: derived("recorded") },
@@ -1840,6 +1930,9 @@ test("each branch extracts after its own review and maps every outcome to a type
         },
       );
       const label = `${machine}: ${scenario.name}`;
+      // Without a provider report the fixture machine always extracts.
+      const extracted =
+        scenario.extracted || (fixture && scenario.reported === true);
       const reporting = scenario.responses.reporting;
       const reportError =
         reporting && "error" in reporting ? reporting.error.Error : undefined;
@@ -1859,7 +1952,7 @@ test("each branch extracts after its own review and maps every outcome to a type
       const extracts = calls.filter((call) => call.kind === "extract");
       expect({ label, extracts: extracts.length }).toEqual({
         label,
-        extracts: scenario.extracted ? 1 : 0,
+        extracts: extracted ? 1 : 0,
       });
       const reports = calls.filter(
         (call) =>
@@ -1867,8 +1960,23 @@ test("each branch extracts after its own review and maps every outcome to a type
           call.args.Payload.extraction &&
           !call.args.Payload.extraction.retry_probe,
       );
-      expect(reports).toHaveLength(scenario.extracted ? 1 : 0);
-      if (!scenario.extracted) continue;
+      const reported = extracted || scenario.reported === true;
+      expect({ label, reports: reports.length }).toEqual({
+        label,
+        reports: reported ? 1 : 0,
+      });
+      // The Check update names this branch whenever the live machine reports.
+      for (const call of calls.filter(
+        (call) => call.kind === "reporting" && !call.args.Payload.extraction,
+      )) {
+        expect(call.args.Payload.provider_branch).toEqual(identity);
+      }
+      if (!extracted) {
+        if (reported) {
+          expect(reports[0].args.Payload.extraction.task_failure).toBeNull();
+        }
+        continue;
+      }
       expect(cloudRequest(extracts[0].args)).toEqual({
         run_id: "r0000000000000001",
         bucket: "mar-artifacts",
@@ -1906,7 +2014,10 @@ test("each branch extracts after its own review and maps every outcome to a type
       simulated++;
     }
   }
-  expect(simulated).toBe(2 * scenarios.filter((s) => s.extracted).length);
+  expect(simulated).toBe(
+    scenarios.filter((s) => s.extracted).length +
+      scenarios.filter((s) => s.extracted || s.reported).length,
+  );
 });
 
 test("a proven pre-start extraction pull retries without retaining the old failure", async () => {
@@ -2301,7 +2412,26 @@ test("synthesized extraction handoff round-trips the actual Go reporting API", a
     normalization_attempt_id: "n0000000000000001",
     providers: [item],
   };
-  for (const definition of Object.values(boundMachines(synth()))) {
+  for (const [machine, definition] of Object.entries(boundMachines(synth()))) {
+    // A Go-verified committed native failure skips the extraction task on
+    // the live machine; the extraction report still decodes as usual.
+    const { calls } = await runBranch(definition, execution, item, (call) => {
+      if (call.kind === "reporting" && !call.args.Payload.extraction)
+        return {
+          result: {
+            Payload: reportContract(["provider", "failed"], call.args.Payload),
+          },
+        };
+      if (call.kind === "reporting")
+        return {
+          result: { Payload: reportContract([], call.args.Payload) },
+        };
+      return { result: {} };
+    });
+    expect({
+      machine,
+      extracts: calls.filter((call) => call.kind === "extract").length,
+    }).toEqual({ machine, extracts: machine === "fixture" ? 1 : 0 });
     for (const failed of [false, true]) {
       let serializedBranch: unknown;
       let decoded: any;
@@ -4684,4 +4814,231 @@ test("paid resume authorization has no public URL and keeps OAuth out of webhook
     if (prefix === "ReviewStatus")
       expect(fn.Properties.ReservedConcurrentExecutions).toBe(1);
   }
+});
+
+function synthCanary(repository = "acme/canary"): Template {
+  const stack = new ReviewerStack(shippedApp(), "Test", {
+    ...releaseImages,
+    env: { account: "333344445555", region: "us-east-1" },
+    githubAppId: 4697897,
+    githubInstallationId: 156094796,
+    githubPrivateKeyParameterName:
+      "/multi-agent-reviewer/github-app/conn-castle/private-key",
+    artifactBucketName: "mar-v3-development-artifacts-333344445555",
+    resumeCanaryRepository: repository,
+  });
+  return Template.fromStack(stack);
+}
+
+function canaryMachine(template: Template): Record<string, any> {
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
+  const [, machine] = Object.entries(machines).find(([id]) =>
+    id.startsWith("ResumeCanaryMachine"),
+  )!;
+  return JSON.parse(binding(machine.Properties.DefinitionString));
+}
+
+test("the default synthesis has no resume canary and rejects an invalid target", () => {
+  for (const template of [synth()]) {
+    expect(
+      Object.keys(
+        template.findResources("AWS::StepFunctions::StateMachine"),
+      ).some((id) => id.startsWith("ResumeCanaryMachine")),
+    ).toBe(false);
+  }
+  expect(() => synthCanary("not a repository")).toThrow(
+    "resumeCanaryRepository must be owner/name",
+  );
+});
+
+// The resume canary is the only recovery qualification path that reaches
+// GitHub: live admission, preparation, reporting, recovery and publication,
+// fixture review/extraction/grouping tasks without provider credentials, and
+// no start path from the webhook.
+test("resume canary is operator-only, credential-free and reports like the live workflow", () => {
+  const template = synthCanary();
+  const resources = template.toJSON().Resources as Record<string, any>;
+  const [canaryId] = Object.entries(resources).find(
+    ([id, r]) =>
+      id.startsWith("ResumeCanaryMachine") &&
+      r.Type === "AWS::StepFunctions::StateMachine",
+  )!;
+  const [liveId] = Object.entries(resources).find(
+    ([id, r]) =>
+      id.startsWith("ReviewMachine") &&
+      r.Type === "AWS::StepFunctions::StateMachine",
+  )!;
+  const definition = JSON.stringify(
+    resources[canaryId].Properties.DefinitionString,
+  );
+  const taskDefinitions = [
+    ...definition.matchAll(/"Ref":"([A-Za-z]+Task[A-F0-9]{8})"/g),
+  ].map((match) => match[1]);
+  expect(taskDefinitions.length).toBeGreaterThan(4);
+  for (const task of taskDefinitions) {
+    if (/Review|Extract|Normalize/.test(task)) {
+      expect(task).toMatch(/^Fixture/);
+    }
+  }
+  expect(taskDefinitions.some((t) => t.startsWith("PrepareTask"))).toBe(true);
+  expect(taskDefinitions.some((t) => t.startsWith("FinalizeTask"))).toBe(true);
+  const startGrants = (role: string) =>
+    Object.values(resources)
+      .filter(
+        (r) =>
+          (r.Type === "AWS::IAM::Policy" &&
+            JSON.stringify(r.Properties.Roles).includes(role)) ||
+          false,
+      )
+      .flatMap((r) => r.Properties.PolicyDocument.Statement)
+      .filter((st: any) =>
+        JSON.stringify(st.Action).includes("states:StartExecution"),
+      )
+      .map((st: any) => JSON.stringify(st.Resource));
+  const webhookRole = Object.keys(resources).find((id) =>
+    /^WebhookServiceRole[A-F0-9]{8}$/.test(id),
+  )!;
+  const reportingRole = Object.keys(resources).find((id) =>
+    /^ReviewStatusServiceRole[A-F0-9]{8}$/.test(id),
+  )!;
+  expect(startGrants(webhookRole).join()).toContain(liveId);
+  expect(startGrants(webhookRole).join()).not.toContain(canaryId);
+  // Recovery starts on the original workflow, so reporting may start both.
+  expect(startGrants(reportingRole).join()).toContain(liveId);
+  expect(startGrants(reportingRole).join()).toContain(canaryId);
+  const rule = Object.entries(resources).find(([id]) =>
+    id.startsWith("ReviewStatusTerminal"),
+  )![1];
+  expect(JSON.stringify(rule.Properties.EventPattern)).toContain(canaryId);
+  const outputs = Object.entries(resources).find(([id]) =>
+    id.startsWith("HostedOutputs"),
+  )![1];
+  const value = JSON.stringify(outputs.Properties.Value);
+  expect(value).toContain("resumeCanaryStateMachineArn");
+  expect(value).toContain('\\"resumeCanaryRepository\\":\\"acme/canary\\"');
+});
+
+test("resume canary accepts only its repository and manual or recovery input", async () => {
+  const definition = canaryMachine(synthCanary("Acme/Canary"));
+  const target = definition.States[definition.StartAt];
+  const accepts = async (input: Record<string, unknown>) =>
+    evaluateField(target.Choices[0].Condition, { input });
+  expect(await accepts({ repository: "acme/canary", automatic: false })).toBe(
+    true,
+  );
+  expect(
+    await accepts({ repository: "ACME/canary", recovery: { generation: 1 } }),
+  ).toBe(true);
+  expect(await accepts({ repository: "acme/other", automatic: false })).toBe(
+    false,
+  );
+  expect(await accepts({ repository: "acme/canary", automatic: true })).toBe(
+    false,
+  );
+  expect(definition.States[target.Default]).toEqual({
+    Type: "Fail",
+    Error: "resume_canary_target_rejected",
+  });
+  expect(definition.States[target.Choices[0].Next].Type).toBe("Choice");
+});
+
+// The original attempt carries the injected Codex usage limit and extraction
+// usage limits into fixture tasks; every recovery generation gets success, and
+// a reused native review extracts again with success.
+test("resume canary injects its usage limit into the original attempt only", async () => {
+  const definition = canaryMachine(synthCanary());
+  const execution = {
+    run_id: "r0000000000000001",
+    bucket: "mar-artifacts",
+    repository: "acme/canary",
+    pull_number: 7,
+    normalization_attempt_id: "n0000000000000001",
+  };
+  const codex = {
+    provider: "codex",
+    reviewer_id: "codex",
+    provider_attempt_id: "a0000000000000001",
+    product_outcome: "usage_limit",
+  };
+  const claude = {
+    provider: "claude",
+    reviewer_id: "claude",
+    provider_attempt_id: "a0000000000000002",
+    product_outcome: "extraction_usage_limit",
+  };
+  const requests = async (
+    item: Record<string, unknown>,
+    input: Record<string, unknown>,
+  ) => {
+    const { calls } = await runBranch(definition, input, item, () => ({
+      result: {},
+    }));
+    return calls
+      .filter((call) => call.kind === "review" || call.kind === "extract")
+      .map((call) => ({ kind: call.kind, request: cloudRequest(call.args) }));
+  };
+  const original = { ...execution, providers: [codex, claude] };
+  expect(await requests(codex, original)).toEqual([
+    {
+      kind: "review",
+      request: expect.objectContaining({
+        product_outcome: "usage_limit",
+        fixture: true,
+      }),
+    },
+    {
+      kind: "extract",
+      request: expect.objectContaining({
+        product_outcome: "usage_limit",
+        fixture: true,
+      }),
+    },
+  ]);
+  const recovery = {
+    ...original,
+    recovery: { generation: 1 },
+    providers: [codex, { ...claude, reuse_native: true }],
+  };
+  expect(await requests(codex, recovery)).toEqual([
+    {
+      kind: "review",
+      request: expect.objectContaining({ product_outcome: "success" }),
+    },
+    {
+      kind: "extract",
+      request: expect.objectContaining({ product_outcome: "success" }),
+    },
+  ]);
+  expect(await requests({ ...claude, reuse_native: true }, recovery)).toEqual([
+    {
+      kind: "extract",
+      request: expect.objectContaining({ product_outcome: "success" }),
+    },
+  ]);
+  // The canary's finalizer publishes; the fixture workflow's never does.
+  const finalizeRequest = async (machine: Record<string, any>) => {
+    const finalize = Object.values(machine.States as Record<string, any>).find(
+      (s) => JSON.stringify(s.Arguments ?? {}).includes("FinalizeTask"),
+    );
+    const value =
+      finalize.Arguments.Overrides.ContainerOverrides[0].Environment.find(
+        (v: any) => v.Name === "MAR_CLOUD_REQUEST",
+      ).Value;
+    return JSON.parse(
+      (await evaluateField(value, { input: original })) as string,
+    );
+  };
+  expect(await finalizeRequest(definition)).toMatchObject({
+    fixture: true,
+    skip_github: false,
+  });
+  const machines = boundMachines(synth());
+  expect(await finalizeRequest(machines.fixture)).toMatchObject({
+    fixture: true,
+    skip_github: true,
+  });
+  expect(await finalizeRequest(machines.live)).toMatchObject({
+    fixture: false,
+    skip_github: false,
+  });
 });

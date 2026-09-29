@@ -134,7 +134,8 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 			req := admissionRequest()
 			req.Automatic = true
 			raw, _ := json.Marshal(req)
-			p := &admissionProgress{err: tc.err, saved: reviewprogress.Admission{Rejection: tc.reason, RunID: req.RunID, Automatic: true, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
+			checkpoint := &reviewprogress.Checkpoint{Ordinal: 3, Head: strings.Repeat("c", 40), Base: strings.Repeat("b", 40)}
+			p := &admissionProgress{err: tc.err, saved: reviewprogress.Admission{Rejection: tc.reason, RunID: req.RunID, Automatic: true, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Checkpoint: checkpoint}}
 			s := &admissionStore{conflict: artifacts.ErrConditionalConflict}
 			h := Host{Store: s, Progress: p, Mint: func(context.Context, string, string, bool) (string, error) { return "synthetic", nil }, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
 				return prepare.PullIdentity{RepositoryID: 42, Head: p.saved.Head, Base: p.saved.Base}, nil
@@ -154,8 +155,13 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 					t.Fatalf("rejected admission must fail validation: %v", err)
 				}
 			}
-			if !strings.Contains(string(s.objects[artifacts.RunPrefix(req.RunID)+"/preparation.json"]), "true") {
+			policy := string(s.objects[artifacts.RunPrefix(req.RunID)+"/preparation.json"])
+			if !strings.Contains(policy, "true") {
 				t.Fatal("reporter policy artifact missing")
+			}
+			// Only a capped head is reported, with the checkpoint this decision saw.
+			if strings.Contains(policy, `"checkpoint":{"ordinal":3,"head":"`+checkpoint.Head+`","base":"`+checkpoint.Base+`"}`) != (tc.reason == "review_limit_reached") {
+				t.Fatalf("policy=%s", policy)
 			}
 		})
 	}

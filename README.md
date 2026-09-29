@@ -71,7 +71,8 @@ The CDK stack exposes a `WebhookUrl` backed by a scale-to-zero Lambda so the
 installer can include the exact URL in the App Manifest. Before onboarding it is
 inert: missing authentication/configuration cannot start a review. The installer
 receives and stores the matching SSM webhook secret automatically and subscribes
-only to **Pull request** events. No secret appears in source, command arguments,
+to **Pull request** and **Check run** events; GitHub also delivers Check run events
+to any App with Checks write permission. No secret appears in source, command arguments,
 files, or logs.
 
 Opening, reopening, updating, or marking an open PR ready starts enabled agents,
@@ -100,7 +101,9 @@ verdicts. Repository rules still determine mergeability.
 Duplicate-head runs do not create another Check. Preparation failures use the
 resolved head when available. If preparation failed before a snapshot identity
 was recorded, the Check explicitly states that it is attached to the PR's current
-head and does **not** claim that commit was reviewed.
+head and does **not** claim that commit was reviewed. A resume-canary start
+rejected before admission (`resume_canary_target_rejected`) is not this case
+and opens no Check.
 
 Reporting runs in a separate scale-to-zero Lambda. Status requests have bounded
 retries; unresolved errors appear in its CloudWatch logs and failed invocations

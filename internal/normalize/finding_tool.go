@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 )
 
 // FindingSelection is one accepted tool entry. Offsets address the immutable
@@ -413,6 +417,9 @@ func validateComment(comment string) error {
 	if err := validateMarkdown(comment, "comment"); err != nil {
 		return rejected("comment", "%s", reviewer.FailureMessage(err))
 	}
+	if escapedParagraphBreak(comment) {
+		return rejected("comment", `comment prose contains an escaped paragraph break (backslash-n written twice, such as \n\n), which GitHub shows as text: separate paragraphs with real newline characters. In the JSON string, write the escape \n, which decodes to a newline; never put \n in a shell string that a JSON encoder then escapes. Escapes inside Markdown code are kept as written. The same break inside a raw HTML block is rejected, because that text is not Markdown code`)
+	}
 	if strings.Contains(comment, MarkerSentinel) {
 		return rejected("comment", "comment contains the reserved MAR publication marker %q", MarkerSentinel)
 	}
@@ -420,6 +427,77 @@ func validateComment(comment string) error {
 		return rejected("credential", "comment appears to contain a credential; remove it")
 	}
 	return nil
+}
+
+// escapedBlockBreak is two escaped line breaks in a row, as a shell-built
+// string leaves "\n\n" or "\r\n\r\n" once a JSON encoder escapes it. The "?"
+// quantifies the escaped-CR group; quantifying only "r" matches a doubled
+// backslash instead of the paragraph break. A single backslash-n, as in a
+// Windows path, is ordinary text.
+var escapedBlockBreak = regexp.MustCompile(`(?:(?:\\r)?\\n){2}`)
+
+// escapedParagraphBreak reports whether prose in the CommonMark comment
+// contains an escaped paragraph break. Markdown code spans and code blocks
+// are skipped. A raw HTML block is not: CommonMark leaves its contents
+// unparsed, and GitHub may render that text, so the block source is checked
+// like prose. An inline raw HTML tag or autolink only separates the text
+// around it; visible text between tags is ordinary prose. The comment is
+// never rewritten.
+func escapedParagraphBreak(comment string) bool {
+	source := []byte(comment)
+	var prose bytes.Buffer
+	found := false
+	_ = ast.Walk(goldmark.DefaultParser().Parse(text.NewReader(source)), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		switch node := n.(type) {
+		case *ast.CodeSpan, *ast.RawHTML, *ast.AutoLink:
+			// Skipped inline code, an inline HTML tag, and an autolink still
+			// separate the prose around them, so escapes on either side are
+			// never joined into one break. An autolink has no child text
+			// node. Text between inline tags is a sibling text node.
+			if entering {
+				prose.WriteByte(0)
+			}
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeBlock, *ast.FencedCodeBlock:
+			return ast.WalkSkipChildren, nil
+		case *ast.HTMLBlock:
+			if entering {
+				prose.Write(htmlBlockSource(node, source))
+				return ast.WalkSkipChildren, nil
+			}
+		case *ast.Text:
+			if entering {
+				prose.Write(node.Segment.Value(source))
+				if node.SoftLineBreak() || node.HardLineBreak() {
+					prose.WriteByte('\n')
+				}
+			}
+		}
+		if n.Type() == ast.TypeBlock && !entering {
+			if escapedBlockBreak.Match(prose.Bytes()) {
+				found = true
+				return ast.WalkStop, nil
+			}
+			prose.Reset()
+		}
+		return ast.WalkContinue, nil
+	})
+	return found
+}
+
+// htmlBlockSource is the raw CommonMark HTML block, including its closing
+// line when the block has one. The whole source is scanned: tags, attributes
+// and comments are not separated from visible text.
+func htmlBlockSource(node *ast.HTMLBlock, source []byte) []byte {
+	raw := node.Lines().Value(source)
+	if !node.HasClosure() {
+		return raw
+	}
+	closure := node.ClosureLine.Value(source)
+	out := make([]byte, 0, len(raw)+len(closure))
+	out = append(out, raw...)
+	out = append(out, closure...)
+	return out
 }
 
 func validateLocation(body string, e FindingSelection) error {

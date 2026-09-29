@@ -312,15 +312,21 @@ or `identity_mismatch` (workflow wiring), or `invalid_report_error`,
 contract). `review_join` is ERROR when the decision is not `passed` or any
 instance is missing or invalid. When reporting stops before the record can be
 retained, `review_join_unretained` keeps the decision visible with `reason`
-`outside_workflow`, `describe_failed`, `invalid_input`, or
-`combined_with_extraction`; a failed write logs `review_join_storage_failed`
-with the structured `service` diagnosis and `lambda_request_id`.
+`outside_workflow`, `describe_failed`, `canary_target_rejected`,
+`invalid_input`, or `combined_with_extraction`; a failed write logs
+`review_join_storage_failed` with the structured `service` diagnosis and
+`lambda_request_id`. A canary execution whose Step Functions error is
+`resume_canary_target_rejected` never reaches admission and opens no Check.
+The reporter logs INFO `review_report_canary_target_rejected` with
+`execution_arn` and returns status `ignored` without naming a run, because
+the rejection is not an admitted review. `review_join_unretained` is emitted
+on that path only when the request also carried a join observation.
 
 Checks show workflow admission time and link other PR commits/Checks. Admitted runs
 finish and attempt otherwise-valid publication against their original head even
 after updates or merge. GitHub rejection is an explicit failure, not a silent skip.
-Automatic no-change triggers are decided during admission against the last
-successful head on the same PR base. They retain a `no_changes` policy result
+Automatic no-change triggers are decided during admission against the shared
+review checkpoint on the same PR base. They retain a `no_changes` policy result
 without starting reviewer tasks or creating a Check, review, or reaction; they do
 not consume a follow-up slot. A missing prior commit gets the existing full
 review fallback; other GitHub comparison failures stop admission explicitly
@@ -390,6 +396,7 @@ Common records:
 | `finalization_completed` | ERROR on failure | `run_id`, `review_classification`, `failed`, `phase`, `failure`, `publication_created`, `publication_reused`, `review_id`, `fidelity_warnings`, `history_recorded`, `duration_ms`, plus `reason`, `sqlstate`, and `github_reason`, each only when known |
 | `database_connect_attempt_failed` / `database_connect_recovered` | WARN / INFO | `attempt`, `retry`, `reason`, `sqlstate`, `elapsed_ms` |
 | `review_report_completed` | ERROR when reporting failed, WARN when the failure will be retried (in process, or by the workflow while `retries_remaining` is above 0), otherwise INFO | `run_id`, `status`, `conclusion`, `reporting_failed`, `failure` (the primary failure's message), `diagnostics_incomplete`, `duration_ms` |
+| `review_report_canary_target_rejected` | INFO | `execution_arn`. A `resume_canary_target_rejected` execution is an intentional no-Check skip: `review_report_completed` then has empty `run_id`, `status=ignored`, and `reporting_failed=false` |
 | `review_control_history_retention_failed` | ERROR | `run_id`, `execution_arn`, `reason` (`control_history_retention_failed`), `detail`, `error_type`, `service` (for a storage failure) |
 | `review_status_update_failed` | WARN while retrying in process or while the workflow will rerun the report, ERROR otherwise | `run_id`, `execution_arn`, `event_execution_arn`, `lambda_request_id`, `attempt`, `max_attempts`, `will_retry`, `workflow_will_retry` (the request's `retries_remaining` is above 0 and the failure is `artifact_transfer_failed` or `service`), `retries_remaining` (when the request carries it), `reason` (`report_failed` or `deadline_exceeded`), `retry_skipped` (`attempts_exhausted`, `not_transient`, or `deadline_reserve`, when a failed attempt is not retried), `classification` (the primary failure's classification, `service` for an unclassified AWS service failure, `github` for a GitHub request or App token failure, `unclassified` otherwise, or `timed_out` with message "GitHub reporting deadline exceeded during retry backoff"), `phase`, `failure`, `error_type`, and `service` of the primary failure, and `secondary_failures` (the MAR-authored messages of up to 8 other failures of the same attempt) |
 | `review_status_startup_failed` | ERROR | `reason`, `handler_mode`, `error_type` |
@@ -435,7 +442,16 @@ points the operator to that record.
 `native_stream_error_event`, `native_stream_interrupted`,
 `native_process_failed`, `review_deadline_exceeded`, `review_cancelled`,
 `native_authentication_required`, `native_sandbox_start_failed`, or
-`native_usage_limit`. Codex runs with `--json` report a usage limit only as a
+`native_usage_limit`, or `native_api_error`. An Antigravity result that declares
+`ERROR` with a recognized model API status, such as
+`API error (attempt 1): UNAVAILABLE (code 503): …`, is described in phase
+`native_result` from allowlisted fields only (for example "upstream model
+service unavailable (UNAVAILABLE, code 503); request deadline expired"), with
+the exit code when the CLI exited nonzero. It stays `native_failed`, so it is
+never offered usage-limit recovery; unrecognized native error text stays in
+private evidence and gets the generic `native_error_result` description.
+Claude, Grok and Antigravity native-result parsing failures use phase `native_result`,
+not the later extraction stage. Codex runs with `--json` report a usage limit only as a
 stdout `error` or `turn.failed` event, so those events (not review text) are
 recognized; the failure appends the vendor's "try again at …" time when it has
 the known form. `invocation` names the Antigravity invocation that

@@ -531,3 +531,57 @@ func TestFidelityWarningsAbsenceIsProvenByExactListing(t *testing.T) {
 		}
 	})
 }
+
+// The Check update that follows one branch's native review also returns that
+// branch's verified native outcome. Only a committed failure lets the workflow
+// skip extraction; unverifiable evidence returns no outcome and never fails
+// the Check update, so the extraction task's own guard decides.
+func TestProviderReportReturnsVerifiedNativeOutcome(t *testing.T) {
+	codex := BranchIdentity{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001"}
+	for _, tc := range []struct {
+		name    string
+		class   string
+		corrupt bool
+		want    string
+	}{
+		{"committed failure", "native_failed", false, "failed"},
+		{"usage limit", "usage_limit", false, "failed"},
+		{"success", "success", false, "success"},
+		{"missing record", "", false, ""},
+		{"corrupt record", "native_failed", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			if tc.class != "" {
+				h.provider(0, tc.class)
+			}
+			if tc.corrupt {
+				h.objects[manifests.ProviderAttemptPath("codex", "codexattempt0001")] = []byte(`{"outcome":"failed"}`)
+			}
+			result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, ProviderBranch: &codex})
+			if err != nil || len(h.checks) != 1 {
+				t.Fatalf("Check update failed: %v checks=%d", err, len(h.checks))
+			}
+			if tc.want == "" {
+				if result.Native != nil {
+					t.Fatalf("unverified outcome returned: %+v", result.Native)
+				}
+				return
+			}
+			if result.Native == nil || result.Native.BranchIdentity != codex || result.Native.Outcome != tc.want {
+				t.Fatalf("native=%+v", result.Native)
+			}
+		})
+	}
+	h := newHarness(t)
+	h.prepared()
+	for name, event := range map[string]Event{
+		"unknown branch":  {ExecutionARN: executionARN, ProviderBranch: &BranchIdentity{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "otherattempt0001"}},
+		"with extraction": {ExecutionARN: executionARN, ProviderBranch: &codex, Extraction: &ExtractionReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001"}},
+	} {
+		if _, err := h.r.ReportResult(context.Background(), event); reviewer.Classify(err) != reviewer.InvalidRequest {
+			t.Errorf("%s: err=%v", name, err)
+		}
+	}
+}

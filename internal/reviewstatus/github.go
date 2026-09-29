@@ -88,10 +88,22 @@ func (g GitHub) request(ctx context.Context, method, path string, body, result a
 	return nil
 }
 
-// Upsert recovers a previously created Check after an ambiguous POST response.
-// Its caller serializes reporting invocations; review workers remain parallel.
+// FindCheck recovers a previously created Check after an ambiguous POST
+// response. Its caller serializes reporting invocations; review workers remain parallel.
 func (g GitHub) FindCheck(ctx context.Context, repository, head, run string) (*CheckIdentity, error) {
-	var found *CheckIdentity
+	found, err := g.checks(ctx, repository, head, func(c CheckIdentity) bool { return c.RunID == run })
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+	if len(found) > 1 {
+		return nil, failure.New("multiple Checks claim the same review identity")
+	}
+	return &found[0], nil
+}
+
+// checks lists this App's review Checks on head that match.
+func (g GitHub) checks(ctx context.Context, repository, head string, match func(CheckIdentity) bool) ([]CheckIdentity, error) {
+	var found []CheckIdentity
 	for page := 1; ; page++ {
 		var list struct {
 			Runs []CheckIdentity `json:"check_runs"`
@@ -101,12 +113,8 @@ func (g GitHub) FindCheck(ctx context.Context, repository, head, run string) (*C
 			return nil, err
 		}
 		for _, item := range list.Runs {
-			if item.RunID == run && item.Head == head && item.App.ID == g.AppID {
-				if found != nil {
-					return nil, failure.New("multiple Checks claim the same review identity")
-				}
-				copy := item
-				found = &copy
+			if item.Head == head && item.App.ID == g.AppID && match(item) {
+				found = append(found, item)
 			}
 		}
 		if len(list.Runs) < 100 {
