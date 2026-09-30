@@ -46,7 +46,11 @@ jobs:
           npm ci --prefix browser-tests
           browser-tests/node_modules/.bin/playwright install --with-deps chromium
       - name: Local integration and regression tests (no cloud credentials)
-        run: node scripts/qualify.mjs local
+        env:
+          MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
+        run: |
+          docker build --platform linux/amd64 --target codex --tag "$MAR_NORMALIZATION_IMAGE" --file docker/Dockerfile .
+          node scripts/qualify.mjs local
       - name: Infrastructure contracts
         run: |
           npm run lint --prefix infrastructure

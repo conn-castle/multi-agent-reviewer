@@ -127,7 +127,7 @@ func InstructionFor(op Operation) (string, string, error) {
 	case OpExtract:
 		return extractionInstruction, ExtractionInstructionVersion, nil
 	case OpGroup:
-		return groupingInstruction, "duplicate-selection.v4", nil
+		return groupingInstruction, GroupingInstructionVersion, nil
 	default:
 		return "", "", classified(reviewer.InvalidRequest, "request", "normalization operation is invalid")
 	}

@@ -351,7 +351,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "const": "duplicate-selection.v4"
+          "enum": ["duplicate-selection.v4", "duplicate-selection.v5"]
         }
       }
     },

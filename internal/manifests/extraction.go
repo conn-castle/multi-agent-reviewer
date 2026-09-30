@@ -167,7 +167,7 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 	}
 	if m.Instruction != nil {
 		version := m.Instruction.Version
-		if m.Instruction.Path != ExtractionInstructionName || (version != normalize.ExtractionInstructionVersion && version != normalize.LegacyExtractionInstructionVersion) || m.Instruction.SizeBytes < 1 || !artifacts.ValidSHA256(m.Instruction.SHA256) {
+		if m.Instruction.Path != ExtractionInstructionName || (version != normalize.ExtractionInstructionVersion && version != normalize.PreviousExtractionInstructionVersion && version != normalize.LegacyExtractionInstructionVersion) || m.Instruction.SizeBytes < 1 || !artifacts.ValidSHA256(m.Instruction.SHA256) {
 			return fmt.Errorf("extraction instruction identity is invalid")
 		}
 	}

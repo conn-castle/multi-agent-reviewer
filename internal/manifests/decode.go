@@ -361,8 +361,7 @@ func normalizationInstructionVersion(schema string) string {
 	case normalizationV6:
 		return "normalization-instruction.v6"
 	}
-	_, version, _ := normalize.InstructionFor(normalize.OpGroup)
-	return version
+	return normalize.GroupingInstructionVersion
 }
 
 func normalizationOutputSchemaVersion(schema string) string {
@@ -428,7 +427,12 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 			return err
 		}
 	}
-	if err := validateVersioned(m.Instruction, "instruction", normalizationInstructionVersion(m.SchemaVersion)); err != nil {
+	instructionVersion := normalizationInstructionVersion(m.SchemaVersion)
+	// The helper-runtime prompt update preserves the grouping contract.
+	if current && m.Instruction != nil && m.Instruction.Version == normalize.PreviousGroupingInstructionVersion {
+		instructionVersion = normalize.PreviousGroupingInstructionVersion
+	}
+	if err := validateVersioned(m.Instruction, "instruction", instructionVersion); err != nil {
 		return err
 	}
 	if err := validateVersioned(m.OutputSchema, normalize.SchemaObjectName, normalizationOutputSchemaVersion(m.SchemaVersion)); err != nil {

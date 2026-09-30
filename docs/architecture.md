@@ -350,7 +350,8 @@ the meaning of prose, or classified every concern correctly. All decisions and
 source text remain inspectable. Historical v4 artifacts stay unchanged and are
 revalidated under their original contract only when a verified retained
 extraction manifest names the v6 instruction; newly created extractions and
-end-of-turn acceptance require v5 with the v7 instruction.
+end-of-turn acceptance require v5 with the current v8 instruction. Retained
+v7/v5 extractions remain readable under their original instruction contract.
 
 Grouping receives every verified finding with both its original text and its
 normalized comment. It returns `duplicate-selection.v2` JSON: groups with
