@@ -49,6 +49,27 @@ Source ranges
   finding or reason for context. Unknown, repeated or null fields, wrong types
   and extra JSON are rejected. A rejected submission changes nothing.
 
+Runtime helpers
+  Python 3, the shell and reviewer are available in the normalization container.
+  Do not assume jq, Node, Ruby or file are installed. Use Python's standard
+  library for JSON and byte slicing. Read bytes first, then decode only the
+  selected range so multibyte characters and shell syntax stay unchanged.
+
+  Example: account for a whole review that contains no findings. Use this only
+  after inspecting the source and confirming it reports no concern:
+
+python3 - <<'PY' | reviewer findings add
+import json, os, pathlib
+source = pathlib.Path(os.environ['MAR_FINDINGS_SOURCE']).read_bytes()
+print(json.dumps({
+    'kind': 'context', 'start_index': 0, 'end_index': len(source),
+    'body': source.decode('utf-8'), 'reason': 'Positive review with no concern.'
+}))
+PY
+
+  For a finding, use the exact selected byte range for body, add its comment
+  and location, and link each code quote with code_sources as described below.
+
 Rules
   - Preserve every distinct concern the review reports, including nonblocking
     and conditional ones. A passage reporting several concerns yields several

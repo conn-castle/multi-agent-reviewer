@@ -754,7 +754,8 @@ func TestLoadExtractionBindsRetainedDocumentToInstructionVersion(t *testing.T) {
 		valid                       bool
 	}{
 		{"retained v6/v4", normalize.LegacyExtractionInstructionVersion, "source-extraction.v4", true},
-		{"current v7/v5", normalize.ExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
+		{"retained v7/v5", normalize.PreviousExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
+		{"current v8/v5", normalize.ExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
 		{"current instruction with legacy document", normalize.ExtractionInstructionVersion, "source-extraction.v4", false},
 		{"legacy instruction with current document", normalize.LegacyExtractionInstructionVersion, normalize.ExtractionSchemaVersion, false},
 	} {
@@ -768,8 +769,8 @@ func TestLoadExtractionBindsRetainedDocumentToInstructionVersion(t *testing.T) {
 			output := *m.ExtractionOutput
 			m.Instruction, m.ExtractionOutput = &instruction, &output
 			m.Instruction.Version = tc.instruction
-			if tc.instruction == normalize.LegacyExtractionInstructionVersion {
-				body := []byte("retained extraction v6 instruction fixture")
+			if tc.instruction != normalize.ExtractionInstructionVersion {
+				body := []byte("retained extraction " + tc.instruction + " instruction fixture")
 				m.Instruction.SizeBytes, m.Instruction.SHA256 = store.put(t, manifests.ExtractionPath(reviewer.Codex, testNorm, manifests.ExtractionInstructionName), body)
 			}
 			doc := current

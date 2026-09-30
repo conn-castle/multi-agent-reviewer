@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type connectRecord struct {
@@ -66,28 +68,60 @@ func TestOpenWithResumeLogsEachAttemptAndKeepsLastCause(t *testing.T) {
 	t.Cleanup(func() { resumeRetry = previous })
 	var logs bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&logs, nil)).With("run_id", "abcdefghijklmnop")
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	// Two retryable startup rejections followed by an authentication failure
+	// make the final attempt deterministic, regardless of scheduling speed.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, code := range []string{"57P03", "57P03", "28P01"} {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			var size [4]byte
+			if _, err := io.ReadFull(conn, size[:]); err == nil {
+				if _, err := io.CopyN(io.Discard, conn, int64(binary.BigEndian.Uint32(size[:]))-4); err == nil {
+					fields := []byte("SFATAL\x00VFATAL\x00C" + code + "\x00MPRIVATE_SERVER_DETAIL\x00\x00")
+					msg := []byte{'E', 0, 0, 0, 0}
+					binary.BigEndian.PutUint32(msg[1:], uint32(4+len(fields)))
+					_, _ = conn.Write(append(msg, fields...))
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := OpenWithResume(ctx, fmt.Sprintf("postgres://mar:PRIVATE_PASSWORD@%s/db?sslmode=disable&connect_timeout=1", closedPort(t)), log)
+	_, err = OpenWithResume(ctx, fmt.Sprintf("postgres://mar:PRIVATE_PASSWORD@%s/db?sslmode=disable", listener.Addr()), log)
 	if err == nil {
-		t.Fatal("closed port connected")
+		t.Fatal("rejected startup connected")
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
+	var last *pgconn.PgError
+	if !errors.As(err, &last) || last.Code != "28P01" {
 		t.Fatalf("last connection cause was dropped: %v", err)
 	}
 	records := connectRecords(t, &logs)
-	if len(records) < 2 {
-		t.Fatalf("want several logged attempts, got %+v", records)
+	if len(records) != 3 {
+		t.Fatalf("want three logged attempts, got %+v", records)
 	}
-	assertAuthored(t, err, fmt.Sprintf("database connection failed (connection_refused) after %d attempts", len(records)))
+	assertAuthored(t, err, "database connection failed (authentication_failed, SQLSTATE 28P01) after 3 attempts")
 	for i, record := range records {
-		// The last attempt normally declines to retry; if the stage deadline
-		// instead ended the wait before another attempt, the error says so.
-		lastAttempt := i == len(records)-1
-		retryOK := record.Retry != lastAttempt || (lastAttempt && errors.Is(err, context.DeadlineExceeded))
-		if record.Level != "WARN" || record.Attempt != i+1 || record.Reason != "connection_refused" || !retryOK ||
-			record.RunID != "abcdefghijklmnop" || record.Detail != "database connection failed (connection_refused)" {
+		reason, code := "server_unavailable", "57P03"
+		if i == 2 {
+			reason, code = "authentication_failed", "28P01"
+		}
+		if record.Level != "WARN" || record.Attempt != i+1 || record.Reason != reason || record.SQLState != code || record.Retry != (i < 2) ||
+			record.RunID != "abcdefghijklmnop" || record.Detail != "database connection failed ("+reason+", SQLSTATE "+code+")" {
 			t.Fatalf("attempt record %d: %+v", i, record)
 		}
 	}

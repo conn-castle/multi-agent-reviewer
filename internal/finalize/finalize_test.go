@@ -641,7 +641,7 @@ func TestVerifyRetainedExtractionUsesItsInstructionVersion(t *testing.T) {
 		valid             bool
 	}{
 		{"legacy v6 with v4 document", normalize.LegacyExtractionInstructionVersion, true},
-		{"current v7 with v4 document", normalize.ExtractionInstructionVersion, false},
+		{"current v8 with v4 document", normalize.ExtractionInstructionVersion, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)

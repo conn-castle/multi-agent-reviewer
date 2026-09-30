@@ -125,7 +125,9 @@ source ranges that cut bytes from native Markdown code. They cannot prove
 that a model chose the right passage or included every meaningful source
 fragment. Historical v4 evidence stays unchanged and is revalidated under
 its original contract when the verified extraction manifest names the v6
-instruction; a v7 instruction requires a v5 document.
+instruction; v7 and v8 instructions require a v5 document. The current v8
+extraction and v5 grouping instructions name Python 3 as the supported JSON
+and byte-slicing helper; retained instruction bytes stay unchanged.
 
 Grouping writes a protected `warnings` artifact (`fidelity-warnings.v1`) for
 every successful attempt, possibly empty. Each warning links the flagged finding,

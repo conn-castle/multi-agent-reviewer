@@ -89,6 +89,21 @@ captured, record that limitation rather than inventing an exact replay.
 
 From the repository root:
 
+For a changed normalization runtime, build its candidate image and exercise
+Python plus the actual CLI-help byte-slicing example without native credentials:
+
+```bash
+docker build --target codex -t mar-normalization-qualification:local -f docker/Dockerfile .
+MAR_NORMALIZATION_IMAGE=mar-normalization-qualification:local go test ./internal/cloudstage -run '^TestNormalizationRuntimeHelpers$' -count=1 -v
+```
+
+The check runs as UID 65532 with a read-only root filesystem and networking
+disabled. It covers multibyte source text, backslashes, quotes and literal shell
+syntax. Set `MAR_NORMALIZATION_IMAGE` to include it in the full local suite;
+without that variable it is recorded as an explicit optional skip.
+The PR and release workflows build the Codex image and set the variable, making
+this check required in their existing qualification jobs before release pushes.
+
 ```bash
 node scripts/qualify.mjs local
 ```

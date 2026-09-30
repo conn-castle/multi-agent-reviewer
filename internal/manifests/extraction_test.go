@@ -184,6 +184,14 @@ func TestNormalizationV7LinksExtractionsOfSuccessfulSources(t *testing.T) {
 	if _, err := DecodeNormalizationAttempt(raw); err != nil {
 		t.Fatalf("valid v7 rejected: %v", err)
 	}
+	retained := m
+	instruction := *m.Instruction
+	instruction.Version = "duplicate-selection.v4"
+	retained.Instruction = &instruction
+	raw, _ = json.Marshal(retained)
+	if _, err := DecodeNormalizationAttempt(raw); err != nil {
+		t.Fatalf("retained grouping instruction rejected: %v", err)
+	}
 	for name, mut := range map[string]func(*NormalizationAttempt){
 		"successful source without extraction": func(m *NormalizationAttempt) { m.Input.Providers[0].Extraction = nil },
 		"extraction of another attempt": func(m *NormalizationAttempt) {

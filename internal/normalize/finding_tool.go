@@ -769,7 +769,7 @@ func ValidateExtraction(source ProviderSource, raw []byte) ([]SourceFinding, err
 // Live CLI creation and host end-of-turn acceptance use ValidateExtraction.
 func ValidateExtractionForInstruction(source ProviderSource, raw []byte, instructionVersion string) ([]SourceFinding, error) {
 	switch instructionVersion {
-	case ExtractionInstructionVersion:
+	case ExtractionInstructionVersion, PreviousExtractionInstructionVersion:
 		return validateExtractionVersion(source, raw, ExtractionSchemaVersion)
 	case LegacyExtractionInstructionVersion:
 		return validateExtractionVersion(source, raw, legacyExtractionSchemaVersion)

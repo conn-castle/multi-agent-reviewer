@@ -12,6 +12,13 @@ Build `trusted` for preparation/publication and the corresponding provider
 target for reviews; extraction and grouping use the `codex` target. All targets
 come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
 
+The Codex image supplies Python 3 for extraction/grouping JSON processing and
+exact UTF-8 byte slicing; native Codex reviews use this image and also have access
+to Python. Normalization instructions and `reviewer findings
+--help` name this supported helper and show a byte-preserving submission.
+Other helpers such as jq, Node, Ruby and file are not part of this runtime
+contract.
+
 The stage parent runs as root. Review/normalization children run as UID/GID
 65532 with a restricted environment. These entrypoints cannot use the local
 `review-pr` driver's unprivileged-parent launch flags unchanged. They need

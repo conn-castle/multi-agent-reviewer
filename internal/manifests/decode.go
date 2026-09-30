@@ -428,7 +428,12 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 			return err
 		}
 	}
-	if err := validateVersioned(m.Instruction, "instruction", normalizationInstructionVersion(m.SchemaVersion)); err != nil {
+	instructionVersion := normalizationInstructionVersion(m.SchemaVersion)
+	if current && m.Instruction != nil && m.Instruction.Version == "duplicate-selection.v4" {
+		// The helper-runtime prompt update preserves the grouping contract.
+		instructionVersion = m.Instruction.Version
+	}
+	if err := validateVersioned(m.Instruction, "instruction", instructionVersion); err != nil {
 		return err
 	}
 	if err := validateVersioned(m.OutputSchema, normalize.SchemaObjectName, normalizationOutputSchemaVersion(m.SchemaVersion)); err != nil {

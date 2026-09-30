@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -122,6 +124,7 @@ type recoveryProcess struct {
 	stallTimeout                                                time.Duration
 	initial, continuation, stderr, continuationStderr, exitCode string
 	hang                                                        string
+	readyFIFO                                                   string
 	failContinuationLaunch                                      bool
 	specs                                                       []ProcessSpec
 	deadlines                                                   []time.Time
@@ -144,6 +147,7 @@ func (r *recoveryProcess) Run(ctx context.Context, spec ProcessSpec) (ProcessRes
 		EnvAssignment{Name: "AGY_TEST_STDERR", Value: r.stderr},
 		EnvAssignment{Name: "AGY_TEST_CONTINUATION_STDERR", Value: r.continuationStderr},
 		EnvAssignment{Name: "AGY_TEST_HANG", Value: r.hang},
+		EnvAssignment{Name: "AGY_TEST_READY", Value: r.readyFIFO},
 		EnvAssignment{Name: "AGY_TEST_EXIT", Value: r.exitCode})
 	result, err := (NativeRunner{}).Run(ctx, spec)
 	if r.after != nil {
@@ -168,19 +172,22 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+signal_ready() {
+  if [ -n "$AGY_TEST_READY" ]; then printf x > "$AGY_TEST_READY"; fi
+}
 if [ -z "$conversation" ]; then
   printf 'original native diagnostic\n' > "$diagnostic"
   printf 'private same-session state\n' > "$HOME/session-proof"
   printf '%s' "$AGY_TEST_INITIAL"
   printf '%s' "$AGY_TEST_STDERR" >&2
-  if [ "$AGY_TEST_HANG" = initial ]; then sleep 20; fi
+  if [ "$AGY_TEST_HANG" = initial ]; then signal_ready; sleep 20; fi
   if [ "$AGY_TEST_HANG" = spin ]; then while :; do :; done; fi
 else
   test -f "$HOME/session-proof" || exit 19
   printf 'continuation native diagnostic\n' > "$diagnostic"
   printf '%s' "$AGY_TEST_CONTINUATION"
   printf '%s' "$AGY_TEST_CONTINUATION_STDERR" >&2
-  if [ "$AGY_TEST_HANG" = continuation ]; then sleep 20; fi
+  if [ "$AGY_TEST_HANG" = continuation ]; then signal_ready; sleep 20; fi
 fi
 exit "${AGY_TEST_EXIT:-0}"
 `
@@ -293,16 +300,39 @@ func TestAntigravityNativeCancellationDoesNotRestart(t *testing.T) {
 			process := successfulRecoveryProcess()
 			process.hang = phase
 			adapter, req, dir, _ := recoveryAdapter(t, process)
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			after := 100 * time.Millisecond
 			wantCalls := 1
 			if phase == "continuation" {
-				after, wantCalls = 1500*time.Millisecond, 2
+				wantCalls = 2
 			}
-			timer := time.AfterFunc(after, cancel)
-			defer timer.Stop()
-			err := adapter.Review(ctx, req)
+			process.readyFIFO = req.OutputPath + ".ready"
+			if err := syscall.Mkfifo(process.readyFIFO, 0600); err != nil {
+				t.Fatal(err)
+			}
+			pipe, err := os.OpenFile(process.readyFIFO, os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pipe.Close()
+			ready := make(chan error, 1)
+			go func() {
+				var marker [1]byte
+				_, err := io.ReadFull(pipe, marker[:])
+				ready <- err
+				if err == nil {
+					cancel()
+				}
+			}()
+			err = adapter.Review(ctx, req)
+			select {
+			case readyErr := <-ready:
+				if readyErr != nil {
+					t.Fatalf("native readiness signal: %v", readyErr)
+				}
+			default:
+				t.Fatalf("native %s process did not signal readiness before cancellation: %v", phase, err)
+			}
 			if Classify(err) != Cancelled || len(process.specs) != wantCalls {
 				t.Fatalf("calls=%d err=%v", len(process.specs), err)
 			}
