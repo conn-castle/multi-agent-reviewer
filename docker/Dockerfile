@@ -49,13 +49,13 @@ ADD --checksum=sha256:e5bb2084ccf45087bda1c9bffdea0eb15ee67f0b91646106e466714f9d
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
     /etc/ssl/certs/rds-ca-bundle.pem
-ADD --checksum=sha256:9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8 \
-    https://github.com/cli/cli/releases/download/v2.101.0/gh_2.101.0_linux_amd64.tar.gz \
+ADD --checksum=sha256:bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386 \
+    https://github.com/cli/cli/releases/download/v2.102.0/gh_2.102.0_linux_amd64.tar.gz \
     /tmp/gh.tgz
 RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
-    install -m 0555 /tmp/gh_2.101.0_linux_amd64/bin/gh /usr/local/bin/gh; \
-    rm -rf /tmp/gh.tgz /tmp/gh_2.101.0_linux_amd64
+    install -m 0555 /tmp/gh_2.102.0_linux_amd64/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tgz /tmp/gh_2.102.0_linux_amd64
 
 FROM runtime-base AS codex
 ENV MAR_NATIVE_VERSION=codex-0.159.2
