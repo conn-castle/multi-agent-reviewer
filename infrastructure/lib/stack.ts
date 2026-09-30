@@ -131,7 +131,7 @@ const FINALIZE_EXACT_OBJECTS = [
   "runs/*/normalization/*/manifest.json",
 ];
 
-// Every object the review-status Lambda reads. Its ListBucket is conditioned
+// Every object the Check reporter reads. Its ListBucket is conditioned
 // to the same keys: an exact-key list probe distinguishes an absent object
 // from denied access without enumerating unrelated keys.
 const RECOVERY_READS = [
@@ -150,6 +150,12 @@ const REPORTING_READS = [
   ...EXTRACTION_OBJECTS,
   "runs/*/normalization/*/manifest.json",
   "runs/*/normalization/*/warnings",
+];
+
+const EXTRACTION_STATUS_READS = [
+  "runs/*/run-manifest.json",
+  ...NATIVE_SOURCE_OBJECTS,
+  ...EXTRACTION_OBJECTS,
 ];
 
 // Highest zero-based review launch attempt: manifests.MaxLaunchAttempt and the
@@ -657,6 +663,47 @@ export class ReviewerStack extends cdk.Stack {
     // Absence is proven by listing the exact key as a prefix; a conditioned
     // ListBucket makes S3 answer 403, never 404, for an absent readable key.
     grantExactListing(bucket, reporting.role!, REPORTING_READS);
+    // Branch extraction bookkeeping uses the reporting image, but has its
+    // own capacity and no GitHub identity or Check-writing permissions.
+    const extractionStatus = new lambda.DockerImageFunction(
+      this,
+      "ExtractionStatus",
+      {
+        code: reportingCode,
+        architecture: lambda.Architecture.X86_64,
+        memorySize: 256,
+        timeout: cdk.Duration.seconds(90),
+        retryAttempts: 0,
+        environment: {
+          MAR_HANDLER_MODE: "extraction",
+          MAR_EXECUTION_PREFIX: `arn:${this.partition}:states:${this.region}:${this.account}:execution:`,
+          MAR_BUCKET: bucket.bucketName,
+        },
+        logGroup: new logs.LogGroup(this, "ExtractionStatusLogs", {
+          retention: logs.RetentionDays.ONE_WEEK,
+        }),
+      },
+    );
+    (
+      extractionStatus.node.defaultChild as lambda.CfnFunction
+    ).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests["review-status"]),
+    );
+    grantReadOnly(bucket, extractionStatus.role!, EXTRACTION_STATUS_READS);
+    grantExactListing(bucket, extractionStatus.role!, [
+      ...NATIVE_SOURCE_OBJECTS,
+      ...EXTRACTION_OBJECTS,
+    ]);
+    grantCreateOnly(bucket, extractionStatus.role!, "runs/*/status/timing/");
+    extractionStatus.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject"],
+        resources: EXTRACTION_FAILURE_OBJECTS.map((pattern) =>
+          bucket.arnForObjects(pattern),
+        ),
+      }),
+    );
     const reconciliation = new lambda.DockerImageFunction(
       this,
       "LaunchReconciliation",
@@ -783,7 +830,7 @@ export class ReviewerStack extends cdk.Stack {
       fixture: false,
       bucket,
       reporting,
-      extractionStatus: reporting,
+      extractionStatus,
       reconciliation,
       imageRepository: props.imageRepositoryName,
       imageRepositoryURI: repository.repositoryUri,
@@ -802,7 +849,7 @@ export class ReviewerStack extends cdk.Stack {
       fixture: true,
       bucket,
       joinReporting: reporting,
-      extractionStatus: reporting,
+      extractionStatus,
       reconciliation,
       fixtureLaunchFailedTask,
       imageRepository: props.imageRepositoryName,
@@ -838,7 +885,7 @@ export class ReviewerStack extends cdk.Stack {
             canaryRepository,
             bucket,
             reporting,
-            extractionStatus: reporting,
+            extractionStatus,
             reconciliation,
             admission,
             imageRepository: props.imageRepositoryName,
@@ -847,6 +894,14 @@ export class ReviewerStack extends cdk.Stack {
     const reportedMachines = canaryMachine
       ? [reviewMachine, canaryMachine]
       : [reviewMachine];
+    if (canaryMachine) {
+      // The canary uses fixture grouping with real stored launch inputs and
+      // recovery lineage, so it must verify the same deployment/input objects.
+      grantReadOnly(bucket, fixtureNormalizeTask.definition.taskRole, [
+        "deployments/*.json",
+        "runs/*/recovery/*/execution-input.json",
+      ]);
+    }
     new events.Rule(this, "ReviewStatusTerminal", {
       eventPattern: {
         source: ["aws.states"],
@@ -873,6 +928,22 @@ export class ReviewerStack extends cdk.Stack {
       statements: [
         new iam.PolicyStatement({
           actions: ["states:DescribeExecution", "states:GetExecutionHistory"],
+          resources: [...reportedMachines, fixtureMachine].map((machine) =>
+            this.formatArn({
+              service: "states",
+              resource: "execution",
+              resourceName: `${machine.stateMachineName}:*`,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ),
+        }),
+      ],
+    });
+    new iam.Policy(this, "ExtractionStatusExecutionRead", {
+      roles: [extractionStatus.role!],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ["states:DescribeExecution"],
           resources: [...reportedMachines, fixtureMachine].map((machine) =>
             this.formatArn({
               service: "states",
@@ -2432,8 +2503,8 @@ function reportExtraction(
       Output:
         '{% $merge([$states.input, {"extraction_status": $states.result.Payload.branch.reviewer_id = $states.input.reviewer_id and $states.result.Payload.branch.provider = $states.input.provider and $states.result.Payload.branch.provider_attempt_id = $states.input.provider_attempt_id and $states.result.Payload.branch.reconciliation = "recorded" ? $states.result.Payload.branch.extraction : "failed"}]) %}',
       TimeoutSeconds: 100,
-      // Reporting runs with reserved concurrency one; jitter spreads branches
-      // that finish together instead of retrying them in lockstep.
+      // Jitter spreads branches that finish together and transient service
+      // failures instead of retrying them in lockstep.
       Retry: [
         REPORTER_INVOCATION_RETRY,
         {

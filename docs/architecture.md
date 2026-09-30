@@ -287,7 +287,7 @@ retained in the call history, alongside one native evidence index covering all
 processes. The host still validates source extraction, grouping, and final
 publication.
 
-Agent Layer v0.23.0 is checksum-pinned in the runtime image. It runs under the
+Agent Layer is checksum-pinned in the runtime image (`docker/Dockerfile`). It runs under the
 same restricted identity and filtered environment as native tools, in a generated
 call-local project and empty Git repository (required by native Codex), with no
 reviewed PR files, repository instructions, or external MCP servers.
@@ -312,8 +312,9 @@ in the prompt. The agent uses the local `reviewer findings` CLI in its isolated
 container. `add` reads one JSON object on stdin: the exact source range as
 zero-based UTF-8 byte offsets with exclusive end, the exact bytes of that range,
 and either a normalized `comment` (findings, with optional reported code
-location) or a `reason` (context). The extraction instructions tell the agent
-to preserve any priority label, file and line stated in the native review;
+location and required source ranges for each Markdown code quote) or a `reason`
+(context). The extraction instructions tell the agent to preserve any priority
+label, file and line stated in the native review;
 location fields remain optional in the tool, so model behavior determines
 whether that context is supplied. Nothing is trimmed, searched, or repaired;
 exact byte equality is required. `list` shows saved entries and unaccounted
@@ -323,20 +324,33 @@ overlap source ranges, so one compound native comment can yield several
 findings; context may not overlap a finding or other context. Entry IDs are
 opaque host-generated counters, never derived from offsets or wording. Comments
 are validated when added (UTF-8, control characters, the publication marker,
-credentials, and publication size with room for host attribution). Rejected
-submissions return actionable JSON errors and exit nonzero without changing
+credentials, publication size, and exact source-linked Markdown code content).
+Explanatory prose may be reorganized; quoted code, including backslashes, must
+match the selected native source bytes after Markdown delimiter and indentation
+parsing. For a code quotation nested in a list or blockquote, link its complete
+content range; indentation or container markers between content lines are
+interpreted in the original Markdown context. A source range inside native
+Markdown code must cover its complete
+parsed content; raw HTML code/pre quotations in comments are rejected with
+Markdown guidance. The tool never repairs code. Rejected submissions return
+actionable JSON errors and exit nonzero without changing
 accepted entries. The complete contract is in `reviewer findings --help`, whose
 content hash is retained with the instruction hashes.
 
-The tool saves a `source-extraction.v4` document; the agent's final response is
+The tool saves a `source-extraction.v5` document; the agent's final response is
 retained evidence, not the extraction handoff. Missing completion is fed back to
 the exact session with saved entries intact. The host revalidates the document
 against its original source, materializes each finding's original text from the
 verified immutable bytes and range, attaches reviewer-instance and
 provider/model/attempt identity, and commits the extraction manifest last. The
 model neither counts source lines nor supplies attribution. Byte validation
-proves provenance, not faithful rewriting or complete classification: all
-decisions and source text remain inspectable.
+checks linked Markdown code bytes, but cannot prove that a model selected the
+right similarly worded passage, included all meaningful native code, preserved
+the meaning of prose, or classified every concern correctly. All decisions and
+source text remain inspectable. Historical v4 artifacts stay unchanged and are
+revalidated under their original contract only when a verified retained
+extraction manifest names the v6 instruction; newly created extractions and
+end-of-turn acceptance require v5 with the v7 instruction.
 
 Grouping receives every verified finding with both its original text and its
 normalized comment. It returns `duplicate-selection.v2` JSON: groups with
@@ -562,7 +576,7 @@ on the success path, every task timeout, the maximum backoff of every retrier,
 and a full rerun for each retry that can follow work: the finalizer's reruns,
 one full review, one reconciler budget with its reruns for each of the three
 launch attempts, and the report states' reruns. Only Lambda invocation
-throttling (routine for the reporting Lambda at reserved concurrency 1) and
+throttling (possible for the Check reporter at reserved concurrency 1) and
 the ECS RunTask API errors count as pre-start retries that add only their
 backoff. `Lambda.ServiceException`, `Lambda.AWSLambdaException`, and
 `Lambda.SdkClientException` count as full reruns, because Lambda can raise
@@ -1549,6 +1563,12 @@ checks again immediately before starting paid work. The webhook and reporter hav
 no access to the management OAuth secret. Unauthorized requests leave the Check
 unchanged and start no work.
 
+The documented recovery control is **Resume review** on the failed Check, which
+identifies one logical run. A generic GitHub **Re-run** click can deliver
+`check_suite.rerequested`; MAR ignores `check_suite` events because a suite can
+contain multiple logical runs on the same commit. The existing
+`check_run.rerequested` handler remains for direct Check run deliveries.
+
 Only current-format, fully reconciled usage-limit failures qualify. Independent
 authentication, infrastructure, credential, unknown, invalid-output or missing
 outcomes prevent recovery. Retained successful native output, source hashes,
@@ -1619,8 +1639,14 @@ Historical PR 31 runs are not migrated or retroactively made eligible.
 
 ## GitHub Operational Status
 
-One trusted reporting Lambda projects Step Functions execution history and
+The trusted Check reporter projects Step Functions execution history and
 immutable S3 completion manifests onto one `Multi-Agent Review` Check per run.
+It has reserved concurrency one so concurrent updates cannot overwrite newer
+Check state. A separate extraction-status Lambda uses the same image to derive
+branch results, record caught extraction failures, and probe bounded pre-start
+pull retries. It has independent capacity, no GitHub App identity, and no
+Check-writing path or permission. Branch results remain isolated by run,
+reviewer, provider attempt, and normalization attempt.
 Preparation retains the resolved head before cloning when possible; the complete
 run manifest remains the canonical review snapshot. A failed early preparation
 with no recorded snapshot is labeled explicitly as not having reviewed the

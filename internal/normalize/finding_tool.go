@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -35,6 +36,63 @@ type FindingSelection struct {
 	Line    int    `json:"line,omitempty"`
 	Side    Side   `json:"side,omitempty"`
 	Quote   string `json:"quote,omitempty"`
+	// CodeSources link each Markdown code span/block in Comment, in reading
+	// order, to exact UTF-8 byte ranges in the selected native passage.
+	CodeSources []CodeSource `json:"code_sources,omitempty"`
+}
+
+type CodeSource struct {
+	Start int `json:"start_index"`
+	End   int `json:"end_index"`
+}
+
+// UnmarshalJSON keeps source offsets as explicit input, rather than allowing
+// encoding/json to turn missing/null integers into zero or overwrite duplicates.
+func (r *CodeSource) UnmarshalJSON(raw []byte) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return fmt.Errorf("code source must be an object")
+	}
+	var parsed CodeSource
+	seen := map[string]bool{}
+	for d.More() {
+		token, err := d.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return fmt.Errorf("code source field is invalid")
+		}
+		if seen[key] {
+			return fmt.Errorf("code source field %q appears more than once", key)
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return fmt.Errorf("code source field %q is invalid: %w", key, err)
+		}
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return fmt.Errorf("code source field %q must not be null", key)
+		}
+		var target *int
+		switch key {
+		case "start_index":
+			target = &parsed.Start
+		case "end_index":
+			target = &parsed.End
+		default:
+			return fmt.Errorf("unknown code source field %q", key)
+		}
+		if err := json.Unmarshal(value, target); err != nil {
+			return fmt.Errorf("code source field %q must be an integer", key)
+		}
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim('}') {
+		return fmt.Errorf("code source object is incomplete")
+	}
+	if !seen["start_index"] || !seen["end_index"] {
+		return fmt.Errorf("code source requires start_index and end_index")
+	}
+	*r = parsed
+	return nil
 }
 
 // FindingDocument is the finding tool state and, once complete, the durable
@@ -45,6 +103,14 @@ type FindingDocument struct {
 	NextID       int                `json:"next_id"`
 	Complete     bool               `json:"complete"`
 	Selections   []FindingSelection `json:"selections"`
+}
+
+// findingValidator shares the native code index across all checks of one
+// immutable source. Its lifetime is one CLI invocation or document validation.
+type findingValidator struct {
+	source     []byte
+	codeNodes  []nativeCodeNode
+	codeParsed bool
 }
 
 // A published comment also carries host attribution and placement notes;
@@ -119,6 +185,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 	if err := validateSource(source); err != nil {
 		return rejected("session", "%s", reviewer.FailureMessage(err))
 	}
+	validator := findingValidator{source: source}
 	var input []byte
 	if args[0] == "add" {
 		input, err = io.ReadAll(io.LimitReader(stdin, ModelInputLimitBytes+1))
@@ -147,7 +214,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		if err := strictFindingJSON(raw, &doc); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed")
 		}
-		if err := validateFindingDocument(source, doc, false); err != nil {
+		if err := validator.validateDocument(doc, false, ExtractionSchemaVersion); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed: %s", reviewer.FailureMessage(err))
 		}
 	} else if !os.IsNotExist(err) {
@@ -156,7 +223,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 	var response map[string]any
 	switch args[0] {
 	case "add":
-		entry, unchanged, err := addEntry(source, &doc, input)
+		entry, unchanged, err := validator.addEntry(&doc, input)
 		if err != nil {
 			return err
 		}
@@ -192,7 +259,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		}
 		response = map[string]any{"ok": true, "complete": true, "findings": findings, "context": len(doc.Selections) - findings}
 	}
-	if err := validateFindingDocument(source, doc, false); err != nil {
+	if err := validator.validateDocument(doc, false, ExtractionSchemaVersion); err != nil {
 		return rejected("state", "%s", reviewer.FailureMessage(err))
 	}
 	body, err := json.Marshal(doc)
@@ -220,7 +287,8 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 
 // addEntry validates one submission and appends it to doc. An exact repeat of
 // an accepted entry returns that entry as unchanged and leaves doc untouched.
-func addEntry(source []byte, doc *FindingDocument, input []byte) (FindingSelection, bool, error) {
+func (v *findingValidator) addEntry(doc *FindingDocument, input []byte) (FindingSelection, bool, error) {
+	source := v.source
 	entry, body, err := decodeAddRequest(input)
 	if err != nil {
 		return FindingSelection{}, false, err
@@ -240,13 +308,13 @@ func addEntry(source []byte, doc *FindingDocument, input []byte) (FindingSelecti
 	if entry.Kind == "finding" && entry.Path != "" && entry.Side == "" {
 		entry.Side = SideRight
 	}
-	if err := validateEntry(source, entry); err != nil {
+	if err := v.validateEntry(entry, true); err != nil {
 		return FindingSelection{}, false, err
 	}
 	for _, prior := range doc.Selections {
 		candidate := entry
 		candidate.ID = prior.ID
-		if candidate == prior {
+		if reflect.DeepEqual(candidate, prior) {
 			return prior, true, nil
 		}
 	}
@@ -320,11 +388,17 @@ func decodeAddRequest(raw []byte) (FindingSelection, string, error) {
 			target = &entry.Side
 		case "quote":
 			target = &entry.Quote
+		case "code_sources":
+			target, expected = &entry.CodeSources, "an array of source byte ranges"
 		default:
-			return invalid("unknown field %q; allowed fields are kind, start_index, end_index, body, comment, reason, path, line, side, quote", key)
+			return invalid("unknown field %q; allowed fields are kind, start_index, end_index, body, comment, reason, path, line, side, quote, code_sources", key)
 		}
 		// encoding/json rejects fractions, exponents and overflow for int.
-		if err := json.Unmarshal(value, target); err != nil {
+		decodeErr := json.Unmarshal(value, target)
+		if decodeErr != nil {
+			if key == "code_sources" {
+				return invalid("field %q: %s", key, decodeErr)
+			}
 			return invalid("field %q must be %s", key, expected)
 		}
 	}
@@ -344,6 +418,9 @@ func decodeAddRequest(raw []byte) (FindingSelection, string, error) {
 	}
 	if body == "" {
 		return invalid("body must be nonempty")
+	}
+	if len(entry.CodeSources) == 0 {
+		entry.CodeSources = nil // Match the form persisted by omitempty for stable IDs.
 	}
 	return entry, body, nil
 }
@@ -378,7 +455,8 @@ func validateRange(source []byte, e FindingSelection) error {
 
 // validateEntry applies the same rules at add and when reading a stored
 // result, so a hand-edited artifact cannot bypass add-time checks.
-func validateEntry(source []byte, e FindingSelection) error {
+func (v *findingValidator) validateEntry(e FindingSelection, enforceCode bool) error {
+	source := v.source
 	if err := validateRange(source, e); err != nil {
 		return err
 	}
@@ -387,12 +465,19 @@ func validateEntry(source []byte, e FindingSelection) error {
 		if e.Reason != "" {
 			return rejected("fields", "reason is only for context entries")
 		}
-		if err := validateComment(e.Comment); err != nil {
+		if err := validateCommentForVersion(e.Comment, enforceCode); err != nil {
 			return err
+		}
+		if enforceCode {
+			if err := v.validateCodeSources(e); err != nil {
+				return err
+			}
+		} else if e.CodeSources != nil {
+			return rejected("fields", "legacy finding entries do not have code_sources")
 		}
 		return validateLocation(string(source[e.Start:e.End]), e)
 	case "context":
-		if e.Comment != "" || e.Path != "" || e.Line != 0 || e.Side != "" || e.Quote != "" {
+		if e.Comment != "" || e.Path != "" || e.Line != 0 || e.Side != "" || e.Quote != "" || e.CodeSources != nil {
 			return rejected("fields", "context entries accept only kind, start_index, end_index, body and reason")
 		}
 		if strings.TrimSpace(e.Reason) == "" {
@@ -408,6 +493,10 @@ func validateEntry(source []byte, e FindingSelection) error {
 }
 
 func validateComment(comment string) error {
+	return validateCommentForVersion(comment, true)
+}
+
+func validateCommentForVersion(comment string, enforceCode bool) error {
 	if strings.TrimSpace(comment) == "" {
 		return rejected("comment", "a finding requires a nonempty comment")
 	}
@@ -416,6 +505,9 @@ func validateComment(comment string) error {
 	}
 	if err := validateMarkdown(comment, "comment"); err != nil {
 		return rejected("comment", "%s", reviewer.FailureMessage(err))
+	}
+	if enforceCode && hasRawHTMLCode(comment) {
+		return rejected("code_fidelity", "raw HTML <code> and <pre> quotations cannot be source-linked; write quoted code with Markdown backticks or a Markdown code block and supply code_sources")
 	}
 	if escapedParagraphBreak(comment) {
 		return rejected("comment", `comment prose contains an escaped paragraph break (backslash-n written twice, such as \n\n), which GitHub shows as text: separate paragraphs with real newline characters. In the JSON string, write the escape \n, which decodes to a newline; never put \n in a shell string that a JSON encoder then escapes. Escapes inside Markdown code are kept as written. The same break inside a raw HTML block is rejected, because that text is not Markdown code`)
@@ -618,11 +710,17 @@ func entryNumber(id string) (int, bool) {
 	return n, ok && err == nil && n >= 1 && strconv.Itoa(n) == digits
 }
 
-func validateFindingDocument(source []byte, doc FindingDocument, requireComplete bool) error {
+func validateFindingDocumentVersion(source []byte, doc FindingDocument, requireComplete bool, version string) error {
+	validator := findingValidator{source: source}
+	return validator.validateDocument(doc, requireComplete, version)
+}
+
+func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete bool, version string) error {
+	source := v.source
 	invalid := func(message string) error {
 		return classified(reviewer.InvalidOutput, "extract", message)
 	}
-	if doc.Version != ExtractionSchemaVersion || doc.SourceSHA256 != sha256Hex(source) {
+	if doc.Version != version || doc.SourceSHA256 != sha256Hex(source) {
 		return invalid("finding artifact does not identify this native review")
 	}
 	if requireComplete && !doc.Complete {
@@ -637,7 +735,7 @@ func validateFindingDocument(source []byte, doc FindingDocument, requireComplete
 			return invalid("finding artifact contains an invalid or repeated entry ID")
 		}
 		seen[e.ID] = true
-		if err := validateEntry(source, e); err != nil {
+		if err := v.validateEntry(e, version == ExtractionSchemaVersion); err != nil {
 			return invalid(fmt.Sprintf("entry %s: %s", e.ID, err.Error()))
 		}
 	}
@@ -663,6 +761,24 @@ func validateFindingDocument(source []byte, doc FindingDocument, requireComplete
 // immutable native review and returns its findings in source order. Original
 // Text is rebuilt from the verified range; Comment is the normalized comment.
 func ValidateExtraction(source ProviderSource, raw []byte) ([]SourceFinding, error) {
+	return validateExtractionVersion(source, raw, ExtractionSchemaVersion)
+}
+
+// ValidateExtractionForInstruction revalidates retained extraction evidence
+// under the contract identified by its verified host instruction manifest.
+// Live CLI creation and host end-of-turn acceptance use ValidateExtraction.
+func ValidateExtractionForInstruction(source ProviderSource, raw []byte, instructionVersion string) ([]SourceFinding, error) {
+	switch instructionVersion {
+	case ExtractionInstructionVersion:
+		return validateExtractionVersion(source, raw, ExtractionSchemaVersion)
+	case LegacyExtractionInstructionVersion:
+		return validateExtractionVersion(source, raw, legacyExtractionSchemaVersion)
+	default:
+		return nil, classified(reviewer.InvalidOutput, "extract", "extraction instruction version is unsupported")
+	}
+}
+
+func validateExtractionVersion(source ProviderSource, raw []byte, version string) ([]SourceFinding, error) {
 	if err := validateSource(source.Body); err != nil {
 		return nil, err
 	}
@@ -673,7 +789,22 @@ func ValidateExtraction(source ProviderSource, raw []byte) ([]SourceFinding, err
 	if err := strictFindingJSON(raw, &doc); err != nil {
 		return nil, err
 	}
-	if err := validateFindingDocument(source.Body, doc, true); err != nil {
+	if version == legacyExtractionSchemaVersion {
+		// FindingSelection gained this field in v5. The v4 decoder rejected it
+		// even when its value was null, which a typed []CodeSource cannot see.
+		var fields struct {
+			Selections []map[string]json.RawMessage `json:"selections"`
+		}
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, classified(reviewer.InvalidOutput, "extract", "legacy finding artifact could not be decoded")
+		}
+		for _, selection := range fields.Selections {
+			if _, present := selection["code_sources"]; present {
+				return nil, classified(reviewer.InvalidOutput, "extract", "legacy finding artifact contains a v5-only code_sources field")
+			}
+		}
+	}
+	if err := validateFindingDocumentVersion(source.Body, doc, true, version); err != nil {
 		return nil, err
 	}
 	var findings []SourceFinding

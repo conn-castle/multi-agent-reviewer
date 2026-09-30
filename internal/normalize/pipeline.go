@@ -68,7 +68,7 @@ type CallRecord struct {
 }
 
 // PipelineResult is the host-visible outcome of one extraction or grouping.
-// Extraction is the complete verified source-extraction.v4 document; Warnings
+// Extraction is the complete verified source-extraction.v5 document; Warnings
 // are advisory fidelity judgments that never block publication.
 type PipelineResult struct {
 	Findings   []SourceFinding   `json:"findings,omitempty"`

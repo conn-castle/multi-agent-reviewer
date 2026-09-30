@@ -593,7 +593,7 @@ func LoadExtraction(ctx context.Context, store artifacts.Store, bucket string, r
 	if reviewer.ContainsCredential(doc) {
 		return invalid(fmt.Errorf("extraction document contains a credential"))
 	}
-	findings, err := normalize.ValidateExtraction(providerSource(run.Manifest, provider), doc)
+	findings, err := normalize.ValidateExtractionForInstruction(providerSource(run.Manifest, provider), doc, m.Instruction.Version)
 	if err != nil {
 		return invalid(fmt.Errorf("extraction document failed revalidation: %w", err))
 	}

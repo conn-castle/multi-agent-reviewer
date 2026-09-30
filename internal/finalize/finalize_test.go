@@ -635,6 +635,46 @@ func TestVerifyRejectsTamperedInstruction(t *testing.T) {
 	}
 }
 
+func TestVerifyRetainedExtractionUsesItsInstructionVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, instruction string
+		valid             bool
+	}{
+		{"legacy v6 with v4 document", normalize.LegacyExtractionInstructionVersion, true},
+		{"current v7 with v4 document", normalize.ExtractionInstructionVersion, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			var doc normalize.FindingDocument
+			if err := json.Unmarshal(fx.extracted, &doc); err != nil {
+				t.Fatal(err)
+			}
+			doc.Version = "source-extraction.v4"
+			fx.extracted, _ = json.Marshal(doc)
+			path := manifests.ExtractionPath(reviewer.Codex, fx.normID, manifests.ExtractionOutputName)
+			fx.putBytes(path, fx.extracted)
+			fx.extraction.ExtractionOutput.SizeBytes, fx.extraction.ExtractionOutput.SHA256 = artifacts.HashBytes(fx.extracted)
+			if tc.instruction == normalize.LegacyExtractionInstructionVersion {
+				instruction := []byte("retained v6 extraction instruction fixture")
+				path = manifests.ExtractionPath(reviewer.Codex, fx.normID, manifests.ExtractionInstructionName)
+				fx.putBytes(path, instruction)
+				fx.extraction.Instruction.SizeBytes, fx.extraction.Instruction.SHA256 = artifacts.HashBytes(instruction)
+			}
+			fx.extraction.Instruction.Version = tc.instruction
+			fx.putManifests()
+			pub := &FakePublisher{Login: "publisher"}
+			result, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
+			if tc.valid {
+				if err != nil || !result.Created || pub.Creates != 1 {
+					t.Fatalf("retained extraction was not verified and published: %+v %v creates=%d", result, err, pub.Creates)
+				}
+			} else if err == nil || pub.Creates != 0 {
+				t.Fatalf("mismatched retained extraction was published: %+v %v creates=%d", result, err, pub.Creates)
+			}
+		})
+	}
+}
+
 type fixture struct {
 	t          *testing.T
 	store      *memStore

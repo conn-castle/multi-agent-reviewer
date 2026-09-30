@@ -125,7 +125,7 @@ func NewCodex(cfg reviewer.Config) Normalizer {
 func InstructionFor(op Operation) (string, string, error) {
 	switch op {
 	case OpExtract:
-		return extractionInstruction, "source-extraction.v6", nil
+		return extractionInstruction, ExtractionInstructionVersion, nil
 	case OpGroup:
 		return groupingInstruction, "duplicate-selection.v4", nil
 	default:

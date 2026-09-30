@@ -113,12 +113,19 @@ evidence and does not remove a sibling's.
 
 Extraction uses the local finding CLI on the retained native Markdown. The CLI
 returns immediate errors for invalid submissions and saves accepted entries
-separately from the agent's final response. `source-extraction.v4` documents
+separately from the agent's final response. `source-extraction.v5` documents
 contain the source digest, opaque entry IDs, exact byte ranges, each finding's
-normalized comment and optional reported location, context reasons, and
-completion. They do not copy the source: the host revalidates them against the
+normalized comment and optional reported location, source byte ranges for
+every Markdown code quote, context reasons, and completion. They do not copy
+the source: the host revalidates them against the
 immutable native bytes, when committing, when grouping, and when finalizing.
-Unaccounted non-whitespace text blocks completion.
+Unaccounted non-whitespace text blocks completion. The CLI and host reject
+unlinked or changed Markdown code quotations in a new extraction, including
+source ranges that cut bytes from native Markdown code. They cannot prove
+that a model chose the right passage or included every meaningful source
+fragment. Historical v4 evidence stays unchanged and is revalidated under
+its original contract when the verified extraction manifest names the v6
+instruction; a v7 instruction requires a v5 document.
 
 Grouping writes a protected `warnings` artifact (`fidelity-warnings.v1`) for
 every successful attempt, possibly empty. Each warning links the flagged finding,
@@ -226,6 +233,11 @@ identity and distinguish committed work from a later loss of diagnostics
 CloudWatch messages remain the fallback; the offline report cannot recover missing
 CloudWatch logs or bytes never flushed. Use the recorded run/task identity to find
 the fallback, not another paid review.
+For extraction branch reporting, inspect the `ExtractionStatusLogs` Lambda log
+group for `review_extraction_branch`, `review_extraction_request_rejected`,
+`review_status_update_failed`, and `service_failure`. Check publication and
+other serialized reporting remain in `ReviewStatusLogs`. Workflow history
+identifies invocation throttles that happen before either handler can log.
 
 Pre-start launch evidence is stored separately under the provider attempt's
 `evidence/launch/<attempt>.json` path. It retains only canonical run/provider,
@@ -399,6 +411,7 @@ Common records:
 | `review_report_canary_target_rejected` | INFO | `execution_arn`. A `resume_canary_target_rejected` execution is an intentional no-Check skip: `review_report_completed` then has empty `run_id`, `status=ignored`, and `reporting_failed=false` |
 | `review_control_history_retention_failed` | ERROR | `run_id`, `execution_arn`, `reason` (`control_history_retention_failed`), `detail`, `error_type`, `service` (for a storage failure) |
 | `review_status_update_failed` | WARN while retrying in process or while the workflow will rerun the report, ERROR otherwise | `run_id`, `execution_arn`, `event_execution_arn`, `lambda_request_id`, `attempt`, `max_attempts`, `will_retry`, `workflow_will_retry` (the request's `retries_remaining` is above 0 and the failure is `artifact_transfer_failed` or `service`), `retries_remaining` (when the request carries it), `reason` (`report_failed` or `deadline_exceeded`), `retry_skipped` (`attempts_exhausted`, `not_transient`, or `deadline_reserve`, when a failed attempt is not retried), `classification` (the primary failure's classification, `service` for an unclassified AWS service failure, `github` for a GitHub request or App token failure, `unclassified` otherwise, or `timed_out` with message "GitHub reporting deadline exceeded during retry backoff"), `phase`, `failure`, `error_type`, and `service` of the primary failure, and `secondary_failures` (the MAR-authored messages of up to 8 other failures of the same attempt) |
+| `review_extraction_request_rejected` | ERROR | `handler_mode=extraction`, `classification=invalid_request`, `reason=mixed_or_missing_extraction`, `lambda_request_id` when Lambda supplies it. This boundary rejects mixed or missing extraction requests before execution/artifact I/O; no request body or cause is logged. |
 | `review_status_startup_failed` | ERROR | `reason`, `handler_mode`, `error_type` |
 
 `stage_failure` accompanies the unchanged stdout outcome. A MAR-authored
@@ -504,12 +517,12 @@ When an extraction record exists but cannot be read (an S3 service failure,
 throttling, a denied read, or an expired deadline), the failure is a storage
 failure, not a verdict on the record: `stage.LoadExtraction` reports reason
 `transfer` with the detail "<object> could not be read from storage". The
-reporter then fails the report as a transient reporting error ("extraction
-record could not be read from storage", `artifact_transfer_failed`, phase
+extraction-status handler then fails the report as a transient reporting error
+("extraction record could not be read from storage", `artifact_transfer_failed`, phase
 `evidence`, Lambda error `ReportFailed.artifact_transfer_failed`; the Check
 shows "artifact transfer failed") instead of recording a failed extraction.
-The reporter retries it in process (see above), and the extraction-report
-state reruns it, like a `ReportFailed.service` failure such as a
+The extraction-status handler retries it in process (see above), and the
+extraction-report state reruns it, like a `ReportFailed.service` failure such as a
 DescribeExecution throttle, twice more (10 s, then 20 s, with full jitter;
 both classes share that budget) before the branch is recorded with
 `extraction_report_error`. Normalization names

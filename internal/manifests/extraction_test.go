@@ -34,6 +34,11 @@ func TestExtractionManifestRequiresCompleteVerifiedLinkage(t *testing.T) {
 	if _, err := DecodeExtractionAttempt(encode(validExtraction())); err != nil {
 		t.Fatalf("valid success rejected: %v", err)
 	}
+	retained := validExtraction()
+	retained.Instruction.Version = normalize.LegacyExtractionInstructionVersion
+	if _, err := DecodeExtractionAttempt(encode(retained)); err != nil {
+		t.Fatalf("retained v6 instruction rejected: %v", err)
+	}
 	for _, tc := range []struct {
 		name string
 		mut  func(*ExtractionAttempt)

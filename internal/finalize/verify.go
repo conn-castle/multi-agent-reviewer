@@ -438,7 +438,7 @@ func verifyExtractions(ctx context.Context, store artifacts.Store, req Request, 
 		if err != nil {
 			return nil, err
 		}
-		extracted, err := normalize.ValidateExtraction(providerSource(run, provider, natives[i]), output)
+		extracted, err := normalize.ValidateExtractionForInstruction(providerSource(run, provider, natives[i]), output, m.Instruction.Version)
 		if err != nil {
 			return nil, fail("verify", "extraction output failed revalidation")
 		}

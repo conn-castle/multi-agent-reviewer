@@ -670,7 +670,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		}
 		if eligible {
 			check.Actions = []Action{{Label: "Resume review", Description: "Retry after restoring provider capacity", Identifier: ResumeAction}}
-			summary.WriteString("\nNo combined review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action. GitHub **Re-run** requests the same bounded recovery; it never starts a fresh full review.\n")
+			summary.WriteString("\nNo combined review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action.\n")
 		}
 	}
 	if codexBlocked && r.ManagementURL != "" {

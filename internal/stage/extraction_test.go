@@ -229,6 +229,10 @@ func (a agent) extract(source []byte) []byte {
 		entry := normalize.FindingSelection{ID: "entry-" + strconv.Itoa(doc.NextID), Start: start, End: end}
 		if comment, ok := a.comments[trimmed]; ok {
 			entry.Kind, entry.Comment = "finding", comment
+			if trimmed == "An empty list causes a panic in F." {
+				at := strings.Index(trimmed, "F.")
+				entry.CodeSources = []normalize.CodeSource{{Start: start + at, End: start + at + 1}}
+			}
 		} else {
 			entry.Kind, entry.Reason = "context", "summary without a concern"
 		}
@@ -725,6 +729,76 @@ func newMemStoreFrom(src *memStore) *memStore {
 	return dst
 }
 
+func TestLoadExtractionBindsRetainedDocumentToInstructionVersion(t *testing.T) {
+	base := newMemStore()
+	ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
+	committed := extract(t, base, ids[0], reviewAgent)
+	if committed.Status != manifests.ExtractionRecorded {
+		t.Fatalf("fixture extraction: %v", committed.Err)
+	}
+	run, err := LoadRunManifest(context.Background(), base, testBucket, testRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providers, err := LoadProviderAttempts(context.Background(), base, testBucket, testRun, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docPath := manifests.ExtractionPath(reviewer.Codex, testNorm, manifests.ExtractionOutputName)
+	var current normalize.FindingDocument
+	if err := json.Unmarshal(base.objects[base.key(docPath)], &current); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, instruction, document string
+		valid                       bool
+	}{
+		{"retained v6/v4", normalize.LegacyExtractionInstructionVersion, "source-extraction.v4", true},
+		{"current v7/v5", normalize.ExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
+		{"current instruction with legacy document", normalize.ExtractionInstructionVersion, "source-extraction.v4", false},
+		{"legacy instruction with current document", normalize.LegacyExtractionInstructionVersion, normalize.ExtractionSchemaVersion, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemStore()
+			for k, v := range base.objects {
+				store.objects[k] = v
+			}
+			m := committed.Manifest
+			instruction := *m.Instruction
+			output := *m.ExtractionOutput
+			m.Instruction, m.ExtractionOutput = &instruction, &output
+			m.Instruction.Version = tc.instruction
+			if tc.instruction == normalize.LegacyExtractionInstructionVersion {
+				body := []byte("retained extraction v6 instruction fixture")
+				m.Instruction.SizeBytes, m.Instruction.SHA256 = store.put(t, manifests.ExtractionPath(reviewer.Codex, testNorm, manifests.ExtractionInstructionName), body)
+			}
+			doc := current
+			doc.Version = tc.document
+			doc.Selections = append([]normalize.FindingSelection(nil), current.Selections...)
+			if tc.document == "source-extraction.v4" {
+				for i := range doc.Selections {
+					doc.Selections[i].CodeSources = nil
+				}
+			}
+			raw, _ := json.Marshal(doc)
+			m.ExtractionOutput.SizeBytes, m.ExtractionOutput.SHA256 = store.put(t, docPath, raw)
+			manifest, _ := json.Marshal(m)
+			store.put(t, committed.ManifestPath, manifest)
+			loaded, err := LoadExtraction(context.Background(), store, testBucket, run, providers[0], testNorm)
+			if tc.valid {
+				if err != nil || len(loaded.Findings) != 2 {
+					t.Fatalf("verified retained extraction rejected: %+v %v", loaded, err)
+				}
+			} else {
+				var loadErr *ExtractionLoadError
+				if !errors.As(err, &loadErr) || loadErr.Reason != ExtractionInvalid {
+					t.Fatalf("mismatched document accepted: %+v %v", loaded, err)
+				}
+			}
+		})
+	}
+}
+
 func TestLaunchFailureIsIdempotentAcrossProviderNameAlias(t *testing.T) {
 	for _, order := range [][]string{{"", reviewer.Codex}, {reviewer.Codex, ""}} {
 		t.Run("first="+order[0], func(t *testing.T) {
@@ -760,6 +834,42 @@ func TestLaunchFailureIsIdempotentAcrossProviderNameAlias(t *testing.T) {
 				t.Fatalf("launch failure did not read back as a failed extraction: %v", err)
 			}
 		})
+	}
+}
+
+func TestExtractionLaunchFailuresKeepBranchIdentity(t *testing.T) {
+	store := newMemStore()
+	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview}, nativeFixture{reviewer.Claude, codexReview})
+	record := func(id ProviderAttemptIdentity) ExtractionResult {
+		t.Helper()
+		r, err := RecordExtractionLaunchFailure(context.Background(), store, fixedNow, ExtractionLaunchFailure{
+			Identity: ExtractionIdentity{RunID: testRun, Provider: id.Provider, ProviderAttemptID: id.AttemptID, NormalizationAttemptID: testNorm},
+			Bucket:   testBucket, ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run", Error: "States.TaskFailed", Cause: "CannotPullContainerError",
+		})
+		if err != nil || !ExtractionCommitted(r) {
+			t.Fatalf("%s launch failure was not recorded: %+v %v", id.Provider, r, err)
+		}
+		return r
+	}
+	codex := record(ids[0])
+	claude := record(ids[1])
+	if codex.ManifestPath == claude.ManifestPath || codex.Manifest.LaunchEvidence.Path == claude.Manifest.LaunchEvidence.Path {
+		t.Fatal("independent branches shared extraction artifacts")
+	}
+	if again := record(ids[0]); again.ManifestSHA256 != codex.ManifestSHA256 {
+		t.Fatal("same-identity retry changed the committed result")
+	}
+	committed := string(store.objects[store.key(codex.ManifestPath)])
+	conflicting := ExtractionLaunchFailure{
+		Identity: ExtractionIdentity{RunID: testRun, Provider: ids[0].Provider, ProviderAttemptID: "otherattempt0001", NormalizationAttemptID: testNorm},
+		Bucket:   testBucket, ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run", Error: "States.TaskFailed",
+	}
+	_, err := RecordExtractionLaunchFailure(context.Background(), store, fixedNow, conflicting)
+	if reviewer.Classify(err) != reviewer.InvalidOutput {
+		t.Fatalf("conflicting attempt was accepted: %v", err)
+	}
+	if raw := store.objects[store.key(codex.ManifestPath)]; string(raw) != committed {
+		t.Fatal("conflict changed the committed branch")
 	}
 }
 

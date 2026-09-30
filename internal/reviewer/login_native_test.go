@@ -24,7 +24,11 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 	}
 	const binary = "/opt/providers/codex/codex"
 	version, err := exec.Command(binary, "--version").Output()
-	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.158.0" {
+	pin := strings.TrimPrefix(os.Getenv("MAR_NATIVE_VERSION"), "codex-")
+	if pin == "" || pin == os.Getenv("MAR_NATIVE_VERSION") {
+		t.Fatal("Codex image must declare MAR_NATIVE_VERSION=codex-<version>")
+	}
+	if err != nil || strings.TrimSpace(string(version)) != "codex-cli "+pin {
 		t.Fatalf("unexpected pinned Codex version: %q %v", version, err)
 	}
 	for _, mode := range []string{"legacy-link", "first-login", "reconnect"} {

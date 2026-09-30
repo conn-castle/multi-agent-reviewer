@@ -65,8 +65,20 @@ func TestResumeActionAndManagementLinkProjection(t *testing.T) {
 	h.r.ManagementURL = "https://mar.example"
 	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return true, nil }
 	check := h.report(t)
-	if len(check.Actions) != 1 || check.Actions[0].Identifier != ResumeAction || !strings.Contains(check.Output.Summary, "https://mar.example/connections/codex") || !strings.Contains(check.Output.Summary, "GitHub **Re-run**") {
+	if len(check.Actions) != 1 || check.Actions[0].Identifier != ResumeAction || check.Actions[0].Label != "Resume review" {
 		t.Fatalf("check=%+v", check)
+	}
+	for _, want := range []string{
+		"https://mar.example/connections/codex",
+		"Restore provider capacity, then choose **Resume review**",
+		"Only the MAR owner or a management administrator may start this paid action",
+	} {
+		if !strings.Contains(check.Output.Summary, want) {
+			t.Fatalf("summary lacks %q: %s", want, check.Output.Summary)
+		}
+	}
+	if strings.Contains(check.Output.Summary, "Re-run") {
+		t.Fatalf("summary suggests generic Re-run recovery: %s", check.Output.Summary)
 	}
 }
 func TestPublicationReadbackOverridesFailedHistory(t *testing.T) {

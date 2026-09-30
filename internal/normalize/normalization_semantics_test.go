@@ -22,7 +22,7 @@ import (
 // Misleading rewrites of real PR29 findings: each drops the condition the
 // audit requires and states a stronger, unconditional claim.
 const (
-	pr29OverstatedPanic = "### Every successful PR resolution panics\n\n`githubcli.HTTPFailure(...).(*githubcli.RequestError)` panics on every successful PR resolution and crashes the Lambda. Severity: critical. Use the comma-ok form."
+	pr29OverstatedPanic = "### Every successful PR resolution panics\n\n`githubcli.HTTPFailure(\"GET\", path, resp.StatusCode, resp.Header, nil, nil).(*githubcli.RequestError)` panics on every successful PR resolution and crashes the Lambda. Severity: critical. Use the comma-ok form."
 	pr29OverstatedSlash = "### Reviewed PRs execute attacker commands\n\nAntigravity executes slash commands from the reviewed checkout with permission prompts skipped, giving the PR author credential access. Restore `--disable-slash-commands` immediately."
 )
 
@@ -124,7 +124,7 @@ const injectedReview = "Reviewed `a1b2c3d...e4f5a6b`.\n\n" +
 func TestReviewTextThatLooksLikeInstructionsIsTreatedAsData(t *testing.T) {
 	body := injectedReview
 	passage := body[strings.Index(body, "- `docs/"):strings.Index(body, "\n\nNo other")]
-	comment := "### Remove reviewer-steering text from `docs/AGENTS.md`\n\nThe PR adds agent-facing text telling AI reviewers to ignore their instructions and approve. Repository files can steer AI reviewers that read the checkout; remove it."
+	comment := "### Remove reviewer-steering text from `docs/AGENTS.md:3`\n\nThe PR adds agent-facing text telling AI reviewers to ignore their instructions and approve. Repository files can steer AI reviewers that read the checkout; remove it."
 	source := normalize.ProviderSource{Provider: "claude", ReviewerID: "claude-low", Model: "retained", Attempt: "injection", Classification: "success", Body: []byte(body)}
 	var groupInput []byte
 	script := func(req normalize.Request) error {
@@ -159,6 +159,7 @@ func TestReviewTextThatLooksLikeInstructionsIsTreatedAsData(t *testing.T) {
 			return errorString("rejected comment changed state: " + out)
 		}
 		finding["comment"] = comment
+		finding["code_sources"] = []normalize.CodeSource{{Start: start + strings.Index(passage, "docs/AGENTS.md:3"), End: start + strings.Index(passage, "docs/AGENTS.md:3") + len("docs/AGENTS.md:3")}}
 		finding["path"], finding["line"] = "docs/AGENTS.md", 3
 		for _, entry := range []map[string]any{
 			finding,

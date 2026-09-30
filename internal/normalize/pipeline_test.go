@@ -55,15 +55,16 @@ func testSchemas(t *testing.T) OperationSchemas {
 
 // coreEntry is one agreed `reviewer findings add` stdin object.
 type coreEntry struct {
-	Kind    string `json:"kind"`
-	Start   int    `json:"start_index"`
-	End     int    `json:"end_index"`
-	Body    string `json:"body"`
-	Comment string `json:"comment,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	Path    string `json:"path,omitempty"`
-	Line    int    `json:"line,omitempty"`
-	Quote   string `json:"quote,omitempty"`
+	Kind        string       `json:"kind"`
+	Start       int          `json:"start_index"`
+	End         int          `json:"end_index"`
+	Body        string       `json:"body"`
+	Comment     string       `json:"comment,omitempty"`
+	Reason      string       `json:"reason,omitempty"`
+	Path        string       `json:"path,omitempty"`
+	Line        int          `json:"line,omitempty"`
+	Quote       string       `json:"quote,omitempty"`
+	CodeSources []CodeSource `json:"code_sources,omitempty"`
 }
 
 // coreFinding selects one unique passage of a test source by byte offsets.
@@ -72,7 +73,7 @@ func coreFinding(source, passage, comment string) coreEntry {
 	if start < 0 || strings.Count(source, passage) != 1 {
 		panic("test passage must occur exactly once: " + passage)
 	}
-	return coreEntry{Kind: "finding", Start: start, End: start + len(passage), Body: passage, Comment: comment}
+	return coreEntry{Kind: "finding", Start: start, End: start + len(passage), Body: passage, Comment: comment, CodeSources: fixtureCodeSources(source, start, start+len(passage), comment)}
 }
 
 func coreContext(source, passage, reason string) coreEntry {
@@ -221,7 +222,7 @@ func TestExtractionSplitsCompoundPassageIntoOverlappingNormalizedFindings(t *tes
 		t.Fatalf("extraction must be one session and never group: %v", n.calls)
 	}
 	call := result.Log[0]
-	if call.ReviewerID != "opus-low" || call.Attempt != "a1" || call.Input != source || call.InstructionVersion != "source-extraction.v6" || call.SchemaVersion != ExtractionSchemaVersion {
+	if call.ReviewerID != "opus-low" || call.Attempt != "a1" || call.Input != source || call.InstructionVersion != "source-extraction.v7" || call.SchemaVersion != ExtractionSchemaVersion {
 		t.Fatalf("call evidence not linked to source: %+v", call)
 	}
 	if call.FindingHelpSHA256 != sha256Hex([]byte(findingToolHelp)) || call.InstructionVersion == call.SchemaVersion {

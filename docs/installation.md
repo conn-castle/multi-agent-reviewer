@@ -494,26 +494,26 @@ login simultaneously for the same provider.
 ## Recover an eligible usage-limit failure
 
 For an eligible current-format usage-limit failure, the failed Multi-Agent Review
-Check offers **Resume review**. GitHub's **Re-run** control requests the same
-bounded recovery. Only the numeric GitHub identity of the MAR owner or a current
-management administrator can start it. Restore capacity by reconnecting or
-switching the account on the linked management page, or wait for reset, then
-request recovery. The original commit, settings and successful native reviews
-remain pinned; all extractions run again. A different failure or missing evidence
-requires operator investigation. Recovery uses the deployed release and incurs
-provider usage. Each attempt gets a new **Multi-Agent Review** Check with accurate
-running status; the previous Check retains its failure and links to its successor.
-Use **Resume review** or **Re-run** on the latest failed Check; old controls cannot
-start another attempt. Live button delivery and recovery still need the
-qualification described in
+Check offers **Resume review**. Choose that action for recovery; GitHub's generic
+**Re-run** control is not the recovery action. Only the numeric GitHub identity
+of the MAR owner or a current management administrator can start it. Restore
+capacity by reconnecting or switching the account on the linked management page,
+or wait for reset, then request recovery. The original commit, settings and
+successful native reviews remain pinned; all extractions run again. A different
+failure or missing evidence requires operator investigation. Recovery uses the
+deployed release and incurs provider usage. Each attempt gets a new
+**Multi-Agent Review** Check with accurate running status; the previous Check
+retains its failure and links to its successor. Use **Resume review** on the
+latest failed Check; old controls cannot start another attempt. The hosted
+qualification procedure is described in
 [Hosted resume canary](review-qualification.md#hosted-resume-canary).
 
-Those controls are Check run events. GitHub automatically subscribes an App with
-Checks write permission, which MAR requires, to Check run events, so no settings
-change is needed. An App created by this release also lists Check run next to Pull
-request; an App connected earlier lists only Pull request and still receives these
-events. `mar github connect` accepts either event list. It rejects any other event
-list, and it does not treat Check run as unexpected access.
+The Resume action uses Check run events. GitHub automatically subscribes an App
+with Checks write permission, which MAR requires, to Check run events, so no
+settings change is needed. An App created by this release also lists Check run
+next to Pull request; an App connected earlier lists only Pull request and still
+receives these events. `mar github connect` accepts either event list. It rejects
+any other event list, and it does not treat Check run as unexpected access.
 
 ## Configure reviews
 

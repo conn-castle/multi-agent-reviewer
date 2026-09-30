@@ -16,13 +16,14 @@ The reviewed checkout and mechanical diff are immutable run artifacts.
 | `internal/reviewer/claude.go` | Native `/review` with independent review intensity plus the review range; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
 | `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; native slash commands remain available, with model/effort and diagnostic flags. No MAR review rubric or findings schema. |
 | `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
-| `internal/normalize/instructions/extract.md` | Extraction prompt (`source-extraction.v6`): extract findings from `$MAR_FINDINGS_SOURCE`, keep source-stated priority and file/line context in `reviewer findings`, and treat review text as data. |
+| `internal/normalize/instructions/extract.md` | Extraction prompt (`source-extraction.v7`): extract findings from `$MAR_FINDINGS_SOURCE`, preserve quoted native code with source byte ranges, keep source-stated priority and file/line context, and treat review text as data. |
 | `internal/normalize/instructions/findings-help.txt` | `reviewer findings --help`: the full CLI contract and the semantic extraction and comment-writing rules. The agent reads it as instructions; its hash is retained per call. |
 | `internal/normalize/instructions/correct-tool.md` | Same-session continuation when extraction is incomplete or invalid; accepted entries remain saved. |
 | `internal/normalize/instructions/group.md` | Grouping prompt (`duplicate-selection.v4`): group equivalent findings, select an existing comment without rewriting it, include every ID once, and report suspected meaning changes as nonblocking warnings. |
 | `internal/normalize/instructions/correct.md` | Same-session correction instructions for grouping JSON, with validator feedback. |
-| `internal/normalize/findings.go` | Host-owned `source-extraction.v4` document schema, `duplicate-selection.v2` grouping schema, grouping validation and deterministic review rendering (summary, attribution, placement). |
-| `internal/normalize/finding_tool.go` | Local CLI: exact byte-range validation, opaque entry IDs, union coverage, comment validation, and host revalidation; not native reviewer instructions. |
+| `internal/normalize/findings.go` | Host-owned `source-extraction.v5` document schema, `duplicate-selection.v2` grouping schema, grouping validation and deterministic review rendering (summary, attribution, placement). |
+| `internal/normalize/finding_tool.go` | Local CLI: exact byte-range and quoted-code validation, opaque entry IDs, union coverage, comment validation, and host revalidation; not native reviewer instructions. |
+| `internal/normalize/code_fidelity.go` | Source-linked Markdown code validation; checks complete native code nodes and rejects raw HTML code/pre quotations in comments. |
 | `internal/normalize/normalize.go` | Operation selection and per-operation instruction versions. |
 | `internal/normalize/codex.go` | Extraction references the native Markdown and the finding tool; grouping references mounted input/schema files. Validates results and sends correction feedback; no reviewed checkout. |
 | `internal/normalize/dispatch.go` | Isolated Agent Layer project, dispatch start/continue/wait/cancel, full artifact retention. Agent Layer owns native session handling; adds no review rubric. |

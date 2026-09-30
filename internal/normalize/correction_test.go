@@ -420,6 +420,70 @@ func TestExtractionCorrectionKeepsAcceptedEntriesInSameSession(t *testing.T) {
 	}
 }
 
+func TestCodeFidelityRejectionCorrectsInExistingExtractionSession(t *testing.T) {
+	const original = `(?:(?:\\r)?\\n){2}`
+	const mutated = `(?:(?:\r)?\n){2}`
+	source := "First: the timeout is short.\nSecond: `" + original + "` mishandles separators.\n"
+	var acceptedID string
+	var rejectedResponse string
+	r := &correctingRunner{t: t}
+	r.respond = func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		if attempt == 1 {
+			acceptedID = agentTool(t, spec, findingEntry(t, source, "First: the timeout is short.", "### Timeout\n\nThe timeout is short."), "add")["id"].(string)
+			start := strings.Index(source, "Second:")
+			fragment := strings.TrimSpace(source[start:])
+			codeStart := strings.Index(source, original)
+			bad, _ := json.Marshal(map[string]any{"kind": "finding", "start_index": start, "end_index": start + len(fragment), "body": fragment,
+				"comment":      "### Separator\n\nThe regex `" + mutated + "` mishandles separators.",
+				"code_sources": []CodeSource{{Start: codeStart, End: codeStart + len(original)}}})
+			var out bytes.Buffer
+			if RunFindingTool([]string{"add"}, bytes.NewReader(bad), &out, io.Discard, func(key string) string { return envValue(spec.ExtraEnv, key) }) == 0 {
+				t.Fatal("mutated code was accepted")
+			}
+			rejectedResponse = out.String()
+			return "The second finding needs correction.", handle
+		}
+		if !strings.Contains(string(spec.Stdin), "finding tool has not completed") {
+			t.Fatalf("continuation did not explain incomplete extraction: %s", spec.Stdin)
+		}
+		listed := agentTool(t, spec, "", "list")
+		entries := listed["entries"].([]any)
+		if len(entries) != 1 || entries[0].(map[string]any)["id"] != acceptedID {
+			t.Fatalf("accepted entry was lost: %v", listed)
+		}
+		start := strings.Index(source, "Second:")
+		fragment := strings.TrimSpace(source[start:])
+		codeStart := strings.Index(source, original)
+		good, _ := json.Marshal(map[string]any{"kind": "finding", "start_index": start, "end_index": start + len(fragment), "body": fragment,
+			"comment":      "### Separator\n\nThe regex `" + original + "` mishandles separators.",
+			"code_sources": []CodeSource{{Start: codeStart, End: codeStart + len(original)}}})
+		agentTool(t, spec, string(good), "add")
+		agentTool(t, spec, "", "finish")
+		return "Corrected.", handle
+	}
+	cfg, req := correctionFixture(t, r)
+	req.Operation = OpExtract
+	req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", source)
+	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rejectedResponse, `"constraint":"code_fidelity"`) {
+		t.Fatalf("CLI did not explain rejection: %s", rejectedResponse)
+	}
+	turns := readTurns(t, req.OutputPath)
+	if len(turns) != 2 || turns[0].SessionID == "" || turns[0].SessionID != turns[1].SessionID || turns[0].Classification != "invalid_output" || turns[1].Classification != "success" {
+		t.Fatalf("correction did not retain exact session: %+v", turns)
+	}
+	raw, err := os.ReadFile(req.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, err := ValidateExtraction(ProviderSource{Provider: "codex", Body: []byte(source)}, raw)
+	if err != nil || len(findings) != 2 || findings[0].ID != "codex-"+acceptedID || !strings.Contains(findings[1].Comment, original) {
+		t.Fatalf("corrected output invalid: %+v %v", findings, err)
+	}
+}
+
 func TestConcurrentExtractionsKeepPrivateRuntimeAndState(t *testing.T) {
 	r := &correctingRunner{t: t}
 	r.respond = func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
@@ -480,17 +544,38 @@ func TestConcurrentExtractionsKeepPrivateRuntimeAndState(t *testing.T) {
 	}
 }
 
-func TestCodexCorrectionExhaustsHistoryWithoutPublishing(t *testing.T) {
+func TestCodeFidelityCorrectionExhaustsHistoryWithoutPublishing(t *testing.T) {
 	// Worst-case retained JSON expansion reaches the public history budget
 	// quickly even though each individual response is below the output limit.
+	const original = `(?:(?:\\r)?\\n){2}`
+	const mutated = `(?:(?:\r)?\n){2}`
+	source := "First: the timeout is short.\nSecond: `" + original + "` mishandles separators.\n"
 	invalid := strings.Repeat("<", OutputLimitBytes-1024)
 	r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
 		if attempt > 10 {
 			t.Fatal("identical invalid responses bypassed history limit")
 		}
+		if attempt == 1 {
+			agentTool(t, spec, findingEntry(t, source, "First: the timeout is short.", "### Timeout\n\nThe timeout is short."), "add")
+		}
+		start := strings.Index(source, "Second:")
+		fragment := strings.TrimSpace(source[start:])
+		codeStart := strings.Index(source, original)
+		bad, _ := json.Marshal(map[string]any{"kind": "finding", "start_index": start, "end_index": start + len(fragment), "body": fragment,
+			"comment":      "### Separator\n\nThe regex `" + mutated + "` mishandles separators.",
+			"code_sources": []CodeSource{{Start: codeStart, End: codeStart + len(original)}}})
+		var out bytes.Buffer
+		if RunFindingTool([]string{"add"}, bytes.NewReader(bad), &out, io.Discard, func(key string) string { return envValue(spec.ExtraEnv, key) }) == 0 || !strings.Contains(out.String(), `"constraint":"code_fidelity"`) {
+			t.Fatalf("mutated code was not rejected: %s", out.String())
+		}
+		if entries := agentTool(t, spec, "", "list")["entries"].([]any); len(entries) != 1 {
+			t.Fatalf("accepted entry changed after rejected code: %v", entries)
+		}
 		return invalid, session
 	}}
 	cfg, req := correctionFixture(t, r)
+	req.Operation = OpExtract
+	req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", source)
 	err := NewCodex(cfg).Normalize(context.Background(), req)
 	var typed *reviewer.Error
 	if reviewer.Classify(err) != reviewer.InvalidOutput || !errors.As(err, &typed) || typed.Reason != "correction_exhausted" || strings.Contains(err.Error(), "test-conversation-") {
