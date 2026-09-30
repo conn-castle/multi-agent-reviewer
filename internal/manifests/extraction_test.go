@@ -159,12 +159,11 @@ func TestFidelityWarningsKeepVerifiableIdentities(t *testing.T) {
 
 func TestNormalizationV7LinksExtractionsOfSuccessfulSources(t *testing.T) {
 	sum := strings.Repeat("d", 64)
-	_, groupVersion, _ := normalize.InstructionFor(normalize.OpGroup)
 	m := NormalizationAttempt{
 		SchemaVersion: NormalizationAttemptSchema, RunID: "abcdefghijklmnop", NormalizationAttemptID: "normattempt00001",
 		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "success", Classification: "success",
 		StartedAt: "2026-09-22T12:00:00Z", CompletedAt: "2026-09-22T12:01:00Z", ElapsedMS: 1,
-		Instruction:      &VersionedObject{Path: "instruction", SizeBytes: 1, SHA256: sum, Version: groupVersion},
+		Instruction:      &VersionedObject{Path: "instruction", SizeBytes: 1, SHA256: sum, Version: normalize.GroupingInstructionVersion},
 		OutputSchema:     &VersionedObject{Path: "output-schema", SizeBytes: 1, SHA256: sum, Version: normalize.SchemaVersion},
 		NormalizedOutput: &RetainedObject{Path: "normalized-output", SizeBytes: 1, SHA256: sum},
 		CallLog:          &RetainedObject{Path: "call-log", SizeBytes: 1, SHA256: sum},
@@ -186,7 +185,7 @@ func TestNormalizationV7LinksExtractionsOfSuccessfulSources(t *testing.T) {
 	}
 	retained := m
 	instruction := *m.Instruction
-	instruction.Version = "duplicate-selection.v4"
+	instruction.Version = normalize.PreviousGroupingInstructionVersion
 	retained.Instruction = &instruction
 	raw, _ = json.Marshal(retained)
 	if _, err := DecodeNormalizationAttempt(raw); err != nil {

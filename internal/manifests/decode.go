@@ -428,6 +428,7 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		}
 	}
 	instructionVersion := normalizationInstructionVersion(m.SchemaVersion)
+	// The helper-runtime prompt update preserves the grouping contract.
 	if current && m.Instruction != nil && m.Instruction.Version == normalize.PreviousGroupingInstructionVersion {
 		instructionVersion = normalize.PreviousGroupingInstructionVersion
 	}
