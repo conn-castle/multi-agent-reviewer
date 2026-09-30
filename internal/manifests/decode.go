@@ -361,8 +361,7 @@ func normalizationInstructionVersion(schema string) string {
 	case normalizationV6:
 		return "normalization-instruction.v6"
 	}
-	_, version, _ := normalize.InstructionFor(normalize.OpGroup)
-	return version
+	return normalize.GroupingInstructionVersion
 }
 
 func normalizationOutputSchemaVersion(schema string) string {
@@ -429,9 +428,8 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		}
 	}
 	instructionVersion := normalizationInstructionVersion(m.SchemaVersion)
-	if current && m.Instruction != nil && m.Instruction.Version == "duplicate-selection.v4" {
-		// The helper-runtime prompt update preserves the grouping contract.
-		instructionVersion = m.Instruction.Version
+	if current && m.Instruction != nil && m.Instruction.Version == normalize.PreviousGroupingInstructionVersion {
+		instructionVersion = normalize.PreviousGroupingInstructionVersion
 	}
 	if err := validateVersioned(m.Instruction, "instruction", instructionVersion); err != nil {
 		return err
