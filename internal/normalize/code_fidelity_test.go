@@ -342,6 +342,49 @@ func TestFindingCodeFidelityMarkdownAndUTF8(t *testing.T) {
 	}
 }
 
+func TestFindingCodeFidelitySupersetRangeGuidanceAtCLIAndHost(t *testing.T) {
+	cases := []struct {
+		name, source, quoted, content string
+	}{
+		{"preceding prose", "Native: `x()`", "`x()`", "x()"},
+		{"following prose", "`x()` needs checking.", "`x()`", "x()"},
+		{"following HTML", "`x()`\n\n<div>unrelated</div>\n", "`x()`", "x()"},
+		{"fenced block with prose", "Native:\n\n```go\nx()\n```\n", "```go\nx()\n```", "x()\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newToolSession(t, tc.source)
+			entry := s.finding(tc.source, "### Preserve code\n\nCheck this code:\n\n"+tc.quoted)
+			entry["code_sources"] = []CodeSource{{Start: 0, End: len(tc.source)}}
+			response := s.fail("code_fidelity", entryJSON(t, entry), "add")
+			message := response["error"].(string)
+			if !strings.Contains(message, "narrow the range") || !strings.Contains(message, "complete code content") || strings.Contains(message, "changes native source bytes") {
+				t.Fatalf("faithful code with surrounding non-code needs range guidance: %v", response)
+			}
+			doc := FindingDocument{Version: ExtractionSchemaVersion, SourceSHA256: sha256Hex([]byte(tc.source)), NextID: 2, Complete: true,
+				Selections: []FindingSelection{{ID: "entry-1", Kind: "finding", Start: 0, End: len(tc.source), Comment: entry["comment"].(string), CodeSources: entry["code_sources"].([]CodeSource)}}}
+			forged, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ValidateExtraction(ProviderSource{Provider: "grok", Body: []byte(tc.source)}, forged); reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), "narrow the range") {
+				t.Fatalf("host needs the same range guidance: %v", err)
+			}
+			changed := with(entry, "comment", strings.Replace(entry["comment"].(string), "x()", "y()", 1))
+			response = s.fail("code_fidelity", entryJSON(t, changed), "add")
+			if !strings.Contains(response["error"].(string), "copy the original code exactly") {
+				t.Fatalf("changed code must still receive fidelity guidance: %v", response)
+			}
+			entry["code_sources"] = []CodeSource{sourceRef(tc.source, 0, tc.content)}
+			s.add(entry)
+			s.ok("", "finish")
+			if _, err := s.result(ProviderSource{Provider: "grok"}); err != nil {
+				t.Fatalf("narrowed range failed host validation: %v", err)
+			}
+		})
+	}
+}
+
 func TestFindingCodeFidelityContainerContentAtCLIAndHost(t *testing.T) {
 	cases := []struct {
 		name, source, content, quoted string
@@ -362,6 +405,24 @@ func TestFindingCodeFidelityContainerContentAtCLIAndHost(t *testing.T) {
 			name:    "multiline inline code",
 			source:  "The code `x := 1\ny := 2` is incorrect.\n",
 			content: "x := 1\ny := 2",
+			quoted:  "`x := 1 y := 2`",
+		},
+		{
+			name:    "CRLF multiline native inline code",
+			source:  "The code `x := 1\r\ny := 2` is incorrect.\r\n",
+			content: "x := 1\r\ny := 2",
+			quoted:  "`x := 1 y := 2`",
+		},
+		{
+			name:    "CRLF multiline quoted inline code",
+			source:  "The code `x := 1 y := 2` is incorrect.\n",
+			content: "x := 1 y := 2",
+			quoted:  "`x := 1\r\ny := 2`",
+		},
+		{
+			name:    "inline delimiters with surrounding whitespace",
+			source:  "The code is incorrect:\n\n`x := 1 y := 2` \n",
+			content: "\n\n`x := 1 y := 2` \n",
 			quoted:  "`x := 1 y := 2`",
 		},
 	}

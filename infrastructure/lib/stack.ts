@@ -695,7 +695,7 @@ export class ReviewerStack extends cdk.Stack {
       ...NATIVE_SOURCE_OBJECTS,
       ...EXTRACTION_OBJECTS,
     ]);
-    grantCreateOnly(bucket, extractionStatus.role!, "runs/*/status/");
+    grantCreateOnly(bucket, extractionStatus.role!, "runs/*/status/timing/");
     extractionStatus.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],

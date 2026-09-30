@@ -61,6 +61,7 @@ func (v *findingValidator) validateCodeSources(e FindingSelection) error {
 			if len(parsed) == 1 && bytes.Equal(parsed[0], linked.value) && onlyCodeAndWhitespace(native) {
 				continue
 			}
+			return rejected("code_fidelity", "code quote %d source range [%d,%d) includes bytes outside its native Markdown code quotation; narrow the range to its complete code content (with optional Markdown delimiters) and exclude surrounding non-code text", i+1, ref.Start, ref.End)
 		}
 		if linked != nil && (ref.Start > linked.start || ref.End < linked.end) {
 			return rejected("code_fidelity", "code quote %d source range [%d,%d) cuts bytes from a native Markdown code quotation; select its complete code content, or describe the concern in prose without quoting code", i+1, ref.Start, ref.End)
@@ -119,7 +120,11 @@ func codeContent(node ast.Node, source []byte) ([]byte, int, int, bool) {
 			end = segment.Stop
 			part := segment.Value(source)
 			if len(part) > 0 && part[len(part)-1] == '\n' {
-				value = append(value, part[:len(part)-1]...)
+				part = part[:len(part)-1]
+				if len(part) > 0 && part[len(part)-1] == '\r' {
+					part = part[:len(part)-1]
+				}
+				value = append(value, part...)
 				value = append(value, ' ')
 			} else {
 				value = append(value, part...)

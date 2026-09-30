@@ -1288,7 +1288,10 @@ test("extraction reports use independent capacity without Check authority", () =
   expect(objectPatterns(policies, "s3:PutObject")).toEqual([
     "runs/*/extraction/*/*/launch-evidence",
     "runs/*/extraction/*/*/manifest.json",
-    "runs/*/status/*",
+    "runs/*/status/timing/*",
+  ]);
+  expect(objectPatterns(policies, "s3:AbortMultipartUpload")).toEqual([
+    "runs/*/status/timing/*",
   ]);
 
   for (const candidate of [template, synthCanary()]) {
