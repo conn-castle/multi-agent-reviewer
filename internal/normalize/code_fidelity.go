@@ -21,12 +21,12 @@ func (v *findingValidator) validateCodeSources(e FindingSelection) error {
 	if len(commentCode) != len(e.CodeSources) {
 		return rejected("code_fidelity", "comment has %d Markdown code quote(s) but code_sources has %d range(s); link each quote in reading order to its complete native code or literal source text, and preserve the quoted code exactly", len(commentCode), len(e.CodeSources))
 	}
-	// Prose-only entries and legacy documents do not need a native parse.
-	// Cache even an empty index so literal-code quotes reuse the same parse.
+	// Skip the native parse when the comment has no code quotes.
 	if len(commentCode) == 0 {
 		return nil
 	}
 	if !v.codeParsed {
+		// Cache even an empty index so literal-code quotes reuse the same parse.
 		v.codeNodes = nativeCodeNodes(source)
 		v.codeParsed = true
 	}
