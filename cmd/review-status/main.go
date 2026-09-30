@@ -1,6 +1,6 @@
-// Command review-status is one Lambda image serving three functions selected
+// Command review-status is one Lambda image serving four functions selected
 // by MAR_HANDLER_MODE: "reconcile-launch" (provider launch reconciliation),
-// "admission", and the GitHub Check reporter for any other value.
+// "admission", "extraction" (branch bookkeeping), and the GitHub Check reporter.
 package main
 
 import (
@@ -139,6 +139,22 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			}
 			code, detail := launchreconcile.FailureCode(err)
 			return result, messages.InvokeResponse_Error{Type: "ReconciliationFailed." + code, Message: detail}
+		}, nil
+	}
+	if mode == "extraction" {
+		reporter := reviewstatus.Reporter{
+			Evidence: &artifacts.S3{Client: c.S3}, SFN: c.SFN,
+			ExecutionPrefix: env("MAR_EXECUTION_PREFIX"), Bucket: env("MAR_BUCKET"),
+		}
+		retrying := retryingReporter{report: reporter.ReportResult, backoff: reportBackoff}
+		return func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
+			// This function has no GitHub credentials or Check permissions. Refuse
+			// mixed events before reading any execution or artifact state.
+			if event.Extraction == nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "" {
+				slog.ErrorContext(withInvocation(ctx), "review_extraction_request_rejected", "handler_mode", "extraction", "classification", string(reviewer.InvalidRequest), "reason", "mixed_or_missing_extraction")
+				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "extraction handler accepts only an extraction report"}
+			}
+			return retrying.handle(ctx, event)
 		}, nil
 	}
 	appID, err := strconv.ParseInt(env("MAR_GITHUB_APP_ID"), 10, 64)

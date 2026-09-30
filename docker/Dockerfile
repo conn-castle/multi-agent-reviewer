@@ -36,9 +36,9 @@ RUN apt-get update \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
-ADD --checksum=sha256:5867674036cf2384b7adc2a5b61a8bbd9bfe3e4aafbac83f288131b65a4baa50 \
+ADD --checksum=sha256:ed873d802df6a7e635838cb4d9ae62d3b15ec1461fed3b558deb19b4c8c6aeb1 \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v0.23.0/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v0.23.1/al-linux-amd64 \
     /usr/local/bin/al
 COPY schemas /opt/mar/schemas
 WORKDIR /checkout
@@ -58,11 +58,11 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.101.0_linux_amd64
 
 FROM runtime-base AS codex
-ENV MAR_NATIVE_VERSION=codex-0.158.0
+ENV MAR_NATIVE_VERSION=codex-0.159.2
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:3fe84106aaf2fbfc13299068510d34b3d0157eeb9af4b37be8cf5416f485a6bb \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.158.0-linux-x64.tgz \
+ADD --checksum=sha256:84a6b35fb45bdcb94cef9fcb329438045a8911f53876cc9a9a7e6f9bb1382eba \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.159.2-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -77,21 +77,21 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.284
+ENV MAR_NATIVE_VERSION=claude-2.1.285
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:5cd90aabd83f8a15136c35aa37bb1d92b348993573316643dc3fe4e04afbf88f \
+ADD --checksum=sha256:33dad1ec615a2e08cc78b494f05c110e49916de2c79d78ec8799ebf46b233d29 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.284/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.285/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.2.12-5784551402897408
+ENV MAR_NATIVE_VERSION=antigravity-1.2.13-6662628811079680
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:26c7c4c661d6c9beda734fcf305031056a6ea46e697c4533e8151179724e2950 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.12-5784551402897408/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:b0f195d37973be7b08c3b705d7fbbcd948dacb4a3c2176ee52ca29f7159bdc21 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.13-6662628811079680/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -102,12 +102,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/antigravity
 
 FROM runtime-base AS grok
-ENV MAR_NATIVE_VERSION=grok-1.0.41
+ENV MAR_NATIVE_VERSION=grok-1.0.44
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:9ce03ed23e16ea01072b4496263d6213a27899e1e3e107f008d36edf82e70407 \
+ADD --checksum=sha256:f76431873efc5c8a50892d1e1247eaee23f6664bca385fbd55a06a8e7d3caedc \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.41-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.44-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok

@@ -100,7 +100,53 @@ func (s *toolSession) span(text string) (int, int) {
 
 func (s *toolSession) finding(text, comment string) map[string]any {
 	start, end := s.span(text)
-	return map[string]any{"kind": "finding", "start_index": start, "end_index": end, "body": text, "comment": comment}
+	entry := map[string]any{"kind": "finding", "start_index": start, "end_index": end, "body": text, "comment": comment}
+	if refs := fixtureCodeSources(s.body, start, end, comment); len(refs) > 0 {
+		entry["code_sources"] = refs
+	}
+	return entry
+}
+
+// Existing test fixtures predate code provenance. Link code they already copy
+// from their selected passage; fidelity regressions use explicit ranges.
+func fixtureCodeSources(source string, start, end int, comment string) []CodeSource {
+	var refs []CodeSource
+	nodes := nativeCodeNodes([]byte(source))
+	for _, code := range markdownCode([]byte(comment)) {
+		found := CodeSource{}
+		for _, node := range nodes {
+			if node.start >= start && node.end <= end && bytes.Equal(node.value, code) && bytes.Equal([]byte(source[node.start:node.end]), code) {
+				found = CodeSource{Start: node.start, End: node.end}
+				break
+			}
+		}
+		if found.End == 0 {
+			for offset := start; offset < end; {
+				at := strings.Index(source[offset:end], string(code))
+				if at < 0 {
+					break
+				}
+				candidate := CodeSource{Start: offset + at, End: offset + at + len(code)}
+				insideCode := false
+				for _, node := range nodes {
+					if node.start >= 0 && candidate.Start < node.end && candidate.End > node.start {
+						insideCode = true
+						break
+					}
+				}
+				if !insideCode {
+					found = candidate
+					break
+				}
+				offset = candidate.Start + 1
+			}
+		}
+		if found.End == 0 {
+			return nil
+		}
+		refs = append(refs, found)
+	}
+	return refs
 }
 
 func (s *toolSession) context(text, reason string) map[string]any {
@@ -137,7 +183,7 @@ func TestFindingHelpIsCompleteWithoutSession(t *testing.T) {
 		if code := RunFindingTool(args, nil, &output, io.Discard, getenv); code != 0 {
 			t.Fatalf("%v: %s", args, output.String())
 		}
-		for _, term := range []string{"add", "list", "remove --id", "finish", `"kind"`, `"start_index"`, `"end_index"`, `"body"`, `"comment"`, `"reason"`, `"path"`, `"line"`, `"side"`, `"quote"`, "UTF-8 byte", "exclusive", "overlap", "context", "proposed fix"} {
+		for _, term := range []string{"add", "list", "remove --id", "finish", `"kind"`, `"start_index"`, `"end_index"`, `"body"`, `"comment"`, `"reason"`, `"path"`, `"line"`, `"side"`, `"quote"`, "code_sources", "UTF-8 byte", "exclusive", "overlap", "context", "proposed fix"} {
 			if !strings.Contains(output.String(), term) {
 				t.Fatalf("%v: help omits %s", args, term)
 			}
@@ -252,7 +298,7 @@ func TestFindingToolDistinctFindingsShareNestAndOverlapRanges(t *testing.T) {
 	}
 	s.fail("coverage", "", "finish")
 	s.add(s.context("Intro.", "Introduction."))
-	s.add(s.finding(" for both.", "### Both issues share load\n\nBoth concerns are visible in `load()`."))
+	s.add(s.finding(" for both.", "### Both issues share load\n\nBoth concerns are visible here."))
 	s.add(s.context("Trailing note that matters.", "Closing remark."))
 	s.ok("", "finish")
 	findings, err := s.result(ProviderSource{Provider: "grok", ReviewerID: "grok-high"})
@@ -353,7 +399,7 @@ func TestFindingToolRejectsInvalidSubmissionsAtomically(t *testing.T) {
 		{"finding reason", "fields", entryJSON(t, with(good, "reason", "Because.")), nil},
 		{"context comment", "fields", entryJSON(t, with(with(good, "kind", "context"), "reason", "Why.")), nil},
 		{"context location", "fields", entryJSON(t, with(with(with(good, "kind", "context"), "comment", nil), "path", "a.go")), nil},
-		{"context without reason", "reason", entryJSON(t, with(with(good, "kind", "context"), "comment", nil)), nil},
+		{"context without reason", "reason", entryJSON(t, with(with(with(good, "kind", "context"), "comment", nil), "code_sources", nil)), nil},
 		{"line without path", "location", entryJSON(t, with(good, "line", 3)), nil},
 		{"bad side", "location", entryJSON(t, with(with(good, "path", "a.go"), "side", "UP")), nil},
 		{"quote outside body", "location", entryJSON(t, with(with(good, "path", "a.go"), "quote", "defer conn.Close()")), nil},
@@ -577,8 +623,12 @@ func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
 		"in html comment":           "<!--\nexample " + `\n\n` + "hidden\n-->\n",
 		"between inline html tags":  "See <span>a" + `\n\n` + "b</span> now.\n",
 	} {
-		response := s.fail("comment", entryJSON(t, s.finding(issue, comment)), "add")
-		if !strings.Contains(response["error"].(string), "real newline") {
+		constraint, guidance := "comment", "real newline"
+		if name == "in pre html" {
+			constraint, guidance = "code_fidelity", "Markdown"
+		}
+		response := s.fail(constraint, entryJSON(t, s.finding(issue, comment)), "add")
+		if !strings.Contains(response["error"].(string), guidance) {
 			t.Errorf("%s: correction guidance missing: %v", name, response)
 		}
 	}
@@ -598,10 +648,11 @@ func TestFindingCommentsRejectEscapedParagraphBreaksInProse(t *testing.T) {
 		"See <span>a" + `\n` + "b</span> now.\n",
 		"first" + `\n` + "<https://example.com>" + `\n` + "last",
 	} {
-		id := s.add(s.finding(issue, comment))
-		s.ok("", "remove", "--id", id)
+		if err := validateComment(comment); err != nil {
+			t.Fatalf("valid Markdown comment rejected: %v", err)
+		}
 	}
-	fixed := "### Minor Observation (Duplicate `DescribeExecution` Call)\n\n`Controller.Offer` calls it twice."
+	fixed := "### Duplicate call\n\nOffer calls twice."
 	s.add(s.finding(issue, fixed))
 	s.ok("", "finish")
 	findings, err := s.result(ProviderSource{Provider: "antigravity"})

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -56,7 +57,7 @@ func pr29Corpus(t *testing.T, run string) []pr29Source {
 			}},
 			{name: "claude-low", issues: []pr29Issue{
 				{issue: "identity-assertion", start: "/work/checkout/", end: "\n\nNothing else", path: "/work/checkout/internal/prepare/identity.go", line: 62,
-					comment: "### Unchecked type assertion on the `HTTPFailure` result\n\n`githubcli.HTTPFailure(...).(*githubcli.RequestError)` is an unchecked type assertion on a success-path call made with no error and no body. If `HTTPFailure` returns a nil interface, or any value other than `*RequestError`, for a success status, every successful PR resolution panics inside the Lambda instead of returning the identity. Use the comma-ok form, or read the request-ID header directly.",
+					comment: "### Unchecked type assertion on the `HTTPFailure` result\n\n`githubcli.HTTPFailure(\"GET\", path, resp.StatusCode, resp.Header, nil, nil).(*githubcli.RequestError)` is an unchecked type assertion on a success-path call made with no error and no body. If `HTTPFailure` returns a nil interface, or any value other than `*RequestError`, for a success status, every successful PR resolution panics inside the Lambda instead of returning the identity. Use the comma-ok form, or read the request-ID header directly.",
 					retain:  []string{"If `HTTPFailure` returns", "comma-ok"}},
 			}},
 			{name: "grok-medium", issues: []pr29Issue{
@@ -92,7 +93,7 @@ func pr29Corpus(t *testing.T, run string) []pr29Source {
 					comment: "### Admission conflict retries are recorded as successful writes\n\n`step()` completes the previous span with `nil`, so on `ErrAlreadyExists` or `ErrConditionalConflict` the failed `write_handoff` (and the policy-result write) is recorded as success. A retry that then fails `GetVerified` looks like a successful write followed by a failed verify. Complete the write span with the actual error, or a distinct outcome, before starting verify.",
 					retain:  []string{"actual error"}},
 				{issue: "undefined-join", start: "### 3.", end: "\n### 4.",
-					comment: "### Join report payload is not defined-safe on AWS\n\nBoth join reports pass `$states.input.provider_results`. AWS Step Functions JSONata raises `States.QueryEvaluationError` for a missing field, and the new tests skip non-array payload cases and use the npm engine. `provider_results` should exist after a normal Map; if it does not, argument evaluation fails before the Lambda runs and join evidence is lost. Use a defined fallback such as `$exists(...) ? $states.input.provider_results : []`. Cheap insurance.",
+					comment: "### Join report payload is not defined-safe on AWS\n\nBoth join reports pass `results: \"{% $states.input.provider_results %}\"`. AWS Step Functions JSONata raises `States.QueryEvaluationError` for a missing field, and the new tests skip non-array payload cases and use the npm engine. `provider_results` should exist after a normal Map; if it does not, argument evaluation fails before the Lambda runs and join evidence is lost. Use a defined fallback such as `$exists(...) ? $states.input.provider_results : []`. Cheap insurance.",
 					retain:  []string{"should exist after a normal Map", "if it does not", "$exists"}},
 				{issue: "gofmt", start: "### 4.", end: "\n## Residual", path: "internal/reviewstatus/evidence.go",
 					comment: "### `internal/reviewstatus/evidence.go` is not gofmt-clean\n\nThe standard-library `time` import follows third-party imports, so `gofmt` rewrites the file and any format check fails."},
@@ -112,7 +113,7 @@ func pr29Corpus(t *testing.T, run string) []pr29Source {
 			{name: "codex"},
 			{name: "antigravity", issues: []pr29Issue{
 				{issue: "transition-helper", start: "* **DRY Step", end: "\n---",
-					comment: "### Optional helper for conditional phase transitions\n\nThe three-line `phase(err)` / `operation = ...` / `telemetry.Start` block is duplicated in both conflict branches. It is clean and readable as-is; if more stages need conditional failure transitions, a helper such as `stepWithErr(name string, err error)` could standardize them. Minor suggestion.",
+					comment: "### Optional helper for conditional phase transitions\n\nThe three-line phase close, operation assignment, and telemetry start block is duplicated in both conflict branches. It is clean and readable as-is; if more stages need conditional failure transitions, a helper could standardize them. Minor suggestion.",
 					retain:  []string{"clean and readable as-is", "if more stages"}},
 			}},
 			// Claude medium explicitly declines to file its alarm observation.
@@ -308,6 +309,24 @@ func (a pr29Agent) extract(s pr29Source, req normalize.Request) error {
 		}
 		start, end := s.span(i)
 		entry := map[string]any{"kind": "finding", "start_index": start, "end_index": end, "body": s.body[start:end], "comment": a.comment(s, i)}
+		// The retained PR29 comments use inline code copied from each native
+		// passage. Supply its source byte ranges under the current contract.
+		var codeSources []normalize.CodeSource
+		for _, match := range regexp.MustCompile("`([^`\\n]+)`").FindAllStringSubmatch(entry["comment"].(string), -1) {
+			at := strings.Index(s.body[start:end], "`"+match[1]+"`")
+			if at >= 0 {
+				at++ // content inside the complete native code span
+			} else {
+				at = strings.Index(s.body[start:end], match[1])
+			}
+			if at < 0 {
+				return fmt.Errorf("PR29 fixture code %q is absent from selected source", match[1])
+			}
+			codeSources = append(codeSources, normalize.CodeSource{Start: start + at, End: start + at + len(match[1])})
+		}
+		if len(codeSources) > 0 {
+			entry["code_sources"] = codeSources
+		}
 		if i.path != "" {
 			entry["path"] = i.path
 		}

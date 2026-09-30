@@ -33,12 +33,21 @@ func TestNativeContainerQualification(t *testing.T) {
 	previous := containerrun.Defaults
 	containerrun.Defaults = map[string]containerrun.Selection{}
 	defer func() { containerrun.Defaults = previous }()
-	for _, provider := range reviewsettings.Providers {
-		row := snapshot.Settings.Reviewers[provider]
-		if !row.Enabled {
-			t.Fatal("all providers must be enabled")
+	// The demo runs one native invocation per provider. Reject a roster it
+	// cannot represent instead of silently qualifying different settings.
+	for _, instance := range snapshot.Settings.ReviewerInstances() {
+		if !instance.Enabled {
+			continue
 		}
-		containerrun.Defaults[provider] = row.Selection
+		if _, exists := containerrun.Defaults[instance.Provider]; exists {
+			t.Fatal("native container qualification requires one enabled instance per provider")
+		}
+		containerrun.Defaults[instance.Provider] = instance.Selection
+	}
+	for _, provider := range reviewsettings.Providers {
+		if _, ok := containerrun.Defaults[provider]; !ok {
+			t.Fatalf("native container qualification requires an enabled %s instance", provider)
+		}
 	}
 	root, err := filepath.Abs("../..")
 	if err != nil {
@@ -58,7 +67,7 @@ func TestNativeContainerQualification(t *testing.T) {
 		if p.Err != nil || p.Manifest.Outcome != "success" || p.Manifest.ArtifactSizeBytes == 0 {
 			t.Errorf("%s did not retain a successful native review", p.Provider)
 		}
-		want := snapshot.Settings.Reviewers[p.Provider].Selection
+		want := containerrun.Defaults[p.Provider]
 		if p.Manifest.Model != want.Model || p.Manifest.Reasoning != want.Reasoning {
 			t.Errorf("%s used incorrect settings", p.Provider)
 		}

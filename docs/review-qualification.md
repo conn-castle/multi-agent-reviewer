@@ -45,7 +45,7 @@ failed provider, missing evidence or wrong model is **not a pass** for that chec
 Do not switch models, weaken assertions or keep retrying until a model produces
 a passing answer. Investigate each failure and retain it.
 
-Local integration requires the pinned Agent Layer executable (v0.23.0) on
+Local integration requires the Agent Layer executable pinned in `.agent-layer/al.version` on
 `PATH`, as CI installs it—not a version launcher that needs the developer's
 home/cache. Native fixtures deliberately use isolated homes and disable network
 access. A launcher reporting "version is not cached" in that environment is a
@@ -101,7 +101,7 @@ diagnostics, qualification, CLI-freshness and release-packaging tests
 The release-packaging tests include a real packaging run (CDK synthesis and
 four cross-builds), so run `npm ci --prefix infrastructure` first; the test
 fails with that instruction when the dependencies are missing.
-The ordinary PR/push Tests workflow installs checksum-pinned Agent Layer v0.23.0
+The ordinary PR/push Tests workflow installs the checksum-pinned Agent Layer CLI
 and the infrastructure dependencies, lints the workflows with checksum-pinned
 actionlint v1.7.12 (a step in the `local-integration` job, not a separate
 job), and runs this command, independently of releases. Local runs require that CLI on
@@ -386,16 +386,28 @@ signed-in GitHub account that is the MAR owner or a management administrator.
    exactly one submitted review exists on the pinned commit
    (`gh api repos/<owner>/<name>/pulls/<number>/reviews`). The fixture review
    text is not assessed.
-5. Choose **Resume review** or **Re-run** again on both Checks, and from an
-   account without management access; no `resume-<run-id>-2` execution starts.
-6. Close the pull request without merging (`gh pr close <number> --repo
+5. Revisit both Checks: the superseded Check and the published Check offer no
+   **Resume review** action. Confirm no `resume-<run-id>-2` execution started.
+6. Optionally, use GitHub's generic **Re-run** control and record its event and
+   decision. This observes event routing, not recovery controller idempotence.
+7. Close the pull request without merging (`gh pr close <number> --repo
    <owner>/<name>`).
 
-This proves GitHub delivery, authorization, recovery lineage, native-output
-reuse, Check transitions and single publication on the deployed candidate. It
-does not prove a provider's own usage-limit wording, real provider capacity or
-provider review content; normal `ship-pr` remains the first real review
-validation, and the canary is not a prerequisite for it.
+The dedicated **Resume review** path qualifies GitHub delivery from an
+authorized account, recovery lineage, native-output reuse, Check transitions
+and single publication on the deployed candidate. Checking the completed
+Checks' actions does not exercise duplicate requests through the recovery
+controller. An unauthorized account and a duplicate `check_run.requested_action`
+delivery require separate negative tests.
+
+If the optional generic **Re-run** click delivers `check_suite.rerequested`,
+MAR ignores that suite event. That observation does not prove recovery
+controller idempotence. The direct `check_run.rerequested` compatibility path
+remains implemented; **Resume review** is the documented recovery action.
+
+The canary does not prove a provider's own usage-limit wording, real provider
+capacity or provider review content; normal `ship-pr` remains the first real
+review validation, and the canary is not a prerequisite for it.
 
 A completed Check cannot return to `in_progress`; each recovery therefore
 creates a same-name Check with a distinct attempt identity. MAR is not a

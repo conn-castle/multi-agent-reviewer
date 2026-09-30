@@ -152,7 +152,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "const": "source-extraction.v6"
+          "enum": ["source-extraction.v6", "source-extraction.v7"]
         }
       }
     },

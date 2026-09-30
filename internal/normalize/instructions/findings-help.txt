@@ -20,6 +20,7 @@ reviewer findings add <<'JSON'
 {"kind":"finding","start_index":120,"end_index":185,
  "body":"- [P1] `first` panics on an empty list — internal/list.go:42-42",
  "comment":"### [P1] Handle empty lists\n\n`first` panics when the list is empty. Check the length before indexing.",
+ "code_sources":[{"start_index":128,"end_index":133}],
  "path":"internal/list.go","line":42}
 JSON
 
@@ -63,12 +64,33 @@ Rules
     attribution and location notes; do not add them. Comments must fit one
     GitHub comment and must not contain control characters, credentials or
     "<!-- mar-review".
+  - Every Markdown inline code span or code block in comment needs one
+    code_sources range, in reading order. Each range uses absolute UTF-8 byte
+    offsets into the native review and must be inside this finding's selected
+    passage. When the source uses Markdown code, select its complete code
+    content or complete code span/block, including delimiters. For code nested
+    in a list or blockquote, select the complete content range: from the first
+    code byte through the last content line (including its newline). The range
+    may include container indentation or markers between those lines; keep
+    them in the source range, but copy the parsed code in comment. Do not cut a
+    fragment out of a native code quote. Copy the complete quotation. If a code
+    quotation is unnecessary to explain the concern, describe it in prose without
+    quoting code; do not just remove code formatting to bypass validation.
+    Code from unformatted source prose
+    may link to exact literal source bytes. Markdown may change delimiters,
+    fence language or indentation, but rendered code content (including
+    backslashes) must match exactly. Link each quote to the source fragment it
+    explains; a matching fragment elsewhere does not prove the right pairing.
+    Write quoted code as Markdown, not raw HTML <code> or <pre> elements; those
+    are rejected. Omit code_sources when comment contains no Markdown code.
+    Rejected submissions leave previously accepted entries intact.
   - Separate the heading and paragraphs with real newlines. In the JSON
     string, the escape \n decodes to a newline, as in the example above.
     Prose containing an escaped paragraph break, such as backslash-n written
     twice, is rejected; that happens when a shell string holding \n is given
     to a JSON encoder. Escapes inside Markdown code are kept as written.
-    Raw HTML is not code: the same break inside an HTML block is rejected.
+    Raw HTML is not Markdown code: the same break inside an HTML block is
+    rejected, and raw HTML code/pre quotations are unsupported.
   - Introductions, positive checks and repeated summaries that add no new
     concern are context, with a reason. Context may not overlap a finding or
     other context.

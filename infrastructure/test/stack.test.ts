@@ -420,7 +420,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(6);
+  expect(functions).toHaveLength(7);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -582,7 +582,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 6);
+  template.resourceCountIs("AWS::Lambda::Function", 7);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -1248,6 +1248,68 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   expect(fixture).not.toContain("ReportProvider");
 });
 
+test("extraction reports use independent capacity without Check authority", () => {
+  const template = synth();
+  const functions = template.findResources("AWS::Lambda::Function");
+  const checkId = Object.keys(functions).find((id) =>
+    /^ReviewStatus[A-F0-9]{8}$/.test(id),
+  )!;
+  const extractionId = Object.keys(functions).find((id) =>
+    /^ExtractionStatus[A-F0-9]{8}$/.test(id),
+  )!;
+  expect(functions[checkId].Properties.ReservedConcurrentExecutions).toBe(1);
+  expect(
+    functions[extractionId].Properties.ReservedConcurrentExecutions,
+  ).toBeUndefined();
+  expect(functions[extractionId].Properties.Environment.Variables).toEqual({
+    MAR_HANDLER_MODE: "extraction",
+    MAR_EXECUTION_PREFIX: expect.any(Object),
+    MAR_BUCKET: "mar-v3-development-artifacts-333344445555",
+  });
+  expect(functions[extractionId].Properties.Code).toEqual(
+    functions[checkId].Properties.Code,
+  );
+
+  const extractionRole =
+    functions[extractionId].Properties.Role["Fn::GetAtt"][0];
+  const policies = statementsForRole(template, extractionRole);
+  const actions = policies.flatMap(actionsOf);
+  expect(actions).toContain("states:DescribeExecution");
+  expect(actions).not.toContain("states:GetExecutionHistory");
+  for (const forbidden of [
+    "ssm:",
+    "dynamodb:",
+    "lambda:",
+    "ecs:",
+    "states:StartExecution",
+  ]) {
+    expect(actions.join(" ")).not.toContain(forbidden);
+  }
+  expect(objectPatterns(policies, "s3:PutObject")).toEqual([
+    "runs/*/extraction/*/*/launch-evidence",
+    "runs/*/extraction/*/*/manifest.json",
+    "runs/*/status/*",
+  ]);
+
+  for (const candidate of [template, synthCanary()]) {
+    const machines = candidate.findResources(
+      "AWS::StepFunctions::StateMachine",
+    );
+    for (const [name, machine] of Object.entries(machines)) {
+      if (!/^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)/.test(name))
+        continue;
+      const parts = machine.Properties.DefinitionString["Fn::Join"][1];
+      const uses = parts.flatMap((part: unknown, index: number) =>
+        JSON.stringify(part).includes(extractionId) ? [index] : [],
+      );
+      expect(uses).toHaveLength(3);
+      for (const index of uses) {
+        expect(parts[index - 1]).toMatch(/ReportExtraction|ExtractRetryProbe/);
+      }
+    }
+  }
+});
+
 test("join reports both decisions without changing the handoff or blocking on telemetry failure", () => {
   let checked = 0;
   for (const definition of machineDefinitions(synth()).filter((text) =>
@@ -1524,7 +1586,11 @@ function kindOf(state: any, args: any): BranchCall["kind"] {
     String(args.FunctionName ?? args.TaskDefinition),
   );
   if (state.Resource === "arn:aws:states:::lambda:invoke") {
-    if (target.includes('"ReviewStatus')) return "reporting";
+    if (
+      target.includes('"ReviewStatus') ||
+      target.includes('"ExtractionStatus')
+    )
+      return "reporting";
     if (target.includes('"LaunchReconciliation')) return "reconciler";
   }
   if (state.Resource === "arn:aws:states:::ecs:runTask.sync") {
@@ -3625,6 +3691,10 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "normalization_warnings",
       ],
     },
+    ExtractionStatus: {
+      reads: ["run_manifest", ...native, ...extraction],
+      probes: [...native, ...extraction],
+    },
     LaunchReconciliation: {
       reads: ["run_manifest", "provider_manifest", "provider_launch_evidence"],
       probes: ["provider_manifest", "provider_launch_evidence"],
@@ -3817,6 +3887,7 @@ test("log groups keep their documented retention", () => {
   const retention: Array<[RegExp, number, string]> = [
     [/^Webhook/, 30, "Retain"],
     [/^ReviewStatus/, 7, "Retain"],
+    [/^ExtractionStatus/, 7, "Retain"],
     [/^ReviewAuthorizer/, 7, "Retain"],
     [/^Management/, 7, "Retain"],
     [/^ReviewAdmission/, 14, "Retain"],
@@ -3825,7 +3896,7 @@ test("log groups keep their documented retention", () => {
     [/Task/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 7);
+  expect(groups).toHaveLength(tasks.length + 8);
   for (const [id, resource] of groups) {
     const rule = retention.find(([pattern]) => pattern.test(id));
     expect({
@@ -4916,6 +4987,28 @@ test("resume canary is operator-only, credential-free and reports like the live 
   const value = JSON.stringify(outputs.Properties.Value);
   expect(value).toContain("resumeCanaryStateMachineArn");
   expect(value).toContain('\\"resumeCanaryRepository\\":\\"acme/canary\\"');
+});
+
+test("resume canary grouping can verify retained deployment and recovery inputs", () => {
+  const template = synthCanary();
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  const [, grouping] = Object.entries(tasks).find(([id]) =>
+    id.startsWith("FixtureNormalizeTask"),
+  )!;
+  const statements = statementsForRole(template, taskRoleId(grouping));
+  // The deployed original attempt failed reading its frozen deployment;
+  // recovery also verifies its own immutable execution input before grouping.
+  for (const pattern of [
+    "deployments/*.json",
+    "runs/*/execution-input.json",
+    "runs/*/recovery/*/execution-input.json",
+  ]) {
+    expect(objectPatterns(statements, "s3:GetObject")).toContain(pattern);
+    expect(objectPatterns(statements, "s3:PutObject")).not.toContain(pattern);
+  }
+  expect(objectPatterns(statements, "s3:PutObject")).toEqual([
+    "runs/*/normalization/*",
+  ]);
 });
 
 test("resume canary accepts only its repository and manual or recovery input", async () => {

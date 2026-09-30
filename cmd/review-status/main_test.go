@@ -116,6 +116,58 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 	}
 }
 
+func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
+	logs := captureLogs(t)
+	objects := &objectStub{}
+	handler, err := newHandler("extraction", env(map[string]string{
+		"MAR_BUCKET": testBucket, "MAR_EXECUTION_PREFIX": githubEnv["MAR_EXECUTION_PREFIX"],
+	}), awsClients{S3: objects})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
+	arn := githubEnv["MAR_EXECUTION_PREFIX"] + "run"
+	branch := &reviewstatus.ExtractionReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001",
+		TaskFailure: &reviewstatus.TaskFailure{Error: "States.TaskFailed", Cause: "invalid cause"},
+		RetryProbe:  &reviewstatus.ExtractionRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: "task", Image: "image"}}
+	detail := reviewstatus.Event{ExecutionARN: arn, Extraction: branch}
+	detail.Detail.ExecutionARN = "PRIVATE_DETAIL_ARN"
+	for _, event := range []reviewstatus.Event{
+		{ExecutionARN: arn},
+		{ExecutionARN: arn, Extraction: branch, Failed: true},
+		{ExecutionARN: arn, Extraction: branch, ProviderBranch: &reviewstatus.BranchIdentity{}},
+		{ExecutionARN: arn, Extraction: branch, CheckAction: &reviewstatus.CheckActionRequest{}},
+		{ExecutionARN: arn, Extraction: branch, Join: &reviewstatus.JoinObservation{}},
+		{ExecutionARN: arn, Extraction: branch, WorkflowFailure: &reviewstatus.WorkflowFailure{}},
+		{ExecutionARN: arn, Extraction: branch, FixtureJoin: true},
+		detail,
+	} {
+		ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "extraction-rejection-request"})
+		if _, err := report(ctx, event); invokeError(t, err).Type != "ReportFailed.invalid_request" {
+			t.Fatalf("Check-writing event accepted: %+v: %v", event, err)
+		}
+	}
+	rejections := records(t, logs, "review_extraction_request_rejected")
+	if len(rejections) != 8 || objects.gets != 0 || objects.lists != 0 || objects.puts != 0 || objects.heads != 0 || strings.Contains(logs.String(), "PRIVATE_DETAIL_ARN") || strings.Contains(logs.String(), "invalid cause") {
+		t.Fatal("rejected event performed reporting work")
+	}
+	for _, record := range rejections {
+		if record["level"] != "ERROR" || record["classification"] != "invalid_request" || record["reason"] != "mixed_or_missing_extraction" || record["lambda_request_id"] != "extraction-rejection-request" || record["handler_mode"] != "extraction" {
+			t.Fatalf("unusable rejection record: %v", record)
+		}
+	}
+	probeHandler, err := newHandler("extraction", env(map[string]string{
+		"MAR_BUCKET": testBucket, "MAR_EXECUTION_PREFIX": githubEnv["MAR_EXECUTION_PREFIX"],
+	}), awsClients{S3: objects, SFN: executionStub{input: reportInput(t)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Extraction: branch})
+	if err != nil || result.ExtractionRetry == nil || *result.ExtractionRetry || result.Branch != nil {
+		t.Fatalf("retry probe result = %+v, %v", result, err)
+	}
+}
+
 func TestNewHandlerRejectsInvalidGitHubIdentity(t *testing.T) {
 	for _, mode := range []string{"admission", ""} {
 		for _, tc := range []struct {
@@ -285,12 +337,17 @@ type objectStub struct {
 	bodies  map[string][]byte
 	getErr  error
 	gets    int
+	lists   int
+	puts    int
+	heads   int
 }
 
 func (s *objectStub) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+	s.heads++
 	return &s3.HeadBucketOutput{}, nil
 }
 func (s *objectStub) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	s.puts++
 	return nil, errors.New("unexpected write")
 }
 func (s *objectStub) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
@@ -301,6 +358,7 @@ func (s *objectStub) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...fu
 	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(s.bodies[aws.ToString(in.Key)]))}, nil
 }
 func (s *objectStub) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	s.lists++
 	if s.listErr != nil {
 		return nil, s.listErr
 	}
