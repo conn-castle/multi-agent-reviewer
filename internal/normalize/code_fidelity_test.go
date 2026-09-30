@@ -3,12 +3,142 @@ package normalize
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
+
+// Keep the native input size fixed while increasing the number of findings.
+// Both public boundaries must avoid parsing that entire input per selection.
+func benchmarkCodeFidelityDocument(b *testing.B, count int) ([]byte, FindingDocument) {
+	b.Helper()
+	context := strings.Repeat("Review context.\n", 1<<16) + "\n"
+	source := []byte(context + "Native code `call()` needs checking.\n")
+	start := len(context)
+	codeStart := start + len("Native code `")
+	doc := FindingDocument{Version: ExtractionSchemaVersion, SourceSHA256: sha256Hex(source), NextID: count + 2, Complete: true,
+		Selections: []FindingSelection{{ID: "entry-1", Kind: "context", Start: 0, End: start, Reason: "Background context."}}}
+	for i := range count {
+		doc.Selections = append(doc.Selections, FindingSelection{
+			ID: fmt.Sprintf("entry-%d", i+2), Kind: "finding", Start: start, End: len(source),
+			Comment:     fmt.Sprintf("### Concern %d\n\nThe `call()` needs checking.", i),
+			CodeSources: []CodeSource{{Start: codeStart, End: codeStart + len("call()")}},
+		})
+	}
+	return source, doc
+}
+
+func BenchmarkValidateExtractionCodeFidelity(b *testing.B) {
+	for _, count := range []int{1, 10, 100} {
+		b.Run(fmt.Sprintf("findings-%d", count), func(b *testing.B) {
+			source, doc := benchmarkCodeFidelityDocument(b, count)
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				b.Fatal(err)
+			}
+			provider := ProviderSource{Provider: "grok", Body: source}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := ValidateExtraction(provider, raw); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFindingToolAddCodeFidelity(b *testing.B) {
+	for _, count := range []int{1, 10, 100} {
+		b.Run(fmt.Sprintf("saved-findings-%d", count), func(b *testing.B) {
+			source, doc := benchmarkCodeFidelityDocument(b, count)
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				b.Fatal(err)
+			}
+			entry := doc.Selections[len(doc.Selections)-1]
+			input, err := json.Marshal(map[string]any{
+				"kind": entry.Kind, "start_index": entry.Start, "end_index": entry.End,
+				"body": string(source[entry.Start:entry.End]), "code_sources": entry.CodeSources,
+				"comment": "### Additional concern\n\nThe `call()` needs another check.",
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			dir := b.TempDir()
+			sourcePath, statePath := filepath.Join(dir, "source.md"), filepath.Join(dir, "findings.json")
+			if err := os.WriteFile(sourcePath, source, 0o600); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				b.StopTimer()
+				if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				if code := RunFindingTool([]string{"add"}, bytes.NewReader(input), io.Discard, io.Discard, toolEnv(sourcePath, statePath)); code != 0 {
+					b.Fatalf("add exited %d", code)
+				}
+			}
+		})
+	}
+}
+
+func TestFindingCodeFidelityRevalidatesEverySavedSelection(t *testing.T) {
+	passages := []string{
+		"The `first()` call has a problem.\n",
+		"The `middle()` call has a problem.\n",
+		"The `last()` call has a problem.\n",
+	}
+	for corrupted := range passages {
+		t.Run(fmt.Sprintf("entry-%d", corrupted+1), func(t *testing.T) {
+			s := newToolSession(t, strings.Join(passages, ""))
+			for i, passage := range passages {
+				code := []string{"first()", "middle()", "last()"}[i]
+				start, end := s.span(passage)
+				s.add(map[string]any{
+					"kind": "finding", "start_index": start, "end_index": end, "body": passage,
+					"comment":      fmt.Sprintf("### Call %d\n\nThe `%s` call has a problem.", i+1, code),
+					"code_sources": []CodeSource{sourceRef(s.body, start, code)},
+				})
+			}
+			s.ok("", "finish")
+			if findings, err := s.result(ProviderSource{Provider: "grok"}); err != nil || len(findings) != len(passages) {
+				t.Fatalf("valid multi-entry extraction failed: %+v %v", findings, err)
+			}
+			raw, err := os.ReadFile(s.state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc FindingDocument
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			doc.Selections[corrupted].Comment = "### Changed call\n\nThe `changed()` call has a problem."
+			forged, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(s.state, forged, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Every invocation must revalidate saved entries before reading or
+			// changing state, even when an index was used to accept them earlier.
+			s.fail("state", "", "list")
+			s.fail("state", "{}", "add")
+			if _, err := s.result(ProviderSource{Provider: "grok"}); reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), doc.Selections[corrupted].ID) {
+				t.Fatalf("corrupted selection passed host validation: %v", err)
+			}
+		})
+	}
+}
 
 func sourceRef(source string, offset int, fragment string) CodeSource {
 	at := strings.Index(source[offset:], fragment)

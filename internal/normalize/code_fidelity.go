@@ -15,20 +15,29 @@ import (
 // Markdown code node, or to literal source text outside those nodes. A range
 // cannot cut bytes out of an existing native code node. Goldmark supplies
 // rendered code content, so Markdown delimiters and indentation can change.
-func validateCodeSources(source []byte, e FindingSelection) error {
+func (v *findingValidator) validateCodeSources(e FindingSelection) error {
+	source := v.source
 	commentCode := markdownCode([]byte(e.Comment))
 	if len(commentCode) != len(e.CodeSources) {
 		return rejected("code_fidelity", "comment has %d Markdown code quote(s) but code_sources has %d range(s); link each quote in reading order to its complete native code or literal source text, and preserve the quoted code exactly", len(commentCode), len(e.CodeSources))
 	}
-	nativeNodes := nativeCodeNodes(source)
+	// Prose-only entries and legacy documents do not need a native parse.
+	// Cache even an empty index so literal-code quotes reuse the same parse.
+	if len(commentCode) == 0 {
+		return nil
+	}
+	if !v.codeParsed {
+		v.codeNodes = nativeCodeNodes(source)
+		v.codeParsed = true
+	}
 	for i, ref := range e.CodeSources {
 		if ref.Start < e.Start || ref.End <= ref.Start || ref.End > e.End || !utf8.Valid(source[ref.Start:ref.End]) {
 			return rejected("code_fidelity", "code quote %d source range [%d,%d) must be a nonempty UTF-8 range inside selected passage [%d,%d)", i+1, ref.Start, ref.End, e.Start, e.End)
 		}
 		native := source[ref.Start:ref.End]
 		var linked *nativeCodeNode
-		for j := range nativeNodes {
-			node := &nativeNodes[j]
+		for j := range v.codeNodes {
+			node := &v.codeNodes[j]
 			if node.start < 0 || ref.Start >= node.end || ref.End <= node.start {
 				continue
 			}

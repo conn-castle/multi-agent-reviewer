@@ -105,6 +105,14 @@ type FindingDocument struct {
 	Selections   []FindingSelection `json:"selections"`
 }
 
+// findingValidator shares the native code index across all checks of one
+// immutable source. Its lifetime is one CLI invocation or document validation.
+type findingValidator struct {
+	source     []byte
+	codeNodes  []nativeCodeNode
+	codeParsed bool
+}
+
 // A published comment also carries host attribution and placement notes;
 // leave the same room the published review reserves for host-owned text.
 const findingCommentLimitBytes = MaxInlineBodyBytes - PublicationReserveBytes
@@ -177,6 +185,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 	if err := validateSource(source); err != nil {
 		return rejected("session", "%s", reviewer.FailureMessage(err))
 	}
+	validator := findingValidator{source: source}
 	var input []byte
 	if args[0] == "add" {
 		input, err = io.ReadAll(io.LimitReader(stdin, ModelInputLimitBytes+1))
@@ -205,7 +214,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		if err := strictFindingJSON(raw, &doc); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed")
 		}
-		if err := validateFindingDocument(source, doc, false); err != nil {
+		if err := validator.validateDocument(doc, false, ExtractionSchemaVersion); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed: %s", reviewer.FailureMessage(err))
 		}
 	} else if !os.IsNotExist(err) {
@@ -214,7 +223,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 	var response map[string]any
 	switch args[0] {
 	case "add":
-		entry, unchanged, err := addEntry(source, &doc, input)
+		entry, unchanged, err := validator.addEntry(&doc, input)
 		if err != nil {
 			return err
 		}
@@ -250,7 +259,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 		}
 		response = map[string]any{"ok": true, "complete": true, "findings": findings, "context": len(doc.Selections) - findings}
 	}
-	if err := validateFindingDocument(source, doc, false); err != nil {
+	if err := validator.validateDocument(doc, false, ExtractionSchemaVersion); err != nil {
 		return rejected("state", "%s", reviewer.FailureMessage(err))
 	}
 	body, err := json.Marshal(doc)
@@ -278,7 +287,8 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 
 // addEntry validates one submission and appends it to doc. An exact repeat of
 // an accepted entry returns that entry as unchanged and leaves doc untouched.
-func addEntry(source []byte, doc *FindingDocument, input []byte) (FindingSelection, bool, error) {
+func (v *findingValidator) addEntry(doc *FindingDocument, input []byte) (FindingSelection, bool, error) {
+	source := v.source
 	entry, body, err := decodeAddRequest(input)
 	if err != nil {
 		return FindingSelection{}, false, err
@@ -298,7 +308,7 @@ func addEntry(source []byte, doc *FindingDocument, input []byte) (FindingSelecti
 	if entry.Kind == "finding" && entry.Path != "" && entry.Side == "" {
 		entry.Side = SideRight
 	}
-	if err := validateEntry(source, entry); err != nil {
+	if err := v.validateEntry(entry, true); err != nil {
 		return FindingSelection{}, false, err
 	}
 	for _, prior := range doc.Selections {
@@ -445,11 +455,8 @@ func validateRange(source []byte, e FindingSelection) error {
 
 // validateEntry applies the same rules at add and when reading a stored
 // result, so a hand-edited artifact cannot bypass add-time checks.
-func validateEntry(source []byte, e FindingSelection) error {
-	return validateEntryForVersion(source, e, true)
-}
-
-func validateEntryForVersion(source []byte, e FindingSelection, enforceCode bool) error {
+func (v *findingValidator) validateEntry(e FindingSelection, enforceCode bool) error {
+	source := v.source
 	if err := validateRange(source, e); err != nil {
 		return err
 	}
@@ -462,7 +469,7 @@ func validateEntryForVersion(source []byte, e FindingSelection, enforceCode bool
 			return err
 		}
 		if enforceCode {
-			if err := validateCodeSources(source, e); err != nil {
+			if err := v.validateCodeSources(e); err != nil {
 				return err
 			}
 		} else if e.CodeSources != nil {
@@ -703,11 +710,13 @@ func entryNumber(id string) (int, bool) {
 	return n, ok && err == nil && n >= 1 && strconv.Itoa(n) == digits
 }
 
-func validateFindingDocument(source []byte, doc FindingDocument, requireComplete bool) error {
-	return validateFindingDocumentVersion(source, doc, requireComplete, ExtractionSchemaVersion)
+func validateFindingDocumentVersion(source []byte, doc FindingDocument, requireComplete bool, version string) error {
+	validator := findingValidator{source: source}
+	return validator.validateDocument(doc, requireComplete, version)
 }
 
-func validateFindingDocumentVersion(source []byte, doc FindingDocument, requireComplete bool, version string) error {
+func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete bool, version string) error {
+	source := v.source
 	invalid := func(message string) error {
 		return classified(reviewer.InvalidOutput, "extract", message)
 	}
@@ -726,7 +735,7 @@ func validateFindingDocumentVersion(source []byte, doc FindingDocument, requireC
 			return invalid("finding artifact contains an invalid or repeated entry ID")
 		}
 		seen[e.ID] = true
-		if err := validateEntryForVersion(source, e, version == ExtractionSchemaVersion); err != nil {
+		if err := v.validateEntry(e, version == ExtractionSchemaVersion); err != nil {
 			return invalid(fmt.Sprintf("entry %s: %s", e.ID, err.Error()))
 		}
 	}
