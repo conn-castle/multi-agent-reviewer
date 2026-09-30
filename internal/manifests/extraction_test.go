@@ -11,7 +11,6 @@ import (
 
 func validExtraction() ExtractionAttempt {
 	sum := strings.Repeat("a", 64)
-	_, version, _ := normalize.InstructionFor(normalize.OpExtract)
 	return ExtractionAttempt{
 		SchemaVersion: ExtractionAttemptSchema, RunID: "abcdefghijklmnop", ReviewerID: "claude-medium", Provider: reviewer.Claude,
 		ProviderAttemptID: "claudeattempt001", NormalizationAttemptID: "normattempt00001",
@@ -22,7 +21,7 @@ func validExtraction() ExtractionAttempt {
 		},
 		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "success", Classification: "success",
 		StartedAt: "2026-09-22T12:00:00Z", CompletedAt: "2026-09-22T12:01:00Z", ElapsedMS: 60000,
-		Instruction:       &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: sum, Version: version},
+		Instruction:       &VersionedObject{Path: "instruction", SizeBytes: 4, SHA256: sum, Version: normalize.ExtractionInstructionVersion},
 		ExtractionOutput:  &RetainedObject{Path: ExtractionOutputName, SizeBytes: 4, SHA256: sum},
 		CallLog:           &RetainedObject{Path: ExtractionCallLogName, SizeBytes: 4, SHA256: sum},
 		ExecutionEvidence: &reviewer.EvidenceReference{Path: "extraction/claude-medium/normattempt00001/evidence/call-01/index.json", SizeBytes: 4, SHA256: sum, Complete: true},
