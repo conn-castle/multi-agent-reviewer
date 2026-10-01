@@ -54,7 +54,7 @@
         <label for="automatic_followups">Maximum automatic follow-ups per pull request</label>
         <input type="number" id="automatic_followups" name="automatic_followups" min="0" step="1" required value="{{.Settings.Followups}}" data-default="{{.Settings.DefaultFollowups}}">
       </fieldset>
-      <p class="muted">After the allowance is used, MAR does not post a new result or notification. Increasing this limit permits more follow-ups on later automatic triggers.</p>
+      <p class="muted">After the allowance is used, MAR posts a skipped Check explaining that no review ran. Increasing this limit permits more follow-ups on later automatic triggers; push a new commit to trigger one. GitHub Re-run does not start a review.</p>
     </section>
     <div class="settings-section-heading"><h2>Reviewers</h2><span id="reviewer-summary" class="badge" role="status" data-max="{{.Settings.MaxEnabledReviewers}}">{{.Settings.EnabledCount}} of {{.Settings.MaxEnabledReviewers}} enabled</span></div>
     {{if .Settings.Repository.ID}}<label class="checkbox-label"><input type="checkbox" id="reviewers_inherit" name="reviewers_inherit" {{if .Settings.ReviewersInherited}}checked{{end}}> Use the installation reviewer list</label>{{end}}

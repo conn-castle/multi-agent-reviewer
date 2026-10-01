@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -597,6 +598,25 @@ func TestRecordPersistsMuseAttempts(t *testing.T) {
 }
 
 func TestMuseScopeUpgradePreservesHistoryAndIsRepeatable(t *testing.T) {
+	legacy := strings.Split(schemaSQL, "-- Allow Muse attempts")[0]
+	legacy = strings.Replace(legacy, "CONSTRAINT stage_attempts_provider_scope_check CHECK", "CHECK", 1)
+	legacy = strings.Replace(legacy, "'grok', 'muse'", "'grok'", 1)
+	historical, err := os.ReadFile("testdata/stage_attempts_pre_20260918.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	historicalSchema := strings.Split(schemaSQL, "CREATE TABLE IF NOT EXISTS stage_attempts")[0] + string(historical)
+	for name, fixture := range map[string]string{
+		"post_reorder":             legacy,
+		"pre_reorder":              historicalSchema,
+		"renamed_scope_constraint": historicalSchema + "ALTER TABLE stage_attempts RENAME CONSTRAINT stage_attempts_check1 TO operator_scope_constraint;",
+	} {
+		t.Run(name, func(t *testing.T) { testMuseScopeUpgrade(t, fixture) })
+	}
+}
+
+func testMuseScopeUpgrade(t *testing.T, legacy string) {
+	t.Helper()
 	db := openTestDB(t)
 	ctx := context.Background()
 	tx, err := db.pool.Begin(ctx)
@@ -608,12 +628,13 @@ func TestMuseScopeUpgradePreservesHistoryAndIsRepeatable(t *testing.T) {
 	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema); err != nil {
 		t.Fatal(err)
 	}
-	// Recreate the pre-Muse tables with their original unnamed scope check.
-	// PostgreSQL assigns its legacy name; the migration must find that name.
-	legacy := strings.Split(schemaSQL, "-- Allow Muse attempts")[0]
-	legacy = strings.Replace(legacy, "CONSTRAINT stage_attempts_provider_scope_check CHECK", "CHECK", 1)
-	legacy = strings.Replace(legacy, "'grok', 'muse'", "'grok'", 1)
 	if _, err := tx.Exec(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	var retainedCheckName, retainedCheckDefinition string
+	if err := tx.QueryRow(ctx, `SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+WHERE conrelid='stage_attempts'::regclass AND contype='c'
+  AND pg_get_constraintdef(oid) LIKE '%retained_output_path%retained_output_size_bytes%retained_output_sha256%'`).Scan(&retainedCheckName, &retainedCheckDefinition); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
@@ -650,6 +671,23 @@ func TestMuseScopeUpgradePreservesHistoryAndIsRepeatable(t *testing.T) {
 		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
 			t.Fatal(err)
 		}
+	}
+	var actualDefinition string
+	if err := tx.QueryRow(ctx, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='stage_attempts'::regclass AND conname=$1", retainedCheckName).Scan(&actualDefinition); err != nil || actualDefinition != retainedCheckDefinition {
+		t.Fatalf("retained output check changed: %v", err)
+	}
+	savepoint, err := tx.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = savepoint.Exec(ctx, `UPDATE stage_attempts SET outcome='success', classification='success',
+retained_output_path='output.txt' WHERE run_id=$1 AND attempt_id=$2`, runID, old.AttemptID)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != retainedCheckName {
+		t.Fatalf("output without size and digest was not rejected by the retained output check: %v", err)
+	}
+	if err := savepoint.Rollback(ctx); err != nil {
+		t.Fatal(err)
 	}
 	for i, scope := range []string{"codex", "claude", "antigravity", "grok", "muse", "aggregate"} {
 		attempt := failedAttempt(runID, scope, fmt.Sprintf("attempt%09d", i), strings.Repeat("f", 64), now)
