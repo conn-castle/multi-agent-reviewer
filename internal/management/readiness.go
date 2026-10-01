@@ -142,41 +142,84 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 	// Even a truncated list has a repository using defaults when there are
 	// fewer stored overrides than authorized repositories.
 	hasReviewer := len(defaultProviders) > 0 && installation.Total > len(doc.Repositories)
-	listedOverrides := 0
-	var invalidRepositories []string
+	repositories := append([]Repository(nil), installation.Repositories...)
+	listed := map[int64]bool{}
+	usesDefaults := installation.Total > len(doc.Repositories)
 	for _, repository := range installation.Repositories {
-		id := strconv.FormatInt(repository.ID, 10)
-		override, overridden := doc.Repositories[id]
-		if !overridden {
-			hasReviewer = hasReviewer || len(defaultProviders) > 0
-			continue
-		}
-		listedOverrides++
-		// Load validates the stored document once. Resolve only this scope so
-		// each override does not revalidate and marshal every other override.
-		scope := reviewsettings.Document{Revision: doc.Revision, Defaults: doc.Defaults,
-			Repositories: map[string]reviewsettings.Override{id: override}}
-		snapshot, err := scope.Resolve(repository.ID)
-		if err != nil {
-			readinessFailed(ctx, 200, "settings_resolve", err, "repository_id", repository.ID, "repository", repository.Name)
-			invalidRepositories = append(invalidRepositories, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
-			continue
-		}
-		enabled := snapshot.Settings.Enabled()
-		hasReviewer = hasReviewer || len(enabled) > 0
-		for _, provider := range enabled {
-			required[provider] = true
+		listed[repository.ID] = true
+		if _, overridden := doc.Repositories[strconv.FormatInt(repository.ID, 10)]; !overridden {
+			usesDefaults = true
 		}
 	}
-	if installation.Truncated && listedOverrides < len(doc.Repositories) {
-		// An unlisted repository may use any provider. All connections cover
-		// that uncertainty without making a permanently truncated list a gate.
-		for _, provider := range reviewer.IDs {
+	if installation.Truncated {
+		// Stored overrides are still known when GitHub's list is truncated.
+		// Include their actual selections conservatively: unlisted overrides
+		// may be authorized, but never require a provider nobody enabled.
+		for id, override := range doc.Repositories {
+			repositoryID, err := strconv.ParseInt(id, 10, 64)
+			if err != nil {
+				return nil, "", err
+			}
+			if !listed[repositoryID] {
+				repositories = append(repositories, Repository{ID: repositoryID, Name: override.Name})
+			}
+		}
+	}
+	var invalidRepositories []string
+	var oversizedRepositories []string
+	var oversizedUnlisted []string
+	if usesDefaults {
+		if err := doc.Defaults.ValidateRoster(); err != nil {
+			readinessFailed(ctx, 200, "settings_roster", err, "repository_id", int64(0), "repository", "installation defaults")
+			oversizedRepositories = append(oversizedRepositories, "installation defaults")
+		}
+	}
+	for _, repository := range repositories {
+		id := strconv.FormatInt(repository.ID, 10)
+		override, overridden := doc.Repositories[id]
+		settings := doc.Defaults
+		if overridden {
+			// Load validates the stored document once. Resolve only this scope so
+			// each override does not revalidate and marshal every other override.
+			scope := reviewsettings.Document{Revision: doc.Revision, Defaults: doc.Defaults,
+				Repositories: map[string]reviewsettings.Override{id: override}}
+			snapshot, err := scope.Resolve(repository.ID)
+			if err != nil {
+				readinessFailed(ctx, 200, "settings_resolve", err, "repository_id", repository.ID, "repository", repository.Name)
+				invalidRepositories = append(invalidRepositories, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
+				continue
+			}
+			settings = snapshot.Settings
+			// Stored legacy lists remain readable for repair. Apply the execution
+			// limit here too, before claiming those repositories are ready.
+			if err := settings.ValidateRoster(); err != nil {
+				readinessFailed(ctx, 200, "settings_roster", err, "repository_id", repository.ID, "repository", repository.Name)
+				if listed[repository.ID] {
+					oversizedRepositories = append(oversizedRepositories, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
+				} else {
+					oversizedUnlisted = append(oversizedUnlisted, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
+				}
+				continue
+			}
+		}
+		enabled := settings.Enabled()
+		hasReviewer = hasReviewer || listed[repository.ID] && len(enabled) > 0
+		for _, provider := range enabled {
 			required[provider] = true
 		}
 	}
 	if len(invalidRepositories) > 0 {
 		return required, "Review settings need attention for " + strings.Join(invalidRepositories, ", ") + ". Ask your AWS operator to repair these repositories' saved reviewer overrides.", nil
+	}
+	if len(oversizedRepositories) > 0 {
+		message := fmt.Sprintf("Too many reviewers are enabled for %s. Open review settings and disable or remove reviewers; at most %d can be enabled per repository.", strings.Join(oversizedRepositories, ", "), reviewsettings.MaxEnabledReviewers)
+		if len(oversizedUnlisted) > 0 {
+			message += " Unlisted repositories also need repair: " + strings.Join(oversizedUnlisted, ", ") + ". Ask your AWS operator to repair their saved reviewer overrides."
+		}
+		return required, message, nil
+	}
+	if len(oversizedUnlisted) > 0 {
+		return required, "Too many reviewers are enabled for unlisted repositories: " + strings.Join(oversizedUnlisted, ", ") + ". Limit the GitHub App to fewer repositories so they appear in review settings, or ask your AWS operator to repair their saved reviewer overrides.", nil
 	}
 	if !hasReviewer {
 		return required, "Enable at least one reviewer in review settings for an authorized repository.", nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -167,6 +168,13 @@ func (unreadableReadinessSettings) Load(context.Context) (reviewsettings.Documen
 }
 
 func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
+	instances := func(enabled, disabled int) []reviewsettings.Instance {
+		items := make([]reviewsettings.Instance, 0, enabled+disabled)
+		for i := 0; i < enabled+disabled; i++ {
+			items = append(items, reviewsettings.Instance{ID: fmt.Sprintf("codex-%02d", i), Label: fmt.Sprintf("Codex %d", i), Provider: "codex", Reviewer: reviewsettings.Reviewer{Enabled: i < enabled, Selection: reviewsettings.Selection{Model: "gpt-6-sol", Reasoning: "medium"}}})
+		}
+		return items
+	}
 	disableAll := func(d *reviewsettings.Document) {
 		for provider, r := range d.Defaults.Reviewers {
 			r.Enabled = false
@@ -186,8 +194,33 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 		failure               string
 		message               string
 		incomplete, truncated bool
+		repositories          []Repository
+		rosterRepositoryID    int64
 	}{
 		{name: "default disabled Muse", connected: []string{"codex", "claude", "antigravity", "grok"}, ready: true},
+		{name: "legacy defaults exceed reviewer limit", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(11, 0), nil
+		}, connected: []string{"codex"}, message: "Too many reviewers are enabled for installation defaults"},
+		{name: "legacy repository exceeds reviewer limit", configure: func(d *reviewsettings.Document) {
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: instances(11, 0)}
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}, message: "Too many reviewers are enabled for acme/widget (ID 1)", rosterRepositoryID: 1},
+		{name: "oversized defaults reported once across inheriting repositories", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(11, 0), nil
+		}, connected: []string{"codex"}, message: "Too many reviewers are enabled for installation defaults", repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}},
+		{name: "truncated listed overrides cannot hide oversized inherited defaults", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(11, 0), nil
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: instances(1, 0)}
+		}, connected: []string{"codex"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for installation defaults"},
+		{name: "oversized unlisted override names feasible recovery", configure: func(d *reviewsettings.Document) {
+			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2)", rosterRepositoryID: 2},
+		{name: "reviewer limit with disabled extra instances", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(10, 2), nil
+		}, connected: []string{"codex"}, ready: true},
+		{name: "authorized override replaces oversized defaults", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(11, 0), nil
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: instances(1, 0)}
+		}, connected: []string{"codex"}, ready: true},
 		{name: "all reviewers disabled", configure: disableAll, connected: []string{"codex"}, message: "Enable at least one reviewer"},
 		{name: "empty installation reviewer list", configure: func(d *reviewsettings.Document) {
 			d.Defaults.Instances = []reviewsettings.Instance{}
@@ -264,6 +297,12 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 		{name: "truncated list without overrides", connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, ready: true},
 		{name: "truncated list with unseen override and all providers connected", configure: unlistedMuse, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, incomplete: true, truncated: true, ready: true},
 		{name: "truncated list with unseen override and missing provider", configure: unlistedMuse, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true},
+		{name: "truncated unlisted Codex override does not require Muse", configure: func(d *reviewsettings.Document) {
+			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(1, 0)}
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, ready: true},
+		{name: "truncated unlisted disabled Muse does not require sign-in", configure: func(d *reviewsettings.Document) {
+			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Reviewers: map[string]reviewsettings.Reviewer{"muse": d.Defaults.Reviewers["muse"]}}
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, ready: true},
 		{name: "truncated list with only listed overrides", configure: func(d *reviewsettings.Document) {
 			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"grok": d.Defaults.Reviewers["grok"]}}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, ready: true},
@@ -297,11 +336,15 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 				cloud.states[r.Connection.arn()] = types.ExecutionStatusSucceeded
 			}
 			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
-				total := 1
+				repositories := tc.repositories
+				if repositories == nil {
+					repositories = []Repository{{ID: 1, Name: "acme/widget"}}
+				}
+				total := len(repositories)
 				if tc.truncated {
 					total = MaxListedRepositories + 1
 				}
-				return InstallationStatus{Total: total, Repositories: []Repository{{ID: 1, Name: "acme/widget"}}, Incomplete: tc.incomplete, Truncated: tc.truncated}, nil
+				return InstallationStatus{Total: total, Repositories: repositories, Incomplete: tc.incomplete, Truncated: tc.truncated}, nil
 			}
 			cookie := f.login(t)
 			logs := captureLogs(t)
@@ -323,6 +366,21 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 				assertFields(t, logs.find("management_operation_failed", "settings_resolve"), map[string]any{
 					"level": "ERROR", "repository_id": 1, "repository": "acme/widget", "response_status": 200,
 				})
+			}
+			if strings.HasPrefix(tc.message, "Too many reviewers") {
+				assertFields(t, logs.find("management_operation_failed", "settings_roster"), map[string]any{
+					"level": "ERROR", "repository_id": int(tc.rosterRepositoryID), "response_status": 200,
+				})
+				if tc.rosterRepositoryID == 2 {
+					if !strings.Contains(body, "Limit the GitHub App to fewer repositories") || !strings.Contains(body, "ask your AWS operator to repair") {
+						t.Fatal("unlisted oversized roster recovery cannot be followed")
+					}
+				} else if !strings.Contains(body, "Open review settings and disable or remove reviewers") {
+					t.Fatal("oversized roster did not explain dashboard recovery")
+				}
+				if tc.rosterRepositoryID == 0 && strings.Contains(body, "Too many reviewers are enabled for acme/") {
+					t.Fatal("inheriting repositories obscured oversized defaults")
+				}
 			}
 		})
 	}

@@ -5,6 +5,9 @@
 .claude-config
 .agy
 .grok-config
+.muse-config
+.muse-data
+.muse
 .grok
 .claude
 **/*_test.go

@@ -179,13 +179,29 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
     )
 );
 
--- Allow Muse attempts in existing installations. The former unnamed scope
--- constraint was assigned stage_attempts_check2 by PostgreSQL. migrate() holds
--- the schema advisory lock and replaces it atomically, preserving history.
-DO $$ BEGIN
+-- Allow Muse attempts in existing installations. Unnamed constraint numbers
+-- depend on the table's original definition, so identify the former scope
+-- rule by its columns and provider list. migrate() holds the advisory lock and
+-- applies these changes atomically, preserving history and unrelated checks.
+DO $$ DECLARE legacy RECORD; BEGIN
+    FOR legacy IN
+        SELECT c.conname FROM pg_constraint c
+        JOIN pg_attribute stage ON stage.attrelid = c.conrelid AND stage.attname = 'stage'
+        JOIN pg_attribute scope ON scope.attrelid = c.conrelid AND scope.attname = 'scope'
+        WHERE c.conrelid = 'stage_attempts'::regclass AND c.contype = 'c'
+          AND cardinality(c.conkey) = 2
+          AND c.conkey @> ARRAY[stage.attnum, scope.attnum]
+          AND pg_get_constraintdef(c.oid) LIKE '%''codex''%'
+          AND pg_get_constraintdef(c.oid) LIKE '%''claude''%'
+          AND pg_get_constraintdef(c.oid) LIKE '%''antigravity''%'
+          AND pg_get_constraintdef(c.oid) LIKE '%''grok''%'
+          AND pg_get_constraintdef(c.oid) LIKE '%''aggregate''%'
+          AND pg_get_constraintdef(c.oid) NOT LIKE '%''muse''%'
+    LOOP
+        EXECUTE format('ALTER TABLE stage_attempts DROP CONSTRAINT %I', legacy.conname);
+    END LOOP;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'stage_attempts'::regclass
                    AND conname = 'stage_attempts_provider_scope_check') THEN
-        ALTER TABLE stage_attempts DROP CONSTRAINT stage_attempts_check2;
         ALTER TABLE stage_attempts ADD CONSTRAINT stage_attempts_provider_scope_check
             CHECK ((stage = 'provider' AND scope IN ('codex', 'claude', 'antigravity', 'grok', 'muse'))
                    OR (stage = 'normalization' AND scope = 'aggregate'));
