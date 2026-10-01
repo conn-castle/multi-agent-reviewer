@@ -380,7 +380,7 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 		t.Fatal(page.Code, page.Body.String())
 	}
 	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {"42"}}
-	for _, p := range []string{"codex", "claude", "antigravity", "grok", "synthesis"} {
+	for _, p := range []string{"codex", "claude", "antigravity", "grok", "muse", "synthesis"} {
 		form.Set(p+"_inherit", "on")
 	}
 	form.Del("claude_inherit")

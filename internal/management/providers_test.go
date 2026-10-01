@@ -68,6 +68,8 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 		}
 		checkpoint := authhandoff.Checkpoint{ResponseShape: "browser-device-approval", Code: "ABCD-1234", URL: codexApprovalURL}
 		switch p {
+		case "muse":
+			checkpoint.URL = "https://auth.meta.com/oauth/device/?code=ABCD-1234"
 		case "grok":
 			checkpoint.URL = "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234"
 		case "claude":

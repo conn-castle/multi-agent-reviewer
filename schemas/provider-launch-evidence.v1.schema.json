@@ -39,7 +39,8 @@
         "codex",
         "claude",
         "antigravity",
-        "grok"
+        "grok",
+        "muse"
       ]
     },
     "provider_attempt_id": {

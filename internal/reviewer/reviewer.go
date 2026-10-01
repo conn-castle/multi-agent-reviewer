@@ -15,15 +15,16 @@ const (
 	Claude      = "claude"
 	Antigravity = "antigravity"
 	Grok        = "grok"
+	Muse        = "muse"
 )
 
 // DefaultTimeout is the product hard limit for one native review.
 const DefaultTimeout = 30 * time.Minute
 
 // IDs is the stable provider set for Pull Request 1.
-var IDs = []string{Codex, Claude, Antigravity, Grok}
+var IDs = []string{Codex, Claude, Antigravity, Grok, Muse}
 
-// Reviewer is the common native review boundary for all four providers.
+// Reviewer is the common native review boundary for all providers.
 // Review validates ReviewRequest before launching a native process. Success
 // creates OutputPath exclusively with nonempty, bounded UTF-8 native review
 // prose, screened for credentials. Provider transport envelopes are extracted;
@@ -103,6 +104,7 @@ func Map(cfg Config) map[string]Reviewer {
 		Claude:      ClaudeReviewer{Config: cfg},
 		Antigravity: AntigravityReviewer{Config: cfg},
 		Grok:        GrokReviewer{Config: cfg},
+		Muse:        MuseReviewer{Config: cfg},
 	}
 }
 

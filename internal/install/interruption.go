@@ -85,7 +85,7 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 	}
 	// Logical IDs come from the established CDK construct paths. Never select
 	// resources by account-wide name/prefix searches or by template input alone.
-	expected := map[string]bool{"ReviewMachine": false, "FixtureMachine": false, "CodexConnection": false, "ClaudeConnection": false, "AntigravityConnection": false, "GrokConnection": false}
+	expected := map[string]bool{"ReviewMachine": false, "FixtureMachine": false, "CodexConnection": false, "ClaudeConnection": false, "AntigravityConnection": false, "GrokConnection": false, "MuseConnection": false}
 	seenPhysical := map[string]bool{}
 	seenTokens := map[string]bool{}
 	var token *string
@@ -164,7 +164,12 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 		seenTokens[*page.NextToken] = true
 		token = page.NextToken
 	}
-	if len(result.machines) != 6 || result.cluster == "" || result.reporter == "" {
+	for name, found := range expected {
+		if !found && name != "MuseConnection" {
+			return result, inventoryFailure()
+		}
+	}
+	if result.cluster == "" || result.reporter == "" {
 		return result, inventoryFailure()
 	}
 	sort.Strings(result.machines)

@@ -57,10 +57,15 @@ func (c Config) LoginRuntime(provider string) (home, auth string, complete func(
 		return "", "", nil, err
 	}
 	inv := invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable}
-	if provider == Codex || provider == Antigravity {
+	if provider == Codex || provider == Antigravity || provider == Muse {
 		return inv.Home, inv.Auth, func(runErr error) error {
 			if runErr != nil {
 				return runErr
+			}
+			if provider == Muse {
+				if err := requireMuseSubscription(inv.Auth); err != nil {
+					return err
+				}
 			}
 			return projectCredentials(provider, inv.Auth, durable, true, c.Credential)
 		}, nil
@@ -144,6 +149,9 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 		return AuthenticationRequired, "subscription authentication is required", true
 	}
 	text := strings.ToLower(stderr)
+	if provider == Muse && strings.Contains(text, "your saved login is no longer valid") {
+		return AuthenticationRequired, "Muse browser sign-in has expired; reconnect Muse", true
+	}
 	if strings.Contains(text, "sandbox could not enforce") || strings.Contains(text, "bwrap exec failed") {
 		return LaunchFailed, "native sandbox could not start", true
 	}

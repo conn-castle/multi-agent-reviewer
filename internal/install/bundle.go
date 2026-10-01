@@ -17,7 +17,7 @@ import (
 //go:embed assets/*
 var assets embed.FS
 
-var Targets = []string{"trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status", "management"}
+var Targets = []string{"trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"}
 var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$`)
 
 type Bundle struct {

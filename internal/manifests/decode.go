@@ -25,6 +25,7 @@ var canonicalProviders = map[string]struct{}{
 	reviewer.Claude:      {},
 	reviewer.Antigravity: {},
 	reviewer.Grok:        {},
+	reviewer.Muse:        {},
 }
 
 var classifications = map[string]struct{}{

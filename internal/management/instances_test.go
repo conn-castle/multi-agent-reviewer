@@ -167,7 +167,7 @@ func TestChangingDefaultListPreservesLegacyRepositoryCustomization(t *testing.T)
 		t.Fatal(err)
 	}
 	item, ok := snapshot.Settings.FindInstance("claude")
-	if !ok || item.Model != "opus" || len(snapshot.Settings.ReviewerInstances()) != 4 {
+	if !ok || item.Model != "opus" || len(snapshot.Settings.ReviewerInstances()) != 5 {
 		t.Fatal("repository override changed", snapshot)
 	}
 	inherited, err := d.Resolve(43)

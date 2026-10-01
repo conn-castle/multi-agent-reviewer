@@ -31,7 +31,7 @@ var (
 // CredentialRelPaths is the exact durable credential set for a provider.
 func CredentialRelPaths(provider string) []string {
 	switch provider {
-	case Codex, Grok:
+	case Codex, Grok, Muse:
 		return []string{"auth.json"}
 	case Antigravity:
 		return []string{
@@ -118,6 +118,9 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	}
 	home := filepath.Join(root, "home")
 	auth := filepath.Join(root, "auth")
+	if provider == Muse {
+		auth = filepath.Join(root, "muse")
+	}
 	work := filepath.Join(root, "work")
 	if err := os.MkdirAll(root, credentialDirMode); err != nil {
 		return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime root could not be created")
@@ -139,7 +142,7 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	// Codex device login deletes auth.json before acquiring a new credential.
 	// Do not give it a shared link or an existing credential to revoke. Only
 	// successful login completion publishes its newly acquired credential.
-	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !((provider == Codex || provider == Antigravity) && login) {
+	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !((provider == Codex || provider == Antigravity || provider == Muse) && login) {
 		if err := linkCredentials(provider, durable, auth, require, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", err
 		}

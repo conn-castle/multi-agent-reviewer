@@ -131,7 +131,7 @@ func TestReviewPRExecutableReportsPreflightFailureAsJSON(t *testing.T) {
 		// No gh on PATH: the GitHub preflight fails before any AWS or Docker work.
 		"missing gh": {detail: "gh is not installed", reason: "github_auth_unavailable"},
 		// The operator's selection is not repeated, but the failure stays specific.
-		"invalid provider selection": {args: []string{"--providers", "codex,not-a-provider"}, detail: "provider selection names an unknown provider; use codex, claude, antigravity, grok", reason: "options_invalid"},
+		"invalid provider selection": {args: []string{"--providers", "codex,not-a-provider"}, detail: "provider selection names an unknown provider; use codex, claude, antigravity, grok, muse", reason: "options_invalid"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command(bin, append([]string{"review-pr", "--repo", "acme/widget", "--pr", "1", "--bucket", "mar-dev-bucket"}, tc.args...)...)
@@ -198,7 +198,7 @@ func TestDemoNativeReportsInvalidSelectionAsJSON(t *testing.T) {
 		t.Fatalf("exit=%d", code)
 	}
 	record := findRecord(t, jsonRecords(t, logs.Bytes()), "demo_native_failed")
-	if record["level"] != "ERROR" || record["reason"] != "options_invalid" || record["detail"] != "short-timeout provider is not a known provider (codex, claude, antigravity, grok)" {
+	if record["level"] != "ERROR" || record["reason"] != "options_invalid" || record["detail"] != "short-timeout provider is not a known provider (codex, claude, antigravity, grok, muse)" {
 		t.Fatalf("record=%v", record)
 	}
 }
@@ -594,7 +594,7 @@ func TestHostedAuthRejectsUnknownProviderAsStructuredRecord(t *testing.T) {
 	records := jsonRecords(t, logs.Bytes())
 	record := findRecord(t, records, "command_invalid")
 	if len(records) != 1 || record["level"] != "ERROR" || record["command"] != "hosted-auth" || record["reason"] != "invalid_flags" ||
-		record["detail"] != "provider selection names an unknown provider; use codex, claude, antigravity, grok" {
+		record["detail"] != "provider selection names an unknown provider; use codex, claude, antigravity, grok, muse" {
 		t.Fatalf("records=%v", records)
 	}
 	if strings.Contains(logs.String(), "private-provider-text") {

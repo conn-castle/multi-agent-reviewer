@@ -301,3 +301,22 @@ func TestSaveRejectsInvalidDocumentsDistinctlyFromOutages(t *testing.T) {
 		t.Fatalf("outage classified as invalid settings: %v", outage)
 	}
 }
+
+func TestMuseIsOptInAndHistoricalFourProviderMapsRemainValid(t *testing.T) {
+	settings := Defaults()
+	if settings.Reviewers["muse"].Enabled {
+		t.Fatal("Muse was enabled without connection or selection")
+	}
+	delete(settings.Reviewers, "muse")
+	if err := settings.Validate(); err != nil {
+		t.Fatalf("historical settings invalid: %v", err)
+	}
+	if len(settings.ReviewerInstances()) != 4 {
+		t.Fatal("historical reviewer list changed")
+	}
+	settings.Instances = []Instance{{ID: "muse-one", Label: "Muse", Provider: "muse", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "muse-spark-1.3", Reasoning: "high"}}}}
+	settings.Reviewers = nil
+	if err := settings.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -83,7 +83,7 @@ func TestDecodePrepareRejectsDisabledAndUnknownReviewers(t *testing.T) {
 		t.Fatalf("disabled reviewer: %v", err)
 	}
 	_, err = DecodePrepare(encode([]ProviderWork{{Provider: "raw-provider-text", ProviderAttemptID: "codexattempt0001"}}, &s))
-	if err == nil || reviewer.FailureMessage(err) != "provider work names an unknown provider; use codex, claude, antigravity, grok" || strings.Contains(err.Error(), "raw-provider-text") {
+	if err == nil || reviewer.FailureMessage(err) != "provider work names an unknown provider; use codex, claude, antigravity, grok, muse" || strings.Contains(err.Error(), "raw-provider-text") {
 		t.Fatalf("unknown provider: %v", err)
 	}
 }

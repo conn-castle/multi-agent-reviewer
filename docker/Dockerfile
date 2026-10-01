@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Provider-specific native review images and a trusted stage image.
-# Final targets: trusted, codex, claude, antigravity, grok.
+# Final targets: trusted, codex, claude, antigravity, grok, muse.
 # The trusted parent runs as root so it can hand off work to uid 65532.
 
 FROM --platform=linux/amd64 golang:1.26-bookworm AS build
@@ -80,12 +80,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.285
+ENV MAR_NATIVE_VERSION=claude-2.1.286
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:33dad1ec615a2e08cc78b494f05c110e49916de2c79d78ec8799ebf46b233d29 \
+ADD --checksum=sha256:fe503f65c6289d59c23e5b21ae44f03583f997dd33a2cbfc75ab4f96fb8fc73f \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.285/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.286/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
@@ -114,3 +114,15 @@ ADD --checksum=sha256:f76431873efc5c8a50892d1e1247eaee23f6664bca385fbd55a06a8e7d
     https://x.ai/cli/grok-1.0.44-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok
+
+FROM runtime-base AS muse
+ENV MAR_NATIVE_VERSION=muse-1.4.1-R4503.1
+ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    TBH_CREDENTIAL_BACKEND=file \
+    TBH_DISABLE_TELEMETRY=1
+# Install the raw binary: the shell launcher auto-updates and is not bundled.
+ADD --checksum=sha256:8b53c9cdbc025bc2d9068bc7016e2c1e51c3a0c608821da17528ad23be900a12 \
+    --chmod=0555 \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.1-R4503.1&file=muse-x86-linux \
+    /opt/providers/muse/muse
+RUN chmod -R a-w /opt/providers/muse

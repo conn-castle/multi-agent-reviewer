@@ -462,6 +462,8 @@ enabled = false
 enabled = false
 [agents.grok]
 enabled = false
+[agents.muse]
+enabled = false
 [agents.claude_vscode]
 enabled = false
 [agents.vscode]

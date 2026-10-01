@@ -54,6 +54,12 @@ jobs:
           # Same local qualification as the required PR job, so a direct tag
           # cannot publish without service-integration, race and vet evidence.
           docker build --platform linux/amd64 --target codex --tag "$MAR_NORMALIZATION_IMAGE" --file docker/Dockerfile .
+          # Qualify the raw Muse CLI against loopback model/auth fixtures.
+          docker build --platform linux/amd64 --target muse --tag mar-muse-qualification:ci --file docker/Dockerfile .
+          muse_container="$(docker create mar-muse-qualification:ci)"
+          docker cp "$muse_container:/opt/providers/muse/muse" "$RUNNER_TEMP/muse"
+          docker rm "$muse_container"
+          export MAR_MUSE_BINARY="$RUNNER_TEMP/muse"
           node scripts/qualify.mjs local
           npm run lint --prefix infrastructure
           npm run build --prefix infrastructure

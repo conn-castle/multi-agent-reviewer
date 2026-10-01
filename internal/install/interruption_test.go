@@ -474,3 +474,19 @@ func TestReleaseRollbackAndUncertainExecuteNeverReportSuccess(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseUpdateAlsoStopsMuseConnectionWhenPresent(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	machine := "arn:aws:states:us-east-1:123456789012:stateMachine:MuseConnection"
+	f.resources = append(f.resources, cfntypes.StackResourceSummary{LogicalResourceId: aws.String("MuseConnection1234ABCD"), PhysicalResourceId: aws.String(machine), ResourceType: aws.String("AWS::StepFunctions::StateMachine"), ResourceStatus: cfntypes.ResourceStatusCreateComplete})
+	f.addExecution(machine, "active", sfntypes.ExecutionStatusRunning, "")
+	if _, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	execution := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":active"
+	stopped := slices.Index(f.events, "stop execution "+execution)
+	executed := slices.Index(f.events, "execute")
+	if stopped < 0 || executed <= stopped {
+		t.Fatalf("Muse login survived release: %v", f.events)
+	}
+}

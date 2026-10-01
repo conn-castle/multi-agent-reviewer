@@ -13,7 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
-var Providers = []string{"codex", "claude", "antigravity", "grok"}
+var Providers = []string{"codex", "claude", "antigravity", "grok", "muse"}
 
 type Selection struct {
 	Model           string `json:"model"`
@@ -69,6 +69,7 @@ func Defaults() Settings {
 		"claude":      {true, Selection{Model: "sonnet", Reasoning: "high", ReviewIntensity: "medium"}},
 		"antigravity": {true, Selection{Model: "gemini-3.8-flash-low", Reasoning: "low"}},
 		"grok":        {true, Selection{Model: "grok-4.6", Reasoning: "low"}},
+		"muse":        {false, Selection{Model: "muse-spark-1.3", Reasoning: "high"}},
 	}, Synthesis: Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}
 }
 
@@ -119,6 +120,13 @@ func (s Selection) ValidateForProvider(provider string) error {
 			return &SelectionError{Field: "reasoning", Message: fmt.Sprintf("this Antigravity model fixes reasoning to %s; use matching reasoning or choose the model variant ending in -%s", level, s.Reasoning)}
 		}
 	}
+	if provider == "muse" {
+		switch s.Reasoning {
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+		default:
+			return &SelectionError{Field: "reasoning", Message: "Muse reasoning must be none, minimal, low, medium, high, xhigh, max, or ultra"}
+		}
+	}
 	return nil
 }
 
@@ -155,14 +163,22 @@ func (s Settings) Validate() error {
 		if err := ValidateInstances(s.Instances); err != nil {
 			return err
 		}
-	} else if len(s.Reviewers) != len(Providers) {
+	} else if len(s.Reviewers) < len(Providers)-1 || len(s.Reviewers) > len(Providers) {
 		return failure.New("settings must include all four reviewer configurations")
+	}
+	for p := range s.Reviewers {
+		if !Known(p) {
+			return failure.New("settings contain an unknown reviewer configuration")
+		}
 	}
 	for _, p := range Providers {
 		if s.Instances != nil {
 			break
 		}
 		r, ok := s.Reviewers[p]
+		if !ok && p == "muse" {
+			continue // Historical provider maps predate opt-in Muse support.
+		}
 		if !ok {
 			return failure.New(fmt.Sprintf("missing %s settings", p))
 		}

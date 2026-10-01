@@ -1,0 +1,133 @@
+package reviewer
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+)
+
+// MuseReviewer uses the native headless agent. Muse has no dedicated review
+// command; the common review instruction supplies the pinned commit range.
+type MuseReviewer struct{ Config }
+
+func (r MuseReviewer) Review(ctx context.Context, req ReviewRequest) error {
+	if err := validateRequest(Muse, req); err != nil {
+		return err
+	}
+	binary, err := r.resolvedBinary(Muse, "muse", "/opt/providers/muse/muse")
+	if err != nil {
+		return err
+	}
+	inv, err := openInvocation(Muse, r.Config)
+	if err != nil {
+		return err
+	}
+	if err := requireMuseSubscription(inv.durable); err != nil {
+		return inv.finish(err)
+	}
+	result, runErr := r.runner().Run(ctx, ProcessSpec{
+		Path: binary,
+		Args: []string{"exec", "--provider", "meta", "--workspace", req.CheckoutPath,
+			"--model", req.Model, "--reasoning-effort", req.Reasoning,
+			"--json", "--no-session-log", "--no-foreign-personal-context",
+			"--user-input-auto-resolve", "--worktree", "off", "--yolo", reviewInstruction(req)},
+		Dir:        req.CheckoutPath,
+		ExtraEnv:   append(MuseEnvironment(inv.Home, inv.Auth), gitSafeEnv(req.CheckoutPath)...),
+		Credential: r.Credential,
+	})
+	if err := classifyNativeFailure(Muse, "exec", result, runErr); err != nil {
+		result.zero()
+		return inv.finish(err)
+	}
+	body, err := extractMuseStream(result.Stdout)
+	result.zero()
+	if err != nil {
+		return inv.finish(err)
+	}
+	_, err = r.Config.writeOutput(Muse, req.OutputPath, body)
+	return inv.finish(err)
+}
+
+// MuseEnvironment confines native settings and sessions to the invocation.
+// The raw pinned binary is invoked directly, bypassing the updating launcher.
+func MuseEnvironment(home, auth string) []EnvAssignment {
+	return []EnvAssignment{
+		{Name: "HOME", Value: home},
+		{Name: "XDG_CONFIG_HOME", Value: filepath.Dir(auth)},
+		{Name: "XDG_DATA_HOME", Value: filepath.Join(home, ".local", "share")},
+		{Name: "TBH_CREDENTIAL_BACKEND", Value: "file"},
+		{Name: "TBH_DISABLE_TELEMETRY", Value: "1"},
+		{Name: "MUSE_NO_AUTO_UPDATE", Value: "1"},
+	}
+}
+
+func requireMuseSubscription(root string) error {
+	body, err := readConfinedCredential(root, "auth.json")
+	if err != nil {
+		return classified(Muse, "auth-source", AuthenticationRequired, "Muse browser sign-in is required; connect Muse")
+	}
+	defer zero(body)
+	var auth struct {
+		Providers struct {
+			Meta struct {
+				Mechanism   string `json:"mechanism"`
+				AccessToken string `json:"access_token"`
+			} `json:"meta"`
+		} `json:"providers"`
+	}
+	// OAuth login also caches a key minted by Muse for that browser account.
+	// The native mechanism, rather than the presence of api_key, distinguishes
+	// subscription login from an independently supplied API key.
+	if json.Unmarshal(body, &auth) != nil || auth.Providers.Meta.Mechanism != "oauth" || auth.Providers.Meta.AccessToken == "" {
+		return classified(Muse, "auth-source", AuthenticationRequired, "Muse browser sign-in is required; API-key billing is not supported")
+	}
+	return nil
+}
+
+func extractMuseStream(stdout []byte) ([]byte, error) {
+	invalid := func(reason string) ([]byte, error) {
+		return nil, classifiedReason(Muse, "native_result", InvalidOutput, "Muse did not emit a complete native review; consult execution evidence", reason)
+	}
+	var runID string
+	var body []byte
+	terminal := false
+	for _, line := range bytes.Split(stdout, []byte{'\n'}) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var event struct {
+			Schema  int    `json:"schema_version"`
+			Type    string `json:"payload_type"`
+			Payload struct {
+				Run struct {
+					ID string `json:"id"`
+				} `json:"run_stream"`
+				Terminal string `json:"terminal"`
+				Text     string `json:"text"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &event) != nil || event.Schema != 1 || event.Type == "" {
+			return invalid("stream_event_invalid")
+		}
+		if event.Type == "run.lifecycle.started" && runID == "" {
+			runID = event.Payload.Run.ID
+		}
+		if !strings.HasPrefix(event.Type, "run.terminal.") || runID == "" || event.Payload.Run.ID != runID {
+			continue
+		}
+		if terminal {
+			return invalid("terminal_duplicate")
+		}
+		terminal = true
+		if event.Type != "run.terminal.completed" || event.Payload.Terminal != "completed" {
+			return nil, classifiedReason(Muse, "native_result", NativeFailed, "Muse review did not complete; consult execution evidence", "terminal_error")
+		}
+		body = []byte(event.Payload.Text)
+	}
+	if !terminal {
+		return invalid("terminal_missing")
+	}
+	return body, nil
+}

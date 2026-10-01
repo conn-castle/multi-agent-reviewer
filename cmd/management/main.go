@@ -80,7 +80,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	p := ssm.NewFromConfig(cfg)
 	store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}
 	machines := map[string]string{}
-	for _, provider := range []string{"codex", "claude", "antigravity", "grok"} {
+	for _, provider := range reviewsettings.Providers {
 		machines[provider] = getenv("MAR_" + strings.ToUpper(provider) + "_AUTH_MACHINE")
 	}
 	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)

@@ -264,7 +264,7 @@ func validSelectedProviders(providers []string) error {
 	seen := map[string]struct{}{}
 	for _, provider := range providers {
 		switch provider {
-		case "codex", "claude", "antigravity", "grok":
+		case "codex", "claude", "antigravity", "grok", "muse":
 		default:
 			return failure.New("run manifest providers are invalid")
 		}

@@ -105,6 +105,10 @@ func seedTestCredentials(t *testing.T, provider, dir string) {
 		return
 	}
 	switch provider {
+	case Muse:
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"schema_version":1,"providers":{"meta":{"mechanism":"oauth","access_token":"synthetic-muse-access-token"}}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
 	case Codex, Grok:
 		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
 			t.Fatal(err)
@@ -120,7 +124,7 @@ func seedTestCredentials(t *testing.T, provider, dir string) {
 	}
 }
 
-func TestMapWiresFourProviders(t *testing.T) {
+func TestMapWiresProviders(t *testing.T) {
 	t.Parallel()
 	got := Map(Config{})
 	for _, id := range IDs {
@@ -128,13 +132,13 @@ func TestMapWiresFourProviders(t *testing.T) {
 			t.Fatalf("missing provider %s", id)
 		}
 	}
-	if len(got) != 4 {
+	if len(got) != 5 {
 		t.Fatalf("len=%d", len(got))
 	}
 }
 
 func TestReviewContractRejectsMalformedInputBeforeNativeLaunch(t *testing.T) {
-	for _, provider := range []string{Codex, Claude, Antigravity, Grok} {
+	for _, provider := range []string{Codex, Claude, Antigravity, Grok, Muse} {
 		for _, tc := range []struct {
 			name   string
 			change func(*ReviewRequest)

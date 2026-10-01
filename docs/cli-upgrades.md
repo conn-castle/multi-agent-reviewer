@@ -52,6 +52,12 @@ a native defect is fixed.
 
 Sources used by `scripts/check-cli-upgrades.mjs`: npm's Codex `latest` metadata,
 Claude's native installer `latest` feed, Antigravity's Linux amd64 updater
-manifest, Grok's `stable` feed, and GitHub's latest non-prerelease endpoints for
+manifest, Grok's `stable` feed, Muse's public `muse-stable` channel, and GitHub's latest non-prerelease endpoints for
 Agent Layer and GitHub CLI. These are live inputs; tests supply representative
 responses locally without network access.
+
+Muse uses the channel's full build version and its published artifact checksum.
+Its updating shell launcher is excluded from the image. The required integration
+job and release qualification build the Muse image and exercise its raw binary
+against loopback authentication and model endpoints with synthetic browser
+credentials; these tests require no provider account.

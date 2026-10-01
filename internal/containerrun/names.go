@@ -31,6 +31,8 @@ func AuthDir(provider string) string {
 		return ".agy"
 	case reviewer.Grok:
 		return ".grok-config"
+	case reviewer.Muse:
+		return ".muse-config"
 	default:
 		return ""
 	}

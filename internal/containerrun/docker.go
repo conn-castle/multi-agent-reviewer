@@ -195,7 +195,7 @@ func sharedJobAuth(provider, durable string) (_ string, retErr error) {
 	if filepath.Base(filepath.Dir(durable)) == ".mar-auth" {
 		shared = durable
 	}
-	require := provider == reviewer.Codex || provider == reviewer.Grok || provider == reviewer.Claude
+	require := provider == reviewer.Codex || provider == reviewer.Grok || provider == reviewer.Claude || provider == reviewer.Muse
 	if info, err := os.Lstat(shared); err == nil {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return "", reviewerClass(reviewer.LaunchFailed, provider, "auth-source", "shared auth store is not a real directory")

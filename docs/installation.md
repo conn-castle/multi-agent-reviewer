@@ -124,7 +124,7 @@ A new installation performs these steps (the update path is described below):
 
 1. Check AWS identity, existing stack ownership, Lambda quota, and release image access.
 2. Create `MarAssets`: a private, encrypted, versioned S3 bucket and private ECR repository.
-3. Copy eight digest-pinned images into ECR in your account/region, without Docker.
+3. Copy nine digest-pinned images into ECR in your account/region, without Docker.
 4. Upload the embedded CDK-generated application template and create `MultiAgentReviewer`.
 5. Open one secure setup link. GitHub asks the user to approve private App
    creation and then choose repository access.
@@ -156,7 +156,7 @@ does not automatically redeliver missed deliveries: redeliver them or trigger a
 new review after the window.
 
 After validating a nonempty safe application change set, the installer inventories
-only the identified application's six workflows, dedicated ECS cluster, and Check
+only the identified application's workflows, dedicated ECS cluster, and Check
 reporter. It stops running reviews, fixtures, and connection workflows with
 `Error=ReleaseInterrupted`, then stops remaining cluster tasks, including pending
 and already-stopping tasks, with the same stop reason. It waits for positive
@@ -415,11 +415,11 @@ the current deployment URL; the application reads that URL from current outputs.
 
 ## Connect reviewer accounts
 
-The signed-in workspace lists Codex, Claude, Antigravity, and Grok. Connect the
+The signed-in workspace lists Codex, Claude, Antigravity, Grok, and Muse. Connect the
 accounts enabled in your review settings, plus Codex to combine the findings.
 Choose **Connect** for an account. Preparing its private login task can take a few minutes.
 
-- **Codex and Grok:** open the displayed approval link, enter the displayed one-time
+- **Codex, Grok, and Muse:** open the displayed approval link, enter the displayed one-time
   code if requested, approve access, and return to MAR.
 - **Claude and Antigravity:** open the approval link and sign in. Copy the one-time
   authorization code shown by the provider into MAR and choose **Complete connection**.
@@ -431,7 +431,7 @@ command generates its subscription token inside the private task and stores it d
 in SSM SecureString. The other providers store only their credentials in private EFS.
 No provider credentials are displayed in the workspace or copied to application logs.
 After a new successful sign-in, the workspace shows the account email reported by
-Codex, Grok, or Antigravity's saved sign-in credential, when available. It also
+Codex, Grok, Antigravity, or Muse's saved sign-in credential, when available. It also
 shows Codex's reported plan and account ID. These details describe the last
 sign-in, not current entitlement; older connections have no captured identity
 until reconnected. Claude's hosted setup-token flow does not provide an account
@@ -472,7 +472,10 @@ If the repository list cannot be loaded completely, the workspace still reports 
 access and asks you to reload; settings will not treat an incomplete list as proof
 that a repository is unauthorized.
 
-Once all four sign-ins complete and GitHub has at least one authorized repository,
+Muse is opt-in: after connecting it, add a Muse reviewer in **Review settings**.
+Existing reviewer lists stay unchanged when support is deployed or an account is connected.
+
+Once all five sign-ins complete and GitHub has at least one authorized repository,
 the workspace shows **Setup complete · Try your first review**. Open a pull request
 or push a new commit to an existing PR in one of the listed repositories. Follow the
 **Multi-Agent Review** check in GitHub, then read the combined review. This real run

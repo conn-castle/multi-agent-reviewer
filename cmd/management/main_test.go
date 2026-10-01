@@ -59,3 +59,18 @@ func TestStartupFailureLogsCauseTypeNotText(t *testing.T) {
 		t.Fatalf("record=%s", buf.String())
 	}
 }
+
+func TestStartupConnectsMuseWorkflow(t *testing.T) {
+	const museMachine = "arn:aws:states:us-east-1:123456789012:stateMachine:muse"
+	h, err := newHandler(aws.Config{Region: "us-east-1"}, env(map[string]string{
+		"MAR_AUTH_TABLE":         "auth",
+		"MAR_CODEX_AUTH_MACHINE": "arn:aws:states:us-east-1:123456789012:stateMachine:codex",
+		"MAR_MUSE_AUTH_MACHINE":  museMachine,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Connections.Machines["muse"] != museMachine {
+		t.Fatal("Muse setup cannot reach the workflow supplied by the deployment")
+	}
+}

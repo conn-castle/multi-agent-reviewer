@@ -351,6 +351,17 @@ func TestReconciliationFailureV2ExtendsV1(t *testing.T) {
 		if name == "schema_version" {
 			continue
 		}
+		if name == "provider" {
+			var property map[string]any
+			if err := json.Unmarshal(def, &property); err != nil {
+				t.Fatal(err)
+			}
+			property["enum"] = append(property["enum"].([]any), "muse")
+			def, _ = json.Marshal(property)
+		}
+		if name == "path" {
+			def = bytes.ReplaceAll(def, []byte("|grok)"), []byte("|grok|muse)"))
+		}
 		if got, ok := v2.Properties[name]; !ok || compact(got) != compact(def) {
 			t.Fatalf("v2 %s differs from v1", name)
 		}

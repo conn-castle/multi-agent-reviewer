@@ -11,6 +11,7 @@ export const sources = {
   claude: 'https://downloads.claude.ai/claude-code-releases/latest',
   antigravity: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json',
   grok: 'https://x.ai/cli/stable',
+  muse: 'https://api.meta.ai/muse-code/channels/muse-stable',
   al: 'https://api.github.com/repos/conn-castle/agent-layer/releases/latest',
   gh: 'https://api.github.com/repos/cli/cli/releases/latest',
 };
@@ -45,7 +46,7 @@ export function pinnedVersions(dockerfile) {
     if (!isVersion(matches[0][1])) throw gateError(`Invalid pinned ${name} version`, {reason:'invalid_pin'});
     pins[name] = matches[0][1];
   };
-  for (const name of ['codex','claude','antigravity','grok']) {
+  for (const name of ['codex','claude','antigravity','grok','muse']) {
     pin(name, [...dockerfile.matchAll(new RegExp(`^ENV MAR_NATIVE_VERSION=${name}-(\\S+)$`, 'gm'))]);
   }
   for (const [name, repo] of [['al','conn-castle/agent-layer'],['gh','cli/cli']]) {
@@ -57,6 +58,7 @@ export function pinnedVersions(dockerfile) {
     claude: `https://downloads.claude.ai/claude-code-releases/${pins.claude}/linux-x64/claude`,
     antigravity: `https://storage.googleapis.com/antigravity-public/antigravity-cli/${pins.antigravity}/linux-x64/cli_linux_x64.tar.gz`,
     grok: `https://x.ai/cli/grok-${pins.grok}-linux-x86_64`,
+    muse: `https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${pins.muse}&file=muse-x86-linux`,
   };
   for (const [name,url] of Object.entries(artifacts)) {
     if (!dockerfile.split(/\s+/).includes(url)) throw gateError(`${name} download does not match its reported version`, {reason:'pin_mismatch'});
@@ -74,6 +76,11 @@ export function latestVersion(name, text) {
     try { data = JSON.parse(text); } catch { throw invalid(); }
     if (data === null || typeof data !== 'object') throw invalid();
     if (name === 'codex') latest = data.version;
+    if (name === 'muse') {
+      if (data.channel !== 'muse-stable' || data.state !== 'public') throw invalid('Expected a public stable Muse release');
+      latest = data.version;
+      if (data.manifest_url !== `https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${latest}&file=manifest.json`) throw invalid('Invalid Muse release manifest');
+    }
     if (name === 'al' || name === 'gh') {
       if (data.draft || data.prerelease) throw invalid(`Expected a published non-prerelease ${name} release`);
       latest = typeof data.tag_name === 'string' ? data.tag_name.replace(/^v/, '') : undefined;

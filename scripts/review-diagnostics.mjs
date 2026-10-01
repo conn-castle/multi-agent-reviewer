@@ -162,7 +162,7 @@ export function inspectRun(directory) {
       if(entry.isSymbolicLink()) { report.gaps.push({path,reason:'symlink refused'});continue; }
       if(entry.isDirectory()) {visit(file, depth + 1);continue;}
       const canonicalPath=path.split(sep).join('/');
-      const reconciliationFile=/^providers\/(codex|claude|antigravity|grok)\/review\/[a-z0-9]{16}\/evidence\/reconciliation-failures\/[^/]+\.json$/.test(canonicalPath);
+      const reconciliationFile=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/[a-z0-9]{16}\/evidence\/reconciliation-failures\/[^/]+\.json$/.test(canonicalPath);
       const statusFile=/^status\/(history|join)\/[a-z0-9]{16}\.json$/.exec(canonicalPath);
       if(!reconciliationFile && !statusFile && !['manifest.json','run-manifest.json','index.json','call-log','task.json'].includes(entry.name) && !/^\d+\.json$/.test(entry.name)) continue;
       try {
@@ -175,7 +175,7 @@ export function inspectRun(directory) {
           if(obj.version!=='review-join.v2' || !Array.isArray(obj.instances)) { report.gaps.push({path,reason:'join evidence invalid'}); continue; }
           report.joins.push({path,time:timestamp(obj.time),decision:identity(obj.decision),expected:number(obj.expected_count),received:number(obj.received_count),instances:obj.instances.map(i=>({reviewer_id:identity(i.reviewer_id),provider:identity(i.provider),attempt:identity(i.attempt_id),reconciliation:identity(i.reconciliation),extraction:identity(i.extraction),extraction_report_error:identity(i.extraction_report_error),unreconciled_error:identity(i.unreconciled_error),invalid_reason:identity(i.invalid_reason)}))});
         } else if(reconciliationFile) {
-          const match=/^providers\/(codex|claude|antigravity|grok)\/review\/([a-z0-9]{16})\/evidence\/reconciliation-failures\/([0-2])-([a-zA-Z0-9-]{1,128})\.json$/.exec(canonicalPath);
+          const match=/^providers\/(codex|claude|antigravity|grok|muse)\/review\/([a-z0-9]{16})\/evidence\/reconciliation-failures\/([0-2])-([a-zA-Z0-9-]{1,128})\.json$/.exec(canonicalPath);
           if(!match || !runIdentity || !reconciliationFailureSchemas.includes(obj.schema_version) || obj.run_id!==runIdentity || obj.provider!==match[1] || obj.provider_attempt_id!==match[2] || obj.launch_attempt!==Number(match[3]) || obj.correlation_id!==match[4] || obj.path!==canonicalPath) {
             report.gaps.push({path,reason:'reconciliation failure evidence identity invalid'});
             continue;

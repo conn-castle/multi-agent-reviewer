@@ -12,7 +12,7 @@ import { parseArgs } from "node:util";
 
 // The single list of release image targets; release.yml and the package
 // privacy gate read it from here. checkImageParameters ties it to the stack.
-export const targets = ["trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status", "management"];
+export const targets = ["trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"];
 const usage = "Usage: node scripts/package-release.mjs --version vX.Y.Z --images images.json --out <new-directory>";
 const imageReference = /^ghcr\.io\/[a-z0-9/_.-]+@sha256:[a-f0-9]{64}$/;
 

@@ -33,7 +33,7 @@ import (
 
 // releaseParameters are the application-template parameter names declared in
 // infrastructure/lib/release.ts (imageParameter for each image target).
-var releaseParameters = []string{"ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest", "AntigravityDigest", "GrokDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"}
+var releaseParameters = []string{"ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest", "AntigravityDigest", "GrokDigest", "MuseDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"}
 
 func applicationTemplate(parameters []string) json.RawMessage {
 	declared := map[string]any{}

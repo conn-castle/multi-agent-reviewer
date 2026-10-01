@@ -56,7 +56,7 @@ func attemptSectionPrefix(runID, provider, attemptID, section string) (string, e
 		return "", failure.New("attempt identity is invalid")
 	}
 	switch provider {
-	case "codex", "claude", "antigravity", "grok":
+	case "codex", "claude", "antigravity", "grok", "muse":
 	default:
 		return "", failure.New("provider is invalid")
 	}
