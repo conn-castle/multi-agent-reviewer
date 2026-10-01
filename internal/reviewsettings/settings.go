@@ -164,7 +164,7 @@ func (s Settings) Validate() error {
 			return err
 		}
 	} else if len(s.Reviewers) < len(Providers)-1 || len(s.Reviewers) > len(Providers) {
-		return failure.New("settings must include all four reviewer configurations")
+		return failure.New("settings must include the codex, claude, antigravity, and grok reviewer configurations, and may include muse")
 	}
 	for p := range s.Reviewers {
 		if !Known(p) {
