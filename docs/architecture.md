@@ -5,7 +5,7 @@ review context, artifact strategy, terminal state, local runtime, database,
 normalization, GitHub publication, infrastructure definition, and likely AWS
 compute target are selected. Deferred product behavior remains to be designed
 when scheduled. Local implementation currently covers trusted preparation, S3
-handoff, the four native reviewers, per-reviewer Codex extraction, one
+handoff, the native reviewers, per-reviewer Codex extraction, one
 run-scoped Codex grouping, one trusted finalization, local Compose PostgreSQL, one GitHub review, and
 explicit Docker stage entrypoints for prepare, review, extract, normalize
 (grouping), finalize, and auth. The TypeScript CDK app defines the existing
@@ -38,6 +38,7 @@ PR -> trusted preparer -> immutable checkout + diff in S3
                               +-> Claude runner ------> extract --+-> one Codex grouping -> one trusted finalizer -> one GitHub review
                               +-> Antigravity runner -> extract --+
                               +-> Grok runner --------> extract --+
+                              +-> Muse runner --------> extract --+
 ```
 
 Each reviewer instance is one bounded branch: native review, reconciliation of
@@ -131,7 +132,7 @@ provider results from continuing.
 
 The canonical provider identifiers used in persisted paths, manifests,
 database rows, and publication markers are `codex`, `claude`, `antigravity`,
-and `grok`. Company names are display metadata, not provider identifiers.
+`grok`, and opt-in `muse`. Company names are display metadata, not provider identifiers.
 
 The implementation uses one small product-level review interface and shared
 host code, with small provider-specific adapters. Separate execution
@@ -179,6 +180,7 @@ transcript. The adapters extract it as follows:
 | Claude | The nonempty `result` string from the single `type: result`, `subtype: success` event, with `is_error` not true. Assistant and partial events are excluded. |
 | Antigravity | The nonempty `result.response` string from the single successful result event (`result.status: SUCCESS`). Step updates are excluded. A permitted continuation uses only its successful result. |
 | Grok | The terminal envelope's nonempty string `text`, when supplied; only when `text` is absent, concatenated `type: text` event `data` after the last `tool_call` or `tool_call_update`. A single terminal envelope with `stopReason: end_turn` is required. Earlier text is discarded at each tool event; thoughts, tool output, and usage events are excluded. |
+| Muse | Nonempty `text` from the main run's `run.terminal.completed` event, paired with its `run.lifecycle.started` identity. Child results and progress text are excluded; a missing, duplicate, malformed or unsuccessful terminal fails the review. |
 
 Grok's streaming terminal event can omit `text`, so the final response is
 reassembled from its text chunks without changing Markdown or literal escapes.
@@ -208,11 +210,11 @@ Adapters must use subscription-backed authentication and fail closed rather
 than silently falling back to a usage-billed model API key. The native process
 does not receive GitHub write authority and must not post reviews directly.
 
-The four adapters must pass the same contract tests through this boundary.
+The adapters must pass the same contract tests through this boundary.
 Provider-specific native command behavior, output extraction, preflight checks,
 and secret-safe error classification remain behind it.
 
-All four validate model-specific settings, absolute paths and the pinned Git
+All adapters validate model-specific settings, absolute paths and the pinned Git
 identity before launch. The shared host inspects the actual native bytes and
 derives their size and digest instead of trusting caller-supplied metadata.
 `reviewer.InspectedOutput` is the local typed result; the existing
@@ -1133,6 +1135,7 @@ hosted 1-vCPU, 2-GiB task envelope, adjusted for Claude's current published
 | Claude reviewer | 1 | 4 GiB | 20 GiB |
 | Antigravity reviewer | 1 | 2 GiB | 20 GiB |
 | Grok reviewer | 1 | 2 GiB | 20 GiB |
+| Muse reviewer | 1 | 2 GiB | 20 GiB |
 | Codex extraction, per reviewer (provisional) | 0.5 | 2 GiB | 20 GiB |
 | Codex grouping (provisional) | 0.5 | 2 GiB | 20 GiB |
 | Trusted finalizer/publisher | 0.25 | 0.5 GiB | 20 GiB |
@@ -1703,7 +1706,7 @@ parameters are unset, but is locked until an AWS-authorized installer completes
 the GitHub App Manifest flow and configures OAuth credentials and the initial owner. The management
 Lambda can read its OAuth/deployment parameters and access its DynamoDB auth
 table, except the `review-progress` partition, which an explicit IAM deny
-excludes. It can start and describe the four dedicated provider connection workflows,
+excludes. It can start and describe the dedicated provider connection workflows,
 read/delete their UI-specific handoff parameters, and write authorization responses
 for Claude and Antigravity. It reads the GitHub App private key to verify current
 installation permissions and discover repositories using a metadata-only token.
@@ -1929,7 +1932,7 @@ not a source of truth for this repository.
 ## First Implementation Milestone
 
 The repository currently delivers trusted GitHub pull-request preparation, S3
-artifact handoff, the four isolated provider adapters, per-reviewer Codex
+artifact handoff, five isolated provider adapters (Muse is opt-in), per-reviewer Codex
 extraction, one run-scoped Codex grouping, one trusted finalization, local Compose PostgreSQL, one GitHub
 review, the TypeScript CDK definition of the MultiAgentReviewer stack, and a
 deterministic hosted fixture. `review-pr` prepares one exact credential-free
@@ -1958,3 +1961,26 @@ one combined GitHub review, and recorded in PostgreSQL/Aurora while all
 complete artifacts remain in S3. Compute scales to zero. Detailed delivery
 plans and completion checklists are kept as ephemeral working artifacts under
 `.agent-layer/tmp/`, not as repository documentation.
+
+### Muse native review and connection
+
+Muse is opt-in: existing instance lists and four-provider historical settings
+remain valid. Its headless `exec` command receives the same pinned commit-range
+review instruction as the other generic native adapters; the pinned CLI has no
+dedicated review command or bundled review skill. Model and reasoning choices
+are captured from Agent Layer's dispatch catalog.
+
+Its private native configuration directory contains a link from `auth.json` to
+the shared provider credential store. The pinned file backend follows that link
+for writes. Session data remains private to the invocation; browser reconnect
+uses a separate credential candidate and publishes only after native login
+succeeds and MAR validates the saved OAuth credential shape. Native login
+exchanges browser approval for OAuth tokens and mints a key for that account;
+connection success does not verify Model API access. Independently supplied
+API-key credentials are rejected. Login metadata supplies the connected email
+when available; the first real review checks current model access.
+
+The raw checksum-pinned binary bypasses the updating shell launcher. Production
+runs have no auth/mint/model endpoint override; qualification uses explicit
+loopback overrides with synthetic credentials. The provider's own judgment and
+review prose are preserved.

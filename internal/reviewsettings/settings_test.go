@@ -301,3 +301,55 @@ func TestSaveRejectsInvalidDocumentsDistinctlyFromOutages(t *testing.T) {
 		t.Fatalf("outage classified as invalid settings: %v", outage)
 	}
 }
+
+func TestReviewerMapSizeValidation(t *testing.T) {
+	const message = "settings must include the codex, claude, antigravity, and grok reviewer configurations, and may include muse"
+	for _, tc := range []struct {
+		name    string
+		remove  []string
+		add     string
+		wantErr string
+	}{
+		{name: "three configurations", remove: []string{"muse", "grok"}, wantErr: message},
+		{name: "four required configurations", remove: []string{"muse"}},
+		{name: "five configurations including optional muse"},
+		{name: "six configurations", add: "unknown", wantErr: message},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := Defaults()
+			for _, provider := range tc.remove {
+				delete(settings.Reviewers, provider)
+			}
+			if tc.add != "" {
+				settings.Reviewers[tc.add] = settings.Reviewers["codex"]
+			}
+			err := settings.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("valid reviewer map rejected: %v", err)
+				}
+			} else if err == nil || failure.Message(err) != tc.wantErr {
+				t.Fatalf("validation error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestMuseIsOptInAndHistoricalFourProviderMapsRemainValid(t *testing.T) {
+	settings := Defaults()
+	if settings.Reviewers["muse"].Enabled {
+		t.Fatal("Muse was enabled without connection or selection")
+	}
+	delete(settings.Reviewers, "muse")
+	if err := settings.Validate(); err != nil {
+		t.Fatalf("historical settings invalid: %v", err)
+	}
+	if len(settings.ReviewerInstances()) != 4 {
+		t.Fatal("historical reviewer list changed")
+	}
+	settings.Instances = []Instance{{ID: "muse-one", Label: "Muse", Provider: "muse", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "muse-spark-1.3", Reasoning: "high"}}}}
+	settings.Reviewers = nil
+	if err := settings.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

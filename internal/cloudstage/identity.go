@@ -19,7 +19,7 @@ import (
 func savedAccount(provider, root string) (*authhandoff.Account, error) {
 	var name string
 	switch provider {
-	case reviewer.Codex, reviewer.Grok:
+	case reviewer.Codex, reviewer.Grok, reviewer.Muse:
 		name = "auth.json"
 	case reviewer.Antigravity:
 		name = filepath.Join("antigravity-cli", "antigravity-oauth-token")
@@ -89,6 +89,16 @@ func savedAccount(provider, root string) (*authhandoff.Account, error) {
 			}
 			account.Email, account.ID = value.Email, value.ID
 		}
+	case reviewer.Muse:
+		var providers struct {
+			Meta struct {
+				Email string `json:"user_email"`
+			} `json:"meta"`
+		}
+		if json.Unmarshal(raw["providers"], &providers) != nil {
+			return nil, errors.New("Muse credential profile is invalid")
+		}
+		account.Email = providers.Meta.Email
 	case reviewer.Antigravity:
 		var value struct {
 			IDToken string `json:"id_token"`

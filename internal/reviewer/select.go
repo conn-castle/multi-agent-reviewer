@@ -4,14 +4,21 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-// SelectIDs returns the canonical provider list, defaulting to all four.
+// SelectIDs returns canonical providers, defaulting to the enabled defaults.
 // Failures are MAR-authored; an unknown value is operator input and is never
 // repeated.
 func SelectIDs(requested []string) ([]string, error) {
 	if len(requested) == 0 {
-		return append([]string(nil), IDs...), nil
+		var enabled []string
+		for _, item := range reviewsettings.Defaults().ReviewerInstances() {
+			if item.Enabled {
+				enabled = append(enabled, item.Provider)
+			}
+		}
+		return enabled, nil
 	}
 	providers := make([]string, 0, len(requested))
 	seen := map[string]struct{}{}

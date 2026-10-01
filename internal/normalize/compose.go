@@ -118,6 +118,8 @@ func providerHeading(provider string) string {
 		return "Antigravity"
 	case reviewer.Grok:
 		return "Grok"
+	case reviewer.Muse:
+		return "Muse"
 	default:
 		return provider
 	}

@@ -34,7 +34,7 @@ const (
 var (
 	ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 	httpsURLPattern   = regexp.MustCompile(`https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
-	deviceCodePattern = regexp.MustCompile(`(?i:one-time code(?:[ \t]+is)?|enter this code|device code|confirm this code in your browser)[ \t]*(?:\([^\r\n]*\))?[: \t\r\n]*([A-Z0-9]{4,16}(?:-[A-Z0-9]{2,12}){0,5})[ \t]*\r?\n`)
+	deviceCodePattern = regexp.MustCompile(`(?i:one-time code(?:[ \t]+is)?|enter this code|device code|confirm this code in your browser|confirm this code matches)[ \t]*(?:\([^\r\n]*\))?[: \t\r\n]*([A-Z0-9]{4,16}(?:-[A-Z0-9]{2,12}){0,5})[ \t]*\r?\n`)
 )
 
 // Authenticate runs one provider login task. Every failure returns an
@@ -230,7 +230,7 @@ func defaultRunAuthProcess(ctx context.Context, provider, home, auth string, han
 	return runDeviceAuth(ctx, provider, path, args, env, home, NativeCredential(), handoff)
 }
 
-// runDeviceAuth runs a device-code login (Codex, Grok) and publishes the
+// runDeviceAuth runs a device-code login (Codex, Grok, Muse) and publishes the
 // approval checkpoint parsed from its output. A nonzero exit keeps the native
 // exit code or signal on the returned error.
 func runDeviceAuth(ctx context.Context, provider, path string, args, env []string, home string, credential *syscall.Credential, handoff *authhandoff.Handoff) error {
@@ -309,6 +309,11 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 		return "/opt/providers/codex/codex", []string{"login", "--device-auth", "-c", `cli_auth_credentials_store="file"`}, append(base, "CODEX_HOME="+auth, "CODEX_DISABLE_AUTO_UPDATE=1"), nil
 	case reviewer.Grok:
 		return "/opt/providers/grok/grok", []string{"login", "--device-auth"}, append(base, "GROK_HOME="+auth, "GROK_AUTH_PATH="+filepath.Join(durableAuthMount, "auth.json"), "GROK_DISABLE_API_KEY_AUTH=true", "GROK_DISABLE_AUTOUPDATER=true"), nil
+	case reviewer.Muse:
+		for _, assignment := range reviewer.MuseEnvironment(home, auth) {
+			base = append(base, assignment.Name+"="+assignment.Value)
+		}
+		return "/opt/providers/muse/muse", []string{"login"}, base, nil
 	case reviewer.Antigravity:
 		return "/opt/providers/antigravity/agy", nil, append(base,
 			"JETSKI_APP_DATA_DIR="+auth,

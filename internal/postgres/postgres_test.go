@@ -564,3 +564,110 @@ func TestURLFromEnvUsesOnlyMARDatabaseURL(t *testing.T) {
 }
 
 func int64Ptr(v int64) *int64 { return &v }
+
+func TestRecordPersistsMuseAttempts(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	for _, outcome := range []string{"success", "failed"} {
+		t.Run(outcome, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			rec := successfulRecord(uniqueRunID(t), "museattempt00001", "aggregatenorm000", uniqueReviewID(), now)
+			rec.Run.SelectedReviewers = []string{"muse"}
+			rec.Attempts[0].Scope, rec.Attempts[0].ReviewerID = "muse", "muse"
+			rec.Attempts[0].ManifestPath = "providers/muse/review/museattempt00001/manifest.json"
+			if outcome == "failed" {
+				rec.Run = baseRun(rec.Run.RunID, now)
+				rec.Run.SelectedReviewers = []string{"muse"}
+				rec.Attempts = []AttemptRow{failedAttempt(rec.Run.RunID, "muse", "museattempt00001", strings.Repeat("d", 64), now)}
+			}
+			for i := 0; i < 2; i++ {
+				if err := db.Record(ctx, rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var scope, reviewerID, storedOutcome string
+			if err := db.pool.QueryRow(ctx, "SELECT scope, reviewer_id, outcome FROM stage_attempts WHERE run_id=$1 AND stage='provider'", rec.Run.RunID).Scan(&scope, &reviewerID, &storedOutcome); err != nil {
+				t.Fatal(err)
+			}
+			if scope != "muse" || reviewerID != "muse" || storedOutcome != outcome {
+				t.Fatalf("stored attempt: scope=%s reviewer=%s outcome=%s", scope, reviewerID, storedOutcome)
+			}
+		})
+	}
+}
+
+func TestMuseScopeUpgradePreservesHistoryAndIsRepeatable(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	tx, err := db.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	schema := "muse_test_" + uniqueRunID(t)
+	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the pre-Muse tables with their original unnamed scope check.
+	// PostgreSQL assigns its legacy name; the migration must find that name.
+	legacy := strings.Split(schemaSQL, "-- Allow Muse attempts")[0]
+	legacy = strings.Replace(legacy, "CONSTRAINT stage_attempts_provider_scope_check CHECK", "CHECK", 1)
+	legacy = strings.Replace(legacy, "'grok', 'muse'", "'grok'", 1)
+	if _, err := tx.Exec(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	runID := uniqueRunID(t)
+	if err := insertOrVerifyRun(ctx, tx, baseRun(runID, now)); err != nil {
+		t.Fatal(err)
+	}
+	old := failedAttempt(runID, "codex", "codexattempt0001", strings.Repeat("d", 64), now)
+	if err := insertOrVerifyAttempt(ctx, tx, old); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected := func(stage, scope string) {
+		t.Helper()
+		savepoint, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt := failedAttempt(runID, scope, "rejectedattempt1", strings.Repeat("e", 64), now)
+		attempt.Stage = stage
+		if stage == "normalization" {
+			attempt.ReviewerID = ""
+		}
+		err = insertOrVerifyAttempt(ctx, savepoint, attempt)
+		if rollbackErr := savepoint.Rollback(ctx); rollbackErr != nil {
+			t.Fatal(rollbackErr)
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Fatalf("stage=%s scope=%s: wanted check violation, got %v", stage, scope, err)
+		}
+	}
+	assertRejected("provider", "muse")
+	for i := 0; i < 2; i++ {
+		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, scope := range []string{"codex", "claude", "antigravity", "grok", "muse", "aggregate"} {
+		attempt := failedAttempt(runID, scope, fmt.Sprintf("attempt%09d", i), strings.Repeat("f", 64), now)
+		if scope == "aggregate" {
+			attempt.Stage, attempt.ReviewerID = "normalization", ""
+		}
+		if err := insertOrVerifyAttempt(ctx, tx, attempt); err != nil {
+			t.Fatalf("scope=%s: %v", scope, err)
+		}
+	}
+	var count int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM stage_attempts WHERE run_id=$1 AND attempt_id=$2", runID, old.AttemptID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("historical attempt missing: count=%d err=%v", count, err)
+	}
+	if err := insertOrVerifyAttempt(ctx, tx, old); err != nil {
+		t.Fatalf("historical attempt changed: %v", err)
+	}
+	for _, pair := range [][2]string{{"provider", "unknown"}, {"provider", "aggregate"}, {"normalization", "muse"}} {
+		assertRejected(pair[0], pair[1])
+	}
+}

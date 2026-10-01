@@ -202,6 +202,8 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 		c.index.Unavailable = append(c.index.Unavailable, "only native JSONL events and final-message output exposed by the selected mode; hidden reasoning is unavailable")
 	case Grok:
 		c.index.Unavailable = append(c.index.Unavailable, "only native streaming-json events and scoped debug file exposed by the pinned CLI")
+	case Muse:
+		c.index.Unavailable = append(c.index.Unavailable, "only emitted headless JSONL events; provider-side internal traces unavailable")
 	case Antigravity:
 		c.index.Unavailable = append(c.index.Unavailable, "only emitted native events and scoped log file; provider-side internal traces unavailable")
 	}

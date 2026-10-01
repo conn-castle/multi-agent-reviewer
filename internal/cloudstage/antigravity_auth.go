@@ -218,6 +218,8 @@ func validProviderURL(provider, raw string) bool {
 		return raw == codexDeviceURL
 	case reviewer.Grok:
 		return parsed.Hostname() == "accounts.x.ai" && parsed.Path == "/oauth2/device"
+	case reviewer.Muse:
+		return parsed.Hostname() == "auth.meta.com" && parsed.Path == "/oauth/device/"
 	case reviewer.Claude:
 		return parsed.Hostname() == "claude.com" && parsed.Path == "/cai/oauth/authorize" && parsed.Query().Get("code") == "true" && parsed.Query().Get("response_type") == "code" && parsed.Query().Get("state") != "" && parsed.Query().Get("code_challenge") != ""
 	case reviewer.Antigravity:

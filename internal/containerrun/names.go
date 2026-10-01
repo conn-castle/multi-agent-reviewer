@@ -11,7 +11,8 @@ import (
 // Selection is one confirmed native model/reasoning pair.
 type Selection = reviewsettings.Selection
 
-// Defaults are the four confirmed local selections.
+// Defaults contains the default model/reasoning pairs for every known provider,
+// including opt-in Muse.
 var Defaults = func() map[string]Selection {
 	selections := map[string]Selection{}
 	for p, r := range reviewsettings.Defaults().Reviewers {
@@ -31,6 +32,8 @@ func AuthDir(provider string) string {
 		return ".agy"
 	case reviewer.Grok:
 		return ".grok-config"
+	case reviewer.Muse:
+		return ".muse-config"
 	default:
 		return ""
 	}

@@ -50,6 +50,7 @@ type page struct {
 	Providers            []connectionView
 	Installation         InstallationStatus
 	GitHubMessage        string
+	ProviderMessage      string
 	// GitHubFailed marks a GitHub readiness failure, whose installation
 	// settings link (when known) is where the owner fixes it.
 	GitHubFailed bool

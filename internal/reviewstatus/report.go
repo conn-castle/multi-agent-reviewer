@@ -1009,7 +1009,7 @@ func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWo
 	}
 	for _, event := range events {
 		byID[event.Id] = event
-		if event.Type == types.HistoryEventTypeTaskStateEntered && event.StateEnteredEventDetails != nil {
+		if (event.Type == types.HistoryEventTypeTaskStateEntered || event.Type == types.HistoryEventTypeWaitStateEntered) && event.StateEnteredEventDetails != nil {
 			if name := stageName(aws.ToString(event.StateEnteredEventDetails.Name)); name != "" {
 				states[instanceName(event, name)] = "running"
 			}
@@ -1053,10 +1053,14 @@ func stageName(name string) string {
 		}
 	}
 	// One extraction task per Map branch; its instance comes from the iteration.
-	if strings.HasSuffix(name, "Extract") {
-		return "extract"
+	// A retry wait is entered only after the recovery guard approves it.
+	// Probe tasks must not overwrite the failed extraction while deciding.
+	for _, suffix := range []string{"Extract", "ExtractRetry2", "ExtractRetry3", "ExtractRetryWait1", "ExtractRetryWait2"} {
+		if strings.HasSuffix(name, suffix) {
+			return "extract"
+		}
 	}
-	for _, provider := range []string{"Codex", "Claude", "Grok", "Antigravity"} {
+	for _, provider := range []string{"Codex", "Claude", "Grok", "Antigravity", "Muse"} {
 		for _, suffix := range []string{"Review1", "Review2", "Review3", "Review"} {
 			if strings.HasSuffix(name, provider+suffix) || strings.HasSuffix(name, provider+"LaunchFixture"+suffix) {
 				return strings.ToLower(provider)

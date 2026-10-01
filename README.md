@@ -32,7 +32,7 @@ The hosted management access page uses the **same GitHub App** for user sign-in,
 with explicit administrator grants entered by GitHub username. A normal
 `mar install` creates and configures that App through GitHub's approval screens; see
 [management sign-in and recovery](docs/installation.md#management-sign-in-and-access).
-The workspace supports [connecting all four reviewer accounts](docs/installation.md#connect-reviewer-accounts)
+The workspace supports [connecting reviewer accounts](docs/installation.md#connect-reviewer-accounts), including opt-in Muse,
 through resumable approval pages. It checks GitHub repository access, shows remaining
 setup steps, and guides you to your first automatic review.
 
@@ -138,12 +138,13 @@ The complete product direction is in the [North Star](NORTH_STAR.md).
 
 ## Native reviewers
 
-The current `Reviewer` interface fits four subscription-backed adapters:
+The current `Reviewer` interface supports five subscription-backed adapters:
 
 - Codex (OpenAI)
 - Claude (Anthropic)
 - Antigravity (Google)
 - Grok (xAI)
+- Muse (Meta, opt-in)
 
 Each adapter writes that provider's exact native review body. Reviewers receive
 the same pinned checkout and exact review range; they do not receive GitHub, AWS,
@@ -394,3 +395,23 @@ The current logical design is in [Architecture](docs/architecture.md). See
 [TOC.md](TOC.md) for the complete file map. Agent-facing project memory lives
 under [`docs/agent-layer/`](docs/agent-layer/); ephemeral implementation plans,
 milestone definitions, and review artifacts live under `.agent-layer/tmp/`.
+
+## Muse reviewer
+
+Muse is available as an opt-in reviewer. In the management UI, connect Muse
+using its browser device approval, then add a Muse reviewer in Review settings.
+Model and reasoning suggestions come from Agent Layer dispatch options; the
+initial selection is `muse-spark-1.3` with `high` reasoning. Existing reviewer
+lists stay unchanged. The connected account's email is shown when native login
+saves it; missing account metadata remains unknown.
+
+The pinned Muse CLI has no dedicated PR-review command or bundled review skill.
+MAR runs `muse exec` with its existing commit-range review instruction and keeps
+the completed native review text. Credentials use the browser account's native
+OAuth mechanism, including the key Muse mints internally; independently supplied
+API keys are rejected. Runtime auto-updates are disabled and the image installs
+the raw executable rather than Muse's updating shell launcher.
+
+For local native runs, import only the native `auth.json` into `.muse-config`,
+or use the canonical `.mar-auth/muse` store. Select Muse explicitly with
+`--providers muse`; the default local selection remains the original four.

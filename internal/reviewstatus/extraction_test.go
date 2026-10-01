@@ -245,6 +245,51 @@ func TestCheckExtractionProgressAndInvalidRecords(t *testing.T) {
 			t.Fatalf("summary = %s", c.Output.Summary)
 		}
 	})
+	t.Run("guarded retry lifecycle", func(t *testing.T) {
+		// These are the public Step Functions states emitted after a pull
+		// failure, including the waits which prove that recovery was admitted.
+		for _, state := range []string{"ExtractRetryWait1", "ExtractRetry2", "ExtractRetryWait2", "ExtractRetry3"} {
+			t.Run(state, func(t *testing.T) {
+				h := newHarness(t)
+				h.prepared()
+				h.provider(0, "success")
+				typ := types.HistoryEventTypeTaskStateEntered
+				if strings.Contains(state, "Wait") {
+					typ = types.HistoryEventTypeWaitStateEntered
+				}
+				h.execution.history = []types.HistoryEvent{iteration(1, 0), extract(2, 1), ended(3, 2, types.HistoryEventTypeTaskFailed), {
+					Id: 4, PreviousEventId: 3, Type: typ,
+					StateEnteredEventDetails: &types.StateEnteredEventDetails{Name: aws.String("ReviewMachine" + state)},
+				}}
+				c := h.report(t)
+				if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**codex extraction:** running") {
+					t.Fatalf("recovery progress = %s", c.Output.Summary)
+				}
+				if typ == types.HistoryEventTypeTaskStateEntered {
+					h.execution.history = append(h.execution.history, ended(5, 4, types.HistoryEventTypeTaskFailed))
+					if c = h.report(t); !strings.Contains(c.Output.Summary, "**codex extraction:** failed") {
+						t.Fatalf("failed retry = %s", c.Output.Summary)
+					}
+				}
+				h.extraction(0, nil)
+				if c = h.report(t); !strings.Contains(c.Output.Summary, "**codex extraction:** finished successfully") {
+					t.Fatalf("committed recovery = %s", c.Output.Summary)
+				}
+			})
+		}
+	})
+	t.Run("retry probe alone does not admit recovery", func(t *testing.T) {
+		h := newHarness(t)
+		h.prepared()
+		h.provider(0, "success")
+		h.execution.history = []types.HistoryEvent{iteration(1, 0), extract(2, 1), ended(3, 2, types.HistoryEventTypeTaskFailed), {
+			Id: 4, PreviousEventId: 3, Type: types.HistoryEventTypeTaskStateEntered,
+			StateEnteredEventDetails: &types.StateEnteredEventDetails{Name: aws.String("ReviewMachineExtractRetryProbe1")},
+		}, ended(5, 4, types.HistoryEventTypeTaskSucceeded)}
+		if c := h.report(t); !strings.Contains(c.Output.Summary, "**codex extraction:** failed") {
+			t.Fatalf("probe progress = %s", c.Output.Summary)
+		}
+	})
 	t.Run("corrupt record", func(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()

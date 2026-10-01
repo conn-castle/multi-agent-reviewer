@@ -420,6 +420,54 @@ func TestConnectionOutcomesAreClassifiedAndCorrelated(t *testing.T) {
 	logs.excludes("pasted-code-value", "stale<script>", "start response lost", "AWS unavailable")
 }
 
+func TestMuseApprovalStatusIsVisibleAndLoggedWithoutSecrets(t *testing.T) {
+	logs := captureLogs(t)
+	f, cloud := connectionFixture(t)
+	f.h.Connections.Machines = map[string]string{"muse": "arn:aws:states:us-east-1:123456789012:stateMachine:MuseConnection"}
+	cookie := f.login(t)
+	const path = "/connections/muse"
+	token := csrf(t, f.request("GET", path, nil, cookie))
+	if out := f.invoke(t, "POST", path, url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 {
+		t.Fatalf("start status=%d", out.StatusCode)
+	}
+	c := f.h.Connections.forProvider("muse")
+	r, err := c.current(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := r.Connection
+	logs.buf.Reset()
+	if out := f.invoke(t, "GET", path, nil, cookie); out.StatusCode != 200 || !strings.Contains(out.Body, "Starting Muse") {
+		t.Fatal("login startup was not shown")
+	}
+	assertFields(t, logs.find("connection_status_rendered", ""), map[string]any{"provider": "muse", "attempt_id": a.ID, "approval_available": false, "polling": true})
+	handoff, err := c.handoff(*a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := authhandoff.Checkpoint{Type: "device_code", URL: "https://auth.meta.com/oauth/device/?code=TEST12345", Code: "TEST12345", ResponseShape: "browser-device-approval"}
+	if err := handoff.Publish(context.Background(), checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	logs.buf.Reset()
+	for range 2 {
+		out := f.invoke(t, "GET", path, nil, cookie)
+		if out.StatusCode != 200 || !strings.Contains(out.Body, "Open Muse approval page") || !strings.Contains(out.Body, checkpoint.URL) || !strings.Contains(out.Body, checkpoint.Code) {
+			t.Fatal("published Muse approval was not shown on refresh")
+		}
+		entry := logs.find("connection_status_rendered", "")
+		assertFields(t, entry, correlated())
+		assertFields(t, entry, map[string]any{"level": "INFO", "provider": "muse", "attempt_id": a.ID, "state": "Approve in your browser", "approval_available": true, "connected": false, "polling": true})
+		logs.excludes(checkpoint.URL, checkpoint.Code, a.HandoffID)
+		logs.buf.Reset()
+	}
+	cloud.states[a.arn()] = sfntypes.ExecutionStatusFailed
+	if out := f.invoke(t, "GET", path, nil, cookie); out.StatusCode != 200 || !strings.Contains(out.Body, "Connection task failed") || strings.Contains(out.Body, checkpoint.Code) {
+		t.Fatal("terminal failure retained a stale approval")
+	}
+	assertFields(t, logs.find("connection_status_rendered", ""), map[string]any{"approval_available": false, "polling": false, "state": "Connection task failed"})
+}
+
 func TestSubmittedAuthorizationResponseIsLoggedWithoutTheCode(t *testing.T) {
 	logs := captureLogs(t)
 	f, cloud := connectionFixture(t)

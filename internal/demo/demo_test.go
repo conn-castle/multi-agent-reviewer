@@ -103,7 +103,7 @@ func TestFixtureIdentityAndIsolation(t *testing.T) {
 
 func TestSelectedProviders(t *testing.T) {
 	all, err := selectedProviders(nil, "")
-	if err != nil || strings.Join(all, ",") != strings.Join(reviewer.IDs, ",") {
+	if err != nil || strings.Join(all, ",") != "codex,claude,antigravity,grok" {
 		t.Fatalf("default providers=%v err=%v", all, err)
 	}
 	selected, err := selectedProviders([]string{"codex", " antigravity ", "grok"}, "")

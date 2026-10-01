@@ -56,6 +56,7 @@ export const IMAGE_TARGETS = [
   "claude",
   "antigravity",
   "grok",
+  "muse",
   "webhook",
   "review-status",
   "management",
@@ -269,6 +270,7 @@ export class ReviewerStack extends cdk.Stack {
       codex: accessPoint(authFs, "Codex", "/codex"),
       antigravity: accessPoint(authFs, "Antigravity", "/antigravity"),
       grok: accessPoint(authFs, "Grok", "/grok"),
+      muse: accessPoint(authFs, "Muse", "/muse"),
     };
 
     const aurora = new rds.DatabaseCluster(this, "History", {
@@ -353,6 +355,7 @@ export class ReviewerStack extends cdk.Stack {
       claude: image("claude"),
       antigravity: image("antigravity"),
       grok: image("grok"),
+      muse: image("muse"),
     };
 
     const prepareTask = trustedStage(this, "PrepareTask", {
@@ -388,6 +391,7 @@ export class ReviewerStack extends cdk.Stack {
       "claude",
       "antigravity",
       "grok",
+      "muse",
     ] as const) {
       reviewTasks[provider] = providerStage(
         this,
@@ -408,7 +412,9 @@ export class ReviewerStack extends cdk.Stack {
           accessPoint:
             provider === "claude"
               ? undefined
-              : accessPoints[provider as "codex" | "antigravity" | "grok"],
+              : accessPoints[
+                  provider as "codex" | "antigravity" | "grok" | "muse"
+                ],
           claudeToken: provider === "claude" ? claudeToken : undefined,
         },
       );
@@ -472,7 +478,7 @@ export class ReviewerStack extends cdk.Stack {
       s3WritePrefix: "runs/*/providers/*/review/",
     });
     const fixtureReviewTasks = Object.fromEntries(
-      ["codex", "claude", "antigravity", "grok"].map((provider) => [
+      ["codex", "claude", "antigravity", "grok", "muse"].map((provider) => [
         provider,
         fixtureReviewTask,
       ]),
@@ -587,6 +593,7 @@ export class ReviewerStack extends cdk.Stack {
       "claude",
       "antigravity",
       "grok",
+      "muse",
     ] as const) {
       authTasks[provider] = providerStage(
         this,
@@ -1020,7 +1027,7 @@ export class ReviewerStack extends cdk.Stack {
     // A durable execution owns native login after the browser request ends.
     // Each workflow can run only its provider's authentication task.
     const connectionMachines: Record<string, sfn.StateMachine> = {};
-    for (const provider of ["codex", "claude", "antigravity", "grok"]) {
+    for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
       const connectionRole = new iam.Role(
         this,
         `${capitalize(provider)}ConnectionRole`,
@@ -1413,7 +1420,7 @@ export class ReviewerStack extends cdk.Stack {
     management.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["ssm:GetParameter", "ssm:DeleteParameter"],
-        resources: ["codex", "claude", "antigravity", "grok"].flatMap(
+        resources: ["codex", "claude", "antigravity", "grok", "muse"].flatMap(
           (provider) =>
             ["checkpoint", "response", "result"].map((name) =>
               this.formatArn({
@@ -2396,7 +2403,7 @@ function branch(
   const reviewChoice = new sfn.Choice(scope, `${id}ReviewChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
-  for (const provider of ["codex", "claude", "antigravity", "grok"]) {
+  for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
     const normal = providerLaunchFlow(
       scope,
       `${id}${capitalize(provider)}`,

@@ -90,7 +90,7 @@ func main() {
 func hasAPIKey() bool {
 	for _, name := range []string{
 		"OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY",
-		"GOOGLE_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
+		"GOOGLE_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "META_API_KEY",
 	} {
 		if os.Getenv(name) != "" {
 			return true
@@ -103,6 +103,8 @@ func writeChatter() {
 	args := os.Args[1:]
 	text := "Earlier assistant chatter synthetic-private-token"
 	switch {
+	case flagValue(args, "--provider") == "meta":
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"schema_version": 1, "payload_type": "run.output.delta", "payload": map[string]string{"text": text}})
 	case contains(args, "exec"):
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"type": "item.completed", "item": map[string]string{"type": "agent_message", "text": text}})
 	case contains(args, "--single"):
@@ -132,6 +134,9 @@ func writeSuccess() {
 func writeBody(body string) {
 	args := os.Args[1:]
 	switch {
+	case contains(args, "--provider") && flagValue(args, "--provider") == "meta":
+		fmt.Println(`{"schema_version":1,"payload_type":"run.lifecycle.started","payload":{"run_stream":{"id":"fixture-main"}}}`)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"schema_version": 1, "payload_type": "run.terminal.completed", "payload": map[string]any{"run_stream": map[string]string{"id": "fixture-main"}, "terminal": "completed", "text": body}})
 	case contains(args, "review") && contains(args, "exec"):
 		path := flagValue(args, "--output-last-message")
 		if path == "" {
@@ -164,6 +169,10 @@ func writeBody(body string) {
 }
 
 func writeCredential() {
+	if flagValue(os.Args[1:], "--provider") == "meta" {
+		writeBody("token sk-ant-api03-" + strings.Repeat("A", 24))
+		return
+	}
 	secret := "sk-ant-api03-" + strings.Repeat("A", 24)
 	args := os.Args[1:]
 	switch {

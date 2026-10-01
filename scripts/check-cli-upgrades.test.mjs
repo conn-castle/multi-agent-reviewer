@@ -7,6 +7,7 @@ const dockerfile = readFileSync(new URL('../docker/Dockerfile',import.meta.url),
 const pins = pinnedVersions(dockerfile);
 function response(name, v) {
   if (name === 'codex') return JSON.stringify({version:v});
+  if (name === 'muse') return JSON.stringify({channel:'muse-stable',state:'public',version:v,manifest_url:`https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${v}&file=manifest.json`});
   if (name === 'gh' || name === 'al') return JSON.stringify({tag_name:`v${v}`,draft:false,prerelease:false});
   if (name === 'antigravity') return JSON.stringify({version:v.split('-')[0],url:`https://storage.googleapis.com/antigravity-public/antigravity-cli/${v}/linux-x64/cli_linux_x64.tar.gz`});
   return v+'\n';
@@ -27,11 +28,11 @@ test('lookup failures and malformed metadata fail closed while checking siblings
     if (url === sources.grok) throw Object.assign(Error('HTTP 503 from x.ai'),{reason:'lookup_http',http_status:503,host:'x.ai'});
     return '<html>not release metadata</html>';
   });
-  assert.equal(results.length,6);
+  assert.equal(results.length,7);
   const byName = Object.fromEntries(results.map(r=>[r.cli,r]));
   assert.equal(byName.grok.reason,'lookup_http');
   assert.equal(byName.grok.http_status,503);
-  for (const name of ['codex','antigravity','al','gh']) assert.deepEqual([byName[name].reason,byName[name].detail],['invalid_metadata',`Invalid ${name} release metadata`]);
+  for (const name of ['codex','antigravity','al','gh','muse']) assert.deepEqual([byName[name].reason,byName[name].detail],['invalid_metadata',`Invalid ${name} release metadata`]);
   assert.equal(byName.claude.reason,'invalid_metadata');
   assert.ok(!JSON.stringify(results).includes('<html>'), 'upstream body must not reach results');
 });
@@ -105,7 +106,7 @@ test('main logs one correlated JSON line per CLI and passes without a bypass loo
   const {code, requests, records} = await runMain({pulls: () => assert.fail('bypass must not be looked up when every CLI is current')});
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments), requests.map(() => [30_000]), 'each request has a 30 s budget');
   assert.equal(code,0);
-  assert.equal(records.filter(r=>r.msg==='cli_freshness').length,6);
+  assert.equal(records.filter(r=>r.msg==='cli_freshness').length,7);
   assert.deepEqual(record(records,'cli_freshness','codex'),{level:'INFO',msg:'cli_freshness',run_id:'901',run_attempt:'2',event:'pull_request',ref:'refs/pull/12/merge',sha:'mergesha',pr:12,head_sha:'head',cli:'codex',pinned:pins.codex,latest:pins.codex,reason:'current'});
   assert.equal(record(records,'cli_freshness_passed').level,'INFO');
   for (const {url, init} of requests) {

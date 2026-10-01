@@ -88,7 +88,7 @@ test("auth timing preserves only scoped lifecycle metadata, never auth payloads"
       ]);
       expect(props.EventPattern.detail.clusterArn).toHaveLength(1);
       const definitions = props.EventPattern.detail.taskDefinitionArn;
-      expect(definitions).toHaveLength(4);
+      expect(definitions).toHaveLength(5);
       for (const ref of definitions) {
         const task = resources[ref.Ref];
         expect(task.Type).toBe("AWS::ECS::TaskDefinition");
@@ -118,7 +118,7 @@ test("auth timing preserves only scoped lifecycle metadata, never auth payloads"
       );
     } else {
       expect(props.EventPattern.source).toEqual(["aws.states"]);
-      expect(props.EventPattern.detail.stateMachineArn).toHaveLength(4);
+      expect(props.EventPattern.detail.stateMachineArn).toHaveLength(5);
       expect(paths.sort()).toEqual(
         [
           "$.time",
@@ -193,6 +193,7 @@ test("release parameters match the installer's required parameter set", () => {
     "ClaudeDigest",
     "AntigravityDigest",
     "GrokDigest",
+    "MuseDigest",
     "WebhookDigest",
     "ReviewStatusDigest",
     "ManagementDigest",
@@ -759,19 +760,19 @@ test("management is limited to sign-in, repository checks and provider connectio
     .filter((s) => actionsOf(s).includes("states:StartExecution"))
     .flatMap((s) => [s.Resource].flat());
   expect(start.map((resource) => JSON.stringify(resource)).sort()).toEqual(
-    ["Antigravity", "Claude", "Codex", "Grok"].map((provider) =>
+    ["Antigravity", "Claude", "Codex", "Grok", "Muse"].map((provider) =>
       expect.stringContaining(`"${provider}Connection`),
     ),
   );
   expect(text).toContain("auth-handoff/ui-codex/*/checkpoint");
   expect(text).not.toContain("iam:PassRole");
-  for (const provider of ["codex", "claude", "antigravity", "grok"]) {
+  for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
     expect(text).toContain(`auth-handoff/ui-${provider}/*/result`);
     expect(JSON.stringify(onboardingPuts)).not.toContain(
       `auth-handoff/ui-${provider}/*/result`,
     );
   }
-  for (const provider of ["codex", "claude", "antigravity", "grok"])
+  for (const provider of ["codex", "claude", "antigravity", "grok", "muse"])
     expect(text).toContain(`auth-handoff/ui-${provider}/*/checkpoint`);
   for (const provider of ["claude", "antigravity"])
     expect(JSON.stringify(onboardingPuts)).toContain(
@@ -806,7 +807,7 @@ test("management is limited to sign-in, repository checks and provider connectio
   );
 });
 
-test.each(["Codex", "Claude", "Antigravity", "Grok"])(
+test.each(["Codex", "Claude", "Antigravity", "Grok", "Muse"])(
   "%s connection runs only native auth with bounded duration and no model retries",
   (provider) => {
     const template = synth();
@@ -2184,7 +2185,7 @@ test("relaunch loop is bounded by the launch-attempt contract and names each unr
       (state) => state.Type === "Map",
     );
     const names = Object.keys(map.ItemProcessor.States);
-    for (const provider of ["Codex", "Claude", "Antigravity", "Grok"]) {
+    for (const provider of ["Codex", "Claude", "Antigravity", "Grok", "Muse"]) {
       for (const kind of ["Review", "Reconcile"]) {
         const pattern = new RegExp(`Machine${provider}${kind}\\d+$`);
         expect({
@@ -2365,7 +2366,7 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
   const fixture = boundMachines(synth()).fixture;
   const top = fixture.States as Record<string, any>;
   const map = Object.values(top).find((state) => state.Type === "Map");
-  const providers = ["codex", "claude", "antigravity", "grok"].map(
+  const providers = ["codex", "claude", "antigravity", "grok", "muse"].map(
     (provider, i) => ({
       provider,
       reviewer_id: provider,
@@ -3187,7 +3188,7 @@ test("every reconciler is bound to its paired ECS task and actual container imag
       }
     });
   }
-  expect(pairs).toBe(36);
+  expect(pairs).toBe(45);
 });
 
 test("history, database credentials, and provider auth survive stack removal or replacement", () => {
@@ -3528,7 +3529,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         ].sort(),
       );
     }
-    for (const provider of ["codex", "claude", "antigravity", "grok"]) {
+    for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
       if (
         id.startsWith(
           `${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`,
@@ -3946,7 +3947,7 @@ test("management outputs and the S3 gateway endpoint match their consumers", () 
 
 test("EFS has isolated provider access points and refuses anonymous NFS clients", () => {
   const template = synth();
-  template.resourceCountIs("AWS::EFS::AccessPoint", 3);
+  template.resourceCountIs("AWS::EFS::AccessPoint", 4);
   template.hasResourceProperties("AWS::EFS::FileSystem", { Encrypted: true });
   // Without a file-system policy EFS admits any NFS client that reaches a
   // mount target. The policy grants the wildcard principal no ClientMount, so
@@ -4032,9 +4033,11 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
     CodexReviewTask: "AuthFsCodex",
     AntigravityReviewTask: "AuthFsAntigravity",
     GrokReviewTask: "AuthFsGrok",
+    MuseReviewTask: "AuthFsMuse",
     CodexAuthTask: "AuthFsCodex",
     AntigravityAuthTask: "AuthFsAntigravity",
     GrokAuthTask: "AuthFsGrok",
+    MuseAuthTask: "AuthFsMuse",
     ExtractTask: "AuthFsCodex",
     NormalizeTask: "AuthFsCodex",
   });
@@ -4068,7 +4071,7 @@ test("provider auth mounts one provider-specific shared EFS directory", () => {
 
 test("Step Functions Standard Map has bounded concurrency 40 and no copied provider branches", () => {
   const template = synth();
-  template.resourceCountIs("AWS::StepFunctions::StateMachine", 6);
+  template.resourceCountIs("AWS::StepFunctions::StateMachine", 7);
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
   for (const resource of Object.values(machines)) {
     expect(resource.Properties.StateMachineType).toBe("STANDARD");
@@ -4109,6 +4112,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     "extract",
     "finalize",
     "grok",
+    "muse",
     "normalize",
     "prepare",
   ]);
@@ -4318,6 +4322,7 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
     "claude",
     "codex",
     "grok",
+    "muse",
   ]);
   for (const [provider, task] of Object.entries(decoded.auth) as Array<
     [string, Record<string, any>]
@@ -4395,6 +4400,7 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "claude",
     "codex",
     "grok",
+    "muse",
   ]);
   for (const task of Object.values(auth)) {
     expect(Object.keys(task).sort()).toEqual([
@@ -4783,6 +4789,7 @@ test("release interruption can inventory every workflow and the dedicated cluste
       "ClaudeConnection",
       "AntigravityConnection",
       "GrokConnection",
+      "MuseConnection",
     ]
       .sort()
       .map((name) => expect.stringMatching(new RegExp(`^${name}[A-F0-9]{8}$`))),
@@ -4827,7 +4834,7 @@ test("recovery skips admission and retained native work but schedules every extr
       expect(JSON.stringify(next.Arguments)).toContain("ExtractTask");
     } else {
       expect(next.Type).toBe("Choice");
-      expect(next.Choices).toHaveLength(4);
+      expect(next.Choices).toHaveLength(5);
     }
   }
   const normalize = Object.values(top).find(

@@ -434,3 +434,15 @@ If the old failure still blocks, stop for a user decision rather than changing
 it to neutral. Offline replay does not satisfy these live gates, and the
 canary's injected failures qualify recovery, not provider behavior. Required CI
 never calls a live account.
+
+### Muse native contract
+
+Build `docker build --target muse -t mar-muse-qualification:local -f docker/Dockerfile .`.
+Set `MAR_MUSE_BINARY` to the pinned raw Muse executable when running
+`node scripts/qualify.mjs local`, or run
+`MAR_MUSE_BINARY=/absolute/path/to/muse go test ./internal/reviewer -run '^TestMuseNative' -count=1 -v`.
+CI extracts the executable from the built image and runs the native tests.
+The tests exercise browser device login, key minting, credential publication,
+shared file writes, and a complete headless review using only loopback endpoints
+and synthetic credentials. They qualify transport and storage, not live
+subscription entitlement or provider judgment.

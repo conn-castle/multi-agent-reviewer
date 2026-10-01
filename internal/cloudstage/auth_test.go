@@ -233,6 +233,23 @@ func TestAuthObserverParsesPinnedGrokDeviceInstructions(t *testing.T) {
 	}
 }
 
+func TestAuthObserverParsesPinnedMuseDeviceInstructions(t *testing.T) {
+	client := &authSSM{values: map[string]string{}}
+	handoff, err := authhandoff.New(client, authhandoff.Binding{Provider: reviewer.Muse, AttemptID: "museattempt00001", HandoffID: "0123456789abcdef0123456789abcdef", CheckpointParameter: "/test/checkpoint"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := &authObserver{ctx: context.Background(), provider: reviewer.Muse, handoff: handoff}
+	_, err = observer.Write([]byte("To sign in, open this URL in your browser:\n\n  https://auth.meta.com/oauth/device/?code=ABCD-EFGH\n\n  (Could not open browser automatically — open the URL above manually.)\n\nconfirm this code matches:\n\n  ABCD-EFGH\n\nWaiting for authorization...\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, found, err := handoff.TakeCheckpoint(context.Background())
+	if err != nil || !found || checkpoint.Code != "ABCD-EFGH" || checkpoint.URL != "https://auth.meta.com/oauth/device/?code=ABCD-EFGH" {
+		t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
+	}
+}
+
 func TestAuthCommandUsesFreshHomeNotDurableMount(t *testing.T) {
 	home := filepath.Join(WorkRoot, "home")
 	auth := filepath.Join(RuntimeRoot, "auth")
@@ -555,7 +572,7 @@ func TestAuthenticateRejectsInvalidRequestWithStructuredEvent(t *testing.T) {
 	// An unknown provider is reported specifically, without repeating the raw input.
 	records = captureAuthLogs(t)
 	out, _ = Authenticate(context.Background(), []byte(`{"provider":"raw-provider-text","attempt_id":"grokattempt00001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/grokattempt00001/checkpoint"}`), Host{})
-	if out.Classification != "invalid_request" || out.Message != "provider selection names an unknown provider; use codex, claude, antigravity, grok" || strings.Contains(out.Message, "raw-provider-text") {
+	if out.Classification != "invalid_request" || out.Message != "provider selection names an unknown provider; use codex, claude, antigravity, grok, muse" || strings.Contains(out.Message, "raw-provider-text") {
 		t.Fatalf("outcome=%+v", out)
 	}
 	if strings.Contains(fmt.Sprint(records()), "raw-provider-text") {

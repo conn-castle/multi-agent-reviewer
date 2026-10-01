@@ -42,7 +42,7 @@ func TestRunPreflightFailuresNameTheirCauseBeforeAnyRunState(t *testing.T) {
 	}{
 		"invalid provider selection": {
 			opts:   func(o Options) Options { o.Providers = []string{"not-a-provider"}; return o },
-			detail: "provider selection names an unknown provider; use codex, claude, antigravity, grok",
+			detail: "provider selection names an unknown provider; use codex, claude, antigravity, grok, muse",
 			reason: "options_invalid",
 		},
 		"github auth unavailable": {

@@ -11,7 +11,7 @@ import { checkPackages, main as privacyMain } from "./package-release-privacy.mj
 
 const script = fileURLToPath(new URL("./package-release.mjs", import.meta.url));
 const digest = "a".repeat(64);
-const valid = Object.fromEntries(["trusted", "codex", "claude", "antigravity", "grok", "webhook", "review-status", "management"]
+const valid = Object.fromEntries(["trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"]
   .map(target => [target, `ghcr.io/owner/mar/${target}@sha256:${digest}`]));
 const ciEnv = { GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "2", GITHUB_REF: "refs/tags/v1.2.3", GITHUB_SHA: "c".repeat(40) };
 
@@ -63,7 +63,7 @@ test("names missing, extra and invalid image targets", t => {
     const result = packageRelease(t, { images });
     assert.equal(result.status, 1, detail);
     assert.deepEqual(failureRecord(result), { ...failureRecord(result), reason: "invalid_images",
-      detail: `images.json invalid: ${detail}; each of the 8 targets needs a digest-pinned GHCR reference` });
+      detail: `images.json invalid: ${detail}; each of the 9 targets needs a digest-pinned GHCR reference` });
     assert.equal(fs.existsSync(result.outDir), false);
   }
 });
@@ -96,7 +96,7 @@ test("refuses to reuse an existing output directory", t => {
 // Parameter names as synthesized in MultiAgentReviewer.template.json and
 // submitted by internal/install.
 const synthesizedParameters = ["ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest",
-  "AntigravityDigest", "GrokDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"];
+  "AntigravityDigest", "GrokDigest", "MuseDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"];
 const template = names => ({ Parameters: Object.fromEntries(names.map(name => [name, { Type: "String" }])) });
 
 test("application template digest parameters must match the release targets", () => {
@@ -156,7 +156,7 @@ test("package privacy passes every private package and absent packages before th
   assert.equal(before.status, 0);
   assert.equal(before.calls.length, targets.length);
   assert.deepEqual(before.calls[0], ["api", "/orgs/conn-castle/packages/container/mar%2Ftrusted"]);
-  assert.deepEqual(before.records, [{ ...before.records[0], level: "INFO", stage: "before_push", reason: "private", checked: 8 }]);
+  assert.deepEqual(before.records, [{ ...before.records[0], level: "INFO", stage: "before_push", reason: "private", checked: 9 }]);
   const after = privacy({ args: ["after_push", "--target", "review-status"] });
   assert.equal(after.status, 0);
   assert.deepEqual(after.calls, [["api", "/orgs/conn-castle/packages/container/mar%2Freview-status"]]);

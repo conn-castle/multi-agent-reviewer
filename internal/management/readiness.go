@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type Repository struct {
@@ -63,7 +65,6 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	for range connectionProviders {
 		r := <-results
 		p.Providers[r.index] = r.view
-		p.Ready = p.Ready && r.view.Connected
 	}
 	if h.Readiness == nil {
 		p.GitHubMessage = "GitHub access has not been checked."
@@ -89,6 +90,22 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		p.Ready = false
 		return
 	}
+	required, settingsMessage, settingsErr := h.readinessProviders(ctx, p.Installation)
+	if settingsErr != nil {
+		readinessFailed(ctx, 200, "settings_load", settingsErr)
+		p.ProviderMessage = "Review settings could not be checked. Retry shortly; if it persists, ask your AWS operator to inspect the management logs."
+		p.Ready = false
+	} else {
+		if settingsMessage != "" {
+			p.ProviderMessage = settingsMessage
+			p.Ready = false
+		}
+		for _, provider := range p.Providers {
+			if required[provider.Provider] && !provider.Connected {
+				p.Ready = false
+			}
+		}
+	}
 	if p.Installation.Truncated {
 		listNotReady(ctx, "list_truncated", p.Installation)
 		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized; this page lists only the first %d", p.Installation.Total, len(p.Installation.Repositories))
@@ -97,9 +114,74 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	if p.Installation.Incomplete {
 		listNotReady(ctx, "list_incomplete", p.Installation)
 		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories loaded; reload to finish the list", len(p.Installation.Repositories))
+		p.Ready = false
 		return
 	}
 	p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized", p.Installation.Total)
+}
+
+// The workspace covers installation defaults and the effective reviewer lists
+// of the authorized repositories. Disabled instances do not require a sign-in,
+// but Codex is always needed to extract and combine findings.
+func (h Handler) readinessProviders(ctx context.Context, installation InstallationStatus) (map[string]bool, string, error) {
+	if h.Settings == nil {
+		return nil, "", fail("settings_unconfigured", "review settings are not configured", nil)
+	}
+	doc, err := h.Settings.Load(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := doc.Defaults.Validate(); err != nil {
+		return nil, "", err
+	}
+	required := map[string]bool{reviewer.Codex: true}
+	defaultProviders := doc.Defaults.Enabled()
+	for _, provider := range defaultProviders {
+		required[provider] = true
+	}
+	// Even a truncated list has a repository using defaults when there are
+	// fewer stored overrides than authorized repositories.
+	hasReviewer := len(defaultProviders) > 0 && installation.Total > len(doc.Repositories)
+	listedOverrides := 0
+	var invalidRepositories []string
+	for _, repository := range installation.Repositories {
+		id := strconv.FormatInt(repository.ID, 10)
+		override, overridden := doc.Repositories[id]
+		if !overridden {
+			hasReviewer = hasReviewer || len(defaultProviders) > 0
+			continue
+		}
+		listedOverrides++
+		// Load validates the stored document once. Resolve only this scope so
+		// each override does not revalidate and marshal every other override.
+		scope := reviewsettings.Document{Revision: doc.Revision, Defaults: doc.Defaults,
+			Repositories: map[string]reviewsettings.Override{id: override}}
+		snapshot, err := scope.Resolve(repository.ID)
+		if err != nil {
+			readinessFailed(ctx, 200, "settings_resolve", err, "repository_id", repository.ID, "repository", repository.Name)
+			invalidRepositories = append(invalidRepositories, fmt.Sprintf("%s (ID %d)", repository.Name, repository.ID))
+			continue
+		}
+		enabled := snapshot.Settings.Enabled()
+		hasReviewer = hasReviewer || len(enabled) > 0
+		for _, provider := range enabled {
+			required[provider] = true
+		}
+	}
+	if installation.Truncated && listedOverrides < len(doc.Repositories) {
+		// An unlisted repository may use any provider. All connections cover
+		// that uncertainty without making a permanently truncated list a gate.
+		for _, provider := range reviewer.IDs {
+			required[provider] = true
+		}
+	}
+	if len(invalidRepositories) > 0 {
+		return required, "Review settings need attention for " + strings.Join(invalidRepositories, ", ") + ". Ask your AWS operator to repair these repositories' saved reviewer overrides.", nil
+	}
+	if !hasReviewer {
+		return required, "Enable at least one reviewer in review settings for an authorized repository.", nil
+	}
+	return required, "", nil
 }
 
 // readinessMessage is the page text for a GitHub readiness failure: what is

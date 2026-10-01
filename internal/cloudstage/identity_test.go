@@ -17,6 +17,7 @@ func TestSavedAccountUsesNativeSignInIdentity(t *testing.T) {
 	tests := []struct {
 		provider, path, body, email, id, plan string
 	}{
+		{reviewer.Muse, "auth.json", `{"providers":{"meta":{"mechanism":"oauth","user_email":"muse@example.test","access_token":"private"}}}`, "muse@example.test", "", ""},
 		{reviewer.Codex, "auth.json", `{"tokens":{"id_token":"` + testJWT(`{"email":"codex@example.test","email_verified":true,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro","chatgpt_account_id":"claim-account"}}`) + `","account_id":"selected-account","access_token":"private"}}`, "codex@example.test", "selected-account", "pro"},
 		{reviewer.Grok, "auth.json", `{"https://auth.x.ai::user":{"email":"grok@example.test","user_id":"grok-user","refresh_token":"private"}}`, "grok@example.test", "grok-user", ""},
 		{reviewer.Antigravity, filepath.Join("antigravity-cli", "antigravity-oauth-token"), `{"id_token":"` + testJWT(`{"email":"google@example.test","email_verified":true,"sub":"google-user"}`) + `","token":{"access_token":"private"}}`, "google@example.test", "google-user", ""},
