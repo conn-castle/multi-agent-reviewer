@@ -197,8 +197,10 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 		ready                 bool
 		failure               string
 		message               string
+		rosterMessage         string
 		incomplete, truncated bool
 		repositories          []Repository
+		total                 int
 		rosterRepositoryID    int64
 	}{
 		{name: "default disabled Muse", connected: []string{"codex", "claude", "antigravity", "grok"}, ready: true},
@@ -224,15 +226,23 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 			// this inaccessible override makes the stored count equal Total.
 			d.Repositories[fmt.Sprint(MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: instances(1, 0)}
 		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, message: "Too many reviewers are enabled for installation defaults"},
-		{name: "truncated stale override cannot hide enabled inherited defaults", configure: func(d *reviewsettings.Document) {
+		{name: "truncated stale override does not prove enabled default inheritance", configure: func(d *reviewsettings.Document) {
 			d.Defaults.Instances, d.Defaults.Reviewers = instances(1, 0), nil
 			for _, repository := range truncatedRepositories {
 				d.Repositories[fmt.Sprint(repository.ID)] = reviewsettings.Override{Name: repository.Name, Instances: []reviewsettings.Instance{}}
 			}
-			// Disabled overrides cover the listed repositories and one stale ID,
-			// while the hidden authorized repository inherits enabled defaults.
+			// The unlisted override could cover the hidden authorized repository;
+			// the list cannot prove whether that repository inherits defaults.
 			d.Repositories[fmt.Sprint(MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
-		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, ready: true},
+		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, message: "Enable at least one reviewer"},
+		{name: "truncated hidden count exceeding unlisted overrides proves default inheritance", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(1, 0), nil
+			for _, repository := range truncatedRepositories {
+				d.Repositories[fmt.Sprint(repository.ID)] = reviewsettings.Override{Name: repository.Name, Instances: []reviewsettings.Instance{}}
+			}
+			// One unlisted override cannot cover both hidden authorized repositories.
+			d.Repositories[fmt.Sprint(MaxListedRepositories+3)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
+		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, total: MaxListedRepositories + 2, ready: true},
 		{name: "oversized unlisted override names feasible recovery", configure: func(d *reviewsettings.Document) {
 			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2)", rosterRepositoryID: 2},
@@ -307,6 +317,20 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 			d.Defaults.Instances = []reviewsettings.Instance{{ID: "grok-one", Label: "Grok", Provider: "grok", Reviewer: d.Defaults.Reviewers["grok"]}}
 			d.Defaults.Reviewers = nil
 		}, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair"},
+		{name: "resolve failure does not hide oversized defaults", configure: func(d *reviewsettings.Document) {
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": d.Defaults.Reviewers["claude"]}}
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(11, 0), nil
+		}, connected: []string{"codex"}, repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for installation defaults. Open review settings and disable or remove reviewers"},
+		{name: "resolve failure does not hide oversized listed override", configure: func(d *reviewsettings.Document) {
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": d.Defaults.Reviewers["claude"]}}
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(1, 0), nil
+			d.Repositories["2"] = reviewsettings.Override{Name: "acme/second", Instances: instances(11, 0)}
+		}, connected: []string{"codex"}, repositories: []Repository{{ID: 1, Name: "acme/widget"}, {ID: 2, Name: "acme/second"}}, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for acme/second (ID 2). Open review settings and disable or remove reviewers", rosterRepositoryID: 2},
+		{name: "resolve failure does not hide oversized unlisted override", configure: func(d *reviewsettings.Document) {
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": d.Defaults.Reviewers["claude"]}}
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(1, 0), nil
+			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
+		}, connected: []string{"codex"}, incomplete: true, truncated: true, message: "Review settings need attention for acme/widget (ID 1). Ask your AWS operator to repair", rosterMessage: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2). Limit the GitHub App to fewer repositories", rosterRepositoryID: 2},
 		{name: "unauthorized stale override does not block readiness", configure: func(d *reviewsettings.Document) {
 			d.Repositories["2"] = reviewsettings.Override{Name: "acme/old", Reviewers: map[string]reviewsettings.Reviewer{"claude": d.Defaults.Reviewers["claude"]}}
 			d.Defaults.Instances = []reviewsettings.Instance{{ID: "grok-one", Label: "Grok", Provider: "grok", Reviewer: d.Defaults.Reviewers["grok"]}}
@@ -366,6 +390,9 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 				if tc.truncated {
 					total = MaxListedRepositories + 1
 				}
+				if tc.total != 0 {
+					total = tc.total
+				}
 				return InstallationStatus{Total: total, Repositories: repositories, Incomplete: tc.incomplete, Truncated: tc.truncated}, nil
 			}
 			cookie := f.login(t)
@@ -383,6 +410,14 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 			}
 			if tc.message != "" && (!strings.Contains(body, tc.message) || strings.Contains(body, "Review settings could not be checked")) {
 				t.Fatalf("missing actionable settings guidance %q: %s", tc.message, body)
+			}
+			if tc.rosterMessage != "" {
+				if !strings.Contains(body, tc.rosterMessage) {
+					t.Fatalf("resolve failure hid roster guidance %q", tc.rosterMessage)
+				}
+				assertFields(t, logs.find("management_operation_failed", "settings_roster"), map[string]any{
+					"level": "ERROR", "repository_id": int(tc.rosterRepositoryID), "response_status": 200,
+				})
 			}
 			if strings.HasPrefix(tc.message, "Review settings need attention") {
 				assertFields(t, logs.find("management_operation_failed", "settings_resolve"), map[string]any{
@@ -402,6 +437,46 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 				}
 				if tc.rosterRepositoryID == 0 && strings.Contains(body, "Too many reviewers are enabled for acme/") {
 					t.Fatal("inheriting repositories obscured oversized defaults")
+				}
+			}
+		})
+	}
+}
+
+func TestWorkspaceReadinessWarningsHaveStableOrder(t *testing.T) {
+	for _, kind := range []string{"resolve", "unlisted roster", "defaults and unlisted rosters"} {
+		t.Run(kind, func(t *testing.T) {
+			f, _ := connectionFixture(t)
+			doc := reviewsettings.Empty()
+			claude := doc.Defaults.Reviewers["claude"]
+			var oversized []reviewsettings.Instance
+			for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
+				oversized = append(oversized, reviewsettings.Instance{ID: fmt.Sprintf("codex-%d", i), Label: fmt.Sprintf("Codex %d", i), Provider: "codex", Reviewer: doc.Defaults.Reviewers["codex"]})
+			}
+			doc.Defaults.Instances, doc.Defaults.Reviewers = oversized[:1], nil
+			if kind == "defaults and unlisted rosters" {
+				doc.Defaults.Instances = oversized
+			}
+			for _, id := range []string{"2", "3", "10"} {
+				override := reviewsettings.Override{Name: "acme/repo-" + id, Instances: oversized}
+				if kind == "resolve" {
+					override.Instances = nil
+					override.Reviewers = map[string]reviewsettings.Reviewer{"claude": claude}
+				}
+				doc.Repositories[id] = override
+			}
+			f.h.Settings = &settingsMemory{doc: doc}
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+				return InstallationStatus{Total: MaxListedRepositories + 1, Repositories: []Repository{{ID: 1, Name: "acme/widget"}}, Incomplete: true, Truncated: true}, nil
+			}
+			cookie := f.login(t)
+			// Warnings retain repository-key order across page reloads, including
+			// lexicographic ordering of IDs 10 and 2, as in settings validation.
+			for range 20 {
+				w := f.request("GET", "/", nil, cookie)
+				body := w.Body.String()
+				if w.Code != 200 || strings.Contains(body, "Setup complete") || !strings.Contains(body, "acme/repo-10 (ID 10), acme/repo-2 (ID 2), acme/repo-3 (ID 3)") {
+					t.Fatalf("status=%d: warning order changed for %s", w.Code, kind)
 				}
 			}
 		})

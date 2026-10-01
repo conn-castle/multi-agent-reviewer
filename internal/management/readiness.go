@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -144,24 +146,33 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 	// A truncated list cannot prove hidden repositories have overrides:
 	// stale or inaccessible overrides can inflate the stored count.
 	usesDefaults := installation.Truncated || installation.Total > len(doc.Repositories)
-	hasReviewer := usesDefaults && len(defaultProviders) > 0
 	for _, repository := range installation.Repositories {
 		listed[repository.ID] = true
 		if _, overridden := doc.Repositories[strconv.FormatInt(repository.ID, 10)]; !overridden {
 			usesDefaults = true
 		}
 	}
+	// Hidden repositories prove inheritance only if there are too few unlisted
+	// overrides to cover them. Listed repositories supply direct evidence below.
+	unlistedOverrides := len(doc.Repositories)
+	for repositoryID := range listed {
+		if _, overridden := doc.Repositories[strconv.FormatInt(repositoryID, 10)]; overridden {
+			unlistedOverrides--
+		}
+	}
+	hiddenRepositories := max(0, installation.Total-len(listed))
+	hasReviewer := hiddenRepositories > unlistedOverrides && len(defaultProviders) > 0
 	if installation.Truncated {
 		// Stored overrides are still known when GitHub's list is truncated.
 		// Include their actual selections conservatively: unlisted overrides
 		// may be authorized, but never require a provider nobody enabled.
-		for id, override := range doc.Repositories {
+		for _, id := range slices.Sorted(maps.Keys(doc.Repositories)) {
 			repositoryID, err := strconv.ParseInt(id, 10, 64)
 			if err != nil {
 				return nil, "", err
 			}
 			if !listed[repositoryID] {
-				repositories = append(repositories, Repository{ID: repositoryID, Name: override.Name})
+				repositories = append(repositories, Repository{ID: repositoryID, Name: doc.Repositories[id].Name})
 			}
 		}
 	}
@@ -203,23 +214,26 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 			}
 		}
 		enabled := settings.Enabled()
-		hasReviewer = hasReviewer || listed[repository.ID] && len(enabled) > 0
+		hasReviewer = hasReviewer || (listed[repository.ID] && len(enabled) > 0)
 		for _, provider := range enabled {
 			required[provider] = true
 		}
 	}
+	var settingsMessages []string
 	if len(invalidRepositories) > 0 {
-		return required, "Review settings need attention for " + strings.Join(invalidRepositories, ", ") + ". Ask your AWS operator to repair these repositories' saved reviewer overrides.", nil
+		settingsMessages = append(settingsMessages, "Review settings need attention for "+strings.Join(invalidRepositories, ", ")+". Ask your AWS operator to repair these repositories' saved reviewer overrides.")
 	}
 	if len(oversizedRepositories) > 0 {
 		message := fmt.Sprintf("Too many reviewers are enabled for %s. Open review settings and disable or remove reviewers; at most %d can be enabled per repository.", strings.Join(oversizedRepositories, ", "), reviewsettings.MaxEnabledReviewers)
 		if len(oversizedUnlisted) > 0 {
 			message += " Unlisted repositories also need repair: " + strings.Join(oversizedUnlisted, ", ") + ". Ask your AWS operator to repair their saved reviewer overrides."
 		}
-		return required, message, nil
+		settingsMessages = append(settingsMessages, message)
+	} else if len(oversizedUnlisted) > 0 {
+		settingsMessages = append(settingsMessages, "Too many reviewers are enabled for unlisted repositories: "+strings.Join(oversizedUnlisted, ", ")+". Limit the GitHub App to fewer repositories so they appear in review settings, or ask your AWS operator to repair their saved reviewer overrides.")
 	}
-	if len(oversizedUnlisted) > 0 {
-		return required, "Too many reviewers are enabled for unlisted repositories: " + strings.Join(oversizedUnlisted, ", ") + ". Limit the GitHub App to fewer repositories so they appear in review settings, or ask your AWS operator to repair their saved reviewer overrides.", nil
+	if len(settingsMessages) > 0 {
+		return required, strings.Join(settingsMessages, " "), nil
 	}
 	if !hasReviewer {
 		return required, "Enable at least one reviewer in review settings for an authorized repository.", nil
