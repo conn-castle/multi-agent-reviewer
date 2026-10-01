@@ -19,6 +19,7 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func (s *memoryStore) Replace(_ context.Context, pk, sk string, before, after Record) error {
@@ -105,6 +106,7 @@ func connectionFixture(t *testing.T) (*fixture, *connectionCloud) {
 	f := newFixture(t)
 	c := &connectionCloud{states: map[string]sfntypes.ExecutionStatus{}, values: map[string]string{}}
 	f.h.Connections = &Connections{Store: f.store, Executions: c, Parameters: c, Machine: "arn:aws:states:us-east-1:123456789012:stateMachine:CodexConnection"}
+	f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 	return f, c
 }
 func currentAttempt(t *testing.T, f *fixture) ConnectionAttempt {

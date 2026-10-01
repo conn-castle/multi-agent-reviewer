@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,7 +64,6 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	for range connectionProviders {
 		r := <-results
 		p.Providers[r.index] = r.view
-		p.Ready = p.Ready && r.view.Connected
 	}
 	if h.Readiness == nil {
 		p.GitHubMessage = "GitHub access has not been checked."
@@ -89,17 +89,64 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		p.Ready = false
 		return
 	}
+	required, settingsErr := h.readinessProviders(ctx, p.Installation.Repositories)
+	if settingsErr != nil {
+		readinessFailed(ctx, 200, "settings_load", settingsErr)
+		p.ProviderMessage = "Review settings could not be checked. Retry shortly; if it persists, ask your AWS operator to inspect the management logs."
+		p.Ready = false
+	} else {
+		for _, provider := range p.Providers {
+			if required[provider.Provider] && !provider.Connected {
+				p.Ready = false
+			}
+		}
+	}
 	if p.Installation.Truncated {
 		listNotReady(ctx, "list_truncated", p.Installation)
 		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized; this page lists only the first %d", p.Installation.Total, len(p.Installation.Repositories))
+		p.Ready = false // Unlisted repositories may enable additional providers.
 		return
 	}
 	if p.Installation.Incomplete {
 		listNotReady(ctx, "list_incomplete", p.Installation)
 		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories loaded; reload to finish the list", len(p.Installation.Repositories))
+		p.Ready = false
 		return
 	}
 	p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized", p.Installation.Total)
+}
+
+// The workspace covers installation defaults and the effective reviewer lists
+// of the authorized repositories. Disabled instances do not require a sign-in,
+// but Codex is always needed to extract and combine findings.
+func (h Handler) readinessProviders(ctx context.Context, repositories []Repository) (map[string]bool, error) {
+	if h.Settings == nil {
+		return nil, fail("settings_unconfigured", "review settings are not configured", nil)
+	}
+	doc, err := h.Settings.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := doc.Defaults.Validate(); err != nil {
+		return nil, err
+	}
+	required := map[string]bool{reviewer.Codex: true}
+	for _, provider := range doc.Defaults.Enabled() {
+		required[provider] = true
+	}
+	for _, repository := range repositories {
+		if _, overridden := doc.Repositories[strconv.FormatInt(repository.ID, 10)]; !overridden {
+			continue
+		}
+		snapshot, err := doc.Resolve(repository.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, provider := range snapshot.Settings.Enabled() {
+			required[provider] = true
+		}
+	}
+	return required, nil
 }
 
 // readinessMessage is the page text for a GitHub readiness failure: what is

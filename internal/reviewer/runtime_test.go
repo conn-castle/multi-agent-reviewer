@@ -1,10 +1,35 @@
 package reviewer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestMuseExpiredLoginReturnsReconnectGuidance(t *testing.T) {
+	for _, diagnostic := range []string{
+		"Your saved login is no longer valid.",
+		"Your saved login is no longer valid. Please login again.",
+	} {
+		err := ClassifyNativeFailure(Muse, "exec", ProcessResult{ExitCode: 1, Stderr: []byte(diagnostic)}, nil)
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Classification != AuthenticationRequired || failure.Message != "Muse browser sign-in has expired; reconnect Muse" || failure.Reason != "native_authentication_required" {
+			t.Fatalf("diagnostic %q: got %v", diagnostic, err)
+		}
+	}
+	// Review prose and another provider's generic login notice cannot establish
+	// that the Muse browser account has expired.
+	err := ClassifyNativeFailure(Muse, "exec", ProcessResult{ExitCode: 1, Stdout: []byte("Your saved login is no longer valid. Please login again.")}, nil)
+	if Classify(err) != NativeFailed {
+		t.Fatalf("review prose treated as authentication failure: %v", err)
+	}
+	err = ClassifyNativeFailure(Grok, "exec", ProcessResult{ExitCode: 1, Stderr: []byte("Your saved login is no longer valid. Please login again.")}, nil)
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Message != "subscription authentication is required" {
+		t.Fatalf("other provider got Muse guidance: %v", err)
+	}
+}
 
 func TestInvocationRuntimeProjectsCredentialsNotAuthSource(t *testing.T) {
 	root := t.TempDir()

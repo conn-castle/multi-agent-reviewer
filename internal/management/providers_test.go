@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func TestProviderFailuresIdentifyTheAffectedProvider(t *testing.T) {
@@ -40,12 +41,17 @@ func TestProviderFailuresIdentifyTheAffectedProvider(t *testing.T) {
 
 func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 	f, cloud := connectionFixture(t)
+	doc := reviewsettings.Empty()
+	muse := doc.Defaults.Reviewers["muse"]
+	muse.Enabled = true
+	doc.Defaults.Reviewers["muse"] = muse
+	f.h.Settings = &settingsMemory{doc: doc}
 	f.h.Connections.Machines = map[string]string{}
 	for _, p := range connectionProviders {
 		f.h.Connections.Machines[p] = "arn:aws:states:us-east-1:123456789012:stateMachine:" + p
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
-		return InstallationStatus{Total: 1, Repositories: []Repository{{Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/1"}, nil
+		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 1, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/1"}, nil
 	}
 	cookie := f.login(t)
 	for _, p := range connectionProviders {
@@ -143,7 +149,7 @@ func TestGitHubReadinessUsesIndependentDeadline(t *testing.T) {
 			t.Fatal("GitHub readiness inherited no deadline")
 		}
 		remaining = time.Until(deadline)
-		return InstallationStatus{Total: 1, Repositories: []Repository{{Name: "acme/widget"}}}, nil
+		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 1, Name: "acme/widget"}}}, nil
 	}
 	cookie := f.login(t)
 	if w := f.request("GET", "/", nil, cookie); w.Code != 200 {
@@ -151,5 +157,109 @@ func TestGitHubReadinessUsesIndependentDeadline(t *testing.T) {
 	}
 	if remaining < 7*time.Second || remaining > 8*time.Second {
 		t.Fatalf("GitHub deadline remaining=%s, want ~8s independent of the 12s provider checks", remaining)
+	}
+}
+
+type unreadableReadinessSettings struct{ reviewsettings.Store }
+
+func (unreadableReadinessSettings) Load(context.Context) (reviewsettings.Document, error) {
+	return reviewsettings.Document{}, errors.New("raw settings storage failure")
+}
+
+func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		configure             func(*reviewsettings.Document)
+		connected             []string
+		ready                 bool
+		failure               string
+		incomplete, truncated bool
+	}{
+		{name: "default disabled Muse", connected: []string{"codex", "claude", "antigravity", "grok"}, ready: true},
+		{name: "enabled Muse missing", configure: func(d *reviewsettings.Document) {
+			r := d.Defaults.Reviewers["muse"]
+			r.Enabled = true
+			d.Defaults.Reviewers["muse"] = r
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
+		{name: "disabled other providers", configure: func(d *reviewsettings.Document) {
+			for p, r := range d.Defaults.Reviewers {
+				r.Enabled = p == "grok"
+				d.Defaults.Reviewers[p] = r
+			}
+		}, connected: []string{"codex", "grok"}, ready: true},
+		{name: "Codex required with reviewer disabled", configure: func(d *reviewsettings.Document) {
+			for p, r := range d.Defaults.Reviewers {
+				r.Enabled = p == "grok"
+				d.Defaults.Reviewers[p] = r
+			}
+		}, connected: []string{"grok"}},
+		{name: "duplicate instances and disabled Muse", configure: func(d *reviewsettings.Document) {
+			grok := d.Defaults.Reviewers["grok"]
+			d.Defaults.Instances = []reviewsettings.Instance{
+				{ID: "grok-one", Label: "First", Provider: "grok", Reviewer: grok},
+				{ID: "grok-two", Label: "Second", Provider: "grok", Reviewer: grok},
+				{ID: "muse", Label: "Optional", Provider: "muse", Reviewer: d.Defaults.Reviewers["muse"]},
+			}
+			d.Defaults.Reviewers = nil
+		}, connected: []string{"codex", "grok"}, ready: true},
+		{name: "repository override enables Muse", configure: func(d *reviewsettings.Document) {
+			muse := d.Defaults.Reviewers["muse"]
+			muse.Enabled = true
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"muse": muse}}
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
+		{name: "repository instance enables Muse", configure: func(d *reviewsettings.Document) {
+			muse := d.Defaults.Reviewers["muse"]
+			muse.Enabled = true
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: []reviewsettings.Instance{{ID: "muse", Label: "Muse", Provider: "muse", Reviewer: muse}}}
+		}, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, ready: true},
+		{name: "settings storage unavailable", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "load"},
+		{name: "settings not configured", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "missing"},
+		{name: "invalid settings", configure: func(d *reviewsettings.Document) { d.Defaults.Synthesis.Model = "" }, connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, failure: "invalid"},
+		{name: "incomplete repository list", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, incomplete: true},
+		{name: "truncated repository list", connected: []string{"codex", "claude", "antigravity", "grok", "muse"}, incomplete: true, truncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cloud := connectionFixture(t)
+			doc := reviewsettings.Empty()
+			if tc.configure != nil {
+				tc.configure(&doc)
+			}
+			f.h.Settings = &settingsMemory{doc: doc}
+			if tc.failure == "load" {
+				f.h.Settings = unreadableReadinessSettings{}
+			} else if tc.failure == "missing" {
+				f.h.Settings = nil
+			}
+			f.h.Connections.Machines = map[string]string{}
+			for _, provider := range connectionProviders {
+				f.h.Connections.Machines[provider] = "arn:aws:states:us-east-1:123456789012:stateMachine:" + provider
+			}
+			for _, provider := range tc.connected {
+				c := f.h.Connections.forProvider(provider)
+				if err := c.Start(context.Background(), "", f.h.now()); err != nil {
+					t.Fatal(err)
+				}
+				r, err := c.current(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				cloud.states[r.Connection.arn()] = types.ExecutionStatusSucceeded
+			}
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+				return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 1, Name: "acme/widget"}}, Incomplete: tc.incomplete, Truncated: tc.truncated}, nil
+			}
+			cookie := f.login(t)
+			w := f.request("GET", "/", nil, cookie)
+			body := w.Body.String()
+			if w.Code != 200 || strings.Contains(body, "Setup complete") != tc.ready {
+				t.Fatalf("status=%d, want ready=%v: %s", w.Code, tc.ready, body)
+			}
+			if !strings.Contains(body, `href="/connections/muse"`) {
+				t.Fatal("Muse connection card disappeared")
+			}
+			if tc.failure != "" && (!strings.Contains(body, "Review settings could not be checked") || strings.Contains(body, "raw settings storage failure")) {
+				t.Fatal("settings failure hidden or raw error displayed")
+			}
+		})
 	}
 }

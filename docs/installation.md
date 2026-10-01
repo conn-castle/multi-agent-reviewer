@@ -475,12 +475,18 @@ that a repository is unauthorized.
 Muse is opt-in: after connecting it, add a Muse reviewer in **Review settings**.
 Existing reviewer lists stay unchanged when support is deployed or an account is connected.
 
-Once all five sign-ins complete and GitHub has at least one authorized repository,
+Once the enabled reviewer accounts and Codex (also required for synthesis) are
+connected and GitHub has at least one authorized repository,
 the workspace shows **Setup complete · Try your first review**. Open a pull request
 or push a new commit to an existing PR in one of the listed repositories. Follow the
 **Multi-Agent Review** check in GitHub, then read the combined review. This real run
 verifies current subscription access, webhook delivery, review execution, and publication;
 the setup checklist alone does not prove those things.
+
+The checklist uses installation defaults and effective settings for authorized
+repositories, including repository overrides. Disabled providers do not require
+sign-in. Setup completion waits until the full repository list and review
+settings can be checked.
 
 If the check requests sign-in or reports a subscription limit, reconnect that
 provider to use another account, or wait for its allowance to reset. Reconnecting

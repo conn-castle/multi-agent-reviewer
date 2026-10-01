@@ -1974,9 +1974,11 @@ Its private native configuration directory contains a link from `auth.json` to
 the shared provider credential store. The pinned file backend follows that link
 for writes. Session data remains private to the invocation; browser reconnect
 uses a separate credential candidate and publishes only after native login
-and Model API access verification succeed. Muse's OAuth credential may cache
-a key minted for that browser account; independently supplied API-key credentials
-are rejected. Login metadata supplies the connected email when available.
+succeeds and MAR validates the saved OAuth credential shape. Native login
+exchanges browser approval for OAuth tokens and mints a key for that account;
+connection success does not verify Model API access. Independently supplied
+API-key credentials are rejected. Login metadata supplies the connected email
+when available; the first real review checks current model access.
 
 The raw checksum-pinned binary bypasses the updating shell launcher. Production
 runs have no auth/mint/model endpoint override; qualification uses explicit

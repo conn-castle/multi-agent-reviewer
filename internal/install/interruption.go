@@ -71,7 +71,7 @@ func logicalResource(id, construct string) bool {
 }
 
 func inventoryFailure() error {
-	return fail("release_inventory_invalid", "release interruption requires the complete owned inventory: six known workflows, one dedicated cluster, and the Check reporter; inspect stack resources", nil)
+	return fail("release_inventory_invalid", "release interruption requires the complete owned inventory: all known workflows, one dedicated cluster, and the Check reporter; inspect stack resources", nil)
 }
 
 func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (releaseInventory, error) {
