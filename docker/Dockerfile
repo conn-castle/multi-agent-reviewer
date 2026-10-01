@@ -61,11 +61,11 @@ FROM runtime-base AS codex
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=codex-0.159.2
+ENV MAR_NATIVE_VERSION=codex-0.159.3
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:84a6b35fb45bdcb94cef9fcb329438045a8911f53876cc9a9a7e6f9bb1382eba \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.159.2-linux-x64.tgz \
+ADD --checksum=sha256:0719027cfe326e248971a2dff0a391c3532a3d838b4e3cc660bf93b2a606d2ce \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -105,24 +105,24 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/antigravity
 
 FROM runtime-base AS grok
-ENV MAR_NATIVE_VERSION=grok-1.0.44
+ENV MAR_NATIVE_VERSION=grok-1.0.46
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:f76431873efc5c8a50892d1e1247eaee23f6664bca385fbd55a06a8e7d3caedc \
+ADD --checksum=sha256:41626a53292324140b92556b9d42ff5542e3dcd04aff85eafb8689dd4adb44fc \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.44-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.46-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok
 
 FROM runtime-base AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.1-R4503.1
+ENV MAR_NATIVE_VERSION=muse-1.4.2-R4684.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:8b53c9cdbc025bc2d9068bc7016e2c1e51c3a0c608821da17528ad23be900a12 \
+ADD --checksum=sha256:dfb3096c91f4767c4d98006460800b7ba906a0b1a408280a926a8dc19a1af64f \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.1-R4503.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.2-R4684.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod -R a-w /opt/providers/muse
