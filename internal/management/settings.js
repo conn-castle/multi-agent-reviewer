@@ -44,7 +44,11 @@ syncCustomChoices();
 syncAntigravityVariant();
 syncCustomChoices();
 
-for (const checkbox of document.querySelectorAll("[data-inherit]")) {
+const boundInheritance = new WeakSet();
+const bindInheritance = () => {
+for (const checkbox of form.querySelectorAll("[data-inherit]")) {
+  if (boundInheritance.has(checkbox)) continue;
+  boundInheritance.add(checkbox);
   const fields = document.getElementById(checkbox.dataset.inherit);
   const source = document.getElementById(checkbox.dataset.source);
   let custom = fieldsValue(fields);
@@ -62,7 +66,8 @@ for (const checkbox of document.querySelectorAll("[data-inherit]")) {
       });
     }
     fields.disabled = checkbox.checked;
-    source.textContent = checkbox.checked ? "Installation default" : "Repository override";
+    source.textContent = checkbox.checked ? "Inherited from installation" : "Repository override";
+ checkbox.closest(".field-inheritance")?.setAttribute("data-inherited", String(checkbox.checked));
     syncCustomChoices();
     syncAntigravityVariant();
     syncCustomChoices();
@@ -70,9 +75,11 @@ for (const checkbox of document.querySelectorAll("[data-inherit]")) {
   checkbox.addEventListener("change", update);
   fields.disabled = checkbox.checked;
 }
+};
+bindInheritance();
 
 const initial = JSON.stringify(submissionValue(form));
-const saveButton = form.querySelector("button[type=submit]");
+const saveButton = form.querySelector(".settings-save-bar button[type=submit]");
 const saveLabel = saveButton.textContent;
 let submitting = false;
 const changed = () => form.dataset.unsaved === "true" || JSON.stringify(submissionValue(form)) !== initial;
@@ -83,29 +90,53 @@ const updateSummary = () => {
   const count = [...form.querySelectorAll("[data-reviewer-enabled]")].filter(input => input.checked).length;
   const inherited = document.getElementById("reviewers_inherit")?.checked;
   const summary = document.getElementById("reviewer-summary");
-  summary.textContent = inherited ? "Using installation reviewer list" : `${count} of ${summary.dataset.max} enabled`;
+  summary.textContent = `${count} of ${summary.dataset.max} enabled`;
+  const listSource = document.getElementById("reviewer-list-source");
+  if (listSource) { listSource.textContent = inherited ? "Inherited from installation" : "Repository override"; listSource.closest(".list-inheritance").dataset.inherited=String(inherited); }
   for (const row of form.querySelectorAll('[data-reviewer-id]')) {
-    row.hidden = !!inherited;
-    row.querySelector("fieldset").disabled = !!inherited;
+
     const label = row.querySelector("[data-reviewer-label]");
     label.setCustomValidity([...label.value].length > 100 ? "Use at most 100 characters for the reviewer label." : "");
   }
-  document.getElementById("reviewer-add-controls").hidden = !!inherited;
-  document.getElementById("reviews-paused").hidden = !!inherited || count !== 0;
+
+  document.getElementById("reviews-paused").hidden = count !== 0;
   document.getElementById("settings-dirty").textContent = changed() ? "Unsaved changes" : "No unsaved changes";
-  form.querySelector("button[type=submit]").disabled = !changed();
+  saveButton.disabled = submitting || !changed();
   form.querySelector(".settings-save-bar").dataset.dirty = String(changed());
   document.getElementById("settings-discard").hidden = !changed();
   const saved = document.querySelector(".settings-notice.success");
   if (saved) saved.hidden = changed();
 };
+form.addEventListener("click", event => {
+ const reset = event.target.closest("[data-reset]");
+ if (!reset) return;
+ event.preventDefault();
+ const control = form.querySelector(`[name="${reset.dataset.reset}"]`);
+ if (control && !control.checked) { control.checked=true; control.dispatchEvent(new Event("change", {bubbles:true})); }
+});
+const listControl = document.getElementById("reviewers_inherit");
+const restoreList = () => {
+ const existing = new Map([...form.querySelectorAll("[data-reviewer-id]")].map(row => [row.dataset.reviewerId,row]));
+ const defaults = document.getElementById("installation-reviewer-rows").content.cloneNode(true);
+ const rows = [...defaults.querySelectorAll("[data-reviewer-id]")];
+ for (const row of existing.values()) row.remove();
+ for (const row of rows) {
+   const saved=existing.get(row.dataset.reviewerId);
+   form.insertBefore(saved?.dataset.provider===row.dataset.provider ? saved : row, form.querySelector(".synthesis-heading"));
+ }
+ bindInheritance();
+ updateSummary();
+};
+listControl?.addEventListener("change", () => { if (listControl.checked) restoreList(); });
+document.getElementById("reset-reviewer-list")?.addEventListener("click", event => { event.preventDefault(); listControl.checked=true; restoreList(); });
+const customizeList = () => { if (listControl) listControl.checked=false; };
 form.addEventListener("input", updateSummary);
 form.addEventListener("change", updateSummary);
-form.addEventListener("submit", () => {
+form.addEventListener("submit", event => {
+  if (submitting || !changed()) { event.preventDefault(); return; }
   submitting = true;
-  const button = form.querySelector("button[type=submit]");
-  button.disabled = true;
-  button.textContent = "Saving…";
+  saveButton.disabled = true;
+  saveButton.textContent = "Saving…";
   document.getElementById("settings-dirty").textContent = "Saving your settings…";
 });
 window.addEventListener("beforeunload", event => {
@@ -137,6 +168,7 @@ document.querySelector(".settings-notice.error")?.focus();
 const defaults = Object.fromEntries([...document.querySelectorAll("#new-reviewer-provider option")].map(option => [option.value,[option.dataset.model,option.dataset.reasoning]]));
 const catalog = Object.fromEntries([...document.querySelectorAll("[data-options-provider]")].map(block => [block.dataset.optionsProvider, Object.fromEntries([...block.querySelectorAll("select")].map(select => [select.dataset.optionsKind, [...select.options].map(option => option.value)]))]));
 function addReviewer(provider, values) {
+ customizeList();
   const id = "reviewer-" + crypto.randomUUID();
   const row = document.createElement("section");
   row.className = "card settings-reviewer";
@@ -145,6 +177,7 @@ function addReviewer(provider, values) {
   const heading = document.createElement("h3");
   heading.textContent = provider;
   row.append(heading);
+  if (listControl) { const source=document.createElement("p"); source.className="badge"; source.textContent="Repository-only reviewer: complete explicit selections required"; row.append(source); }
   const fields = document.createElement("fieldset");
   row.append(fields);
   const input = (name, title, value, type = "text") => {
@@ -158,6 +191,7 @@ function addReviewer(provider, values) {
     if (name === "label") element.dataset.reviewerLabel = "";
     if (type === "checkbox") { element.value = "on"; element.checked = !!value; element.dataset.reviewerEnabled = ""; }
     if (type !== "hidden") {
+      if (listControl) { block.className="field-inheritance"; block.dataset.inherited="false"; const source=document.createElement("span"); source.className="badge"; source.textContent="Repository override"; block.append(source); }
       const label = document.createElement("label"); label.htmlFor = element.id; label.textContent = title; block.append(label);
       if (type !== "checkbox") element.required = true;
     }
@@ -170,6 +204,7 @@ function addReviewer(provider, values) {
   const choice = (kind, title, value, options, customAllowed = true) => {
     const block = document.createElement("div");
     if (kind === "reasoning") block.id = `${id}_effort_field`;
+    if (listControl) { block.className="field-inheritance"; block.dataset.inherited="false"; const source=document.createElement("span"); source.className="badge"; source.textContent="Repository override"; block.append(source); }
     const label = document.createElement("label"); label.htmlFor = `${id}_${kind}`; label.textContent = title; block.append(label);
     const select = document.createElement("select");
     select.name = select.id = `${id}_${kind}`;
@@ -203,6 +238,7 @@ form.addEventListener("click", event => {
   const button = event.target.closest("button[data-action]");
   if (!button) return;
   const row = button.closest("[data-reviewer-id]");
+  customizeList();
   const id = row.dataset.reviewerId;
   const rows = [...form.querySelectorAll("[data-reviewer-id]")];
   const index = rows.indexOf(row);
@@ -215,4 +251,11 @@ form.addEventListener("click", event => {
     row.after(copy);
   }
   updateSummary();
+});
+
+document.getElementById("remove-overrides-form")?.addEventListener("submit", event => {
+  const message = "Remove all repository overrides and inherit every installation setting?" +
+    (changed() ? " Your unsaved changes on this page will also be discarded." : "");
+  if (submitting || !window.confirm(message)) { event.preventDefault(); return; }
+  submitting = true;
 });

@@ -159,19 +159,33 @@ func TestChangingDefaultListPreservesLegacyRepositoryCustomization(t *testing.T)
 	custom := d.Defaults.Reviewers["claude"]
 	custom.Model = "opus"
 	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": custom}}
-	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err != nil {
+	items := d.Defaults.ReviewerInstances()
+	items[0].Model = "future-codex"
+	if err := d.SetReviewerInstances(items); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := d.Resolve(42)
 	if err != nil {
 		t.Fatal(err)
 	}
-	item, ok := snapshot.Settings.FindInstance("claude")
-	if !ok || item.Model != "opus" || len(snapshot.Settings.ReviewerInstances()) != 5 {
-		t.Fatal("repository override changed", snapshot)
+	claude, _ := snapshot.Settings.FindInstance("claude")
+	codex, _ := snapshot.Settings.FindInstance("codex")
+	if claude.Model != "opus" || codex.Model != "future-codex" || d.Repositories["42"].Instances != nil {
+		t.Fatal("legacy override froze an inherited row", snapshot)
+	}
+	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err == nil || !strings.Contains(err.Error(), "acme/widget") || !strings.Contains(err.Error(), "claude") {
+		t.Fatal("legacy override identity removed without a specific refusal", err)
+	}
+	snapshot, err = d.Resolve(42)
+	if err != nil || len(snapshot.Settings.ReviewerInstances()) != 5 {
+		t.Fatal("refused edit changed defaults", err)
+	}
+	delete(d.Repositories, "42")
+	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err != nil {
+		t.Fatal(err)
 	}
 	inherited, err := d.Resolve(43)
 	if err != nil || len(inherited.Settings.ReviewerInstances()) != 0 {
-		t.Fatal("fully inherited repository did not track defaults", err)
+		t.Fatal("reset did not allow removing installation list", err)
 	}
 }

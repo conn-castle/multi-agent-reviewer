@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -27,6 +29,21 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		return err
 	}
 	runtime := inv.projectedRuntime
+	// Grok's embedded Git library ignores the command-scoped safe.directory
+	// environment and GIT_CONFIG_GLOBAL. Its normal private home config is read
+	// by both native discovery and CLI Git, without changing checkout ownership.
+	gitConfig := filepath.Join(runtime.Home, ".gitconfig")
+	configure := exec.CommandContext(ctx, "git", "config", "--file", gitConfig, "safe.directory", req.CheckoutPath)
+	configure.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if err := configure.Run(); err != nil {
+		return inv.finish(classified(provider, "runtime", LaunchFailed, "private Git configuration could not be created"))
+	}
+	if err := os.Chmod(gitConfig, 0600); err != nil {
+		return inv.finish(classified(provider, "runtime", LaunchFailed, "private Git configuration permissions could not be set"))
+	}
+	if err := applyCredential(gitConfig, r.Credential); err != nil {
+		return inv.finish(classified(provider, "runtime", LaunchFailed, "private Git configuration could not be handed off"))
+	}
 	diagnosticPath := filepath.Join(runtime.Work, "native-debug.log")
 	// Grok's internal Linux sandbox requires namespace privileges intentionally
 	// absent from the provider container. The hardened container is the sandbox:

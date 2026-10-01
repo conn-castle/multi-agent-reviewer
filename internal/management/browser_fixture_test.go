@@ -4,6 +4,7 @@ package management
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -25,9 +26,9 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	write := func(name string, w *httptest.ResponseRecorder) {
+	writeOutcome := func(name string, w *httptest.ResponseRecorder, want int) {
 		t.Helper()
-		if w.Code != 200 {
+		if w.Code != want {
 			t.Fatalf("%s: response %d: %s", name, w.Code, w.Body.String())
 		}
 		if err := os.WriteFile(filepath.Join(dir, name+".html"), w.Body.Bytes(), 0o600); err != nil {
@@ -35,6 +36,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 		}
 	}
 
+	write := func(name string, w *httptest.ResponseRecorder) { writeOutcome(name, w, 200) }
 	settings := newFixture(t)
 	settings.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 	settings.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -43,6 +45,28 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	session := settings.login(t)
 	write("settings-installation", settings.request("GET", "/settings", nil, session))
 	write("settings-repository", settings.request("GET", "/settings?repository=42", nil, session))
+	partial := reviewsettings.Empty()
+	model := "future-codex"
+	intensity := "low"
+	synthesis := "future-synthesis"
+	followups := 0
+	partial.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{
+		"codex":  {Provider: "codex", SelectionOverride: reviewsettings.SelectionOverride{Model: &model}},
+		"claude": {Provider: "claude", SelectionOverride: reviewsettings.SelectionOverride{ReviewIntensity: &intensity}},
+	}, SynthesisFields: &reviewsettings.SelectionOverride{Model: &synthesis}, AutomaticFollowups: &followups}
+	savedStore := &settingsMemory{doc: partial}
+	settings.h.Settings = savedStore
+	write("settings-partial", settings.request("GET", "/settings?repository=42", nil, session))
+	original := settings.request("GET", "/settings?repository=42", nil, session)
+	form := inheritedRepositoryForm(csrf(t, original), 0, partial.Defaults)
+	form.Del("codex_model_inherit")
+	form.Set("codex_model", customChoice)
+	form.Set("codex_model_custom", "edited-codex")
+	savedStore.err = reviewsettings.ErrConflict
+	writeOutcome("settings-conflict", settings.request("POST", "/settings", form, session), 409)
+	savedStore.err = errors.New("fixture storage failure")
+	writeOutcome("settings-save-error", settings.request("POST", "/settings", form, session), 503)
+	savedStore.err = nil
 
 	connection, cloud := connectionFixture(t)
 	session = connection.login(t)

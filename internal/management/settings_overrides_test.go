@@ -1,0 +1,432 @@
+package management
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+)
+
+func inheritedRepositoryForm(token string, revision int64, defaults reviewsettings.Settings) url.Values {
+	form := url.Values{"csrf": {token}, "revision": {strconv.FormatInt(revision, 10)}, "repository": {"42"}, "reviewer_list_version": {"2"}, "reviewers_inherit": {"on"}, "followups_inherit": {"on"}, "synthesis_model_inherit": {"on"}, "synthesis_reasoning_inherit": {"on"}}
+	for _, item := range defaults.ReviewerInstances() {
+		form.Add("reviewer_order", item.ID)
+		form.Set(item.ID+"_provider", item.Provider)
+		for _, field := range []string{"label", "enabled", "model", "reasoning", "review_intensity"} {
+			form.Set(item.ID+"_"+field+"_inherit", "on")
+		}
+	}
+	return form
+}
+
+func TestSparseRepositoryHTTPIntentPropagationResetAndRemoval(t *testing.T) {
+	f := newFixture(t)
+	table := &settingsTable{}
+	store := reviewsettings.DynamoStore{API: table, Table: "settings"}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	body := page.Body.String()
+	if page.Code != 200 || !strings.Contains(body, `data-reviewer-id="codex"`) || !strings.Contains(body, "Inherited from installation") || !strings.Contains(body, "Remove all repository overrides") {
+		t.Fatal("inherited scope lacks visible settings", body)
+	}
+	token := csrf(t, page)
+	form := inheritedRepositoryForm(token, 0, reviewsettings.Defaults())
+	// Even forged values in inherited fields are ignored by the server, without JS.
+	form.Set("codex_model", "forged-model")
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	d, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Repositories) != 0 {
+		t.Fatal("untouched save pinned settings", d.Repositories)
+	}
+	form.Set("revision", "1")
+	form.Del("codex_model_inherit")
+	form.Set("codex_model", d.Defaults.Reviewers["codex"].Model)
+	form.Del("codex_enabled_inherit")
+	form.Del("codex_enabled")
+	form.Del("claude_review_intensity_inherit")
+	form.Set("claude_review_intensity", "low")
+	form.Del("synthesis_model_inherit")
+	form.Set("synthesis_model", d.Defaults.Synthesis.Model)
+	form.Del("followups_inherit")
+	form.Set("automatic_followups", "0")
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	d, err = store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := d.Repositories["42"]
+	if o.ReviewerOrder != nil || o.Instances != nil || o.Reviewers != nil || o.ReviewerFields["codex"].Model == nil || o.ReviewerFields["codex"].Enabled == nil || *o.ReviewerFields["codex"].Enabled || o.ReviewerFields["codex"].Reasoning != nil || o.SynthesisFields.Model == nil || o.SynthesisFields.Reasoning != nil || *o.AutomaticFollowups != 0 {
+		t.Fatal("save froze unoverridden settings", o)
+	}
+	// Update defaults through the existing authorized HTTP form.
+	defaults := url.Values{"csrf": {token}, "revision": {"2"}, "reviewer_list_version": {"1"}, "automatic_followups": {"4"}, "synthesis_model": {"new-synthesis"}, "synthesis_reasoning": {"high"}}
+	for _, item := range d.Defaults.ReviewerInstances() {
+		defaults.Add("reviewer_order", item.ID)
+		defaults.Set(item.ID+"_provider", item.Provider)
+		defaults.Set(item.ID+"_label", "Updated "+item.Label)
+		defaults.Set(item.ID+"_enabled", "on")
+		defaults.Set(item.ID+"_model", item.Model)
+		defaults.Set(item.ID+"_reasoning", item.Reasoning)
+		if item.Provider == "claude" {
+			defaults.Set(item.ID+"_review_intensity", "high")
+		}
+	}
+	defaults.Set("codex_model", "new-default")
+	defaults.Set("codex_reasoning", "high")
+	defaults.Add("reviewer_order", "new-reviewer")
+	defaults.Set("new-reviewer_provider", "codex")
+	defaults.Set("new-reviewer_label", "New reviewer")
+	defaults.Set("new-reviewer_model", "gpt-future")
+	defaults.Set("new-reviewer_reasoning", "low")
+	if w := f.request("POST", "/settings", defaults, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	d, err = store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := d.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex, _ := snapshot.Settings.FindInstance("codex")
+	if codex.Model == "new-default" || codex.Reasoning != "high" || codex.Label != "Updated codex" || codex.Enabled || len(snapshot.Settings.ReviewerInstances()) != 6 || snapshot.Settings.Synthesis.Reasoning != "high" || snapshot.Settings.FollowupLimit() != 0 {
+		t.Fatal("default update did not propagate selectively", snapshot)
+	}
+	page = f.request("GET", "/settings?repository=42", nil, cookie)
+	if !strings.Contains(page.Body.String(), `name="codex_reasoning_inherit"`) || !strings.Contains(page.Body.String(), `value="new-reviewer"`) {
+		t.Fatal("reload lost inherited rows")
+	}
+	form.Set("revision", "3")
+	form.Set("reset_field", "codex_model")
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	d, _ = store.Load(context.Background())
+	if d.Repositories["42"].ReviewerFields["codex"].Model != nil || d.Repositories["42"].ReviewerFields["codex"].Enabled == nil {
+		t.Fatal("reset changed unrelated override")
+	}
+	remove := url.Values{"csrf": {token}, "revision": {"3"}, "repository": {"42"}, "remove_all": {"on"}}
+	if w := f.request("POST", "/settings", remove, cookie); w.Code != 409 {
+		t.Fatal("stale remove", w.Code)
+	}
+	remove.Set("revision", "4")
+	remove.Set("repository", "99")
+	if w := f.request("POST", "/settings", remove, cookie); w.Code != 403 {
+		t.Fatal("unauthorized removal", w.Code)
+	}
+	remove.Set("repository", "42")
+	remove.Set("csrf", "wrong")
+	if w := f.request("POST", "/settings", remove, cookie); w.Code != 403 {
+		t.Fatal("CSRF removal", w.Code)
+	}
+	remove.Set("csrf", token)
+	if w := f.request("POST", "/settings", remove, cookie); w.Code != 303 || w.Header().Get("Location") != "/settings?saved=1&repository=42" {
+		t.Fatal("remove failed", w.Code, w.Body.String())
+	}
+	d, _ = store.Load(context.Background())
+	if len(d.Repositories) != 0 {
+		t.Fatal("remove retained exceptions")
+	}
+}
+
+func TestSparseHTTPListCustomizationAndMalformedForms(t *testing.T) {
+	f := newFixture(t)
+	store := reviewsettings.DynamoStore{API: &settingsTable{}, Table: "settings"}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	token := csrf(t, page)
+	form := inheritedRepositoryForm(token, 0, reviewsettings.Defaults())
+	form.Del("reviewers_inherit")
+	form["reviewer_order"] = []string{"claude", "extra", "codex"}
+	form.Set("extra_provider", "antigravity")
+	form.Set("extra_label", "Custom Gemini")
+	form.Set("extra_model", "gemini-3.8-flash-high")
+	form.Del("claude_label_inherit")
+	form.Set("claude_label", "Primary Claude")
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	d, _ := store.Load(context.Background())
+	s, err := d.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Settings.Instances) != 3 || s.Settings.Instances[0].Label != "Primary Claude" || s.Settings.Instances[1].Reasoning != "high" || d.Repositories["42"].ReviewerFields["claude"].Model != nil {
+		t.Fatal("list customized unrelated fields", s)
+	}
+	for _, edit := range []func(url.Values){
+		func(v url.Values) { v.Add("reviewer_order", "claude") },
+		func(v url.Values) { v.Add("extra_model", "duplicate") },
+		func(v url.Values) { v.Set("extra_provider", "unknown") },
+		func(v url.Values) { v.Set("extra_label", "") },
+		func(v url.Values) { v.Set("extra_reasoning", "low") },
+		func(v url.Values) { v.Set("extra_label_inherit", "on") },
+		func(v url.Values) { v.Set("codex_enabled_inherit", "false") },
+	} {
+		bad := url.Values{}
+		for k, v := range form {
+			bad[k] = append([]string{}, v...)
+		}
+		bad.Set("revision", "1")
+		edit(bad)
+		if w := f.request("POST", "/settings", bad, cookie); w.Code != 400 {
+			t.Fatal("malformed override accepted", w.Code, w.Body.String())
+		}
+	}
+	form.Set("revision", "1")
+	form.Set("reset_list", "on")
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	d, _ = store.Load(context.Background())
+	o := d.Repositories["42"]
+	if o.ReviewerOrder != nil || len(o.ReviewerFields) != 1 || o.ReviewerFields["claude"].Label == nil {
+		t.Fatal("list reset removed field intent or retained custom reviewers", o)
+	}
+	reset := inheritedRepositoryForm(token, 2, d.Defaults)
+	if w := f.request("POST", "/settings", reset, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	d, _ = store.Load(context.Background())
+	if len(d.Repositories) != 0 {
+		t.Fatal("all per-field resets left empty record")
+	}
+}
+
+func TestSparseHTTPSaveFailuresRetainIntentAndSelections(t *testing.T) {
+	f := newFixture(t)
+	store := &settingsMemory{doc: reviewsettings.Empty()}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	form := inheritedRepositoryForm(csrf(t, page), 0, store.doc.Defaults)
+	form.Del("codex_model_inherit")
+	form.Set("codex_model", customChoice)
+	form.Set("codex_model_custom", "custom-codex")
+	for _, err := range []error{reviewsettings.ErrConflict, errors.New("offline storage failure")} {
+		store.err = err
+		w := f.request("POST", "/settings", form, cookie)
+		want := 503
+		if err == reviewsettings.ErrConflict {
+			want = 409
+		}
+		body := strings.Split(w.Body.String(), `<template id="installation-reviewer-rows">`)[0]
+		if w.Code != want || !strings.Contains(body, `value="custom-codex"`) || strings.Contains(body, `name="codex_model_inherit" data-inherit="codex_model_fields" data-source="codex_model_source" checked`) || !strings.Contains(body, `name="codex_reasoning_inherit" data-inherit="codex_reasoning_fields" data-source="codex_reasoning_source" checked`) || store.saves != 0 {
+			t.Fatal("failed save lost edit intent", w.Code, w.Body.String())
+		}
+	}
+	store.err = nil
+	form.Set("codex_model_custom", "bad model")
+	w := f.request("POST", "/settings", form, cookie)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), `value="bad model"`) || !hasSelectedOption(w.Body.String(), "codex_model", customChoice) {
+		t.Fatal("invalid custom override lost", w.Code, w.Body.String())
+	}
+}
+
+func TestSparseHTTPLegacyOverridesRemainExplicitOnSave(t *testing.T) {
+	for _, wholeList := range []bool{false, true} {
+		t.Run(strconv.FormatBool(wholeList), func(t *testing.T) {
+			f := newFixture(t)
+			d := reviewsettings.Empty()
+			o := reviewsettings.Override{Name: "acme/widget", Synthesis: &d.Defaults.Synthesis}
+			if wholeList {
+				o.Instances = d.Defaults.ReviewerInstances()
+			} else {
+				o.Reviewers = map[string]reviewsettings.Reviewer{"claude": d.Defaults.Reviewers["claude"]}
+			}
+			d.Repositories["42"] = o
+			store := &settingsMemory{doc: d}
+			f.h.Settings = store
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+				return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+			}
+			cookie := f.login(t)
+			page := f.request("GET", "/settings?repository=42", nil, cookie)
+			form := inheritedRepositoryForm(csrf(t, page), 0, d.Defaults)
+			for _, item := range d.Defaults.ReviewerInstances() {
+				fields := o.ExplicitFields(item.ID)
+				if fields.Label != nil {
+					form.Del(item.ID + "_label_inherit")
+					form.Set(item.ID+"_label", *fields.Label)
+				}
+				if fields.Enabled != nil {
+					form.Del(item.ID + "_enabled_inherit")
+					if *fields.Enabled {
+						form.Set(item.ID+"_enabled", "on")
+					}
+				}
+				if fields.Model != nil {
+					form.Del(item.ID + "_model_inherit")
+					form.Set(item.ID+"_model", *fields.Model)
+				}
+				if fields.Reasoning != nil {
+					form.Del(item.ID + "_reasoning_inherit")
+					form.Set(item.ID+"_reasoning", *fields.Reasoning)
+				}
+				if fields.ReviewIntensity != nil {
+					form.Del(item.ID + "_review_intensity_inherit")
+					form.Set(item.ID+"_review_intensity", *fields.ReviewIntensity)
+				}
+			}
+			if wholeList {
+				form.Del("reviewers_inherit")
+			}
+			form.Del("synthesis_model_inherit")
+			form.Del("synthesis_reasoning_inherit")
+			form.Set("synthesis_model", d.Defaults.Synthesis.Model)
+			form.Set("synthesis_reasoning", d.Defaults.Synthesis.Reasoning)
+			if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			got := store.doc.Repositories["42"]
+			if (got.ReviewerOrder != nil) != wholeList || got.ReviewerFields["claude"].Model == nil || got.ReviewerFields["claude"].Enabled == nil || got.SynthesisFields.Model == nil || got.SynthesisFields.Reasoning == nil {
+				t.Fatal("legacy explicit intent erased", got)
+			}
+		})
+	}
+}
+
+func TestSparseHTTPPreservesHistoricalCompleteLocalProviderIdentity(t *testing.T) {
+	f := newFixture(t)
+	d := reviewsettings.Empty()
+	items := d.Defaults.ReviewerInstances()
+	items[0].Provider = "grok"
+	items[0].Model = "grok-future"
+	items[0].Reasoning = "medium"
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: items}
+	store := &settingsMemory{doc: d}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	before := strings.Split(page.Body.String(), `<template id="installation-reviewer-rows">`)[0]
+	if strings.Contains(before, `name="codex_model_inherit"`) {
+		t.Fatal("local provider identity offered installation inheritance")
+	}
+	form := inheritedRepositoryForm(csrf(t, page), 0, d.Defaults)
+	form.Del("reviewers_inherit")
+	for _, item := range items {
+		form.Set(item.ID+"_provider", item.Provider)
+		for _, field := range []string{"label", "enabled", "model", "reasoning", "review_intensity"} {
+			form.Del(item.ID + "_" + field + "_inherit")
+		}
+		form.Set(item.ID+"_label", item.Label)
+		if item.Enabled {
+			form.Set(item.ID+"_enabled", "on")
+		}
+		form.Set(item.ID+"_model", item.Model)
+		form.Set(item.ID+"_reasoning", item.Reasoning)
+		if item.Provider == "claude" {
+			form.Set(item.ID+"_review_intensity", item.EffectiveReviewIntensity())
+		}
+	}
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	snapshot, err := store.doc.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, _ := snapshot.Settings.FindInstance("codex")
+	if row.Provider != "grok" || row.Model != "grok-future" || row.Reasoning != "medium" {
+		t.Fatal("historical selection lost", row)
+	}
+	form.Set("revision", "1")
+	form.Set("reset_list", "on")
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal("local identity list reset failed", w.Code, w.Body.String())
+	}
+	snapshot, err = store.doc.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, _ = snapshot.Settings.FindInstance("codex")
+	if row.Provider != "codex" || row.Model != d.Defaults.Reviewers["codex"].Model || store.doc.Repositories["42"].ReviewerFields["codex"].Model != nil {
+		t.Fatal("list reset kept a different local identity", row)
+	}
+
+}
+
+func TestLegacyHTTPDefaultsEditsKeepOmittedFieldsInheritedAndProtectIdentities(t *testing.T) {
+	f := newFixture(t)
+	table := &settingsTable{}
+	store := reviewsettings.DynamoStore{API: table, Table: "settings"}
+	f.h.Settings = store
+	d := reviewsettings.Empty()
+	claude := d.Defaults.Reviewers["claude"]
+	claude.Model = "pinned-claude"
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": claude}}
+	if err := store.Save(context.Background(), d, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings", nil, cookie)
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"1"}, "reviewer_list_version": {"2"}, "automatic_followups": {"2"}, "synthesis_model": {d.Defaults.Synthesis.Model}, "synthesis_reasoning": {d.Defaults.Synthesis.Reasoning}}
+	for _, item := range d.Defaults.ReviewerInstances() {
+		form.Add("reviewer_order", item.ID)
+		form.Set(item.ID+"_provider", item.Provider)
+		form.Set(item.ID+"_label", item.Label)
+		form.Set(item.ID+"_model", item.Model)
+		form.Set(item.ID+"_reasoning", item.Reasoning)
+		if item.Enabled {
+			form.Set(item.ID+"_enabled", "on")
+		}
+		if item.Provider == "claude" {
+			form.Set(item.ID+"_review_intensity", item.EffectiveReviewIntensity())
+		}
+	}
+	form.Set("codex_model", "new-default")
+	form.Set("claude_model", "new-claude-default")
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	loaded, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := loaded.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex, _ := snapshot.Settings.FindInstance("codex")
+	effectiveClaude, _ := snapshot.Settings.FindInstance("claude")
+	if codex.Model != "new-default" || effectiveClaude.Model != "pinned-claude" || loaded.Repositories["42"].Instances != nil {
+		t.Fatal("legacy fields acquired implicit overrides", snapshot)
+	}
+	form.Set("revision", "2")
+	form["reviewer_order"] = []string{"codex", "antigravity", "grok", "muse"}
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 400 || !strings.Contains(w.Body.String(), "acme/widget") || !strings.Contains(w.Body.String(), "override for claude") {
+		t.Fatal("orphaning defaults edit was not refused specifically", w.Code, w.Body.String())
+	}
+	if table.puts != 2 {
+		t.Fatal("refused edit wrote settings", table.puts)
+	}
+}
