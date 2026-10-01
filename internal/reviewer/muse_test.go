@@ -64,3 +64,49 @@ func TestMuseRequiresBrowserCredentialsBeforeLaunching(t *testing.T) {
 		t.Fatalf("API-key billing was allowed: %v", err)
 	}
 }
+
+func TestMuseNativeCommandContract(t *testing.T) {
+	req, root := testRequest(t)
+	req.Model, req.Reasoning = "muse-spark", "high"
+	runner := &captureRunner{stdout: []byte(museEvent("run.lifecycle.started", "main", "", "") + museEvent("run.terminal.completed", "main", "completed", "native review"))}
+	adapter := testAdapter(t, Muse, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: runner})
+	if err := adapter.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	args := runner.spec.Args
+	if len(args) == 0 || args[0] != "exec" || runner.spec.Path != "/bin/true" || runner.spec.Dir != req.CheckoutPath {
+		t.Fatalf("unexpected Muse invocation: %+v", runner.spec)
+	}
+	for flag, want := range map[string]string{
+		"--provider": "meta", "--workspace": req.CheckoutPath,
+		"--model": req.Model, "--reasoning-effort": req.Reasoning, "--worktree": "off",
+	} {
+		if got := argValue(args, flag); got != want {
+			t.Errorf("%s=%q, want %q", flag, got, want)
+		}
+	}
+	for _, flag := range []string{"--json", "--no-session-log", "--no-foreign-personal-context", "--user-input-auto-resolve", "--yolo"} {
+		if !containsArg(args, flag) {
+			t.Errorf("missing headless flag %s: %v", flag, args)
+		}
+	}
+	prompt := args[len(args)-1]
+	if !strings.Contains(prompt, req.BaseCommit+"..."+req.HeadCommit) || containsArg(args, "--add-dir") || strings.Contains(prompt, "README") {
+		t.Fatalf("unexpected review prompt or context dependency: %v", args)
+	}
+	for name, want := range map[string]string{
+		"MUSE_NO_AUTO_UPDATE": "1", "TBH_CREDENTIAL_BACKEND": "file", "TBH_DISABLE_TELEMETRY": "1",
+	} {
+		if got := envValue(runner.spec, name); got != want {
+			t.Errorf("%s=%q, want %q", name, got, want)
+		}
+	}
+	home := envValue(runner.spec, "HOME")
+	configHome := envValue(runner.spec, "XDG_CONFIG_HOME")
+	if !strings.HasPrefix(home, filepath.Join(root, "runtime")+string(os.PathSeparator)) || configHome != filepath.Dir(home) {
+		t.Fatalf("Muse settings escaped invocation: HOME=%q XDG_CONFIG_HOME=%q", home, configHome)
+	}
+	if got := envValue(runner.spec, "XDG_DATA_HOME"); got != filepath.Join(home, ".local", "share") {
+		t.Fatalf("Muse sessions escaped invocation: XDG_DATA_HOME=%q", got)
+	}
+}

@@ -230,7 +230,7 @@ func defaultRunAuthProcess(ctx context.Context, provider, home, auth string, han
 	return runDeviceAuth(ctx, provider, path, args, env, home, NativeCredential(), handoff)
 }
 
-// runDeviceAuth runs a device-code login (Codex, Grok) and publishes the
+// runDeviceAuth runs a device-code login (Codex, Grok, Muse) and publishes the
 // approval checkpoint parsed from its output. A nonzero exit keeps the native
 // exit code or signal on the returned error.
 func runDeviceAuth(ctx context.Context, provider, path string, args, env []string, home string, credential *syscall.Credential, handoff *authhandoff.Handoff) error {

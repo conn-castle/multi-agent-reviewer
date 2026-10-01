@@ -51,7 +51,8 @@ func (r MuseReviewer) Review(ctx context.Context, req ReviewRequest) error {
 }
 
 // MuseEnvironment confines native settings and sessions to the invocation.
-// The raw pinned binary is invoked directly, bypassing the updating launcher.
+// XDG_CONFIG_HOME is the parent of auth, so $XDG_CONFIG_HOME/muse
+// resolves to the invocation auth directory.
 func MuseEnvironment(home, auth string) []EnvAssignment {
 	return []EnvAssignment{
 		{Name: "HOME", Value: home},

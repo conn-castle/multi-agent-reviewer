@@ -295,39 +295,43 @@ func TestRunProviderExplainsAntigravityAuthFailureWithoutSecret(t *testing.T) {
 }
 
 func TestRunProviderClassifiesContainerExitWithoutStatus(t *testing.T) {
-	root := t.TempDir()
-	setupRepo(t, root, reviewer.Codex)
-	work := t.TempDir()
-	prepared, err := writePrepared(t, prepare.Request{
-		Owner:       "acme",
-		Name:        "widget",
-		PullNumber:  3,
-		ReviewerIDs: []string{reviewer.Codex},
-		RunID:       "abcdefghijklmnop",
-		WorkDir:     work,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := newMemoryStore()
-	if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
-		t.Fatal(err)
-	}
-	attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
-		Store: store,
-		Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
-		RunContainer: func(context.Context, containerrun.Job) ([]int, error) {
-			return nil, &containerrun.ExitError{Code: 2}
-		},
-	}, Result{RunID: "abcdefghijklmnop", RunDir: t.TempDir()}, prepared, reviewer.Codex, "codexattempt0001")
-	if reviewer.Classify(attempt.Err) != reviewer.NativeFailed {
-		t.Fatalf("class=%s err=%v", reviewer.Classify(attempt.Err), attempt.Err)
-	}
-	if attempt.Manifest.Failure == "" || strings.Contains(attempt.Manifest.Failure, "inspect correlated") || !strings.Contains(attempt.Manifest.Failure, "exited with code 2") {
-		t.Fatalf("failure=%q err=%v", attempt.Manifest.Failure, attempt.Err)
-	}
-	if attempt.Manifest.ContainerExitCode == nil || *attempt.Manifest.ContainerExitCode != 2 {
-		t.Fatalf("container exit=%v", attempt.Manifest.ContainerExitCode)
+	for _, provider := range []string{reviewer.Codex, reviewer.Grok, reviewer.Muse} {
+		t.Run(provider, func(t *testing.T) {
+			root := t.TempDir()
+			setupRepo(t, root, provider)
+			work := t.TempDir()
+			prepared, err := writePrepared(t, prepare.Request{
+				Owner:       "acme",
+				Name:        "widget",
+				PullNumber:  3,
+				ReviewerIDs: []string{provider},
+				RunID:       "abcdefghijklmnop",
+				WorkDir:     work,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := newMemoryStore()
+			if err := stage.UploadRun(context.Background(), store, "mar-dev-bucket", prepared, work); err != nil {
+				t.Fatal(err)
+			}
+			attempt := runProvider(context.Background(), Options{RepoRoot: root, Bucket: "mar-dev-bucket"}, Env{
+				Store: store,
+				Now:   func() time.Time { return time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC) },
+				RunContainer: func(context.Context, containerrun.Job) ([]int, error) {
+					return nil, &containerrun.ExitError{Code: 2}
+				},
+			}, Result{RunID: "abcdefghijklmnop", RunDir: t.TempDir()}, prepared, provider, "providerattempt1")
+			if reviewer.Classify(attempt.Err) != reviewer.NativeFailed {
+				t.Fatalf("class=%s err=%v", reviewer.Classify(attempt.Err), attempt.Err)
+			}
+			if attempt.Manifest.Failure == "" || strings.Contains(attempt.Manifest.Failure, "inspect correlated") || !strings.Contains(attempt.Manifest.Failure, "exited with code 2") {
+				t.Fatalf("failure=%q err=%v", attempt.Manifest.Failure, attempt.Err)
+			}
+			if attempt.Manifest.ContainerExitCode == nil || *attempt.Manifest.ContainerExitCode != 2 {
+				t.Fatalf("container exit=%v", attempt.Manifest.ContainerExitCode)
+			}
+		})
 	}
 }
 
@@ -846,7 +850,7 @@ func makeAuth(t *testing.T, root string, providers ...string) {
 			t.Fatal(err)
 		}
 		switch provider {
-		case reviewer.Codex, reviewer.Grok:
+		case reviewer.Codex, reviewer.Grok, reviewer.Muse:
 			if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
 				t.Fatal(err)
 			}

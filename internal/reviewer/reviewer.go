@@ -21,7 +21,7 @@ const (
 // DefaultTimeout is the product hard limit for one native review.
 const DefaultTimeout = 30 * time.Minute
 
-// IDs is the stable provider set for Pull Request 1.
+// IDs lists the canonical provider identifiers.
 var IDs = []string{Codex, Claude, Antigravity, Grok, Muse}
 
 // Reviewer is the common native review boundary for all providers.

@@ -138,10 +138,10 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
     ),
     PRIMARY KEY (run_id, stage, attempt_id),
     CHECK (completed_at >= started_at),
-    CHECK (
+    CONSTRAINT stage_attempts_provider_scope_check CHECK (
         (
             stage = 'provider'
-            AND scope IN ('codex', 'claude', 'antigravity', 'grok')
+            AND scope IN ('codex', 'claude', 'antigravity', 'grok', 'muse')
         )
         OR (
             stage = 'normalization'
@@ -178,6 +178,19 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
         OR discarded_output_sha256 IS NULL
     )
 );
+
+-- Allow Muse attempts in existing installations. The former unnamed scope
+-- constraint was assigned stage_attempts_check2 by PostgreSQL. migrate() holds
+-- the schema advisory lock and replaces it atomically, preserving history.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'stage_attempts'::regclass
+                   AND conname = 'stage_attempts_provider_scope_check') THEN
+        ALTER TABLE stage_attempts DROP CONSTRAINT stage_attempts_check2;
+        ALTER TABLE stage_attempts ADD CONSTRAINT stage_attempts_provider_scope_check
+            CHECK ((stage = 'provider' AND scope IN ('codex', 'claude', 'antigravity', 'grok', 'muse'))
+                   OR (stage = 'normalization' AND scope = 'aggregate'));
+    END IF;
+END $$;
 
 -- Widen the existing aggregate schema's allowed classifications without
 -- replacing tables or altering any historical records. migrate() holds the
