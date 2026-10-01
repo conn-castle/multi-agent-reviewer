@@ -224,6 +224,15 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 			// this inaccessible override makes the stored count equal Total.
 			d.Repositories[fmt.Sprint(MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: instances(1, 0)}
 		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, message: "Too many reviewers are enabled for installation defaults"},
+		{name: "truncated stale override cannot hide enabled inherited defaults", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(1, 0), nil
+			for _, repository := range truncatedRepositories {
+				d.Repositories[fmt.Sprint(repository.ID)] = reviewsettings.Override{Name: repository.Name, Instances: []reviewsettings.Instance{}}
+			}
+			// Disabled overrides cover the listed repositories and one stale ID,
+			// while the hidden authorized repository inherits enabled defaults.
+			d.Repositories[fmt.Sprint(MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
+		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, ready: true},
 		{name: "oversized unlisted override names feasible recovery", configure: func(d *reviewsettings.Document) {
 			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2)", rosterRepositoryID: 2},
