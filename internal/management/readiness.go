@@ -144,7 +144,9 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 	hasReviewer := len(defaultProviders) > 0 && installation.Total > len(doc.Repositories)
 	repositories := append([]Repository(nil), installation.Repositories...)
 	listed := map[int64]bool{}
-	usesDefaults := installation.Total > len(doc.Repositories)
+	// A truncated list cannot prove hidden repositories have overrides:
+	// stale or inaccessible overrides can inflate the stored count.
+	usesDefaults := installation.Truncated || installation.Total > len(doc.Repositories)
 	for _, repository := range installation.Repositories {
 		listed[repository.ID] = true
 		if _, overridden := doc.Repositories[strconv.FormatInt(repository.ID, 10)]; !overridden {

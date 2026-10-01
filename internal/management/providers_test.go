@@ -186,6 +186,10 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 		muse.Enabled = true
 		d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Reviewers: map[string]reviewsettings.Reviewer{"muse": muse}}
 	}
+	truncatedRepositories := make([]Repository, MaxListedRepositories)
+	for i := range truncatedRepositories {
+		truncatedRepositories[i] = Repository{ID: int64(i + 1), Name: fmt.Sprintf("acme/repo-%d", i+1)}
+	}
 	for _, tc := range []struct {
 		name                  string
 		configure             func(*reviewsettings.Document)
@@ -211,6 +215,15 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 			d.Defaults.Instances, d.Defaults.Reviewers = instances(11, 0), nil
 			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", Instances: instances(1, 0)}
 		}, connected: []string{"codex"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for installation defaults"},
+		{name: "truncated stale override cannot hide oversized inherited defaults", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Instances, d.Defaults.Reviewers = instances(11, 0), nil
+			for _, repository := range truncatedRepositories {
+				d.Repositories[fmt.Sprint(repository.ID)] = reviewsettings.Override{Name: repository.Name, Instances: instances(1, 0)}
+			}
+			// The hidden authorized repository (ID 1001) inherits defaults;
+			// this inaccessible override makes the stored count equal Total.
+			d.Repositories[fmt.Sprint(MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: instances(1, 0)}
+		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, message: "Too many reviewers are enabled for installation defaults"},
 		{name: "oversized unlisted override names feasible recovery", configure: func(d *reviewsettings.Document) {
 			d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: instances(11, 0)}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}, incomplete: true, truncated: true, message: "Too many reviewers are enabled for unlisted repositories: acme/unlisted (ID 2)", rosterRepositoryID: 2},
