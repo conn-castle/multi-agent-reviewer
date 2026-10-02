@@ -120,10 +120,9 @@ func (o Override) applySparse(s *Settings, defaults Settings) error {
 				item, exists := defaults.FindInstance(id)
 				fields, hasFields := o.ReviewerFields[id]
 				if !exists || (hasFields && fields.Provider != item.Provider && fields.complete()) {
-					fields, ok := o.ReviewerFields[id]
 					// Repository-only entries are explicit and complete. A disappearing
 					// installation ID with partial fields must never silently lose intent.
-					if !ok || !fields.complete() {
+					if !hasFields || !fields.complete() {
 						return failure.New(fmt.Sprintf("repository override for %s no longer matches an installation reviewer; reset its overrides or provide complete repository reviewer settings", id))
 					}
 					item = Instance{ID: id, Provider: fields.Provider}

@@ -395,6 +395,53 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 	}
 }
 
+func TestGrokPrivateGitConfigIgnoresAmbientConfiguration(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{"system", "global"} {
+		t.Run(scope, func(t *testing.T) {
+			req, root := testRequest(t)
+			bin := filepath.Join(root, "bin")
+			if err := os.MkdirAll(filepath.Join(bin, "git.xdg", "git"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// Redirect real Git's ambient config locations without changing the
+			// host configuration or the adapter's isolation environment.
+			wrapper := filepath.Join(bin, "git")
+			if err := os.Symlink(git, wrapper+".real"); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\nif [ \"$1\" = config ]; then\nexport GIT_CONFIG_SYSTEM=\"$0.system\"\nexport XDG_CONFIG_HOME=\"$0.xdg\"\nfi\nexec \"$0.real\" \"$@\"\n"
+			if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			badConfig := wrapper + ".system"
+			if scope == "global" {
+				badConfig = filepath.Join(wrapper+".xdg", "git", "config")
+			}
+			if err := os.WriteFile(badConfig, []byte("[invalid\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			runner := &captureRunner{stdout: []byte(`{"stopReason":"end_turn","text":"native review"}`)}
+			adapter := testAdapter(t, Grok, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"),
+				Runtime: filepath.Join(root, "runtime"), Runner: runner})
+			if err := adapter.Review(context.Background(), req); err != nil {
+				t.Fatalf("review with invalid ambient %s Git config: %v", scope, err)
+			}
+			config := filepath.Join(envValue(runner.spec, "HOME"), ".gitconfig")
+			cmd := exec.Command(git, "config", "--file", config, "--get-all", "safe.directory")
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+			out, err := cmd.CombinedOutput()
+			if err != nil || string(out) != req.CheckoutPath+"\n" {
+				t.Fatalf("private Git trust: got %q, err %v; want exactly %q", out, err, req.CheckoutPath)
+			}
+		})
+	}
+}
+
 func TestAntigravityModelEncodesEffortWithoutDuplicateFlag(t *testing.T) {
 	for _, effort := range []string{"low", "medium", "high"} {
 		t.Run(effort, func(t *testing.T) {

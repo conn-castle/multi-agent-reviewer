@@ -57,6 +57,17 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	savedStore := &settingsMemory{doc: partial}
 	settings.h.Settings = savedStore
 	write("settings-partial", settings.request("GET", "/settings?repository=42", nil, session))
+	resetDoc := reviewsettings.Empty()
+	label := "Stored Codex label"
+	enabled := false
+	reasoning := resetDoc.Defaults.Reviewers["codex"].Reasoning
+	resetDoc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{
+		"codex":  {Provider: "codex", Label: &label, Enabled: &enabled, SelectionOverride: reviewsettings.SelectionOverride{Model: &model, Reasoning: &reasoning}},
+		"claude": {Provider: "claude", SelectionOverride: reviewsettings.SelectionOverride{ReviewIntensity: &intensity}},
+	}}
+	settings.h.Settings = &settingsMemory{doc: resetDoc}
+	write("settings-list-reset", settings.request("GET", "/settings?repository=42", nil, session))
+	settings.h.Settings = savedStore
 	original := settings.request("GET", "/settings?repository=42", nil, session)
 	form := inheritedRepositoryForm(csrf(t, original), 0, partial.Defaults)
 	form.Del("codex_model_inherit")
@@ -67,6 +78,14 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	savedStore.err = errors.New("fixture storage failure")
 	writeOutcome("settings-save-error", settings.request("POST", "/settings", form, session), 503)
 	savedStore.err = nil
+	recovery := reviewsettings.Empty()
+	recovery.Defaults.Instances = recovery.Defaults.ReviewerInstances()[1:]
+	recovery.Defaults.Reviewers = nil
+	recovery.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{
+		"codex": {Provider: "codex", Enabled: &enabled},
+	}}
+	settings.h.Settings = &settingsMemory{doc: recovery}
+	writeOutcome("settings-recovery", settings.request("GET", "/settings?repository=42", nil, session), 503)
 
 	connection, cloud := connectionFixture(t)
 	session = connection.login(t)

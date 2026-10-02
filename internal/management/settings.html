@@ -37,13 +37,14 @@
   {{end}}
 
   {{if .Settings.Saved}}<div class="settings-notice success" role="status"><strong>Settings saved.</strong> New reviews will use this configuration. Running reviews are unchanged.</div>{{end}}
-  {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}<p>Your entries are still shown below. <a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a> to discard them.</p></div>{{end}}
+  {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}{{if not .Settings.ResolutionFailed}}<p>Your entries are still shown below. <a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a> to discard them.</p>{{end}}</div>{{end}}
 
   {{if .Settings.Repository.ID}}<form method="post" action="/settings" id="remove-overrides-form">
     <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="revision" value="{{.Settings.Revision}}"><input type="hidden" name="repository" value="{{.Settings.Repository.ID}}">
     <button class="danger" name="remove_all" value="on">Remove all repository overrides</button>
     <p class="muted">Return every setting, including reviewer membership and order, to installation inheritance.</p>
   </form>{{end}}
+  {{if not .Settings.ResolutionFailed}}
   <div id="reviewer-option-catalog" hidden>{{range .Settings.ProviderChoices}}<div data-options-provider="{{.Provider}}"><select data-options-kind="model">{{range .Models}}<option value="{{.}}">{{.}}</option>{{end}}</select><select data-options-kind="reasoning">{{range .Efforts}}<option value="{{.}}">{{.}}</option>{{end}}</select></div>{{end}}</div>
   <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if .Settings.Error}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -79,6 +80,7 @@
     </div>
   </form>
   {{if .Settings.Repository.ID}}<template id="installation-reviewer-rows">{{range .Settings.InstallationRows}}{{template "settings-row" .}}{{end}}</template>{{end}}
+  {{end}}
 </div>
 {{end}}
 

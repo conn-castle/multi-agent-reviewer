@@ -156,9 +156,12 @@ func TestSparseResolutionRejectsMissingIdentityProviderConflictAndInvalidLists(t
 	d := Empty()
 	d.Repositories["42"] = Override{Name: "acme/widget", ReviewerFields: map[string]InstanceOverride{"codex": {Provider: "codex", Enabled: ptr(false)}}}
 	rows := d.Defaults.ReviewerInstances()[1:]
-	if err := d.SetReviewerInstances(rows); err != nil {
-		t.Fatal(err)
+	if err := d.SetReviewerInstances(rows); err == nil {
+		t.Fatal("orphaning edit accepted")
 	}
+	// Validate must also catch a stored document whose defaults were changed
+	// outside the membership setter.
+	d.Defaults.Instances, d.Defaults.Reviewers = rows, nil
 	if err := d.Validate(); err == nil || !strings.Contains(err.Error(), "codex") || !strings.Contains(err.Error(), "acme/widget") {
 		t.Fatal("missing identity was silently discarded", err)
 	}

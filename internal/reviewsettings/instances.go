@@ -91,8 +91,16 @@ func (d *Document) SetReviewerInstances(items []Instance) error {
 	if err := ValidateInstances(items); err != nil {
 		return err
 	}
+	defaults := d.Defaults
+	defaults.Instances, defaults.Reviewers = append([]Instance{}, items...), nil
 	for _, id := range slices.Sorted(maps.Keys(d.Repositories)) {
 		override := d.Repositories[id]
+		if override.ReviewerOrder != nil || len(override.ReviewerFields) > 0 {
+			effective := defaults
+			if err := override.applySparse(&effective, defaults); err != nil {
+				return failure.Wrap(fmt.Sprintf("repository %s (ID %s): %s", override.Name, id, err.Error()), err)
+			}
+		}
 		for _, provider := range slices.Sorted(maps.Keys(override.Reviewers)) {
 			matched := false
 			for _, item := range items {
@@ -106,6 +114,6 @@ func (d *Document) SetReviewerInstances(items []Instance) error {
 			}
 		}
 	}
-	d.Defaults.Instances, d.Defaults.Reviewers = append([]Instance{}, items...), nil
+	d.Defaults = defaults
 	return nil
 }

@@ -1,6 +1,16 @@
 "use strict";
 
+(() => {
 const form = document.getElementById("review-settings-form");
+if (!form) {
+  let removing = false;
+  document.getElementById("remove-overrides-form")?.addEventListener("submit", event => {
+    if (removing || !window.confirm("Remove all repository overrides and inherit every installation setting?")) { event.preventDefault(); return; }
+    removing = true;
+  });
+  document.querySelector(".settings-notice.error")?.focus();
+  return;
+}
 const fieldsValue = (fields) => [...fields.querySelectorAll("input[name],select[name]")].map(input => input.type === "checkbox" ? input.checked : input.value);
 // Inactive custom inputs stay in place for inheritance restore-by-index, but
 // they are not submitted, so they must not keep the page dirty.
@@ -115,13 +125,16 @@ form.addEventListener("click", event => {
  if (control && !control.checked) { control.checked=true; control.dispatchEvent(new Event("change", {bubbles:true})); }
 });
 const listControl = document.getElementById("reviewers_inherit");
+// Removed rows no longer submit fields. Restore their loaded intent on list
+// reset, while rows still in the form retain their current edits.
+const loadedRows = new Map([...form.querySelectorAll("[data-reviewer-id]")].map(row => [row.dataset.reviewerId, row.cloneNode(true)]));
 const restoreList = () => {
  const existing = new Map([...form.querySelectorAll("[data-reviewer-id]")].map(row => [row.dataset.reviewerId,row]));
  const defaults = document.getElementById("installation-reviewer-rows").content.cloneNode(true);
  const rows = [...defaults.querySelectorAll("[data-reviewer-id]")];
  for (const row of existing.values()) row.remove();
  for (const row of rows) {
-   const saved=existing.get(row.dataset.reviewerId);
+   const saved=existing.get(row.dataset.reviewerId) || loadedRows.get(row.dataset.reviewerId)?.cloneNode(true);
    form.insertBefore(saved?.dataset.provider===row.dataset.provider ? saved : row, form.querySelector(".synthesis-heading"));
  }
  bindInheritance();
@@ -238,10 +251,11 @@ form.addEventListener("click", event => {
   const button = event.target.closest("button[data-action]");
   if (!button) return;
   const row = button.closest("[data-reviewer-id]");
-  customizeList();
   const id = row.dataset.reviewerId;
   const rows = [...form.querySelectorAll("[data-reviewer-id]")];
   const index = rows.indexOf(row);
+  if ((button.dataset.action === "up" && index === 0) || (button.dataset.action === "down" && index === rows.length-1)) return;
+  customizeList();
   const value = key => row.querySelector(`[name="${id}_${key}"]`)?.value;
   if (button.dataset.action === "remove") row.remove();
   if (button.dataset.action === "up" && index > 0) rows[index-1].before(row);
@@ -259,3 +273,4 @@ document.getElementById("remove-overrides-form")?.addEventListener("submit", eve
   if (submitting || !window.confirm(message)) { event.preventDefault(); return; }
   submitting = true;
 });
+})();

@@ -84,6 +84,7 @@ type settingsView struct {
 	EnabledCount                int
 	MaxEnabledReviewers         int
 	HasFieldErrors              bool
+	ResolutionFailed            bool
 	RepositoryError             string
 	RepositorySettingsURL       string
 	ListIncomplete              bool
@@ -245,9 +246,15 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	effective := doc.Defaults
 	if v.Repository.ID > 0 {
 		snapshot, resolveErr := doc.Resolve(v.Repository.ID)
-		if resolveErr != nil && r.PostForm.Get("remove_all") != "on" {
-			unavailable(ctx, w, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
-			return
+		if resolveErr != nil {
+			if r.Method != "GET" && r.PostForm.Get("remove_all") != "on" {
+				unavailable(ctx, w, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
+				return
+			}
+			operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
+			v.ResolutionFailed = true
+			v.Saved = false
+			v.Error = "Stored repository overrides could not be resolved. Remove all repository overrides to inherit installation defaults, or restore the matching installation reviewer first."
 		}
 		if resolveErr == nil {
 			effective = snapshot.Settings
@@ -273,6 +280,9 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0, HasDefault: true, Fields: map[string]bool{"label": true, "enabled": true, "model": true, "reasoning": true, "review_intensity": true}})
 	}
 	status := http.StatusOK
+	if v.ResolutionFailed {
+		status = http.StatusServiceUnavailable
+	}
 	// A POST re-rendered as a client outcome (conflict or invalid input) logs
 	// one rejection record before rendering; 503s log their own failure.
 	var rejection string

@@ -90,8 +90,18 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 			row.Error = "Reviewer provider does not match its installation identity or is unknown."
 		}
 		fields := reviewsettings.InstanceOverride{Provider: provider}
-		read := func(field string) *string {
-			inherited := localReset || inherit(id+"_"+field) || (!synthesis && exists && !r.PostForm.Has(id+"_provider") && v.ReviewersInherited)
+		missingRow := !synthesis && exists && !r.PostForm.Has(id+"_provider") && v.ReviewersInherited
+		storedFields := reviewsettings.InstanceOverride{}
+		if missingRow {
+			// Reset changes membership/order only. A missing matching row keeps
+			// its stored field intent; a different provider is a local identity.
+			storedFields = doc.Repositories[strconv.FormatInt(v.Repository.ID, 10)].ExplicitFields(id)
+			if storedFields.Provider != defaults.Provider {
+				storedFields = reviewsettings.InstanceOverride{}
+			}
+		}
+		read := func(field string, storedValue *string) *string {
+			inherited := localReset || inherit(id+"_"+field) || (missingRow && storedValue == nil)
 			row.Fields[field] = inherited
 			if inherited {
 				if !row.HasDefault {
@@ -99,26 +109,35 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 				}
 				return nil
 			}
-			value := submittedChoice(r, id+"_"+field)
+			if missingRow {
+				return storedValue
+			}
+			value := strings.TrimSpace(r.PostForm.Get(id + "_" + field))
+			if field != "label" {
+				value = submittedChoice(r, id+"_"+field)
+			}
 			return &value
 		}
 		if !synthesis {
-			fields.Label = read("label")
+			fields.Label = read("label", storedFields.Label)
 			row.Label = row.DefaultLabel
 			if fields.Label != nil {
 				row.Label = *fields.Label
 			}
-			row.Fields["enabled"] = localReset || inherit(id+"_enabled") || (exists && !r.PostForm.Has(id+"_provider") && v.ReviewersInherited)
+			row.Fields["enabled"] = localReset || inherit(id+"_enabled") || (missingRow && storedFields.Enabled == nil)
 			row.Enabled = row.DefaultEnabled
 			if !row.Fields["enabled"] {
 				enabled := r.PostForm.Get(id+"_enabled") == "on"
+				if missingRow {
+					enabled = *storedFields.Enabled
+				}
 				fields.Enabled = &enabled
 				row.Enabled = enabled
 			} else if !exists {
 				row.Error = "Repository-only reviewers need explicit complete settings."
 			}
 		}
-		fields.Model = read("model")
+		fields.Model = read("model", storedFields.Model)
 		row.Model = row.DefaultModel
 		if fields.Model != nil {
 			row.Model = *fields.Model
@@ -129,7 +148,7 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 				fields.Model = &row.Model
 			}
 		}
-		fields.Reasoning = read("reasoning")
+		fields.Reasoning = read("reasoning", storedFields.Reasoning)
 		row.Reasoning = row.DefaultReasoning
 		if fields.Reasoning != nil {
 			row.Reasoning = *fields.Reasoning
@@ -150,7 +169,7 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 		}
 		row.ReviewIntensity = row.DefaultReviewIntensity
 		if provider == "claude" {
-			fields.ReviewIntensity = read("review_intensity")
+			fields.ReviewIntensity = read("review_intensity", storedFields.ReviewIntensity)
 			if fields.ReviewIntensity != nil {
 				row.ReviewIntensity = *fields.ReviewIntensity
 			}

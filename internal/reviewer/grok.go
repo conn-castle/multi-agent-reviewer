@@ -34,7 +34,7 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	// by both native discovery and CLI Git, without changing checkout ownership.
 	gitConfig := filepath.Join(runtime.Home, ".gitconfig")
 	configure := exec.CommandContext(ctx, "git", "config", "--file", gitConfig, "safe.directory", req.CheckoutPath)
-	configure.Env = []string{"PATH=" + os.Getenv("PATH")}
+	configure.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
 	if err := configure.Run(); err != nil {
 		return inv.finish(classified(provider, "runtime", LaunchFailed, "private Git configuration could not be created"))
 	}

@@ -21,7 +21,7 @@ test.beforeAll(async () => {
   if (generated.error || generated.status !== 0) {
     throw new Error(`management page fixture generation failed: ${generated.error?.message ?? generated.stderr}`);
   }
-  pages = Object.fromEntries(['settings-installation', 'settings-repository', 'settings-partial', 'settings-conflict', 'settings-save-error', 'connection-waiting', 'connection-complete', 'connection-response']
+  pages = Object.fromEntries(['settings-installation', 'settings-repository', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-conflict', 'settings-save-error', 'connection-waiting', 'connection-complete', 'connection-response']
     .map(name => [name, readFileSync(join(fixtures, `${name}.html`), 'utf8')]));
   const assets = {
     '/assets/settings.js': readFileSync(join(root, 'internal/management/settings.js')),
@@ -44,7 +44,7 @@ test.beforeAll(async () => {
       response.end();
       return;
     }
-    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    response.writeHead(key === 'settings-recovery' ? 503 : 200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(pages[key]);
   });
   await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
@@ -245,6 +245,133 @@ test('list operations customize structure while reset preserves matching field o
   await expect(page.locator('#codex_model')).toBeDisabled();
   expect(errors).toEqual([]);
 });
+
+test('no-op reviewer moves retain inherited membership when another setting is saved', async ({ page }) => {
+  await page.goto(`${baseURL}/settings?repository=42`);
+  const rows = page.locator('#review-settings-form [data-reviewer-id]');
+  const original = await rows.evaluateAll(rows => rows.map(row => row.dataset.reviewerId));
+  await rows.first().getByRole('button', { name: /^Move .+ up$/ }).click();
+  await rows.last().getByRole('button', { name: /^Move .+ down$/ }).click();
+  await expect(page.locator('#reviewers_inherit')).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Save repository settings', exact: true })).toBeDisabled();
+  expect(await rows.evaluateAll(rows => rows.map(row => row.dataset.reviewerId))).toEqual(original);
+  await page.locator('[name=followups_inherit]').uncheck();
+  await page.locator('#automatic_followups').fill('1');
+  await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+  const submitted = page.waitForRequest(request => request.method() === 'POST');
+  await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
+  const body = new URLSearchParams((await submitted).postData());
+  expect(body.get('reviewers_inherit')).toBe('on');
+  expect(body.get('automatic_followups')).toBe('1');
+  await expect(page.getByRole('button', { name: 'Save repository settings', exact: true })).toBeDisabled();
+  await rows.first().getByRole('button', { name: /^Move .+ down$/ }).click();
+  await expect(page.locator('#reviewers_inherit')).not.toBeChecked();
+  expect(await rows.evaluateAll(rows => rows.map(row => row.dataset.reviewerId))).toEqual([original[1], original[0], ...original.slice(2)]);
+});
+
+test('removing every reviewer submits an empty customized list with other edits', async ({ page }) => {
+  await page.goto(`${baseURL}/settings?repository=42`);
+  const rows = page.locator('#review-settings-form [data-reviewer-id]');
+  while (await rows.count()) await rows.first().getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(page.locator('#reviewers_inherit')).not.toBeChecked();
+  await expect(page.locator('#reviewer-summary')).toHaveText('0 of 10 enabled');
+  await expect(page.locator('#reviews-paused')).toBeVisible();
+  await page.locator('[name=followups_inherit]').uncheck();
+  await page.locator('#automatic_followups').fill('0');
+  await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+  const submitted = page.waitForRequest(request => request.method() === 'POST');
+  await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
+  const body = new URLSearchParams((await submitted).postData());
+  expect(body.has('reviewer_order')).toBe(false);
+  expect(body.has('reviewers_inherit')).toBe(false);
+  expect(body.get('automatic_followups')).toBe('0');
+});
+
+for (const javaScriptEnabled of [true, false]) {
+  test(`unresolved overrides have a recovery action without a guessed settings form (JavaScript ${javaScriptEnabled})`, async ({ browser }) => {
+    const context = await browser.newContext({ javaScriptEnabled });
+    try {
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      const response = await page.goto(`${baseURL}/settings?repository=42&fixture=settings-recovery`);
+      expect(response.status()).toBe(503);
+      await expect(page.getByRole('alert')).toContainText('could not be resolved');
+      await expect(page.locator('#review-settings-form')).toHaveCount(0);
+      const remove = page.getByRole('button', { name: 'Remove all repository overrides', exact: true });
+      await expect(remove).toBeEnabled();
+      if (javaScriptEnabled) {
+        page.once('dialog', dialog => dialog.dismiss());
+        await remove.click();
+        await expect(remove).toBeEnabled();
+        page.once('dialog', dialog => dialog.accept());
+      }
+      await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+      const submitted = page.waitForRequest(request => request.method() === 'POST');
+      await remove.click();
+      const body = new URLSearchParams((await submitted).postData());
+      expect(body.get('remove_all')).toBe('on');
+      expect(body.get('repository')).toBe('42');
+      expect(body.get('revision')).toBe('0');
+      expect(body.get('csrf')).toBeTruthy();
+      expect(body.has('reviewer_order')).toBe(false);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+for (const action of ['reset button', 'inherit checkbox']) {
+  test(`list ${action} restores removed rows with initially loaded overrides`, async ({ page }) => {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-list-reset`);
+    const rows = page.locator('#review-settings-form [data-reviewer-id]');
+    const count = await rows.count();
+    const reasoning = await page.locator('#codex_reasoning').inputValue();
+    await page.locator('#claude_review_intensity').selectOption('high');
+    await page.locator('#codex_label').fill('Removed unsaved edit');
+    await page.getByRole('button', { name: 'Add reviewer', exact: true }).click();
+    await rows.first().getByRole('button', { name: 'Remove', exact: true }).click();
+    const reset = async () => action === 'reset button'
+      ? page.getByRole('button', { name: 'Reset reviewer list to installation', exact: true }).click()
+      : page.getByLabel('Use the installation reviewer list', { exact: true }).check();
+    await reset();
+    await expect(rows).toHaveCount(count);
+    await expect(page.locator('#codex_label')).toHaveValue('Stored Codex label');
+    await expect(page.locator('#codex_model')).toHaveValue('future-codex');
+    await expect(page.locator('#codex_reasoning')).toHaveValue(reasoning);
+    await expect(page.locator('[name=codex_enabled]')).not.toBeChecked();
+    for (const field of ['label', 'enabled', 'model', 'reasoning']) {
+      await expect(page.locator(`[name=codex_${field}_inherit]`)).not.toBeChecked();
+    }
+    await expect(page.locator('#claude_review_intensity')).toHaveValue('high');
+    // Repeated resets use an independent copy of the loaded intent.
+    await page.locator('#codex_label').fill('Another removed edit');
+    await rows.first().getByRole('button', { name: 'Remove', exact: true }).click();
+    await reset();
+    await expect(page.locator('#codex_label')).toHaveValue('Stored Codex label');
+    // Restored inheritance listeners still work.
+    await rows.first().getByRole('button', { name: 'Reset label to installation', exact: true }).click();
+    await expect(page.locator('[name=codex_label_inherit]')).toBeChecked();
+    await page.locator('[name=codex_label_inherit]').uncheck();
+    await expect(page.locator('#codex_label')).toHaveValue('Stored Codex label');
+    await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+    const submitted = page.waitForRequest(request => request.method() === 'POST');
+    await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
+    const body = new URLSearchParams((await submitted).postData());
+    expect(body.get('reviewers_inherit')).toBe('on');
+    expect(body.get('codex_label')).toBe('Stored Codex label');
+    expect(body.get('codex_model')).toBe('future-codex');
+    expect(body.get('codex_reasoning')).toBe(reasoning);
+    expect(body.has('codex_enabled')).toBe(false);
+    expect(body.has('codex_enabled_inherit')).toBe(false);
+    expect(body.get('claude_review_intensity')).toBe('high');
+    expect(body.getAll('reviewer_order')).toEqual(['codex', 'claude', 'antigravity', 'grok', 'muse']);
+    expect(errors).toEqual([]);
+  });
+}
 
 test('saved partial settings and failed saves retain field provenance and custom choices', async ({ page }) => {
   const errors=[];page.on('pageerror',error=>errors.push(error.message));

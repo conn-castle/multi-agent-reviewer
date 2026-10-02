@@ -87,3 +87,57 @@ func TestReviewerInstancesRejectAmbiguityAndUnsupportedSettings(t *testing.T) {
 		t.Fatal("Claude-only intensity silently accepted for Grok")
 	}
 }
+
+func TestSetReviewerInstancesValidatesSparseReferencesBeforeMutation(t *testing.T) {
+	for _, kind := range []string{"inherited", "custom-partial", "custom-complete", "provider-change"} {
+		t.Run(kind, func(t *testing.T) {
+			d := Empty()
+			items := d.Defaults.ReviewerInstances()
+			codex := items[0]
+			enabled := false
+			fields := InstanceOverride{Provider: "codex", Enabled: &enabled}
+			o := Override{Name: "acme/widget", ReviewerFields: map[string]InstanceOverride{"codex": fields}}
+			if kind == "custom-partial" || kind == "custom-complete" {
+				order := []string{"codex"}
+				o.ReviewerOrder = &order
+			}
+			if kind == "custom-complete" {
+				fields.Label = &codex.Label
+				fields.Model = &codex.Model
+				fields.Reasoning = &codex.Reasoning
+				o.ReviewerFields["codex"] = fields
+			}
+			d.Repositories["42"] = o
+			if err := d.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated := items[1:]
+			if kind == "provider-change" {
+				updated = append([]Instance{}, items...)
+				updated[0].Provider = "grok"
+			}
+			err = d.SetReviewerInstances(updated)
+			if kind == "custom-complete" {
+				if err != nil {
+					t.Fatal("complete local reviewer should survive removal from defaults", err)
+				}
+				s, err := d.Resolve(42)
+				if err != nil || len(s.Settings.Instances) != 1 || s.Settings.Instances[0].Model != codex.Model {
+					t.Fatal("complete local reviewer lost", s, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "acme/widget") || !strings.Contains(err.Error(), "codex") {
+				t.Fatal("invalid identity change accepted", err)
+			}
+			after, err := json.Marshal(d)
+			if err != nil || string(before) != string(after) {
+				t.Fatal("rejected update mutated the settings document", err)
+			}
+		})
+	}
+}

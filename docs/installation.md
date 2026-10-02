@@ -533,9 +533,10 @@ may use the same provider, model, and reasoning; each runs independently with a
 stable reviewer ID and editable label. At most 10 reviewers can be enabled per
 repository: for the installation defaults and for each repository's effective
 settings that resolve. A save checks every such scope, not only the one being
-edited; an override that no longer resolves against the defaults is not
-checked on save, and its reviews are refused (the webhook replies 503) until
-it is fixed. The page shows "N of 10 enabled", and a save that enables more is
+edited; a historical override that no longer resolves against the defaults is
+not checked on save, and its reviews are refused (the webhook replies 503) until
+it is fixed. A sparse override that would no longer resolve is refused on save
+(see below). The page shows "N of 10 enabled", and a save that enables more is
 refused with a 400 whose message names the scope, the count, and the limit,
 for example "Settings were not saved: repository acme/widget (ID 42): 11
 reviewers are enabled, but at most 10 reviewers can be enabled per repository;
@@ -606,7 +607,13 @@ fields for matching installation reviewer IDs. Repository-only reviewers require
 complete explicit selections. **Reset reviewer list to installation** restores
 membership/order, removes repository-only reviewers, and preserves submitted
 field overrides for matching installation IDs. Field reset restores just that
-field. **Remove all repository overrides** restores every field and the list.
+field. Rows removed from the unsaved form restore their initially loaded field
+overrides when the list is reset; rows still submitted keep their current edits.
+Saving a row removal deletes its field overrides, so a later list reset cannot
+restore them. **Remove all repository overrides** restores every field and the list.
+If stored repository overrides cannot resolve, the page shows an error and this
+removal action without an editable settings form. Remove the overrides or restore
+the matching installation reviewer to recover the repository's settings.
 The server enforces inheritance, repository access, CSRF and revision checks even
 without JavaScript; failed saves and conflicts keep edits visible for retry.
 
