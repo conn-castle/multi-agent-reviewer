@@ -3,11 +3,14 @@
 (() => {
 const form = document.getElementById("review-settings-form");
 if (!form) {
-  // Native navigation can be canceled or restored from history. Keep this
-  // control usable; the server's revision check protects repeated removals.
+  // Canceled submission and restored pages must release the removal guard.
+  let removing = false;
+  window.addEventListener("pageshow", () => { removing = false; });
   document.getElementById("remove-overrides-form")?.addEventListener("submit", event => {
     if (event.defaultPrevented) return;
-    if (!window.confirm("Remove all repository overrides and inherit every installation setting?")) event.preventDefault();
+    if (removing || !window.confirm("Remove all repository overrides and inherit every installation setting?")) { event.preventDefault(); return; }
+    removing = true;
+    setTimeout(() => { if (event.defaultPrevented) removing = false; }, 0);
   });
   document.querySelector(".settings-notice.error")?.focus();
   return;

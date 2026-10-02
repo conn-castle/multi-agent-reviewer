@@ -37,7 +37,7 @@
   {{end}}
 
   {{if .Settings.Saved}}<div class="settings-notice success" role="status"><strong>Settings saved.</strong> New reviews will use this configuration. Running reviews are unchanged.</div>{{end}}
-  {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}<p>{{if not .Settings.ResolutionFailed}}Your entries are still shown below. {{end}}<a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a>{{if .Settings.ResolutionFailed}} to load the current revision before retrying{{else}} to discard them{{end}}.</p></div>{{end}}
+  {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}<p>{{if .Settings.EditsSubmitted}}Your entries are still shown below. {{end}}<a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a>{{if .Settings.ReloadBeforeRetry}} to load the current revision before retrying{{else}} to discard them{{end}}.</p></div>{{end}}
 
   {{if .Settings.Repository.ID}}<form method="post" action="/settings" id="remove-overrides-form">
     <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="revision" value="{{.Settings.Revision}}"><input type="hidden" name="repository" value="{{.Settings.Repository.ID}}">
@@ -46,7 +46,7 @@
   </form>{{end}}
   {{if not .Settings.ResolutionFailed}}
   <div id="reviewer-option-catalog" hidden>{{range .Settings.ProviderChoices}}<div data-options-provider="{{.Provider}}"><select data-options-kind="model">{{range .Models}}<option value="{{.}}">{{.}}</option>{{end}}</select><select data-options-kind="reasoning">{{range .Efforts}}<option value="{{.}}">{{.}}</option>{{end}}</select></div>{{end}}</div>
-  <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if .Settings.Error}}true{{else}}false{{end}}">
+  <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if and .Settings.Error .Settings.EditsSubmitted}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="revision" value="{{.Settings.Revision}}">
     <input type="hidden" name="reviewer_list_version" value="2">
@@ -74,8 +74,8 @@
     {{template "settings-row" .}}
     {{end}}
     <details class="settings-help"><summary>About models and reasoning</summary><p>Suggested choices were captured from Agent Layer dispatch options. Choose Custom for another native model ID or effort. Gemini variants determine their own effort. Saving checks format and known variant constraints; availability and account access are checked when a review runs.</p><p>Models can differ in quality, speed, and subscription usage. No model call is made when you save settings.</p></details>
-    <div class="settings-save-bar" data-dirty="{{if .Settings.Error}}true{{else}}false{{end}}">
-      <div><strong id="settings-dirty" role="status">{{if .Settings.Error}}Not saved{{else}}No unsaved changes{{end}}</strong><small>Applies to new reviews only</small></div>
+    <div class="settings-save-bar" data-dirty="{{if and .Settings.Error .Settings.EditsSubmitted}}true{{else}}false{{end}}">
+      <div><strong id="settings-dirty" role="status">{{if and .Settings.Error .Settings.EditsSubmitted}}Not saved{{else}}No unsaved changes{{end}}</strong><small>Applies to new reviews only</small></div>
       <div class="actions"><a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}" id="settings-discard">Discard changes</a><button type="submit">Save {{if .Settings.Repository.ID}}repository settings{{else}}installation defaults{{end}}</button></div>
     </div>
   </form>

@@ -615,8 +615,11 @@ If stored repository overrides cannot resolve, the page shows an error and this
 removal action without an editable settings form. Remove the overrides or restore
 the matching installation reviewer to recover the repository's settings.
 If removal is refused, no settings have been changed; the error identifies the
-affected saved settings. **Reload saved settings** loads the current revision
-before retrying, including after a revision conflict.
+affected saved settings. Repair that scope first: reduce enabled reviewers for
+a roster-limit error, or restore the matching installation reviewer ID and
+provider for an unresolved reviewer reference. If a storage failure leaves
+removal unconfirmed, reload to check the saved state. **Reload saved settings**
+loads the current revision before retrying, including after a revision conflict.
 The server enforces inheritance, repository access, CSRF and revision checks even
 without JavaScript; failed editor saves and conflicts keep submitted edits visible
 for retry.

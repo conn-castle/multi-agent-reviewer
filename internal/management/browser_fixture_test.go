@@ -78,6 +78,24 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	savedStore.err = errors.New("fixture storage failure")
 	writeOutcome("settings-save-error", settings.request("POST", "/settings", form, session), 503)
 	savedStore.err = nil
+	removalStore := &settingsMemory{doc: partial, err: errors.New("fixture storage failure")}
+	settings.h.Settings = removalStore
+	remove := url.Values{"csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
+	writeOutcome("settings-removal-unconfirmed", settings.request("POST", "/settings", remove, session), 503)
+	removalStore.doc.Revision = 1
+	removalStore.err = nil
+	write("settings-removal-current", settings.request("GET", "/settings?repository=42", nil, session))
+	settings.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
+	removalStore.doc.Revision = 0
+	removalStore.err = errors.New("fixture storage failure")
+	remove = url.Values{"csrf": {csrf(t, original)}, "revision": {"0"}, "remove_inaccessible": {"42"}}
+	writeOutcome("settings-inaccessible-removal-unconfirmed", settings.request("POST", "/settings", remove, session), 503)
+	removalStore.doc.Revision = 1
+	removalStore.err = nil
+	write("settings-inaccessible-removal-current", settings.request("GET", "/settings", nil, session))
+	settings.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+	}
 	recovery := reviewsettings.Empty()
 	recovery.Defaults.Instances = recovery.Defaults.ReviewerInstances()[1:]
 	recovery.Defaults.Reviewers = nil
@@ -88,7 +106,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	settings.h.Settings = recoveryStore
 	writeOutcome("settings-recovery", settings.request("GET", "/settings?repository=42", nil, session), 503)
 	recoveryStore.doc.Revision = 1
-	remove := url.Values{"csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
+	remove = url.Values{"csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
 	writeOutcome("settings-recovery-conflict", settings.request("POST", "/settings", remove, session), 409)
 	writeOutcome("settings-recovery-current", settings.request("GET", "/settings?repository=42", nil, session), 503)
 

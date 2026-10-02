@@ -184,6 +184,7 @@ func TestUnresolvedRepositoryOverridesHaveAccessibleRecovery(t *testing.T) {
 				if w.Code != want || !strings.Contains(w.Body.String(), `href="/settings?repository=42">Reload saved settings</a>`) || strings.Contains(w.Body.String(), "edits are preserved below") {
 					t.Fatal("failed recovery misreports its outcome or lacks reload", w.Code, w.Body.String())
 				}
+				assertRemovalFailureGuidance(t, w.Body.String(), "/settings?repository=42")
 			}
 			store.err = nil
 			logs.buf.Reset()
@@ -231,8 +232,25 @@ func TestRecoveryRefusalForMultipleInvalidOverridesCanRestoreDefaults(t *testing
 	if w.Code != 400 || table.puts != 0 || !strings.Contains(w.Body.String(), "acme/other") || !strings.Contains(w.Body.String(), "No settings were changed") || strings.Contains(w.Body.String(), "Check the values below") || !strings.Contains(w.Body.String(), `href="/settings?repository=42">Reload saved settings</a>`) {
 		t.Fatal("invalid removal weakened validation or misdirected recovery", w.Code, w.Body.String())
 	}
+	assertRemovalFailureGuidance(t, w.Body.String(), "/settings?repository=42")
+	if !strings.Contains(w.Body.String(), "restore the matching installation reviewer ID and provider") || strings.Contains(w.Body.String(), "named above") {
+		t.Fatal("unresolved reviewer refusal has no concrete repair guidance", w.Body.String())
+	}
 	logs.none("management_operation_failed")
 	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"response_status": 400})
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 43, Name: "acme/other"}}}, nil
+	}
+	page = f.request("GET", "/settings", nil, cookie)
+	inaccessible := removalForm(csrf(t, page), true)
+	inaccessible.Set("revision", "1")
+	logs.buf.Reset()
+	w = f.request("POST", "/settings", inaccessible, cookie)
+	if w.Code != 400 || table.puts != 0 || !strings.Contains(w.Body.String(), "repository acme/other (ID 43)") || !strings.Contains(w.Body.String(), "restore the matching installation reviewer ID and provider") {
+		t.Fatal("inaccessible removal refusal lacks its scope or repair guidance", w.Code, w.Body.String())
+	}
+	assertRemovalFailureGuidance(t, w.Body.String(), "/settings")
+	logs.none("management_operation_failed")
 	loaded, err := store.Load(context.Background())
 	if err != nil || len(loaded.Repositories) != 2 {
 		t.Fatal("refused removal altered the stored document", loaded, err)
@@ -265,6 +283,61 @@ func TestRecoveryRefusalForMultipleInvalidOverridesCanRestoreDefaults(t *testing
 			t.Fatal("repaired override still unresolved", id, err)
 		}
 	}
+}
+
+func assertRemovalFailureGuidance(t *testing.T, body, reloadURL string) {
+	t.Helper()
+	if !strings.Contains(body, `href="`+reloadURL+`">Reload saved settings</a> to load the current revision before retrying`) || strings.Contains(body, "Your entries are still shown below") || strings.Contains(body, "to discard them") || strings.Contains(body, "save these again") || strings.Contains(body, "not the ones shown below") || strings.Contains(body, `data-unsaved="true"`) {
+		t.Fatal("removal error uses editor guidance", body)
+	}
+}
+
+func TestRemovalFailuresUseReloadGuidance(t *testing.T) {
+	for _, inaccessible := range []bool{false, true} {
+		for _, saveErr := range []error{reviewsettings.ErrConflict, errors.New("fixture storage failure"), reviewsettings.ErrTooLarge} {
+			t.Run(strconv.FormatBool(inaccessible)+"/"+saveErr.Error(), func(t *testing.T) {
+				f := newFixture(t)
+				d := reviewsettings.Empty()
+				d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"codex": d.Defaults.Reviewers["codex"]}}
+				f.h.Settings = &settingsMemory{doc: d, err: saveErr}
+				f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+					if inaccessible {
+						return InstallationStatus{}, nil
+					}
+					return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+				}
+				settingsURL := "/settings?repository=42"
+				if inaccessible {
+					settingsURL = "/settings"
+				}
+				cookie := f.login(t)
+				page := f.request("GET", settingsURL, nil, cookie)
+				form := removalForm(csrf(t, page), inaccessible)
+				w := f.request("POST", "/settings", form, cookie)
+				want := 503
+				if errors.Is(saveErr, reviewsettings.ErrConflict) {
+					want = 409
+				} else if errors.Is(saveErr, reviewsettings.ErrTooLarge) {
+					want = 400
+				}
+				if w.Code != want {
+					t.Fatal("removal returned wrong outcome", w.Code, w.Body.String())
+				}
+				assertRemovalFailureGuidance(t, w.Body.String(), settingsURL)
+			})
+		}
+	}
+}
+
+func removalForm(token string, inaccessible bool) url.Values {
+	form := url.Values{"csrf": {token}, "revision": {"0"}}
+	if inaccessible {
+		form.Set("remove_inaccessible", "42")
+	} else {
+		form.Set("repository", "42")
+		form.Set("remove_all", "on")
+	}
+	return form
 }
 
 func TestSparseRepositoryHTTPIntentPropagationResetAndRemoval(t *testing.T) {

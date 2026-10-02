@@ -85,6 +85,8 @@ type settingsView struct {
 	MaxEnabledReviewers         int
 	HasFieldErrors              bool
 	ResolutionFailed            bool
+	EditsSubmitted              bool
+	ReloadBeforeRetry           bool
 	RepositoryError             string
 	RepositorySettingsURL       string
 	ListIncomplete              bool
@@ -255,6 +257,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
 			}
 			v.ResolutionFailed = true
+			v.ReloadBeforeRetry = true
 			v.Saved = false
 			v.Error = "Stored repository overrides could not be resolved. Remove all repository overrides to inherit installation defaults, or restore the matching installation reviewer first."
 		}
@@ -306,6 +309,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			removeID = id
 		}
 		if removeID != "" {
+			v.ReloadBeforeRetry = true
 			// removeID names a stored override (checked above).
 			rejectionRepository = removeID
 			if revision != doc.Revision {
@@ -320,7 +324,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				} else if rejected := saveRejection(err); rejected != "" {
 					// The removed override is gone, so a refusal concerns
 					// other saved settings.
-					v.Error = saveRejectionMessage(err, true)
+					v.Error = removalRejectionMessage(err)
 					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
 					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", removeID)
@@ -341,6 +345,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				}
 			}
 		} else {
+			v.EditsSubmitted = true
 			updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
 			sparseForm := r.PostForm.Get("reviewer_list_version") == "2" && v.Repository.ID > 0
 			listForm := r.PostForm.Get("reviewer_list_version") == "1" || r.PostForm.Get("reviewer_list_version") == "2"
@@ -500,7 +505,9 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					v.Error = err.Error()
 					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
 				} else if rejected := saveRejection(err); rejected != "" {
-					v.Error = saveRejectionMessage(err, errors.Is(err, reviewsettings.ErrTooManyReviewers) && rosterOutsideEdit(doc, v.Repository.ID))
+					outsideEdit := errors.Is(err, reviewsettings.ErrTooManyReviewers) && rosterOutsideEdit(doc, v.Repository.ID)
+					v.ReloadBeforeRetry = outsideEdit
+					v.Error = saveRejectionMessage(err, outsideEdit)
 					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
 					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", v.Repository.ID)
@@ -672,9 +679,8 @@ func rosterOutsideEdit(doc reviewsettings.Document, repositoryID int64) bool {
 // saveRejectionMessage is the page text for a Save the document's validation
 // refused. Validation messages are MAR-authored and name the rule and the
 // scope to fix, so the specific one is shown; Save always carries one. When
-// the refusal concerns other saved settings (outsideEdit), the values on the
-// page are not the cause, so the page says to fix that scope. A removal always
-// concerns other settings; editor saves can identify outside roster refusals.
+// the roster refusal concerns other saved settings (outsideEdit), the values
+// on the page are not the cause, so the page says to fix that scope.
 func saveRejectionMessage(err error, outsideEdit bool) string {
 	if errors.Is(err, reviewsettings.ErrTooLarge) {
 		return fmt.Sprintf("Settings were not saved: they would exceed the %d KiB settings storage limit. Remove unused repository overrides (set repositories to inherit the installation defaults, or remove stored overrides without GitHub access) and save again.", reviewsettings.MaxDocumentBytes/1024)
@@ -684,13 +690,25 @@ func saveRejectionMessage(err error, outsideEdit bool) string {
 		message = reviewsettings.ErrInvalid.Error()
 	}
 	message = "Settings were not saved: " + strings.TrimSuffix(message, ".") + "."
-	if outsideEdit {
-		if errors.Is(err, reviewsettings.ErrTooManyReviewers) {
-			return message + " Those settings are not the ones shown below: open them from Installation or repository above and reduce their enabled reviewers (or remove the stored override if the GitHub App can no longer access that repository), then save these again."
-		}
-		return message + " Fix the affected saved settings named above, then reload and retry. No settings were changed."
+	if outsideEdit && errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+		return message + " Those settings are not the ones shown below: open them from Installation or repository above and reduce their enabled reviewers (or remove the stored override if the GitHub App can no longer access that repository), then save these again."
 	}
 	return message + " Check the values below and save again."
+}
+
+func removalRejectionMessage(err error) string {
+	if errors.Is(err, reviewsettings.ErrTooLarge) {
+		return fmt.Sprintf("Repository overrides were not removed: settings would exceed the %d KiB storage limit. No settings were changed. Remove unused repository overrides, then reload saved settings and retry the removal.", reviewsettings.MaxDocumentBytes/1024)
+	}
+	message := failure.Message(err)
+	if message == "" {
+		message = reviewsettings.ErrInvalid.Error()
+	}
+	message = "Repository overrides were not removed: " + strings.TrimSuffix(message, ".") + ". No settings were changed."
+	if errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+		return message + " Open the affected saved settings from Installation or repository above and reduce their enabled reviewers (or remove that stored override if the GitHub App can no longer access its repository). Then reload saved settings and retry the removal."
+	}
+	return message + " Fix this error in the identified saved scope. For unresolved reviewer references, restore the matching installation reviewer ID and provider from Installation, or reset the affected repository override. Then reload saved settings and retry the removal."
 }
 
 func antigravityModelID(value string) string {
