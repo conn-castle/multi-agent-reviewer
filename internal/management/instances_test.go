@@ -148,9 +148,61 @@ func TestRosterRefusalFromAnotherScopeDoesNotBlameTheEditedValues(t *testing.T) 
 	if w.Code != 400 || !strings.Contains(body, reviewsettings.ErrTooManyReviewers.Error()) || strings.Contains(body, "Check the values below") || !strings.Contains(body, "Those settings are not the ones shown below") {
 		t.Fatalf("status %d:\n%s", w.Code, body)
 	}
+	if !strings.Contains(body, "Your entries are still shown below") || !strings.Contains(body, "load the current revision before retrying") || strings.Contains(body, "to discard them") {
+		t.Fatal("outside-scope refusal has misleading reload guidance", body)
+	}
 	assertFields(t, logs.find("management_request_rejected", "too_many_reviewers"), map[string]any{"repository_id": 43, "max_enabled_reviewers": reviewsettings.MaxEnabledReviewers})
 	if table.puts != 0 {
 		t.Fatal("settings were written")
+	}
+}
+
+func TestRosterRefusalDuringRemovalUsesRemovalGuidance(t *testing.T) {
+	for _, mode := range []string{"resolved", "unresolved", "inaccessible"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			d := reviewsettings.Empty()
+			d.Revision = 1
+			var instances []reviewsettings.Instance
+			for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
+				instances = append(instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%02d", i), Provider: "codex", Label: fmt.Sprintf("Codex %d", i), Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}})
+			}
+			d.Repositories["43"] = reviewsettings.Override{Name: "acme/crowded", Instances: instances}
+			d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"codex": d.Defaults.Reviewers["codex"]}}
+			if mode == "unresolved" {
+				enabled := false
+				d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{"codex": {Provider: "codex", Enabled: &enabled}}}
+				d.Defaults.Instances = d.Defaults.ReviewerInstances()[1:]
+				d.Defaults.Reviewers = nil
+			}
+			raw, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			table := &settingsTable{item: map[string]dynamodbtypes.AttributeValue{"data": &dynamodbtypes.AttributeValueMemberS{Value: string(raw)}, "revision": &dynamodbtypes.AttributeValueMemberN{Value: "1"}}}
+			f.h.Settings = reviewsettings.DynamoStore{API: table, Table: "settings"}
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+				repos := []Repository{{ID: 43, Name: "acme/crowded"}}
+				if mode != "inaccessible" {
+					repos = append(repos, Repository{ID: 42, Name: "acme/widget"})
+				}
+				return InstallationStatus{Repositories: repos}, nil
+			}
+			settingsURL := "/settings?repository=42"
+			if mode == "inaccessible" {
+				settingsURL = "/settings"
+			}
+			cookie := f.login(t)
+			page := f.request("GET", settingsURL, nil, cookie)
+			form := removalForm(csrf(t, page), mode == "inaccessible")
+			form.Set("revision", "1")
+			w := f.request("POST", "/settings", form, cookie)
+			body := html.UnescapeString(w.Body.String())
+			if w.Code != 400 || table.puts != 0 || !strings.Contains(body, "repository acme/crowded (ID 43)") || !strings.Contains(body, "No settings were changed") || !strings.Contains(body, "reduce their enabled reviewers") || !strings.Contains(body, "retry the removal") {
+				t.Fatal("removal roster refusal lacks its scope or recovery action", w.Code, body)
+			}
+			assertRemovalFailureGuidance(t, body, settingsURL)
+		})
 	}
 }
 
@@ -159,19 +211,33 @@ func TestChangingDefaultListPreservesLegacyRepositoryCustomization(t *testing.T)
 	custom := d.Defaults.Reviewers["claude"]
 	custom.Model = "opus"
 	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": custom}}
-	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err != nil {
+	items := d.Defaults.ReviewerInstances()
+	items[0].Model = "future-codex"
+	if err := d.SetReviewerInstances(items); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := d.Resolve(42)
 	if err != nil {
 		t.Fatal(err)
 	}
-	item, ok := snapshot.Settings.FindInstance("claude")
-	if !ok || item.Model != "opus" || len(snapshot.Settings.ReviewerInstances()) != 5 {
-		t.Fatal("repository override changed", snapshot)
+	claude, _ := snapshot.Settings.FindInstance("claude")
+	codex, _ := snapshot.Settings.FindInstance("codex")
+	if claude.Model != "opus" || codex.Model != "future-codex" || d.Repositories["42"].Instances != nil {
+		t.Fatal("legacy override froze an inherited row", snapshot)
+	}
+	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err == nil || !strings.Contains(err.Error(), "acme/widget") || !strings.Contains(err.Error(), "claude") {
+		t.Fatal("legacy override identity removed without a specific refusal", err)
+	}
+	snapshot, err = d.Resolve(42)
+	if err != nil || len(snapshot.Settings.ReviewerInstances()) != 5 {
+		t.Fatal("refused edit changed defaults", err)
+	}
+	delete(d.Repositories, "42")
+	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err != nil {
+		t.Fatal(err)
 	}
 	inherited, err := d.Resolve(43)
 	if err != nil || len(inherited.Settings.ReviewerInstances()) != 0 {
-		t.Fatal("fully inherited repository did not track defaults", err)
+		t.Fatal("reset did not allow removing installation list", err)
 	}
 }

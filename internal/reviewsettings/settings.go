@@ -42,13 +42,16 @@ type Settings struct {
 	Synthesis          Selection           `json:"synthesis"`
 }
 
-// Override replaces complete reviewer rows; omitted rows remain inherited.
+// Override retains historical complete overrides and optional sparse exceptions.
 type Override struct {
-	Instances          []Instance          `json:"reviewer_instances"`
-	AutomaticFollowups *int                `json:"automatic_followups,omitempty"`
-	Name               string              `json:"name"`
-	Reviewers          map[string]Reviewer `json:"reviewers,omitempty"`
-	Synthesis          *Selection          `json:"synthesis,omitempty"`
+	ReviewerOrder      *[]string                   `json:"reviewer_order,omitempty"`
+	ReviewerFields     map[string]InstanceOverride `json:"reviewer_fields,omitempty"`
+	SynthesisFields    *SelectionOverride          `json:"synthesis_fields,omitempty"`
+	Instances          []Instance                  `json:"reviewer_instances"`
+	AutomaticFollowups *int                        `json:"automatic_followups,omitempty"`
+	Name               string                      `json:"name"`
+	Reviewers          map[string]Reviewer         `json:"reviewers,omitempty"`
+	Synthesis          *Selection                  `json:"synthesis,omitempty"`
 }
 
 type Document struct {
@@ -263,6 +266,9 @@ func (d Document) Validate() error {
 		repositoryID, _ := strconv.ParseInt(id, 10, 64)
 		settings, err := d.resolve(repositoryID)
 		if err != nil {
+			if o := d.Repositories[id]; o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || o.SynthesisFields != nil {
+				return failure.Wrap("repository "+o.Name+" (ID "+id+"): "+err.Error(), err)
+			}
 			// A repository override that no longer matches the defaults is
 			// reported by Resolve when that repository is reviewed; it is
 			// not a roster problem and has never blocked a save.
@@ -302,6 +308,9 @@ func (d Document) validateStored() error {
 		return err
 	}
 	for id, o := range d.Repositories {
+		if err := o.validateSparse(); err != nil {
+			return err
+		}
 		if o.Instances != nil {
 			if o.Reviewers != nil {
 				return failure.New("choose reviewer_instances, not both reviewer formats")
@@ -405,6 +414,9 @@ func (d Document) resolve(repositoryID int64) (Settings, error) {
 	}
 	if o.Synthesis != nil {
 		s.Synthesis = *o.Synthesis
+	}
+	if err := o.applySparse(&s, d.Defaults); err != nil {
+		return Settings{}, err
 	}
 	return s, nil
 }

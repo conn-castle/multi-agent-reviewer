@@ -43,6 +43,9 @@ var reviewerOptionCatalog = func() map[string]reviewerChoices {
 const customChoice = "__custom__"
 
 type settingsRow struct {
+	Repository, HasDefault                  bool
+	DefaultLabel                            string
+	Fields                                  map[string]bool
 	Provider, Label                         string
 	ID, Name                                string
 	Inherited, Enabled, Synthesis           bool
@@ -75,11 +78,15 @@ type settingsView struct {
 	Repositories                []Repository
 	Inaccessible                []Repository
 	Rows                        []settingsRow
+	InstallationRows            []settingsRow
 	Error                       string
 	Saved                       bool
 	EnabledCount                int
 	MaxEnabledReviewers         int
 	HasFieldErrors              bool
+	ResolutionFailed            bool
+	EditsSubmitted              bool
+	ReloadBeforeRetry           bool
 	RepositoryError             string
 	RepositorySettingsURL       string
 	ListIncomplete              bool
@@ -91,6 +98,25 @@ type settingsView struct {
 
 func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, session Record) {
 	ctx := r.Context()
+	if r.Method == "POST" {
+		for key, values := range r.PostForm {
+			if key != "reviewer_order" && len(values) != 1 {
+				reject(ctx, w, 400, "form_invalid", "Settings form contains duplicate fields.")
+				return
+			}
+		}
+		version := r.PostForm.Get("reviewer_list_version")
+		if version != "" && version != "1" && version != "2" {
+			reject(ctx, w, 409, "settings_form_outdated", "The settings form format changed. Reload settings before saving.")
+			return
+		}
+		for _, key := range []string{"remove_all", "reset_list"} {
+			if r.PostForm.Has(key) && r.PostForm.Get(key) != "on" {
+				reject(ctx, w, 400, "form_invalid", "Invalid settings action.")
+				return
+			}
+		}
+	}
 	if h.Settings == nil {
 		operationFailed(ctx, 503, "settings_unconfigured", nil)
 		failurePage(ctx, w, 503, "Review settings are not configured for this installation.")
@@ -223,25 +249,45 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	if v.Repository.ID > 0 {
 		snapshot, resolveErr := doc.Resolve(v.Repository.ID)
 		if resolveErr != nil {
-			unavailable(ctx, w, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
-			return
+			if r.Method != "GET" && r.PostForm.Get("remove_all") != "on" {
+				unavailable(ctx, w, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
+				return
+			}
+			if r.Method == "GET" {
+				operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
+			}
+			v.ResolutionFailed = true
+			v.ReloadBeforeRetry = true
+			v.Saved = false
+			v.Error = "Stored repository overrides could not be resolved. Remove all repository overrides to inherit installation defaults, or restore the matching installation reviewer first."
 		}
-		effective = snapshot.Settings
+		if resolveErr == nil {
+			effective = snapshot.Settings
+		}
 	}
 	override := doc.Repositories[id]
 	v.Followups = strconv.Itoa(effective.FollowupLimit())
 	v.DefaultFollowups = strconv.Itoa(doc.Defaults.FollowupLimit())
 	v.FollowupsInherited = v.Repository.ID > 0 && override.AutomaticFollowups == nil
-	v.ReviewersInherited = v.Repository.ID > 0 && override.Instances == nil && len(override.Reviewers) == 0
+	v.ReviewersInherited = v.Repository.ID > 0 && override.Instances == nil && override.ReviewerOrder == nil
 	for _, instance := range effective.ReviewerInstances() {
 		p := instance.ID
 		_, overridden := override.Reviewers[p]
 		value := instance.Reviewer
-		defaults, _ := doc.Defaults.FindInstance(p)
-		v.Rows = append(v.Rows, settingsRow{ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && !overridden && override.Instances == nil, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
+		defaults, hasDefault := doc.Defaults.FindInstance(p)
+		hasDefault = hasDefault && defaults.Provider == instance.Provider
+		fields := override.ExplicitFields(p)
+		v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: hasDefault, DefaultLabel: defaults.Label, Fields: map[string]bool{"label": fields.Label == nil, "enabled": fields.Enabled == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil, "review_intensity": fields.ReviewIntensity == nil}, ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && !overridden && override.Instances == nil, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
 	}
-	v.Rows = append(v.Rows, settingsRow{ID: "synthesis", Name: "Final review · Codex", Synthesis: true, Inherited: v.Repository.ID > 0 && override.Synthesis == nil, Model: effective.Synthesis.Model, Reasoning: effective.Synthesis.Reasoning, DefaultModel: doc.Defaults.Synthesis.Model, DefaultReasoning: doc.Defaults.Synthesis.Reasoning})
+	synthesisFields := override.ExplicitSynthesis()
+	v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: true, Fields: map[string]bool{"model": synthesisFields.Model == nil, "reasoning": synthesisFields.Reasoning == nil}, ID: "synthesis", Name: "Final review · Codex", Synthesis: true, Inherited: v.Repository.ID > 0 && override.Synthesis == nil, Model: effective.Synthesis.Model, Reasoning: effective.Synthesis.Reasoning, DefaultModel: doc.Defaults.Synthesis.Model, DefaultReasoning: doc.Defaults.Synthesis.Reasoning})
+	for _, item := range doc.Defaults.ReviewerInstances() {
+		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0, HasDefault: true, Fields: map[string]bool{"label": true, "enabled": true, "model": true, "reasoning": true, "review_intensity": true}})
+	}
 	status := http.StatusOK
+	if v.ResolutionFailed {
+		status = http.StatusServiceUnavailable
+	}
 	// A POST re-rendered as a client outcome (conflict or invalid input) logs
 	// one rejection record before rendering; 503s log their own failure.
 	var rejection string
@@ -255,7 +301,15 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			reject(ctx, w, 400, "settings_revision_invalid", "Invalid settings revision. Reload the page.")
 			return
 		}
+		if r.PostForm.Get("remove_all") == "on" {
+			if v.Repository.ID <= 0 {
+				reject(ctx, w, 400, "repository_required", "Select a repository before removing its overrides.")
+				return
+			}
+			removeID = id
+		}
 		if removeID != "" {
+			v.ReloadBeforeRetry = true
 			// removeID names a stored override (checked above).
 			rejectionRepository = removeID
 			if revision != doc.Revision {
@@ -270,130 +324,167 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				} else if rejected := saveRejection(err); rejected != "" {
 					// The removed override is gone, so a refusal concerns
 					// other saved settings.
-					v.Error = saveRejectionMessage(err, true)
+					v.Error = removalRejectionMessage(err)
 					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
 					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", removeID)
-					v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
+					v.Error = "Repository override removal could not be confirmed. Reload saved settings to check their current state before retrying."
 					status = http.StatusServiceUnavailable
 				} else {
-					slog.InfoContext(ctx, "review_settings_inaccessible_override_removed", "repository_id", removeID, "revision", revision+1)
-					http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
+					event := "review_settings_inaccessible_override_removed"
+					if id != "" {
+						event = "review_settings_repository_overrides_removed"
+					}
+					slog.InfoContext(ctx, event, "repository_id", removeID, "revision", revision+1)
+					location := "/settings?saved=1"
+					if id != "" {
+						location += "&repository=" + id
+					}
+					http.Redirect(w, r, location, http.StatusSeeOther)
 					return
 				}
 			}
 		} else {
+			v.EditsSubmitted = true
 			updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
-			listForm := r.PostForm.Get("reviewer_list_version") == "1"
-			if !listForm && effective.Instances != nil {
-				reject(ctx, w, 409, "settings_form_outdated", "The reviewer list format changed. Reload settings before saving.", "repository_id", v.Repository.ID)
-				return
-			}
-			v.ReviewersInherited = v.Repository.ID > 0 && r.PostForm.Get("reviewers_inherit") == "on"
-			if listForm && !v.ReviewersInherited {
-				synthesis := v.Rows[len(v.Rows)-1]
-				v.Rows = nil
-				for _, rowID := range r.PostForm["reviewer_order"] {
-					provider := r.PostForm.Get(rowID + "_provider")
-					v.Rows = append(v.Rows, settingsRow{ID: rowID, Provider: provider, Label: strings.TrimSpace(r.PostForm.Get(rowID + "_label")), Name: providerNames[provider]})
-				}
-				v.Rows = append(v.Rows, synthesis)
-			}
-			instances := []reviewsettings.Instance{}
-			v.FollowupsInherited = v.Repository.ID > 0 && r.PostForm.Get("followups_inherit") == "on"
-			if v.FollowupsInherited {
-				v.Followups = v.DefaultFollowups
-			} else if values, submitted := r.PostForm["automatic_followups"]; submitted {
-				v.Followups = strings.TrimSpace(values[0])
-				limit, parseErr := strconv.Atoi(v.Followups)
-				if parseErr != nil || limit < 0 {
-					v.Error = "Automatic follow-ups must be a non-negative whole number."
-					rejectionField = "automatic_followups"
-				} else if v.Repository.ID > 0 {
-					updated.AutomaticFollowups = &limit
-				} else {
-					doc.Defaults.AutomaticFollowups = &limit
-				}
+			sparseForm := r.PostForm.Get("reviewer_list_version") == "2" && v.Repository.ID > 0
+			listForm := r.PostForm.Get("reviewer_list_version") == "1" || r.PostForm.Get("reviewer_list_version") == "2"
+			if sparseForm {
+				updated = parseSparseSettings(r, doc, &v)
 			} else {
-				// Older open forms do not erase a saved follow-up override.
-				updated.AutomaticFollowups = override.AutomaticFollowups
-			}
-			for i := range v.Rows {
-				row := &v.Rows[i]
-				row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
-				if listForm && !row.Synthesis {
-					row.Inherited = v.ReviewersInherited
+				if !listForm && effective.Instances != nil {
+					reject(ctx, w, 409, "settings_form_outdated", "The reviewer list format changed. Reload settings before saving.", "repository_id", v.Repository.ID)
+					return
 				}
-				if row.Inherited {
-					row.Model, row.Reasoning, row.Enabled = row.DefaultModel, row.DefaultReasoning, row.DefaultEnabled
-					row.ReviewIntensity = row.DefaultReviewIntensity
-					continue
-				}
-				row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
-				row.Model = submittedChoice(r, row.ID+"_model")
-				row.Reasoning = submittedChoice(r, row.ID+"_reasoning")
-				if row.Provider == "antigravity" {
-					row.Model = antigravityModelID(row.Model)
-					// A fixed Gemini variant has no effort control. Use its effort
-					// only when the control was omitted; a submitted conflict must
-					// fail validation instead of being replaced.
-					if fixed := reviewsettings.AntigravityModelEffort(row.Model); fixed != "" && !r.PostForm.Has(row.ID+"_reasoning") {
-						row.Reasoning = fixed
+				v.ReviewersInherited = v.Repository.ID > 0 && r.PostForm.Get("reviewers_inherit") == "on"
+				if listForm && !v.ReviewersInherited {
+					synthesis := v.Rows[len(v.Rows)-1]
+					v.Rows = nil
+					for _, rowID := range r.PostForm["reviewer_order"] {
+						provider := r.PostForm.Get(rowID + "_provider")
+						v.Rows = append(v.Rows, settingsRow{ID: rowID, Provider: provider, Label: strings.TrimSpace(r.PostForm.Get(rowID + "_label")), Name: providerNames[provider]})
 					}
+					v.Rows = append(v.Rows, synthesis)
 				}
-				selection := reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}
-				if row.Provider == "claude" {
-					// Preserve the saved intensity when an older open form omits it.
-					if r.PostForm.Has(row.ID + "_review_intensity") {
-						row.ReviewIntensity = strings.TrimSpace(r.PostForm.Get(row.ID + "_review_intensity"))
+				instances := []reviewsettings.Instance{}
+				v.FollowupsInherited = v.Repository.ID > 0 && r.PostForm.Get("followups_inherit") == "on"
+				if v.FollowupsInherited {
+					v.Followups = v.DefaultFollowups
+				} else if values, submitted := r.PostForm["automatic_followups"]; submitted {
+					v.Followups = strings.TrimSpace(values[0])
+					limit, parseErr := strconv.Atoi(v.Followups)
+					if parseErr != nil || limit < 0 {
+						v.Error = "Automatic follow-ups must be a non-negative whole number."
+						rejectionField = "automatic_followups"
+					} else if v.Repository.ID > 0 {
+						updated.AutomaticFollowups = &limit
+					} else {
+						doc.Defaults.AutomaticFollowups = &limit
 					}
-					selection.ReviewIntensity = row.ReviewIntensity
+				} else {
+					// Older open forms do not erase a saved follow-up override.
+					updated.AutomaticFollowups = override.AutomaticFollowups
 				}
-				validationErr := selection.ValidateForProvider(row.Provider)
-				if row.Provider == "claude" && row.ReviewIntensity == "" {
-					validationErr = &reviewsettings.SelectionError{Field: "review_intensity", Message: "Choose low, medium, or high review intensity"}
-				}
-				if validationErr != nil {
-					row.Error = validationErr.Error()
-					var fieldError *reviewsettings.SelectionError
-					if errors.As(validationErr, &fieldError) {
-						row.InvalidField = fieldError.Field
-						if rejectionField == "" {
-							rejectionField = fieldError.Field
+				for i := range v.Rows {
+					row := &v.Rows[i]
+					row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
+					if listForm && !row.Synthesis {
+						row.Inherited = v.ReviewersInherited
+					}
+					if row.Inherited {
+						row.Model, row.Reasoning, row.Enabled = row.DefaultModel, row.DefaultReasoning, row.DefaultEnabled
+						row.ReviewIntensity = row.DefaultReviewIntensity
+						continue
+					}
+					row.Enabled = r.PostForm.Get(row.ID+"_enabled") == "on"
+					row.Model = submittedChoice(r, row.ID+"_model")
+					row.Reasoning = submittedChoice(r, row.ID+"_reasoning")
+					if row.Provider == "antigravity" {
+						row.Model = antigravityModelID(row.Model)
+						// A fixed Gemini variant has no effort control. Use its effort
+						// only when the control was omitted; a submitted conflict must
+						// fail validation instead of being replaced.
+						if fixed := reviewsettings.AntigravityModelEffort(row.Model); fixed != "" && !r.PostForm.Has(row.ID+"_reasoning") {
+							row.Reasoning = fixed
 						}
 					}
-					v.HasFieldErrors = true
-					v.Error = "Settings were not saved. Check the highlighted rows below."
-				}
-				if row.Synthesis {
-					if v.Repository.ID > 0 {
-						updated.Synthesis = &selection
-					} else {
-						doc.Defaults.Synthesis = selection
+					selection := reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}
+					if row.Provider == "claude" {
+						// Preserve the saved intensity when an older open form omits it.
+						if r.PostForm.Has(row.ID + "_review_intensity") {
+							row.ReviewIntensity = strings.TrimSpace(r.PostForm.Get(row.ID + "_review_intensity"))
+						}
+						selection.ReviewIntensity = row.ReviewIntensity
 					}
-				} else {
-					value := reviewsettings.Reviewer{Enabled: row.Enabled, Selection: selection}
-					if listForm {
-						instances = append(instances, reviewsettings.Instance{ID: row.ID, Provider: row.Provider, Label: row.Label, Reviewer: value})
-					} else if v.Repository.ID > 0 {
-						updated.Reviewers[row.ID] = value
+					validationErr := selection.ValidateForProvider(row.Provider)
+					if row.Provider == "claude" && row.ReviewIntensity == "" {
+						validationErr = &reviewsettings.SelectionError{Field: "review_intensity", Message: "Choose low, medium, or high review intensity"}
+					}
+					if validationErr != nil {
+						row.Error = validationErr.Error()
+						var fieldError *reviewsettings.SelectionError
+						if errors.As(validationErr, &fieldError) {
+							row.InvalidField = fieldError.Field
+							if rejectionField == "" {
+								rejectionField = fieldError.Field
+							}
+						}
+						v.HasFieldErrors = true
+						v.Error = "Settings were not saved. Check the highlighted rows below."
+					}
+					if row.Synthesis {
+						if v.Repository.ID > 0 {
+							updated.Synthesis = &selection
+						} else {
+							doc.Defaults.Synthesis = selection
+						}
 					} else {
-						doc.Defaults.Reviewers[row.ID] = value
+						value := reviewsettings.Reviewer{Enabled: row.Enabled, Selection: selection}
+						if listForm {
+							instances = append(instances, reviewsettings.Instance{ID: row.ID, Provider: row.Provider, Label: row.Label, Reviewer: value})
+						} else if v.Repository.ID > 0 {
+							updated.Reviewers[row.ID] = value
+						} else {
+							doc.Defaults.Reviewers[row.ID] = value
+						}
 					}
 				}
-			}
-			if listForm && !v.ReviewersInherited {
-				if err := reviewsettings.ValidateInstances(instances); err != nil {
-					v.Error = err.Error()
-					rejectionField = "reviewer_list"
-				}
-				if v.Repository.ID > 0 {
-					updated.Instances = instances
-					updated.Reviewers = nil
-				} else {
-					if err := doc.SetReviewerInstances(instances); err != nil {
+				if listForm && !v.ReviewersInherited {
+					if err := reviewsettings.ValidateInstances(instances); err != nil {
 						v.Error = err.Error()
 						rejectionField = "reviewer_list"
+					}
+					if v.Repository.ID > 0 {
+						updated.Instances = instances
+						updated.Reviewers = nil
+					} else {
+						if err := doc.SetReviewerInstances(instances); err != nil {
+							v.Error = err.Error()
+							rejectionField = "reviewer_list"
+						}
+					}
+				}
+				if v.Repository.ID > 0 {
+					v.ReviewersInherited = updated.Instances == nil
+					for i := range v.Rows {
+						row := &v.Rows[i]
+						row.Repository = true
+						defaults, exists := doc.Defaults.FindInstance(row.ID)
+						row.HasDefault = exists && defaults.Provider == row.Provider
+						row.DefaultLabel = defaults.Label
+						row.DefaultEnabled = defaults.Enabled
+						row.DefaultModel = defaults.Model
+						row.DefaultReasoning = defaults.Reasoning
+						row.DefaultReviewIntensity = defaults.EffectiveReviewIntensity()
+						fields := updated.ExplicitFields(row.ID)
+						row.Fields = map[string]bool{"label": fields.Label == nil, "enabled": fields.Enabled == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil, "review_intensity": fields.ReviewIntensity == nil}
+						if row.Synthesis {
+							synthesis := updated.ExplicitSynthesis()
+							row.HasDefault = true
+							row.Fields = map[string]bool{"model": synthesis.Model == nil, "reasoning": synthesis.Reasoning == nil}
+							row.DefaultModel = doc.Defaults.Synthesis.Model
+							row.DefaultReasoning = doc.Defaults.Synthesis.Reasoning
+						}
 					}
 				}
 			}
@@ -403,7 +494,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 			if v.Error == "" {
 				if v.Repository.ID > 0 {
-					if updated.Instances == nil && len(updated.Reviewers) == 0 && updated.Synthesis == nil && updated.AutomaticFollowups == nil {
+					if updated.Empty() {
 						delete(doc.Repositories, id)
 					} else {
 						doc.Repositories[id] = updated
@@ -414,7 +505,9 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					v.Error = err.Error()
 					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
 				} else if rejected := saveRejection(err); rejected != "" {
-					v.Error = saveRejectionMessage(err, rosterOutsideEdit(doc, v.Repository.ID))
+					outsideEdit := errors.Is(err, reviewsettings.ErrTooManyReviewers) && rosterOutsideEdit(doc, v.Repository.ID)
+					v.ReloadBeforeRetry = outsideEdit
+					v.Error = saveRejectionMessage(err, outsideEdit)
 					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
 					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", v.Repository.ID)
@@ -456,8 +549,13 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		}
 	}
 	title := "Review settings"
-	for i := range v.Rows {
-		row := &v.Rows[i]
+	for i := range len(v.Rows) + len(v.InstallationRows) {
+		var row *settingsRow
+		if i < len(v.Rows) {
+			row = &v.Rows[i]
+		} else {
+			row = &v.InstallationRows[i-len(v.Rows)]
+		}
 		fixedEffort := ""
 		if row.Provider == "antigravity" {
 			fixedEffort = reviewsettings.AntigravityModelEffort(row.Model)
@@ -481,7 +579,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		row.EffortChoices = choicesWithSaved(choices.Efforts, selectedEffort, row.DefaultReasoning)
 		row.ModelChoice, row.DefaultModelChoice = catalogChoice(row.ModelChoices, row.Model), catalogChoice(row.ModelChoices, row.DefaultModel)
 		row.EffortChoice, row.DefaultEffortChoice = catalogChoice(row.EffortChoices, row.Reasoning), catalogChoice(row.EffortChoices, row.DefaultReasoning)
-		if !row.Synthesis && row.Enabled {
+		if i < len(v.Rows) && !row.Synthesis && row.Enabled {
 			v.EnabledCount++
 		}
 	}
@@ -581,8 +679,8 @@ func rosterOutsideEdit(doc reviewsettings.Document, repositoryID int64) bool {
 // saveRejectionMessage is the page text for a Save the document's validation
 // refused. Validation messages are MAR-authored and name the rule and the
 // scope to fix, so the specific one is shown; Save always carries one. When
-// the roster limit is exceeded outside the edited scope (outsideEdit), the
-// values on the page are not the cause, so the page says to fix that scope.
+// the roster refusal concerns other saved settings (outsideEdit), the values
+// on the page are not the cause, so the page says to fix that scope.
 func saveRejectionMessage(err error, outsideEdit bool) string {
 	if errors.Is(err, reviewsettings.ErrTooLarge) {
 		return fmt.Sprintf("Settings were not saved: they would exceed the %d KiB settings storage limit. Remove unused repository overrides (set repositories to inherit the installation defaults, or remove stored overrides without GitHub access) and save again.", reviewsettings.MaxDocumentBytes/1024)
@@ -596,6 +694,21 @@ func saveRejectionMessage(err error, outsideEdit bool) string {
 		return message + " Those settings are not the ones shown below: open them from Installation or repository above and reduce their enabled reviewers (or remove the stored override if the GitHub App can no longer access that repository), then save these again."
 	}
 	return message + " Check the values below and save again."
+}
+
+func removalRejectionMessage(err error) string {
+	if errors.Is(err, reviewsettings.ErrTooLarge) {
+		return fmt.Sprintf("Repository overrides were not removed: settings would exceed the %d KiB storage limit. No settings were changed. Remove unused repository overrides, then reload saved settings and retry the removal.", reviewsettings.MaxDocumentBytes/1024)
+	}
+	message := failure.Message(err)
+	if message == "" {
+		message = reviewsettings.ErrInvalid.Error()
+	}
+	message = "Repository overrides were not removed: " + strings.TrimSuffix(message, ".") + ". No settings were changed."
+	if errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+		return message + " Open the affected saved settings from Installation or repository above and reduce their enabled reviewers (or remove that stored override if the GitHub App can no longer access its repository). Then reload saved settings and retry the removal."
+	}
+	return message + " Fix this error in the identified saved scope. For unresolved reviewer references, restore the matching installation reviewer ID and provider from Installation, or reset the affected repository override. Then reload saved settings and retry the removal."
 }
 
 func antigravityModelID(value string) string {

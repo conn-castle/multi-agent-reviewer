@@ -2,8 +2,9 @@ package reviewsettings
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -83,33 +84,36 @@ func (s Settings) FindInstance(id string) (Instance, bool) {
 	return Instance{}, false
 }
 
-// SetReviewerInstances preserves historical repository customizations as whole
-// lists before replacing installation defaults. Fully inherited repositories
-// continue inheriting; an override cannot silently lose a removed default row.
+// SetReviewerInstances replaces installation membership/order. Historical
+// provider overrides keep only their original explicit rows; omitted rows must
+// continue inheriting. Reject identity removal before mutating the document.
 func (d *Document) SetReviewerInstances(items []Instance) error {
 	if err := ValidateInstances(items); err != nil {
 		return err
 	}
-	converted := map[string]Override{}
-	for id, override := range d.Repositories {
-		if len(override.Reviewers) == 0 {
-			continue
+	defaults := d.Defaults
+	defaults.Instances, defaults.Reviewers = append([]Instance{}, items...), nil
+	for _, id := range slices.Sorted(maps.Keys(d.Repositories)) {
+		override := d.Repositories[id]
+		if override.ReviewerOrder != nil || len(override.ReviewerFields) > 0 {
+			effective := defaults
+			if err := override.applySparse(&effective, defaults); err != nil {
+				return failure.Wrap(fmt.Sprintf("repository %s (ID %s): %s", override.Name, id, err.Error()), err)
+			}
 		}
-		repositoryID, err := strconv.ParseInt(id, 10, 64)
-		if err != nil {
-			return failure.Wrap("invalid repository identity", err)
+		for _, provider := range slices.Sorted(maps.Keys(override.Reviewers)) {
+			matched := false
+			for _, item := range items {
+				if item.ID == provider && item.Provider == provider {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return failure.New(fmt.Sprintf("repository %s (ID %s): override for %s no longer matches an installation reviewer; reset that override or restore the reviewer ID and provider before editing installation defaults", override.Name, id, provider))
+			}
 		}
-		snapshot, err := d.Resolve(repositoryID)
-		if err != nil {
-			return err
-		}
-		override.Instances = snapshot.Settings.ReviewerInstances()
-		override.Reviewers = nil
-		converted[id] = override
 	}
-	for id, override := range converted {
-		d.Repositories[id] = override
-	}
-	d.Defaults.Instances, d.Defaults.Reviewers = append([]Instance{}, items...), nil
+	d.Defaults = defaults
 	return nil
 }

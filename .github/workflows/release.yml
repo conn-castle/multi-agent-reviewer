@@ -40,6 +40,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:release
+          MAR_GROK_IMAGE: mar-grok-qualification:release
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]] || {
             jq -nc --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" \
@@ -54,6 +55,7 @@ jobs:
           # Same local qualification as the required PR job, so a direct tag
           # cannot publish without service-integration, race and vet evidence.
           docker build --platform linux/amd64 --target codex --tag "$MAR_NORMALIZATION_IMAGE" --file docker/Dockerfile .
+          docker build --platform linux/amd64 --target grok --tag "$MAR_GROK_IMAGE" --file docker/Dockerfile .
           # Qualify the raw Muse CLI against loopback model/auth fixtures.
           docker build --platform linux/amd64 --target muse --tag mar-muse-qualification:ci --file docker/Dockerfile .
           muse_container="$(docker create mar-muse-qualification:ci)"

@@ -48,8 +48,10 @@ jobs:
       - name: Local integration and regression tests (no cloud credentials)
         env:
           MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
+          MAR_GROK_IMAGE: mar-grok-qualification:ci
         run: |
           docker build --platform linux/amd64 --target codex --tag "$MAR_NORMALIZATION_IMAGE" --file docker/Dockerfile .
+          docker build --platform linux/amd64 --target grok --tag "$MAR_GROK_IMAGE" --file docker/Dockerfile .
           # Qualify the raw Muse CLI against loopback model/auth fixtures.
           docker build --platform linux/amd64 --target muse --tag mar-muse-qualification:ci --file docker/Dockerfile .
           muse_container="$(docker create mar-muse-qualification:ci)"

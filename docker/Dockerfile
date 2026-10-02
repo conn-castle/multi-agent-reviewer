@@ -61,11 +61,11 @@ FROM runtime-base AS codex
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=codex-0.159.3
+ENV MAR_NATIVE_VERSION=codex-0.160.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:0719027cfe326e248971a2dff0a391c3532a3d838b4e3cc660bf93b2a606d2ce \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.159.3-linux-x64.tgz \
+ADD --checksum=sha256:37a41d61c3399182b8c727b77090cc7a1566bd849d0f09070a0bbc6fec4c58dc \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.160.0-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -80,12 +80,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.286
+ENV MAR_NATIVE_VERSION=claude-2.1.287
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:fe503f65c6289d59c23e5b21ae44f03583f997dd33a2cbfc75ab4f96fb8fc73f \
+ADD --checksum=sha256:3920489a5109cff5786a1a392c25277408ff22bc796d5edb9c16a60e5a1718f0 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.286/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.287/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
@@ -105,6 +105,10 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/antigravity
 
 FROM runtime-base AS grok
+# Bundled native review skills use Python 3 for host setup and cleanup.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 \
+ && rm -rf /var/lib/apt/lists/*
 ENV MAR_NATIVE_VERSION=grok-1.0.46
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \

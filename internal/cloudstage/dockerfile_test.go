@@ -51,6 +51,97 @@ print('Python 3 and the documented exact-byte submission passed as UID 65532 wit
 	}
 }
 
+// Execute the captured vendor helper, rather than a substitute, in the built
+// provider image. No account, credentials, model call or runtime install is used.
+func TestGrokRuntimeHelpers(t *testing.T) {
+	image := os.Getenv("MAR_GROK_IMAGE")
+	if image == "" {
+		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
+	}
+	helper, err := filepath.Abs("testdata/grok-1.0.46/host.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "-i", "--network", "none", "--read-only",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65532:65532",
+		"--tmpfs", "/tmp:rw,nosuid,nodev,size=16m,mode=1777", "--env", "HOME=/tmp/home",
+		"--mount", "type=bind,source="+helper+",target=/opt/mar/grok-host.py,readonly",
+		"--entrypoint", "python3", image, "-")
+	cmd.Stdin = strings.NewReader(`import errno, json, os, pathlib, re, stat, subprocess
+assert os.getuid() == 65532
+assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.46', 'Recapture the vendor helper when upgrading Grok'
+version = subprocess.check_output(['grok', '--version'], text=True).strip()
+assert re.search(r'\b1\.0\.46\b', version), version
+assert not os.environ.get('USER') and not os.environ.get('USERNAME')
+try:
+    pathlib.Path('/opt/mar/root-write-probe').write_text('must fail')
+except OSError as error:
+    assert error.errno in (errno.EROFS, errno.EACCES), error
+else:
+    raise AssertionError('provider root unexpectedly writable')
+helper = '/opt/mar/grok-host.py'
+for candidate in (['python'], ['py', '-3'], ['python3']):
+    try:
+        interpreter = subprocess.check_output(candidate + ['-c', 'import sys; assert sys.version_info.major == 3; print(sys.executable)'], text=True).strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        continue
+    if 'WindowsApps' not in interpreter:
+        break
+else:
+    raise AssertionError('native skill could not locate a real Python 3')
+setup = json.loads(subprocess.check_output([interpreter, helper, 'setup'], text=True))
+assert re.fullmatch(r'[0-9a-f]{8}', setup['run_id']), setup
+python = setup['python']
+assert pathlib.Path(python).is_absolute() and os.access(python, os.X_OK), setup
+assert subprocess.check_output([python, '-c', 'import sys; print(sys.version_info.major)'], text=True).strip() == '3'
+scratch = pathlib.Path(setup['scratch_dir'])
+assert scratch == pathlib.Path('/tmp/grok-user'), setup
+assert scratch.stat().st_uid == 65532 and stat.S_IMODE(scratch.stat().st_mode) == 0o700
+artifact = scratch / ('grok-review-' + setup['run_id'] + '.md')
+artifact.write_text('native scratch qualification\n')
+assert artifact.read_text() == 'native scratch qualification\n'
+subprocess.check_call([python, helper, 'cleanup', str(artifact), str(scratch / 'missing-file')])
+assert not artifact.exists(), 'native cleanup did not remove scratch artifact'
+print(version + ': vendor setup, scratch writes and cleanup passed as UID 65532 with a read-only root and no network.')
+`)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Grok runtime qualification failed: %v\n%s", err, output)
+	} else {
+		t.Log(strings.TrimSpace(string(output)))
+	}
+}
+
+func TestGrokRuntimeRepositoryDiscovery(t *testing.T) {
+	image := os.Getenv("MAR_GROK_IMAGE")
+	if image == "" {
+		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	binary := filepath.Join(t.TempDir(), "grok-native.test")
+	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
+	build.Dir = filepath.Dir(filepath.Dir(dockerfilePath(t)))
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build native qualification: %v\n%s", err, output)
+	}
+	// The root parent creates a trusted checkout and hands native startup to
+	// UID 65532, matching the production ownership split. No external network.
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "none", "--read-only",
+		"--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+		"--env", "MAR_GROK_NATIVE_TEST=1",
+		"--mount", "type=bind,source="+binary+",target=/opt/mar/grok-native.test,readonly",
+		"--entrypoint", "/opt/mar/grok-native.test", image,
+		"-test.run", "^TestGrokNativeRepositoryDiscovery$", "-test.v", "-test.timeout", "90s")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Grok repository discovery qualification failed: %v\n%s", err, output)
+	} else {
+		t.Log(strings.TrimSpace(string(output)))
+	}
+}
+
 func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
 	data, err := os.ReadFile(dockerfilePath(t))
 	if err != nil {

@@ -533,9 +533,10 @@ may use the same provider, model, and reasoning; each runs independently with a
 stable reviewer ID and editable label. At most 10 reviewers can be enabled per
 repository: for the installation defaults and for each repository's effective
 settings that resolve. A save checks every such scope, not only the one being
-edited; an override that no longer resolves against the defaults is not
-checked on save, and its reviews are refused (the webhook replies 503) until
-it is fixed. The page shows "N of 10 enabled", and a save that enables more is
+edited; a historical override that no longer resolves against the defaults is
+not checked on save, and its reviews are refused (the webhook replies 503) until
+it is fixed. A sparse override that would no longer resolve is refused on save
+(see below). The page shows "N of 10 enabled", and a save that enables more is
 refused with a 400 whose message names the scope, the count, and the limit,
 for example "Settings were not saved: repository acme/widget (ID 42): 11
 reviewers are enabled, but at most 10 reviewers can be enabled per repository;
@@ -589,13 +590,69 @@ only as that same ID. Other Antigravity models keep an independent effort
 field. The native adapter still sends the matching `--model` and `--effort`
 flags.
 
-Repositories use the installation reviewer list until **Use the installation
-reviewer list** is unchecked. A customization replaces the entire list; synthesis
-and automatic follow-ups inherit independently. Checking list inheritance again
-removes the customized list, including pinned model choices. Existing legacy
-per-provider overrides are preserved as explicit lists when installation defaults
-are converted. Overrides follow GitHub's numeric
-repository ID across renames, not another repository later created with its name.
+Repository settings inherit installation defaults until you explicitly override
+an individual field. Inherited reviewer cards remain visible with effective
+values. Each applicable field shows **Inherited from installation** or
+**Repository override**, with distinct styling, an inheritance checkbox (uncheck
+to override), and a reset button. Label, enabled state, model, independent
+reasoning, Claude review intensity, synthesis model/reasoning, and automatic
+follow-ups inherit separately. Explicit selections remain overrides even when
+they equal the current installation value; false and zero are explicit values.
+Viewing or saving a fully inherited repository creates no override record.
+
+**Use the installation reviewer list** controls membership and order only.
+Adding, duplicating, removing, or moving a reviewer customizes this list; changing
+a field leaves it inherited. A customized list can still inherit individual
+fields for matching installation reviewer IDs. Repository-only reviewers require
+complete explicit selections. **Reset reviewer list to installation** restores
+membership/order, removes repository-only reviewers, and preserves submitted
+field overrides for matching installation IDs. Field reset restores just that
+field. Rows removed from the unsaved form restore their initially loaded field
+overrides when the list is reset; rows still submitted keep their current edits.
+Saving a row removal deletes its field overrides, so a later list reset cannot
+restore them. **Remove all repository overrides** restores every field and the list.
+If stored repository overrides cannot resolve, the page shows an error and this
+removal action without an editable settings form. Remove the overrides or restore
+the matching installation reviewer to recover the repository's settings.
+If removal is refused, no settings have been changed; the error identifies the
+affected saved settings. Repair that scope first: reduce enabled reviewers for
+a roster-limit error, or restore the matching installation reviewer ID and
+provider for an unresolved reviewer reference. If a storage failure leaves
+removal unconfirmed, reload to check the saved state. **Reload saved settings**
+loads the current revision before retrying, including after a revision conflict.
+The server enforces inheritance, repository access, CSRF and revision checks even
+without JavaScript; failed editor saves and conflicts keep submitted edits visible
+for retry.
+
+Stored sparse exceptions use `reviewer_fields` keyed by stable reviewer ID,
+optional `reviewer_order` (an explicit empty array means no reviewers), and
+`synthesis_fields`; absent fields inherit. Automatic follow-ups retain their
+optional integer. Installation defaults remain the canonical complete settings,
+and immutable execution snapshots contain fully resolved settings only.
+Default changes reach all unoverridden fields and inherited membership/order.
+An installation edit that would orphan a sparse reviewer identity or conflict
+with its explicit provider/settings is refused with the affected repository and
+reviewer named; reset the relevant override or restore that identity first.
+
+Historical complete reviewer-list, per-provider reviewer-map, and complete
+synthesis overrides remain readable with their explicit values. Editing them
+exposes those fields as explicit overrides, even when equal to defaults; saving
+converts their intent to sparse fields without guessing from equality. Complete
+lists retain customized membership/order. Legacy provider rows retain list
+inheritance and their original explicit full-row selections across installation
+list edits; removing their referenced IDs is refused until those overrides are
+reset. A historical complete-list row with a different provider for the
+same installation ID remains a complete repository-only selection.
+
+The new document fields are a forward-only settings format: once saved, a binary
+that predates sparse overrides rejects the settings document because loading is
+strict. Roll forward to fix problems, or explicitly reset/convert the new live
+fields before rolling back. Sparse fields do not enter snapshots; older retained
+snapshots remain readable, and existing rollback restrictions for snapshot fields
+such as `review_intensity` still apply. No live migration is required.
+
+Overrides follow GitHub's numeric repository ID across renames, not another
+repository later created with its name.
 Only repositories currently accessible to the installed App can be edited. Stored
 overrides for repositories the App can no longer access remain until an
 administrator removes them from installation defaults; they still count toward

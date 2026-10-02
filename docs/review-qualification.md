@@ -104,6 +104,31 @@ without that variable it is recorded as an explicit optional skip.
 The PR and release workflows build the Codex image and set the variable, making
 this check required in their existing qualification jobs before release pushes.
 
+For the Grok native review helper prerequisite:
+
+```bash
+docker build --target grok -t mar-grok-qualification:local -f docker/Dockerfile .
+MAR_GROK_IMAGE=mar-grok-qualification:local go test ./internal/cloudstage -run '^TestGrokRuntime(Helpers|RepositoryDiscovery)$' -count=1 -v
+```
+
+This executes the exact captured, version-bound vendor `host.py` setup and
+cleanup helper as UID 65532, with a read-only root, writable temporary scratch,
+dropped capabilities and networking disabled. It checks the installed Python 3
+interpreter, private scratch ownership/permissions, artifact writes and cleanup.
+Interpreter lookup follows the native skill's `python`, `py -3`, `python3` order.
+No credentials or model calls are used in this helper check.
+
+The discovery check runs the real Grok adapter with a trusted root-owned
+checkout and native UID 65532. Pinned CLI protocol initialization uses synthetic
+credentials and loopback metadata; no review prompt or external model request is
+sent. It verifies native `isGitRepo`/`gitRoot`, reproduces the previous ownership
+failure, and proves the private home Git configuration trusts only the requested
+checkout. Checkout integrity/ownership and credential-only storage are checked.
+These checks qualify the helper prerequisite and native repository discovery,
+not a full review or hosted execution. The existing PR and release qualification
+jobs build the Grok image and set `MAR_GROK_IMAGE`; without that variable the local
+Go suite records explicit optional skips.
+
 ```bash
 node scripts/qualify.mjs local
 ```
@@ -173,6 +198,14 @@ Container and end-to-end qualification take an administrator settings
 `Snapshot` JSON file: `revision`, `repository_id`, and `settings` containing
 the four enabled reviewer selections and the independent synthesis selection.
 The file contains configuration, not credentials.
+Repository sparse overrides belong only in the live settings document. Generate
+qualification input through canonical `Document.Resolve`: snapshots contain the
+complete effective reviewer selections, synthesis and follow-up limit, without
+`reviewer_fields`, `reviewer_order` or `synthesis_fields`. Historical snapshots
+remain readable. Focused settings regressions run with
+`go test -race ./internal/reviewsettings ./internal/management` and
+`npm test --prefix browser-tests`; the browser fixture uses local rendered pages
+and makes no hosted settings writes or model calls.
 
 ```bash
 export MAR_QUALIFICATION_SETTINGS="$PWD/.agent-layer/tmp/qualification-settings.json"
