@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"reflect"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -144,10 +146,12 @@ func TestUnresolvedRepositoryOverridesHaveAccessibleRecovery(t *testing.T) {
 				return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
 			}
 			cookie := f.login(t)
+			logs := captureLogs(t)
 			page := f.request("GET", "/settings?repository=42&saved=1", nil, cookie)
 			if page.Code != 503 || !strings.Contains(page.Body.String(), `id="remove-overrides-form"`) || !strings.Contains(page.Body.String(), "could not be resolved") || strings.Contains(page.Body.String(), `id="review-settings-form"`) || strings.Contains(page.Body.String(), "Settings saved.") {
 				t.Fatal("unresolved override has no safe recovery page", page.Code, page.Body.String())
 			}
+			assertFields(t, logs.find("management_operation_failed", "settings_resolve"), map[string]any{"level": "ERROR", "response_status": 503})
 			form := url.Values{"csrf": {csrf(t, page)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
 			for _, tc := range []struct {
 				key, value string
@@ -158,17 +162,108 @@ func TestUnresolvedRepositoryOverridesHaveAccessibleRecovery(t *testing.T) {
 					bad[key] = append([]string{}, values...)
 				}
 				bad.Set(tc.key, tc.value)
+				logs.buf.Reset()
 				if w := f.request("POST", "/settings", bad, cookie); w.Code != tc.status || store.saves != 0 {
 					t.Fatal("recovery bypassed authorization or revision", tc, w.Code, store.saves)
+				} else if tc.status == 409 && !strings.Contains(w.Body.String(), `href="/settings?repository=42">Reload saved settings</a>`) {
+					t.Fatal("conflicted recovery has no GET reload link", w.Body.String())
+				}
+				logs.none("management_operation_failed")
+			}
+			for _, err := range []error{reviewsettings.ErrConflict, errors.New("fixture storage failure")} {
+				store.err = err
+				logs.buf.Reset()
+				w := f.request("POST", "/settings", form, cookie)
+				want := 503
+				if errors.Is(err, reviewsettings.ErrConflict) {
+					want = 409
+					logs.none("management_operation_failed")
+				} else {
+					assertFields(t, logs.find("management_operation_failed", ""), map[string]any{"level": "ERROR", "reason": "settings_save", "response_status": 503})
+				}
+				if w.Code != want || !strings.Contains(w.Body.String(), `href="/settings?repository=42">Reload saved settings</a>`) || strings.Contains(w.Body.String(), "edits are preserved below") {
+					t.Fatal("failed recovery misreports its outcome or lacks reload", w.Code, w.Body.String())
 				}
 			}
+			store.err = nil
+			logs.buf.Reset()
 			if w := f.request("POST", "/settings", form, cookie); w.Code != 303 || len(store.doc.Repositories) != 0 || store.saves != 1 {
 				t.Fatal("recovery failed", w.Code, w.Body.String())
 			}
+			logs.none("management_operation_failed")
+			logs.find("review_settings_repository_overrides_removed", "")
 			if page := f.request("GET", "/settings?repository=42", nil, cookie); page.Code != 200 || !strings.Contains(page.Body.String(), `id="review-settings-form"`) {
 				t.Fatal("recovered repository remains uneditable", page.Code)
 			}
 		})
+	}
+}
+
+func TestRecoveryRefusalForMultipleInvalidOverridesCanRestoreDefaults(t *testing.T) {
+	f := newFixture(t)
+	d := reviewsettings.Empty()
+	d.Revision = 1
+	original := d.Defaults
+	d.Defaults.Instances = d.Defaults.ReviewerInstances()[1:]
+	d.Defaults.Reviewers = nil
+	enabled := false
+	for id, name := range map[string]string{"42": "acme/widget", "43": "acme/other"} {
+		d.Repositories[id] = reviewsettings.Override{Name: name, ReviewerFields: map[string]reviewsettings.InstanceOverride{"codex": {Provider: "codex", Enabled: &enabled}}}
+	}
+	// Supported saves refuse this state. Seed storage directly to exercise
+	// recovery and refusal messaging for an externally inconsistent document.
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := &settingsTable{item: map[string]dynamodbtypes.AttributeValue{"data": &dynamodbtypes.AttributeValueMemberS{Value: string(raw)}, "revision": &dynamodbtypes.AttributeValueMemberN{Value: "1"}}}
+	store := reviewsettings.DynamoStore{API: table, Table: "settings"}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}, {ID: 43, Name: "acme/other"}}}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	token := csrf(t, page)
+	remove := url.Values{"csrf": {token}, "repository": {"42"}, "revision": {"1"}, "remove_all": {"on"}}
+	logs := captureLogs(t)
+	w := f.request("POST", "/settings", remove, cookie)
+	if w.Code != 400 || table.puts != 0 || !strings.Contains(w.Body.String(), "acme/other") || !strings.Contains(w.Body.String(), "No settings were changed") || strings.Contains(w.Body.String(), "Check the values below") || !strings.Contains(w.Body.String(), `href="/settings?repository=42">Reload saved settings</a>`) {
+		t.Fatal("invalid removal weakened validation or misdirected recovery", w.Code, w.Body.String())
+	}
+	logs.none("management_operation_failed")
+	assertFields(t, logs.find("management_request_rejected", "settings_invalid"), map[string]any{"response_status": 400})
+	loaded, err := store.Load(context.Background())
+	if err != nil || len(loaded.Repositories) != 2 {
+		t.Fatal("refused removal altered the stored document", loaded, err)
+	}
+	// Both references can be repaired together through an installation save;
+	// no invalid intermediate document or implicit bulk deletion is needed.
+	form := url.Values{"csrf": {token}, "revision": {"1"}, "reviewer_list_version": {"2"}, "automatic_followups": {"2"}, "synthesis_model": {original.Synthesis.Model}, "synthesis_reasoning": {original.Synthesis.Reasoning}}
+	for _, item := range original.ReviewerInstances() {
+		form.Add("reviewer_order", item.ID)
+		form.Set(item.ID+"_provider", item.Provider)
+		form.Set(item.ID+"_label", item.Label)
+		form.Set(item.ID+"_model", item.Model)
+		form.Set(item.ID+"_reasoning", item.Reasoning)
+		if item.Enabled {
+			form.Set(item.ID+"_enabled", "on")
+		}
+		if item.Provider == "claude" {
+			form.Set(item.ID+"_review_intensity", item.EffectiveReviewIntensity())
+		}
+	}
+	if w := f.request("POST", "/settings", form, cookie); w.Code != 303 || table.puts != 1 {
+		t.Fatal("installation repair could not restore all references", w.Code, w.Body.String())
+	}
+	loaded, err = store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{42, 43} {
+		if _, err := loaded.Resolve(id); err != nil {
+			t.Fatal("repaired override still unresolved", id, err)
+		}
 	}
 }
 

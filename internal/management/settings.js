@@ -3,10 +3,11 @@
 (() => {
 const form = document.getElementById("review-settings-form");
 if (!form) {
-  let removing = false;
+  // Native navigation can be canceled or restored from history. Keep this
+  // control usable; the server's revision check protects repeated removals.
   document.getElementById("remove-overrides-form")?.addEventListener("submit", event => {
-    if (removing || !window.confirm("Remove all repository overrides and inherit every installation setting?")) { event.preventDefault(); return; }
-    removing = true;
+    if (event.defaultPrevented) return;
+    if (!window.confirm("Remove all repository overrides and inherit every installation setting?")) event.preventDefault();
   });
   document.querySelector(".settings-notice.error")?.focus();
   return;

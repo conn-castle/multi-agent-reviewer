@@ -251,7 +251,9 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				unavailable(ctx, w, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
 				return
 			}
-			operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
+			if r.Method == "GET" {
+				operationFailed(ctx, http.StatusServiceUnavailable, "settings_resolve", resolveErr, "repository_id", v.Repository.ID)
+			}
 			v.ResolutionFailed = true
 			v.Saved = false
 			v.Error = "Stored repository overrides could not be resolved. Remove all repository overrides to inherit installation defaults, or restore the matching installation reviewer first."
@@ -322,7 +324,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
 					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", removeID)
-					v.Error = "Settings could not be saved. Your edits are preserved below; try saving again."
+					v.Error = "Repository override removal could not be confirmed. Reload saved settings to check their current state before retrying."
 					status = http.StatusServiceUnavailable
 				} else {
 					event := "review_settings_inaccessible_override_removed"
@@ -498,7 +500,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					v.Error = err.Error()
 					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
 				} else if rejected := saveRejection(err); rejected != "" {
-					v.Error = saveRejectionMessage(err, rosterOutsideEdit(doc, v.Repository.ID))
+					v.Error = saveRejectionMessage(err, errors.Is(err, reviewsettings.ErrTooManyReviewers) && rosterOutsideEdit(doc, v.Repository.ID))
 					status, rejection, rejectionErr = 400, rejected, saveRejectionCause(err)
 				} else if err != nil {
 					operationFailed(ctx, http.StatusServiceUnavailable, "settings_save", err, "repository_id", v.Repository.ID)
@@ -670,8 +672,9 @@ func rosterOutsideEdit(doc reviewsettings.Document, repositoryID int64) bool {
 // saveRejectionMessage is the page text for a Save the document's validation
 // refused. Validation messages are MAR-authored and name the rule and the
 // scope to fix, so the specific one is shown; Save always carries one. When
-// the roster limit is exceeded outside the edited scope (outsideEdit), the
-// values on the page are not the cause, so the page says to fix that scope.
+// the refusal concerns other saved settings (outsideEdit), the values on the
+// page are not the cause, so the page says to fix that scope. A removal always
+// concerns other settings; editor saves can identify outside roster refusals.
 func saveRejectionMessage(err error, outsideEdit bool) string {
 	if errors.Is(err, reviewsettings.ErrTooLarge) {
 		return fmt.Sprintf("Settings were not saved: they would exceed the %d KiB settings storage limit. Remove unused repository overrides (set repositories to inherit the installation defaults, or remove stored overrides without GitHub access) and save again.", reviewsettings.MaxDocumentBytes/1024)
@@ -681,8 +684,11 @@ func saveRejectionMessage(err error, outsideEdit bool) string {
 		message = reviewsettings.ErrInvalid.Error()
 	}
 	message = "Settings were not saved: " + strings.TrimSuffix(message, ".") + "."
-	if outsideEdit && errors.Is(err, reviewsettings.ErrTooManyReviewers) {
-		return message + " Those settings are not the ones shown below: open them from Installation or repository above and reduce their enabled reviewers (or remove the stored override if the GitHub App can no longer access that repository), then save these again."
+	if outsideEdit {
+		if errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+			return message + " Those settings are not the ones shown below: open them from Installation or repository above and reduce their enabled reviewers (or remove the stored override if the GitHub App can no longer access that repository), then save these again."
+		}
+		return message + " Fix the affected saved settings named above, then reload and retry. No settings were changed."
 	}
 	return message + " Check the values below and save again."
 }

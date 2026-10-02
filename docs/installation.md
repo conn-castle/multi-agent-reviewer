@@ -614,8 +614,12 @@ restore them. **Remove all repository overrides** restores every field and the l
 If stored repository overrides cannot resolve, the page shows an error and this
 removal action without an editable settings form. Remove the overrides or restore
 the matching installation reviewer to recover the repository's settings.
+If removal is refused, no settings have been changed; the error identifies the
+affected saved settings. **Reload saved settings** loads the current revision
+before retrying, including after a revision conflict.
 The server enforces inheritance, repository access, CSRF and revision checks even
-without JavaScript; failed saves and conflicts keep edits visible for retry.
+without JavaScript; failed editor saves and conflicts keep submitted edits visible
+for retry.
 
 Stored sparse exceptions use `reviewer_fields` keyed by stable reviewer ID,
 optional `reviewer_order` (an explicit empty array means no reviewers), and

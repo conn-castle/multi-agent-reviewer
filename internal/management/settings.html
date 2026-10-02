@@ -37,7 +37,7 @@
   {{end}}
 
   {{if .Settings.Saved}}<div class="settings-notice success" role="status"><strong>Settings saved.</strong> New reviews will use this configuration. Running reviews are unchanged.</div>{{end}}
-  {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}{{if not .Settings.ResolutionFailed}}<p>Your entries are still shown below. <a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a> to discard them.</p>{{end}}</div>{{end}}
+  {{if .Settings.Error}}<div class="settings-notice error" role="alert" tabindex="-1"><strong>{{.Settings.Error}}</strong>{{if .Settings.HasFieldErrors}}<ul>{{range .Settings.Rows}}{{if .Error}}<li><a href="#{{.ID}}_{{.InvalidField}}">{{.Name}}: {{.Error}}</a></li>{{end}}{{end}}</ul>{{end}}<p>{{if not .Settings.ResolutionFailed}}Your entries are still shown below. {{end}}<a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}">Reload saved settings</a>{{if .Settings.ResolutionFailed}} to load the current revision before retrying{{else}} to discard them{{end}}.</p></div>{{end}}
 
   {{if .Settings.Repository.ID}}<form method="post" action="/settings" id="remove-overrides-form">
     <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="revision" value="{{.Settings.Revision}}"><input type="hidden" name="repository" value="{{.Settings.Repository.ID}}">

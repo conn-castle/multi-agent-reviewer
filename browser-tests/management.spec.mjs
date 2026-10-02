@@ -21,7 +21,7 @@ test.beforeAll(async () => {
   if (generated.error || generated.status !== 0) {
     throw new Error(`management page fixture generation failed: ${generated.error?.message ?? generated.stderr}`);
   }
-  pages = Object.fromEntries(['settings-installation', 'settings-repository', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-conflict', 'settings-save-error', 'connection-waiting', 'connection-complete', 'connection-response']
+  pages = Object.fromEntries(['settings-installation', 'settings-repository', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'connection-waiting', 'connection-complete', 'connection-response']
     .map(name => [name, readFileSync(join(fixtures, `${name}.html`), 'utf8')]));
   const assets = {
     '/assets/settings.js': readFileSync(join(root, 'internal/management/settings.js')),
@@ -44,7 +44,8 @@ test.beforeAll(async () => {
       response.end();
       return;
     }
-    response.writeHead(key === 'settings-recovery' ? 503 : 200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    const status = key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') ? 503 : 200;
+    response.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(pages[key]);
   });
   await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
@@ -288,6 +289,32 @@ test('removing every reviewer submits an empty customized list with other edits'
 });
 
 for (const javaScriptEnabled of [true, false]) {
+  test(`recovery conflicts reload the current revision with GET before retrying (JavaScript ${javaScriptEnabled})`, async ({ browser }) => {
+    const context = await browser.newContext({ javaScriptEnabled });
+    try {
+      const page = await context.newPage();
+      const response = await page.goto(`${baseURL}/settings?repository=42&fixture=settings-recovery-conflict`);
+      expect(response.status()).toBe(409);
+      await expect(page.locator('#remove-overrides-form [name=revision]')).toHaveValue('0');
+      await page.route('**/settings?repository=42', route => route.fulfill({ status: 503, contentType: 'text/html', body: pages['settings-recovery-current'] }));
+      const reload = page.waitForRequest(request => request.method() === 'GET' && request.url() === `${baseURL}/settings?repository=42`);
+      await page.getByRole('link', { name: 'Reload saved settings', exact: true }).click();
+      await reload;
+      await expect(page.locator('#remove-overrides-form [name=revision]')).toHaveValue('1');
+      await expect(page.locator('#review-settings-form')).toHaveCount(0);
+      await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+      if (javaScriptEnabled) page.once('dialog', dialog => dialog.accept());
+      const submitted = page.waitForRequest(request => request.method() === 'POST');
+      await page.getByRole('button', { name: 'Remove all repository overrides', exact: true }).click();
+      const body = new URLSearchParams((await submitted).postData());
+      expect(body.get('remove_all')).toBe('on');
+      expect(body.get('repository')).toBe('42');
+      expect(body.get('revision')).toBe('1');
+    } finally {
+      await context.close();
+    }
+  });
+
   test(`unresolved overrides have a recovery action without a guessed settings form (JavaScript ${javaScriptEnabled})`, async ({ browser }) => {
     const context = await browser.newContext({ javaScriptEnabled });
     try {
@@ -321,6 +348,34 @@ for (const javaScriptEnabled of [true, false]) {
     }
   });
 }
+
+test('recovery can retry after canceled submission and returning through browser history', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-recovery`);
+  const remove = page.getByRole('button', { name: 'Remove all repository overrides', exact: true });
+  // Cancel native submission after the application's confirmation listener.
+  await page.evaluate(() => document.getElementById('remove-overrides-form').addEventListener('submit', event => event.preventDefault(), { once: true }));
+  page.once('dialog', dialog => dialog.accept());
+  await remove.click();
+  await expect(remove).toBeEnabled();
+  await expect(page).toHaveURL(`${baseURL}/settings?repository=42&fixture=settings-recovery`);
+  await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    page.once('dialog', dialog => dialog.accept());
+    const submitted = page.waitForRequest(request => request.method() === 'POST');
+    await remove.click();
+    const body = new URLSearchParams((await submitted).postData());
+    expect(body.get('remove_all')).toBe('on');
+    expect(body.get('revision')).toBe('0');
+    await expect(page.locator('#review-settings-form')).toBeVisible();
+    if (attempt === 0) {
+      await page.goBack();
+      await expect(remove).toBeVisible();
+    }
+  }
+  expect(errors).toEqual([]);
+});
 
 for (const action of ['reset button', 'inherit checkbox']) {
   test(`list ${action} restores removed rows with initially loaded overrides`, async ({ page }) => {

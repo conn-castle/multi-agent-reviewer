@@ -84,8 +84,13 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	recovery.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{
 		"codex": {Provider: "codex", Enabled: &enabled},
 	}}
-	settings.h.Settings = &settingsMemory{doc: recovery}
+	recoveryStore := &settingsMemory{doc: recovery}
+	settings.h.Settings = recoveryStore
 	writeOutcome("settings-recovery", settings.request("GET", "/settings?repository=42", nil, session), 503)
+	recoveryStore.doc.Revision = 1
+	remove := url.Values{"csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
+	writeOutcome("settings-recovery-conflict", settings.request("POST", "/settings", remove, session), 409)
+	writeOutcome("settings-recovery-current", settings.request("GET", "/settings?repository=42", nil, session), 503)
 
 	connection, cloud := connectionFixture(t)
 	session = connection.login(t)
