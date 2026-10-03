@@ -272,7 +272,7 @@ func TestFindingToolDistinctFindingsShareNestAndOverlapRanges(t *testing.T) {
 	cache := s.add(s.finding(compound, "### Invalidate the cache\n\nStale entries are served forever."))
 	second := s.ok(entryJSON(t, s.finding(compound, "### Release the lock before I/O\n\nHolding it blocks other callers.")), "add")
 	lock := second["id"].(string)
-	if lock == cache || second["unchanged"] != false || !equalIDs(second["same_range"], cache) {
+	if lock == cache || second["unchanged"] != nil || !equalIDs(second["same_range"], cache) {
 		t.Fatalf("same-range distinct finding not separately identified: %v", second)
 	}
 	before, _ := os.ReadFile(s.state)
@@ -537,7 +537,7 @@ func TestValidateExtractionRejectsCorruptedResults(t *testing.T) {
 func TestFindingToolZeroFindingsAndEmptySource(t *testing.T) {
 	s := newToolSession(t, "No issues found. Tests pass.\n")
 	s.add(s.context("No issues found. Tests pass.", "The review reports no concerns."))
-	if got := s.ok("", "finish"); got["findings"] != float64(0) {
+	if got := s.ok("", "finish"); got["complete"] != true {
 		t.Fatalf("finish: %v", got)
 	}
 	findings, err := s.result(ProviderSource{Provider: "claude"})
@@ -567,8 +567,12 @@ func TestFindingToolConcurrentAdds(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if got := s.ok("", "finish"); got["findings"] != float64(2) {
+	if got := s.ok("", "finish"); got["complete"] != true {
 		t.Fatalf("lost concurrent accepted entry: %v", got)
+	}
+	findings, err := s.result(ProviderSource{Provider: "codex"})
+	if err != nil || len(findings) != 2 {
+		t.Fatalf("lost concurrent persisted entry: findings=%d err=%v", len(findings), err)
 	}
 }
 

@@ -53,11 +53,25 @@ var modelJSONString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 func credentialInModelJSON(raw []byte) bool {
 	for _, quoted := range modelJSONString.FindAll(raw, -1) {
 		var value string
-		if json.Unmarshal(quoted, &value) == nil && reviewer.ContainsCredential([]byte(value)) {
+		// A model input can quote a native review that itself quotes JSON.
+		// Each decoded string is strictly shorter, so nested inspection ends
+		// without a separate depth policy or changing credential patterns.
+		if json.Unmarshal(quoted, &value) == nil && (reviewer.ContainsCredential([]byte(value)) || credentialInModelJSON([]byte(value))) {
 			return true
 		}
 	}
 	return false
+}
+
+// screenModelInput identifies the actual withheld input bytes. No model
+// output exists for this rejection; the hash belongs to the source/input.
+func screenModelInput(body []byte, op Operation, label string) error {
+	if reviewer.ContainsCredential(body) || credentialInModelJSON(body) {
+		return &reviewer.Error{Provider: "normalizer", Classification: reviewer.CredentialDetected,
+			Phase: string(op), Message: label + " withheld for credential safety",
+			DiscardedSHA256: sha256Hex(body)}
+	}
+	return nil
 }
 
 func sha256Hex(body []byte) string {

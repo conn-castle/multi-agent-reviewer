@@ -44,6 +44,9 @@ func operationValidator(req Request) (func([]byte) error, error) {
 		return nil, err
 	}
 	defer zero(input)
+	if err := screenModelInput(input, req.Operation, "model input"); err != nil {
+		return nil, err
+	}
 	switch req.Operation {
 	case OpExtract:
 		source := ProviderSource{Provider: "source", Body: append([]byte(nil), input...)}
@@ -52,15 +55,19 @@ func operationValidator(req Request) (func([]byte) error, error) {
 			return err
 		}, nil
 	case OpGroup:
-		var v struct {
-			Findings []SourceFinding `json:"findings"`
-		}
+		// Decode only task identifiers. This also accepts retained inputs with
+		// the old SourceFinding metadata; hashes remain host-owned guards.
+		var v groupingInput
 		// Zero findings never reach the model; grouping input must name them.
 		if json.Unmarshal(input, &v) != nil || len(v.Findings) == 0 {
 			return nil, classified(reviewer.InvalidRequest, "group", "grouping input requires findings")
 		}
+		ids := make([]string, len(v.Findings))
+		for i, f := range v.Findings {
+			ids[i] = f.ID
+		}
 		return func(raw []byte) error {
-			_, err := decodeGrouping(v.Findings, raw)
+			_, err := decodeGroupingIDs(ids, raw)
 			return err
 		}, nil
 	}

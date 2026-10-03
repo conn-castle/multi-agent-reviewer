@@ -100,7 +100,7 @@ type coreAgent struct {
 	mu         sync.Mutex
 	calls      []Operation
 	entries    func(source string) []coreEntry
-	group      func(findings []SourceFinding) any
+	group      func(findings []groupingFinding) any
 	groupInput []byte
 }
 
@@ -129,7 +129,7 @@ func (n *coreAgent) Normalize(_ context.Context, req Request) error {
 	}
 	n.groupInput = input
 	var p struct {
-		Findings []SourceFinding `json:"findings"`
+		Findings []groupingFinding `json:"findings"`
 	}
 	if err := json.Unmarshal(input, &p); err != nil {
 		return err
@@ -151,7 +151,7 @@ func (n *coreAgent) count(op Operation) int {
 	return c
 }
 
-func singletonGroups(findings []SourceFinding) any {
+func singletonGroups(findings []groupingFinding) any {
 	g := Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}
 	for _, f := range findings {
 		g.Groups = append(g.Groups, FindingGroup{Members: []string{f.ID}, Representative: f.ID, Rationale: "Distinct concern."})
@@ -311,7 +311,7 @@ func TestSingletonStillReceivesAdvisoryFidelityCheck(t *testing.T) {
 	overstated := "### Retries always double-charge\n\nEvery retry charges twice."
 	n := &coreAgent{
 		entries: func(src string) []coreEntry { return []coreEntry{coreFinding(src, source, overstated)} },
-		group: func(f []SourceFinding) any {
+		group: func(f []groupingFinding) any {
 			g := singletonGroups(f).(Grouping)
 			g.Warnings = []FidelityWarning{{FindingID: f[0].ID, Reason: "Comment drops the 'rarely' qualifier."}}
 			return g
@@ -327,9 +327,9 @@ func TestSingletonStillReceivesAdvisoryFidelityCheck(t *testing.T) {
 		t.Fatalf("singleton skipped the fidelity check: calls=%v warnings=%+v", n.calls, result.Warnings)
 	}
 	var input struct {
-		Findings []SourceFinding `json:"findings"`
+		Findings []groupingFinding `json:"findings"`
 	}
-	if json.Unmarshal(n.groupInput, &input) != nil || input.Findings[0].Text != source || input.Findings[0].Comment != overstated {
+	if json.Unmarshal(n.groupInput, &input) != nil || input.Findings[0].Source != source || input.Findings[0].Comment != overstated {
 		t.Fatal("grouping did not receive both original and normalized text")
 	}
 	if !strings.Contains(result.Final.Review.OverallMarkdown, "\n\n"+overstated+"\n\n") || result.Final.Review.Event != EventComment {
@@ -369,7 +369,7 @@ func TestGroupingPublishesSelectedCommentWithItsOwnLocation(t *testing.T) {
 		byText[f.Text] = f.ID
 	}
 	stale, timeout, located := byText["The widget label is stale.\n"], byText["Unrelated: add a timeout to fetch.\n"], byText[claudeSource]
-	n.group = func([]SourceFinding) any {
+	n.group = func([]groupingFinding) any {
 		return Grouping{Groups: []FindingGroup{
 			{Members: []string{stale, located}, Representative: located, Rationale: "Same stale label; Claude names the file."},
 			{Members: []string{timeout}, Representative: timeout, Rationale: "Distinct."},
@@ -431,6 +431,8 @@ func TestGroupingRejectsFindingsNotLinkedToAvailableSources(t *testing.T) {
 		"wrong range":      func(f *SourceFinding) { f.End-- },
 		"unavailable":      func(f *SourceFinding) { f.Provider, f.ReviewerDisplay = "grok", sources[1].DisplayName() },
 		"other attempt":    func(f *SourceFinding) { f.Attempt = "a2" },
+		"source hash only": func(f *SourceFinding) { f.SourceSHA256 = strings.Repeat("0", 64) },
+		"reviewer ID only": func(f *SourceFinding) { f.ReviewerID = "another-reviewer" },
 		"no comment":       func(f *SourceFinding) { f.Comment = " " },
 		"repeated id":      nil,
 	} {

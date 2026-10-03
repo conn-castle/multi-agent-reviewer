@@ -85,6 +85,12 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	if ctx.Err() != nil {
 		return InspectedRaw{}, ctx.Err()
 	}
+	if len(input) > ModelInputLimitBytes {
+		return InspectedRaw{}, classified(reviewer.InvalidRequest, "input", "composed model input exceeds the 13 MiB size limit")
+	}
+	if err := screenModelInput(input, op, "composed model input"); err != nil {
+		return InspectedRaw{}, err
+	}
 	instruction, instrVer, err := InstructionFor(op)
 	if err != nil {
 		return InspectedRaw{}, err
@@ -162,7 +168,7 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	record.Classification = string(reviewer.Classify(runErr))
 	inspected, inspectErr := InspectRawFile(outputPath)
 	var outputError *reviewer.Error
-	if errors.As(runErr, &outputError) && outputError.Classification == reviewer.CredentialDetected && outputError.DiscardedSHA256 != "" {
+	if errors.As(runErr, &outputError) && outputError.Classification == reviewer.CredentialDetected && outputError.Phase == "output" && outputError.DiscardedSHA256 != "" {
 		inspected = InspectedRaw{SHA256: outputError.DiscardedSHA256, CredentialDetected: true, Message: outputError.Message}
 		inspectErr = runErr
 	}

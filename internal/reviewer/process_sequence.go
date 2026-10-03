@@ -3,7 +3,9 @@ package reviewer
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"path/filepath"
 )
 
 // ProcessSequence retains one immutable evidence index across related native
@@ -55,6 +57,12 @@ func (s *ProcessSequence) Record(result ProcessResult, session string, err error
 
 func (s *ProcessSequence) Finish(err error) error {
 	evidenceErr := s.capture.finish(s.overall, err)
+	// Supplementary evidence completeness is reported independently of a
+	// validated result, as in NativeRunner. Errors returned by validation,
+	// persistence, auth or dispatch/stop-proof checks still remain primary.
+	if err == nil {
+		return nil
+	}
 	return WithSecondary(err, evidenceErr)
 }
 
@@ -79,9 +87,32 @@ func (s *ProcessSequence) SnapshotReader(name string, source io.Reader) error {
 }
 
 // FollowOptionalFiles streams detached-child artifacts that may not exist if
-// launch fails. The caller must check required artifacts using launch evidence.
-func (s *ProcessSequence) FollowOptionalFiles(paths []string) func() {
-	return s.capture.followFilesPolicy(paths, true)
+// launch fails. Root is the existing invocation scope; paths are relative, so
+// child-created artifact directories can be pinned lazily. The caller checks
+// required artifacts using launch evidence.
+func (s *ProcessSequence) FollowOptionalFiles(root string, paths []string) func() {
+	return s.followOptionalFiles(root, paths, false)
+}
+
+// FollowDispatchCaptures follows Agent Layer's three optional provider captures.
+// Empty unlinked files can be safely recreated before the provider starts.
+func (s *ProcessSequence) FollowDispatchCaptures(root, runRelative string) func() {
+	var paths []string
+	for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
+		paths = append(paths, filepath.Join(runRelative, name))
+	}
+	return s.followOptionalFiles(root, paths, true)
+}
+
+func (s *ProcessSequence) followOptionalFiles(root string, paths []string, allowEmptyRecreation bool) func() {
+	sources := make([]DiagnosticSource, len(paths))
+	for i, path := range paths {
+		sources[i] = DiagnosticSource{Root: root, Path: path}
+		sources[i].Stream = fmt.Sprintf("diagnostic-%d", i+1)
+		sources[i].Optional = true
+		sources[i].AllowEmptyRecreation = allowEmptyRecreation
+	}
+	return s.capture.followDiagnostics(sources)
 }
 
 // EvidenceGap records a caller-detected gap using an authored, secret-safe message.

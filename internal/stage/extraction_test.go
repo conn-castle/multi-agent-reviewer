@@ -245,7 +245,9 @@ func (a agent) extract(source []byte) []byte {
 
 func (a agent) group(input []byte) []byte {
 	var in struct {
-		Findings []normalize.SourceFinding `json:"findings"`
+		Findings []struct {
+			ID string `json:"id"`
+		} `json:"findings"`
 	}
 	_ = json.Unmarshal(input, &in)
 	out := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}

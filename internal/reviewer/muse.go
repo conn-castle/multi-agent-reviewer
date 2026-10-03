@@ -33,9 +33,10 @@ func (r MuseReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			"--model", req.Model, "--reasoning-effort", req.Reasoning,
 			"--json", "--no-session-log", "--no-foreign-personal-context",
 			"--user-input-auto-resolve", "--worktree", "off", "--yolo", reviewInstruction(req)},
-		Dir:        req.CheckoutPath,
-		ExtraEnv:   append(MuseEnvironment(inv.Home, inv.Auth), gitSafeEnv(req.CheckoutPath)...),
-		Credential: r.Credential,
+		Dir:               req.CheckoutPath,
+		ExtraEnv:          append(MuseEnvironment(inv.Home, inv.Auth), gitSafeEnv(req.CheckoutPath)...),
+		Credential:        r.Credential,
+		DiagnosticSources: []DiagnosticSource{museDiagnostic(inv.Home)},
 	})
 	if err := classifyNativeFailure(Muse, "exec", result, runErr); err != nil {
 		result.zero()
@@ -92,6 +93,9 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 		return nil, classifiedReason(Muse, "native_result", InvalidOutput, "Muse did not emit a complete native review; consult execution evidence", reason)
 	}
 	var runID string
+	var sessionID, continuation string
+	linked := false
+	seenRuns := map[string]bool{}
 	var body []byte
 	terminal := false
 	for _, line := range bytes.Split(stdout, []byte{'\n'}) {
@@ -99,14 +103,20 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 			continue
 		}
 		var event struct {
-			Schema  int    `json:"schema_version"`
-			Type    string `json:"payload_type"`
+			Schema int    `json:"schema_version"`
+			Type   string `json:"payload_type"`
+			Stream struct {
+				ID, Kind string
+			} `json:"stream"`
 			Payload struct {
 				Run struct {
 					ID string `json:"id"`
 				} `json:"run_stream"`
-				Terminal string `json:"terminal"`
-				Text     string `json:"text"`
+				Terminal    string `json:"terminal"`
+				Text        string `json:"text"`
+				CommandID   string `json:"command_id"`
+				CommandKind string `json:"command_kind"`
+				ClientID    string `json:"client_id"`
 			} `json:"payload"`
 		}
 		if json.Unmarshal(line, &event) != nil || event.Schema != 1 || event.Type == "" {
@@ -114,8 +124,41 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 		}
 		if event.Type == "run.lifecycle.started" && runID == "" {
 			runID = event.Payload.Run.ID
+			if event.Stream.Kind == "session" {
+				sessionID = event.Stream.ID
+			}
+			seenRuns[runID] = true
+			continue
+		}
+		// Workflow completion starts another parent turn. Accept it only when
+		// the same session admits the native background-terminal command and
+		// links/starts its run; a child terminal cannot complete the review.
+		if sessionID != "" && event.Stream.Kind == "session" && event.Stream.ID == sessionID {
+			switch event.Type {
+			case "runtime.command.accepted":
+				if event.Payload.ClientID == "muse-runtime-background-terminal" {
+					if !terminal || continuation != "" || event.Payload.CommandKind != "turn.submit" || event.Payload.CommandID == "" || seenRuns[event.Payload.CommandID] {
+						return invalid("parent_continuation_invalid")
+					}
+					continuation, linked = event.Payload.CommandID, false
+				}
+			case "session.run.linked":
+				if continuation != "" && event.Payload.CommandID == continuation && event.Payload.Run.ID == continuation {
+					linked = true
+				}
+			case "run.lifecycle.started":
+				if continuation == "" || !linked || event.Payload.CommandID != continuation || event.Payload.Run.ID != continuation {
+					return invalid("parent_continuation_invalid")
+				}
+				runID, continuation, linked = continuation, "", false
+				seenRuns[runID] = true
+				terminal, body = false, nil
+			}
 		}
 		if !strings.HasPrefix(event.Type, "run.terminal.") || runID == "" || event.Payload.Run.ID != runID {
+			continue
+		}
+		if sessionID != "" && (event.Stream.Kind != "session" || event.Stream.ID != sessionID) {
 			continue
 		}
 		if terminal {
@@ -127,7 +170,7 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 		}
 		body = []byte(event.Payload.Text)
 	}
-	if !terminal {
+	if !terminal || continuation != "" {
 		return invalid("terminal_missing")
 	}
 	return body, nil

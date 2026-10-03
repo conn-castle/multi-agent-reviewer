@@ -125,7 +125,7 @@ func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result
 	// Test-only synthetic authentication. External networking is disabled by
 	// the enclosing container; every service URL override is loopback.
 	env = append(filtered, "XAI_API_KEY=synthetic-offline-key", "GROK_DISABLE_API_KEY_AUTH=false")
-	cmd := exec.CommandContext(ctx, spec.Path, "--debug-file", spec.DiagnosticFiles[0], "agent", "--no-leader",
+	cmd := exec.CommandContext(ctx, spec.Path, "--debug-file", filepath.Join(spec.DiagnosticSources[0].Root, spec.DiagnosticSources[0].Path), "agent", "--no-leader",
 		"--cli-chat-proxy-base-url", r.url, "--xai-api-base-url", r.url, "stdio")
 	cmd.Dir, cmd.Env = spec.Dir, env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: spec.Credential}
@@ -188,7 +188,7 @@ func (r *grokDiscoveryRunner) Run(ctx context.Context, spec ProcessSpec) (result
 	if err := cmd.Wait(); err != nil {
 		return ProcessResult{}, fmt.Errorf("native initialization exit: %w", err)
 	}
-	log, err := os.ReadFile(spec.DiagnosticFiles[0])
+	log, err := os.ReadFile(filepath.Join(spec.DiagnosticSources[0].Root, spec.DiagnosticSources[0].Path))
 	if err != nil {
 		return ProcessResult{}, err
 	}

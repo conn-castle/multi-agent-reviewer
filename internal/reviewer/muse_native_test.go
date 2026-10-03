@@ -231,3 +231,171 @@ func (r *museNativeObservation) Run(ctx context.Context, spec ProcessSpec) (Proc
 	}
 	return result, err
 }
+
+// Controlled bundled-workflow execution through the real adapter. A hung
+// synthetic child proves retained diagnostics at deadline, not the hosted cause.
+func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
+	binary := os.Getenv("MAR_MUSE_BINARY")
+	if binary == "" {
+		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
+	}
+	for _, hung := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hung=%v", hung), func(t *testing.T) {
+			var calls, mainCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, `{"object":"list","data":[{"id":"fixture-model","object":"model","metadata":{"muse-code":{"release_date":"2026-01-01","is_hidden":false,"limit":{"context":1000000,"output":4096}}}}]}`)
+					return
+				}
+				var request struct {
+					Tools []struct {
+						Name  string `json:"name"`
+						Tools []struct {
+							Name string `json:"name"`
+						} `json:"tools"`
+					} `json:"tools"`
+					Input []struct {
+						Role    string          `json:"role"`
+						Content json.RawMessage `json:"content"`
+					} `json:"input"`
+				}
+				if json.NewDecoder(r.Body).Decode(&request) != nil {
+					t.Error("invalid native fixture request")
+					w.WriteHeader(400)
+					return
+				}
+				names := map[string]string{}
+				for _, ns := range request.Tools {
+					for _, tool := range ns.Tools {
+						names[tool.Name] = ns.Name + "." + tool.Name
+					}
+				}
+				reminder := names["submit_reminder_decision"] != ""
+				child := false
+				for _, item := range request.Input {
+					if item.Role == "user" && strings.Contains(string(item.Content), "CONTROLLED_CHILD_ONLY") {
+						child = true
+					}
+				}
+				if reminder {
+					child = false
+				}
+				number := calls.Add(1)
+				main := int32(0)
+				if !child && !reminder {
+					main = mainCalls.Add(1)
+				}
+				target := ""
+				var args any
+				switch {
+				case reminder:
+					target = "submit_reminder_decision"
+					args = map[string]any{"decision": "none", "reason": "Controlled fixture.", "advisory_text": nil, "confidence": nil, "priority": nil, "skill_id": nil, "visible_for_steps": nil}
+				case child:
+					delay := 2 * time.Second
+					if hung {
+						delay = 10 * time.Second
+					}
+					select {
+					case <-time.After(delay):
+					case <-r.Context().Done():
+						return
+					}
+					target = "submit_result"
+					args = map[string]any{"text": "fixture child complete", "notes": nil}
+				case main == 1:
+					target = "read_skill"
+					args = map[string]any{"name": "bundled:workflow-authoring"}
+				case main == 2:
+					target = "workflow"
+					args = map[string]any{"name": "Controlled native workflow", "script": `const r = await parallel([{input:"CONTROLLED_CHILD_ONLY: Return fixture child complete.", label:"Fixture one"},{input:"CONTROLLED_CHILD_ONLY: Return fixture child complete.",label:"Fixture two"}]); return {ok:true,children:r};`, "args": map[string]any{}}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				events := []any{map[string]any{"type": "response.created", "sequence_number": 1, "response": map[string]any{"id": fmt.Sprintf("fixture-%d", number), "object": "response", "model": "fixture-model", "status": "in_progress", "output": []any{}}}}
+				output := []any{}
+				if target != "" {
+					tool, ok := names[target]
+					if !ok {
+						t.Errorf("native fixture tool %s missing", target)
+						return
+					}
+					arguments, _ := json.Marshal(args)
+					item := map[string]any{"id": fmt.Sprintf("item-%d", number), "type": "function_call", "name": tool, "call_id": fmt.Sprintf("fixture-call-%d", number), "arguments": string(arguments), "status": "completed"}
+					pending := map[string]any{"id": item["id"], "type": "function_call", "name": tool, "call_id": item["call_id"], "arguments": "", "status": "in_progress"}
+					events = append(events,
+						map[string]any{"type": "response.output_item.added", "sequence_number": 2, "output_index": 0, "item": pending},
+						map[string]any{"type": "response.function_call_arguments.delta", "sequence_number": 3, "item_id": item["id"], "output_index": 0, "delta": string(arguments)},
+						map[string]any{"type": "response.function_call_arguments.done", "sequence_number": 4, "item_id": item["id"], "output_index": 0, "arguments": string(arguments)},
+						map[string]any{"type": "response.output_item.done", "sequence_number": 5, "output_index": 0, "item": item})
+					output = append(output, item)
+				} else {
+					events = append(events, map[string]any{"type": "response.output_text.delta", "sequence_number": 2, "output_index": 0, "item_id": "fixture-message", "content_index": 0, "delta": "Controlled workflow completed."})
+				}
+				events = append(events, map[string]any{"type": "response.completed", "sequence_number": 6, "response": map[string]any{"id": fmt.Sprintf("fixture-%d", number), "object": "response", "model": "fixture-model", "status": "completed", "output": output, "usage": map[string]int{"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}})
+				for _, event := range events {
+					raw, _ := json.Marshal(event)
+					fmt.Fprintf(w, "data: %s\n\n", raw)
+				}
+			}))
+			defer server.Close()
+			req, root := testRequest(t)
+			req.Model = "fixture-model"
+			durable := filepath.Join(root, "auth")
+			os.MkdirAll(durable, 0700)
+			auth := map[string]any{"schema_version": 1, "providers": map[string]any{"meta": map[string]any{"mechanism": "oauth", "obtained_via": "device_code", "access_token": "fixture-access-token", "refresh_token": "fixture-refresh-token", "expires_at": time.Now().Add(time.Hour).Unix(), "api_key": "fixture-minted-key", "api_base_url": server.URL}}}
+			data, _ := json.Marshal(auth)
+			if err := os.WriteFile(filepath.Join(durable, "auth.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(root, "evidence")
+			config := Config{Binary: binary, AuthSource: durable, Runtime: filepath.Join(root, "runtime")}
+			ref := &EvidenceReference{}
+			if err := config.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: dir, Prefix: "native", Result: ref}); err != nil {
+				t.Fatal(err)
+			}
+			timeout := 20 * time.Second
+			if hung {
+				timeout = 8 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			err := (MuseReviewer{config}).Review(ctx, req)
+			want := Success
+			if hung {
+				want = TimedOut
+			}
+			if Classify(err) != want {
+				t.Logf("fixture requests=%d main_requests=%d", calls.Load(), mainCalls.Load())
+				for _, chunk := range readEvidenceIndex(t, dir).Chunks {
+					if chunk.Stream == "stderr" {
+						body, _ := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+						t.Logf("screened native diagnostic: %s", body)
+					}
+					if chunk.Stream == "stdout" {
+						body, _ := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
+						for _, line := range strings.Split(string(body), "\n") {
+							if strings.Contains(line, "run.terminal.") {
+								t.Logf("screened native terminal: %s", line)
+							}
+						}
+					}
+				}
+				t.Fatalf("native workflow classification=%s want=%s: %v", Classify(err), want, err)
+			}
+			index, trace := traceEvidence(t, dir)
+			if !index.Complete || !ref.Complete || !strings.Contains(trace, `event="workflow.child.lifecycle"`) || !strings.Contains(trace, `state="started"`) {
+				t.Fatalf("native child trace missing; complete=%v gap=%q bytes=%d", index.Complete, index.Gap, len(trace))
+			}
+			if !hung && !strings.Contains(trace, `terminal="completed"`) {
+				t.Fatal("completed child outcomes missing")
+			}
+			if hung {
+				if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+					t.Fatalf("timed-out native workflow published: %v", err)
+				}
+			}
+			t.Logf("controlled workflow hung=%v requests=%d main_requests=%d trace_bytes=%d; no hosted root-cause claim", hung, calls.Load(), mainCalls.Load(), len(trace))
+		})
+	}
+}

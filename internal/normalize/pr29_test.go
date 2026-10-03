@@ -226,7 +226,9 @@ func (a pr29Agent) Normalize(_ context.Context, req normalize.Request) error {
 		}
 		return fmt.Errorf("unknown source")
 	}
-	var input struct{ Findings []normalize.SourceFinding }
+	var input struct {
+		Findings []struct{ ID, Source, Comment string }
+	}
 	if err := json.Unmarshal(body, &input); err != nil {
 		return err
 	}
@@ -234,7 +236,7 @@ func (a pr29Agent) Normalize(_ context.Context, req normalize.Request) error {
 	at := map[string]int{}
 	ids := map[string]string{}
 	for _, f := range input.Findings {
-		issue, reviewer := a.identify(f)
+		issue, reviewer := a.identify(f.Source, f.Comment)
 		if issue == "" {
 			return fmt.Errorf("finding %s matches no audited issue", f.ID)
 		}
@@ -264,14 +266,14 @@ func (a pr29Agent) Normalize(_ context.Context, req normalize.Request) error {
 }
 
 // identify maps a grouping input finding back to its audited issue by
-// reviewer and normalized comment, which are unique per audited issue.
-func (a pr29Agent) identify(f normalize.SourceFinding) (string, string) {
+// original review and normalized comment, which are unique per audited issue.
+func (a pr29Agent) identify(source, comment string) (string, string) {
 	for _, s := range a.sources {
-		if s.name != f.ReviewerID {
+		if s.body != source {
 			continue
 		}
 		for _, i := range s.issues {
-			if a.comment(s, i) == f.Comment {
+			if a.comment(s, i) == comment {
 				return i.issue, s.name
 			}
 		}
@@ -540,7 +542,13 @@ func (a pr29Agent) checkInventory(actual []normalize.SourceFinding) error {
 func (a pr29Agent) unfaithful(actual []normalize.SourceFinding) []string {
 	var bad []string
 	for _, f := range actual {
-		issue, reviewer := a.identify(f)
+		var original string
+		for _, s := range a.sources {
+			if s.name == f.ReviewerID {
+				original = s.body
+			}
+		}
+		issue, reviewer := a.identify(original, f.Comment)
 		for _, s := range a.sources {
 			for _, i := range s.issues {
 				if s.name != reviewer || i.issue != issue {

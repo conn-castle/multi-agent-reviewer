@@ -53,12 +53,12 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		extra = append(extra, EnvAssignment{Name: "CLAUDE_CODE_OAUTH_TOKEN", Value: r.ClaudeOAuthToken})
 	}
 	spec := ProcessSpec{
-		Path:            binary,
-		Args:            args,
-		Dir:             req.CheckoutPath,
-		ExtraEnv:        extra,
-		Credential:      r.Credential,
-		DiagnosticFiles: []string{diagnosticPath},
+		Path:              binary,
+		Args:              args,
+		Dir:               req.CheckoutPath,
+		ExtraEnv:          extra,
+		Credential:        r.Credential,
+		DiagnosticSources: []DiagnosticSource{fixedDiagnostic(diagnosticPath)},
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "print-review", result, runErr); err != nil {

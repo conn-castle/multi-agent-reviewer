@@ -48,14 +48,14 @@ func TestGroupingThreeFindingsProducesTwoSelectedComments(t *testing.T) {
 				{Provider: "claude", Model: "opus", Attempt: "example-claude", Classification: "success", Body: []byte(duplicateListFinding)},
 			}
 			var output Grouping
-			n := &coreAgent{entries: paragraphFindings, group: func(findings []SourceFinding) any {
+			n := &coreAgent{entries: paragraphFindings, group: func(findings []groupingFinding) any {
 				ids := map[string]string{}
 				for _, f := range findings {
-					ids[f.Text] = f.ID
+					ids[f.Comment] = f.ID
 				}
 				output = Grouping{Groups: []FindingGroup{
-					{Members: []string{ids[emptyListFinding], ids[duplicateListFinding]}, Representative: ids[duplicateListFinding], Rationale: "Both report the same empty-slice panic; the Claude comment states the condition and fix directly."},
-					{Members: []string{ids[timeoutFinding]}, Representative: ids[timeoutFinding], Rationale: "A separate outbound-request timeout issue."},
+					{Members: []string{ids[exampleComments[emptyListFinding]], ids[exampleComments[duplicateListFinding]]}, Representative: ids[exampleComments[duplicateListFinding]], Rationale: "Both report the same empty-slice panic; the Claude comment states the condition and fix directly."},
+					{Members: []string{ids[exampleComments[timeoutFinding]]}, Representative: ids[exampleComments[timeoutFinding]], Rationale: "A separate outbound-request timeout issue."},
 				}, Warnings: []FidelityWarning{}}
 				if invalid {
 					output.Groups = output.Groups[:1]

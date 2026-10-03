@@ -1,0 +1,117 @@
+package reviewstatus
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+)
+
+// Exercise the reporter and GitHub HTTP boundary with separately committed
+// native/extraction outcomes. Identical saved labels must not hide which failed.
+func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, label, secondReasoning, secondIntensity string
+		suffix                                                  bool
+	}{
+		{"different model", "grok", "grok", "medium", "", false},
+		{"different reasoning", "grok", "grok", "low", "", false},
+		{"identical selections", "grok", "grok", "medium", "", true},
+		{"markdown label", "grok", "grok [link](https://example.test) <tag>", "low", "", false},
+		{"codex selections", "codex", "saved label", "high", "", false},
+		{"claude legacy intensity", "claude", "saved label", "high", "high", false},
+		{"claude intensity", "claude", "saved label", "high", "high", false},
+		{"antigravity collision", "antigravity", "saved label", "low", "", true},
+		{"muse selections", "muse", "saved label", "low", "", false},
+		{"codex collision", "codex", "saved label", "low", "", true},
+		{"claude collision", "claude", "saved label", "high", "medium", true},
+		{"muse collision", "muse", "saved label", "high", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.input.Providers = []cloudstage.ProviderWork{
+				{ReviewerID: tc.provider, Provider: tc.provider, ProviderAttemptID: "grokattempt00001"},
+				{ReviewerID: "second-reviewer", Provider: tc.provider, ProviderAttemptID: "grokattempt00002"},
+			}
+			input, _ := json.Marshal(h.input)
+			h.execution.description.Input = aws.String(string(input))
+			h.prepared()
+			var run prepare.Manifest
+			json.Unmarshal(h.objects["run-manifest.json"], &run)
+			run.SelectedReviewers = []string{tc.provider, "second-reviewer"}
+			settings := reviewsettings.Defaults()
+			selection := settings.Reviewers[tc.provider].Selection
+			if tc.provider == "grok" {
+				selection.Model = "grok-4.7"
+				selection.Reasoning = "medium"
+			}
+			if tc.name == "claude legacy intensity" {
+				selection.ReviewIntensity = ""
+			}
+			secondSelection := selection
+			if tc.name == "different model" {
+				secondSelection.Model = "grok-4.6"
+			}
+			secondSelection.Reasoning = tc.secondReasoning
+			secondSelection.ReviewIntensity = tc.secondIntensity
+			settings.Instances = []reviewsettings.Instance{
+				{ID: tc.provider, Provider: tc.provider, Label: tc.label, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: selection}},
+				{ID: "second-reviewer", Provider: tc.provider, Label: tc.label, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: secondSelection}},
+			}
+			settings.Reviewers = nil
+			run.Settings = &reviewsettings.Snapshot{RepositoryID: 1, Revision: 13, Settings: settings}
+			h.put("run-manifest.json", run)
+			for i := range h.input.Providers {
+				h.provider(i, "success")
+				path := manifests.ProviderAttemptPath(tc.provider, h.input.Providers[i].ProviderAttemptID)
+				var attempt manifests.ProviderAttempt
+				json.Unmarshal(h.objects[path], &attempt)
+				attempt.ReviewerLabel, attempt.Model, attempt.Reasoning = tc.label, settings.Instances[i].Model, settings.Instances[i].Reasoning
+				attempt.ReviewIntensity = settings.Instances[i].ReviewIntensity
+				if i == 1 {
+					attempt.ExecutionEvidence = &reviewer.EvidenceReference{Path: strings.TrimSuffix(path, "manifest.json") + "evidence/native/index.json", Complete: false, Gap: "test capture gap"}
+				}
+				h.put(path, attempt)
+				if _, err := manifests.DecodeProviderAttempt(h.objects[path]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.extraction(0, nil)
+			h.extraction(1, &reviewer.Error{Classification: reviewer.UsageLimit, Phase: "extract", Message: "subscription usage limit was reached"})
+			check := h.report(t)
+			first := tc.label + " · " + selection.Model + " · " + selection.Reasoning + " reasoning"
+			second := tc.label + " · " + secondSelection.Model + " · " + secondSelection.Reasoning + " reasoning"
+			if tc.provider == "claude" {
+				first += " · " + selection.EffectiveReviewIntensity() + " review"
+			}
+			if secondSelection.ReviewIntensity != "" {
+				second += " · " + secondSelection.ReviewIntensity + " review"
+			}
+			if tc.suffix {
+				first += " · " + tc.provider
+				second += " · second-reviewer"
+			}
+			// Match rendered Markdown rather than an internal naming helper.
+			escape := strings.NewReplacer("[", "\\[", "]", "\\]", "(", "\\(", ")", "\\)", "<", "\\<", ">", "\\>")
+			first, second = escape.Replace(first), escape.Replace(second)
+			for _, want := range []string{
+				"**" + first + ":** finished successfully", "**" + second + ":** finished successfully",
+				"**" + first + " extraction:** finished successfully", "**" + second + " extraction:** subscription usage limit",
+				"**" + second + " diagnostics:** incomplete capture",
+			} {
+				if !strings.Contains(check.Output.Summary, want) {
+					t.Fatalf("missing %q in GitHub Check:\n%s", want, check.Output.Summary)
+				}
+			}
+			if strings.Contains(check.Output.Summary, "invalid_manifest") || strings.Contains(check.Output.Summary, "invalid completion") {
+				t.Fatal(check.Output.Summary)
+			}
+		})
+	}
+}

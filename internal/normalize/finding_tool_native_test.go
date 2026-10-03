@@ -1,6 +1,7 @@
 package normalize
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -11,6 +12,86 @@ import (
 	"testing"
 	"time"
 )
+
+func TestFindingCLITaskResponsesRetainCanonicalEvidence(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "reviewer")
+	build := exec.Command("go", "build", "-o", binary, "./cmd/reviewer")
+	build.Dir = repoRoot(t)
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	body := "Intro.\nFinding."
+	source := writeFile(t, dir, "source.md", body)
+	state := filepath.Join(dir, "finding-state.json")
+	run := func(input any, args ...string) map[string]json.RawMessage {
+		t.Helper()
+		cmd := exec.Command(binary, append([]string{"findings"}, args...)...)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "MAR_FINDINGS_SOURCE=" + source, "MAR_FINDINGS_STATE=" + state}
+		if input != nil {
+			payload, _ := json.Marshal(input)
+			cmd.Stdin = bytes.NewReader(payload)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v %s", args, err, out)
+		}
+		var response map[string]json.RawMessage
+		if err := json.Unmarshal(out, &response); err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	context := map[string]any{"kind": "context", "start_index": 0, "end_index": 6, "body": "Intro.", "reason": "Introduction."}
+	if got := run(context, "add"); len(got) != 2 || string(got["id"]) != `"entry-1"` {
+		t.Fatal("add echoed unnecessary submission fields")
+	}
+	finding := map[string]any{"kind": "finding", "start_index": 7, "end_index": 15, "body": "Finding.", "comment": "### Finding\n\nA concern."}
+	if got := run(finding, "add"); len(got) != 2 || string(got["id"]) != `"entry-2"` {
+		t.Fatal("add response contains optional empty diagnostics")
+	}
+	before, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := run(finding, "add"); len(got) != 3 || string(got["unchanged"]) != "true" {
+		t.Fatal("repeat lost accepted-state acknowledgement")
+	}
+	if after, _ := os.ReadFile(state); !bytes.Equal(before, after) {
+		t.Fatal("repeat changed canonical state")
+	}
+	finding["comment"] = "### Distinct concern\n\nAnother concern."
+	if got := run(finding, "add"); string(got["same_range"]) != `["entry-2"]` {
+		t.Fatal("same-range diagnostic lost")
+	}
+	listed := run(nil, "list")
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(listed["entries"], &entries); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 || entries[0]["same_range"] != nil || string(entries[1]["start_index"]) != "7" || string(entries[1]["same_range"]) != `["entry-3"]` {
+		t.Fatal("list lost task ranges or contains empty optional fields")
+	}
+	if len(run(nil, "remove", "--id", "entry-3")) != 2 {
+		t.Fatal("remove response changed")
+	}
+	finished := run(nil, "finish")
+	if len(finished) != 2 || string(finished["complete"]) != "true" {
+		t.Fatal("finish returned analytic counts instead of completion")
+	}
+	raw, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc FindingDocument
+	if json.Unmarshal(raw, &doc) != nil || doc.Version != ExtractionSchemaVersion || doc.SourceSHA256 != sha256Hex([]byte(body)) || doc.NextID != 4 || !doc.Complete || len(doc.Selections) != 2 {
+		t.Fatal("canonical persistence metadata lost")
+	}
+	findings, err := ValidateExtraction(ProviderSource{Provider: reviewer.Codex, Body: []byte(body)}, raw)
+	if err != nil || len(findings) != 1 || findings[0].Text != "Finding." || findings[0].ID != "codex-entry-2" {
+		t.Fatalf("persisted linkage: %v", err)
+	}
+}
 
 func TestNativeExtractionUsesCLIAndResumesUnfinishedWork(t *testing.T) {
 	for _, empty := range []bool{false, true} {

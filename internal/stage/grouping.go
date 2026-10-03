@@ -157,6 +157,15 @@ func ExecuteGrouping(ctx context.Context, req GroupingRequest) NormalizationResu
 // rejection upstream has no aggregate discarded output, so it is reported as
 // invalid aggregate input rather than a second credential finding.
 func extractionAggregateFailure(err error) error {
+	// Source revalidation can reject bytes before any grouping model call.
+	// An upstream failed extraction still follows the existing aggregate
+	// policy below; only a directly inspected source with a hash takes this path.
+	var rejected *reviewer.Error
+	if errors.As(err, &rejected) && rejected.Classification == reviewer.CredentialDetected && artifacts.ValidSHA256(rejected.DiscardedSHA256) {
+		failure := *rejected
+		failure.Phase = "group"
+		return reviewer.WithSecondary(&failure, err)
+	}
 	class := ClassificationArtifactTransfer
 	var parts []string
 	for _, e := range flattenJoined(err) {

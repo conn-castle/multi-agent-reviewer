@@ -251,13 +251,7 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 			return rejected("coverage", "%d review passage(s) are not accounted for, first at [%d,%d); run reviewer findings list, then add each remaining finding or mark non-finding text as context with a reason", len(gaps), gaps[0].Start, gaps[0].End)
 		}
 		doc.Complete = true
-		findings := 0
-		for _, s := range doc.Selections {
-			if s.Kind == "finding" {
-				findings++
-			}
-		}
-		response = map[string]any{"ok": true, "complete": true, "findings": findings, "context": len(doc.Selections) - findings}
+		response = map[string]any{"ok": true, "complete": true}
 	}
 	if err := validator.validateDocument(doc, false, ExtractionSchemaVersion); err != nil {
 		return rejected("state", "%s", reviewer.FailureMessage(err))
@@ -426,16 +420,17 @@ func decodeAddRequest(raw []byte) (FindingSelection, string, error) {
 }
 
 func validateSource(source []byte) error {
+	return validateSourceForOperation(source, OpExtract)
+}
+
+func validateSourceForOperation(source []byte, op Operation) error {
 	if strings.TrimSpace(string(source)) == "" {
-		return classified(reviewer.InvalidRequest, "extract", "native review is empty; an empty review is invalid input, not a review without findings")
+		return classified(reviewer.InvalidRequest, string(op), "native review is empty; an empty review is invalid input, not a review without findings")
 	}
 	if !utf8.Valid(source) {
-		return classified(reviewer.InvalidRequest, "extract", "native review is not valid UTF-8")
+		return classified(reviewer.InvalidRequest, string(op), "native review is not valid UTF-8")
 	}
-	if reviewer.ContainsCredential(source) {
-		return classified(reviewer.CredentialDetected, "extract", "native review withheld for credential safety")
-	}
-	return nil
+	return screenModelInput(source, op, "native review")
 }
 
 func validateRange(source []byte, e FindingSelection) error {
@@ -638,12 +633,19 @@ func sameRange(entries []FindingSelection, e FindingSelection) []string {
 }
 
 func entryResponse(doc FindingDocument, e FindingSelection, unchanged bool) map[string]any {
-	return map[string]any{"ok": true, "id": e.ID, "kind": e.Kind, "start_index": e.Start, "end_index": e.End, "unchanged": unchanged, "same_range": sameRange(doc.Selections, e)}
+	response := map[string]any{"ok": true, "id": e.ID}
+	if unchanged {
+		response["unchanged"] = true
+	}
+	if same := sameRange(doc.Selections, e); len(same) > 0 {
+		response["same_range"] = same
+	}
+	return response
 }
 
 type listedEntry struct {
 	FindingSelection
-	SameRange []string `json:"same_range"`
+	SameRange []string `json:"same_range,omitempty"`
 }
 
 func listEntries(doc FindingDocument) []listedEntry {

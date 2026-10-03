@@ -343,7 +343,9 @@ func (m model) Normalize(_ context.Context, r normalize.Request) error {
 			return e
 		}
 		var input struct {
-			Findings []normalize.SourceFinding `json:"findings"`
+			Findings []struct {
+				ID string `json:"id"`
+			} `json:"findings"`
 		}
 		if e = json.Unmarshal(body, &input); e != nil {
 			return e

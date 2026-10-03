@@ -248,14 +248,42 @@ func (m Manifest) configuredInstance(attempt manifests.ProviderAttempt) (reviews
 	return item, true
 }
 
-// ReviewerDisplay is the operator-facing name for a selected reviewer ID.
+// ReviewerDisplay identifies a Check branch from the frozen roster, including
+// selections so repeated labels remain distinguishable. It never changes keys.
 func (m Manifest) ReviewerDisplay(id string) string {
-	if m.Settings != nil {
-		if item, ok := m.Settings.Settings.FindInstance(id); ok {
-			return item.DisplayLabel()
+	if m.Settings == nil || !slices.Contains(m.SelectedReviewers, id) {
+		return id
+	}
+	item, ok := m.Settings.Settings.FindInstance(id)
+	if !ok {
+		return id
+	}
+	display := reviewerSelectionDisplay(item)
+	seen := map[string]bool{}
+	for _, otherID := range m.SelectedReviewers {
+		if other, ok := m.Settings.Settings.FindInstance(otherID); ok {
+			name := reviewerSelectionDisplay(other)
+			if seen[name] {
+				// Qualify the whole roster when selections collide, so a saved
+				// label cannot impersonate another branch's identity suffix.
+				return display + " · " + id
+			}
+			seen[name] = true
 		}
 	}
-	return id
+	return display
+}
+
+func reviewerSelectionDisplay(item reviewsettings.Instance) string {
+	name := item.DisplayLabel() + " · " + item.Model + " · " + item.Reasoning + " reasoning"
+	intensity := item.ReviewIntensity
+	if item.Provider == "claude" {
+		intensity = item.Selection.EffectiveReviewIntensity()
+	}
+	if intensity != "" {
+		name += " · " + intensity + " review"
+	}
+	return name
 }
 func validSelectedProviders(providers []string) error {
 	if len(providers) == 0 {

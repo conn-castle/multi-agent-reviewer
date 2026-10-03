@@ -250,7 +250,7 @@ func TestAntigravityRecoveryPreservesNativeSessionDeadlineAndEvidence(t *testing
 	if secondTimeout >= firstTimeout || secondTimeout <= 0 {
 		t.Fatalf("timeout reset: %s -> %s", firstTimeout, secondTimeout)
 	}
-	if first.DiagnosticFiles[0] == second.DiagnosticFiles[0] {
+	if filepath.Join(first.DiagnosticSources[0].Root, first.DiagnosticSources[0].Path) == filepath.Join(second.DiagnosticSources[0].Root, second.DiagnosticSources[0].Path) {
 		t.Fatal("continuation reused a diagnostic file")
 	}
 	index := readEvidenceIndex(t, dir)
