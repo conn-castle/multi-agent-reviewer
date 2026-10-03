@@ -3,9 +3,11 @@ package prepare
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -65,5 +67,48 @@ func TestFetchedCheckoutDoesNotLaunchBackgroundMaintenance(t *testing.T) {
 	}
 	if _, err := deps.git(ctx, restored, "fsck", "--full"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// PackCheckout skips entries deleted mid-walk instead of failing. Background
+// git maintenance creates and removes lock files (for example
+// .git/objects/maintenance.lock) while a checkout is packed; that race twice
+// failed qualification with "lstat ... maintenance.lock: no such file or
+// directory".
+func TestPackCheckoutSkipsEntriesDeletedMidWalk(t *testing.T) {
+	root := t.TempDir()
+	objects := filepath.Join(root, ".git", "objects")
+	if err := os.MkdirAll(objects, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 32; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%02d", i)), []byte("stable"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				name := filepath.Join(objects, fmt.Sprintf("maintenance-%d-%d.lock", w, i%8))
+				_ = os.WriteFile(name, []byte("lock"), 0o600)
+				_ = os.Remove(name)
+			}
+		}(w)
+	}
+	defer func() { close(stop); wg.Wait() }()
+	for i := 0; i < 100; i++ {
+		archive := filepath.Join(t.TempDir(), fmt.Sprintf("checkout-%d.tar.gz", i))
+		if err := PackCheckout(root, archive); err != nil {
+			t.Fatalf("pack %d: %v", i, err)
+		}
 	}
 }

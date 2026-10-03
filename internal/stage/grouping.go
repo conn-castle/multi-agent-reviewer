@@ -164,33 +164,72 @@ func extractionAggregateFailure(err error) error {
 	if errors.As(err, &rejected) && rejected.Classification == reviewer.CredentialDetected && artifacts.ValidSHA256(rejected.DiscardedSHA256) {
 		failure := *rejected
 		failure.Phase = "group"
+		failure.Message = withOtherExtractionDetail(failure.Message, err, rejected)
 		return reviewer.WithSecondary(&failure, err)
 	}
 	class := ClassificationArtifactTransfer
 	var parts []string
 	for _, e := range flattenJoined(err) {
+		parts = append(parts, extractionFailurePart(e))
 		var loadErr *ExtractionLoadError
 		if !errors.As(e, &loadErr) {
-			parts = append(parts, e.Error())
 			continue
 		}
-		switch loadErr.Reason {
-		case ExtractionMissing:
-			parts = append(parts, fmt.Sprintf("reviewer %s has no committed extraction; a successful native review is not a review without findings", loadErr.ReviewerKey))
-		case ExtractionTransfer:
-			parts = append(parts, fmt.Sprintf("reviewer %s extraction could not be read from storage", loadErr.ReviewerKey))
-		case ExtractionNotOK:
-			parts = append(parts, fmt.Sprintf("reviewer %s extraction failed (%s)", loadErr.ReviewerKey, loadErr.Classification))
+		if loadErr.Reason == ExtractionNotOK {
 			if len(parts) == 1 && loadErr.Classification != reviewer.CredentialDetected {
 				class = loadErr.Classification
 			} else if loadErr.Classification == reviewer.CredentialDetected {
 				class = reviewer.InvalidOutput
 			}
-		default:
-			parts = append(parts, fmt.Sprintf("reviewer %s extraction failed verification: %v", loadErr.ReviewerKey, loadErr.Err))
 		}
 	}
 	return aggregateFailure(class, "extraction", strings.Join(parts, "; "))
+}
+
+// extractionFailurePart renders one joined extraction failure the same way
+// the aggregate policy does.
+func extractionFailurePart(e error) string {
+	var loadErr *ExtractionLoadError
+	if !errors.As(e, &loadErr) {
+		return e.Error()
+	}
+	switch loadErr.Reason {
+	case ExtractionMissing:
+		return fmt.Sprintf("reviewer %s has no committed extraction; a successful native review is not a review without findings", loadErr.ReviewerKey)
+	case ExtractionTransfer:
+		return fmt.Sprintf("reviewer %s extraction could not be read from storage", loadErr.ReviewerKey)
+	case ExtractionNotOK:
+		return fmt.Sprintf("reviewer %s extraction failed (%s)", loadErr.ReviewerKey, loadErr.Classification)
+	default:
+		return fmt.Sprintf("reviewer %s extraction failed verification: %v", loadErr.ReviewerKey, loadErr.Err)
+	}
+}
+
+// withOtherExtractionDetail appends the failures joined behind a credential
+// rejection to the primary message, so the normalization manifest names every
+// affected reviewer instead of only the credential one. The credential leaf
+// itself is skipped: it is already the primary message. Appends stop at the
+// manifest diagnostic limit so the credential message is never crowded out.
+func withOtherExtractionDetail(message string, err error, rejected *reviewer.Error) string {
+	for _, e := range flattenJoined(err) {
+		var inner *reviewer.Error
+		if errors.As(e, &inner) && inner == rejected {
+			continue
+		}
+		part := extractionFailurePart(e)
+		if part == "" || strings.Contains(message, part) {
+			continue
+		}
+		sep := "; "
+		if message == "" {
+			sep = ""
+		}
+		if len(message)+len(sep)+len(part) > 2048 {
+			break
+		}
+		message += sep + part
+	}
+	return message
 }
 
 // flattenJoined lists the leaves of err's errors.Join tree; accumulating with
