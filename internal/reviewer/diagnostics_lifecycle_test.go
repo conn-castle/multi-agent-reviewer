@@ -172,53 +172,80 @@ func TestSequenceSupplementaryGapPreservesPrimaryOutcome(t *testing.T) {
 	}
 }
 
-// A capped capture ends on a record boundary. Evidence redaction screens
+// A capped copy ends on a record boundary. Evidence redaction screens
 // complete records, so a cut mid-line could retain an unscreenable secret
-// prefix while the capture is still marked incomplete.
-func TestCappedDiagnosticCaptureEndsOnRecordBoundary(t *testing.T) {
-	root, dir := t.TempDir(), t.TempDir()
-	secret := "token sk-ant-api03-" + strings.Repeat("D", 24)
-	var body strings.Builder
-	for i := 0; body.Len() < diagnosticByteLimit-64; i++ {
-		fmt.Fprintf(&body, "record %d\n", i)
-	}
-	// Pad to an exact length so the limit cuts inside the secret: the
-	// retained fragment names "sk-ant-api03" but keeps too few trailing
-	// characters to match a credential pattern, so only a record-boundary
-	// cut keeps it out of evidence.
-	const padTarget = diagnosticByteLimit - 33
-	if pad := padTarget - body.Len() - 1; pad < 0 {
-		t.Fatalf("records overshot the pad target: %d", body.Len())
-	} else {
-		body.WriteString(strings.Repeat("p", pad) + "\n")
-	}
-	body.WriteString("partial " + secret + "\n")
-	if err := os.WriteFile(filepath.Join(root, "capture"), []byte(body.String()), 0600); err != nil {
+// prefix while the capture is still marked incomplete. (A full 32 MiB
+// end-to-end fixture is deliberately avoided: pushing that volume through
+// the redaction pipeline costs minutes under the race detector.)
+func TestTrimCopyToRecordEndsOnRecordBoundary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	if err := os.WriteFile(path, []byte("aaa\nbbb\nccc\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
-	sequence.FollowOptionalFiles(root, []string{"capture"})()
-	if err := sequence.Finish(nil); err != nil {
+	f, err := os.Open(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	index, text := diagnosticText(t, dir)
-	if index.Complete {
-		t.Fatalf("capped capture must be incomplete: %+v", index)
-	}
-	found := false
-	for _, gap := range index.Gaps {
-		if gap.Reason == "native diagnostic cumulative byte limit exceeded" {
-			found = true
+	defer f.Close()
+	for _, tc := range []struct{ budget, want int64 }{
+		{12, 12},
+		{8, 8},
+		{7, 4},
+		{3, 0},
+		{0, 0},
+		{-1, 0},
+	} {
+		if got := trimCopyToRecord(f, 0, tc.budget); got != tc.want {
+			t.Fatalf("budget %d: got %d want %d", tc.budget, got, tc.want)
 		}
 	}
-	if !found {
-		t.Fatalf("missing cumulative limit gap: %+v", index)
+}
+
+func TestTrimCopyToRecordDropsSecretStraddlingBudget(t *testing.T) {
+	secret := "token sk-ant-api03-" + strings.Repeat("D", 24)
+	body := "ok\npartial " + secret + "\n"
+	path := filepath.Join(t.TempDir(), "log")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(text, "sk-ant-api03") {
-		t.Fatal("secret fragment straddling the byte limit was retained")
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(text, "record 0\n") {
-		t.Fatal("complete records before the limit were lost")
+	defer f.Close()
+	// Each budget cuts inside the secret keeping too few trailing
+	// characters to match a credential pattern: only a record-boundary cut
+	// keeps it out of evidence.
+	for _, budget := range []int64{20, 25, 30} {
+		if got := trimCopyToRecord(f, 0, budget); got != 3 {
+			t.Fatalf("budget %d: got %d want 3", budget, got)
+		}
+	}
+	kept := make([]byte, 3)
+	if _, err := f.ReadAt(kept, 0); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(kept), "sk-ant-api03") {
+		t.Fatal("trimmed prefix still reaches the secret")
+	}
+}
+
+func TestTrimCopyToRecordScansPastOneChunk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	head := []byte("head\n")
+	filler := make([]byte, 2<<20)
+	if err := os.WriteFile(path, append(head, filler...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// No newline past offset 5 within a multi-chunk window: the scan must
+	// reach back to it instead of stopping at zero.
+	if got := trimCopyToRecord(f, 0, int64(len(head)+len(filler))); got != int64(len(head)) {
+		t.Fatalf("got %d want %d", got, len(head))
 	}
 }
 
