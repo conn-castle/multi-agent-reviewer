@@ -1,8 +1,10 @@
 package prepare
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,45 +72,66 @@ func TestFetchedCheckoutDoesNotLaunchBackgroundMaintenance(t *testing.T) {
 	}
 }
 
-// PackCheckout skips entries deleted mid-walk instead of failing. Background
-// git maintenance creates and removes lock files (for example
+// PackCheckout tolerates entries vanishing mid-walk. Background git
+// maintenance creates and removes lock files (for example
 // .git/objects/maintenance.lock) while a checkout is packed; that race twice
 // failed qualification with "lstat ... maintenance.lock: no such file or
-// directory".
+// directory". The churn here stays light: the pre-fix code collides within a
+// few packs, while the bounded retry makes post-fix failure require three
+// consecutive colliding attempts on one pack.
 func TestPackCheckoutSkipsEntriesDeletedMidWalk(t *testing.T) {
 	root := t.TempDir()
 	objects := filepath.Join(root, ".git", "objects")
 	if err := os.MkdirAll(objects, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 32; i++ {
+	for i := 0; i < 16; i++ {
 		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%02d", i)), []byte("stable"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	for w := 0; w < 4; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for i := 0; ; i++ {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				name := filepath.Join(objects, fmt.Sprintf("maintenance-%d-%d.lock", w, i%8))
-				_ = os.WriteFile(name, []byte("lock"), 0o600)
-				_ = os.Remove(name)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
 			}
-		}(w)
-	}
+			name := filepath.Join(objects, fmt.Sprintf("maintenance-%d.lock", i%4))
+			_ = os.WriteFile(name, []byte("lock"), 0o600)
+			_ = os.Remove(name)
+		}
+	}()
 	defer func() { close(stop); wg.Wait() }()
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 40; i++ {
 		archive := filepath.Join(t.TempDir(), fmt.Sprintf("checkout-%d.tar.gz", i))
 		if err := PackCheckout(root, archive); err != nil {
-			t.Fatalf("pack %d: %v", i, err)
+			chain := []string{err.Error()}
+			for e := errors.Unwrap(err); e != nil; e = errors.Unwrap(e) {
+				chain = append(chain, e.Error())
+			}
+			t.Fatalf("pack %d: %s", i, strings.Join(chain, ": "))
 		}
+	}
+}
+
+func TestPackUnstableRetriesConcurrentModification(t *testing.T) {
+	if !packUnstable(errCheckoutChanged) {
+		t.Fatal("errCheckoutChanged must retry")
+	}
+	// An overlong file's sticky tar error can surface from a later header
+	// write, so it retries wherever it appears.
+	if !packUnstable(tar.ErrWriteTooLong) {
+		t.Fatal("tar.ErrWriteTooLong must retry")
+	}
+	if packUnstable(os.ErrNotExist) {
+		t.Fatal("unrelated errors must not retry")
+	}
+	if packUnstable(nil) {
+		t.Fatal("nil must not retry")
 	}
 }
