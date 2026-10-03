@@ -61,13 +61,18 @@ func trimCopyToRecord(file *os.File, offset, budget int64) int64 {
 		scan = diagnosticRecordScan + 1
 	}
 	tail := make([]byte, scan)
+	// Require the full scan: a short read means the file shrank under the
+	// scan, so offsets measured from a partial tail would overshoot past the
+	// newline and retain a fragment.
 	n, err := file.ReadAt(tail, offset+budget-scan)
 	if err != nil && err != io.EOF {
 		return 0
 	}
-	tail = tail[:n]
+	if int64(n) != scan {
+		return 0
+	}
 	if i := bytes.LastIndexByte(tail, '\n'); i >= 0 {
-		return budget - int64(len(tail)) + int64(i) + 1
+		return budget - scan + int64(i) + 1
 	}
 	return 0
 }
@@ -384,25 +389,42 @@ func (c *evidenceCapture) followDiagnostics(sources []DiagnosticSource) func() {
 				size := info.Size() - f.offset
 				c.mu.Lock()
 				remaining := int64(diagnosticByteLimit) - c.diagnosticBytes
+				// Reserve the allowance up front so concurrent followers
+				// cannot spend the same remaining budget twice. Whatever
+				// is not copied below is refunded, so withheld bytes are
+				// never charged against the shared budget.
+				reserve := size
+				if reserve > remaining {
+					reserve = remaining
+				}
+				if reserve < 0 {
+					reserve = 0
+				}
+				c.diagnosticBytes += reserve
 				c.mu.Unlock()
 				// A capped copy must end on a record boundary. Evidence
 				// redaction screens complete records, so a cut mid-line
 				// could retain an unscreenable secret prefix while the
 				// capture is still marked incomplete.
 				limited := size > remaining
+				copySize := size
 				if limited {
-					size = trimCopyToRecord(f.file, f.offset, remaining)
+					copySize = trimCopyToRecord(f.file, f.offset, remaining)
 				}
-				if size > 0 {
-					n, err := io.Copy(f.writer, io.NewSectionReader(f.file, f.offset, size))
+				var n int64
+				if copySize > 0 {
+					var err error
+					n, err = io.Copy(f.writer, io.NewSectionReader(f.file, f.offset, copySize))
 					f.offset += n
-					c.mu.Lock()
-					c.diagnosticBytes += n
-					c.mu.Unlock()
-					if err != nil || n != size {
+					if err != nil || n != copySize {
 						s.gap("native diagnostic file read failed or was truncated")
 						f.disabled = true
 					}
+				}
+				if refund := reserve - n; refund != 0 {
+					c.mu.Lock()
+					c.diagnosticBytes -= refund
+					c.mu.Unlock()
 				}
 				if limited {
 					s.gap("native diagnostic cumulative byte limit exceeded")

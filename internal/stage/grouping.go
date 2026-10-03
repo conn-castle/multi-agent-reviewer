@@ -205,15 +205,25 @@ func extractionFailurePart(e error) string {
 	}
 }
 
+// manifestDiagnosticLimit bounds a rendered normalization failure message.
+// messageEnvelopeReserve leaves room for the provider, phase, and
+// classification envelope FailureMessage adds around Message: without it a
+// message near the limit falls back to a generic failure that erases the
+// credential notice and the named reviewers.
+const manifestDiagnosticLimit = 2048
+const messageEnvelopeReserve = 128
+
 // withOtherExtractionDetail appends the failures joined behind a credential
 // rejection to the primary message, so the normalization manifest names every
-// affected reviewer instead of only the credential one. The credential leaf
-// itself is skipped: it is already the primary message. Appends stop at the
-// manifest diagnostic limit so the credential message is never crowded out.
+// affected reviewer instead of only the credential one. A leaf that is the
+// rejected error itself is skipped: its message is already primary. A leaf
+// that wraps it (the ExtractionLoadError carrying the reviewer key) is still
+// rendered, since the primary message alone does not name that reviewer.
+// Appends stop at the diagnostic limit minus the envelope reserve so the
+// credential message is never crowded out into the generic fallback.
 func withOtherExtractionDetail(message string, err error, rejected *reviewer.Error) string {
 	for _, e := range flattenJoined(err) {
-		var inner *reviewer.Error
-		if errors.As(e, &inner) && inner == rejected {
+		if e == rejected {
 			continue
 		}
 		part := extractionFailurePart(e)
@@ -224,7 +234,7 @@ func withOtherExtractionDetail(message string, err error, rejected *reviewer.Err
 		if message == "" {
 			sep = ""
 		}
-		if len(message)+len(sep)+len(part) > 2048 {
+		if len(message)+len(sep)+len(part) > manifestDiagnosticLimit-messageEnvelopeReserve {
 			break
 		}
 		message += sep + part

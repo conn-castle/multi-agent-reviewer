@@ -194,6 +194,9 @@ func TestTrimCopyToRecordEndsOnRecordBoundary(t *testing.T) {
 		{3, 0},
 		{0, 0},
 		{-1, 0},
+		// A budget past end of file simulates shrinkage during the
+		// scan: the short read must yield zero, not an overshoot.
+		{100, 0},
 	} {
 		if got := trimCopyToRecord(f, 0, tc.budget); got != tc.want {
 			t.Fatalf("budget %d: got %d want %d", tc.budget, got, tc.want)
@@ -230,7 +233,7 @@ func TestTrimCopyToRecordDropsSecretStraddlingBudget(t *testing.T) {
 	}
 }
 
-func TestTrimCopyToRecordScansPastOneChunk(t *testing.T) {
+func TestTrimCopyToRecordScansLargeWindow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "log")
 	head := []byte("head\n")
 	filler := make([]byte, 2<<20)
