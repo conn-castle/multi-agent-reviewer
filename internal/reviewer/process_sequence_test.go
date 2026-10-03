@@ -50,7 +50,7 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 	}
 }
 
-func TestProcessSequenceReportsEvidenceFailureAfterNativeSuccess(t *testing.T) {
+func TestProcessSequenceReportsIncompleteEvidenceAfterNativeSuccess(t *testing.T) {
 	var ref EvidenceReference
 	sequence := (Config{Evidence: &EvidenceConfig{Prefix: "native", Result: &ref}}).NewProcessSequence(context.Background())
 	result, err := sequence.Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "printf 'done\\n'"}})
@@ -60,9 +60,8 @@ func TestProcessSequenceReportsEvidenceFailureAfterNativeSuccess(t *testing.T) {
 		t.Fatalf("native command failed: %v", err)
 	}
 	finishErr := sequence.Finish(err)
-	var classifiedErr *Error
-	if !errors.As(finishErr, &classifiedErr) || classifiedErr.Phase != "evidence" {
-		t.Fatalf("successful native command swallowed evidence failure: %v", finishErr)
+	if finishErr != nil {
+		t.Fatalf("supplementary evidence failure replaced native success: %v", finishErr)
 	}
 	if string(result.Stdout) != "done\n" || ref.Complete || ref.Gap == "" {
 		t.Fatalf("native output or incomplete evidence reference lost: output=%q ref=%+v", result.Stdout, ref)
@@ -87,8 +86,8 @@ func TestProcessSequenceUploadFailuresCarryCallerCorrelation(t *testing.T) {
 	sequence := cfg.NewProcessSequence(ctx)
 	cancel()
 	sequence.Snapshot("fixture-output", []byte("output\n"))
-	if err := sequence.Finish(nil); err == nil {
-		t.Fatal("denied evidence uploads reported success")
+	if err := sequence.Finish(ctx.Err()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("denied evidence upload replaced cancellation: %v", err)
 	}
 	found := 0
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {

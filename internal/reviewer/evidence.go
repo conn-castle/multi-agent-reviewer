@@ -141,21 +141,24 @@ type evidenceStream struct {
 }
 
 type evidenceCapture struct {
-	invocation    int
-	mu            sync.Mutex
-	cfg           EvidenceConfig
-	index         EvidenceIndex
-	started       time.Time
-	streams       []*evidenceStream
-	stop          chan struct{}
-	done          chan struct{}
-	err           error
-	storageFailed bool
-	closed        bool
-	sequence      int
-	pendingBytes  int
-	uploads       chan evidenceUpload
-	uploadDone    chan struct{}
+	diagnosticBytes   int64
+	diagnosticFiles   int
+	diagnosticEntries int
+	invocation        int
+	mu                sync.Mutex
+	cfg               EvidenceConfig
+	index             EvidenceIndex
+	started           time.Time
+	streams           []*evidenceStream
+	stop              chan struct{}
+	done              chan struct{}
+	err               error
+	storageFailed     bool
+	closed            bool
+	sequence          int
+	pendingBytes      int
+	uploads           chan evidenceUpload
+	uploadDone        chan struct{}
 	// ctx carries the caller's values without its cancellation, so records
 	// and uploads outlive the native process but keep its correlation.
 	ctx          context.Context
@@ -199,11 +202,11 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 	case Claude:
 		c.index.Unavailable = append(c.index.Unavailable, "native /review may omit tool/delta events and report zero API duration despite nonzero usage; scoped debug log is supplementary")
 	case Codex:
-		c.index.Unavailable = append(c.index.Unavailable, "only native JSONL events and final-message output exposed by the selected mode; hidden reasoning is unavailable")
+		c.index.Unavailable = append(c.index.Unavailable, "emitted exec JSONL, stderr diagnostics and final-message output only; hidden reasoning and unemitted internals are unavailable")
 	case Grok:
 		c.index.Unavailable = append(c.index.Unavailable, "only native streaming-json events and scoped debug file exposed by the pinned CLI")
 	case Muse:
-		c.index.Unavailable = append(c.index.Unavailable, "only emitted headless JSONL events; provider-side internal traces unavailable")
+		c.index.Unavailable = append(c.index.Unavailable, "emitted headless JSONL and bounded invocation-local bootstrap trace only; generated workflow scripts, owner journals and provider-side internal traces unavailable")
 	case Antigravity:
 		c.index.Unavailable = append(c.index.Unavailable, "only emitted native events and scoped log file; provider-side internal traces unavailable")
 	}
@@ -245,88 +248,6 @@ func (c *evidenceCapture) stream(name string) io.Writer {
 	}
 	c.streams = append(c.streams, s)
 	return s
-}
-
-// followFiles observes only explicitly named invocation-local diagnostic logs.
-// It never scans a native home or copies credentials/session directories.
-func (c *evidenceCapture) followFiles(paths []string) func() {
-	return c.followFilesPolicy(paths, false)
-}
-
-func (c *evidenceCapture) followFilesPolicy(paths []string, allowMissing bool) func() {
-	if c == nil || len(paths) == 0 {
-		return func() {}
-	}
-	type followed struct {
-		path   string
-		offset int64
-		writer io.Writer
-		seen   bool
-	}
-	files := make([]followed, len(paths))
-	c.mu.Lock()
-	for i, path := range paths {
-		files[i] = followed{path: path, writer: c.stream(fmt.Sprintf("diagnostic-%d", i+1))}
-	}
-	c.mu.Unlock()
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	scan := func(final bool) {
-		for i := range files {
-			file := &files[i]
-			f, err := os.OpenFile(file.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-			if os.IsNotExist(err) {
-				if final && !file.seen && !allowMissing {
-					c.mu.Lock()
-					c.gap("native diagnostic file was not emitted")
-					c.mu.Unlock()
-				}
-				continue
-			}
-			if err != nil {
-				c.mu.Lock()
-				c.gap("native diagnostic file could not be read safely")
-				c.mu.Unlock()
-				continue
-			}
-			info, err := f.Stat()
-			if err != nil || !info.Mode().IsRegular() || info.Size() < file.offset {
-				f.Close()
-				c.mu.Lock()
-				c.gap("native diagnostic file changed or is not regular")
-				c.mu.Unlock()
-				continue
-			}
-			file.seen = true
-			_, err = f.Seek(file.offset, io.SeekStart)
-			if err == nil {
-				var n int64
-				n, err = io.Copy(file.writer, io.LimitReader(f, info.Size()-file.offset))
-				file.offset += n
-			}
-			f.Close()
-			if err != nil {
-				c.mu.Lock()
-				c.gap("native diagnostic file read failed")
-				c.mu.Unlock()
-			}
-		}
-	}
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				scan(true)
-				return
-			case <-ticker.C:
-				scan(false)
-			}
-		}
-	}()
-	return func() { close(stop); <-done }
 }
 
 func (s *evidenceStream) Write(p []byte) (int, error) {

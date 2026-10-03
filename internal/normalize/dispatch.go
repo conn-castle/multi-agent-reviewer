@@ -127,11 +127,7 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 	if err != nil {
 		return observation, err
 	}
-	var paths []string
-	for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
-		paths = append(paths, filepath.Join(d.spec.Dir, d.runRelative(), name))
-	}
-	stopFollowing := d.sequence.FollowOptionalFiles(paths)
+	stopFollowing := d.sequence.FollowDispatchCaptures(d.spec.Dir, d.runRelative())
 	defer stopFollowing()
 	for {
 		observation, err = d.command(ctx, "wait", d.invocation, "--condition", "termination_confirmed")

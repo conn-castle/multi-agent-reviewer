@@ -3,6 +3,7 @@ package prepare
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path"
@@ -13,12 +14,41 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
+// errCheckoutChanged reports a file created, deleted or resized under a pack
+// in progress (for example a git maintenance lock file). The pack is retried
+// from scratch; a checkout that keeps changing fails explicitly.
+var errCheckoutChanged = errors.New("checkout changed during archival")
+
+// packAttempts bounds retries of a pack racing concurrent writers.
+const packAttempts = 3
+
+// packUnstable reports a pack failure caused by concurrent modification.
+// archive/tar does not replay ErrWriteTooLong from later calls (a short body
+// instead fails the next header with "missed writing %d bytes"), so the copy
+// path maps overlong bodies to errCheckoutChanged first and checks sizes
+// explicitly; matching the raw tar error here is only a backstop.
+func packUnstable(err error) bool {
+	return errors.Is(err, errCheckoutChanged) ||
+		errors.Is(err, tar.ErrWriteTooLong)
+}
+
 // PackCheckout writes a gzip tar of checkout without following links.
 func PackCheckout(checkout, dest string) error {
 	absCheckout, err := filepath.Abs(checkout)
 	if err != nil {
 		return failure.New("checkout archive could not be created")
 	}
+	err = packOnce(absCheckout, dest)
+	for attempt := 1; packUnstable(err) && attempt < packAttempts; attempt++ {
+		err = packOnce(absCheckout, dest)
+	}
+	if err != nil {
+		return failure.Wrap("checkout archive could not be created", err)
+	}
+	return nil
+}
+
+func packOnce(absCheckout, dest string) error {
 	if err := validatePackedLinks(absCheckout); err != nil {
 		return err
 	}
@@ -35,9 +65,27 @@ func PackCheckout(checkout, dest string) error {
 	}()
 	gz := gzip.NewWriter(file)
 	tw := tar.NewWriter(gz)
+	// A concurrent writer (for example background git maintenance creating
+	// and removing lock files) may change an entry mid-walk. Vanished or
+	// replaced entries report errCheckoutChanged so the whole pack retries
+	// from scratch; a checkout that keeps changing fails explicitly after
+	// bounded attempts. The checkout root itself is never skipped: packing
+	// a missing root must fail, not publish an empty archive.
+	vanished := func(full string, err error) error {
+		if err == nil {
+			return nil
+		}
+		if full == absCheckout {
+			return err
+		}
+		if os.IsNotExist(err) {
+			return errCheckoutChanged
+		}
+		return err
+	}
 	err = filepath.Walk(absCheckout, func(full string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
-			return walkErr
+			return vanished(full, walkErr)
 		}
 		rel, err := filepath.Rel(absCheckout, full)
 		if err != nil {
@@ -52,7 +100,7 @@ func PackCheckout(checkout, dest string) error {
 		}
 		lstat, err := os.Lstat(full)
 		if err != nil {
-			return err
+			return vanished(full, err)
 		}
 		header, err := tar.FileInfoHeader(lstat, "")
 		if err != nil {
@@ -64,7 +112,7 @@ func PackCheckout(checkout, dest string) error {
 		case os.ModeSymlink:
 			target, err := os.Readlink(full)
 			if err != nil {
-				return err
+				return vanished(full, err)
 			}
 			if err := validLinkTarget(name, target); err != nil {
 				return err
@@ -77,19 +125,49 @@ func PackCheckout(checkout, dest string) error {
 			if !lstat.Mode().IsRegular() {
 				return failure.New("checkout contains an unsupported file type")
 			}
-			if err := tw.WriteHeader(header); err != nil {
-				return err
-			}
+			// Open before announcing: the descriptor pins the content,
+			// so a file deleted after listing still packs exactly.
+			// Opening a path that became a directory succeeds on
+			// Linux, so the opened descriptor is rechecked below.
 			f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 			if err != nil {
+				return vanished(full, err)
+			}
+			stat, err := f.Stat()
+			if err != nil {
+				_ = f.Close()
 				return err
 			}
-			_, copyErr := io.Copy(tw, f)
+			if !stat.Mode().IsRegular() {
+				_ = f.Close()
+				return errCheckoutChanged
+			}
+			header, err := tar.FileInfoHeader(stat, "")
+			if err != nil {
+				_ = f.Close()
+				return err
+			}
+			header.Name = name
+			header.Format = tar.FormatPAX
+			if err := tw.WriteHeader(header); err != nil {
+				_ = f.Close()
+				return err
+			}
+			written, copyErr := io.Copy(tw, f)
 			closeErr := f.Close()
 			if copyErr != nil {
+				if errors.Is(copyErr, tar.ErrWriteTooLong) {
+					return errCheckoutChanged
+				}
 				return copyErr
 			}
-			return closeErr
+			if closeErr != nil {
+				return closeErr
+			}
+			if written != stat.Size() {
+				return errCheckoutChanged
+			}
+			return nil
 		case os.ModeDir:
 			header.Name = name + "/"
 			header.Typeflag = tar.TypeDir
@@ -101,16 +179,16 @@ func PackCheckout(checkout, dest string) error {
 	if err != nil {
 		_ = tw.Close()
 		_ = gz.Close()
-		return failure.New("checkout archive could not be created")
+		return err
 	}
 	if err := tw.Close(); err != nil {
-		return failure.New("checkout archive could not be created")
+		return err
 	}
 	if err := gz.Close(); err != nil {
-		return failure.New("checkout archive could not be created")
+		return err
 	}
 	if err := file.Close(); err != nil {
-		return failure.New("checkout archive could not be created")
+		return err
 	}
 	success = true
 	return nil
@@ -184,13 +262,25 @@ func ExtractCheckout(archive, dest string) error {
 }
 
 func validatePackedLinks(root string) error {
+	vanished := func(full string, err error) error {
+		if err == nil {
+			return nil
+		}
+		if full == root {
+			return err
+		}
+		if os.IsNotExist(err) {
+			return errCheckoutChanged
+		}
+		return err
+	}
 	return filepath.Walk(root, func(full string, info os.FileInfo, err error) error {
 		if err != nil {
-			return err
+			return vanished(full, err)
 		}
 		lstat, err := os.Lstat(full)
 		if err != nil {
-			return err
+			return vanished(full, err)
 		}
 		if lstat.Mode()&os.ModeSymlink == 0 {
 			return nil
@@ -201,7 +291,7 @@ func validatePackedLinks(root string) error {
 		}
 		target, err := os.Readlink(full)
 		if err != nil {
-			return err
+			return vanished(full, err)
 		}
 		return validLinkTarget(filepath.ToSlash(rel), target)
 	})

@@ -105,7 +105,7 @@ func TestEvidenceCancellationRetainsPartialAndDiagnosticOutput(t *testing.T) {
 	debug := filepath.Join(t.TempDir(), "native.log")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `printf 'tool started\n'; printf 'native diagnostic\n' > "$1"; sleep 10`, "sh", debug}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}, DiagnosticFiles: []string{debug}})
+	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `printf 'tool started\n'; printf 'native diagnostic\n' > "$1"; sleep 10`, "sh", debug}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}, DiagnosticSources: []DiagnosticSource{fixedDiagnostic(debug)}})
 	defer result.Zero()
 	if err == nil {
 		t.Fatal("cancelled invocation reported success")

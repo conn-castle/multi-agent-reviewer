@@ -40,7 +40,7 @@ type ProcessSpec struct {
 	Stdin                   []byte
 	Credential              *syscall.Credential
 	Evidence                *EvidenceConfig
-	DiagnosticFiles         []string
+	DiagnosticSources       []DiagnosticSource
 	// capture is owned and finalized by the Antigravity review when its two
 	// bounded native invocations share one immutable evidence index.
 	capture *evidenceCapture
@@ -176,6 +176,8 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	}
 	attachProcessGroupCancel(cmd, diagnostics)
 
+	finishFiles := capture.followDiagnostics(spec.DiagnosticSources)
+	defer finishFiles()
 	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
 		diagnostics.event("launch_failed", map[string]any{"error_type": fmt.Sprintf("%T", err), "errno": int(signalErrno(err)), "cancelled": ctx.Err() != nil})
@@ -183,7 +185,6 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	}
 	deadline, hasDeadline := ctx.Deadline()
 	diagnostics.event("started", map[string]any{"pid": cmd.Process.Pid, "deadline": deadline, "has_deadline": hasDeadline})
-	finishFiles := capture.followFiles(spec.DiagnosticFiles)
 	stalled := false
 	detector := antigravityStall{timeout: spec.antigravityStallTimeout}
 	finishDiagnostics := diagnostics.monitor(cmd.Process.Pid, func(fields map[string]any) {

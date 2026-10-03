@@ -69,8 +69,8 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			{Name: "GROK_DISABLE_AUTOUPDATER", Value: "true"},
 			{Name: "GROK_MEMORY", Value: "0"},
 		}, gitSafeEnv(req.CheckoutPath)...),
-		Credential:      r.Credential,
-		DiagnosticFiles: []string{diagnosticPath},
+		Credential:        r.Credential,
+		DiagnosticSources: []DiagnosticSource{fixedDiagnostic(diagnosticPath)},
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	usageLimit := grokUsageCode(result.Stdout)

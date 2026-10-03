@@ -38,9 +38,10 @@ func (qualificationECR) DescribeImages(_ context.Context, in *ecr.DescribeImages
 }
 
 // qualificationNormalizer replaces only the model. Extraction drives the real
-// finding tool; grouping keeps every finding separate and flags the Codex
-// finding, so the real stages retain a nonblocking fidelity warning. Each call
-// retains real execution evidence under its stage's evidence prefix.
+// finding tool; grouping keeps every finding separate and flags the surviving
+// sample from its supplied source text, so the real stages retain a nonblocking
+// fidelity warning. Each call retains real execution evidence under its stage's
+// evidence prefix.
 type qualificationNormalizer struct {
 	evidence reviewer.EvidenceConfig
 }
@@ -89,7 +90,11 @@ func qualificationCall(req normalize.Request) error {
 		return os.WriteFile(req.OutputPath, raw, 0o600)
 	}
 	var payload struct {
-		Findings []normalize.SourceFinding `json:"findings"`
+		Findings []struct {
+			ID      string `json:"id"`
+			Source  string `json:"source"`
+			Comment string `json:"comment"`
+		} `json:"findings"`
 	}
 	if err := json.Unmarshal(input, &payload); err != nil {
 		return err
@@ -97,7 +102,7 @@ func qualificationCall(req normalize.Request) error {
 	grouping := normalize.Grouping{Groups: []normalize.FindingGroup{}, Warnings: []normalize.FidelityWarning{}}
 	for _, finding := range payload.Findings {
 		grouping.Groups = append(grouping.Groups, normalize.FindingGroup{Members: []string{finding.ID}, Representative: finding.ID, Rationale: "Distinct connected finding."})
-		if finding.Provider == reviewer.Codex {
+		if finding.Source == "Surviving connected finding.\n" {
 			grouping.Warnings = append(grouping.Warnings, normalize.FidelityWarning{FindingID: finding.ID, Reason: "Qualification: flagged to prove warnings never block publication."})
 		}
 	}

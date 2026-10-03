@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,15 @@ func main() {
 			names = append(names, name)
 		}
 		_ = os.WriteFile(dump, []byte(strings.Join(names, "\n")+"\n"), 0o600)
+	}
+	if flagValue(os.Args[1:], "--provider") == "meta" {
+		path := filepath.Join(os.Getenv("XDG_DATA_HOME"), "muse", "local-tracing", "bootstrap", "cli-12345678-1234-1234-1234-123456789abc.log")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(path, []byte("native fixture trace\n"), 0600); err != nil {
+			panic(err)
+		}
 	}
 	behavior := os.Getenv("REVIEW_FAKE_BEHAVIOR")
 	if behavior == "" {

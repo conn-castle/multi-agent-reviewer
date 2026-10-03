@@ -27,3 +27,13 @@ native numbering in the heading. `pr24-group.json` keeps the six defects
 distinct; `pr24-extract.json` is the agent's final chat message, which is not
 the saved result. `qualification_test.go` checks live output against the six
 audited defect sections, permitting splits within a section.
+
+PR38 context regression: `pr38-claude-caveats.txt` and
+`pr38-claude-caveats-extraction.json` are exact retained originals from run
+`7919ca12afaa6696`, Claude review attempt `sbb833vhyrfw889z`, extraction
+`o4aaw5yfw1bx96au`. The source SHA is
+`1d05b90f28d6ff6637a13d7d029832d59683d3945176ca5f679ef8e0f332e52e`.
+Two findings exclude the initial test-uncertainty caveat and positive conclusion
+from their selected passages. `group_input_test.go` verifies that the complete
+original reaches the production grouping dispatch file for both findings.
+Controlled responses verify transport/validation/publication, not model judgment.

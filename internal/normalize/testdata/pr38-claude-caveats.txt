@@ -1,0 +1,6 @@
+I found two plausible problems in this diff; neither is confirmed by a test run.
+
+- `internal/management/settings.js:8` — The guard that blocked a second submit of the "Remove all repository overrides" form is gone. On a slow connection, a user can click twice and accept both confirm dialogs. The first POST does the removal, and the browser then shows the reply to the second POST: a 409 revision conflict. So the user is told the removal failed when it actually worked.
+- `internal/management/settings.html:40` — Removal can fail with a storage error (503) on a repository whose overrides still resolve. The page then shows the full editor and two messages that contradict each other: the new one says the removal could not be confirmed and to reload and check, while the old one says "Your entries are still shown below" and that reloading discards them.
+
+The other changes look correct to me: the editor-save `outsideEdit` logic still behaves as before, and limiting the resolve-failure log to GET requests doesn't drop any logging on the POST removal paths.

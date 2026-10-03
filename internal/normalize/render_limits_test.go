@@ -85,7 +85,7 @@ func TestRunGroupingRejectsRenderLimitOverflow(t *testing.T) {
 			}
 			n := &coreAgent{entries: tc.entries, group: singletonGroups}
 			if tc.grouped {
-				n.group = func(f []SourceFinding) any {
+				n.group = func(f []groupingFinding) any {
 					g := Grouping{Groups: []FindingGroup{{Representative: f[0].ID, Rationale: "Same concern."}}, Warnings: []FidelityWarning{}}
 					for _, finding := range f {
 						g.Groups[0].Members = append(g.Groups[0].Members, finding.ID)
@@ -121,7 +121,7 @@ func TestPipelineRecordsCarryRunAndNormalizationAttempt(t *testing.T) {
 		entries: func(src string) []coreEntry {
 			return []coreEntry{coreFinding(src, source, "### Retries may double-charge\n\nA retry can charge twice.")}
 		},
-		group: func(f []SourceFinding) any {
+		group: func(f []groupingFinding) any {
 			g := singletonGroups(f).(Grouping)
 			g.Warnings = []FidelityWarning{{FindingID: f[0].ID, Reason: "Drops the qualifier."}}
 			return g

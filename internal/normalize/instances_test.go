@@ -18,7 +18,7 @@ func TestIdenticalReviewerFindingsRemainDistinctAndAttributed(t *testing.T) {
 	if all[0].ID == all[1].ID {
 		t.Fatal("identical native bodies collided")
 	}
-	n.group = func([]SourceFinding) any {
+	n.group = func([]groupingFinding) any {
 		return Grouping{Groups: []FindingGroup{{Members: []string{all[0].ID, all[1].ID}, Representative: all[1].ID, Rationale: "Same defect."}}, Warnings: []FidelityWarning{}}
 	}
 	result, err := RunGrouping(context.Background(), n, coreWork(t), sources, all)

@@ -909,7 +909,9 @@ func writeApprovedNormalized(_ context.Context, job containerrun.NormalizeJob) (
 // the supplied advisory warnings.
 func writeGroupingFixture(job containerrun.NormalizeJob, input []byte, warnings []normalize.FidelityWarning) error {
 	var p struct {
-		Findings []normalize.SourceFinding `json:"findings"`
+		Findings []struct {
+			ID string `json:"id"`
+		} `json:"findings"`
 	}
 	if err := json.Unmarshal(input, &p); err != nil {
 		return err

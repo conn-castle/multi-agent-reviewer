@@ -180,7 +180,7 @@ transcript. The adapters extract it as follows:
 | Claude | The nonempty `result` string from the single `type: result`, `subtype: success` event, with `is_error` not true. Assistant and partial events are excluded. |
 | Antigravity | The nonempty `result.response` string from the single successful result event (`result.status: SUCCESS`). Step updates are excluded. A permitted continuation uses only its successful result. |
 | Grok | The terminal envelope's nonempty string `text`, when supplied; only when `text` is absent, concatenated `type: text` event `data` after the last `tool_call` or `tool_call_update`. A single terminal envelope with `stopReason: end_turn` is required. Earlier text is discarded at each tool event; thoughts, tool output, and usage events are excluded. |
-| Muse | Nonempty `text` from the main run's `run.terminal.completed` event, paired with its `run.lifecycle.started` identity. Child results and progress text are excluded; a missing, duplicate, malformed or unsuccessful terminal fails the review. |
+| Muse | Nonempty `text` from the latest owned parent run's `run.terminal.completed` event, paired with its `run.lifecycle.started` identity. A workflow may resume that parent only through a same-session accepted background-terminal command and its matching linked/started run. Child results and progress text are excluded; a missing, duplicate, malformed, unfinished or unsuccessful parent terminal fails the review. |
 
 Grok's streaming terminal event can omit `text`, so the final response is
 reassembled from its text chunks without changing Markdown or literal escapes.
@@ -191,6 +191,38 @@ Execution stdout, stderr, and configured diagnostics remain independently
 captured and redacted as evidence; excluding progress from normalization does
 not remove it from that evidence. Native instructions, model and effort controls,
 and provider failure/recovery checks are independent of this extraction.
+
+Supplementary diagnostic files use one shared collector. Adapters declare an
+invocation-owned root and relative fixed-file or rotating-file source. Every
+directory component opens without following symlinks; directories and regular,
+single-link files retain their identities across polls. Pinned files can still
+drain after native cleanup unlinks them. Replacements, observed truncation,
+unsafe opens, read failures, missing required sources and exceeded limits mark
+the evidence index incomplete without changing an otherwise valid native result.
+The entire capture, including continuations, permits 32 MiB of supplementary
+raw bytes and 256 distinct enumerated directory entries. All concurrent followers
+share a cap of 32 pinned file descriptors; closed source scopes release their
+slots. Each rotating source also retains at most 32 segment identities. Renamed
+aliases of a pinned inode are not copied again; a new inode at an allowed
+rotating basename becomes another segment. A declared numbered-rotation family
+shares one record/redaction stream across oldest-first segments, preserving
+known-secret and private-key screening at file boundaries. Different families
+remain separate; arbitrary filename relationships are not inferred.
+Unexpected fixed-file replacement
+remains a gap. Only detached Agent Layer provider captures admit recreation of
+a genuinely empty, unlinked, unread file after a safe pre-start failure.
+Files are polled each second and drained once before final evidence publication.
+Files created and removed between polls, unflushed bytes after abrupt host loss,
+and truncation followed by regrowth beyond the previous offset between polls
+remain observability limits.
+
+Claude, Grok and Antigravity's configured native debug files, Muse's already
+emitted invocation-local bootstrap traces, and detached normalization dispatch
+artifacts use this boundary. Codex's emitted exec diagnostics already enter
+the stderr evidence stream. No provider-wide credential, settings or session
+directory scan is performed. Muse's generated workflow scripts and owner
+journals remain unavailable in the current headless mode; retaining bootstrap
+traces does not establish the cause of historical workflow stalls.
 
 Buffered, streaming, and PTY process execution are internal implementation
 utilities, not optional capabilities on the product interface. Authentication
@@ -355,8 +387,18 @@ extraction manifest names the v6 instruction; newly created extractions and
 end-of-turn acceptance require v5 with the current v8 instruction. Retained
 v7/v5 extractions remain readable under their original instruction contract.
 
-Grouping receives every verified finding with both its original text and its
-normalized comment. It returns `duplicate-selection.v2` JSON: groups with
+Grouping receives only `{"findings":[{"id":"existing-finding-id","source":"complete original native review text","comment":"existing normalized comment"}]}`.
+Each `source` is the complete exact immutable reviewer body, including its
+introduction, caveats and conclusion. Multiple findings from one review repeat
+that complete body by design. The host first validates reviewer/attempt identity,
+source hash and exact selected passage against canonical records, then builds a
+small typed model view. Checksums, offsets, provider/model metadata and resolved
+placement remain in those host records. Full sources are screened for credentials
+before any model call. The native-body 1 MiB, composed-input 13 MiB and call-log
+32 MiB bounds remain unchanged; overflow fails explicitly without truncation.
+Grouping's instruction bytes and `duplicate-selection.v5` version are unchanged.
+Correction reads finding IDs from this view and still accepts older retained
+metadata-rich grouping inputs. It returns `duplicate-selection.v2` JSON: groups with
 member IDs, one existing representative, and a rationale, plus advisory
 fidelity warnings. Every finding ID appears exactly once; ambiguous overlaps
 stay separate. The model supplies no review event or summary prose. A warning
@@ -368,6 +410,23 @@ identifiers and classification only. An empty warning list is not proof of
 fidelity. Unknown warning IDs or invalid groups remain invalid output. With zero
 findings, no grouping model call is made; a single finding still gets the call
 so the same advisory check applies.
+
+Agent-facing surfaces are task-specific. Native Codex receives its base commit;
+Claude's review skill receives intensity and the base/head range; Grok, Muse and
+Antigravity receive a one-sentence diff review request. Antigravity's recovery
+turn asks to continue the same task. Extraction reads the raw native body from a
+file; its CLI help, byte ranges, code-source links, accepted entry IDs and
+coverage/conflict diagnostics are needed to extract and correct findings.
+Extraction and grouping correction feedback contains only the actionable
+validation failure and same-task instructions. Finding-tool `add` returns the
+accepted ID, plus `unchanged` or `same_range` only when applicable; it does not
+echo the submitted kind/ranges. `list` retains accepted entries, source offsets,
+comments, code-source links and uncovered prose while omitting empty optional
+same-range diagnostics. `finish` acknowledges completion without analytic
+counts. Durable extraction versions, source checksums, ID counters and full
+validated selections remain in the saved artifact. Provider configuration,
+runtime control, authentication messages and human status/evidence records are
+separate from model content; native CLI internal prompts are outside MAR control.
 
 The host renders the published review deterministically. The overall body
 starts with a factual lead from verified reviewer outcomes, for example
@@ -1645,6 +1704,10 @@ Historical PR 31 runs are not migrated or retroactively made eligible.
 
 The trusted Check reporter projects Step Functions execution history and
 immutable S3 completion manifests onto one `Multi-Agent Review` Check per run.
+Branch labels include the frozen reviewer label, model, reasoning and, for
+Claude, effective native review intensity. Identical selections additionally
+qualify the roster with stable reviewer IDs. Status keys and outcome matching
+continue to use those IDs independently of the display text.
 It has reserved concurrency one so concurrent updates cannot overwrite newer
 Check state. A separate extraction-status Lambda uses the same image to derive
 branch results, record caught extraction failures, and probe bounded pre-start

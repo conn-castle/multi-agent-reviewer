@@ -80,6 +80,14 @@ type Grouping struct {
 // decodeGrouping is the single grouping contract check used by the host and
 // by in-session correction.
 func decodeGrouping(findings []SourceFinding, raw []byte) (Grouping, error) {
+	ids := make([]string, len(findings))
+	for i, f := range findings {
+		ids[i] = f.ID
+	}
+	return decodeGroupingIDs(ids, raw)
+}
+
+func decodeGroupingIDs(ids []string, raw []byte) (Grouping, error) {
 	var grouping Grouping
 	if err := strictFindingJSON(raw, &grouping); err != nil {
 		return Grouping{}, err
@@ -87,20 +95,20 @@ func decodeGrouping(findings []SourceFinding, raw []byte) (Grouping, error) {
 	if grouping.Groups == nil || grouping.Warnings == nil {
 		return Grouping{}, classified(reviewer.InvalidOutput, "group", "grouping requires groups and warnings arrays")
 	}
-	if err := validateGroups(findings, grouping); err != nil {
+	if err := validateGroups(ids, grouping); err != nil {
 		return Grouping{}, err
 	}
 	return grouping, nil
 }
 
-func validateGroups(findings []SourceFinding, grouping Grouping) error {
+func validateGroups(ids []string, grouping Grouping) error {
 	known := map[string]bool{}
 	seen := map[string]bool{}
-	for _, f := range findings {
-		if f.ID == "" || known[f.ID] {
+	for _, id := range ids {
+		if id == "" || known[id] {
 			return classified(reviewer.InvalidOutput, "group", "missing or duplicate source finding identity")
 		}
-		known[f.ID] = true
+		known[id] = true
 	}
 	for _, g := range grouping.Groups {
 		found := false
@@ -173,10 +181,8 @@ func RunExtraction(ctx context.Context, n Normalizer, work PipelineWork, source 
 			"classification", reviewer.Classify(retErr), "failure", reviewer.FailureMessage(retErr),
 			"duration_ms", time.Since(started).Milliseconds(), "call_count", len(result.Log), "finding_count", len(result.Findings))...)
 	}()
-	if reviewer.ContainsCredential(source.Body) {
-		// No model output exists; the withheld source is identified by its
-		// hash so the committed manifest records credential_detected.
-		return result, &reviewer.Error{Provider: "normalizer", Classification: reviewer.CredentialDetected, Phase: "extract", Message: "source finding withheld for credential safety", DiscardedSHA256: sha256Hex(source.Body)}
+	if err := validateSource(source.Body); err != nil {
+		return result, err
 	}
 	raw, err := callModel(ctx, n, work, OpExtract, source.Body, &result)
 	result.Inspected = &raw
@@ -244,7 +250,7 @@ func RunGrouping(ctx context.Context, n Normalizer, work PipelineWork, sources [
 	}()
 	grouping := Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}
 	if len(result.Findings) > 0 {
-		input, err := findingModelInput(map[string]any{"findings": result.Findings})
+		input, err := groupingModelInput(sources, result.Findings)
 		if err != nil {
 			return result, err
 		}
@@ -327,14 +333,53 @@ func logFidelityWarnings(ctx context.Context, work PipelineWork, findings []Sour
 	}
 }
 
-func findingModelInput(value any) ([]byte, error) {
-	var b bytes.Buffer
-	encoder := json.NewEncoder(&b)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(value); err != nil {
-		return nil, err
+// groupingFinding is the model view, independent of immutable host records.
+// Source deliberately repeats the complete original review for each finding.
+type groupingFinding struct {
+	ID      string `json:"id"`
+	Source  string `json:"source"`
+	Comment string `json:"comment"`
+}
+
+type groupingInput struct {
+	Findings []groupingFinding `json:"findings"`
+}
+
+// The caller has already validated every finding's identity and exact passage.
+// Encode incrementally to enforce the composed-input bound before accumulating
+// potentially many repeated source bodies. Never dispatch a partial input.
+func groupingModelInput(sources []ProviderSource, findings []SourceFinding) ([]byte, error) {
+	bodies := map[string]string{}
+	for _, s := range sources {
+		bodies[s.ReviewerKey()] = string(s.Body)
 	}
-	return b.Bytes(), nil
+	checked := map[string]bool{}
+	var input bytes.Buffer
+	input.WriteString(`{"findings":[`)
+	for i, f := range findings {
+		body := bodies[findingReviewerKey(f)]
+		if key := findingReviewerKey(f); !checked[key] {
+			if err := validateSourceForOperation([]byte(body), OpGroup); err != nil {
+				return nil, err
+			}
+			checked[key] = true
+		}
+		var entry bytes.Buffer
+		encoder := json.NewEncoder(&entry)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(groupingFinding{ID: f.ID, Source: body, Comment: f.Comment}); err != nil {
+			return nil, err
+		}
+		if input.Len()+entry.Len()+3 > ModelInputLimitBytes {
+			return nil, classified(reviewer.InvalidRequest, "group", "composed model input exceeds the 13 MiB size limit; complete native reviews cannot be truncated")
+		}
+		if i > 0 {
+			input.WriteByte(',')
+		}
+		input.Write(bytes.TrimSuffix(entry.Bytes(), []byte("\n")))
+	}
+	input.WriteString("]}\n")
+	return input.Bytes(), nil
 }
 
 func strictFindingJSON(raw []byte, dest any) error {

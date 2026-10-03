@@ -263,7 +263,10 @@ func fixtureGroup(req normalize.Request) error {
 		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture grouping input could not be read")
 	}
 	var input struct {
-		Findings []normalize.SourceFinding `json:"findings"`
+		Findings []struct {
+			ID      string `json:"id"`
+			Comment string `json:"comment"`
+		} `json:"findings"`
 	}
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "fixture", "fixture grouping input is invalid")

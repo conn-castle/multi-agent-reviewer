@@ -110,3 +110,75 @@ func TestMuseNativeCommandContract(t *testing.T) {
 		t.Fatalf("Muse sessions escaped invocation: XDG_DATA_HOME=%q", got)
 	}
 }
+
+// These unchanged lifecycle events were captured from pinned Muse against a
+// loopback parallel workflow. It completes the original parent turn empty,
+// then resumes that same parent session under a new command/run identity.
+func TestMuseReviewUsesCompletedOwnedWorkflowContinuation(t *testing.T) {
+	raw, err := os.ReadFile("testdata/muse-workflow-parent-turns.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	for _, name := range []string{"captured completed continuation", "foreign child session", "unlinked continuation", "unfinished continuation", "failed continuation", "duplicate terminal", "wrong client", "wrong run identity"} {
+		t.Run(name, func(t *testing.T) {
+			stream := append([]string(nil), lines...)
+			change := func(index int, apply func(map[string]any)) {
+				var event map[string]any
+				if err := json.Unmarshal([]byte(stream[index]), &event); err != nil {
+					t.Fatal(err)
+				}
+				apply(event)
+				encoded, err := json.Marshal(event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream[index] = string(encoded)
+			}
+			want := InvalidOutput
+			switch name {
+			case "captured completed continuation":
+				want = Success
+			case "foreign child session":
+				// Preserve initial empty parent completion, but all later events belong
+				// to a child. Its nonempty completed result cannot finish the parent.
+				for i := 4; i < len(stream); i++ {
+					change(i, func(e map[string]any) { e["stream"].(map[string]any)["id"] = "foreign-child" })
+				}
+			case "unlinked continuation":
+				stream = append(stream[:5], stream[6:]...)
+			case "unfinished continuation":
+				stream = stream[:len(stream)-1]
+			case "failed continuation":
+				want = NativeFailed
+				change(len(stream)-1, func(e map[string]any) {
+					e["payload_type"] = "run.terminal.failed"
+					e["payload"].(map[string]any)["terminal"] = "failed"
+				})
+			case "duplicate terminal":
+				stream = append(stream, stream[len(stream)-1])
+			case "wrong client":
+				change(4, func(e map[string]any) { e["payload"].(map[string]any)["client_id"] = "unrelated" })
+			case "wrong run identity":
+				change(6, func(e map[string]any) {
+					e["payload"].(map[string]any)["run_stream"].(map[string]any)["id"] = "unowned-run"
+				})
+			}
+			req, root := testRequest(t)
+			runner := &captureRunner{stdout: []byte(strings.Join(stream, "\n") + "\n")}
+			adapter := testAdapter(t, Muse, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: runner})
+			err := adapter.Review(context.Background(), req)
+			if Classify(err) != want {
+				t.Fatalf("classification=%s want=%s: %v", Classify(err), want, err)
+			}
+			body, err := os.ReadFile(req.OutputPath)
+			if want == Success {
+				if err != nil || string(body) != "Controlled workflow completed." {
+					t.Fatalf("wrong final parent body %q: %v", body, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatal("incomplete or unowned review published")
+			}
+		})
+	}
+}

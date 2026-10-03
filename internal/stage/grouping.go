@@ -157,31 +157,89 @@ func ExecuteGrouping(ctx context.Context, req GroupingRequest) NormalizationResu
 // rejection upstream has no aggregate discarded output, so it is reported as
 // invalid aggregate input rather than a second credential finding.
 func extractionAggregateFailure(err error) error {
+	// Source revalidation can reject bytes before any grouping model call.
+	// An upstream failed extraction still follows the existing aggregate
+	// policy below; only a directly inspected source with a hash takes this path.
+	var rejected *reviewer.Error
+	if errors.As(err, &rejected) && rejected.Classification == reviewer.CredentialDetected && artifacts.ValidSHA256(rejected.DiscardedSHA256) {
+		failure := *rejected
+		failure.Phase = "group"
+		failure.Message = withOtherExtractionDetail(failure.Message, err, rejected)
+		return reviewer.WithSecondary(&failure, err)
+	}
 	class := ClassificationArtifactTransfer
 	var parts []string
 	for _, e := range flattenJoined(err) {
+		parts = append(parts, extractionFailurePart(e))
 		var loadErr *ExtractionLoadError
 		if !errors.As(e, &loadErr) {
-			parts = append(parts, e.Error())
 			continue
 		}
-		switch loadErr.Reason {
-		case ExtractionMissing:
-			parts = append(parts, fmt.Sprintf("reviewer %s has no committed extraction; a successful native review is not a review without findings", loadErr.ReviewerKey))
-		case ExtractionTransfer:
-			parts = append(parts, fmt.Sprintf("reviewer %s extraction could not be read from storage", loadErr.ReviewerKey))
-		case ExtractionNotOK:
-			parts = append(parts, fmt.Sprintf("reviewer %s extraction failed (%s)", loadErr.ReviewerKey, loadErr.Classification))
+		if loadErr.Reason == ExtractionNotOK {
 			if len(parts) == 1 && loadErr.Classification != reviewer.CredentialDetected {
 				class = loadErr.Classification
 			} else if loadErr.Classification == reviewer.CredentialDetected {
 				class = reviewer.InvalidOutput
 			}
-		default:
-			parts = append(parts, fmt.Sprintf("reviewer %s extraction failed verification: %v", loadErr.ReviewerKey, loadErr.Err))
 		}
 	}
 	return aggregateFailure(class, "extraction", strings.Join(parts, "; "))
+}
+
+// extractionFailurePart renders one joined extraction failure the same way
+// the aggregate policy does.
+func extractionFailurePart(e error) string {
+	var loadErr *ExtractionLoadError
+	if !errors.As(e, &loadErr) {
+		return e.Error()
+	}
+	switch loadErr.Reason {
+	case ExtractionMissing:
+		return fmt.Sprintf("reviewer %s has no committed extraction; a successful native review is not a review without findings", loadErr.ReviewerKey)
+	case ExtractionTransfer:
+		return fmt.Sprintf("reviewer %s extraction could not be read from storage", loadErr.ReviewerKey)
+	case ExtractionNotOK:
+		return fmt.Sprintf("reviewer %s extraction failed (%s)", loadErr.ReviewerKey, loadErr.Classification)
+	default:
+		return fmt.Sprintf("reviewer %s extraction failed verification: %v", loadErr.ReviewerKey, loadErr.Err)
+	}
+}
+
+// manifestDiagnosticLimit bounds a rendered normalization failure message.
+// messageEnvelopeReserve leaves room for the provider, phase, and
+// classification envelope FailureMessage adds around Message: without it a
+// message near the limit falls back to a generic failure that erases the
+// credential notice and the named reviewers.
+const manifestDiagnosticLimit = 2048
+const messageEnvelopeReserve = 128
+
+// withOtherExtractionDetail appends the failures joined behind a credential
+// rejection to the primary message, so the normalization manifest names every
+// affected reviewer instead of only the credential one. A leaf that is the
+// rejected error itself is skipped: its message is already primary. A leaf
+// that wraps it (the ExtractionLoadError carrying the reviewer key) is still
+// rendered, since the primary message alone does not name that reviewer.
+// Appends stop at the diagnostic limit minus the envelope reserve so the
+// credential message is never crowded out into the generic fallback.
+func withOtherExtractionDetail(message string, err error, rejected *reviewer.Error) string {
+	for _, e := range flattenJoined(err) {
+		if e == rejected {
+			continue
+		}
+		part := extractionFailurePart(e)
+		if part == "" || strings.Contains(message, part) {
+			continue
+		}
+		sep := "; "
+		if message == "" {
+			sep = ""
+		}
+		if len(message)+len(sep)+len(part) > manifestDiagnosticLimit-messageEnvelopeReserve {
+			break
+		}
+		message += sep + part
+	}
+	return message
 }
 
 // flattenJoined lists the leaves of err's errors.Join tree; accumulating with

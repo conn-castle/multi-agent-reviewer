@@ -185,7 +185,7 @@ func (n replayAgent) Normalize(_ context.Context, req Request) error {
 		return err
 	}
 	if req.Operation == OpGroup {
-		var data struct{ Findings []SourceFinding }
+		var data struct{ Findings []groupingFinding }
 		if err = json.Unmarshal(input, &data); err != nil {
 			return err
 		}

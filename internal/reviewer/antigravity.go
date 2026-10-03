@@ -91,9 +91,9 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 			{Name: "NO_COLOR", Value: "1"},
 			{Name: "AGY_CLI_DISABLE_AUTO_UPDATE", Value: "true"},
 		}, gitSafeEnv(req.CheckoutPath)...),
-		Credential:      r.Credential,
-		DiagnosticFiles: []string{diagnosticPath},
-		capture:         capture,
+		Credential:        r.Credential,
+		DiagnosticSources: []DiagnosticSource{fixedDiagnostic(diagnosticPath)},
+		capture:           capture,
 	}
 	conversation := ""
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -189,7 +189,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 			}
 		}
 		spec.Args = append(spec.Args, "--conversation", conversation)
-		spec.DiagnosticFiles = []string{diagnosticPath}
+		spec.DiagnosticSources = []DiagnosticSource{fixedDiagnostic(diagnosticPath)}
 	}
 	panic("unreachable bounded Antigravity invocation loop")
 }

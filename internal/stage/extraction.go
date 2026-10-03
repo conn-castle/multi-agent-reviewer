@@ -595,6 +595,13 @@ func LoadExtraction(ctx context.Context, store artifacts.Store, bucket string, r
 	}
 	findings, err := normalize.ValidateExtractionForInstruction(providerSource(run.Manifest, provider), doc, m.Instruction.Version)
 	if err != nil {
+		// A rejected native source has its own discarded-content identity.
+		// Preserve both the invalid-record envelope used by status reporting
+		// and the actionable source rejection used by grouping's commit boundary.
+		var rejected *reviewer.Error
+		if errors.As(err, &rejected) && rejected.Classification == reviewer.CredentialDetected && artifacts.ValidSHA256(rejected.DiscardedSHA256) {
+			return LoadedExtraction{}, &ExtractionLoadError{ReviewerKey: id.ReviewerKey(), Reason: ExtractionInvalid, Classification: rejected.Classification, Err: err}
+		}
 		return invalid(fmt.Errorf("extraction document failed revalidation: %w", err))
 	}
 	return LoadedExtraction{Identity: id, Manifest: m, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum, Findings: findings}, nil

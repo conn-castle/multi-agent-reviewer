@@ -318,7 +318,7 @@ func TestDispatchMissingStreamsDependOnLaunchEvidence(t *testing.T) {
 			}
 			record, _ := json.Marshal(map[string]any{"id": d.invocation, "mode": "fresh", "state": "failed", "provider_launch_intent": launched})
 			writeFile(t, run, "dispatch.json", string(record))
-			stop := sequence.FollowOptionalFiles([]string{filepath.Join(run, "provider.stdout"), filepath.Join(run, "provider.stderr"), filepath.Join(run, "provider.events")})
+			stop := sequence.FollowOptionalFiles(dir, []string{filepath.Join(d.runRelative(), "provider.stdout"), filepath.Join(d.runRelative(), "provider.stderr"), filepath.Join(d.runRelative(), "provider.events")})
 			stop()
 			err := d.retainArtifacts()
 			finishErr := sequence.Finish(err)

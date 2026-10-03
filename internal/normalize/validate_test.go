@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -215,6 +216,26 @@ func TestInspectRawFileRejectsEscapedCredentialInMalformedJSON(t *testing.T) {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatal("credential body remained on disk")
 		}
+	}
+}
+
+func TestCredentialInModelJSONFailsClosedPastDepthBound(t *testing.T) {
+	// Past the bound the input is unverifiable, so inspection fails closed
+	// however benign the bytes look.
+	if !credentialInModelJSONDepth([]byte(`"anything"`), modelJSONMaxDepth+1) {
+		t.Fatal("inspection past the depth bound must fail closed")
+	}
+	if credentialInModelJSONDepth([]byte(`"anything"`), 0) {
+		t.Fatal("benign input must not report a credential")
+	}
+}
+
+func TestCredentialInModelJSONDetectsShallowNesting(t *testing.T) {
+	secret := `sk-ant-api03-` + strings.Repeat("C", 24)
+	nested := strconv.Quote(`{"secret":"` + secret + `"}`)
+	nested = strconv.Quote(`{"outer":` + nested + `}`)
+	if !credentialInModelJSON([]byte(`{"value":` + nested + `}`)) {
+		t.Fatal("credential in shallowly nested JSON must still be detected")
 	}
 }
 

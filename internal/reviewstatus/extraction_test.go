@@ -16,6 +16,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
@@ -215,6 +216,107 @@ func TestCheckReportsExtractionSeparatelyFromNativeOutcome(t *testing.T) {
 	}
 	if c.Conclusion != "failure" {
 		t.Fatalf("extraction failure hidden: %+v", c)
+	}
+}
+
+func TestRetainedCredentialSourceReportsInvalidExtraction(t *testing.T) {
+	for _, tc := range []struct{ name, credential string }{
+		{"plain", `"url": "postgres://admin:hunter2@db"`},
+		{"escaped", `"url": "postgres:\/\/admin:hunter2@db"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.provider(0, "success")
+			h.extraction(0, nil)
+			h.provider(1, "native_failed")
+			// Rebind a previously successful extraction to a retained native
+			// source with credential-bearing context. No current model call or
+			// CommitExtraction can produce this historical successful record.
+			p := h.input.Providers[0]
+			body := append(nativeBody(p.Provider), []byte("\n"+tc.credential+"\n")...)
+			providerPath := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
+			provider, err := manifests.DecodeProviderAttempt(h.objects[providerPath])
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider.NativeOutput.SizeBytes, provider.NativeOutput.SHA256 = artifacts.HashBytes(body)
+			h.objects[manifests.ProviderOutputPath(p.Provider, p.ProviderAttemptID)] = body
+			h.put(providerPath, provider)
+			id := stage.ExtractionIdentity{RunID: runID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, NormalizationAttemptID: normID}
+			work, err := stage.PrepareExtraction(context.Background(), h.store, h.input.Bucket, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := manifests.DecodeExtractionAttempt(h.store.objects[extractionKey(p.Provider)])
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Input = work.Input
+			outputKey := "runs/" + runID + "/" + manifests.ExtractionPath(p.Provider, normID, m.ExtractionOutput.Path)
+			var doc normalize.FindingDocument
+			if err := json.Unmarshal(h.store.objects[outputKey], &doc); err != nil {
+				t.Fatal(err)
+			}
+			doc.SourceSHA256 = provider.NativeOutput.SHA256
+			doc.Selections = append(doc.Selections, normalize.FindingSelection{ID: "entry-2", Kind: "context", Start: len(nativeBody(p.Provider)), End: len(body), Reason: "Native conclusion."})
+			doc.NextID = 3
+			rawDoc, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.store.objects[outputKey] = rawDoc
+			m.ExtractionOutput.SizeBytes, m.ExtractionOutput.SHA256 = artifacts.HashBytes(rawDoc)
+			rawManifest, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manifests.DecodeExtractionAttempt(rawManifest); err != nil {
+				t.Fatal(err)
+			}
+			h.store.objects[extractionKey(p.Provider)] = rawManifest
+			run, err := stage.LoadRunManifest(context.Background(), h.store, h.input.Bucket, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			providers, err := stage.LoadProviderAttempts(context.Background(), h.store, h.input.Bucket, runID, []stage.ProviderAttemptIdentity{{ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = stage.LoadExtraction(context.Background(), h.store, h.input.Bucket, run, providers[0], normID)
+			var load *stage.ExtractionLoadError
+			var rejected *reviewer.Error
+			if !errors.As(err, &load) || load.Reason != stage.ExtractionInvalid || load.ReviewerKey != id.ReviewerKey() || load.Classification != reviewer.CredentialDetected || !errors.As(err, &rejected) || rejected.DiscardedSHA256 != provider.NativeOutput.SHA256 || rejected.Phase != "extract" {
+				t.Fatalf("retained fixture did not fail through both credential-source contracts: %v", err)
+			}
+			if strings.Contains(err.Error(), "hunter2") {
+				t.Fatal("credential in extraction load error prose")
+			}
+			logs := captureLogs(t)
+			result, err := h.r.ReportResult(context.Background(), branchEvent(p.Provider, p.ProviderAttemptID, nil))
+			if err != nil || result.Branch == nil || result.Branch.Extraction != manifests.ExtractionFailed || result.Branch.Reconciliation != ReconciliationRecorded {
+				t.Fatalf("invalid source became a reporting error instead of failed extraction: result=%+v err=%v", result, err)
+			}
+			if !strings.Contains(logs.String(), `"reason":"invalid"`) || !strings.Contains(logs.String(), `"classification":"invalid_manifest"`) || strings.Contains(logs.String(), `"derivation_failed":true`) {
+				t.Fatal("branch did not record an invalid extraction")
+			}
+			if !bytes.Equal(h.store.objects[extractionKey(p.Provider)], rawManifest) {
+				t.Fatal("status reporting rewrote the retained extraction")
+			}
+			h.execution.description.Status = types.ExecutionStatusFailed
+			check := h.report(t)
+			if check.Conclusion != "failure" || !strings.Contains(check.Output.Summary, "**codex extraction:** invalid completion record") || strings.Contains(check.Output.Summary, "artifact transfer failed") {
+				t.Fatalf("invalid source misreported in Check: %+v", check)
+			}
+			if strings.Contains(logs.String(), "hunter2") || strings.Contains(check.Output.Summary, "hunter2") {
+				t.Fatal("credential in operational status prose")
+			}
+			for _, raw := range h.store.objects {
+				if bytes.Contains(raw, []byte("hunter2")) {
+					t.Fatal("credential copied into extraction/status artifacts")
+				}
+			}
+		})
 	}
 }
 
