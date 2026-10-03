@@ -172,6 +172,56 @@ func TestSequenceSupplementaryGapPreservesPrimaryOutcome(t *testing.T) {
 	}
 }
 
+// A capped capture ends on a record boundary. Evidence redaction screens
+// complete records, so a cut mid-line could retain an unscreenable secret
+// prefix while the capture is still marked incomplete.
+func TestCappedDiagnosticCaptureEndsOnRecordBoundary(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	secret := "token sk-ant-api03-" + strings.Repeat("D", 24)
+	var body strings.Builder
+	for i := 0; body.Len() < diagnosticByteLimit-64; i++ {
+		fmt.Fprintf(&body, "record %d\n", i)
+	}
+	// Pad to an exact length so the limit cuts inside the secret: the
+	// retained fragment names "sk-ant-api03" but keeps too few trailing
+	// characters to match a credential pattern, so only a record-boundary
+	// cut keeps it out of evidence.
+	const padTarget = diagnosticByteLimit - 33
+	if pad := padTarget - body.Len() - 1; pad < 0 {
+		t.Fatalf("records overshot the pad target: %d", body.Len())
+	} else {
+		body.WriteString(strings.Repeat("p", pad) + "\n")
+	}
+	body.WriteString("partial " + secret + "\n")
+	if err := os.WriteFile(filepath.Join(root, "capture"), []byte(body.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence.FollowOptionalFiles(root, []string{"capture"})()
+	if err := sequence.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	index, text := diagnosticText(t, dir)
+	if index.Complete {
+		t.Fatalf("capped capture must be incomplete: %+v", index)
+	}
+	found := false
+	for _, gap := range index.Gaps {
+		if gap.Reason == "native diagnostic cumulative byte limit exceeded" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing cumulative limit gap: %+v", index)
+	}
+	if strings.Contains(text, "sk-ant-api03") {
+		t.Fatal("secret fragment straddling the byte limit was retained")
+	}
+	if !strings.Contains(text, "record 0\n") {
+		t.Fatal("complete records before the limit were lost")
+	}
+}
+
 func TestDiagnosticBudgetsAcrossFollowers(t *testing.T) {
 	t.Run("eleven correction turns", func(t *testing.T) {
 		root, dir := t.TempDir(), t.TempDir()

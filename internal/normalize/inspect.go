@@ -51,12 +51,24 @@ func inspectRawBytes(body []byte) InspectedRaw {
 var modelJSONString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 
 func credentialInModelJSON(raw []byte) bool {
+	return credentialInModelJSONDepth(raw, 0)
+}
+
+// modelJSONMaxDepth bounds nested quoted-JSON inspection. Each decoded string
+// is strictly shorter so inspection ends, but depth still grows with escaped
+// quote nesting and each level holds its own match allocations: unbounded
+// nesting can exhaust the stack or memory screening a bounded input.
+// Past the bound the input is unverifiable, so it fails closed.
+const modelJSONMaxDepth = 32
+
+func credentialInModelJSONDepth(raw []byte, depth int) bool {
+	if depth > modelJSONMaxDepth {
+		return true
+	}
 	for _, quoted := range modelJSONString.FindAll(raw, -1) {
 		var value string
 		// A model input can quote a native review that itself quotes JSON.
-		// Each decoded string is strictly shorter, so nested inspection ends
-		// without a separate depth policy or changing credential patterns.
-		if json.Unmarshal(quoted, &value) == nil && (reviewer.ContainsCredential([]byte(value)) || credentialInModelJSON([]byte(value))) {
+		if json.Unmarshal(quoted, &value) == nil && (reviewer.ContainsCredential([]byte(value)) || credentialInModelJSONDepth([]byte(value), depth+1)) {
 			return true
 		}
 	}

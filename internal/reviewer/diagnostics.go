@@ -1,6 +1,7 @@
 package reviewer
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -32,13 +33,44 @@ type DiagnosticSource struct {
 	AllowEmptyRecreation bool
 }
 
-// One shared capture (including native continuations) may retain 32 MiB. This
-// exceeds the largest observed PR38 supplementary log (5.9 MB), stays within
-// the transport bound, and cannot multiply with file rotation or polling.
+// One shared capture (including native continuations) may retain 32 MiB,
+// within the transport bound and unaffected by rotation or polling.
 const diagnosticByteLimit = 32 << 20
 const diagnosticFileLimit = 32    // concurrently pinned files, shared by all followers
 const diagnosticSegmentLimit = 32 // bounded rotating identity state per scope
 const diagnosticEntryLimit = 256
+
+// diagnosticRecordScan bounds the backward scan for a record boundary when a
+// capped copy is trimmed. It matches the evidence per-record buffer: only an
+// absurd record longer than this could lack a newline in range, and such a
+// record would be discarded downstream, so stopping at zero stays in the safe
+// direction (with a recorded gap) instead of copying a fragment.
+const diagnosticRecordScan = 4 << 20
+
+// trimCopyToRecord shortens a budget-capped copy to end at the last newline
+// within budget, so the retained bytes hold only complete records. It returns
+// 0 when no newline is in range (or the budget is exhausted): the caller
+// records the limit gap and stops the file, and withheld bytes are never
+// charged against the shared budget.
+func trimCopyToRecord(file *os.File, offset, budget int64) int64 {
+	if budget <= 0 {
+		return 0
+	}
+	scan := budget
+	if scan > diagnosticRecordScan+1 {
+		scan = diagnosticRecordScan + 1
+	}
+	tail := make([]byte, scan)
+	n, err := file.ReadAt(tail, offset+budget-scan)
+	if err != nil && err != io.EOF {
+		return 0
+	}
+	tail = tail[:n]
+	if i := bytes.LastIndexByte(tail, '\n'); i >= 0 {
+		return budget - int64(len(tail)) + int64(i) + 1
+	}
+	return 0
+}
 
 var diagnosticStreamName = regexp.MustCompile(`^[a-z0-9-]+$`)
 
@@ -352,23 +384,29 @@ func (c *evidenceCapture) followDiagnostics(sources []DiagnosticSource) func() {
 				size := info.Size() - f.offset
 				c.mu.Lock()
 				remaining := int64(diagnosticByteLimit) - c.diagnosticBytes
+				c.mu.Unlock()
+				// A capped copy must end on a record boundary. Evidence
+				// redaction screens complete records, so a cut mid-line
+				// could retain an unscreenable secret prefix while the
+				// capture is still marked incomplete.
 				limited := size > remaining
 				if limited {
-					size = remaining
-				}
-				c.diagnosticBytes += size
-				c.mu.Unlock()
-				if limited {
-					s.gap("native diagnostic cumulative byte limit exceeded")
-					f.disabled = true
+					size = trimCopyToRecord(f.file, f.offset, remaining)
 				}
 				if size > 0 {
 					n, err := io.Copy(f.writer, io.NewSectionReader(f.file, f.offset, size))
 					f.offset += n
+					c.mu.Lock()
+					c.diagnosticBytes += n
+					c.mu.Unlock()
 					if err != nil || n != size {
 						s.gap("native diagnostic file read failed or was truncated")
 						f.disabled = true
 					}
+				}
+				if limited {
+					s.gap("native diagnostic cumulative byte limit exceeded")
+					f.disabled = true
 				}
 			}
 			if final && len(s.files) == 0 && !s.source.Optional {
