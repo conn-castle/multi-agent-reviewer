@@ -523,7 +523,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		}
 		add(label, class)
 		if detail != "" {
-			fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.EscapeMarkdown(detail))
+			fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.LiteralMarkdown(detail))
 		}
 		if incomplete {
 			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
@@ -557,7 +557,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			addText(label+" extraction", class, text)
 			if m := state.manifest; m != nil {
 				if m.Failure != "" {
-					fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.EscapeMarkdown(m.Failure))
+					fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
 				}
 				if m.RecordedBy == "orchestration" {
 					summary.WriteString("  Recorded by the workflow after the extraction task ended without a completion record; inspect the retained launch evidence.\n")
@@ -588,7 +588,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			}
 			add("Normalization", m.Classification)
 			if m.Failure != "" {
-				fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.EscapeMarkdown(m.Failure))
+				fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
 			}
 			if normSuccess && m.Warnings != nil {
 				warnings, class, err := r.fidelityWarnings(ctx, req.Bucket, m)

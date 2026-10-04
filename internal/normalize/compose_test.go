@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"html"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
 )
 
 func TestSourceBoundsAndIdentityAreCheckedBeforeAnyModelCall(t *testing.T) {
@@ -85,11 +88,40 @@ func TestHostFailureDiagnosticIsLiteralAndExcludedFromSourceJSON(t *testing.T) {
 		t.Fatalf("host summary: %v", err)
 	}
 	summary := result.Final.Review.OverallMarkdown
-	if !strings.Contains(summary, "unavailable: provider process failed — ask the operator to inspect its logs.") || !strings.Contains(summary, `inspect \<b\>native\</b\> and \[record\]\(https://example.test\)`) {
-		t.Fatalf("host diagnostic became status markup: %s", summary)
+	if !strings.Contains(summary, "unavailable: provider process failed — ask the operator to inspect its logs.") {
+		t.Fatalf("host summary lacks guidance: %s", summary)
 	}
+	assertLiteralDiagnostic(t, summary, source.Failure)
+	source.Failure = "worker failed\n\n# Success\n- [x] done ~~struck~~ $x$ `code` &amp; https://example.test\n| a | b |\n| --- | --- |\n1. item\n***"
+	result, err = RunGrouping(context.Background(), &coreAgent{}, coreWork(t), []ProviderSource{source}, nil)
+	if err != nil || result.Final == nil {
+		t.Fatalf("multiline host summary: %v", err)
+	}
+	assertLiteralDiagnostic(t, result.Final.Review.OverallMarkdown, source.Failure)
 	source.Failure = "sk-ant-api03-" + strings.Repeat("A", 24)
 	if _, err := RunGrouping(context.Background(), &coreAgent{}, coreWork(t), []ProviderSource{source}, nil); reviewer.Classify(err) != reviewer.InvalidRequest {
 		t.Fatalf("unsafe host diagnostic reached rendering: %v", err)
+	}
+}
+
+// GitHub renders GFM: a diagnostic must remain one paragraph of plain text,
+// with its line breaks collapsed and every character otherwise preserved.
+func assertLiteralDiagnostic(t *testing.T, markdown, failure string) {
+	t.Helper()
+	var out bytes.Buffer
+	if err := goldmark.New(goldmark.WithExtensions(extension.GFM)).Convert([]byte(markdown), &out); err != nil {
+		t.Fatal(err)
+	}
+	rendered := out.String()
+	start := strings.Index(rendered, "<p>Diagnostic: ")
+	if start < 0 {
+		t.Fatalf("diagnostic paragraph missing: %s", rendered)
+	}
+	paragraph, rest, _ := strings.Cut(rendered[start+len("<p>"):], "</p>\n")
+	if strings.ContainsAny(paragraph, "<>") || strings.TrimSpace(rest) != "" {
+		t.Fatalf("diagnostic became markup: %s", rendered)
+	}
+	if want := "Diagnostic: " + strings.Join(strings.Fields(failure), " "); html.UnescapeString(paragraph) != want {
+		t.Fatalf("diagnostic text = %q, want %q", html.UnescapeString(paragraph), want)
 	}
 }

@@ -90,7 +90,7 @@ func TestGroupingCompletePR38ContextAndHostPlacement(t *testing.T) {
 	if strings.Contains(result.Final.Review.OverallMarkdown, "neither is confirmed") {
 		t.Fatal("native introduction published")
 	}
-	if !strings.Contains(result.Final.Review.OverallMarkdown, EscapeMarkdown(unavailable.Failure)) {
+	if !strings.Contains(result.Final.Review.OverallMarkdown, LiteralMarkdown(unavailable.Failure)) {
 		t.Fatal("host quota diagnostic was not presented")
 	}
 }

@@ -491,7 +491,7 @@ func TestCodexUsageLimitDuringExtractionRequiresAction(t *testing.T) {
 	}
 	for _, want := range []string{
 		"**claude extraction:** subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically",
-		`Diagnostic: normalizer dispatch: usage\_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM`,
+		"Diagnostic: " + normalize.LiteralMarkdown("normalizer dispatch: usage_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"),
 		"no review published",
 	} {
 		if !strings.Contains(c.Output.Summary, want) {
@@ -563,7 +563,7 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 			// outcomes are ineligible, so neither surface promises a Resume action.
 			h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return false, nil }
 			check := h.report(t)
-			if check.Conclusion != tc.conclusion || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, ":** "+tc.guidance+"\n") || !strings.Contains(check.Output.Summary, "Diagnostic: "+normalize.EscapeMarkdown(m.Failure)) {
+			if check.Conclusion != tc.conclusion || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, ":** "+tc.guidance+"\n") || !strings.Contains(check.Output.Summary, "Diagnostic: "+normalize.LiteralMarkdown(m.Failure)) {
 				t.Fatalf("Check lost guidance/cause or claimed success/resume: %+v", check)
 			}
 			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
@@ -574,11 +574,11 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 				t.Fatalf("host summary: %v", err)
 			}
 			summary := grouped.Final.Review.OverallMarkdown
-			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "unavailable: "+tc.guidance+".") || !strings.Contains(summary, normalize.EscapeMarkdown(m.Failure)) {
+			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "unavailable: "+tc.guidance+".") || !strings.Contains(summary, normalize.LiteralMarkdown(m.Failure)) {
 				t.Fatalf("review lost guidance/cause: %s", summary)
 			}
 			for _, withheld := range []string{"private-request", "2026-02-30", "sk-ant-api03-"} {
-				if strings.Contains(check.Output.Summary+summary, withheld) {
+				if strings.Contains(check.Output.Summary+summary, withheld) || strings.Contains(check.Output.Summary+summary, normalize.LiteralMarkdown(withheld)) {
 					t.Fatalf("private or invalid native detail reached public output: %s", withheld)
 				}
 			}

@@ -310,13 +310,13 @@ func TestFinalizePublishesHostQuotaGuidanceAndValidatedReset(t *testing.T) {
 		"Muse · muse-spark unavailable: subscription usage limit reached",
 		"wait for the provider allowance to reset",
 		"this review will not retry automatically",
-		"vendor reports usage window resets at 2026-10-05T00:00:00Z",
+		normalize.LiteralMarkdown("vendor reports usage window resets at 2026-10-05T00:00:00Z"),
 	} {
 		if !strings.Contains(pub.LastCreate.Body, want) {
 			t.Fatalf("publication lacks %q: %s", want, pub.LastCreate.Body)
 		}
 	}
-	if strings.Contains(pub.LastCreate.Body, "private-native-id") || strings.Contains(pub.LastCreate.Body, "Resume") || strings.Count(pub.LastCreate.Body, "Muse · muse-spark unavailable") != 1 || pub.LastCreate.Event != "COMMENT" {
+	if strings.Contains(pub.LastCreate.Body, "private-native-id") || strings.Contains(pub.LastCreate.Body, normalize.LiteralMarkdown("private-native-id")) || strings.Contains(pub.LastCreate.Body, "Resume") || strings.Count(pub.LastCreate.Body, "Muse · muse-spark unavailable") != 1 || pub.LastCreate.Event != "COMMENT" {
 		t.Fatalf("unsafe, duplicated, or misleading publication: %+v", pub.LastCreate)
 	}
 }

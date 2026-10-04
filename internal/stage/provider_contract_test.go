@@ -409,7 +409,7 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 				t.Fatalf("host grouping: %v", err)
 			}
 			summary := grouped.Final.Review.OverallMarkdown
-			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "Muse · test-model unavailable: ") || !strings.Contains(summary, normalize.EscapeMarkdown(m.Failure)) {
+			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "Muse · test-model unavailable: ") || !strings.Contains(summary, normalize.LiteralMarkdown(m.Failure)) {
 				t.Fatalf("summary lost partial availability or cause: %s", summary)
 			}
 			if tc.class == reviewer.UsageLimit && (!strings.Contains(summary, "wait for the provider allowance to reset") || !strings.Contains(summary, "this review will not retry automatically")) {

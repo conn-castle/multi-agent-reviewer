@@ -286,7 +286,7 @@ func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
 	h.prepared()
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	h.provider(0, "native_failed")
-	const cause = "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired"
+	const cause = "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired\n\n# Success\n- retry"
 	key := manifests.ProviderAttemptPath(h.input.Providers[0].Provider, h.input.Providers[0].ProviderAttemptID)
 	var m manifests.ProviderAttempt
 	if err := json.Unmarshal(h.objects[key], &m); err != nil {
@@ -300,7 +300,7 @@ func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
 		return false, nil
 	}
 	check := h.report(t)
-	if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, "  Diagnostic: "+normalize.EscapeMarkdown(cause)+"\n") {
+	if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, "  Diagnostic: "+normalize.LiteralMarkdown(cause)+"\n") || strings.Contains(check.Output.Summary, "\n# Success") || strings.Contains(check.Output.Summary, "\n- retry") {
 		t.Fatalf("check=%+v", check)
 	}
 }

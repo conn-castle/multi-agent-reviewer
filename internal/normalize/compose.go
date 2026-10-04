@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -75,9 +77,29 @@ func (s ProviderSource) DisplayName() string {
 func (s ProviderSource) UnavailableSummary() string {
 	text := fmt.Sprintf("%s unavailable: %s.", s.DisplayName(), reviewer.OutcomeText(s.Classification))
 	if s.Failure != "" {
-		text += "\n\nDiagnostic: " + EscapeMarkdown(s.Failure)
+		text += "\n\nDiagnostic: " + LiteralMarkdown(s.Failure)
 	}
 	return text
+}
+
+// LiteralMarkdown renders verified host diagnostics as one line of literal
+// text. Diagnostics may span lines, so line breaks collapse to spaces and every
+// ASCII punctuation character is escaped; no block or inline construct can form.
+func LiteralMarkdown(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i, field := range strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		for _, r := range field {
+			if r < utf8.RuneSelf && (unicode.IsPunct(r) || unicode.IsSymbol(r)) {
+				b.WriteByte('\\')
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func EscapeMarkdown(s string) string {
