@@ -3,6 +3,7 @@ package stage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -168,6 +171,8 @@ func nativeContractRequest(t *testing.T, provider string) (reviewer.ReviewReques
 		credentialName, credential = ".credentials.json", `{"claudeAiOauth":{}}`
 	case reviewer.Antigravity:
 		credentialName, credential = "antigravity-oauth-token", `{"token":{}}`
+	case reviewer.Muse:
+		credential = `{"schema_version":1,"providers":{"meta":{"mechanism":"oauth","access_token":"synthetic-browser-token"}}}`
 	}
 	if err := os.WriteFile(filepath.Join(auth, credentialName), []byte(credential), 0o600); err != nil {
 		t.Fatal(err)
@@ -292,6 +297,123 @@ func TestAntigravityDeclaredAPIErrorReachesProviderManifest(t *testing.T) {
 			}
 			if strings.Contains(string(store.objects[key]), "Private") {
 				t.Fatal("native partial review reached the manifest")
+			}
+		})
+	}
+}
+
+// PR40's Muse failure, with synthetic private fields: exercise the actual
+// subprocess, adapter, immutable completion record, and host review summary.
+func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
+	const notice = "API error 429 [request_id=private-request-id]: Subscription quota exhausted. Your usage window resets at 2026-10-05T00:00:00Z. (rate_limit_error)"
+	const diagnostic = "run ended with Failed: " + notice
+	const quota = "subscription quota was exhausted"
+	const reset = "; vendor reports usage window resets at 2026-10-05T00:00:00Z"
+	const started = `{"schema_version":1,"payload_type":"run.lifecycle.started","stream":{"kind":"session","id":"owned-session"},"payload":{"run_stream":{"id":"owned-run"}}}` + "\n"
+	terminal := func(run, session, kind, reason, text string) string {
+		data, err := json.Marshal(map[string]any{"schema_version": 1, "payload_type": "run.terminal." + kind,
+			"stream":  map[string]string{"kind": "session", "id": session},
+			"payload": map[string]any{"run_stream": map[string]string{"id": run}, "terminal": kind, "reason": reason, "text": text}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data) + "\n"
+	}
+	failed := func(reason string) string {
+		return started + terminal("owned-run", "owned-session", "failed", reason, "")
+	}
+	completed := func(text string) string {
+		return started + terminal("owned-run", "owned-session", "completed", "", text)
+	}
+	for _, tc := range []struct {
+		name, stdout, stderr, exit, message string
+		class                               reviewer.Classification
+	}{
+		{"native diagnostic", failed(notice), "muse: workspace root: /private/work\n" + diagnostic, "1", quota + reset, reviewer.UsageLimit},
+		{"owned terminal zero exit", failed(notice), "", "0", quota + reset, reviewer.UsageLimit},
+		{"owned terminal nonzero exit", failed(notice), "", "1", quota + reset, reviewer.UsageLimit},
+		{"unknown 429", failed("API error 429: Too many requests. (rate_limit_error)"), "run ended with Failed: API error 429: Too many requests. (rate_limit_error)", "1", "native process exited nonzero", reviewer.NativeFailed},
+		{"capacity failure", failed("API error 429: Service capacity exceeded. (rate_limit_error)"), "run ended with Failed: API error 429: Service capacity exceeded. (rate_limit_error)", "1", "native process exited nonzero", reviewer.NativeFailed},
+		{"quoted stderr", failed("unrelated failure"), "> " + diagnostic, "1", "native process exited nonzero", reviewer.NativeFailed},
+		{"quoted review on failed process", completed(diagnostic), "", "1", "native process exited nonzero", reviewer.NativeFailed},
+		{"quota prose in completed review", completed(diagnostic), "", "0", "", reviewer.Success},
+		{"invalid calendar reset", failed(strings.ReplaceAll(notice, "2026-10-05", "2026-02-30")), "", "0", quota, reviewer.UsageLimit},
+		{"secret reset", failed(strings.ReplaceAll(notice, "2026-10-05T00:00:00Z", "sk-ant-api03-"+strings.Repeat("A", 24))), "", "0", quota, reviewer.UsageLimit},
+		{"foreign child terminal", started + terminal("child", "child-session", "failed", notice, "") + terminal("owned-run", "owned-session", "failed", "unrelated failure", ""), "", "0", "Muse review did not complete; consult execution evidence", reviewer.NativeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, cfg := nativeContractRequest(t, reviewer.Muse)
+			before, err := reviewer.CredentialDigest(reviewer.Muse, cfg.AuthSource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Binary = filepath.Join(t.TempDir(), "muse")
+			calls := filepath.Join(filepath.Dir(cfg.Binary), "invocations")
+			script := "#!/bin/sh\nprintf 'invoked\\n' >> '" + calls + "'\ncat <<'STREAM'\n" + tc.stdout + "STREAM\ncat >&2 <<'DIAGNOSTIC'\n" + tc.stderr + "\nDIAGNOSTIC\nexit " + tc.exit + "\n"
+			if err := os.WriteFile(cfg.Binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			adapter, err := reviewer.Lookup(reviewer.Muse, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reviewErr := adapter.Review(context.Background(), req)
+			if reviewer.Classify(reviewErr) != tc.class {
+				t.Fatalf("class=%s want=%s: %v", reviewer.Classify(reviewErr), tc.class, reviewErr)
+			}
+			if tc.class != reviewer.Success {
+				var failure *reviewer.Error
+				if !errors.As(reviewErr, &failure) || failure.Message != tc.message || tc.class == reviewer.UsageLimit && failure.Reason != "native_usage_limit" {
+					t.Fatalf("wrong native diagnosis: %v", reviewErr)
+				}
+			}
+			if after, err := reviewer.CredentialDigest(reviewer.Muse, cfg.AuthSource); err != nil || after != before {
+				t.Fatal("quota failure changed saved browser login")
+			}
+			if count, err := os.ReadFile(calls); err != nil || string(count) != "invoked\n" {
+				t.Fatalf("native review replayed: %q %v", count, err)
+			}
+			inspected, _ := reviewer.InspectNativeFile(reviewer.Muse, req.OutputPath)
+			store := &contractStore{objects: map[string][]byte{}}
+			commit := contractCommit(reviewer.Muse, store)
+			commit.Inspected, commit.RunErr = &inspected, reviewErr
+			result := CommitProvider(context.Background(), commit)
+			if !ManifestCommitted(result) {
+				t.Fatalf("not committed: %v", result.Err)
+			}
+			key, _ := artifacts.AttemptKey(commit.Manifest.RunID, reviewer.Muse, commit.Manifest.ProviderAttemptID, "manifest.json")
+			m, err := manifests.DecodeProviderAttempt(store.objects[key])
+			if err != nil || m.Classification != string(tc.class) {
+				t.Fatalf("completion=%+v: %v", m, err)
+			}
+			if tc.class == reviewer.Success {
+				body, err := os.ReadFile(req.OutputPath)
+				if err != nil || string(body) != diagnostic {
+					t.Fatal("quoted native review was changed or discarded")
+				}
+				return
+			}
+			if m.Outcome != "failed" || m.NativeOutput != nil || !strings.Contains(m.Failure, tc.message) {
+				t.Fatalf("false success or missing diagnosis: %+v", m)
+			}
+			for _, private := range []string{"private-request-id", "/private/work", "sk-ant-api03-"} {
+				if strings.Contains(string(store.objects[key]), private) {
+					t.Fatalf("private native data reached completion record: %s", private)
+				}
+			}
+			source := providerSource(prepare.Manifest{}, LoadedProviderAttempt{Provider: reviewer.Muse, Manifest: m})
+			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
+				{Provider: reviewer.Claude, Model: "opus", Classification: "success", Body: []byte("No findings.")}, source,
+			}, nil)
+			if err != nil || grouped.Final == nil {
+				t.Fatalf("host grouping: %v", err)
+			}
+			summary := grouped.Final.Review.OverallMarkdown
+			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "Muse · test-model unavailable: ") || !strings.Contains(summary, normalize.EscapeMarkdown(m.Failure)) {
+				t.Fatalf("summary lost partial availability or cause: %s", summary)
+			}
+			if tc.class == reviewer.UsageLimit && (!strings.Contains(summary, "wait for the provider allowance to reset") || !strings.Contains(summary, "this review will not retry automatically")) {
+				t.Fatalf("quota summary lacks action guidance: %s", summary)
 			}
 		})
 	}

@@ -432,8 +432,16 @@ The host renders the published review deterministically. The overall body
 starts with a factual lead from verified reviewer outcomes, for example
 `4 of 5 reviewers completed. 7 findings consolidated into 5 comments (3 inline,
 2 general).` or `4 of 4 reviewers completed. No findings were reported.`,
-followed by one `<reviewer> unavailable (<classification>).` line per
-unavailable reviewer. Each group publishes its representative's normalized
+followed by `<reviewer> unavailable: <shared outcome guidance>.` and, when
+present, an escaped `Diagnostic:` paragraph from the verified completion record
+for each unavailable reviewer. This guidance is shared with the PR Check;
+diagnostics stay in host presentation and are excluded from agent inputs.
+Finalization also accepts the exact old
+`<reviewer> unavailable (<classification>).` sentence in previously committed
+v7 output without rewriting that immutable review. Released v5/v6 reviews keep
+the compact sentence when finalization adds an omitted availability annotation,
+so new diagnostics cannot consume those reviews' publication reserve.
+Each group publishes its representative's normalized
 comment unchanged, with the representative reviewer first and other
 contributing reviewers as also-found-by attribution. The representative's
 comment and its resolved location are selected as one unit. The immutable

@@ -191,7 +191,7 @@ func TestExtractionSplitsCompoundPassageIntoOverlappingNormalizedFindings(t *tes
 			coreContext(src, "Looks good otherwise.\n", "Positive check."),
 		}
 	}}
-	s := ProviderSource{Provider: "claude", ReviewerID: "opus-low", Model: "opus", Attempt: "a1", Classification: "success", Body: []byte(source)}
+	s := ProviderSource{Provider: "claude", ReviewerID: "opus-low", Model: "opus", Attempt: "a1", Classification: "success", Body: []byte(source), Failure: "host diagnostic must not enter the native source or extraction instruction"}
 	result, err := RunExtraction(context.Background(), n, coreWork(t), s)
 	if err != nil {
 		t.Fatal(err)
@@ -281,7 +281,7 @@ func TestGroupingWithoutFindingsSkipsModelAndSummarizesAvailability(t *testing.T
 	sources := []ProviderSource{
 		{Provider: "claude", Model: "opus", Classification: "success", Body: []byte("No issues.\n")},
 		{Provider: "codex", Model: "gpt-5", Classification: "success", Body: []byte("Nothing to report.\n")},
-		{Provider: "grok", Model: "grok-4", Classification: "timeout"},
+		{Provider: "grok", Model: "grok-4", Classification: "timed_out"},
 	}
 	n := &coreAgent{}
 	result, err := RunGrouping(context.Background(), n, coreWork(t), sources, nil)
@@ -291,7 +291,7 @@ func TestGroupingWithoutFindingsSkipsModelAndSummarizesAvailability(t *testing.T
 	if len(n.calls) != 0 || len(result.Log) != 0 || string(result.LogBytes) != "[]\n" {
 		t.Fatalf("zero findings called the model: %v", n.calls)
 	}
-	want := "2 of 3 reviewers completed. No findings were reported.\n\nGrok · grok-4 unavailable (timeout)."
+	want := "2 of 3 reviewers completed. No findings were reported.\n\nGrok · grok-4 unavailable: timed out — ask the operator to inspect the execution."
 	if result.Final == nil || result.Final.Review.OverallMarkdown != want || result.Final.Review.Event != EventComment || len(result.Final.Review.InlineComments) != 0 {
 		t.Fatalf("summary = %+v", result.Final)
 	}
@@ -424,7 +424,7 @@ func TestGroupingRejectsFindingsNotLinkedToAvailableSources(t *testing.T) {
 	n := &coreAgent{entries: func(src string) []coreEntry {
 		return []coreEntry{coreFinding(src, source, "### Expire cache\n\nEntries never expire.")}
 	}}
-	sources := []ProviderSource{{Provider: "claude", Model: "opus", Attempt: "a1", Classification: "success", Body: []byte(source)}, {Provider: "grok", Model: "grok-4", Classification: "timeout"}}
+	sources := []ProviderSource{{Provider: "claude", Model: "opus", Attempt: "a1", Classification: "success", Body: []byte(source)}, {Provider: "grok", Model: "grok-4", Classification: "timed_out"}}
 	good := extractAll(t, n, sources)
 	for name, mutate := range map[string]func(*SourceFinding){
 		"altered original": func(f *SourceFinding) { f.Text = "The cache sometimes expires.\n" },
@@ -482,7 +482,7 @@ func TestIndependentExtractionsFeedOneGroupingAndPublication(t *testing.T) {
 		t.Fatalf("unexpected call topology: %v", n.calls)
 	}
 	body := result.Final.Review.OverallMarkdown
-	for _, want := range []string{"2 of 3 reviewers completed. 2 findings consolidated into 2 comments (0 inline, 2 general).", "Check widget before rendering.", "Close the file handle.", "Grok · grok-4.6 unavailable (native_failed)."} {
+	for _, want := range []string{"2 of 3 reviewers completed. 2 findings consolidated into 2 comments (0 inline, 2 general).", "Check widget before rendering.", "Close the file handle.", "Grok · grok-4.6 unavailable: provider process failed — ask the operator to inspect its logs."} {
 		if strings.Count(body, want) != 1 {
 			t.Fatalf("publication missing or repeating %q: %s", want, body)
 		}

@@ -491,12 +491,98 @@ func TestCodexUsageLimitDuringExtractionRequiresAction(t *testing.T) {
 	}
 	for _, want := range []string{
 		"**claude extraction:** subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically",
-		"Diagnostic: normalizer dispatch: usage_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM",
+		`Diagnostic: normalizer dispatch: usage\_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM`,
 		"no review published",
 	} {
 		if !strings.Contains(c.Output.Summary, want) {
 			t.Fatalf("summary lacks %q:\n%s", want, c.Output.Summary)
 		}
+	}
+}
+
+// Native diagnoses reach both public status surfaces through the committed
+// host record, preserving each provider's safe message and reset information.
+func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
+	const usageGuidance = "subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically"
+	for _, tc := range []struct {
+		name, provider, diagnostic, guidance, detail, conclusion string
+		class                                                    reviewer.Classification
+	}{
+		{"Codex quota", reviewer.Codex, "You've hit your usage limit. try again at Sep 30th, 2026 3:02 PM", usageGuidance, "vendor reports try again at Sep 30th, 2026 3:02 PM", "action_required", reviewer.UsageLimit},
+		{"Claude quota", reviewer.Claude, "You've hit your session limit", usageGuidance, "subscription usage limit was reached", "action_required", reviewer.UsageLimit},
+		{"Grok quota", reviewer.Grok, "You've hit the rate limit for your plan", usageGuidance, "subscription usage limit was reached", "action_required", reviewer.UsageLimit},
+		{"Muse quota", reviewer.Muse, "run ended with Failed: API error 429 [request_id=private-request]: Subscription quota exhausted. Your usage window resets at 2026-10-05T00:00:00Z. (rate_limit_error)", usageGuidance, "vendor reports usage window resets at 2026-10-05T00:00:00Z", "action_required", reviewer.UsageLimit},
+		{"Muse invalid reset", reviewer.Muse, "run ended with Failed: API error 429: Subscription quota exhausted. Your usage window resets at 2026-02-30T00:00:00Z. (rate_limit_error)", usageGuidance, "subscription quota was exhausted", "action_required", reviewer.UsageLimit},
+		{"Muse secret reset", reviewer.Muse, "run ended with Failed: API error 429: Subscription quota exhausted. Your usage window resets at sk-ant-api03-" + strings.Repeat("A", 24) + ". (rate_limit_error)", usageGuidance, "subscription quota was exhausted", "action_required", reviewer.UsageLimit},
+		{"Antigravity unknown 429", reviewer.Antigravity, "API error 429: capacity exhausted", "provider process failed — ask the operator to inspect its logs", "native process exited nonzero", "failure", reviewer.NativeFailed},
+		{"Muse reconnect", reviewer.Muse, "Your saved login is no longer valid.", "login required — ask the operator to reconnect this provider account", "Muse browser sign-in has expired; reconnect Muse", "action_required", reviewer.AuthenticationRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			if tc.provider == reviewer.Codex {
+				h.input.Providers[0].Provider = reviewer.Claude
+			}
+			h.input.Providers[1].Provider = tc.provider
+			raw, _ := json.Marshal(h.input)
+			h.execution.description.Input = aws.String(string(raw))
+			h.execution.description.Status = types.ExecutionStatusSucceeded
+			h.prepared()
+			var run prepare.Manifest
+			if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
+				t.Fatal(err)
+			}
+			run.SelectedReviewers = []string{h.input.Providers[0].Provider, tc.provider}
+			h.put("run-manifest.json", run)
+			h.provider(0, "success")
+			h.extraction(0, nil)
+			h.provider(1, string(tc.class))
+			p := h.input.Providers[1]
+			path := manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID)
+			m, err := manifests.DecodeProviderAttempt(h.objects[path])
+			if err != nil {
+				t.Fatal(err)
+			}
+			runErr := reviewer.ClassifyNativeFailure(tc.provider, "exec", reviewer.ProcessResult{ExitCode: 1, Stderr: []byte(tc.diagnostic)}, nil)
+			if reviewer.Classify(runErr) != tc.class {
+				t.Fatalf("native class=%s: %v", reviewer.Classify(runErr), runErr)
+			}
+			// The harness seed is replaced by the stage's actual completion write.
+			delete(h.objects, path)
+			committed := stage.CommitProvider(context.Background(), stage.ProviderCommit{Store: h.store, Bucket: h.input.Bucket,
+				Manifest: m, Started: time.Now().Add(-time.Minute), RunErr: runErr})
+			if !stage.ManifestCommitted(committed) {
+				t.Fatalf("completion not committed: %v", committed.Err)
+			}
+			h.objects[path] = h.store.objects["runs/"+runID+"/"+path]
+			m, err = manifests.DecodeProviderAttempt(h.objects[path])
+			if err != nil || !strings.Contains(m.Failure, tc.detail) {
+				t.Fatalf("completion lost native cause: %+v %v", m, err)
+			}
+			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return false, nil }
+			// Eligibility remains with the existing recovery contract. These
+			// outcomes are ineligible, so neither surface promises a Resume action.
+			h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return false, nil }
+			check := h.report(t)
+			if check.Conclusion != tc.conclusion || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, ":** "+tc.guidance+"\n") || !strings.Contains(check.Output.Summary, "Diagnostic: "+normalize.EscapeMarkdown(m.Failure)) {
+				t.Fatalf("Check lost guidance/cause or claimed success/resume: %+v", check)
+			}
+			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
+				{Provider: reviewer.Codex, ReviewerID: "successful-review", Model: "test", Body: []byte("No findings."), Classification: "success"},
+				{Provider: tc.provider, Model: "test", Classification: m.Classification, Failure: m.Failure},
+			}, nil)
+			if err != nil || grouped.Final == nil {
+				t.Fatalf("host summary: %v", err)
+			}
+			summary := grouped.Final.Review.OverallMarkdown
+			if !strings.Contains(summary, "1 of 2 reviewers completed") || !strings.Contains(summary, "unavailable: "+tc.guidance+".") || !strings.Contains(summary, normalize.EscapeMarkdown(m.Failure)) {
+				t.Fatalf("review lost guidance/cause: %s", summary)
+			}
+			for _, withheld := range []string{"private-request", "2026-02-30", "sk-ant-api03-"} {
+				if strings.Contains(check.Output.Summary+summary, withheld) {
+					t.Fatalf("private or invalid native detail reached public output: %s", withheld)
+				}
+			}
+		})
 	}
 }
 

@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 )
 
 // MuseReviewer uses the native headless agent. Muse has no dedicated review
@@ -113,6 +115,7 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 					ID string `json:"id"`
 				} `json:"run_stream"`
 				Terminal    string `json:"terminal"`
+				Reason      string `json:"reason"`
 				Text        string `json:"text"`
 				CommandID   string `json:"command_id"`
 				CommandKind string `json:"command_kind"`
@@ -166,6 +169,11 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 		}
 		terminal = true
 		if event.Type != "run.terminal.completed" || event.Payload.Terminal != "completed" {
+			if event.Type == "run.terminal.failed" && event.Payload.Terminal == "failed" {
+				if message, limited := museUsageLimitMessage(event.Payload.Reason); limited {
+					return nil, classifiedReason(Muse, "native_result", UsageLimit, message, "native_usage_limit")
+				}
+			}
 			return nil, classifiedReason(Muse, "native_result", NativeFailed, "Muse review did not complete; consult execution evidence", "terminal_error")
 		}
 		body = []byte(event.Payload.Text)
@@ -174,4 +182,23 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 		return invalid("terminal_missing")
 	}
 	return body, nil
+}
+
+// Only Muse's native API failure notice establishes exhausted subscription
+// quota. Neither a generic 429 nor review text containing these words does.
+var museQuotaNotice = regexp.MustCompile(`^API error 429(?: \[request_id=[^\]\r\n]*\])?: Subscription quota exhausted\.(?: Your usage window resets at ([^\r\n]+)\.)? \(rate_limit_error\)$`)
+var museResetTime = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`)
+
+func museUsageLimitMessage(notice string) (string, bool) {
+	match := museQuotaNotice.FindStringSubmatch(notice)
+	if match == nil {
+		return "", false
+	}
+	message := "subscription quota was exhausted"
+	if reset := match[1]; museResetTime.MatchString(reset) {
+		if parsed, err := time.Parse(time.RFC3339, reset); err == nil {
+			message += "; vendor reports usage window resets at " + parsed.UTC().Format(time.RFC3339)
+		}
+	}
+	return message, true
 }

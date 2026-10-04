@@ -3,6 +3,7 @@ package normalize
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -69,5 +70,26 @@ func TestDisplayNameUsesConfiguredLabelAndEscapesMarkdown(t *testing.T) {
 	hostedLegacy := ProviderSource{Provider: reviewer.Claude, Model: "opus", ReviewerID: "claude", Label: "claude", Reasoning: "high", ReviewIntensity: "medium"}.DisplayName()
 	if hostedLegacy != "Claude · opus · high reasoning · medium review" || strings.Contains(hostedLegacy, " · claude · ") {
 		t.Fatalf("hosted legacy=%q", hostedLegacy)
+	}
+}
+
+func TestHostFailureDiagnosticIsLiteralAndExcludedFromSourceJSON(t *testing.T) {
+	source := ProviderSource{Provider: reviewer.Muse, Model: "muse-spark", Classification: "native_failed",
+		Failure: reviewer.FailureMessage(&reviewer.Error{Provider: reviewer.Muse, Phase: "exec", Classification: reviewer.NativeFailed, Message: "inspect <b>native</b> and [record](https://example.test)"})}
+	raw, err := json.Marshal(source)
+	if err != nil || bytes.Contains(raw, []byte("inspect")) || bytes.Contains(raw, []byte("Failure")) || bytes.Contains(raw, []byte("failure")) {
+		t.Fatalf("host diagnostic reached existing source JSON: %s %v", raw, err)
+	}
+	result, err := RunGrouping(context.Background(), &coreAgent{}, coreWork(t), []ProviderSource{source}, nil)
+	if err != nil || result.Final == nil {
+		t.Fatalf("host summary: %v", err)
+	}
+	summary := result.Final.Review.OverallMarkdown
+	if !strings.Contains(summary, "unavailable: provider process failed — ask the operator to inspect its logs.") || !strings.Contains(summary, `inspect \<b\>native\</b\> and \[record\]\(https://example.test\)`) {
+		t.Fatalf("host diagnostic became status markup: %s", summary)
+	}
+	source.Failure = "sk-ant-api03-" + strings.Repeat("A", 24)
+	if _, err := RunGrouping(context.Background(), &coreAgent{}, coreWork(t), []ProviderSource{source}, nil); reviewer.Classify(err) != reviewer.InvalidRequest {
+		t.Fatalf("unsafe host diagnostic reached rendering: %v", err)
 	}
 }

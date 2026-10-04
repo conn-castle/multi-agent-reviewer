@@ -70,7 +70,8 @@
     },
     "grok": {
       "models": [
-        "grok-4.7"
+        "grok-4.7",
+        "grok-4.7-build-fast"
       ],
       "efforts": [
         "none",

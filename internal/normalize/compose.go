@@ -2,6 +2,7 @@ package normalize
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -17,7 +18,10 @@ type ProviderSource struct {
 	Attempt         string
 	Provider        string
 	Classification  string
-	Body            []byte
+	// Failure is a verified host diagnostic for presentation only. The existing
+	// JSON representation and agent inputs intentionally exclude it.
+	Failure string `json:"-"`
+	Body    []byte
 }
 
 func (s ProviderSource) MarshalJSON() ([]byte, error) {
@@ -66,6 +70,16 @@ func (s ProviderSource) DisplayName() string {
 	return name
 }
 
+// UnavailableSummary shares the Check's action guidance and retains a verified
+// host diagnostic as literal text, never native review content or markup.
+func (s ProviderSource) UnavailableSummary() string {
+	text := fmt.Sprintf("%s unavailable: %s.", s.DisplayName(), reviewer.OutcomeText(s.Classification))
+	if s.Failure != "" {
+		text += "\n\nDiagnostic: " + EscapeMarkdown(s.Failure)
+	}
+	return text
+}
+
 func EscapeMarkdown(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) * 2)
@@ -87,6 +101,9 @@ func validateSources(providers []ProviderSource) error {
 	}
 	seen := map[string]struct{}{}
 	for _, item := range providers {
+		if len(item.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(item.Failure)) || reviewer.ContainsCredential([]byte(item.Failure)) {
+			return classified(reviewer.InvalidRequest, "input", "reviewer diagnostic is unsafe")
+		}
 		if _, err := reviewer.SelectIDs([]string{item.Provider}); err != nil {
 			return classified(reviewer.InvalidRequest, "input", "normalization provider identity is invalid")
 		}

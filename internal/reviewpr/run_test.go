@@ -456,7 +456,7 @@ func TestRunConsumesS3NotLocalCopyAndIsolatesSiblings(t *testing.T) {
 	if codex.ExtractionStatus != manifests.ExtractionRecorded || claude.ExtractionStatus != manifests.ExtractionSkippedNativeFailure {
 		t.Fatalf("extraction codex=%s claude=%s", codex.ExtractionStatus, claude.ExtractionStatus)
 	}
-	if !strings.Contains(result.Normalization.Review.OverallMarkdown, "1 of 2 reviewers completed.") || !strings.Contains(result.Normalization.Review.OverallMarkdown, "unavailable (native_failed).") {
+	if !strings.Contains(result.Normalization.Review.OverallMarkdown, "1 of 2 reviewers completed.") || !strings.Contains(result.Normalization.Review.OverallMarkdown, "unavailable: provider process failed — ask the operator to inspect its logs.") {
 		t.Fatalf("published review hid the unavailable reviewer: %s", result.Normalization.Review.OverallMarkdown)
 	}
 	if result.FinalizerErr != nil || result.Finalization == nil || result.Finalization.Publication == nil {

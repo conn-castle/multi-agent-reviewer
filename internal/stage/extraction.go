@@ -153,6 +153,7 @@ func providerSource(run prepare.Manifest, item LoadedProviderAttempt) normalize.
 		Attempt:         item.Manifest.ProviderAttemptID,
 		Provider:        item.Provider,
 		Classification:  item.Manifest.Classification,
+		Failure:         item.Manifest.Failure,
 		Body:            item.NativeBody,
 	}
 }

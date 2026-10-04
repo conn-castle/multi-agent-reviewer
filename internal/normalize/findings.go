@@ -444,7 +444,7 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 }
 
 // reviewSummary is the factual host-generated lead: reviewer availability and
-// counts only. Unavailable lines keep the finalizer's availability format.
+// counts, with host diagnostics and action guidance for unavailable reviewers.
 func reviewSummary(sources []ProviderSource, findings, inline, general int) string {
 	completed := 0
 	var unavailable strings.Builder
@@ -453,7 +453,7 @@ func reviewSummary(sources []ProviderSource, findings, inline, general int) stri
 			completed++
 			continue
 		}
-		fmt.Fprintf(&unavailable, "\n\n%s unavailable (%s).", s.DisplayName(), s.Classification)
+		fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSummary())
 	}
 	summary := fmt.Sprintf("%d of %d %s completed.", completed, len(sources), plural(len(sources), "reviewer"))
 	switch {

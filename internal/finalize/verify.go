@@ -178,7 +178,7 @@ func requireCurrentReview(review normalize.Review, run prepare.Manifest, provide
 		if provider.Outcome == "success" && provider.NativeOutput != nil {
 			continue
 		}
-		if !strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) {
+		if !strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) && !strings.Contains(review.OverallMarkdown, legacyAvailabilityLine(run, provider)) {
 			return fail("verify", "normalized output omits a verified unavailable reviewer")
 		}
 	}
@@ -186,6 +186,12 @@ func requireCurrentReview(review normalize.Review, run prepare.Manifest, provide
 }
 
 func availabilityLine(run prepare.Manifest, provider manifests.ProviderAttempt) string {
+	return providerSource(run, provider, nil).UnavailableSummary()
+}
+
+// Previously committed v7 reviews used this host format. Keep them verifiable
+// without rewriting immutable normalized output.
+func legacyAvailabilityLine(run prepare.Manifest, provider manifests.ProviderAttempt) string {
 	return fmt.Sprintf("%s unavailable (%s).", providerSource(run, provider, nil).DisplayName(), provider.Classification)
 }
 
@@ -203,6 +209,7 @@ func providerSource(run prepare.Manifest, provider manifests.ProviderAttempt, bo
 		Attempt:         provider.ProviderAttemptID,
 		Provider:        provider.Provider,
 		Classification:  provider.Classification,
+		Failure:         provider.Failure,
 		Body:            body,
 	}
 }
@@ -218,8 +225,10 @@ func appendVerifiedProviderAvailability(review *normalize.Review, run prepare.Ma
 		if provider.Outcome == "success" && provider.NativeOutput != nil {
 			continue
 		}
-		line := availabilityLine(run, provider)
-		if strings.Contains(review.OverallMarkdown, line) {
+		// Released reviews reserved space for the compact host annotation;
+		// adding guidance and diagnostics can make valid retained output unpostable.
+		line := legacyAvailabilityLine(run, provider)
+		if strings.Contains(review.OverallMarkdown, line) || strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) {
 			continue
 		}
 		suffix.WriteString("\n\n")

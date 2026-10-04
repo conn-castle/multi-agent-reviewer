@@ -11,6 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"net/http"
 	"net/http/httptest"
@@ -299,7 +300,7 @@ func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
 		return false, nil
 	}
 	check := h.report(t)
-	if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, "  Diagnostic: "+cause+"\n") {
+	if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, "  Diagnostic: "+normalize.EscapeMarkdown(cause)+"\n") {
 		t.Fatalf("check=%+v", check)
 	}
 }

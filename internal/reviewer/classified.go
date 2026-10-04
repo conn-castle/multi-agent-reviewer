@@ -237,3 +237,42 @@ func classifyRunError(provider, phase string, err error) error {
 	}
 	return classifiedReason(provider, phase, class, message, reason)
 }
+
+// OutcomeText is MAR's common user-facing explanation of a recorded outcome.
+// Unknown classifications receive guidance without exposing their raw value.
+func OutcomeText(class string) string {
+	switch class {
+	case "success":
+		return "finished successfully"
+	case "pending":
+		return "waiting to start"
+	case "running":
+		return "running"
+	case "not_started":
+		return "did not run"
+	case "authentication_required":
+		return "login required — ask the operator to reconnect this provider account"
+	case "usage_limit":
+		return "subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically"
+	case "timed_out":
+		return "timed out — ask the operator to inspect the execution"
+	case "cancelled":
+		return "cancelled"
+	case "missing_outcome":
+		return "failed to record a completion outcome — ask the operator to inspect the worker and artifact uploads"
+	case "invalid_manifest":
+		return "invalid completion record — ask the operator to inspect the retained manifest"
+	case "launch_failed":
+		return "could not start — ask the operator to inspect the worker setup"
+	case "artifact_transfer_failed":
+		return "artifact transfer failed — ask the operator to inspect S3 access and uploads"
+	case "credential_detected":
+		return "output rejected by credential protection — ask the operator to investigate"
+	case "invalid_output":
+		return "provider returned unusable output — ask the operator to inspect the retained diagnostics"
+	case "native_failed":
+		return "provider process failed — ask the operator to inspect its logs"
+	default:
+		return "failed — ask the operator to inspect the execution logs"
+	}
+}
