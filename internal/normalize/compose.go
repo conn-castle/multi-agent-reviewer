@@ -82,15 +82,17 @@ func (s ProviderSource) UnavailableSentence() string {
 // native review content or markup.
 func (s ProviderSource) UnavailableSummary() string {
 	text := s.UnavailableSentence()
-	if s.Failure != "" {
-		text += "\n\nDiagnostic: " + LiteralMarkdown(s.Failure)
+	if diagnostic := LiteralMarkdown(s.Failure); diagnostic != "" {
+		text += "\n\nDiagnostic: " + diagnostic
 	}
 	return text
 }
 
 // LiteralMarkdown renders verified host diagnostics as one line of literal
 // text. Diagnostics may span lines, so line breaks collapse to spaces and every
-// ASCII punctuation character is escaped; no block or inline construct can form.
+// ASCII punctuation character is escaped; no CommonMark or GFM block or inline
+// construct can form. GitHub reference autolinks without punctuation, such as
+// bare commit SHAs, are outside Markdown syntax and may still link.
 func LiteralMarkdown(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) * 2)

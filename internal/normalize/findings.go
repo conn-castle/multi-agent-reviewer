@@ -468,7 +468,7 @@ func reviewSummary(sources []ProviderSource, findings, inline, general int, diag
 			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSummary())
 		} else {
 			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSentence())
-			omitted = omitted || s.Failure != ""
+			omitted = omitted || LiteralMarkdown(s.Failure) != ""
 		}
 	}
 	if omitted {

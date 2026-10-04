@@ -98,6 +98,11 @@ func TestHostFailureDiagnosticIsLiteralAndExcludedFromSourceJSON(t *testing.T) {
 		t.Fatalf("multiline host summary: %v", err)
 	}
 	assertLiteralDiagnostic(t, result.Final.Review.OverallMarkdown, source.Failure)
+	source.Failure = " \n\t "
+	result, err = RunGrouping(context.Background(), &coreAgent{}, coreWork(t), []ProviderSource{source}, nil)
+	if err != nil || result.Final == nil || strings.Contains(result.Final.Review.OverallMarkdown, "Diagnostic:") {
+		t.Fatalf("whitespace diagnostic rendered an empty label: %v", err)
+	}
 	source.Failure = "sk-ant-api03-" + strings.Repeat("A", 24)
 	if _, err := RunGrouping(context.Background(), &coreAgent{}, coreWork(t), []ProviderSource{source}, nil); reviewer.Classify(err) != reviewer.InvalidRequest {
 		t.Fatalf("unsafe host diagnostic reached rendering: %v", err)

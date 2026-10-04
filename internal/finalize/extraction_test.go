@@ -2,6 +2,7 @@ package finalize
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -318,6 +319,52 @@ func TestFinalizePublishesHostQuotaGuidanceAndValidatedReset(t *testing.T) {
 	}
 	if strings.Contains(pub.LastCreate.Body, "private-native-id") || strings.Contains(pub.LastCreate.Body, normalize.LiteralMarkdown("private-native-id")) || strings.Contains(pub.LastCreate.Body, "Resume") || strings.Count(pub.LastCreate.Body, "Muse · muse-spark unavailable") != 1 || pub.LastCreate.Event != "COMMENT" {
 		t.Fatalf("unsafe, duplicated, or misleading publication: %+v", pub.LastCreate)
+	}
+}
+
+// Reviews already committed by the deployed build escaped diagnostics with the
+// label escaper, and current output can omit diagnostics at the size limit;
+// both carry the verified guidance sentence and must finalize unchanged.
+func TestFinalizeVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		diagnostic func(string) string
+	}{
+		{"deployed label escaping", func(failure string) string { return "\n\nDiagnostic: " + normalize.EscapeMarkdown(failure) }},
+		{"omitted at size limit", func(string) string {
+			return "\n\nDiagnostics omitted to fit the review size limit; see the Multi-Agent Review Check."
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.addFailedProvider(reviewer.Muse, "museattempt00001", reviewer.UsageLimit)
+			failed := &fx.failed[0]
+			failed.Model = "muse-spark"
+			failed.Failure = "muse exec: usage_limit: subscription quota was exhausted; vendor reports usage window resets at 2026-10-05T00:00:00Z (exit code 1)"
+			fx.setExtracted(extractFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
+			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{Model: "test", Reasoning: "low", WorkDir: t.TempDir()},
+				[]normalize.ProviderSource{providerSource(fx.run, fx.provider, fx.native), providerSource(fx.run, *failed, nil)}, nil)
+			if err != nil || grouped.Final == nil {
+				t.Fatalf("host summary: %v", err)
+			}
+			review := grouped.Final.Review
+			current := "\n\nDiagnostic: " + normalize.LiteralMarkdown(failed.Failure)
+			if !strings.Contains(review.OverallMarkdown, current) {
+				t.Fatalf("current diagnostic missing: %s", review.OverallMarkdown)
+			}
+			review.OverallMarkdown = strings.Replace(review.OverallMarkdown, current, tc.diagnostic(failed.Failure), 1)
+			raw, _ := json.Marshal(review)
+			canonical, err := normalize.Canonicalize(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fx.replaceNormalized(canonical.Canonical)
+			fx.putAll()
+			_, pub, _, err := runFixture(fx)
+			if err != nil || pub.Creates != 1 || !strings.Contains(pub.LastCreate.Body, tc.diagnostic(failed.Failure)) || strings.Count(pub.LastCreate.Body, "Muse · muse-spark unavailable") != 1 {
+				t.Fatalf("retained rendering did not finalize unchanged: err=%v body=%s", err, pub.LastCreate.Body)
+			}
+		})
 	}
 }
 
