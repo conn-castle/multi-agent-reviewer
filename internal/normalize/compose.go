@@ -2,7 +2,10 @@ package normalize
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -17,7 +20,10 @@ type ProviderSource struct {
 	Attempt         string
 	Provider        string
 	Classification  string
-	Body            []byte
+	// Failure is a verified host diagnostic for presentation only. The existing
+	// JSON representation and agent inputs intentionally exclude it.
+	Failure string `json:"-"`
+	Body    []byte
 }
 
 func (s ProviderSource) MarshalJSON() ([]byte, error) {
@@ -66,6 +72,44 @@ func (s ProviderSource) DisplayName() string {
 	return name
 }
 
+// UnavailableSentence shares the Check's action guidance for an unavailable
+// reviewer. It is the availability statement finalization verifies.
+func (s ProviderSource) UnavailableSentence() string {
+	return fmt.Sprintf("%s unavailable: %s.", s.DisplayName(), reviewer.OutcomeText(s.Classification))
+}
+
+// UnavailableSummary adds a verified host diagnostic as literal text, never
+// native review content or markup.
+func (s ProviderSource) UnavailableSummary() string {
+	text := s.UnavailableSentence()
+	if diagnostic := LiteralMarkdown(s.Failure); diagnostic != "" {
+		text += "\n\nDiagnostic: " + diagnostic
+	}
+	return text
+}
+
+// LiteralMarkdown renders verified host diagnostics as one line of literal
+// text. Diagnostics may span lines, so line breaks collapse to spaces and every
+// ASCII punctuation character is escaped; no CommonMark or GFM block or inline
+// construct can form. GitHub reference autolinks without punctuation, such as
+// bare commit SHAs, are outside Markdown syntax and may still link.
+func LiteralMarkdown(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i, field := range strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		for _, r := range field {
+			if r < utf8.RuneSelf && (unicode.IsPunct(r) || unicode.IsSymbol(r)) {
+				b.WriteByte('\\')
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func EscapeMarkdown(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) * 2)
@@ -87,6 +131,9 @@ func validateSources(providers []ProviderSource) error {
 	}
 	seen := map[string]struct{}{}
 	for _, item := range providers {
+		if len(item.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(item.Failure)) || reviewer.ContainsCredential([]byte(item.Failure)) {
+			return classified(reviewer.InvalidRequest, "input", "reviewer diagnostic is unsafe")
+		}
 		if _, err := reviewer.SelectIDs([]string{item.Provider}); err != nil {
 			return classified(reviewer.InvalidRequest, "input", "normalization provider identity is invalid")
 		}

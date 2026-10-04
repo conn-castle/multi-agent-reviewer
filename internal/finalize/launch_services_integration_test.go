@@ -359,9 +359,9 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if !first.Created || !second.Reused || pub.creates != 1 || first.FidelityWarnings != 1 || second.FidelityWarnings != 1 {
 		t.Fatalf("publication first=%+v second=%+v creates=%d", first, second, pub.creates)
 	}
-	unavailable := "Antigravity · gemini-3.8-flash-low unavailable (launch_failed)."
+	unavailable := "Antigravity · gemini-3.8-flash-low unavailable: could not start — ask the operator to inspect the worker setup."
 	if len(providers) > 4 {
-		unavailable = "Antigravity · gemini-3.8-flash-low · low reasoning unavailable (launch_failed)."
+		unavailable = "Antigravity · gemini-3.8-flash-low · low reasoning unavailable: could not start — ask the operator to inspect the worker setup."
 	}
 	if !strings.Contains(pub.body, unavailable) {
 		t.Fatalf("failed provider is not visible: %s", pub.body)

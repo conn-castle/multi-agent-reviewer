@@ -144,16 +144,19 @@ func TestFinalizeRecordsFailureWithoutGitHub(t *testing.T) {
 }
 
 func TestVerifiedProviderAvailabilityIsVisibleExactlyOnce(t *testing.T) {
-	line := "Antigravity · gemini unavailable (launch_failed)."
-	review := normalize.Review{OverallMarkdown: "Summary.\n\n" + line, Event: normalize.EventComment}
+	line := "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."
+	review := normalize.Review{Event: normalize.EventComment}
 	providers := []manifests.ProviderAttempt{{Provider: reviewer.Antigravity, Model: "gemini", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}}
-	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
-	if strings.Count(review.OverallMarkdown, line) != 1 {
-		t.Fatalf("availability duplicated: %s", review.OverallMarkdown)
+	for _, existing := range []string{line, "Antigravity · gemini unavailable (launch_failed)."} {
+		review.OverallMarkdown = "Summary.\n\n" + existing
+		appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
+		if strings.Count(review.OverallMarkdown, "Antigravity · gemini unavailable") != 1 || !strings.Contains(review.OverallMarkdown, existing) {
+			t.Fatalf("availability duplicated or rewritten: %s", review.OverallMarkdown)
+		}
 	}
 	review.OverallMarkdown = "Summary."
 	appendVerifiedProviderAvailability(&review, prepare.Manifest{}, providers)
-	if !strings.Contains(review.OverallMarkdown, line) {
+	if !strings.Contains(review.OverallMarkdown, "Antigravity · gemini unavailable (launch_failed).") {
 		t.Fatalf("verified failed provider omitted: %s", review.OverallMarkdown)
 	}
 	labeled := manifests.ProviderAttempt{Provider: reviewer.Claude, Model: "opus", ReviewerID: "reviewer-00000000-0000-4000-8000-000000000001", ReviewerLabel: "Opus comparison", Outcome: "failed", Classification: string(reviewer.LaunchFailed)}

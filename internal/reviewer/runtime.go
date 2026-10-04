@@ -3,6 +3,7 @@ package reviewer
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"regexp"
 	"strings"
@@ -146,6 +147,21 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 	// login code. Only process diagnostics can establish an auth failure.
 	stderr := string(result.Stderr)
 	text := strings.ToLower(stderr)
+	if provider == Muse {
+		for _, line := range strings.Split(stderr, "\n") {
+			if notice, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "run ended with Failed: "); ok {
+				if message, limited := museUsageLimitMessage(notice); limited {
+					return UsageLimit, message, true
+				}
+			}
+		}
+		body, err := extractMuseStream(result.Stdout)
+		zero(body)
+		var failure *Error
+		if errors.As(err, &failure) && failure.Classification == UsageLimit {
+			return UsageLimit, failure.Message, true
+		}
+	}
 	if provider == Muse && strings.Contains(text, "your saved login is no longer valid") {
 		return AuthenticationRequired, "Muse browser sign-in has expired; reconnect Muse", true
 	}

@@ -175,3 +175,58 @@ func TestCredentialSourceIsWithheldWithItsIdentity(t *testing.T) {
 		t.Fatal("credential-bearing source reached the model")
 	}
 }
+
+// A maximal escaped diagnostic must not turn a publishable review into a
+// size-limit failure: guidance stays, the longest diagnostics are withheld
+// first, and the note is dropped only when even it would not fit.
+func TestRunGroupingOmitsDiagnosticsThatWouldOverflowReview(t *testing.T) {
+	const source = "General concern.\n"
+	long := ProviderSource{Provider: reviewer.Muse, Model: "muse-spark", Classification: "native_failed",
+		Failure: "worker diagnostic: " + strings.Repeat("[", 2048-len("worker diagnostic: "))}
+	short := ProviderSource{Provider: reviewer.Grok, Model: "grok", Classification: "timed_out", Failure: "grok exec: timed_out: review exceeded its time limit"}
+	available := ProviderSource{Provider: reviewer.Codex, Model: "gpt-5", Attempt: "c1", Classification: "success", Body: []byte(source)}
+	render := func(t *testing.T, comment int, unavailable ...ProviderSource) string {
+		t.Helper()
+		text := "### Finding\n\n" + strings.Repeat("a", comment)
+		n := &coreAgent{entries: func(src string) []coreEntry { return []coreEntry{coreFinding(src, source, text)} }, group: singletonGroups}
+		findings := extractAll(t, n, []ProviderSource{available})
+		result, err := RunGrouping(context.Background(), n, coreWork(t), append([]ProviderSource{available}, unavailable...), findings)
+		if err != nil || result.Final == nil {
+			t.Fatalf("review not publishable: %v", err)
+		}
+		body := result.Final.Review.OverallMarkdown
+		if len(body) > MaxOverallMarkdownBytes || !strings.Contains(body, text) || !strings.Contains(body, long.UnavailableSentence()) || !strings.Contains(body, short.UnavailableSentence()) {
+			t.Fatalf("review lost guidance or findings (%d bytes)", len(body))
+		}
+		return body
+	}
+	// The sentences-only body grows byte for byte with the comment.
+	withoutDiagnostics := func(s ProviderSource) ProviderSource { s.Failure = ""; return s }
+	baseline := func(comment int) int {
+		return len(render(t, comment, withoutDiagnostics(long), withoutDiagnostics(short)))
+	}
+	overhead := baseline(0)
+	shown := func(body string, s ProviderSource) bool {
+		return strings.Contains(body, "Diagnostic: "+LiteralMarkdown(s.Failure))
+	}
+	for _, tc := range []struct {
+		name                    string
+		slack                   int
+		long, short, note, base bool
+	}{
+		{name: "all fit", slack: 10000, long: true, short: true},
+		{name: "longest withheld first", slack: 3000, short: true, note: true},
+		{name: "slack below note length", slack: len(DiagnosticsOmittedNote) / 2, base: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			comment := MaxOverallMarkdownBytes - tc.slack - overhead
+			body := render(t, comment, long, short)
+			if shown(body, long) != tc.long || shown(body, short) != tc.short || strings.Contains(body, DiagnosticsOmittedNote) != tc.note {
+				t.Fatalf("long=%v short=%v note=%v", shown(body, long), shown(body, short), strings.Contains(body, DiagnosticsOmittedNote))
+			}
+			if tc.base && len(body) != baseline(comment) {
+				t.Fatalf("fallback is %d bytes, sentences-only body is %d", len(body), baseline(comment))
+			}
+		})
+	}
+}

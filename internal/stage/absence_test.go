@@ -185,7 +185,7 @@ func TestUnresolvedAttemptPublishesConfiguredSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(published), "Claude · claude-configured · high reasoning · low review unavailable (launch_failed).") {
+	if !strings.Contains(string(published), "Claude · claude-configured · high reasoning · low review unavailable: could not start — ask the operator to inspect the worker setup.") {
 		t.Fatalf("availability line lacks the configured selection: %s", published)
 	}
 	if strings.Contains(string(published), manifests.UnresolvedSelection) {

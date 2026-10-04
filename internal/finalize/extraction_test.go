@@ -2,6 +2,7 @@ package finalize
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -252,7 +253,8 @@ func TestFinalizeRequiresHostRenderedAvailabilityWithoutAppending(t *testing.T) 
 		name, overall string
 		ok            bool
 	}{
-		{"present", lead, true},
+		{"legacy present", lead, true},
+		{"current present", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."), true},
 		{"omitted", "1 of 2 reviewers completed. 1 finding consolidated into 1 comment (0 inline, 1 general).", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -273,12 +275,94 @@ func TestFinalizeRequiresHostRenderedAvailabilityWithoutAppending(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Count(pub.LastCreate.Body, line) != 1 || !strings.Contains(pub.LastCreate.Body, "\n\n"+tc.overall+"\n\n") {
+			if strings.Count(pub.LastCreate.Body, "Antigravity · gemini unavailable") != 1 || !strings.Contains(pub.LastCreate.Body, "\n\n"+tc.overall+"\n\n") {
 				t.Fatalf("availability was rewritten: %s", pub.LastCreate.Body)
 			}
 			got := pub.LastCreate.Comments
 			if len(got) != 1 || got[0].Path != "README" || got[0].Line != 1 || got[0].Side != "RIGHT" || got[0].Body != "Inline finding." {
 				t.Fatalf("representative comment or location changed: %+v", got)
+			}
+		})
+	}
+}
+
+func TestFinalizePublishesHostQuotaGuidanceAndValidatedReset(t *testing.T) {
+	fx := newFixture(t)
+	fx.addFailedProvider(reviewer.Muse, "museattempt00001", reviewer.UsageLimit)
+	failed := &fx.failed[0]
+	failed.Model = "muse-spark"
+	err := reviewer.ClassifyNativeFailure(reviewer.Muse, "exec", reviewer.ProcessResult{ExitCode: 1,
+		Stderr: []byte("run ended with Failed: API error 429 [request_id=private-native-id]: Subscription quota exhausted. Your usage window resets at 2026-10-05T00:00:00Z. (rate_limit_error)")}, nil)
+	failed.Failure = reviewer.FailureSummary(err)
+	fx.setExtracted(extractFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
+	grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{Model: "test", Reasoning: "low", WorkDir: t.TempDir()},
+		[]normalize.ProviderSource{providerSource(fx.run, fx.provider, fx.native), providerSource(fx.run, *failed, nil)}, nil)
+	if err != nil || grouped.Final == nil || len(grouped.Log) != 0 {
+		t.Fatalf("host summary did not render without a model call: %v", err)
+	}
+	fx.replaceNormalized(grouped.Final.Canonical)
+	fx.putAll()
+	result, pub, db, err := runFixture(fx)
+	if err != nil || pub.Creates != 1 || len(db.Runs) != 1 || result.Publication == nil {
+		t.Fatalf("partial review did not publish: result=%+v err=%v", result, err)
+	}
+	for _, want := range []string{
+		"1 of 2 reviewers completed. No findings were reported.",
+		"Muse · muse-spark unavailable: subscription usage limit reached",
+		"wait for the provider allowance to reset",
+		"this review will not retry automatically",
+		normalize.LiteralMarkdown("vendor reports usage window resets at 2026-10-05T00:00:00Z"),
+	} {
+		if !strings.Contains(pub.LastCreate.Body, want) {
+			t.Fatalf("publication lacks %q: %s", want, pub.LastCreate.Body)
+		}
+	}
+	if strings.Contains(pub.LastCreate.Body, "private-native-id") || strings.Contains(pub.LastCreate.Body, normalize.LiteralMarkdown("private-native-id")) || strings.Contains(pub.LastCreate.Body, "Resume") || strings.Count(pub.LastCreate.Body, "Muse · muse-spark unavailable") != 1 || pub.LastCreate.Event != "COMMENT" {
+		t.Fatalf("unsafe, duplicated, or misleading publication: %+v", pub.LastCreate)
+	}
+}
+
+// Reviews already committed by the deployed build escaped diagnostics with the
+// label escaper, and current output can omit diagnostics at the size limit;
+// both carry the verified guidance sentence and must finalize unchanged.
+func TestFinalizeVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		diagnostic func(string) string
+	}{
+		{"deployed label escaping", func(failure string) string { return "\n\nDiagnostic: " + normalize.EscapeMarkdown(failure) }},
+		{"omitted at size limit", func(string) string {
+			return "\n\n" + normalize.DiagnosticsOmittedNote
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.addFailedProvider(reviewer.Muse, "museattempt00001", reviewer.UsageLimit)
+			failed := &fx.failed[0]
+			failed.Model = "muse-spark"
+			failed.Failure = "muse exec: usage_limit: subscription quota was exhausted; vendor reports usage window resets at 2026-10-05T00:00:00Z (exit code 1)"
+			fx.setExtracted(extractFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
+			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{Model: "test", Reasoning: "low", WorkDir: t.TempDir()},
+				[]normalize.ProviderSource{providerSource(fx.run, fx.provider, fx.native), providerSource(fx.run, *failed, nil)}, nil)
+			if err != nil || grouped.Final == nil {
+				t.Fatalf("host summary: %v", err)
+			}
+			review := grouped.Final.Review
+			current := "\n\nDiagnostic: " + normalize.LiteralMarkdown(failed.Failure)
+			if !strings.Contains(review.OverallMarkdown, current) {
+				t.Fatalf("current diagnostic missing: %s", review.OverallMarkdown)
+			}
+			review.OverallMarkdown = strings.Replace(review.OverallMarkdown, current, tc.diagnostic(failed.Failure), 1)
+			raw, _ := json.Marshal(review)
+			canonical, err := normalize.Canonicalize(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fx.replaceNormalized(canonical.Canonical)
+			fx.putAll()
+			_, pub, _, err := runFixture(fx)
+			if err != nil || pub.Creates != 1 || !strings.Contains(pub.LastCreate.Body, tc.diagnostic(failed.Failure)) || strings.Count(pub.LastCreate.Body, "Muse · muse-spark unavailable") != 1 {
+				t.Fatalf("retained rendering did not finalize unchanged: err=%v body=%s", err, pub.LastCreate.Body)
 			}
 		})
 	}
@@ -335,6 +419,52 @@ func TestFinalizeRetainsReleasedV6HistoryBehavior(t *testing.T) {
 	requireRejected(t, fx, "model input identity is invalid")
 }
 
+func TestFinalizePublishesNearLimitReleasedReviewWithLongDiagnostic(t *testing.T) {
+	for _, version := range []string{"v5", "v6"} {
+		t.Run(version, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.addFailedProvider(reviewer.Antigravity, "agyattempt000001", reviewer.LaunchFailed)
+			fx.failed[0].Failure = "worker diagnostic: " + strings.Repeat("[", 2048-len("worker diagnostic: "))
+			fx.putAll()
+			original := strings.Repeat("x", normalize.MaxOverallMarkdownBytes)
+			canonical, err := normalize.Canonicalize([]byte("{\"overall_markdown\":" + quote(original) + ",\"event\":\"COMMENT\",\"inline_comments\":[]}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			modelInput := []byte("{\"providers\":[]}")
+			instruction := []byte("released " + version + " instruction")
+			fx.putBytes(manifests.NormalizationInstructionPath(fx.normID), instruction)
+			fx.putBytes(manifests.NormalizationModelInputPath(fx.normID), modelInput)
+			fx.putBytes(manifests.NormalizationOutputPath(fx.normID), canonical.Canonical)
+			fx.norm.SchemaVersion = "normalization-attempt-manifest." + version
+			fx.norm.Instruction = &manifests.VersionedObject{Path: "instruction", SizeBytes: int64(len(instruction)), SHA256: sumOf(instruction), Version: "normalization-instruction." + version}
+			fx.norm.OutputSchema.Version = "normalized-review.v3"
+			fx.norm.ModelInput = &manifests.RetainedObject{Path: "model-input", SizeBytes: int64(len(modelInput)), SHA256: sumOf(modelInput)}
+			fx.norm.Input.ModelInput = &manifests.LinkedObject{Path: "model-input", SizeBytes: int64(len(modelInput)), SHA256: sumOf(modelInput)}
+			fx.norm.NormalizedOutput = &manifests.RetainedObject{Path: "normalized-output", SizeBytes: int64(len(canonical.Canonical)), SHA256: sumOf(canonical.Canonical)}
+			if version == "v5" {
+				fx.putBytes(manifests.NormalizationDraftPath(fx.normID), canonical.Canonical)
+				fx.norm.DraftOutput = &manifests.RetainedObject{Path: "draft-output", SizeBytes: int64(len(canonical.Canonical)), SHA256: sumOf(canonical.Canonical)}
+				fx.norm.RawModelOutputSHA256 = sumOf(canonical.Canonical)
+			}
+			fx.norm.Warnings = nil
+			for i := range fx.norm.Input.Providers {
+				fx.norm.Input.Providers[i].Extraction = nil
+			}
+			fx.putJSON(manifests.NormalizationAttemptPath(fx.normID), fx.norm)
+
+			result, pub, _, err := runFixture(fx)
+			if err != nil || result.Publication == nil || pub.Creates != 1 {
+				t.Fatalf("valid released review did not publish: result=%+v err=%v", result, err)
+			}
+			if !strings.Contains(pub.LastCreate.Body, original+"\n\nAntigravity · gemini unavailable (launch_failed).") ||
+				strings.Contains(pub.LastCreate.Body, "Diagnostic:") || pub.LastCreate.Event != "COMMENT" {
+				t.Fatal("released review content or compact availability changed")
+			}
+		})
+	}
+}
+
 func quote(value string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(value) + `"`
 }
@@ -360,14 +490,14 @@ func TestEarlyFailedReviewerIsNamedByConfiguredSelection(t *testing.T) {
 	}{
 		{"configured provider row", "", func(s *reviewsettings.Settings) {
 			s.Reviewers[reviewer.Antigravity] = reviewsettings.Reviewer{Enabled: true, Selection: configured}
-		}, "Antigravity · gemini-3.8-pro-high · high reasoning unavailable (launch_failed).", configured.Model, configured.Reasoning},
+		}, "Antigravity · gemini-3.8-pro-high · high reasoning unavailable: could not start — ask the operator to inspect the worker setup.", configured.Model, configured.Reasoning},
 		{"configured labeled instance", "agy-fast", func(s *reviewsettings.Settings) {
 			s.Instances = []reviewsettings.Instance{
 				{ID: reviewer.Codex, Label: reviewer.Codex, Provider: reviewer.Codex, Reviewer: codex},
 				{ID: "agy-fast", Label: "Fast", Provider: reviewer.Antigravity, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: configured}},
 			}
-		}, "Antigravity · gemini-3.8-pro-high · Fast · high reasoning unavailable (launch_failed).", configured.Model, configured.Reasoning},
-		{"no configured selection", "", nil, "Antigravity · " + manifests.UnresolvedSelection + " unavailable (launch_failed).", manifests.UnresolvedSelection, manifests.UnresolvedSelection},
+		}, "Antigravity · gemini-3.8-pro-high · Fast · high reasoning unavailable: could not start — ask the operator to inspect the worker setup.", configured.Model, configured.Reasoning},
+		{"no configured selection", "", nil, "Antigravity · " + manifests.UnresolvedSelection + " unavailable: could not start — ask the operator to inspect the worker setup.", manifests.UnresolvedSelection, manifests.UnresolvedSelection},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)

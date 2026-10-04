@@ -462,7 +462,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			action = true
 		}
 	}
-	add := func(label, class string) { addText(label, class, outcomeText(class)) }
+	add := func(label, class string) { addText(label, class, reviewer.OutcomeText(class)) }
 	if runRaw != nil {
 		add("Preparation", "success")
 	} else if terminal {
@@ -523,7 +523,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		}
 		add(label, class)
 		if detail != "" {
-			fmt.Fprintf(&summary, "  Diagnostic: %s\n", detail)
+			fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.LiteralMarkdown(detail))
 		}
 		if incomplete {
 			fmt.Fprintf(&summary, "- **%s diagnostics:** incomplete capture; inspect the private evidence index for this attempt.\n", label)
@@ -544,7 +544,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 					class = "missing_outcome" // A successful native review always requires extraction.
 				}
 			}
-			text := outcomeText(class)
+			text := reviewer.OutcomeText(class)
 			if m := state.manifest; m != nil && m.RecordedBy == "orchestration" && class == string(reviewer.LaunchFailed) {
 				// The workflow records every non-timeout task end without a
 				// completion record as launch_failed, including a task that
@@ -557,7 +557,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			addText(label+" extraction", class, text)
 			if m := state.manifest; m != nil {
 				if m.Failure != "" {
-					fmt.Fprintf(&summary, "  Diagnostic: %s\n", m.Failure)
+					fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
 				}
 				if m.RecordedBy == "orchestration" {
 					summary.WriteString("  Recorded by the workflow after the extraction task ended without a completion record; inspect the retained launch evidence.\n")
@@ -588,7 +588,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			}
 			add("Normalization", m.Classification)
 			if m.Failure != "" {
-				fmt.Fprintf(&summary, "  Diagnostic: %s\n", m.Failure)
+				fmt.Fprintf(&summary, "  Diagnostic: %s\n", normalize.LiteralMarkdown(m.Failure))
 			}
 			if normSuccess && m.Warnings != nil {
 				warnings, class, err := r.fidelityWarnings(ctx, req.Bucket, m)
@@ -916,43 +916,6 @@ func missingOutcome(state string, finished bool) string {
 		return "pending"
 	}
 	return "running"
-}
-
-func outcomeText(class string) string {
-	switch class {
-	case "success":
-		return "finished successfully"
-	case "pending":
-		return "waiting to start"
-	case "running":
-		return "running"
-	case "not_started":
-		return "did not run"
-	case "authentication_required":
-		return "login required — ask the operator to reconnect this provider account"
-	case "usage_limit":
-		return "subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically"
-	case "timed_out":
-		return "timed out — ask the operator to inspect the execution"
-	case "cancelled":
-		return "cancelled"
-	case "missing_outcome":
-		return "failed to record a completion outcome — ask the operator to inspect the worker and artifact uploads"
-	case "invalid_manifest":
-		return "invalid completion record — ask the operator to inspect the retained manifest"
-	case "launch_failed":
-		return "could not start — ask the operator to inspect the worker setup"
-	case "artifact_transfer_failed":
-		return "artifact transfer failed — ask the operator to inspect S3 access and uploads"
-	case "credential_detected":
-		return "output rejected by credential protection — ask the operator to investigate"
-	case "invalid_output":
-		return "provider returned unusable output — ask the operator to inspect the retained diagnostics"
-	case "native_failed":
-		return "provider process failed — ask the operator to inspect its logs"
-	default:
-		return "failed — ask the operator to inspect the execution logs"
-	}
 }
 
 // extractSuffix keys an instance's extraction task state apart from its review.

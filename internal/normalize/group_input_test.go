@@ -27,6 +27,7 @@ func TestGroupingCompletePR38ContextAndHostPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := ProviderSource{Provider: reviewer.Claude, ReviewerID: "claude-instance", Label: "chosen label", Model: "opus", Reasoning: "high", Attempt: "immutable-attempt", Body: body}
+	unavailable := ProviderSource{Provider: reviewer.Muse, Model: "muse-spark", Classification: "usage_limit", Failure: "muse exec: usage_limit: subscription quota was exhausted; vendor reports usage window resets at 2026-10-05T00:00:00Z"}
 	findings, err := ValidateExtraction(source, artifact)
 	if err != nil || len(findings) != 2 {
 		t.Fatalf("retained extraction: %v", err)
@@ -69,7 +70,7 @@ func TestGroupingCompletePR38ContextAndHostPlacement(t *testing.T) {
 		return string(out), session
 	}}
 	cfg, _ := correctionFixture(t, runner)
-	result, err := RunGrouping(context.Background(), NewCodex(cfg), work, []ProviderSource{source}, findings)
+	result, err := RunGrouping(context.Background(), NewCodex(cfg), work, []ProviderSource{source, unavailable}, findings)
 	if err != nil || calls != 1 || result.Final == nil {
 		t.Fatalf("group: %v", err)
 	}
@@ -88,6 +89,9 @@ func TestGroupingCompletePR38ContextAndHostPlacement(t *testing.T) {
 	}
 	if strings.Contains(result.Final.Review.OverallMarkdown, "neither is confirmed") {
 		t.Fatal("native introduction published")
+	}
+	if !strings.Contains(result.Final.Review.OverallMarkdown, LiteralMarkdown(unavailable.Failure)) {
+		t.Fatal("host quota diagnostic was not presented")
 	}
 }
 

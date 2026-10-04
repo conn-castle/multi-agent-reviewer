@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -430,9 +431,37 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 			general = append(general, body+"\n\nMAR placement: "+f.Placement)
 		}
 	}
-	review.OverallMarkdown = reviewSummary(sources, len(findings), len(review.InlineComments), len(general))
-	for _, body := range general {
-		review.OverallMarkdown += "\n\n" + body
+	overall := func(hidden map[int]bool, note bool) string {
+		text := reviewSummary(sources, len(findings), len(review.InlineComments), len(general), hidden, note)
+		for _, body := range general {
+			text += "\n\n" + body
+		}
+		return text
+	}
+	// Diagnostics are supplementary and also shown in the Check; they must
+	// never make otherwise publishable findings unpostable. Withhold the
+	// longest first, keeping the first body that fits; the note is dropped
+	// only when even the guidance sentences alone need its space.
+	var diagnosed []int
+	for i, s := range sources {
+		if len(s.Body) == 0 && LiteralMarkdown(s.Failure) != "" {
+			diagnosed = append(diagnosed, i)
+		}
+	}
+	slices.SortStableFunc(diagnosed, func(a, b int) int {
+		return len(LiteralMarkdown(sources[b].Failure)) - len(LiteralMarkdown(sources[a].Failure))
+	})
+	hidden := map[int]bool{}
+	review.OverallMarkdown = overall(hidden, false)
+	for _, i := range diagnosed {
+		if len(review.OverallMarkdown) <= MaxOverallMarkdownBytes {
+			break
+		}
+		hidden[i] = true
+		review.OverallMarkdown = overall(hidden, true)
+	}
+	if len(review.OverallMarkdown) > MaxOverallMarkdownBytes && len(hidden) > 0 {
+		review.OverallMarkdown = overall(hidden, false)
 	}
 	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return Review{}, err
@@ -443,17 +472,28 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	return review, nil
 }
 
+// DiagnosticsOmittedNote tells readers where withheld diagnostics remain.
+const DiagnosticsOmittedNote = "Some diagnostics were omitted to fit the review size limit; see the Multi-Agent Review Check."
+
 // reviewSummary is the factual host-generated lead: reviewer availability and
-// counts only. Unavailable lines keep the finalizer's availability format.
-func reviewSummary(sources []ProviderSource, findings, inline, general int) string {
+// counts, with action guidance and host diagnostics for unavailable reviewers,
+// except for hidden source indexes.
+func reviewSummary(sources []ProviderSource, findings, inline, general int, hidden map[int]bool, note bool) string {
 	completed := 0
 	var unavailable strings.Builder
-	for _, s := range sources {
+	for i, s := range sources {
 		if len(s.Body) > 0 {
 			completed++
 			continue
 		}
-		fmt.Fprintf(&unavailable, "\n\n%s unavailable (%s).", s.DisplayName(), s.Classification)
+		if hidden[i] {
+			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSentence())
+		} else {
+			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSummary())
+		}
+	}
+	if note {
+		unavailable.WriteString("\n\n" + DiagnosticsOmittedNote)
 	}
 	summary := fmt.Sprintf("%d of %d %s completed.", completed, len(sources), plural(len(sources), "reviewer"))
 	switch {
