@@ -216,6 +216,7 @@ func TestRunGroupingOmitsDiagnosticsThatWouldOverflowReview(t *testing.T) {
 	}{
 		{name: "all fit", slack: 10000, long: true, short: true},
 		{name: "longest withheld first", slack: 3000, short: true, note: true},
+		{name: "short diagnostic fits without omission note", slack: 74, short: true},
 		{name: "slack below note length", slack: len(DiagnosticsOmittedNote) / 2, base: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

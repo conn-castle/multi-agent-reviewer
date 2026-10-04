@@ -440,8 +440,8 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	}
 	// Diagnostics are supplementary and also shown in the Check; they must
 	// never make otherwise publishable findings unpostable. Withhold the
-	// longest first, keeping the first body that fits; the note is dropped
-	// only when even the guidance sentences alone need its space.
+	// longest first, keeping the first body that fits. If no body fits with
+	// the note, try again without it so shorter diagnostics can still stay.
 	var diagnosed []int
 	for i, s := range sources {
 		if len(s.Body) == 0 && LiteralMarkdown(s.Failure) != "" {
@@ -451,17 +451,19 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	slices.SortStableFunc(diagnosed, func(a, b int) int {
 		return len(LiteralMarkdown(sources[b].Failure)) - len(LiteralMarkdown(sources[a].Failure))
 	})
-	hidden := map[int]bool{}
-	review.OverallMarkdown = overall(hidden, false)
-	for _, i := range diagnosed {
+	review.OverallMarkdown = overall(nil, false)
+	for _, note := range []bool{true, false} {
 		if len(review.OverallMarkdown) <= MaxOverallMarkdownBytes {
 			break
 		}
-		hidden[i] = true
-		review.OverallMarkdown = overall(hidden, true)
-	}
-	if len(review.OverallMarkdown) > MaxOverallMarkdownBytes && len(hidden) > 0 {
-		review.OverallMarkdown = overall(hidden, false)
+		hidden := map[int]bool{}
+		for _, i := range diagnosed {
+			hidden[i] = true
+			review.OverallMarkdown = overall(hidden, note)
+			if len(review.OverallMarkdown) <= MaxOverallMarkdownBytes {
+				break
+			}
+		}
 	}
 	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return Review{}, err
