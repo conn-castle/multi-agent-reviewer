@@ -43,6 +43,10 @@ func PackCheckout(checkout, dest string) error {
 		err = packOnce(absCheckout, dest)
 	}
 	if err != nil {
+		var authored *failure.Error
+		if errors.As(err, &authored) {
+			return err
+		}
 		return failure.Wrap("checkout archive could not be created", err)
 	}
 	return nil

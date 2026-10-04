@@ -314,8 +314,11 @@ func TestArchiveDoesNotFollowLinksAndRejectsUnsafeExtract(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(bad, "abs")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PackCheckout(bad, filepath.Join(t.TempDir(), "bad.tar.gz")); err == nil {
-		t.Fatal("absolute symlink was packed")
+	if err := PackCheckout(bad, filepath.Join(t.TempDir(), "bad.tar.gz")); err == nil ||
+		failure.Message(err) != "checkout archive contained an unsafe link" ||
+		reviewer.FailureMessage(err) != "checkout archive contained an unsafe link" ||
+		err.Error() != "checkout archive contained an unsafe link" {
+		t.Fatalf("unsafe link rejection lost its actionable diagnostic: %v", err)
 	}
 
 	unsafe := filepath.Join(t.TempDir(), "unsafe.tar.gz")

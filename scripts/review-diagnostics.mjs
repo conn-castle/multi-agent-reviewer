@@ -14,7 +14,7 @@ const safeErrorCode = error => { const value=error?.code ?? error?.name; return 
 // without control characters, otherwise withheld.
 const authoredText = value => typeof value === 'string' && value.length >= 1 && value.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
 const reconciliationFailureSchemas = ['provider-reconciliation-failure.v1', 'provider-reconciliation-failure.v2'];
-const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|finding-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
+const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|muse-trace-\d+|finding-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
 
 // Separates an absent file, unparseable JSON and an unexpected inspection
 // fault (for example a script bug) without printing the error text.

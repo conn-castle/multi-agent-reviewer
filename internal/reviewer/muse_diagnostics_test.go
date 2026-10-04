@@ -2,8 +2,10 @@ package reviewer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +34,52 @@ func traceEvidence(t *testing.T, dir string) (EvidenceIndex, string) {
 		}
 	}
 	return index, text.String()
+}
+
+// Exercise the real producer and offline consumer together: an independently
+// constructed index fixture would not catch drift in the emitted stream names.
+func TestMuseEvidenceInspectorCompatibility(t *testing.T) {
+	home, run := t.TempDir(), t.TempDir()
+	trace := museTracePath(home)
+	if err := os.MkdirAll(filepath.Dir(trace), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const privateTrace = "private workflow lifecycle fixture\n"
+	if err := os.WriteFile(trace, []byte(privateTrace), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(run, "providers", "muse", "review", "abcdefghijklmnop", "evidence", "native")
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{
+		Path: "/bin/true", DiagnosticSources: []DiagnosticSource{museDiagnostic(home)},
+		Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Muse},
+	})
+	result.Zero()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, retained := traceEvidence(t, dir)
+	if !index.Complete || retained != privateTrace {
+		t.Fatal("native producer did not retain the trace")
+	}
+	if err := os.WriteFile(filepath.Join(run, "run-manifest.json"), []byte(`{"run_id":"abcdefghijklmnop","head_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command("node", filepath.Join("..", "..", "scripts", "review-diagnostics.mjs"), run).CombinedOutput()
+	if err != nil {
+		t.Fatalf("offline inspector rejected native evidence: %v\n%s", err, output)
+	}
+	var report struct {
+		Gaps     []json.RawMessage `json:"gaps"`
+		Captures []struct {
+			Integrity string `json:"integrity"`
+		} `json:"captures"`
+	}
+	if err := json.Unmarshal(output, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Gaps) != 0 || len(report.Captures) != 1 || report.Captures[0].Integrity != "verified" || strings.Contains(string(output), strings.TrimSpace(privateTrace)) {
+		t.Fatalf("evidence was not privately verified: %s", output)
+	}
 }
 
 // A silent native process must leave its already-emitted workflow lifecycle

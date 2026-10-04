@@ -69,6 +69,30 @@ test('dispatch-only partial captures still report a missing terminal index',()=>
   assert.ok(inspectRun(root).gaps.some(g=>g.reason.startsWith('terminal evidence index missing')));
 });
 
+test('Muse trace chunks retain index and hash validation without exposing private content',()=>{
+  const {root,dir}=fixture();
+  const name='000001-muse-trace-1', body=Buffer.from('private Muse workflow trace');
+  const chunkPath=join(dir,name);
+  writeFileSync(chunkPath,body);
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason.startsWith('terminal evidence index missing')));
+  const index={version:'execution-evidence.v1',complete:true,chunks:[{
+    stream:'muse-trace-1',key:'native/'+name,bytes:body.length,sha256:createHash('sha256').update(body).digest('hex'),
+  }]};
+  writeFileSync(join(dir,'index.json'),JSON.stringify(index));
+  let report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.equal(report.captures[0].integrity,'verified');
+  assert.ok(!JSON.stringify(report).includes(body.toString()));
+  writeFileSync(chunkPath,'corrupted');
+  report=inspectRun(root);
+  assert.ok(report.gaps.some(g=>g.reason==='Evidence size/hash mismatch'));
+  assert.equal(report.captures[0].integrity,'not_verified');
+  for(const invalid of ['000001-muse-trace','000001-muse-trace-1-extra','000001-arbitrary-trace-1']) {
+    writeFileSync(join(dir,'index.json'),JSON.stringify({...index,chunks:[{...index.chunks[0],key:'native/'+invalid}]}));
+    assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Invalid evidence chunk identity'));
+  }
+});
+
 test('retained reconciliation failures surface correlation and missing completion without private text',()=>{
   const {root,dir}=fixture();
   const rel='providers/grok/review/abcdefghijklmnop/evidence/reconciliation-failures/0-request-123.json';
