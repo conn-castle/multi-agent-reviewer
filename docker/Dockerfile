@@ -80,21 +80,21 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.288
+ENV MAR_NATIVE_VERSION=claude-2.1.289
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:0298068b686e7fdbaf9402a7a587bb7f49c0b0e084de09f69145a0719207640c \
+ADD --checksum=sha256:a186b99e4a9c88366cd49df2f7dad56c61fc306ef0140b19ee64b7c42a8d1348 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.288/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.289/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.2.15-5434575321694208
+ENV MAR_NATIVE_VERSION=antigravity-1.2.16-5594158052802560
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:bbd4a4b29f0e9fe1fc2e1345b5d44fa08540e43014da46bc2c4bf70cf05745d8 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.15-5434575321694208/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:d4247430e04cebdbe1ca93d9ccb483cd2f3daeb4cdb0ace5a71cd130e0bdab84 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.2.16-5594158052802560/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
