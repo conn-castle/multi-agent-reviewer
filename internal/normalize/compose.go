@@ -72,10 +72,16 @@ func (s ProviderSource) DisplayName() string {
 	return name
 }
 
-// UnavailableSummary shares the Check's action guidance and retains a verified
-// host diagnostic as literal text, never native review content or markup.
+// UnavailableSentence shares the Check's action guidance for an unavailable
+// reviewer. It is the availability statement finalization verifies.
+func (s ProviderSource) UnavailableSentence() string {
+	return fmt.Sprintf("%s unavailable: %s.", s.DisplayName(), reviewer.OutcomeText(s.Classification))
+}
+
+// UnavailableSummary adds a verified host diagnostic as literal text, never
+// native review content or markup.
 func (s ProviderSource) UnavailableSummary() string {
-	text := fmt.Sprintf("%s unavailable: %s.", s.DisplayName(), reviewer.OutcomeText(s.Classification))
+	text := s.UnavailableSentence()
 	if s.Failure != "" {
 		text += "\n\nDiagnostic: " + LiteralMarkdown(s.Failure)
 	}

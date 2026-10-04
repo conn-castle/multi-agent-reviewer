@@ -435,8 +435,10 @@ starts with a factual lead from verified reviewer outcomes, for example
 followed by `<reviewer> unavailable: <shared outcome guidance>.` and, when
 present, a single-line literal `Diagnostic:` paragraph (line breaks collapsed,
 all ASCII punctuation escaped) from the verified completion record for each
-unavailable reviewer; Check diagnostics use the same rendering. This guidance is shared with the PR Check;
-diagnostics stay in host presentation and are excluded from agent inputs.
+unavailable reviewer; Check diagnostics use the same rendering. When the
+diagnostics would push the body past its size limit, they are omitted with a
+pointer to the Check, and finalization verifies only the guidance sentence.
+Diagnostics stay in host presentation and are excluded from agent inputs.
 Finalization also accepts the exact old
 `<reviewer> unavailable (<classification>).` sentence in previously committed
 v7 output without rewriting that immutable review. Released v5/v6 reviews keep

@@ -430,9 +430,18 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 			general = append(general, body+"\n\nMAR placement: "+f.Placement)
 		}
 	}
-	review.OverallMarkdown = reviewSummary(sources, len(findings), len(review.InlineComments), len(general))
-	for _, body := range general {
-		review.OverallMarkdown += "\n\n" + body
+	overall := func(diagnostics bool) string {
+		text := reviewSummary(sources, len(findings), len(review.InlineComments), len(general), diagnostics)
+		for _, body := range general {
+			text += "\n\n" + body
+		}
+		return text
+	}
+	review.OverallMarkdown = overall(true)
+	if len(review.OverallMarkdown) > MaxOverallMarkdownBytes {
+		// Diagnostics are supplementary and also shown in the Check; they must
+		// never make otherwise publishable findings unpostable.
+		review.OverallMarkdown = overall(false)
 	}
 	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return Review{}, err
@@ -444,16 +453,26 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 }
 
 // reviewSummary is the factual host-generated lead: reviewer availability and
-// counts, with host diagnostics and action guidance for unavailable reviewers.
-func reviewSummary(sources []ProviderSource, findings, inline, general int) string {
+// counts, with action guidance and, when they fit, host diagnostics for
+// unavailable reviewers.
+func reviewSummary(sources []ProviderSource, findings, inline, general int, diagnostics bool) string {
 	completed := 0
+	omitted := false
 	var unavailable strings.Builder
 	for _, s := range sources {
 		if len(s.Body) > 0 {
 			completed++
 			continue
 		}
-		fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSummary())
+		if diagnostics {
+			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSummary())
+		} else {
+			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSentence())
+			omitted = omitted || s.Failure != ""
+		}
+	}
+	if omitted {
+		unavailable.WriteString("\n\nDiagnostics omitted to fit the review size limit; see the Multi-Agent Review Check.")
 	}
 	summary := fmt.Sprintf("%d of %d %s completed.", completed, len(sources), plural(len(sources), "reviewer"))
 	switch {

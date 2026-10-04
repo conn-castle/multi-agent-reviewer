@@ -185,8 +185,10 @@ func requireCurrentReview(review normalize.Review, run prepare.Manifest, provide
 	return nil
 }
 
+// The diagnostic is optional presentation; the guidance sentence is the
+// verified availability statement.
 func availabilityLine(run prepare.Manifest, provider manifests.ProviderAttempt) string {
-	return providerSource(run, provider, nil).UnavailableSummary()
+	return providerSource(run, provider, nil).UnavailableSentence()
 }
 
 // Previously committed v7 reviews used this host format. Keep them verifiable

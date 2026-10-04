@@ -175,3 +175,38 @@ func TestCredentialSourceIsWithheldWithItsIdentity(t *testing.T) {
 		t.Fatal("credential-bearing source reached the model")
 	}
 }
+
+// A maximal escaped diagnostic must not turn a publishable review into a
+// size-limit failure: the guidance stays and only the diagnostic is withheld.
+func TestRunGroupingOmitsDiagnosticsThatWouldOverflowReview(t *testing.T) {
+	const source = "General concern.\n"
+	diagnostic := "worker diagnostic: " + strings.Repeat("[", 2048-len("worker diagnostic: "))
+	unavailable := ProviderSource{Provider: reviewer.Muse, Model: "muse-spark", Classification: "native_failed", Failure: diagnostic}
+	for _, tc := range []struct {
+		name    string
+		comment int
+		omitted bool
+	}{
+		{"fits", 1024, false},
+		{"near limit", MaxOverallMarkdownBytes - 3000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			comment := "### Finding\n\n" + strings.Repeat("a", tc.comment)
+			n := &coreAgent{entries: func(src string) []coreEntry { return []coreEntry{coreFinding(src, source, comment)} }, group: singletonGroups}
+			available := ProviderSource{Provider: reviewer.Codex, Model: "gpt-5", Attempt: "c1", Classification: "success", Body: []byte(source)}
+			findings := extractAll(t, n, []ProviderSource{available})
+			result, err := RunGrouping(context.Background(), n, coreWork(t), []ProviderSource{available, unavailable}, findings)
+			if err != nil || result.Final == nil {
+				t.Fatalf("review not publishable: %v", err)
+			}
+			body := result.Final.Review.OverallMarkdown
+			if len(body) > MaxOverallMarkdownBytes || !strings.Contains(body, unavailable.UnavailableSentence()) || !strings.Contains(body, comment) {
+				t.Fatalf("review lost guidance or findings (%d bytes)", len(body))
+			}
+			const note = "Diagnostics omitted to fit the review size limit; see the Multi-Agent Review Check."
+			if shown := strings.Contains(body, "Diagnostic: "+LiteralMarkdown(diagnostic)); shown == tc.omitted || strings.Contains(body, note) != tc.omitted {
+				t.Fatalf("diagnostic shown=%v, want omitted=%v", shown, tc.omitted)
+			}
+		})
+	}
+}
