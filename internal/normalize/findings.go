@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -430,18 +431,37 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 			general = append(general, body+"\n\nMAR placement: "+f.Placement)
 		}
 	}
-	overall := func(diagnostics bool) string {
-		text := reviewSummary(sources, len(findings), len(review.InlineComments), len(general), diagnostics)
+	overall := func(hidden map[int]bool, note bool) string {
+		text := reviewSummary(sources, len(findings), len(review.InlineComments), len(general), hidden, note)
 		for _, body := range general {
 			text += "\n\n" + body
 		}
 		return text
 	}
-	review.OverallMarkdown = overall(true)
-	if len(review.OverallMarkdown) > MaxOverallMarkdownBytes {
-		// Diagnostics are supplementary and also shown in the Check; they must
-		// never make otherwise publishable findings unpostable.
-		review.OverallMarkdown = overall(false)
+	// Diagnostics are supplementary and also shown in the Check; they must
+	// never make otherwise publishable findings unpostable. Withhold the
+	// longest first, keeping the first body that fits; the note is dropped
+	// only when even the guidance sentences alone need its space.
+	var diagnosed []int
+	for i, s := range sources {
+		if len(s.Body) == 0 && LiteralMarkdown(s.Failure) != "" {
+			diagnosed = append(diagnosed, i)
+		}
+	}
+	slices.SortStableFunc(diagnosed, func(a, b int) int {
+		return len(LiteralMarkdown(sources[b].Failure)) - len(LiteralMarkdown(sources[a].Failure))
+	})
+	hidden := map[int]bool{}
+	review.OverallMarkdown = overall(hidden, false)
+	for _, i := range diagnosed {
+		if len(review.OverallMarkdown) <= MaxOverallMarkdownBytes {
+			break
+		}
+		hidden[i] = true
+		review.OverallMarkdown = overall(hidden, true)
+	}
+	if len(review.OverallMarkdown) > MaxOverallMarkdownBytes && len(hidden) > 0 {
+		review.OverallMarkdown = overall(hidden, false)
 	}
 	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return Review{}, err
@@ -452,27 +472,28 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	return review, nil
 }
 
+// DiagnosticsOmittedNote tells readers where withheld diagnostics remain.
+const DiagnosticsOmittedNote = "Some diagnostics were omitted to fit the review size limit; see the Multi-Agent Review Check."
+
 // reviewSummary is the factual host-generated lead: reviewer availability and
-// counts, with action guidance and, when they fit, host diagnostics for
-// unavailable reviewers.
-func reviewSummary(sources []ProviderSource, findings, inline, general int, diagnostics bool) string {
+// counts, with action guidance and host diagnostics for unavailable reviewers,
+// except for hidden source indexes.
+func reviewSummary(sources []ProviderSource, findings, inline, general int, hidden map[int]bool, note bool) string {
 	completed := 0
-	omitted := false
 	var unavailable strings.Builder
-	for _, s := range sources {
+	for i, s := range sources {
 		if len(s.Body) > 0 {
 			completed++
 			continue
 		}
-		if diagnostics {
-			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSummary())
-		} else {
+		if hidden[i] {
 			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSentence())
-			omitted = omitted || LiteralMarkdown(s.Failure) != ""
+		} else {
+			fmt.Fprintf(&unavailable, "\n\n%s", s.UnavailableSummary())
 		}
 	}
-	if omitted {
-		unavailable.WriteString("\n\nDiagnostics omitted to fit the review size limit; see the Multi-Agent Review Check.")
+	if note {
+		unavailable.WriteString("\n\n" + DiagnosticsOmittedNote)
 	}
 	summary := fmt.Sprintf("%d of %d %s completed.", completed, len(sources), plural(len(sources), "reviewer"))
 	switch {

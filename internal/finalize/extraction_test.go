@@ -332,7 +332,7 @@ func TestFinalizeVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
 	}{
 		{"deployed label escaping", func(failure string) string { return "\n\nDiagnostic: " + normalize.EscapeMarkdown(failure) }},
 		{"omitted at size limit", func(string) string {
-			return "\n\nDiagnostics omitted to fit the review size limit; see the Multi-Agent Review Check."
+			return "\n\n" + normalize.DiagnosticsOmittedNote
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

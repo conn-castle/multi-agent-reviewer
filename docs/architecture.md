@@ -436,8 +436,10 @@ followed by `<reviewer> unavailable: <shared outcome guidance>.` and, when
 present, a single-line literal `Diagnostic:` paragraph (line breaks collapsed,
 all ASCII punctuation escaped) from the verified completion record for each
 unavailable reviewer; Check diagnostics use the same rendering. When the
-diagnostics would push the body past its size limit, they are omitted with a
-pointer to the Check, and finalization verifies only the guidance sentence.
+diagnostics would push the body past its size limit, the longest are withheld
+first with a note pointing to the Check; the note is dropped only when the
+guidance sentences alone need its space. Finalization always verifies only the
+guidance sentence, whether or not a diagnostic follows it.
 Diagnostics stay in host presentation and are excluded from agent inputs.
 Finalization also accepts the exact old
 `<reviewer> unavailable (<classification>).` sentence in previously committed
