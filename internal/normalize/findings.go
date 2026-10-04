@@ -440,8 +440,10 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	}
 	// Diagnostics are supplementary and also shown in the Check; they must
 	// never make otherwise publishable findings unpostable. Withhold the
-	// longest first, keeping the first body that fits. If no body fits with
-	// the note, try again without it so shorter diagnostics can still stay.
+	// longest first, keeping the first body that fits while at least one
+	// diagnostic remains, first with the note and then without it. If no
+	// diagnostic fits either way, withhold all of them, keeping the note when
+	// it fits.
 	var diagnosed []int
 	for i, s := range sources {
 		if len(s.Body) == 0 && LiteralMarkdown(s.Failure) != "" {
@@ -451,19 +453,22 @@ func renderGroups(findings []SourceFinding, groups []FindingGroup, sources []Pro
 	slices.SortStableFunc(diagnosed, func(a, b int) int {
 		return len(LiteralMarkdown(sources[b].Failure)) - len(LiteralMarkdown(sources[a].Failure))
 	})
-	review.OverallMarkdown = overall(nil, false)
-	for _, note := range []bool{true, false} {
-		if len(review.OverallMarkdown) <= MaxOverallMarkdownBytes {
-			break
-		}
+	render := func(withheld int, note bool) bool {
 		hidden := map[int]bool{}
-		for _, i := range diagnosed {
+		for _, i := range diagnosed[:withheld] {
 			hidden[i] = true
-			review.OverallMarkdown = overall(hidden, note)
-			if len(review.OverallMarkdown) <= MaxOverallMarkdownBytes {
-				break
-			}
 		}
+		review.OverallMarkdown = overall(hidden, note)
+		return len(review.OverallMarkdown) <= MaxOverallMarkdownBytes
+	}
+	fits := render(0, false)
+	for _, note := range []bool{true, false} {
+		for withheld := 1; !fits && withheld < len(diagnosed); withheld++ {
+			fits = render(withheld, note)
+		}
+	}
+	if !fits && len(diagnosed) > 0 && !render(len(diagnosed), true) {
+		render(len(diagnosed), false)
 	}
 	if err := validateReview(review, MaxInlineComments, MaxOverallMarkdownBytes); err != nil {
 		return Review{}, err

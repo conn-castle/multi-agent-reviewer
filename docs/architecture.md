@@ -437,10 +437,11 @@ present, a single-line literal `Diagnostic:` paragraph (line breaks collapsed,
 all ASCII punctuation escaped) from the verified completion record for each
 unavailable reviewer; Check diagnostics use the same rendering. When the
 diagnostics would push the body past its size limit, the longest are withheld
-first with a note pointing to the Check. If no body fits with the note, rendering
-repeats without it, retaining any shorter diagnostics that still fit.
-Finalization always verifies only the
-guidance sentence, whether or not a diagnostic follows it.
+first with a note pointing to the Check. If no diagnostic fits with the note,
+rendering repeats without it, retaining any shorter diagnostics that still fit;
+only when no diagnostic fits either way are all withheld, keeping the note if it
+fits. Finalization always verifies only the guidance sentence, whether or not a
+diagnostic follows it.
 Diagnostics stay in host presentation and are excluded from agent inputs.
 Finalization also accepts the exact old
 `<reviewer> unavailable (<classification>).` sentence in previously committed

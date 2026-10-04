@@ -178,7 +178,8 @@ func TestCredentialSourceIsWithheldWithItsIdentity(t *testing.T) {
 
 // A maximal escaped diagnostic must not turn a publishable review into a
 // size-limit failure: guidance stays, the longest diagnostics are withheld
-// first, and the note is dropped only when even it would not fit.
+// first, a diagnostic that fits is kept over the note, and the note is shown
+// only when it fits.
 func TestRunGroupingOmitsDiagnosticsThatWouldOverflowReview(t *testing.T) {
 	const source = "General concern.\n"
 	long := ProviderSource{Provider: reviewer.Muse, Model: "muse-spark", Classification: "native_failed",
@@ -212,16 +213,23 @@ func TestRunGroupingOmitsDiagnosticsThatWouldOverflowReview(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		slack                   int
+		shortWithoutDiagnostic  bool
 		long, short, note, base bool
 	}{
 		{name: "all fit", slack: 10000, long: true, short: true},
 		{name: "longest withheld first", slack: 3000, short: true, note: true},
 		{name: "short diagnostic fits without omission note", slack: 74, short: true},
+		{name: "short diagnostic preferred over omission note", slack: len(DiagnosticsOmittedNote) + 5, short: true},
+		{name: "omission note kept when no diagnostic fits", slack: len(DiagnosticsOmittedNote) + 5, shortWithoutDiagnostic: true, note: true},
 		{name: "slack below note length", slack: len(DiagnosticsOmittedNote) / 2, base: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			comment := MaxOverallMarkdownBytes - tc.slack - overhead
-			body := render(t, comment, long, short)
+			second := short
+			if tc.shortWithoutDiagnostic {
+				second = withoutDiagnostics(short)
+			}
+			body := render(t, comment, long, second)
 			if shown(body, long) != tc.long || shown(body, short) != tc.short || strings.Contains(body, DiagnosticsOmittedNote) != tc.note {
 				t.Fatalf("long=%v short=%v note=%v", shown(body, long), shown(body, short), strings.Contains(body, DiagnosticsOmittedNote))
 			}
