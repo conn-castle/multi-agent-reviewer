@@ -157,7 +157,8 @@ new review after the window.
 
 After validating a nonempty safe application change set, the installer inventories
 only the identified application's workflows, dedicated ECS cluster, and Check
-reporter. It stops running reviews, fixtures, and connection workflows with
+reporter, including the optional development resume-canary workflow when present.
+It stops running reviews, fixtures, and connection workflows with
 `Error=ReleaseInterrupted`, then stops remaining cluster tasks, including pending
 and already-stopping tasks, with the same stop reason. It waits for positive
 terminal workflow and `STOPPED` task observations and repeats discovery until two
@@ -179,6 +180,8 @@ observed through ECS; they do not gain a GitHub Check.
 After CloudFormation confirms the requested application release, the installer
 synchronously invokes its newly deployed reporter for interrupted reviews, so the
 first rollout repairs Checks even if the previous reporter handled the abort.
+Development resume-canary reviews are included in this reporting and exact-release
+retry behavior.
 A reporting failure fails the installer command even though the release is already
 installed. Rerun that exact release to retry reporting without stopping new work.
 The canonical execution error/cause records identify the interruption and target

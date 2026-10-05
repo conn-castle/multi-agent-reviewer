@@ -1114,7 +1114,8 @@ native interface; using CDK's Go bindings would still require the Node.js/JSII
 toolchain without improving the separate Go application runtime.
 
 Application releases use a coordinated maintenance window: the installer stops
-running executions of all six owned workflows, then stops and observes all active
+running executions of all owned workflows, including the optional development
+resume-canary workflow when present, then stops and observes all active
 tasks in the dedicated cluster before executing a validated application change
 set. `ReleaseInterrupted` aborts produce failed Checks titled "Release interrupted
 review"; generic aborts remain cancelled. After confirmed deployment, the installer

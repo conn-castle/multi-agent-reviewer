@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -56,8 +57,8 @@ type releaseCloud struct {
 	stoppedReviews map[string]bool
 }
 type releaseInventory struct {
-	machines                  []string
-	review, cluster, reporter string
+	machines, reviews []string
+	cluster, reporter string
 }
 
 var releasePollInterval = 5 * time.Second
@@ -85,7 +86,7 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 	}
 	// Logical IDs come from the established CDK construct paths. Never select
 	// resources by account-wide name/prefix searches or by template input alone.
-	expected := map[string]bool{"ReviewMachine": false, "FixtureMachine": false, "CodexConnection": false, "ClaudeConnection": false, "AntigravityConnection": false, "GrokConnection": false, "MuseConnection": false}
+	expected := map[string]bool{"ReviewMachine": false, "FixtureMachine": false, "ResumeCanaryMachine": false, "CodexConnection": false, "ClaudeConnection": false, "AntigravityConnection": false, "GrokConnection": false, "MuseConnection": false}
 	seenPhysical := map[string]bool{}
 	seenTokens := map[string]bool{}
 	var token *string
@@ -150,8 +151,8 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 			default:
 				expected[selected] = true
 				result.machines = append(result.machines, physical)
-				if selected == "ReviewMachine" {
-					result.review = physical
+				if selected == "ReviewMachine" || selected == "ResumeCanaryMachine" {
+					result.reviews = append(result.reviews, physical)
 				}
 			}
 		}
@@ -165,7 +166,7 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 		token = page.NextToken
 	}
 	for name, found := range expected {
-		if !found && name != "MuseConnection" {
+		if !found && name != "MuseConnection" && name != "ResumeCanaryMachine" {
 			return result, inventoryFailure()
 		}
 	}
@@ -173,6 +174,7 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 		return result, inventoryFailure()
 	}
 	sort.Strings(result.machines)
+	sort.Strings(result.reviews)
 	return result, nil
 }
 
@@ -371,7 +373,7 @@ func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack,
 				return err
 			}
 			for _, id := range ids {
-				if machine == inventory.review {
+				if slices.Contains(inventory.reviews, machine) {
 					c.stoppedReviews[id] = true
 				}
 				stopped, err := c.stopExecution(ctx, id, machine, targetRelease)
@@ -427,7 +429,16 @@ func (c *releaseCloud) reportInterruptions(ctx context.Context, stack *cfntypes.
 	if err != nil {
 		return err
 	}
-	ids, err := c.executions(ctx, inventory.review, sfntypes.ExecutionStatusAborted)
+	for _, machine := range inventory.reviews {
+		if err := c.reportWorkflowInterruptions(ctx, stack, machine, inventory.reporter, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *releaseCloud) reportWorkflowInterruptions(ctx context.Context, stack *cfntypes.Stack, machine, reporter string, out io.Writer) error {
+	ids, err := c.executions(ctx, machine, sfntypes.ExecutionStatusAborted)
 	if err != nil {
 		return err
 	}
@@ -436,7 +447,9 @@ func (c *releaseCloud) reportInterruptions(ctx context.Context, stack *cfntypes.
 		candidates[id] = true
 	}
 	for id := range c.stoppedReviews {
-		candidates[id] = true
+		if executionBelongs(id, machine) {
+			candidates[id] = true
+		}
 	}
 	ids = ids[:0]
 	for id := range candidates {
@@ -444,7 +457,7 @@ func (c *releaseCloud) reportInterruptions(ctx context.Context, stack *cfntypes.
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		current, err := c.execution(ctx, id, inventory.review)
+		current, err := c.execution(ctx, id, machine)
 		if err != nil {
 			return err
 		}
@@ -457,9 +470,9 @@ func (c *releaseCloud) reportInterruptions(ctx context.Context, stack *cfntypes.
 		payload, _ := json.Marshal(struct {
 			Execution string `json:"execution_arn"`
 		}{id})
-		result, err := c.reporter.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(inventory.reporter), InvocationType: lambdatypes.InvocationTypeRequestResponse, Payload: payload})
+		result, err := c.reporter.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(reporter), InvocationType: lambdatypes.InvocationTypeRequestResponse, Payload: payload})
 		if err != nil {
-			return awsFailure(ctx, "release_report_failed", "release installed but interruption reporting failed; rerun this exact release to retry reporting without stopping new work", "Lambda", "Invoke", inventory.reporter, err)
+			return awsFailure(ctx, "release_report_failed", "release installed but interruption reporting failed; rerun this exact release to retry reporting without stopping new work", "Lambda", "Invoke", reporter, err)
 		}
 		// A successful Invoke HTTP response can still carry a handler failure.
 		// The reporter intentionally skips duplicate/limited runs; its successful
