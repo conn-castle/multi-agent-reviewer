@@ -333,7 +333,7 @@ func TestReleaseStopFailuresBlockExecution(t *testing.T) {
 }
 
 func TestReleaseInventoryRefusesIncompleteOrForeignResourcesBeforeStopping(t *testing.T) {
-	for _, scenario := range []string{"missing", "foreign account", "foreign region", "extra workflow", "extra cluster", "duplicate", "unowned stack", "wrong stack", "missing physical", "deleted resource"} {
+	for _, scenario := range []string{"missing", "foreign account", "foreign region", "foreign canary", "duplicate canary", "extra workflow", "extra cluster", "duplicate", "unowned stack", "wrong stack", "missing physical", "deleted resource"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, f := newInterruptionCloud(t)
 			switch scenario {
@@ -343,6 +343,16 @@ func TestReleaseInventoryRefusesIncompleteOrForeignResourcesBeforeStopping(t *te
 				f.resources[0].PhysicalResourceId = aws.String(strings.Replace(testReview, "123456789012", "999999999999", 1))
 			case "foreign region":
 				f.resources[0].PhysicalResourceId = aws.String(strings.Replace(testReview, "us-east-1", "us-west-2", 1))
+			case "foreign canary", "duplicate canary":
+				r := f.resources[0]
+				r.LogicalResourceId = aws.String("ResumeCanaryMachine1234ABCD")
+				r.PhysicalResourceId = aws.String("arn:aws:states:us-east-1:123456789012:stateMachine:ResumeCanaryMachine")
+				if scenario == "foreign canary" {
+					r.PhysicalResourceId = aws.String(strings.Replace(aws.ToString(r.PhysicalResourceId), "123456789012", "999999999999", 1))
+				} else {
+					f.resources = append(f.resources, r)
+				}
+				f.resources = append(f.resources, r)
 			case "extra workflow":
 				r := f.resources[0]
 				r.LogicalResourceId = aws.String("Unknown1234ABCD")
@@ -488,5 +498,38 @@ func TestReleaseUpdateAlsoStopsMuseConnectionWhenPresent(t *testing.T) {
 	executed := slices.Index(f.events, "execute")
 	if stopped < 0 || executed <= stopped {
 		t.Fatalf("Muse login survived release: %v", f.events)
+	}
+}
+
+func TestReleaseUpdateStopsAndReportsResumeCanaryWhenPresent(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	machine := "arn:aws:states:us-east-1:123456789012:stateMachine:ResumeCanaryMachine"
+	f.resources = append(f.resources, cfntypes.StackResourceSummary{LogicalResourceId: aws.String("ResumeCanaryMachine1234ABCD"), PhysicalResourceId: aws.String(machine), ResourceType: aws.String("AWS::StepFunctions::StateMachine"), ResourceStatus: cfntypes.ResourceStatusCreateComplete})
+	f.addExecution(machine, "active", sfntypes.ExecutionStatusRunning, "")
+	if _, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	execution := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":active"
+	stopped := slices.Index(f.events, "stop execution "+execution)
+	executed := slices.Index(f.events, "execute")
+	reported := slices.Index(f.events, "report "+execution)
+	if stopped < 0 || executed <= stopped || reported <= executed {
+		t.Fatalf("resume canary was not stopped before the update and reported afterward: %v", f.events)
+	}
+
+	// An exact-release rerun must repair the canary Check even without an
+	// in-memory list from the invocation that interrupted it.
+	f.events = nil
+	c.stoppedReviews = nil
+	if _, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Index(f.events, "report "+execution) < 0 {
+		t.Fatalf("exact-release retry lost the canary interruption: %v", f.events)
+	}
+	for _, event := range f.events {
+		if strings.HasPrefix(event, "stop ") || event == "execute" {
+			t.Fatalf("exact-release retry stopped new work or reapplied the update: %v", f.events)
+		}
 	}
 }
