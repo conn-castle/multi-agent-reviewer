@@ -459,6 +459,26 @@ func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
 	}
 }
 
+// Only Agent Layer's terminal provider reason classifies a quota failure.
+func TestDispatchUsageLimitRequiresTerminalProviderReason(t *testing.T) {
+	const quota = "You’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Sep 30th, 2026 3:02 PM."
+	for _, test := range []struct {
+		name, state, err string
+		want             reviewer.Classification
+	}{
+		{"terminal quota", "failed", "codex exited with code 1; `al dispatch` exiting 70; last provider error: " + quota, reviewer.UsageLimit},
+		{"quoted before terminal reason", "failed", "codex exited with code 1 (prompt quoted: " + quota + "); `al dispatch` exiting 70; last provider error: stream disconnected", reviewer.NativeFailed},
+		{"quoted without provider reason", "failed", "prompt file rejected: " + quota, reviewer.NativeFailed},
+		{"not failed", "cancelled", "codex exited with code 1; `al dispatch` exiting 70; last provider error: " + quota, reviewer.NativeFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := reviewer.Classify(dispatchFailure(dispatchObservation{State: test.state, Error: test.err})); got != test.want {
+				t.Fatalf("class=%s want %s", got, test.want)
+			}
+		})
+	}
+}
+
 func logFixtureDispatchFailures(t *testing.T, root string) {
 	t.Helper()
 	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
