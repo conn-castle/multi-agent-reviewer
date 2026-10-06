@@ -87,8 +87,6 @@ prescribing architecture or future structure.
 
 ## Agent Guidance and Memory
 
-- [`AGENTS.md`](AGENTS.md) — Generated, gitignored repository instructions
-  created by `al sync`; edit the Agent Layer sources rather than this projection
 - [`docs/agent-layer/CONTEXT.md`](docs/agent-layer/CONTEXT.md) — Durable project
   context and lessons
 - [`docs/agent-layer/DECISIONS.md`](docs/agent-layer/DECISIONS.md) —
@@ -101,6 +99,9 @@ prescribing architecture or future structure.
   user-visible work
 
 ## Agent Layer Instruction Sources
+
+`al sync` projects these sources into gitignored client files such as
+`AGENTS.md`; edit the sources rather than the projections.
 
 - [`.agent-layer/instructions/00_rules.md`](.agent-layer/instructions/00_rules.md)
   — Project working rules
