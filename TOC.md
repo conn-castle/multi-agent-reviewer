@@ -106,3 +106,7 @@ prescribing architecture or future structure.
   — Project working rules
 - [`.agent-layer/instructions/01_memory.md`](.agent-layer/instructions/01_memory.md)
   — Project memory guidance
+- [`.agent-layer/instructions/02_release-policy.md`](.agent-layer/instructions/02_release-policy.md)
+  — Release approval and CLI freshness policy
+- [`.agent-layer/instructions/03_dispatch-completion.md`](.agent-layer/instructions/03_dispatch-completion.md)
+  — External dispatch completion requirements

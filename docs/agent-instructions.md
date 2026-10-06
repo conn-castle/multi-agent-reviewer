@@ -80,9 +80,11 @@ Do not claim that a particular file was read without emitted evidence.
 
 ## Development-agent instructions, separate from the product
 
-- `.agent-layer/instructions/00_rules.md` and `01_memory.md` are canonical
+- `.agent-layer/instructions/00_rules.md`, `01_memory.md`,
+  `02_release-policy.md`, and `03_dispatch-completion.md` are canonical
   development-agent instructions. `AGENTS.md` is their generated projection
-  in this checkout. There are no root `CLAUDE.md` or `GEMINI.md` files here.
+  in this checkout (`al sync` projects every `.agent-layer/instructions/*.md`).
+  There are no root `CLAUDE.md` or `GEMINI.md` files here.
 - `docs/agent-layer/CONTEXT.md`, `DECISIONS.md`, `COMMANDS.md`, `ISSUES.md`, and
   `BACKLOG.md` provide development memory, not injected product review prompts.
 - `.agents/skills/*/SKILL.md` contains development workflow skills. The direct
