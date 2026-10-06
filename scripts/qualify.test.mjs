@@ -138,6 +138,13 @@ test('skipped Go tests are recorded, not hidden inside a pass',()=>{
   assert.ok(readFileSync(join(directory,'go.log'),'utf8').includes('"Action":"skip"'),'raw go test -json output is retained');
 });
 
+test('local qualification vets the opt-in live lifecycle test build',()=>{
+  const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:'echo "$*" >> "${0%/*}/go-calls"'});
+  const {result}=qualify(repo,'local');
+  assert.equal(result.status,0,result.stderr);
+  assert.ok(readFileSync(join(repo.bin,'go-calls'),'utf8').split('\n').includes('vet -tags live ./internal/install'));
+});
+
 test('local qualification runs every script test file and the management browser suite',()=>{
   const repo=candidate({docker:'exit 0',go:'exit 0',node:'printf \'%s\\n\' "$@" > "${0%/*}/node-args"',npm:'printf \'%s\\n\' "$@" > "${0%/*}/npm-args"'});
   const {result,report}=qualify(repo,'local');

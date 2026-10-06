@@ -80,12 +80,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.290
+ENV MAR_NATIVE_VERSION=claude-2.1.291
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:ea38ee1a1f946eea9bc6e97fb912dbe71fc379b25cc605d91b308afa1ca08be7 \
+ADD --checksum=sha256:078fad28d0297c9a25d306b635b2d8816c6839347520f29eb54ffea5d56142fb \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.290/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.291/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 

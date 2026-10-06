@@ -105,6 +105,8 @@ try {
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
     },goSkips);
     run('vet','go',['vet','./...']);
+    // The opt-in live lifecycle test is excluded from default builds.
+    run('vet-live','go',['vet','-tags','live','./internal/install']);
     run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs']);
     run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {

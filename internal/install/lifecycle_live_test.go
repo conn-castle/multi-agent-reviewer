@@ -50,7 +50,7 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), liveLifecycleTimeout)
 	defer cancel()
 	// The release under test must be the qualified source this test runs from.
-	if err := requireLiveSource(ctx, liveQualifyScript(), build.Source); err != nil {
+	if err := requireLiveSource(ctx, liveQualifyScript, build.Source); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := AWSConfig(ctx, Options{Account: liveLifecycleAccount, Region: "us-east-1", Profile: os.Getenv("AWS_PROFILE")})
@@ -118,8 +118,9 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 		t.Log("production plan checks passed; no work stopped or update executed")
 		return
 	}
+	// Production reports a refused stop without its cause; name the refusal.
 	var refusal liveRefusal
-	if errors.As(err, &refusal) {
+	if errors.As(err, &refusal) && err.Error() != refusal.Error() {
 		t.Fatalf("%v: %v", err, refusal)
 	}
 	if err != nil {

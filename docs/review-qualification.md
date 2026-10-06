@@ -135,7 +135,8 @@ node scripts/qualify.mjs local
 
 This starts test-only PostgreSQL and LocalStack containers on loopback ports
 15433 and 14566, then runs the full Go suite with PostgreSQL/service integration
-enabled and race detection (`go test -race -json`), vet and the Node
+enabled and race detection (`go test -race -json`), vet (including the
+`live`-tagged lifecycle test build) and the Node
 diagnostics, qualification, CLI-freshness and release-packaging tests
 (`scripts/package-release.test.mjs`). It does not use cloud credentials.
 The release-packaging tests include a real packaging run (CDK synthesis and

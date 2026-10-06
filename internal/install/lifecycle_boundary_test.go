@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -230,8 +229,12 @@ func (c *liveLifecycleAudit) ExecuteChangeSet(ctx context.Context, in *cloudform
 	if err := c.save("execute-start.json", map[string]any{"at": time.Now().UTC(), "change_set": aws.ToString(in.ChangeSetName)}); err != nil {
 		return nil, err
 	}
+	out, err := c.updateAPI.ExecuteChangeSet(ctx, in, opts...)
+	if err != nil {
+		return nil, err
+	}
 	c.executed = true
-	return c.updateAPI.ExecuteChangeSet(ctx, in, opts...)
+	return out, nil
 }
 
 // reportInterruptions refuses plan, and an apply whose update this process
@@ -336,12 +339,10 @@ func requireUnchangedTemplate(ctx context.Context, cf liveTemplateSource, store 
 	return nil
 }
 
-// liveQualifyScript locates scripts/qualify.mjs from this source file, so a
-// test binary run from another directory still finds it.
-func liveQualifyScript() string {
-	_, file, _, _ := runtime.Caller(0)
-	return filepath.Join(filepath.Dir(file), "..", "..", "scripts", "qualify.mjs")
-}
+// liveQualifyScript is scripts/qualify.mjs resolved from the package
+// directory, where go test starts every test binary, before any test changes
+// the working directory. Compiled paths are not used: -trimpath rewrites them.
+var liveQualifyScript, _ = filepath.Abs(filepath.Join("..", "..", "scripts", "qualify.mjs"))
 
 // requireLiveSource proves the test runs from the qualified candidate source.
 func requireLiveSource(ctx context.Context, script, want string) error {
@@ -437,7 +438,6 @@ func TestLiveLifecycleApplyRefusesUnverifiedWorkBeforeAnyStop(t *testing.T) {
 		{"unexpected workflow", "unexpected active workflow", func(f *interruptionCloud) {
 			f.addExecution("arn:aws:states:us-east-1:123456789012:stateMachine:CodexConnection", "login", sfntypes.ExecutionStatusRunning, "")
 		}},
-		{"workflow started after preflight", "unexpected active workflow", func(f *interruptionCloud) { f.late = true }},
 		{"hosted login task", "unverified task", func(f *interruptionCloud) {
 			addLiveTask(f, "login", liveTaskWith(cloudstage.AuthRequest{Provider: "codex", AttemptID: "attempt"}, "RUNNING", "RUNNING"))
 		}},
@@ -459,6 +459,34 @@ func TestLiveLifecycleApplyRefusesUnverifiedWorkBeforeAnyStop(t *testing.T) {
 			}
 			if stops := liveStops(f); len(stops) != 0 || f.executions != 0 || audit.executed {
 				t.Fatalf("stopped or executed after refusal: stops=%v executions=%d", stops, f.executions)
+			}
+		})
+	}
+}
+
+// A workflow that starts after the preflight is found during production's
+// sweep, which may already have stopped prepared work listed before it.
+func TestLiveLifecycleApplyRefusesWorkflowStartedAfterPreflight(t *testing.T) {
+	for _, late := range []string{"aaa-late", "zzz-late"} { // listed before and after the prepared execution
+		t.Run(late, func(t *testing.T) {
+			ctx := context.Background()
+			audit, f, execution, _ := newLiveAudit(t, "apply")
+			if err := audit.admit(ctx, f.stack, []string{execution}); err != nil {
+				t.Fatal(err)
+			}
+			f.late = late
+			_, err := ensureStack(ctx, audit, updateInput(), "new", io.Discard)
+			var refusal liveRefusal
+			if !errors.As(err, &refusal) || refusal.reason != "unexpected active workflow" || refusal.id != strings.TrimSuffix(execution, "prepared")+late {
+				t.Fatalf("err=%v want refusal of %s", err, late)
+			}
+			for _, stop := range liveStops(f) {
+				if stop != "stop execution "+execution {
+					t.Fatalf("stopped unprepared work: %v", liveStops(f))
+				}
+			}
+			if f.executions != 0 || audit.executed {
+				t.Fatalf("executed after refusal: executions=%d", f.executions)
 			}
 		})
 	}
@@ -495,6 +523,24 @@ func TestLiveLifecyclePlanAndUninterruptedApplyNeverMutateWork(t *testing.T) {
 	}
 	if err := audit.reportInterruptions(ctx, f.stack, io.Discard); err == nil {
 		t.Fatal("reported a release this process did not interrupt and execute")
+	}
+}
+
+func TestLiveLifecycleRejectedExecuteIsNotRecordedAsExecuted(t *testing.T) {
+	ctx := context.Background()
+	audit, f, execution, _ := newLiveAudit(t, "apply")
+	if err := audit.admit(ctx, f.stack, []string{execution}); err != nil {
+		t.Fatal(err)
+	}
+	f.executeErr = errors.New("change set rejected")
+	if _, err := ensureStack(ctx, audit, updateInput(), "new", io.Discard); err == nil {
+		t.Fatal("rejected execute succeeded")
+	}
+	if !audit.stopped || audit.executed || f.executions != 1 {
+		t.Fatalf("stopped=%v executed=%v executions=%d", audit.stopped, audit.executed, f.executions)
+	}
+	if err := audit.reportInterruptions(ctx, f.stack, io.Discard); err == nil {
+		t.Fatal("reported a release whose update AWS rejected")
 	}
 }
 
@@ -623,18 +669,33 @@ func TestLiveTemplateMustMatchInstalledTemplate(t *testing.T) {
 	}
 }
 
+func TestLiveQualifyScriptIsFoundFromAnyWorkingDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if info, err := os.Stat(liveQualifyScript); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("qualification script %q: %v", liveQualifyScript, err)
+	}
+}
+
+// The candidate command itself is covered by scripts/qualify.test.mjs; these
+// stand-ins keep Git and repository hashing out of the default suite.
 func TestLiveSourceNamesBothFingerprintsAndScriptFailure(t *testing.T) {
-	t.Chdir(t.TempDir()) // the qualification script is located independently of the working directory
-	want := strings.Repeat("0", 64)
-	err := requireLiveSource(context.Background(), liveQualifyScript(), want)
-	if err == nil || !regexp.MustCompile(`test source [a-f0-9]{64} is not the qualified candidate source `+want).MatchString(err.Error()) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	script := func(body string) string {
+		path := filepath.Join(t.TempDir(), "qualify.mjs")
+		if err := os.WriteFile(path, []byte("if (process.argv[2] !== 'candidate') process.exit(2);\n"+body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	got, want := strings.Repeat("1", 64), strings.Repeat("0", 64)
+	if err := requireLiveSource(ctx, script("console.log('"+want+"');\n"), want); err != nil {
+		t.Fatalf("matching source: %v", err)
+	}
+	if err := requireLiveSource(ctx, script("console.log('"+got+"');\n"), want); err == nil || err.Error() != "test source "+got+" is not the qualified candidate source "+want {
 		t.Fatalf("mismatch error: %v", err)
 	}
-	failing := filepath.Join(t.TempDir(), "qualify.mjs")
-	if err := os.WriteFile(failing, []byte("console.error('candidate_unidentified: Cannot identify candidate files'); process.exit(1);\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := requireLiveSource(context.Background(), failing, want); err == nil || !strings.Contains(err.Error(), "candidate_unidentified: Cannot identify candidate files") {
+	if err := requireLiveSource(ctx, script("console.error('candidate_unidentified: Cannot identify candidate files'); process.exit(1);\n"), want); err == nil || !strings.Contains(err.Error(), "candidate_unidentified: Cannot identify candidate files") {
 		t.Fatalf("failure error: %v", err)
 	}
 }
