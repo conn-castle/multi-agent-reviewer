@@ -901,6 +901,40 @@ export class ReviewerStack extends cdk.Stack {
     const reportedMachines = canaryMachine
       ? [reviewMachine, canaryMachine]
       : [reviewMachine];
+    // A task entering RUNNING refreshes the Check while its stage is active,
+    // rather than leaving the last completion report visible until it ends.
+    // Group is the owning execution ARN, set by ecsTask; standalone fixture
+    // and auth executions are excluded even with a shared task definition.
+    // The event carries identity only. Reporting reloads current workflow and
+    // artifact state, so duplicate/delayed events cannot restore old progress.
+    new events.Rule(this, "ReviewStatusTaskStarted", {
+      eventPattern: {
+        source: ["aws.ecs"],
+        detailType: ["ECS Task State Change"],
+        detail: {
+          clusterArn: [cluster.clusterArn],
+          lastStatus: ["RUNNING"],
+          desiredStatus: ["RUNNING"],
+          group: reportedMachines.map((machine) => ({
+            prefix: this.formatArn({
+              service: "states",
+              resource: "execution",
+              resourceName: `${machine.stateMachineName}:`,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          })),
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(reporting, {
+          event: events.RuleTargetInput.fromObject({
+            execution_arn: events.EventField.fromPath("$.detail.group"),
+          }),
+          retryAttempts: 3,
+          maxEventAge: cdk.Duration.hours(1),
+        }),
+      ],
+    });
     if (canaryMachine) {
       // The canary uses fixture grouping with real stored launch inputs and
       // recovery lineage, so it must verify the same deployment/input objects.
@@ -2831,6 +2865,7 @@ function ecsTask(
     Arguments: {
       Cluster: cluster.clusterArn,
       TaskDefinition: task.definition.taskDefinitionArn,
+      Group: "{% $states.context.Execution.Id %}",
       LaunchType: "FARGATE",
       PlatformVersion: WORKFLOW_RUNTIME.platform_version,
       NetworkConfiguration: {

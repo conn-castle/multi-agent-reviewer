@@ -330,11 +330,6 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			return r.reportLimit(ctx, req, readKey, policy.Checkpoint, result)
 		}
 	}
-	// Admission must resolve before any visible Check or reaction. A head
-	// record alone does not establish that the automatic allowance admitted it.
-	if preparation == nil && execution.Status == types.ExecutionStatusRunning && !event.Failed {
-		return nil
-	}
 	var history []types.HistoryEvent
 	var next *string
 	for {
@@ -351,6 +346,15 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		}
 	}
 	states := taskStates(history, req.Providers)
+	// Admission must resolve before any visible Check or reaction. During
+	// preparation there is no completed snapshot yet; its entered task plus
+	// successful admission prove that the workflow took the accepted route.
+	// A retained head alone never proves admission (including capped/no-diff
+	// starts). Task-start events can now show preparation while it is running.
+	if preparation == nil && execution.Status == types.ExecutionStatusRunning && !event.Failed &&
+		(states["Admission"] != "success" || states["Prepare"] != "running") {
+		return nil
+	}
 	var retentionErr error
 	if r.Evidence != nil {
 		finish := telemetry.Start(ctx, "retain_control_history")
@@ -979,6 +983,11 @@ func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWo
 		}
 		status := ""
 		switch event.Type {
+		case types.HistoryEventTypeTaskScheduled:
+			// An ASL retry schedules a new attempt without entering the task
+			// state again. Do not retain the previous attempt's failure while
+			// the retry is launching or running.
+			status = "running"
 		case types.HistoryEventTypeTaskSucceeded:
 			status = "success"
 		case types.HistoryEventTypeTaskFailed, types.HistoryEventTypeTaskStartFailed, types.HistoryEventTypeTaskSubmitFailed:

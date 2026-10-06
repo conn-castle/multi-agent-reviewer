@@ -55,6 +55,85 @@ test("webhook operational logs remain available for 30 days", () => {
   expect((webhookLogs[0][1] as any).Properties.RetentionInDays).toBe(30);
 });
 
+test("review task starts refresh canonical Checks across every stage without task-side reporting", async () => {
+  const template = synthCanary();
+  const rules = template.findResources("AWS::Events::Rule");
+  const started = Object.entries(rules).find(([id]) =>
+    id.startsWith("ReviewStatusTaskStarted"),
+  )![1].Properties;
+  expect(started.EventPattern.source).toEqual(["aws.ecs"]);
+  expect(started.EventPattern["detail-type"]).toEqual([
+    "ECS Task State Change",
+  ]);
+  expect(started.EventPattern.detail.lastStatus).toEqual(["RUNNING"]);
+  expect(started.EventPattern.detail.desiredStatus).toEqual(["RUNNING"]);
+  expect(started.EventPattern.detail.clusterArn).toHaveLength(1);
+  const groups = JSON.stringify(started.EventPattern.detail.group);
+  expect(groups).toContain("ReviewMachine");
+  expect(groups).toContain("ResumeCanaryMachine");
+  expect(groups).not.toContain("FixtureMachine");
+  expect(groups).not.toContain("Connection");
+  expect(started.EventPattern.detail.group).toHaveLength(2);
+  for (const group of started.EventPattern.detail.group)
+    expect(Object.keys(group)).toEqual(["prefix"]);
+  const target = started.Targets[0];
+  const reportingId = Object.keys(
+    template.findResources("AWS::Lambda::Function"),
+  ).find((id) => /^ReviewStatus[A-F0-9]{8}$/.test(id))!;
+  expect(target.Arn).toEqual({ "Fn::GetAtt": [reportingId, "Arn"] });
+  expect(Object.values(target.InputTransformer.InputPathsMap)).toEqual([
+    "$.detail.group",
+  ]);
+  const execution =
+    "arn:aws:states:us-east-1:333344445555:execution:review:run";
+  const key = Object.keys(target.InputTransformer.InputPathsMap)[0];
+  expect(
+    JSON.parse(
+      target.InputTransformer.InputTemplate.replace(
+        `<${key}>`,
+        JSON.stringify(execution),
+      ),
+    ),
+  ).toEqual({ execution_arn: execution });
+  expect(target.RetryPolicy).toEqual({
+    MaximumRetryAttempts: 3,
+    MaximumEventAgeInSeconds: 3600,
+  });
+
+  const commands = new Set<string>();
+  for (const machine of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
+    const definition = JSON.parse(binding(machine.Properties.DefinitionString));
+    walkStates(definition, (_name, state) => {
+      if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
+      const args = state.Arguments as any;
+      expect(args.Group).toBe("{% $states.context.Execution.Id %}");
+      const request = args.Overrides.ContainerOverrides[0].Environment.find(
+        (env: any) => env.Name === "MAR_CLOUD_REQUEST",
+      );
+      expect(request).toBeDefined();
+      commands.add(JSON.stringify(args.TaskDefinition));
+    });
+  }
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
+  for (const prefix of [
+    "PrepareTask",
+    "ExtractTask",
+    "NormalizeTask",
+    "FinalizeTask",
+    "CodexReviewTask",
+    "ClaudeReviewTask",
+    "AntigravityReviewTask",
+    "GrokReviewTask",
+    "MuseReviewTask",
+  ]) {
+    const id = Object.keys(tasks).find((id) => id.startsWith(prefix))!;
+    expect(id).toBeDefined();
+    expect([...commands].some((value) => value.includes(id))).toBe(true);
+  }
+});
+
 test("auth timing preserves only scoped lifecycle metadata, never auth payloads", () => {
   const template = synth();
   const resources = template.toJSON().Resources;
