@@ -87,8 +87,8 @@ prescribing architecture or future structure.
 
 ## Agent Guidance and Memory
 
-- [`AGENTS.md`](AGENTS.md) — Generated repository instructions; edit the Agent
-  Layer sources rather than this projection
+- [`AGENTS.md`](AGENTS.md) — Generated, gitignored repository instructions
+  created by `al sync`; edit the Agent Layer sources rather than this projection
 - [`docs/agent-layer/CONTEXT.md`](docs/agent-layer/CONTEXT.md) — Durable project
   context and lessons
 - [`docs/agent-layer/DECISIONS.md`](docs/agent-layer/DECISIONS.md) —
