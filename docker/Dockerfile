@@ -61,11 +61,11 @@ FROM runtime-base AS codex
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=codex-0.160.0
+ENV MAR_NATIVE_VERSION=codex-0.160.1
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:37a41d61c3399182b8c727b77090cc7a1566bd849d0f09070a0bbc6fec4c58dc \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.160.0-linux-x64.tgz \
+ADD --checksum=sha256:dc9ebd133d3af19ccac4bd5515a5049005b8b05ef3bd558d257d44f32a94f758 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.160.1-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -80,12 +80,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.289
+ENV MAR_NATIVE_VERSION=claude-2.1.290
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:a186b99e4a9c88366cd49df2f7dad56c61fc306ef0140b19ee64b7c42a8d1348 \
+ADD --checksum=sha256:ea38ee1a1f946eea9bc6e97fb912dbe71fc379b25cc605d91b308afa1ca08be7 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.289/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.290/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
@@ -120,13 +120,13 @@ ADD --checksum=sha256:41626a53292324140b92556b9d42ff5542e3dcd04aff85eafb8689dd4a
 RUN chmod -R a-w /opt/providers/grok
 
 FROM runtime-base AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.2-R4684.1
+ENV MAR_NATIVE_VERSION=muse-1.4.3-R5018.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:dfb3096c91f4767c4d98006460800b7ba906a0b1a408280a926a8dc19a1af64f \
+ADD --checksum=sha256:e671790882bc88d65edb4ae0f713becf378ebf91011034ab75abebe3592dde4f \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.2-R4684.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.3-R5018.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod -R a-w /opt/providers/muse

@@ -8,16 +8,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSyn
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
-const mode=process.argv[2];
-if(!['local','native-corpus','native-containers','native-e2e'].includes(mode)) {
-  console.error('Usage: node scripts/qualify.mjs local|native-corpus|native-containers|native-e2e');
-  process.exit(2);
-}
 const root=resolve(import.meta.dirname,'..');
-mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-const directory=mkdtempSync(join(root,'.agent-layer/tmp/qualification-'));
-const temporary=join(directory,'tmp');
-mkdirSync(temporary,{mode:0o700});
 class QualificationError extends Error {
   constructor(reason,message) { super(message); this.reason=reason; }
 }
@@ -38,6 +29,16 @@ function candidateHash() {
   }
   return hash.digest('hex');
 }
+if(process.argv[2]==='candidate') { console.log(candidateHash()); process.exit(0); }
+const mode=process.argv[2];
+if(!['local','native-corpus','native-containers','native-e2e'].includes(mode)) {
+  console.error('Usage: node scripts/qualify.mjs local|native-corpus|native-containers|native-e2e');
+  process.exit(2);
+}
+mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
+const directory=mkdtempSync(join(root,'.agent-layer/tmp/qualification-'));
+const temporary=join(directory,'tmp');
+mkdirSync(temporary,{mode:0o700});
 const report={version:1,mode,started:new Date().toISOString(),status:'running',steps:[]};
 if(mode==='native-corpus') report.selection={model:process.env.MAR_QUALIFICATION_MODEL,reasoning:process.env.MAR_QUALIFICATION_REASONING};
 const reportFile=join(directory,'report.json');

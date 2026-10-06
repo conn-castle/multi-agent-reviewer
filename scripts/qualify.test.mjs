@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {copyFileSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
 import {resolve, join} from 'node:path';
 
 const root=resolve(import.meta.dirname,'..');
@@ -29,6 +29,17 @@ function qualify({repo,bin},mode,env={}) {
   assert.ok(directory,'must print the retained report directory');
   return {result,directory,report:JSON.parse(readFileSync(join(directory,'report.json'),'utf8'))};
 }
+
+test('candidate inspection reports the same identity as qualification without running steps',()=>{
+  const repo=candidate({});
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{
+    cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/^[a-f0-9]{64}\n$/);
+  assert.equal(existsSync(join(repo.repo,'.agent-layer/tmp')),false,'inspection must not create reports or start services');
+  const {report}=qualify(repo,'native-e2e',{MAR_QUALIFICATION_REPOSITORY:''});
+  assert.equal(report.candidate,result.stdout.trim());
+});
 
 test('unreadable native settings retain a terminal failure report without invoking providers',()=>{
   const repo=candidate({});
