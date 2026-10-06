@@ -157,6 +157,16 @@ have a 12-minute deadline, leaving about 3 minutes of their 900-second hosted
 task timeout for Fargate provisioning, image pull, and the writes after the
 deadline, and finalization has a 2-minute deadline.
 
+Hosted review tasks carry their owning Step Functions execution ARN in the ECS
+task group. Their `RUNNING` events refresh the existing serialized PR Check
+reporter during preparation, native review, extraction, grouping and
+finalization. The event supplies only the execution identity; the reporter
+reloads current workflow history and committed artifacts, including for delayed
+or duplicate events. Authentication and standalone fixture executions are
+excluded. Preparation is shown only after successful admission and entry into
+its task, so a retained head alone cannot make a rejected run visible. Existing
+completion and failure reports remain in place.
+
 Finalization verifies S3 evidence, including every linked extraction and the
 fidelity warnings, records PostgreSQL history, and publishes at most one
 `COMMENT` GitHub review exactly as grouping rendered it. Retry it with the same request to reuse the publication.

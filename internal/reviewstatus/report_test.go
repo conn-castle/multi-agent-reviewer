@@ -662,6 +662,82 @@ func TestNoCheckForUnresolvedRunningOrDuplicateHead(t *testing.T) {
 	}
 }
 
+func TestPreparationProgressRequiresEnteredTaskAfterSuccessfulAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		history []types.HistoryEvent
+		visible bool
+	}{
+		{"retained head only", nil, false},
+		{"admission still running", []types.HistoryEvent{entered(1, "Admission")}, false},
+		{"admitted but preparation not entered", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}, false},
+		{"preparation without admission", []types.HistoryEvent{entered(1, "Prepare")}, false},
+		{"failed admission", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskFailed), entered(3, "Prepare")}, false},
+		{"preparation running", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare")}, true},
+		{"preparation retry scheduled", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskScheduled), ended(5, 4, types.HistoryEventTypeTaskStartFailed), ended(6, 5, types.HistoryEventTypeTaskScheduled)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.put("head.json", map[string]string{"head_commit": strings.Repeat("a", 40)})
+			h.execution.history = tc.history
+			if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN}); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.visible {
+				if h.requests != 0 {
+					t.Fatalf("unadmitted start made %d GitHub requests", h.requests)
+				}
+				return
+			}
+			if len(h.checks) != 1 || h.checks[0].Head != strings.Repeat("a", 40) || h.checks[0].Status != "in_progress" || !strings.Contains(h.checks[0].Output.Summary, "**Preparation:** running") {
+				t.Fatalf("preparation progress = %+v", h.checks)
+			}
+		})
+	}
+}
+
+func TestRunningGroupingAndFinalizationAreVisibleBeforeCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		stage string
+		label string
+	}{
+		{"Normalize", "Normalization"},
+		{"Finalize", "Publication and history"},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.history = []types.HistoryEvent{entered(1, tc.stage)}
+			c := h.report(t)
+			if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**"+tc.label+":** running") {
+				t.Fatalf("running stage was not visible: %s", c.Output.Summary)
+			}
+		})
+	}
+}
+
+func TestRetriedFinalizationShowsCurrentAttemptAndThenTerminalOutcome(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.history = []types.HistoryEvent{
+		entered(1, "Finalize"),
+		ended(2, 1, types.HistoryEventTypeTaskScheduled),
+		ended(3, 2, types.HistoryEventTypeTaskFailed),
+		ended(4, 3, types.HistoryEventTypeTaskScheduled),
+		ended(5, 4, types.HistoryEventTypeTaskStarted),
+	}
+	c := h.report(t)
+	if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**Publication and history:** running") {
+		t.Fatalf("retry reported the previous attempt's failure: %s", c.Output.Summary)
+	}
+	h.execution.history = append(h.execution.history, ended(6, 5, types.HistoryEventTypeTaskFailed))
+	h.execution.description.Status = types.ExecutionStatusFailed
+	c = h.report(t)
+	if c.Status != "completed" || c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**Publication and history:** failed") {
+		t.Fatalf("final failure was hidden: %+v", c)
+	}
+}
+
 func TestReactionFailureFailsReportingAfterSuccessfulCheck(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()

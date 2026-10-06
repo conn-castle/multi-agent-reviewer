@@ -80,12 +80,16 @@ Do not claim that a particular file was read without emitted evidence.
 
 ## Development-agent instructions, separate from the product
 
-- `.agent-layer/instructions/00_rules.md` and `01_memory.md` are canonical
-  development-agent instructions. `AGENTS.md` is their generated projection
-  in this checkout. There are no root `CLAUDE.md` or `GEMINI.md` files here.
+- `.agent-layer/instructions/*.md` files are the canonical development-agent
+  instructions. `al sync` regenerates gitignored client projections from them,
+  such as `AGENTS.md`; none exist in a fresh clone until someone runs `al sync`.
+  Edit the sources, not the projections. There are no root `CLAUDE.md` or
+  `GEMINI.md` files here.
 - `docs/agent-layer/CONTEXT.md`, `DECISIONS.md`, `COMMANDS.md`, `ISSUES.md`, and
   `BACKLOG.md` provide development memory, not injected product review prompts.
-- `.agents/skills/*/SKILL.md` contains development workflow skills. The direct
+- `.agent-layer/skills/*/SKILL.md` contains the canonical development workflow
+  skills. `al sync` copies them into gitignored client directories such as
+  `.agents/skills/`; do not edit those copies. The direct
   PR 23 hardening implementation uses `implement/SKILL.md`; earlier implementation
   work also used dispatch and documentation research skills. These are not sent to native
   product reviewers. System-provided skills/instructions are also separate from
