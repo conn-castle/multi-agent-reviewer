@@ -19,6 +19,7 @@ var assets embed.FS
 
 var Targets = []string{"trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"}
 var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$`)
+var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 type Bundle struct {
 	Version             string            `json:"version"`
@@ -45,7 +46,7 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 	}
 	for _, target := range Targets {
 		ref, err := name.NewDigest(b.Images[target], name.StrictValidation)
-		if err != nil || ref.RegistryStr() != "ghcr.io" || !regexp.MustCompile(`^sha256:[a-f0-9]{64}$`).MatchString(ref.DigestStr()) {
+		if err != nil || ref.RegistryStr() != "ghcr.io" || !digestPattern.MatchString(ref.DigestStr()) {
 			return b, fail("release_invalid", fmt.Sprintf("release image %s must be a digest-pinned GHCR image", target), nil)
 		}
 	}

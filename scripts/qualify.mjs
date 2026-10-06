@@ -8,16 +8,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSyn
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
-const mode=process.argv[2];
-if(!['local','native-corpus','native-containers','native-e2e'].includes(mode)) {
-  console.error('Usage: node scripts/qualify.mjs local|native-corpus|native-containers|native-e2e');
-  process.exit(2);
-}
 const root=resolve(import.meta.dirname,'..');
-mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-const directory=mkdtempSync(join(root,'.agent-layer/tmp/qualification-'));
-const temporary=join(directory,'tmp');
-mkdirSync(temporary,{mode:0o700});
 class QualificationError extends Error {
   constructor(reason,message) { super(message); this.reason=reason; }
 }
@@ -38,6 +29,24 @@ function candidateHash() {
   }
   return hash.digest('hex');
 }
+if(process.argv[2]==='candidate') {
+  try { console.log(candidateHash()); }
+  catch(error) {
+    if(!(error instanceof QualificationError)) throw error;
+    console.error(error.reason+': '+error.message);
+    process.exit(1);
+  }
+  process.exit(0);
+}
+const mode=process.argv[2];
+if(!['local','native-corpus','native-containers','native-e2e'].includes(mode)) {
+  console.error('Usage: node scripts/qualify.mjs candidate|local|native-corpus|native-containers|native-e2e');
+  process.exit(2);
+}
+mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
+const directory=mkdtempSync(join(root,'.agent-layer/tmp/qualification-'));
+const temporary=join(directory,'tmp');
+mkdirSync(temporary,{mode:0o700});
 const report={version:1,mode,started:new Date().toISOString(),status:'running',steps:[]};
 if(mode==='native-corpus') report.selection={model:process.env.MAR_QUALIFICATION_MODEL,reasoning:process.env.MAR_QUALIFICATION_REASONING};
 const reportFile=join(directory,'report.json');
@@ -54,7 +63,9 @@ function run(name,command,args,env={},inspect) {
   const log=join(directory,name+'.log');
   const fd=openSync(log,'w',0o600);
   let result;
-  try { result=spawnSync(command,args,{cwd:root,env:{...process.env,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
+  // Steps never inherit the opt-in live lifecycle test's AWS-mutating mode.
+  const {MAR_LIFECYCLE_MODE,MAR_LIFECYCLE_EVIDENCE_DIR,...inherited}=process.env;
+  try { result=spawnSync(command,args,{cwd:root,env:{...inherited,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
   finally { closeSync(fd); }
   const step={name,exit:result.status,signal:result.signal,elapsed_ms:Date.now()-start};
   if(result.error) step.error=result.error.code ?? result.error.name;
@@ -94,6 +105,8 @@ try {
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
     },goSkips);
     run('vet','go',['vet','./...']);
+    // The opt-in live lifecycle test is excluded from default builds.
+    run('vet-live','go',['vet','-tags','live','./internal/install']);
     run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs']);
     run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {

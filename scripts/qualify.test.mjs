@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {copyFileSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
 import {resolve, join} from 'node:path';
 
 const root=resolve(import.meta.dirname,'..');
@@ -29,6 +29,48 @@ function qualify({repo,bin},mode,env={}) {
   assert.ok(directory,'must print the retained report directory');
   return {result,directory,report:JSON.parse(readFileSync(join(directory,'report.json'),'utf8'))};
 }
+
+test('candidate inspection reports the same identity as qualification without running steps',()=>{
+  const repo=candidate({});
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{
+    cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/^[a-f0-9]{64}\n$/);
+  assert.equal(existsSync(join(repo.repo,'.agent-layer/tmp')),false,'inspection must not create reports or start services');
+  const {report}=qualify(repo,'native-e2e',{MAR_QUALIFICATION_REPOSITORY:''});
+  assert.equal(report.candidate,result.stdout.trim());
+});
+
+test('candidate inspection outside a Git repository fails by reason without a stack trace',()=>{
+  const repo=candidate({});
+  const outside=join(repo.repo,'..','outside');
+  mkdirSync(join(outside,'scripts'),{recursive:true});
+  copyFileSync(join(repo.repo,'scripts/qualify.mjs'),join(outside,'scripts/qualify.mjs'));
+  const result=spawnSync(process.execPath,[join(outside,'scripts/qualify.mjs'),'candidate'],{
+    cwd:outside,encoding:'utf8',env:{...process.env,PATH:repo.bin,GIT_CEILING_DIRECTORIES:resolve(outside,'..')}});
+  assert.equal(result.status,1);
+  assert.equal(result.stdout,'');
+  assert.equal(result.stderr,'candidate_unidentified: Cannot identify candidate files\n');
+  assert.equal(existsSync(join(outside,'.agent-layer')),false);
+});
+
+test('an unknown mode prints usage naming every command without creating evidence',()=>{
+  const repo=candidate({});
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'unknown'],{
+    cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  assert.equal(result.status,2);
+  assert.equal(result.stderr,'Usage: node scripts/qualify.mjs candidate|local|native-corpus|native-containers|native-e2e\n');
+  assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
+});
+
+test('local qualification never passes the live lifecycle mode to its steps',()=>{
+  // Shell builtins only; the stub PATH holds no env or grep.
+  const record='if [ -n "${MAR_LIFECYCLE_MODE+x}${MAR_LIFECYCLE_EVIDENCE_DIR+x}" ]; then echo "$0" >> "${0%/*}/lifecycle-env"; fi\nexit 0';
+  const repo=candidate({docker:record,go:record,node:record,npm:record});
+  const {result}=qualify(repo,'local',{MAR_LIFECYCLE_MODE:'apply',MAR_LIFECYCLE_EVIDENCE_DIR:join(repo.repo,'.agent-layer/tmp/live')});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(existsSync(join(repo.bin,'lifecycle-env')),false,'a step saw MAR_LIFECYCLE_* variables');
+});
 
 test('unreadable native settings retain a terminal failure report without invoking providers',()=>{
   const repo=candidate({});
@@ -94,6 +136,13 @@ test('skipped Go tests are recorded, not hidden inside a pass',()=>{
   const go=report.steps.find(step=>step.name==='go');
   assert.deepEqual(go.skipped,[{package:'example/pkg',test:'TestNeedsDocker'}]);
   assert.ok(readFileSync(join(directory,'go.log'),'utf8').includes('"Action":"skip"'),'raw go test -json output is retained');
+});
+
+test('local qualification vets the opt-in live lifecycle test build',()=>{
+  const repo=candidate({docker:'exit 0',node:'exit 0',npm:'exit 0',go:'echo "$*" >> "${0%/*}/go-calls"'});
+  const {result}=qualify(repo,'local');
+  assert.equal(result.status,0,result.stderr);
+  assert.ok(readFileSync(join(repo.bin,'go-calls'),'utf8').split('\n').includes('vet -tags live ./internal/install'));
 });
 
 test('local qualification runs every script test file and the management browser suite',()=>{

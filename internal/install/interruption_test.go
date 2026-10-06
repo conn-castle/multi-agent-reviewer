@@ -40,7 +40,7 @@ type interruptionCloud struct {
 	reportStatus                             int32
 	describeFailures                         bool
 	executionLag, taskLag                    map[string]int
-	late                                     bool
+	late                                     string // execution name that starts after the first scan
 	scans                                    int
 	resourcePages, executionPages, taskPages int
 }
@@ -108,8 +108,8 @@ func (f *interruptionCloud) ListExecutions(_ context.Context, in *sfn.ListExecut
 	}
 	if aws.ToString(in.StateMachineArn) == testReview && in.StatusFilter == sfntypes.ExecutionStatusRunning && in.NextToken == nil {
 		f.scans++
-		if f.late && f.scans == 2 {
-			f.addExecution(testReview, "late", sfntypes.ExecutionStatusRunning, "")
+		if f.late != "" && f.scans == 2 {
+			f.addExecution(testReview, f.late, sfntypes.ExecutionStatusRunning, "")
 		}
 	}
 	var ids []string
@@ -283,7 +283,7 @@ func (f *interruptionCloud) Invoke(_ context.Context, in *lambda.InvokeInput, _ 
 
 func TestReleaseUpdateStopsOwnedWorkBeforeExecuteAndReportsAfter(t *testing.T) {
 	c, f := newInterruptionCloud(t)
-	f.late = true
+	f.late = "late"
 	if _, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err != nil {
 		t.Fatal(err)
 	}
