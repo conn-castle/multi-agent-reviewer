@@ -157,7 +157,11 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 // dispatchFailure classifies an invocation that ended without completing.
 // Agent Layer reports the Codex terminal failure reason in its error field.
 func dispatchFailure(observation dispatchObservation) error {
-	if reason, ok := strings.CutPrefix(observation.Error, "codex dispatch did not complete: "); ok && observation.State == "failed" {
+	if observation.State == "failed" {
+		reason := observation.Error
+		if stripped, ok := strings.CutPrefix(reason, "codex dispatch did not complete: "); ok {
+			reason = stripped
+		}
 		if message, limited := reviewer.CodexUsageLimitMessage(reason); limited {
 			return classified(reviewer.UsageLimit, "dispatch", "Codex "+message)
 		}

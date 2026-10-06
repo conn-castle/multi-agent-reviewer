@@ -29,10 +29,18 @@ function candidateHash() {
   }
   return hash.digest('hex');
 }
-if(process.argv[2]==='candidate') { console.log(candidateHash()); process.exit(0); }
+if(process.argv[2]==='candidate') {
+  try { console.log(candidateHash()); }
+  catch(error) {
+    if(!(error instanceof QualificationError)) throw error;
+    console.error(error.reason+': '+error.message);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 const mode=process.argv[2];
 if(!['local','native-corpus','native-containers','native-e2e'].includes(mode)) {
-  console.error('Usage: node scripts/qualify.mjs local|native-corpus|native-containers|native-e2e');
+  console.error('Usage: node scripts/qualify.mjs candidate|local|native-corpus|native-containers|native-e2e');
   process.exit(2);
 }
 mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
@@ -55,7 +63,9 @@ function run(name,command,args,env={},inspect) {
   const log=join(directory,name+'.log');
   const fd=openSync(log,'w',0o600);
   let result;
-  try { result=spawnSync(command,args,{cwd:root,env:{...process.env,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
+  // Steps never inherit the opt-in live lifecycle test's AWS-mutating mode.
+  const {MAR_LIFECYCLE_MODE,MAR_LIFECYCLE_EVIDENCE_DIR,...inherited}=process.env;
+  try { result=spawnSync(command,args,{cwd:root,env:{...inherited,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
   finally { closeSync(fd); }
   const step={name,exit:result.status,signal:result.signal,elapsed_ms:Date.now()-start};
   if(result.error) step.error=result.error.code ?? result.error.name;

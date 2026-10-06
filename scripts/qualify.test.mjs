@@ -41,6 +41,37 @@ test('candidate inspection reports the same identity as qualification without ru
   assert.equal(report.candidate,result.stdout.trim());
 });
 
+test('candidate inspection outside a Git repository fails by reason without a stack trace',()=>{
+  const repo=candidate({});
+  const outside=join(repo.repo,'..','outside');
+  mkdirSync(join(outside,'scripts'),{recursive:true});
+  copyFileSync(join(repo.repo,'scripts/qualify.mjs'),join(outside,'scripts/qualify.mjs'));
+  const result=spawnSync(process.execPath,[join(outside,'scripts/qualify.mjs'),'candidate'],{
+    cwd:outside,encoding:'utf8',env:{...process.env,PATH:repo.bin,GIT_CEILING_DIRECTORIES:resolve(outside,'..')}});
+  assert.equal(result.status,1);
+  assert.equal(result.stdout,'');
+  assert.equal(result.stderr,'candidate_unidentified: Cannot identify candidate files\n');
+  assert.equal(existsSync(join(outside,'.agent-layer')),false);
+});
+
+test('an unknown mode prints usage naming every command without creating evidence',()=>{
+  const repo=candidate({});
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'unknown'],{
+    cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  assert.equal(result.status,2);
+  assert.equal(result.stderr,'Usage: node scripts/qualify.mjs candidate|local|native-corpus|native-containers|native-e2e\n');
+  assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
+});
+
+test('local qualification never passes the live lifecycle mode to its steps',()=>{
+  // Shell builtins only; the stub PATH holds no env or grep.
+  const record='if [ -n "${MAR_LIFECYCLE_MODE+x}${MAR_LIFECYCLE_EVIDENCE_DIR+x}" ]; then echo "$0" >> "${0%/*}/lifecycle-env"; fi\nexit 0';
+  const repo=candidate({docker:record,go:record,node:record,npm:record});
+  const {result}=qualify(repo,'local',{MAR_LIFECYCLE_MODE:'apply',MAR_LIFECYCLE_EVIDENCE_DIR:join(repo.repo,'.agent-layer/tmp/live')});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(existsSync(join(repo.bin,'lifecycle-env')),false,'a step saw MAR_LIFECYCLE_* variables');
+});
+
 test('unreadable native settings retain a terminal failure report without invoking providers',()=>{
   const repo=candidate({});
   const {result,report}=qualify(repo,'native-containers',{MAR_QUALIFICATION_SETTINGS:join(repo.repo,'missing.json')});

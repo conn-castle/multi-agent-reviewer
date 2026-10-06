@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -17,18 +20,90 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 )
 
-var errLivePlanReady = errors.New("live release plan validated; stopped before interruption")
+const (
+	liveLifecycleAccount = "333344445555"
+	liveLifecycleBucket  = "marassets-artifacts82dd59a1-83bwr83nzjve"
+	liveLifecycleTimeout = 35 * time.Minute
+)
+
+var (
+	errLivePlanReady   = errors.New("live release plan validated; stopped before interruption")
+	liveReleasePattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+)
 
 type liveLifecycleAudit struct {
 	*releaseCloud
-	mode, directory string
-	stopped         bool
-	expected        map[string]bool
+	mode, directory   string
+	stopped, executed bool
+	// expected holds the prepared execution ARNs; runs holds their run IDs,
+	// which identify the ECS tasks those executions started.
+	expected, runs map[string]bool
+}
+
+// liveLifecycleWorkflows and liveLifecycleTasks enforce the allowlist where
+// production interruption stops work, so work that starts after the
+// preflight (including hosted login tasks) is refused rather than stopped.
+type liveLifecycleWorkflows struct {
+	releaseWorkflows
+	audit *liveLifecycleAudit
+}
+
+func (w liveLifecycleWorkflows) StopExecution(ctx context.Context, in *sfn.StopExecutionInput, opts ...func(*sfn.Options)) (*sfn.StopExecutionOutput, error) {
+	if w.audit.mode != "apply" || !w.audit.expected[aws.ToString(in.ExecutionArn)] {
+		return nil, fmt.Errorf("unexpected active workflow; refusing test interruption: %s", aws.ToString(in.ExecutionArn))
+	}
+	return w.releaseWorkflows.StopExecution(ctx, in, opts...)
+}
+
+type liveLifecycleTasks struct {
+	releaseTasks
+	audit *liveLifecycleAudit
+}
+
+func (t liveLifecycleTasks) StopTask(ctx context.Context, in *ecs.StopTaskInput, opts ...func(*ecs.Options)) (*ecs.StopTaskOutput, error) {
+	refuse := fmt.Errorf("unverified task; refusing test interruption: %s", aws.ToString(in.Task))
+	if t.audit.mode != "apply" {
+		return nil, refuse
+	}
+	described, err := t.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: in.Cluster, Tasks: []string{aws.ToString(in.Task)}})
+	if err != nil {
+		return nil, err
+	}
+	if described == nil || len(described.Failures) != 0 || len(described.Tasks) != 1 || aws.ToString(described.Tasks[0].TaskArn) != aws.ToString(in.Task) || !t.audit.runs[taskRun(described.Tasks[0])] {
+		return nil, refuse
+	}
+	return t.releaseTasks.StopTask(ctx, in, opts...)
+}
+
+// taskRun returns the run ID of a review task's single cloud request, or ""
+// for any task that does not carry exactly one.
+func taskRun(task ecstypes.Task) string {
+	if task.Overrides == nil {
+		return ""
+	}
+	var requests []string
+	for _, c := range task.Overrides.ContainerOverrides {
+		for _, v := range c.Environment {
+			if aws.ToString(v.Name) == cloudstage.RequestEnv {
+				requests = append(requests, aws.ToString(v.Value))
+			}
+		}
+	}
+	var request struct {
+		RunID string `json:"run_id"`
+	}
+	if len(requests) != 1 || json.Unmarshal([]byte(requests[0]), &request) != nil {
+		return ""
+	}
+	return request.RunID
 }
 
 func (c *liveLifecycleAudit) save(name string, v any) error {
@@ -44,9 +119,12 @@ func (c *liveLifecycleAudit) interruptWork(ctx context.Context, stack *cfntypes.
 		return err
 	}
 	if c.mode == "plan" {
-		if err := c.save("plan-ready.json", map[string]any{"target": target, "stack_id": aws.ToString(stack.StackId), "baseline_release": releaseID(stack), "validated_at": time.Now().UTC(), "mutations_to_work": 0, "workflows": len(inventory.machines)}); err != nil {
+		if err := c.save("plan-ready.json", map[string]any{"target": target, "stack_id": aws.ToString(stack.StackId), "baseline_release": releaseID(stack), "validated_at": time.Now().UTC(), "mutations_to_work": 0, "state_machines": len(inventory.machines)}); err != nil {
 			return err
 		}
+		// updateStack keeps this unexecuted change set. Its name is derived from
+		// the release and the unchanged stack, so apply mode resumes this exact
+		// plan instead of creating another one.
 		return errLivePlanReady
 	}
 	// This test may interrupt only the explicitly prepared disposable test runs.
@@ -82,7 +160,46 @@ func (c *liveLifecycleAudit) ExecuteChangeSet(ctx context.Context, in *cloudform
 	if err := c.save("execute-start.json", map[string]any{"at": time.Now().UTC(), "change_set": aws.ToString(in.ChangeSetName)}); err != nil {
 		return nil, err
 	}
+	c.executed = true
 	return c.updateAPI.ExecuteChangeSet(ctx, in, opts...)
+}
+
+// reportInterruptions refuses plan, and an apply whose update this process
+// did not interrupt and execute itself, such as a resumed change set.
+func (c *liveLifecycleAudit) reportInterruptions(ctx context.Context, stack *cfntypes.Stack, out io.Writer) error {
+	if c.mode != "repair" && (c.mode != "apply" || !c.stopped || !c.executed) {
+		return errors.New("test refuses to report a release this process did not interrupt and execute")
+	}
+	return c.releaseCloud.reportInterruptions(ctx, stack, out)
+}
+
+// requireUnchangedTemplate proves the versioned template is the installed
+// one, so the qualification update changes only the release identity.
+func requireUnchangedTemplate(ctx context.Context, cf *cloudformation.Client, store *s3.Client, stack *cfntypes.Stack, templateURL string) error {
+	location, err := url.Parse(templateURL)
+	if err != nil || location.Scheme != "https" || location.Host != liveLifecycleBucket+".s3.us-east-1.amazonaws.com" || !strings.HasPrefix(location.Path, "/development/") || location.Query().Get("versionId") == "" {
+		return errors.New("unrecognized template location")
+	}
+	object, err := store.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(liveLifecycleBucket), Key: aws.String(strings.TrimPrefix(location.Path, "/")), VersionId: aws.String(location.Query().Get("versionId")), ExpectedBucketOwner: aws.String(liveLifecycleAccount)})
+	if err != nil {
+		return err
+	}
+	defer object.Body.Close()
+	var candidate, installed any
+	if err := json.NewDecoder(object.Body).Decode(&candidate); err != nil {
+		return err
+	}
+	current, err := cf.GetTemplate(ctx, &cloudformation.GetTemplateInput{StackName: stack.StackId, TemplateStage: cfntypes.TemplateStageOriginal})
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(aws.ToString(current.TemplateBody)), &installed); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(candidate, installed) {
+		return errors.New("candidate template differs from the installed template")
+	}
+	return nil
 }
 
 // TestLiveReleaseLifecycle exercises production planning, interruption and Check
@@ -96,7 +213,11 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 	if mode != "plan" && mode != "apply" && mode != "repair" {
 		t.Fatal("invalid mode")
 	}
-	directory := os.Getenv("MAR_LIFECYCLE_EVIDENCE_DIR")
+	// A go test timeout panic after ExecuteChangeSet would skip Check reporting.
+	if deadline, ok := t.Deadline(); ok && time.Until(deadline) < liveLifecycleTimeout+time.Minute {
+		t.Fatal("live lifecycle qualification requires go test -timeout=40m")
+	}
+	directory := filepath.Clean(os.Getenv("MAR_LIFECYCLE_EVIDENCE_DIR"))
 	if !filepath.IsAbs(directory) || !strings.Contains(filepath.ToSlash(directory), "/.agent-layer/tmp/") {
 		t.Fatal("absolute scratch directory required")
 	}
@@ -106,6 +227,7 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 	}
 	var build struct {
 		Candidate       string            `json:"candidate"`
+		Source          string            `json:"source"`
 		TemplateURL     string            `json:"template_url"`
 		Digests         map[string]string `json:"digests"`
 		StackID         string            `json:"baseline_stack_id"`
@@ -114,21 +236,33 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 	if err = json.Unmarshal(raw, &build); err != nil {
 		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(build.Candidate) || len(build.Digests) != 9 || !strings.HasPrefix(build.TemplateURL, "https://marassets-artifacts82dd59a1-83bwr83nzjve.s3.us-east-1.amazonaws.com/development/") || !strings.Contains(build.TemplateURL, "?versionId=") {
+	if !liveReleasePattern.MatchString(build.Candidate) || !liveReleasePattern.MatchString(build.Source) || len(build.Digests) != len(Targets) {
 		t.Fatal("unrecognized candidate/template")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
-	defer cancel()
+	for _, target := range Targets {
+		if !digestPattern.MatchString(build.Digests[target]) {
+			t.Fatal("invalid image digest")
+		}
+	}
+	// The release under test must be the qualified source this test runs from.
+	source, err := exec.Command("node", "../../scripts/qualify.mjs", "candidate").Output()
+	if err != nil || strings.TrimSpace(string(source)) != build.Source {
+		t.Fatalf("test source is not the qualified candidate source: %v", err)
+	}
 	if os.Getenv("AWS_REGION") != "us-east-1" {
 		t.Fatal("live lifecycle qualification is restricted to us-east-1")
 	}
-	cfg, err := AWSConfig(ctx, Options{Account: "333344445555", Region: "us-east-1", Profile: os.Getenv("AWS_PROFILE")})
+	ctx, cancel := context.WithTimeout(context.Background(), liveLifecycleTimeout)
+	defer cancel()
+	cfg, err := AWSConfig(ctx, Options{Account: liveLifecycleAccount, Region: "us-east-1", Profile: os.Getenv("AWS_PROFILE")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cf := cloudformation.NewFromConfig(cfg)
 	base := &releaseCloud{updateAPI: cf, resources: cf, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), reporter: lambda.NewFromConfig(cfg)}
-	audit := &liveLifecycleAudit{releaseCloud: base, mode: mode, directory: directory, expected: map[string]bool{}}
+	audit := &liveLifecycleAudit{releaseCloud: base, mode: mode, directory: directory, expected: map[string]bool{}, runs: map[string]bool{}}
+	base.workflows = liveLifecycleWorkflows{releaseWorkflows: base.workflows, audit: audit}
+	base.tasks = liveLifecycleTasks{releaseTasks: base.tasks, audit: audit}
 	stack, err := findStack(ctx, cf, "MultiAgentReviewer")
 	if err != nil || stack == nil {
 		t.Fatalf("owned stack unavailable: %v", err)
@@ -138,22 +272,26 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 	}
 	input := &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}
 	if mode != "repair" {
-		if releaseID(stack) != build.BaselineRelease {
-			t.Fatal("baseline release changed")
+		// An installed candidate would skip interruption and execution and only
+		// replay reports, which proves nothing about the release lifecycle.
+		if releaseID(stack) != build.BaselineRelease || build.BaselineRelease == build.Candidate {
+			t.Fatal("baseline release changed or already equals the candidate")
+		}
+		current := map[string]string{}
+		for _, parameter := range stack.Parameters {
+			current[aws.ToString(parameter.ParameterKey)] = aws.ToString(parameter.ParameterValue)
+		}
+		for _, target := range Targets {
+			if current[digestParameter(target)] != build.Digests[target] {
+				t.Fatal("candidate images differ from the installed images")
+			}
+			input.Parameters = append(input.Parameters, cfntypes.Parameter{ParameterKey: aws.String(digestParameter(target)), ParameterValue: aws.String(build.Digests[target])})
+		}
+		if err := requireUnchangedTemplate(ctx, cf, s3.NewFromConfig(cfg), stack, build.TemplateURL); err != nil {
+			t.Fatal(err)
 		}
 		input.TemplateURL = aws.String(build.TemplateURL)
 		input.Capabilities = []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}
-		for target, digest := range build.Digests {
-			if !regexp.MustCompile(`^sha256:[a-f0-9]{64}$`).MatchString(digest) || !map[string]bool{"trusted": true, "codex": true, "claude": true, "antigravity": true, "grok": true, "muse": true, "webhook": true, "review-status": true, "management": true}[target] {
-				t.Fatal("invalid image digest")
-			}
-			parts := strings.Split(target, "-")
-			key := ""
-			for _, part := range parts {
-				key += strings.ToUpper(part[:1]) + part[1:]
-			}
-			input.Parameters = append(input.Parameters, cfntypes.Parameter{ParameterKey: aws.String(key + "Digest"), ParameterValue: aws.String(digest)})
-		}
 	}
 	if mode == "apply" {
 		raw, err := os.ReadFile(filepath.Join(directory, "expected-interruptions.json"))
@@ -161,24 +299,38 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		var ids []string
-		if err = json.Unmarshal(raw, &ids); err != nil || len(ids) != 2 {
+		if err = json.Unmarshal(raw, &ids); err != nil || len(ids) == 0 {
 			t.Fatal("explicit owned test execution list required")
 		}
 		inventory, err := audit.inventory(ctx, stack)
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Confirm every prepared review is running before any change set exists.
 		for _, id := range ids {
-			matches := false
-			for _, machine := range inventory.reviews {
-				matches = matches || executionBelongs(id, machine)
+			machine := ""
+			for _, review := range inventory.reviews {
+				if executionBelongs(id, review) {
+					machine = review
+				}
 			}
-			if !matches || audit.expected[id] {
+			if machine == "" || audit.expected[id] {
 				t.Fatal("expected execution identity is not a unique owned review")
 			}
+			execution, err := audit.execution(ctx, id, machine)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var request struct {
+				RunID string `json:"run_id"`
+			}
+			if execution.Status != sfntypes.ExecutionStatusRunning || json.Unmarshal([]byte(aws.ToString(execution.Input)), &request) != nil || request.RunID == "" {
+				t.Fatal("expected execution is not a running identified review")
+			}
 			audit.expected[id] = true
+			audit.runs[request.RunID] = true
 		}
-		// Candidate identity, qualification and CLI freshness are required by the outer launcher.
+		// CLI freshness is required by the outer launcher.
 	} else if mode == "repair" && releaseID(stack) != build.Candidate {
 		t.Fatal("requested release is not installed")
 	}
@@ -192,6 +344,9 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode == "apply" && (!audit.stopped || !audit.executed) {
+		t.Fatal("apply completed without this process interrupting work and executing the update")
 	}
 	if err := audit.save(mode+"-complete.json", map[string]any{"at": time.Now().UTC(), "target": build.Candidate, "outputs": outputs, "production_boundary": "ensureStack"}); err != nil {
 		t.Fatal(err)
