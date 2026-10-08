@@ -108,7 +108,7 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 }
 
 func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionRequest) (string, error) {
-	if a.InstallationID != c.InstallationID || a.AppID != c.AppID || a.SenderID <= 0 || a.CheckID <= 0 || a.Generation < 0 || !artifacts.ValidID(a.RunID) || !artifacts.ValidSHA256(a.Delivery) || (a.Action != "requested_action" && a.Action != "rerequested") || (a.Action == "requested_action" && a.Identifier != reviewstatus.ResumeAction) {
+	if !c.validAction(a) {
 		return "", failure.New("invalid resume action identity")
 	}
 	allowed, err := c.Authorize(ctx, a.SenderID)
@@ -123,23 +123,56 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 		return "", err
 	}
 	if root.RunID == "" {
-		// A capped head's skipped Check never gets a root: nothing ran.
-		if capped, err := c.limitReached(ctx, a.RunID); err != nil || capped {
-			if capped {
-				slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "review_limit_reached")
-			}
-			return "", err
-		}
-		// The completed Check can exist before Offer registers a root. Do not
-		// record this delivery: success would drop the click, and a receipt
-		// would stop the asynchronous retry from spending it once the root
-		// exists. The same applies to requested_action. A Check that never
-		// gets a root exhausts those retries unused.
-		slog.InfoContext(ctx, "review_resume_stale_check", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "no_recovery_root")
-		return "", failure.New("recovery root is not registered yet")
+		return "", c.withoutRoot(ctx, a)
 	}
+	r, err := c.verify(ctx, a, root)
+	if err != nil {
+		return "", err
+	}
+	return r.handle(ctx)
+}
+
+func (c Controller) validAction(a reviewstatus.CheckActionRequest) bool {
+	return a.InstallationID == c.InstallationID && a.AppID == c.AppID &&
+		a.SenderID > 0 && a.CheckID > 0 && a.Generation >= 0 &&
+		artifacts.ValidID(a.RunID) && artifacts.ValidSHA256(a.Delivery) &&
+		(a.Action == "requested_action" || a.Action == "rerequested") &&
+		(a.Action != "requested_action" || a.Identifier == reviewstatus.ResumeAction)
+}
+
+func (c Controller) withoutRoot(ctx context.Context, a reviewstatus.CheckActionRequest) error {
+	// A capped head's skipped Check never gets a root: nothing ran.
+	if capped, err := c.limitReached(ctx, a.RunID); err != nil || capped {
+		if capped {
+			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "review_limit_reached")
+		}
+		return err
+	}
+	// The completed Check can exist before Offer registers a root. Do not
+	// record this delivery: success would drop the click, and a receipt
+	// would stop the asynchronous retry from spending it once the root
+	// exists. The same applies to requested_action. A Check that never
+	// gets a root exhausts those retries unused.
+	slog.InfoContext(ctx, "review_resume_stale_check", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "no_recovery_root")
+	return failure.New("recovery root is not registered yet")
+}
+
+// resume holds one verified delivery for an existing recovery root.
+type resume struct {
+	c       Controller
+	a       reviewstatus.CheckActionRequest
+	root    reviewprogress.Recovery
+	machine string
+	req     cloudstage.PrepareRequest
+	raw     []byte
+	run     prepare.Manifest
+	gh      reviewstatus.GitHub
+	bot     string
+}
+
+func (c Controller) verify(ctx context.Context, a reviewstatus.CheckActionRequest, root reviewprogress.Recovery) (*resume, error) {
 	if !strings.Contains(root.OriginalExecution, ":execution:") {
-		return "", failure.New("original workflow identity is invalid")
+		return nil, failure.New("original workflow identity is invalid")
 	}
 	// A recovery runs on its original execution's workflow, so it never moves
 	// a review between the live and resume-canary workflows; IAM limits the
@@ -147,181 +180,222 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	// local because this Lambda reports both live and canary workflows.
 	machine := strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
 	if c.Machine != "" && machine != c.Machine {
-		return "", failure.New("original execution is not on the configured recovery workflow")
+		return nil, failure.New("original execution is not on the configured recovery workflow")
 	}
 	req, raw, err := c.input(ctx, root)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	run, err := stageRun(ctx, c.Store, c.Bucket, a.RunID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if a.Generation > root.Generation || (a.Generation == 0 && a.CheckID != root.CheckID) || (a.Generation > 0 && a.Generation == root.Generation && a.CheckID != root.LatestCheckID) {
-		return "", failure.New("requested Check does not match root Check record")
+		return nil, failure.New("requested Check does not match root Check record")
 	}
 	if a.Repository != req.Repository || a.RepositoryID != run.Repository.ID || a.Head != run.HeadCommit {
-		return "", failure.New("resume event differs from canonical run")
+		return nil, failure.New("resume event differs from canonical run")
 	}
 	gh, err := c.GitHub(ctx, req.Repository)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	check, err := gh.ReadCheck(ctx, req.Repository, a.CheckID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if check.ID != a.CheckID || check.App.ID != c.AppID || check.RunID != reviewstatus.CheckExternalID(a.RunID, a.Generation) || check.Head != run.HeadCommit || check.Name != reviewstatus.CheckName {
-		return "", failure.New("GitHub Check differs from canonical run")
+		return nil, failure.New("GitHub Check differs from canonical run")
 	}
-	seen, err := c.Progress.RecoveryDelivery(ctx, a.RunID, a.Delivery)
+	return &resume{c: c, a: a, root: root, machine: machine, req: req, raw: raw, run: run, gh: gh, bot: check.App.Slug + "[bot]"}, nil
+}
+
+func (r *resume) handle(ctx context.Context) (string, error) {
+	seen, err := r.c.Progress.RecoveryDelivery(ctx, r.a.RunID, r.a.Delivery)
 	if err != nil {
 		return "", err
 	}
 	// Until its successor Check is recorded, the predecessor can finish or
 	// join that already-claimed attempt. It can never allocate another generation.
-	if a.Generation < root.Generation && !(a.Generation == root.Generation-1 && root.LatestCheckID == 0) {
-		if err := c.Progress.RememberRecoveryDelivery(ctx, root, a.Delivery); err != nil {
+	if r.a.Generation < r.root.Generation && !(r.a.Generation == r.root.Generation-1 && r.root.LatestCheckID == 0) {
+		if err := r.remember(ctx); err != nil {
 			return "", err
 		}
-		slog.InfoContext(ctx, "review_resume_stale_check", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "latest_generation", root.Generation)
+		slog.InfoContext(ctx, "review_resume_stale_check", "run_id", r.a.RunID, "check_id", r.a.CheckID, "generation", r.a.Generation, "latest_generation", r.root.Generation)
 		return "", nil
 	}
-	published, err := gh.Published(ctx, req.Repository, req.PullNumber, finalize.MarkerLine(a.RunID), run.HeadCommit, check.App.Slug+"[bot]")
+	published, err := r.gh.Published(ctx, r.req.Repository, r.req.PullNumber, finalize.MarkerLine(r.a.RunID), r.run.HeadCommit, r.bot)
 	if err != nil {
 		return "", err
 	}
 	if published {
-		return root.Execution, nil
+		return r.root.Execution, nil
 	}
-	ex, err := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(root.Execution)})
+	ex, err := r.c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(r.root.Execution)})
 	var absent *st.ExecutionDoesNotExist
-	if errors.As(err, &absent) && root.Generation > 0 && root.LatestCheckID == 0 {
-		if e := c.Progress.RememberRecoveryDelivery(ctx, root, a.Delivery); e != nil {
-			return "", e
-		}
-		// The claim may have succeeded before launch response was lost. Never
-		// allocate another generation; start this exact immutable input again.
-		if err := c.predecessorStopped(ctx, machine, req, root); err != nil {
-			return "", err
-		}
-		if allowed, e := c.Authorize(ctx, a.SenderID); e != nil {
-			return "", e
-		} else if !allowed {
-			return "", nil
-		}
-		return root.Execution, c.start(ctx, machine, root, raw)
+	if errors.As(err, &absent) && r.root.Generation > 0 && r.root.LatestCheckID == 0 {
+		return r.relaunch(ctx)
 	}
 	if err != nil {
-		return "", artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", root.Execution, err)
+		return "", artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", r.root.Execution, err)
 	}
 	if ex.Status == st.ExecutionStatusRunning {
-		if err := c.Progress.RememberRecoveryDelivery(ctx, root, a.Delivery); err != nil {
+		if err := r.remember(ctx); err != nil {
 			return "", err
 		}
-		return root.Execution, nil
+		return r.root.Execution, nil
 	}
-	if seen || a.Generation < root.Generation {
-		return root.Execution, nil
+	if seen || r.a.Generation < r.root.Generation {
+		return r.root.Execution, nil
 	}
-	evidence, err := Inspect(ctx, c.Store, req)
+	return r.launchNext(ctx)
+}
+
+func (r *resume) remember(ctx context.Context) error {
+	return r.c.Progress.RememberRecoveryDelivery(ctx, r.root, r.a.Delivery)
+}
+
+func (r *resume) relaunch(ctx context.Context) (string, error) {
+	if err := r.remember(ctx); err != nil {
+		return "", err
+	}
+	// The claim may have succeeded before launch response was lost. Never
+	// allocate another generation; start this exact immutable input again.
+	if err := r.c.predecessorStopped(ctx, r.machine, r.req, r.root); err != nil {
+		return "", err
+	}
+	return r.c.authorizedStart(ctx, r.a.SenderID, r.machine, r.root, r.raw)
+}
+
+func (r *resume) launchNext(ctx context.Context) (string, error) {
+	evidence, err := Inspect(ctx, r.c.Store, r.req)
 	if err != nil {
 		if errors.Is(err, ErrIneligible) {
-			if e := c.Progress.RememberRecoveryDelivery(ctx, root, a.Delivery); e != nil {
+			if e := r.remember(ctx); e != nil {
 				return "", e
 			}
-			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", reviewer.FailureMessage(err))
+			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", r.a.RunID, "check_id", r.a.CheckID, "generation", r.a.Generation, "reason", reviewer.FailureMessage(err))
 			return "", nil
 		}
 		return "", err
 	}
-	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, root.Execution, a.RunID); err != nil {
+	if err := Stopped(ctx, r.c.SFN, r.c.Tasks, r.c.Cluster, r.root.Execution, r.a.RunID); err != nil {
 		return "", err
 	}
-	// Every new generation uses the deployed release with the original settings.
-	if err := cloudstage.HydrateExecution(ctx, c.Store, &req); err != nil {
-		return "", err
-	}
-	generation := root.Generation + 1
-	original := manifests.FixedObjectIdentity{SizeBytes: root.Input.SizeBytes, SHA256: root.Input.SHA256}
-	if req.Recovery != nil {
-		original = req.Recovery.OriginalInput
-	}
-	req.Recovery = &cloudstage.RecoveryReference{RequestedBy: a.SenderID, Generation: generation, OriginalInput: original, PreviousInput: root.Input}
-	req.StoredInputPath = cloudstage.RecoveryInputPath(generation)
-	req.NormalizationAttemptID = attemptID(a.RunID, generation, "normalization")
-	for i := range req.Providers {
-		p := &req.Providers[i]
-		p.ReuseNative = evidence.Providers[i].Manifest.Outcome == "success"
-		if !p.ReuseNative {
-			p.ProviderAttemptID = attemptID(a.RunID, generation, p.ReviewerKey())
-		}
-	}
-	snap, err := c.Deployment(ctx)
+	generation := r.root.Generation + 1
+	req, err := r.nextRequest(ctx, r.req, evidence, generation)
 	if err != nil {
 		return "", err
 	}
-	req.Deployment, err = deployment.Retain(ctx, c.Store, c.Bucket, snap)
+	input, err := r.writeInput(ctx, req, generation)
 	if err != nil {
 		return "", err
 	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		return "", err
-	}
-	size, sum := artifacts.HashBytes(body)
-	if size > artifacts.MaxManifestBytes {
-		return "", failure.New("recovery input exceeds immutable manifest limit")
-	}
-	key, _ := artifacts.RunKey(a.RunID, req.StoredInputPath)
-	err = c.Store.PutImmutable(ctx, c.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
-	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
-		// An interrupted pre-claim write pins this generation's deployment too.
-		var b bytes.Buffer
-		size, sum, err = c.Store.GetExact(ctx, c.Bucket, key, &b, artifacts.MaxManifestBytes)
-		if err != nil {
-			return "", err
-		}
-		var previous cloudstage.PrepareRequest
-		if err = manifests.DecodeJSON(b.Bytes(), &previous); err != nil {
-			return "", err
-		}
-		if previous.Recovery == nil || previous.Recovery.Generation != generation || previous.Recovery.PreviousInput != root.Input || previous.RunID != a.RunID || previous.Bucket != c.Bucket {
-			return "", failure.New("recovery generation input conflicts")
-		}
-		req = previous
-	}
-	if err != nil {
-		return "", err
-	}
-	next := reviewprogress.Recovery{CheckID: root.CheckID, RunID: a.RunID, Generation: generation, OriginalExecution: root.OriginalExecution, Execution: executionARN(machine, fmt.Sprintf("resume-%s-%d", a.RunID, generation)), Input: manifests.ObjectIdentity{Path: req.StoredInputPath, SizeBytes: size, SHA256: sum}}
-	claimed, err := c.Progress.ClaimRecovery(ctx, next, a.Delivery)
+	next := reviewprogress.Recovery{CheckID: r.root.CheckID, RunID: r.a.RunID, Generation: generation, OriginalExecution: r.root.OriginalExecution, Execution: resumeExecution(r.machine, r.a.RunID, generation), Input: input}
+	claimed, err := r.c.Progress.ClaimRecovery(ctx, next, r.a.Delivery)
 	if err != nil {
 		return "", err
 	}
 	if !claimed {
-		winner, e := c.Progress.Recovery(ctx, a.RunID)
+		winner, e := r.c.Progress.Recovery(ctx, r.a.RunID)
 		if e != nil {
 			return "", e
 		}
 		if winner.Generation < next.Generation {
 			return "", failure.New("recovery claim conflict has no winning generation")
 		}
-		if e := c.Progress.RememberRecoveryDelivery(ctx, winner, a.Delivery); e != nil {
+		if e := r.c.Progress.RememberRecoveryDelivery(ctx, winner, r.a.Delivery); e != nil {
 			return "", e
 		}
-		return c.Handle(ctx, a)
+		return r.c.Handle(ctx, r.a)
 	}
-	_, raw, err = c.input(ctx, next)
+	_, raw, err := r.c.input(ctx, next)
 	if err != nil {
 		return "", err
 	}
-	if allowed, e := c.Authorize(ctx, a.SenderID); e != nil {
-		return "", e
-	} else if !allowed {
+	return r.c.authorizedStart(ctx, r.a.SenderID, r.machine, next, raw)
+}
+
+func (r *resume) nextRequest(ctx context.Context, req cloudstage.PrepareRequest, evidence Evidence, generation int64) (cloudstage.PrepareRequest, error) {
+	// Every new generation uses the deployed release with the original settings.
+	if err := cloudstage.HydrateExecution(ctx, r.c.Store, &req); err != nil {
+		return cloudstage.PrepareRequest{}, err
+	}
+	original := manifests.FixedObjectIdentity{SizeBytes: r.root.Input.SizeBytes, SHA256: r.root.Input.SHA256}
+	if req.Recovery != nil {
+		original = req.Recovery.OriginalInput
+	}
+	req.Recovery = &cloudstage.RecoveryReference{RequestedBy: r.a.SenderID, Generation: generation, OriginalInput: original, PreviousInput: r.root.Input}
+	req.StoredInputPath = cloudstage.RecoveryInputPath(generation)
+	req.NormalizationAttemptID = attemptID(r.a.RunID, generation, "normalization")
+	for i := range req.Providers {
+		p := &req.Providers[i]
+		p.ReuseNative = evidence.Providers[i].Manifest.Outcome == "success"
+		if !p.ReuseNative {
+			p.ProviderAttemptID = attemptID(r.a.RunID, generation, p.ReviewerKey())
+		}
+	}
+	snap, err := r.c.Deployment(ctx)
+	if err != nil {
+		return cloudstage.PrepareRequest{}, err
+	}
+	req.Deployment, err = deployment.Retain(ctx, r.c.Store, r.c.Bucket, snap)
+	if err != nil {
+		return cloudstage.PrepareRequest{}, err
+	}
+	return req, nil
+}
+
+func (r *resume) writeInput(ctx context.Context, req cloudstage.PrepareRequest, generation int64) (manifests.ObjectIdentity, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return manifests.ObjectIdentity{}, err
+	}
+	size, sum := artifacts.HashBytes(body)
+	if size > artifacts.MaxManifestBytes {
+		return manifests.ObjectIdentity{}, failure.New("recovery input exceeds immutable manifest limit")
+	}
+	key, _ := artifacts.RunKey(r.a.RunID, req.StoredInputPath)
+	err = r.c.Store.PutImmutable(ctx, r.c.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
+	if errors.Is(err, artifacts.ErrAlreadyExists) || errors.Is(err, artifacts.ErrConditionalConflict) {
+		return r.reuseInput(ctx, key, generation)
+	}
+	if err != nil {
+		return manifests.ObjectIdentity{}, err
+	}
+	return manifests.ObjectIdentity{Path: req.StoredInputPath, SizeBytes: size, SHA256: sum}, nil
+}
+
+func (r *resume) reuseInput(ctx context.Context, key string, generation int64) (manifests.ObjectIdentity, error) {
+	// An interrupted pre-claim write pins this generation's deployment too.
+	var b bytes.Buffer
+	size, sum, err := r.c.Store.GetExact(ctx, r.c.Bucket, key, &b, artifacts.MaxManifestBytes)
+	if err != nil {
+		return manifests.ObjectIdentity{}, err
+	}
+	var previous cloudstage.PrepareRequest
+	if err := manifests.DecodeJSON(b.Bytes(), &previous); err != nil {
+		return manifests.ObjectIdentity{}, err
+	}
+	if previous.Recovery == nil || previous.Recovery.Generation != generation || previous.Recovery.PreviousInput != r.root.Input || previous.RunID != r.a.RunID || previous.Bucket != r.c.Bucket {
+		return manifests.ObjectIdentity{}, failure.New("recovery generation input conflicts")
+	}
+	return manifests.ObjectIdentity{Path: previous.StoredInputPath, SizeBytes: size, SHA256: sum}, nil
+}
+
+func (c Controller) authorizedStart(ctx context.Context, sender int64, machine string, r reviewprogress.Recovery, raw []byte) (string, error) {
+	allowed, err := c.Authorize(ctx, sender)
+	if err != nil {
+		return "", err
+	}
+	if !allowed {
 		return "", nil
 	}
-	return next.Execution, c.start(ctx, machine, next, raw)
+	return r.Execution, c.start(ctx, machine, r, raw)
+}
+
+func resumeExecution(machine, run string, generation int64) string {
+	return executionARN(machine, fmt.Sprintf("resume-%s-%d", run, generation))
 }
 
 // limitReached reports whether admission recorded this run as a capped head.
@@ -436,7 +510,7 @@ func (c Controller) predecessorStopped(ctx context.Context, machine string, req 
 	}
 	previous := r.OriginalExecution
 	if r.Generation > 1 {
-		previous = executionARN(machine, fmt.Sprintf("resume-%s-%d", r.RunID, r.Generation-1))
+		previous = resumeExecution(machine, r.RunID, r.Generation-1)
 	}
 	return Stopped(ctx, c.SFN, c.Tasks, c.Cluster, previous, r.RunID)
 }
