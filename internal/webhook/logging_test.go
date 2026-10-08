@@ -16,13 +16,16 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
 func TestEveryWebhookExitRecordsReceiptAndDecision(t *testing.T) {
@@ -581,5 +584,200 @@ func TestUnscreenedServiceErrorCodeIsNotLogged(t *testing.T) {
 	}
 	if decision := lastRecord(t, &logs, "webhook_decision"); decision["error_code"] != "ServiceQuotaExceededException" {
 		t.Fatalf("screened code dropped: %v", decision)
+	}
+}
+
+func TestPreviouslyUnexecutedDeliveryExits(t *testing.T) {
+	for _, tc := range []struct {
+		name, decision, reason, key string
+		status                      int
+		value                       any
+		mutate                      func(*Handler, *events.LambdaFunctionURLRequest)
+	}{
+		{"empty secret", "failed", "webhook authentication unavailable; redeliver from GitHub after resolving configuration", "operation", 503, "load_webhook_secret", func(h *Handler, _ *events.LambdaFunctionURLRequest) {
+			h.Secret = func(context.Context) ([]byte, error) { return nil, nil }
+		}},
+		{"invalid JSON", "rejected", "invalid delivery", "authenticated", 400, true, func(_ *Handler, r *events.LambdaFunctionURLRequest) {
+			*r = signedBody("{", signature("{"))
+		}},
+		{"closed state", "ignored", "closed pull request ignored", "action", 200, "opened", func(_ *Handler, r *events.LambdaFunctionURLRequest) {
+			body := strings.Replace(r.Body, `"state":"open"`, `"state":"closed"`, 1)
+			*r = signedBody(body, signature(body))
+		}},
+		{"closed state before invalid number", "ignored", "closed pull request ignored", "pull_number", 200, float64(0), func(_ *Handler, r *events.LambdaFunctionURLRequest) {
+			body := strings.Replace(r.Body, `"state":"open"`, `"state":"closed"`, 1)
+			body = strings.Replace(body, `"number":79`, `"number":0`, 1)
+			*r = signedBody(body, signature(body))
+		}},
+		{"closed action", "ignored", "action ignored", "action", 200, "closed", func(_ *Handler, r *events.LambdaFunctionURLRequest) { *r = signedRequest("closed") }},
+		{"invalid repository", "rejected", "invalid repository", "repository_id", 400, float64(42), func(_ *Handler, r *events.LambdaFunctionURLRequest) {
+			body := strings.Replace(r.Body, "acme/widget", "bad", 1)
+			*r = signedBody(body, signature(body))
+		}},
+		{"invalid repository before missing delivery", "rejected", "invalid repository", "repository_id", 400, float64(42), func(_ *Handler, r *events.LambdaFunctionURLRequest) {
+			body := strings.Replace(r.Body, "acme/widget", "bad", 1)
+			*r = signedBody(body, signature(body))
+			delete(r.Headers, "x-github-delivery")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := productionLogs(t)
+			starter := &fakeStarter{}
+			h := testHandler(starter)
+			store := &recordingStore{objects: map[string][]byte{}}
+			h.Store, h.Deployment = store, testDeployment
+			resumes := 0
+			h.Resume = func(context.Context, reviewstatus.CheckActionRequest) error { resumes++; return nil }
+			r := signedRequest("opened")
+			tc.mutate(&h, &r)
+			out, err := h.Handle(context.Background(), r)
+			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason || len(starter.calls) != 0 || store.puts != 0 || len(store.objects) != 0 || resumes != 0 {
+				t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d resumes=%d", out, err, len(starter.calls), store.puts, len(store.objects), resumes)
+			}
+			decision := lastRecord(t, logs, "webhook_decision")
+			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision[tc.key] != tc.value {
+				t.Fatalf("decision = %v", decision)
+			}
+			if tc.name == "empty secret" && (decision["error_code"] != "unavailable" || decision["detail"] != "webhook secret unavailable") {
+				t.Fatalf("empty secret lost its authored failure: %v", decision)
+			}
+		})
+	}
+}
+
+type webhookServiceError struct{ requestID string }
+
+func (e webhookServiceError) Error() string            { return "service failure" }
+func (e webhookServiceError) ServiceRequestID() string { return e.requestID }
+func (e webhookServiceError) HTTPStatusCode() int      { return 429 }
+
+func TestDecisionServiceIdentityIsScreened(t *testing.T) {
+	for _, id := range []string{"request-1", "unsafe request\n"} {
+		t.Run(id, func(t *testing.T) {
+			logs := productionLogs(t)
+			starter := &fakeStarter{}
+			h := testHandler(starter)
+			store := &recordingStore{objects: map[string][]byte{}}
+			h.Store, h.Deployment = store, testDeployment
+			h.Secret = func(context.Context) ([]byte, error) {
+				return nil, fmt.Errorf("secret loading: %w", webhookServiceError{requestID: id})
+			}
+			out, err := h.Handle(context.Background(), signedRequest("opened"))
+			reason := "webhook authentication unavailable; redeliver from GitHub after resolving configuration"
+			if err != nil || out.StatusCode != 503 || out.Body != reason || len(starter.calls) != 0 || store.puts != 0 || len(store.objects) != 0 {
+				t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d", out, err, len(starter.calls), store.puts, len(store.objects))
+			}
+			decision := lastRecord(t, logs, "webhook_decision")
+			if decision["decision"] != "failed" || decision["reason"] != reason || decision["service_http_status"] != float64(429) {
+				t.Fatalf("decision = %v", decision)
+			}
+			requestID, present := decision["service_request_id"]
+			if id == "request-1" {
+				if !present || requestID != id {
+					t.Fatalf("safe service request ID omitted: %v", decision)
+				}
+			} else if present || strings.Contains(logs.String(), "unsafe request") {
+				t.Fatalf("unsafe service request ID copied: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestDecisionLogsOnlyValidEventSHAs(t *testing.T) {
+	for _, tc := range []struct {
+		name, head, base   string
+		wantHead, wantBase bool
+	}{
+		{"valid", strings.Repeat("a", 40), strings.Repeat("B", 40), true, true},
+		{"invalid head", strings.Repeat("z", 40), strings.Repeat("b", 40), false, true},
+		{"short base", strings.Repeat("a", 40), "short", true, false},
+		{"both invalid", "short", strings.Repeat("z", 40), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := productionLogs(t)
+			starter := &fakeStarter{}
+			h := testHandler(starter)
+			store := &recordingStore{objects: map[string][]byte{}}
+			h.Store, h.Deployment = store, testDeployment
+			body := fmt.Sprintf(`{"action":"edited","number":79,"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"pull_request":{"state":"open","head":{"sha":%q},"base":{"sha":%q}}}`, tc.head, tc.base)
+			out, err := h.Handle(context.Background(), signedBody(body, signature(body)))
+			if err != nil || out.StatusCode != 200 || out.Body != "action ignored" || len(starter.calls) != 0 || store.puts != 0 || len(store.objects) != 0 {
+				t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d", out, err, len(starter.calls), store.puts, len(store.objects))
+			}
+			decision := lastRecord(t, logs, "webhook_decision")
+			if decision["decision"] != "ignored" || decision["reason"] != "action ignored" {
+				t.Fatalf("decision = %v", decision)
+			}
+			for _, sha := range []struct {
+				key, value string
+				present    bool
+			}{{"event_head", tc.head, tc.wantHead}, {"event_base", tc.base, tc.wantBase}} {
+				value, present := decision[sha.key]
+				if present != sha.present || (present && value != sha.value) {
+					t.Fatalf("%s = %v (present %t), want %q (present %t)", sha.key, value, present, sha.value, sha.present)
+				}
+			}
+		})
+	}
+}
+
+type arnStarter struct {
+	*fakeStarter
+	arn string
+}
+
+func (s arnStarter) StartExecution(ctx context.Context, in *sfn.StartExecutionInput, opts ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
+	out, err := s.fakeStarter.StartExecution(ctx, in, opts...)
+	out.ExecutionArn = &s.arn
+	return out, err
+}
+
+func TestDecisionLogsExecutionARNIncludingRedelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name, decision, reason string
+		status                 int
+		err                    error
+	}{
+		{"accepted", "accepted", "review trigger accepted", 202, nil},
+		{"already accepted", "already_accepted", "delivery already accepted", 200, &types.ExecutionAlreadyExists{}},
+		{"failed", "failed", "workflow could not be started; redeliver from GitHub", 503, errors.New("start failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := productionLogs(t)
+			starter := &fakeStarter{err: tc.err}
+			h := testHandler(starter)
+			h.SFN = arnStarter{fakeStarter: starter, arn: "arn:execution"}
+			out, err := h.Handle(context.Background(), signedRequest("opened"))
+			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason || len(starter.calls) != 1 {
+				t.Fatalf("response=%+v err=%v starts=%d", out, err, len(starter.calls))
+			}
+			decision := lastRecord(t, logs, "webhook_decision")
+			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision["execution_arn"] != "arn:execution" {
+				t.Fatalf("decision = %v", decision)
+			}
+			completion := lastRecord(t, logs, "webhook_operation_completed")
+			if completion["operation"] != "start_workflow" || completion["success"] != (tc.status != 503) {
+				t.Fatalf("start completion = %v", completion)
+			}
+		})
+	}
+}
+
+func TestStoreRejectionIsNotAcknowledged(t *testing.T) {
+	logs := productionLogs(t)
+	starter := &fakeStarter{}
+	h := testHandler(starter)
+	id := sha256.Sum256([]byte("delivery-1"))
+	key := "runs/" + hex.EncodeToString(id[:])[:16] + "/" + cloudstage.StoredInputPath
+	store := &recordingStore{objects: map[string][]byte{}, putErrFor: map[string]error{key: failure.New("input rejected")}}
+	h.Store, h.Deployment = store, testDeployment
+	out, err := h.Handle(context.Background(), signedRequest("opened"))
+	reason := "review input rejected; see the webhook decision detail"
+	if err != nil || out.StatusCode != 500 || out.Body != reason || len(starter.calls) != 0 || store.puts != 2 || len(store.objects) != 1 || store.objects[key] != nil {
+		t.Fatalf("response=%+v err=%v starts=%d puts=%d objects=%d", out, err, len(starter.calls), store.puts, len(store.objects))
+	}
+	decision := lastRecord(t, logs, "webhook_decision")
+	if decision["decision"] != "failed" || decision["reason"] != reason || decision["operation"] != "store_execution_input" || decision["error_code"] != "unavailable" || decision["detail"] != "execution input could not be stored" {
+		t.Fatalf("decision = %v", decision)
 	}
 }
