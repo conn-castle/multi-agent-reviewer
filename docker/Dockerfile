@@ -109,13 +109,13 @@ FROM runtime-base AS grok
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=grok-1.0.46
+ENV MAR_NATIVE_VERSION=grok-1.0.50
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:41626a53292324140b92556b9d42ff5542e3dcd04aff85eafb8689dd4adb44fc \
+ADD --checksum=sha256:c80de0155706ff2d995623887b102f2d0abd2c62b2643dea3a0cebaf7dd724d5 \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.46-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.50-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok
 

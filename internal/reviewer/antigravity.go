@@ -54,19 +54,11 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		}
 	}()
 	runtime := inv.projectedRuntime
+	appData, err := projectAntigravityHome(runtime)
+	if err != nil {
+		return inv.finish(err)
+	}
 	diagnosticPath := filepath.Join(runtime.Work, "native-debug.log")
-	// Native CLI reads $HOME/.gemini/{antigravity-cli,config}. The workspace
-	// auth dir uses that same layout under .agy. In containers, 1.1.25 uses
-	// file-backed antigravity-oauth-token instead of Secret Service.
-	geminiHome := filepath.Join(runtime.Home, ".gemini")
-	_ = os.RemoveAll(geminiHome)
-	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
-		return inv.finish(classified(provider, "runtime", LaunchFailed, "could not project Antigravity home state"))
-	}
-	appData := runtime.Auth
-	if nested := filepath.Join(runtime.Auth, "antigravity-cli"); isDir(nested) {
-		appData = nested
-	}
 	args := []string{
 		"--log-file", diagnosticPath,
 		"--print", reviewInstruction(req),
@@ -95,103 +87,161 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		DiagnosticSources: []DiagnosticSource{fixedDiagnostic(diagnosticPath)},
 		capture:           capture,
 	}
-	conversation := ""
-	for attempt := 1; attempt <= 2; attempt++ {
-		if capture != nil {
-			capture.mu.Lock()
-			capture.invocation = attempt
-			capture.mu.Unlock()
-		}
-		result, runErr := r.runner().Run(ctx, spec)
-		if attempt == 1 {
-			overall.StartedAt = result.StartedAt
-		}
-		if !result.ExitedAt.IsZero() {
-			overall.ExitedAt, overall.ExitCode, overall.Signal = result.ExitedAt, result.ExitCode, result.Signal
-		}
-		session, status, nativeError := antigravitySession(result.Stdout)
-		// A contradictory diagnostic is not evidence of a transient failure.
-		_, _, authFailure := classifyProcessFailure(provider, ProcessResult{Stderr: result.Stderr})
-		diagnostic := strings.ToLower(string(result.Stderr))
-		terminalDiagnostic := authFailure || strings.Contains(diagnostic, "permission denied") ||
-			strings.Contains(diagnostic, "invalid model") || strings.Contains(diagnostic, "unknown model")
-		// Some CLI versions exit nonzero after a terminal model API failure;
-		// its declared ERROR result still explains that exit. Read it before
-		// classification zeroes the captured streams.
-		var exitResult error
-		if result.ExitCode != 0 && result.Signal == "" {
-			var unused []byte
-			unused, exitResult = extractAntigravityResult(result.Stdout)
-			zero(unused)
-		}
-		err := classifyNativeFailure(provider, "print", result, runErr)
-		var exited, exitFailure *Error
-		if errors.As(exitResult, &exited) && exited.Classification == NativeFailed && errors.As(err, &exitFailure) && exitFailure.Reason == "native_exit_nonzero" {
-			exited.ExitCode = exitFailure.ExitCode
-			err = exited
-		}
-		var body []byte
-		if err == nil {
-			body, err = extractAntigravityResult(result.Stdout)
-		}
-		if err == nil && attempt == 2 && (session == "" || session != conversation) {
-			err = classifiedReason(provider, "native_result", InvalidOutput, "continuation did not confirm the original conversation", "continuation_identity_mismatch")
-		}
-		if ctx.Err() != nil {
-			err = classifyRunError(provider, "print", ctx.Err())
-		}
-		// A continuation reuses the original phases; the invocation number
-		// tells its failure apart from the first invocation's.
-		var failed *Error
-		if errors.As(err, &failed) {
-			failed.Invocation = attempt
-		}
-		if capture != nil {
-			invocation := EvidenceInvocation{
-				Number: attempt, ExitCode: result.ExitCode, Signal: result.Signal,
-				Outcome: string(Classify(err)), NativeStatus: status, ConversationID: session,
-			}
-			if !result.StartedAt.IsZero() && !result.ExitedAt.IsZero() {
-				start, end := result.StartedAt.UTC(), result.ExitedAt.UTC()
-				elapsed := end.Sub(start).Milliseconds()
-				invocation.Started, invocation.Finished, invocation.ElapsedMS = &start, &end, &elapsed
-			}
-			capture.mu.Lock()
-			capture.index.Invocations = append(capture.index.Invocations, invocation)
-			capture.mu.Unlock()
-		}
-		result.zero()
-		if err == nil {
-			_, err = r.Config.writeOutput(provider, req.OutputPath, body)
-			return inv.finish(err)
-		}
-		zero(body)
-		if attempt != 1 || runErr != nil || result.ExitCode != 0 || result.Signal != "" || ctx.Err() != nil || terminalDiagnostic ||
-			session == "" || status != "ERROR" || nativeError != antigravityStreamInterrupted {
-			return inv.finish(err)
-		}
-		if err := waitAntigravityContinuation(ctx, req); err != nil {
-			return inv.finish(err)
-		}
-		conversation = session
-		// Preserve the entire native invocation except its neutral next turn,
-		// exact conversation, remaining timeout and invocation-local log path.
-		spec.Args = append([]string(nil), args...)
-		diagnosticPath = filepath.Join(runtime.Work, "native-debug-continuation.log")
-		for i := 0; i+1 < len(spec.Args); i++ {
-			switch spec.Args[i] {
-			case "--print":
-				spec.Args[i+1] = "Please continue the task you were working on."
-			case "--log-file":
-				spec.Args[i+1] = diagnosticPath
-			case "--print-timeout":
-				spec.Args[i+1] = formatPrintTimeout(printTimeoutFor(ctx))
-			}
-		}
-		spec.Args = append(spec.Args, "--conversation", conversation)
-		spec.DiagnosticSources = []DiagnosticSource{fixedDiagnostic(diagnosticPath)}
+	first := r.runAntigravity(ctx, spec, 1, "", capture, &overall)
+	if first.err == nil || !first.resumable {
+		return inv.finish(r.publishAntigravity(req, first))
 	}
-	panic("unreachable bounded Antigravity invocation loop")
+	zero(first.body)
+	if err := waitAntigravityContinuation(ctx, req); err != nil {
+		return inv.finish(err)
+	}
+	// Preserve the entire native invocation except its neutral next turn,
+	// exact conversation, remaining timeout and invocation-local log path.
+	diagnosticPath = filepath.Join(runtime.Work, "native-debug-continuation.log")
+	spec.Args = antigravityContinuationArgs(ctx, args, diagnosticPath, first.session)
+	spec.DiagnosticSources = []DiagnosticSource{fixedDiagnostic(diagnosticPath)}
+	return inv.finish(r.publishAntigravity(req, r.runAntigravity(ctx, spec, 2, first.session, capture, &overall)))
+}
+
+// projectAntigravityHome links the native CLI's $HOME/.gemini state to the
+// workspace auth dir and returns its app-data directory. Native CLI reads
+// $HOME/.gemini/{antigravity-cli,config}; the workspace auth dir uses that
+// same layout under .agy. In containers, 1.1.25 uses file-backed
+// antigravity-oauth-token instead of Secret Service.
+func projectAntigravityHome(runtime projectedRuntime) (string, error) {
+	geminiHome := filepath.Join(runtime.Home, ".gemini")
+	_ = os.RemoveAll(geminiHome)
+	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
+		return "", classified(Antigravity, "runtime", LaunchFailed, "could not project Antigravity home state")
+	}
+	if nested := filepath.Join(runtime.Auth, "antigravity-cli"); isDir(nested) {
+		return nested, nil
+	}
+	return runtime.Auth, nil
+}
+
+// antigravityRun is one classified native invocation. Its captured streams are
+// already zeroed; body must be published or zeroed by the caller.
+type antigravityRun struct {
+	body    []byte
+	err     error
+	session string
+	// resumable reports a cleanly exited first invocation, before its context
+	// ended, whose identified conversation declared a stream interruption.
+	resumable bool
+}
+
+func (r AntigravityReviewer) runAntigravity(ctx context.Context, spec ProcessSpec, number int, conversation string, capture *evidenceCapture, overall *ProcessResult) antigravityRun {
+	if capture != nil {
+		capture.mu.Lock()
+		capture.invocation = number
+		capture.mu.Unlock()
+	}
+	result, runErr := r.runner().Run(ctx, spec)
+	if number == 1 {
+		overall.StartedAt = result.StartedAt
+	}
+	if !result.ExitedAt.IsZero() {
+		overall.ExitedAt, overall.ExitCode, overall.Signal = result.ExitedAt, result.ExitCode, result.Signal
+	}
+	session, status, nativeError := antigravitySession(result.Stdout)
+	// A contradictory diagnostic is not evidence of a transient failure.
+	_, _, authFailure := classifyProcessFailure(Antigravity, ProcessResult{Stderr: result.Stderr})
+	diagnostic := strings.ToLower(string(result.Stderr))
+	terminalDiagnostic := authFailure || strings.Contains(diagnostic, "permission denied") ||
+		strings.Contains(diagnostic, "invalid model") || strings.Contains(diagnostic, "unknown model")
+	run := antigravityRun{session: session}
+	run.body, run.err = classifyAntigravityRun(ctx, result, runErr, number, conversation, session)
+	recordAntigravityInvocation(capture, number, result, status, session, run.err)
+	result.zero()
+	run.resumable = number == 1 && runErr == nil && result.ExitCode == 0 && result.Signal == "" && ctx.Err() == nil &&
+		!terminalDiagnostic && session != "" && status == "ERROR" && nativeError == antigravityStreamInterrupted
+	return run
+}
+
+// classifyAntigravityRun returns the extracted review or the invocation's
+// classified failure. It reads the captured streams before classification
+// zeroes them.
+func classifyAntigravityRun(ctx context.Context, result ProcessResult, runErr error, number int, conversation, session string) ([]byte, error) {
+	const provider = Antigravity
+	// Some CLI versions exit nonzero after a terminal model API failure;
+	// its declared ERROR result still explains that exit.
+	var exitResult error
+	if result.ExitCode != 0 && result.Signal == "" {
+		var unused []byte
+		unused, exitResult = extractAntigravityResult(result.Stdout)
+		zero(unused)
+	}
+	err := classifyNativeFailure(provider, "print", result, runErr)
+	var exited, exitFailure *Error
+	if errors.As(exitResult, &exited) && exited.Classification == NativeFailed && errors.As(err, &exitFailure) && exitFailure.Reason == "native_exit_nonzero" {
+		exited.ExitCode = exitFailure.ExitCode
+		err = exited
+	}
+	var body []byte
+	if err == nil {
+		body, err = extractAntigravityResult(result.Stdout)
+	}
+	if err == nil && number == 2 && (session == "" || session != conversation) {
+		err = classifiedReason(provider, "native_result", InvalidOutput, "continuation did not confirm the original conversation", "continuation_identity_mismatch")
+	}
+	if ctx.Err() != nil {
+		err = classifyRunError(provider, "print", ctx.Err())
+	}
+	// A continuation reuses the original phases; the invocation number
+	// tells its failure apart from the first invocation's.
+	var failed *Error
+	if errors.As(err, &failed) {
+		failed.Invocation = number
+	}
+	return body, err
+}
+
+func recordAntigravityInvocation(capture *evidenceCapture, number int, result ProcessResult, status, session string, err error) {
+	if capture == nil {
+		return
+	}
+	invocation := EvidenceInvocation{
+		Number: number, ExitCode: result.ExitCode, Signal: result.Signal,
+		Outcome: string(Classify(err)), NativeStatus: status, ConversationID: session,
+	}
+	if !result.StartedAt.IsZero() && !result.ExitedAt.IsZero() {
+		start, end := result.StartedAt.UTC(), result.ExitedAt.UTC()
+		elapsed := end.Sub(start).Milliseconds()
+		invocation.Started, invocation.Finished, invocation.ElapsedMS = &start, &end, &elapsed
+	}
+	capture.mu.Lock()
+	capture.index.Invocations = append(capture.index.Invocations, invocation)
+	capture.mu.Unlock()
+}
+
+// publishAntigravity writes a successful invocation's review and zeroes any
+// body left by a failed one.
+func (r AntigravityReviewer) publishAntigravity(req ReviewRequest, run antigravityRun) error {
+	if run.err != nil {
+		zero(run.body)
+		return run.err
+	}
+	_, err := r.Config.writeOutput(Antigravity, req.OutputPath, run.body)
+	return err
+}
+
+// antigravityContinuationArgs copies the original arguments with a neutral
+// next turn, the remaining timeout, a continuation-local log path and the
+// exact conversation to resume.
+func antigravityContinuationArgs(ctx context.Context, original []string, diagnosticPath, conversation string) []string {
+	args := append([]string(nil), original...)
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--print":
+			args[i+1] = "Please continue the task you were working on."
+		case "--log-file":
+			args[i+1] = diagnosticPath
+		case "--print-timeout":
+			args[i+1] = formatPrintTimeout(printTimeoutFor(ctx))
+		}
+	}
+	return append(args, "--conversation", conversation)
 }
 
 const antigravityStreamInterrupted = "The stream was interrupted. Please continue the task you were working on."
