@@ -61,11 +61,11 @@ FROM runtime-base AS codex
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=codex-0.161.0
+ENV MAR_NATIVE_VERSION=codex-0.162.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:d50e02c2755be551b576527b2b13c6b6a4af3340149afdf792d5491e5d899978 \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.161.0-linux-x64.tgz \
+ADD --checksum=sha256:dbd342e7ad896d53dbb505e926f1b82314b79a9d33e209b0b7616ced6b06c983 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.162.0-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -80,12 +80,12 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.294
+ENV MAR_NATIVE_VERSION=claude-2.1.295
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:27122ca7b624f537546fbef35b80c66370d974ff258f3d9b10ac50bb8771f262 \
+ADD --checksum=sha256:4503bfe11a6c7fcc1e0b39b5e0d347c04248f750b03b0977b3ad6b531fe6f358 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.294/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.295/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
