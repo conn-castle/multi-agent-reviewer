@@ -214,6 +214,36 @@ func (c *evidenceCapture) followDiagnostics(sources []DiagnosticSource) func() {
 	c.mu.Lock()
 	invocation := c.invocation
 	c.mu.Unlock()
+
+	scopes := c.openDiagnosticScopes(sources, invocation)
+	scan := func(final bool) {
+		for _, s := range scopes {
+			c.scanDiagnosticScope(s, invocation, final)
+		}
+	}
+	// Pin existing names before launching the native process.
+	scan(false)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		defer c.closeDiagnosticScopes(scopes)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				scan(false)
+			case <-stop:
+				scan(true)
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(stop); <-done }) }
+}
+
+func (c *evidenceCapture) openDiagnosticScopes(sources []DiagnosticSource, invocation int) []*diagnosticScope {
 	scopes := make([]*diagnosticScope, 0, len(sources))
 	for _, source := range sources {
 		source := source
@@ -237,236 +267,236 @@ func (c *evidenceCapture) followDiagnostics(sources []DiagnosticSource) func() {
 		}
 		scopes = append(scopes, &diagnosticScope{source: source, root: root, dirs: map[string]*os.File{}, names: map[string]bool{}, writers: map[string]io.Writer{}, gap: gap})
 	}
-	scan := func(final bool) {
-		for _, s := range scopes {
-			if !s.disabled {
-				dir, err := s.directory()
-				if err != nil {
-					if os.IsNotExist(err) && s.directorySeen {
-						s.gap("native diagnostic directory disappeared")
-						s.disabled = true
-					} else if !os.IsNotExist(err) {
-						s.gap("native diagnostic directory changed or could not be opened safely")
-						s.disabled = true
-					}
-				} else {
-					s.directorySeen = true
-					names := []string{filepath.Base(s.source.Path)}
-					if s.source.Pattern != nil {
-						// ReadDir's position belongs to this pinned directory descriptor.
-						if _, err := dir.Seek(0, io.SeekStart); err != nil {
-							s.gap("native diagnostic directory rewind failed")
-							s.disabled = true
-						}
-						entries, err := dir.ReadDir(diagnosticEntryLimit + 1)
-						if err != nil && !errors.Is(err, io.EOF) {
-							s.gap("native diagnostic directory read failed")
-							s.disabled = true
-						}
-						names = nil
-						if len(entries) > diagnosticEntryLimit {
-							s.gap("native diagnostic directory entry limit exceeded")
-							s.disabled = true
-						}
-						if !s.disabled {
-							for _, entry := range entries {
-								name := entry.Name()
-								if !s.names[name] {
-									c.mu.Lock()
-									c.diagnosticEntries++
-									exceeded := c.diagnosticEntries > diagnosticEntryLimit
-									c.mu.Unlock()
-									if exceeded {
-										s.gap("native diagnostic cumulative directory entry limit exceeded")
-										s.disabled = true
-										break
-									}
-									s.names[name] = true
-								}
-								if s.source.Pattern.MatchString(name) {
-									names = append(names, name)
-								}
-							}
-						}
-					}
-					if !s.disabled {
-						ordered, orderErr := s.orderedNames(names)
-						if orderErr != nil {
-							s.gap("native diagnostic rotation segment naming is invalid")
-							s.disabled = true
-						}
-						for _, item := range ordered {
-							name := item.name
-							f, err := openDiagnosticAt(dir, name, false)
-							if os.IsNotExist(err) {
-								continue
-							}
-							if err != nil {
-								s.gap("native diagnostic file could not be opened safely")
-								continue
-							}
-							info, err := f.Stat()
-							if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
-								f.Close()
-								s.gap("native diagnostic file is not a private regular file")
-								continue
-							}
-							// Renaming preserves identity. A rotating alias must not
-							// copy an already admitted inode, while a new active
-							// inode is a distinct segment regardless of basename.
-							known := false
-							for _, previous := range s.files {
-								if os.SameFile(previous.info, info) {
-									known = true
-									break
-								}
-							}
-							if known {
-								f.Close()
-								continue
-							}
-							if s.source.Pattern == nil && len(s.files) > 0 {
-								previous := s.files[0]
-								old, statErr := previous.file.Stat()
-								if s.source.AllowEmptyRecreation && !previous.disabled && previous.offset == 0 && statErr == nil && old.Size() == 0 && old.Sys().(*syscall.Stat_t).Nlink == 0 {
-									// Replace only a genuinely unlinked, unread empty
-									// descriptor. Reuse its slot and redaction writer.
-									previous.file.Close()
-									previous.file, previous.info = f, info
-								} else {
-									s.gap("native diagnostic file was replaced")
-									f.Close()
-								}
-								continue
-							}
-							if len(s.files) >= diagnosticSegmentLimit {
-								f.Close()
-								s.gap("native diagnostic rotating identity limit exceeded")
-								s.disabled = true
-								break
-							}
-							c.mu.Lock()
-							if c.diagnosticFiles >= diagnosticFileLimit {
-								c.mu.Unlock()
-								f.Close()
-								s.gap("native diagnostic concurrent file limit exceeded")
-								s.disabled = true
-								break
-							}
-							c.diagnosticFiles++
-							writer := s.writers[item.family]
-							if writer == nil {
-								stream := s.source.Stream
-								if s.source.Pattern != nil {
-									stream = fmt.Sprintf("%s-%d", stream, len(s.writers)+1)
-								}
-								writer = c.stream(stream)
-								writer.(*evidenceStream).invocation = invocation
-								s.writers[item.family] = writer
-							}
-							c.mu.Unlock()
-							s.files = append(s.files, &diagnosticFile{file: f, info: info, writer: writer})
-						}
-					}
-				}
-			}
-			// Drain pinned files even if their names were removed during native cleanup.
-			for _, f := range s.files {
-				if f.disabled {
-					continue
-				}
-				info, err := f.file.Stat()
-				if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink > 1 {
-					s.gap("native diagnostic file identity or read failed")
-					f.disabled = true
-					continue
-				}
-				if info.Size() < f.offset {
-					s.gap("native diagnostic file was truncated")
-					f.disabled = true
-					continue
-				}
-				size := info.Size() - f.offset
-				c.mu.Lock()
-				remaining := int64(diagnosticByteLimit) - c.diagnosticBytes
-				// Reserve the allowance up front so concurrent followers
-				// cannot spend the same remaining budget twice. Whatever
-				// is not copied below is refunded, so withheld bytes are
-				// never charged against the shared budget.
-				reserve := size
-				if reserve > remaining {
-					reserve = remaining
-				}
-				if reserve < 0 {
-					reserve = 0
-				}
-				c.diagnosticBytes += reserve
-				c.mu.Unlock()
-				// A capped copy must end on a record boundary. Evidence
-				// redaction screens complete records, so a cut mid-line
-				// could retain an unscreenable secret prefix while the
-				// capture is still marked incomplete.
-				limited := size > remaining
-				copySize := size
-				if limited {
-					copySize = trimCopyToRecord(f.file, f.offset, remaining)
-				}
-				var n int64
-				if copySize > 0 {
-					var err error
-					n, err = io.Copy(f.writer, io.NewSectionReader(f.file, f.offset, copySize))
-					f.offset += n
-					if err != nil || n != copySize {
-						s.gap("native diagnostic file read failed or was truncated")
-						f.disabled = true
-					}
-				}
-				if refund := reserve - n; refund != 0 {
-					c.mu.Lock()
-					c.diagnosticBytes -= refund
-					c.mu.Unlock()
-				}
-				if limited {
-					s.gap("native diagnostic cumulative byte limit exceeded")
-					f.disabled = true
-				}
-			}
-			if final && len(s.files) == 0 && !s.source.Optional {
-				s.gap("native diagnostic source was not emitted")
-			}
+	return scopes
+}
+
+func (c *evidenceCapture) scanDiagnosticScope(s *diagnosticScope, invocation int, final bool) {
+	if !s.disabled {
+		c.admitDiagnosticFiles(s, invocation)
+	}
+	// Drain pinned files even if their names were removed during native cleanup.
+	for _, f := range s.files {
+		if !f.disabled {
+			c.drainDiagnosticFile(s, f)
 		}
 	}
-	// Pin existing names before launching the native process.
-	scan(false)
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		defer func() {
-			for _, s := range scopes {
-				for _, f := range s.files {
-					f.file.Close()
-				}
-				c.mu.Lock()
-				c.diagnosticFiles -= len(s.files)
-				c.mu.Unlock()
-				for _, d := range s.dirs {
-					d.Close()
-				}
-				s.root.Close()
-			}
-		}()
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				scan(false)
-			case <-stop:
-				scan(true)
-				return
-			}
+	if final && len(s.files) == 0 && !s.source.Optional {
+		s.gap("native diagnostic source was not emitted")
+	}
+}
+
+func (c *evidenceCapture) admitDiagnosticFiles(s *diagnosticScope, invocation int) {
+	dir, err := s.directory()
+	if err != nil {
+		if os.IsNotExist(err) && s.directorySeen {
+			s.gap("native diagnostic directory disappeared")
+			s.disabled = true
+		} else if !os.IsNotExist(err) {
+			s.gap("native diagnostic directory changed or could not be opened safely")
+			s.disabled = true
 		}
-	}()
-	var once sync.Once
-	return func() { once.Do(func() { close(stop); <-done }) }
+		return
+	}
+	s.directorySeen = true
+	names := c.diagnosticNames(s, dir)
+	if s.disabled {
+		return
+	}
+	ordered, orderErr := s.orderedNames(names)
+	if orderErr != nil {
+		s.gap("native diagnostic rotation segment naming is invalid")
+		s.disabled = true
+		return
+	}
+	for _, item := range ordered {
+		if !c.admitDiagnosticFile(s, dir, item, invocation) {
+			return
+		}
+	}
+}
+
+func (c *evidenceCapture) diagnosticNames(s *diagnosticScope, dir *os.File) []string {
+	if s.source.Pattern == nil {
+		return []string{filepath.Base(s.source.Path)}
+	}
+	// ReadDir's position belongs to this pinned directory descriptor.
+	if _, err := dir.Seek(0, io.SeekStart); err != nil {
+		s.gap("native diagnostic directory rewind failed")
+		s.disabled = true
+	}
+	entries, err := dir.ReadDir(diagnosticEntryLimit + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.gap("native diagnostic directory read failed")
+		s.disabled = true
+	}
+	if len(entries) > diagnosticEntryLimit {
+		s.gap("native diagnostic directory entry limit exceeded")
+		s.disabled = true
+	}
+	if s.disabled {
+		return nil
+	}
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !s.names[name] {
+			c.mu.Lock()
+			c.diagnosticEntries++
+			exceeded := c.diagnosticEntries > diagnosticEntryLimit
+			c.mu.Unlock()
+			if exceeded {
+				s.gap("native diagnostic cumulative directory entry limit exceeded")
+				s.disabled = true
+				break
+			}
+			s.names[name] = true
+		}
+		if s.source.Pattern.MatchString(name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// admitDiagnosticFile pins one listed file. It returns false when a limit
+// stops admission for the rest of this scan.
+func (c *evidenceCapture) admitDiagnosticFile(s *diagnosticScope, dir *os.File, item diagnosticName, invocation int) bool {
+	f, err := openDiagnosticAt(dir, item.name, false)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil {
+		s.gap("native diagnostic file could not be opened safely")
+		return true
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		f.Close()
+		s.gap("native diagnostic file is not a private regular file")
+		return true
+	}
+	// Renaming preserves identity. A rotating alias must not
+	// copy an already admitted inode, while a new active
+	// inode is a distinct segment regardless of basename.
+	for _, previous := range s.files {
+		if os.SameFile(previous.info, info) {
+			f.Close()
+			return true
+		}
+	}
+	if s.source.Pattern == nil && len(s.files) > 0 {
+		previous := s.files[0]
+		old, statErr := previous.file.Stat()
+		if s.source.AllowEmptyRecreation && !previous.disabled && previous.offset == 0 && statErr == nil && old.Size() == 0 && old.Sys().(*syscall.Stat_t).Nlink == 0 {
+			// Replace only a genuinely unlinked, unread empty
+			// descriptor. Reuse its slot and redaction writer.
+			previous.file.Close()
+			previous.file, previous.info = f, info
+		} else {
+			s.gap("native diagnostic file was replaced")
+			f.Close()
+		}
+		return true
+	}
+	if len(s.files) >= diagnosticSegmentLimit {
+		f.Close()
+		s.gap("native diagnostic rotating identity limit exceeded")
+		s.disabled = true
+		return false
+	}
+	c.mu.Lock()
+	if c.diagnosticFiles >= diagnosticFileLimit {
+		c.mu.Unlock()
+		f.Close()
+		s.gap("native diagnostic concurrent file limit exceeded")
+		s.disabled = true
+		return false
+	}
+	c.diagnosticFiles++
+	writer := s.writers[item.family]
+	if writer == nil {
+		stream := s.source.Stream
+		if s.source.Pattern != nil {
+			stream = fmt.Sprintf("%s-%d", stream, len(s.writers)+1)
+		}
+		writer = c.stream(stream)
+		writer.(*evidenceStream).invocation = invocation
+		s.writers[item.family] = writer
+	}
+	c.mu.Unlock()
+	s.files = append(s.files, &diagnosticFile{file: f, info: info, writer: writer})
+	return true
+}
+
+func (c *evidenceCapture) drainDiagnosticFile(s *diagnosticScope, f *diagnosticFile) {
+	info, err := f.file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink > 1 {
+		s.gap("native diagnostic file identity or read failed")
+		f.disabled = true
+		return
+	}
+	if info.Size() < f.offset {
+		s.gap("native diagnostic file was truncated")
+		f.disabled = true
+		return
+	}
+	size := info.Size() - f.offset
+	c.mu.Lock()
+	remaining := int64(diagnosticByteLimit) - c.diagnosticBytes
+	// Reserve the allowance up front so concurrent followers
+	// cannot spend the same remaining budget twice. Whatever
+	// is not copied below is refunded, so withheld bytes are
+	// never charged against the shared budget.
+	reserve := size
+	if reserve > remaining {
+		reserve = remaining
+	}
+	if reserve < 0 {
+		reserve = 0
+	}
+	c.diagnosticBytes += reserve
+	c.mu.Unlock()
+	// A capped copy must end on a record boundary. Evidence
+	// redaction screens complete records, so a cut mid-line
+	// could retain an unscreenable secret prefix while the
+	// capture is still marked incomplete.
+	limited := size > remaining
+	copySize := size
+	if limited {
+		copySize = trimCopyToRecord(f.file, f.offset, remaining)
+	}
+	var n int64
+	if copySize > 0 {
+		var err error
+		n, err = io.Copy(f.writer, io.NewSectionReader(f.file, f.offset, copySize))
+		f.offset += n
+		if err != nil || n != copySize {
+			s.gap("native diagnostic file read failed or was truncated")
+			f.disabled = true
+		}
+	}
+	if refund := reserve - n; refund != 0 {
+		c.mu.Lock()
+		c.diagnosticBytes -= refund
+		c.mu.Unlock()
+	}
+	if limited {
+		s.gap("native diagnostic cumulative byte limit exceeded")
+		f.disabled = true
+	}
+}
+
+func (c *evidenceCapture) closeDiagnosticScopes(scopes []*diagnosticScope) {
+	for _, s := range scopes {
+		for _, f := range s.files {
+			f.file.Close()
+		}
+		c.mu.Lock()
+		c.diagnosticFiles -= len(s.files)
+		c.mu.Unlock()
+		for _, d := range s.dirs {
+			d.Close()
+		}
+		s.root.Close()
+	}
 }
