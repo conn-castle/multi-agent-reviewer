@@ -71,6 +71,7 @@ jobs:
           npm ci --prefix browser-tests
           browser-tests/node_modules/.bin/playwright install --with-deps chromium
       - name: Record disk usage before image builds
+        if: always()
         run: |
           df -h . /var/lib/docker
           df -B1 . /var/lib/docker
