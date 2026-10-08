@@ -269,7 +269,7 @@ func TestReconcileSanitizedLiveTaskFailedToStart(t *testing.T) {
 	}
 	evidence := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
 	assertEvidenceSchema(t, "provider-launch-evidence.v1", evidence)
-	var recorded launchEvidence
+	var recorded manifests.ProviderLaunchEvidence
 	if err := json.Unmarshal(evidence, &recorded); err != nil {
 		t.Fatal(err)
 	}
