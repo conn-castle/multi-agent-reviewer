@@ -106,6 +106,12 @@ this check required in their existing qualification jobs before release pushes.
 
 For the Grok native review helper prerequisite:
 
+The platform bundle is authenticated and separately distributed. An existing
+configured session can sync it through the supported CLI path. Qualification
+provenance is the captured helper file plus its matching bundle manifest checksum,
+as recorded in the fixture README. The test mounts the helper; it does not prove
+that the native CLI loads or invokes the fixture.
+
 ```bash
 docker build --target grok -t mar-grok-qualification:local -f docker/Dockerfile .
 MAR_GROK_IMAGE=mar-grok-qualification:local go test ./internal/cloudstage -run '^TestGrokRuntime(Helpers|RepositoryDiscovery)$' -count=1 -v
