@@ -31,11 +31,10 @@ import (
 )
 
 const (
-	evidenceSchema = manifests.LaunchEvidenceSchema
-	maxCauseBytes  = 128 << 10
-	maxLaunchTry   = manifests.MaxLaunchAttempt
-	probeTimeout   = 3 * time.Second
-	probeAttempts  = 2
+	maxCauseBytes = 128 << 10
+	maxLaunchTry  = manifests.MaxLaunchAttempt
+	probeTimeout  = 3 * time.Second
+	probeAttempts = 2
 	// deadlineReserve ends the handler's work this long before the Lambda
 	// deadline, so a hung storage call returns ReconciliationTransient (and its
 	// failure record is retained) instead of the sandbox timing out unretried.
@@ -243,69 +242,6 @@ func (t *flexibleTime) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-type launchEvidence struct {
-	SchemaVersion          string        `json:"schema_version"`
-	RecordedAt             string        `json:"recorded_at"`
-	RunID                  string        `json:"run_id"`
-	Provider               string        `json:"provider"`
-	ProviderAttemptID      string        `json:"provider_attempt_id"`
-	LaunchAttempt          int           `json:"launch_attempt"`
-	ExecutionARN           string        `json:"execution_arn"`
-	Error                  string        `json:"error"`
-	OriginalRequestID      string        `json:"original_request_id"`
-	ExpectedCluster        string        `json:"expected_cluster"`
-	ExpectedTaskDefinition string        `json:"expected_task_definition"`
-	ExpectedExecutionRole  string        `json:"expected_execution_role"`
-	ExpectedImage          string        `json:"expected_image"`
-	Task                   *retainedTask `json:"task,omitempty"`
-	ECRProbe               ecrProbe      `json:"ecr_probe"`
-	Failures               []ecsFailure  `json:"failures,omitempty"`
-	Retryable              bool          `json:"retryable"`
-	RetryReason            string        `json:"retry_reason"`
-}
-
-type ecsFailure struct {
-	ARN    string `json:"arn,omitempty"`
-	Reason string `json:"reason"`
-	Detail string `json:"detail,omitempty"`
-}
-
-type retainedTask struct {
-	TaskARN              string `json:"task_arn"`
-	TaskDefinitionARN    string `json:"task_definition_arn"`
-	ClusterARN           string `json:"cluster_arn"`
-	AvailabilityZone     string `json:"availability_zone,omitempty"`
-	LaunchType           string `json:"launch_type,omitempty"`
-	PlatformVersion      string `json:"platform_version,omitempty"`
-	CreatedAt            string `json:"created_at,omitempty"`
-	PullStartedAt        string `json:"pull_started_at,omitempty"`
-	PullStoppedAt        string `json:"pull_stopped_at,omitempty"`
-	ExecutionStoppedAt   string `json:"execution_stopped_at,omitempty"`
-	StartedAt            string `json:"started_at"`
-	StoppingAt           string `json:"stopping_at,omitempty"`
-	StoppedAt            string `json:"stopped_at"`
-	StopCode             string `json:"stop_code"`
-	StoppedReason        string `json:"stopped_reason"`
-	ContainerARN         string `json:"container_arn,omitempty"`
-	ContainerImage       string `json:"container_image"`
-	ContainerImageDigest string `json:"container_image_digest,omitempty"`
-	ContainerLastStatus  string `json:"container_last_status"`
-	ContainerStartedAt   string `json:"container_started_at"`
-	ContainerExitCode    *int   `json:"container_exit_code"`
-	ContainerReason      string `json:"container_reason"`
-}
-
-type ecrProbe struct {
-	At         string `json:"at"`
-	Identity   string `json:"identity"`
-	LatencyMS  int64  `json:"latency_ms"`
-	Status     string `json:"status"`
-	RequestID  string `json:"request_id"`
-	Digest     string `json:"digest,omitempty"`
-	ErrorCode  string `json:"error_code,omitempty"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-}
-
 // reconciliationFailure classifies one reconciliation failure. Phase and Code
 // are stable slugs; Detail is MAR-authored constant text, never the wrapped
 // cause, so it is safe to log as the specific problem.
@@ -412,7 +348,7 @@ func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // stable slug; probe is the retained ECR probe when launch evidence exists.
 type outcome struct {
 	reason string
-	probe  *ecrProbe
+	probe  *manifests.ProviderLaunchECRProbe
 }
 
 // retainedFailure is provider-reconciliation-failure.v2: v1 plus the
@@ -582,7 +518,7 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 		return Result{}, outcome{}, err
 	}
 	evidenceSize, evidenceSHA := artifacts.HashBytes(evidenceRaw)
-	var retained launchEvidence
+	var retained manifests.ProviderLaunchEvidence
 	if err := manifests.DecodeJSON(evidenceRaw, &retained); err != nil {
 		return Result{}, outcome{}, failure("launch_evidence_validation", "invalid_retained_evidence", "retained launch evidence is invalid", nil)
 	}
@@ -784,7 +720,7 @@ func safeCorrelation(value string) bool {
 	}) < 0
 }
 
-func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause taskCause, failures []ecsFailure, now time.Time, key string) ([]byte, error) {
+func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause taskCause, failures []manifests.ProviderLaunchFailure, now time.Time, key string) ([]byte, error) {
 	if existing, found, err := readExisting(ctx, r.Store, event.Bucket, key); err != nil {
 		return nil, failure("launch_evidence_existence", "existence_check_failed", "launch evidence existence check failed", err)
 	} else if found {
@@ -819,14 +755,14 @@ func (r Reconciler) loadOrCreateEvidence(ctx context.Context, event Event, cause
 
 // existingEvidenceProblem returns "" when retained evidence matches this
 // terminal task, otherwise a MAR-authored description of the mismatch.
-func existingEvidenceProblem(raw []byte, event Event, cause taskCause, failures []ecsFailure) string {
+func existingEvidenceProblem(raw []byte, event Event, cause taskCause, failures []manifests.ProviderLaunchFailure) string {
 	const conflict = "existing launch evidence conflicts with the terminal task"
-	var evidence launchEvidence
+	var evidence manifests.ProviderLaunchEvidence
 	if err := manifests.DecodeJSON(raw, &evidence); err != nil {
 		return "existing launch evidence is invalid"
 	}
 	retryable, retryReason, _ := retryDecision(cause, failures, evidence.ECRProbe)
-	if evidence.SchemaVersion != evidenceSchema || evidence.RunID != event.RunID || evidence.Provider != event.Provider || evidence.ProviderAttemptID != event.ProviderAttemptID || evidence.LaunchAttempt != event.LaunchAttempt || evidence.ExecutionARN != event.ExecutionARN || evidence.Error != event.Error || evidence.OriginalRequestID != "unavailable" || evidence.ExpectedCluster != event.ExpectedCluster || evidence.ExpectedTaskDefinition != event.ExpectedTaskDefinition || evidence.ExpectedExecutionRole != event.ExpectedExecutionRole || evidence.ExpectedImage != event.ExpectedImage || evidence.Retryable != retryable || evidence.RetryReason != retryReason {
+	if evidence.SchemaVersion != manifests.LaunchEvidenceSchema || evidence.RunID != event.RunID || evidence.Provider != event.Provider || evidence.ProviderAttemptID != event.ProviderAttemptID || evidence.LaunchAttempt != event.LaunchAttempt || evidence.ExecutionARN != event.ExecutionARN || evidence.Error != event.Error || evidence.OriginalRequestID != "unavailable" || evidence.ExpectedCluster != event.ExpectedCluster || evidence.ExpectedTaskDefinition != event.ExpectedTaskDefinition || evidence.ExpectedExecutionRole != event.ExpectedExecutionRole || evidence.ExpectedImage != event.ExpectedImage || evidence.Retryable != retryable || evidence.RetryReason != retryReason {
 		return conflict
 	}
 	if len(failures) > 0 {
@@ -905,7 +841,7 @@ func retryableLaunchAPIError(e Event) bool {
 
 // authoritativeCause proves a pre-start task failure bound to this attempt.
 // Each rejection is classified in phase launch_evidence with a distinct code.
-func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
+func authoritativeCause(e Event) (taskCause, []manifests.ProviderLaunchFailure, error) {
 	const phase = "launch_evidence"
 	if !launchErrorName(e.Error) {
 		return taskCause{}, nil, failure(phase, "non_launch_error", "workflow error is not a task launch failure", nil)
@@ -948,7 +884,7 @@ func authoritativeCause(e Event) (taskCause, []ecsFailure, error) {
 	return cause, nil, nil
 }
 
-func parseECSFailures(raw []byte) ([]ecsFailure, bool, error) {
+func parseECSFailures(raw []byte) ([]manifests.ProviderLaunchFailure, bool, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
 		for _, key := range []string{"Failures", "failures"} {
@@ -972,14 +908,14 @@ func parseECSFailures(raw []byte) ([]ecsFailure, bool, error) {
 	return nil, false, nil
 }
 
-func decodeFailureList(raw []byte) ([]ecsFailure, error) {
+func decodeFailureList(raw []byte) ([]manifests.ProviderLaunchFailure, error) {
 	var items []map[string]any
 	if err := json.Unmarshal(raw, &items); err != nil || len(items) == 0 || len(items) > 16 {
 		return nil, fmt.Errorf("terminal task cause is malformed")
 	}
-	out := make([]ecsFailure, 0, len(items))
+	out := make([]manifests.ProviderLaunchFailure, 0, len(items))
 	for _, item := range items {
-		failure := ecsFailure{
+		failure := manifests.ProviderLaunchFailure{
 			ARN:    stringField(item, "arn", "Arn", "ARN"),
 			Reason: stringField(item, "reason", "Reason"),
 			Detail: stringField(item, "detail", "Detail"),
@@ -1025,12 +961,12 @@ func causeReviewRequest(cause taskCause) (causeRequest, error) {
 	return request, nil
 }
 
-func (r Reconciler) probe(ctx context.Context, e Event, at time.Time) ecrProbe {
+func (r Reconciler) probe(ctx context.Context, e Event, at time.Time) manifests.ProviderLaunchECRProbe {
 	identity := r.Identity
 	if !safe(identity, 2048) {
 		identity = "unavailable"
 	}
-	p := ecrProbe{At: at.Format(time.RFC3339Nano), Identity: identity, Status: "error", RequestID: "unavailable"}
+	p := manifests.ProviderLaunchECRProbe{At: at.Format(time.RFC3339Nano), Identity: identity, Status: "error", RequestID: "unavailable"}
 	started := time.Now()
 	if r.ECR == nil {
 		p.ErrorCode = "unavailable"
@@ -1084,22 +1020,62 @@ func verifyLaunchReference(ctx context.Context, store artifacts.Store, bucket, r
 	return nil
 }
 
-func makeEvidence(e Event, cause taskCause, failures []ecsFailure, probe ecrProbe, now time.Time) launchEvidence {
+func makeEvidence(e Event, cause taskCause, failures []manifests.ProviderLaunchFailure, probe manifests.ProviderLaunchECRProbe, now time.Time) manifests.ProviderLaunchEvidence {
 	retryable, retryReason, _ := retryDecision(cause, failures, probe)
-	evidence := launchEvidence{SchemaVersion: evidenceSchema, RecordedAt: now.Format(time.RFC3339Nano), RunID: e.RunID, Provider: e.Provider, ProviderAttemptID: e.ProviderAttemptID, LaunchAttempt: e.LaunchAttempt, ExecutionARN: e.ExecutionARN, Error: e.Error, OriginalRequestID: "unavailable", ExpectedCluster: e.ExpectedCluster, ExpectedTaskDefinition: e.ExpectedTaskDefinition, ExpectedExecutionRole: e.ExpectedExecutionRole, ExpectedImage: e.ExpectedImage, ECRProbe: probe, Retryable: retryable, RetryReason: retryReason}
+	evidence := manifests.ProviderLaunchEvidence{
+		SchemaVersion:          manifests.LaunchEvidenceSchema,
+		RecordedAt:             now.Format(time.RFC3339Nano),
+		RunID:                  e.RunID,
+		Provider:               e.Provider,
+		ProviderAttemptID:      e.ProviderAttemptID,
+		LaunchAttempt:          e.LaunchAttempt,
+		ExecutionARN:           e.ExecutionARN,
+		Error:                  e.Error,
+		OriginalRequestID:      "unavailable",
+		ExpectedCluster:        e.ExpectedCluster,
+		ExpectedTaskDefinition: e.ExpectedTaskDefinition,
+		ExpectedExecutionRole:  e.ExpectedExecutionRole,
+		ExpectedImage:          e.ExpectedImage,
+		ECRProbe:               probe,
+		Retryable:              retryable,
+		RetryReason:            retryReason,
+	}
 	if len(failures) > 0 {
 		evidence.Failures = failures
 		return evidence
 	}
 	c := cause.Containers[0]
-	evidence.Task = &retainedTask{TaskARN: cause.TaskARN, TaskDefinitionARN: cause.TaskDefinitionARN, ClusterARN: cause.ClusterARN, AvailabilityZone: safeOrUnavailable(cause.AvailabilityZone, 128), LaunchType: safeOrUnavailable(cause.LaunchType, 64), PlatformVersion: safeOrUnavailable(cause.PlatformVersion, 64), CreatedAt: stamp(cause.CreatedAt), PullStartedAt: stamp(cause.PullStartedAt), PullStoppedAt: stamp(cause.PullStoppedAt), ExecutionStoppedAt: stamp(cause.ExecutionStoppedAt), StartedAt: stampOrUnavailable(cause.StartedAt), StoppingAt: stamp(cause.StoppingAt), StoppedAt: stamp(cause.StoppedAt), StopCode: cause.StopCode, StoppedReason: safeOrUnavailable(cause.StoppedReason, 2048), ContainerARN: safeOrUnavailable(c.ContainerARN, 2048), ContainerImage: c.Image, ContainerImageDigest: safeOrUnavailable(c.ImageDigest, 128), ContainerLastStatus: c.LastStatus, ContainerStartedAt: stampOrUnavailable(c.StartedAt), ContainerExitCode: c.ExitCode, ContainerReason: diagnosticOrUnavailable(c.Reason, 2048)}
+	evidence.Task = &manifests.ProviderLaunchTask{
+		TaskARN:              cause.TaskARN,
+		TaskDefinitionARN:    cause.TaskDefinitionARN,
+		ClusterARN:           cause.ClusterARN,
+		AvailabilityZone:     safeOrUnavailable(cause.AvailabilityZone, 128),
+		LaunchType:           safeOrUnavailable(cause.LaunchType, 64),
+		PlatformVersion:      safeOrUnavailable(cause.PlatformVersion, 64),
+		CreatedAt:            stamp(cause.CreatedAt),
+		PullStartedAt:        stamp(cause.PullStartedAt),
+		PullStoppedAt:        stamp(cause.PullStoppedAt),
+		ExecutionStoppedAt:   stamp(cause.ExecutionStoppedAt),
+		StartedAt:            stampOrUnavailable(cause.StartedAt),
+		StoppingAt:           stamp(cause.StoppingAt),
+		StoppedAt:            stamp(cause.StoppedAt),
+		StopCode:             cause.StopCode,
+		StoppedReason:        safeOrUnavailable(cause.StoppedReason, 2048),
+		ContainerARN:         safeOrUnavailable(c.ContainerARN, 2048),
+		ContainerImage:       c.Image,
+		ContainerImageDigest: safeOrUnavailable(c.ImageDigest, 128),
+		ContainerLastStatus:  c.LastStatus,
+		ContainerStartedAt:   stampOrUnavailable(c.StartedAt),
+		ContainerExitCode:    c.ExitCode,
+		ContainerReason:      diagnosticOrUnavailable(c.Reason, 2048),
+	}
 	return evidence
 }
 
 // retryDecision returns the retained retry verdict, its prose reason, and a
 // stable reason code for logs: pull_failure_retryable,
 // placement_failure_retryable or not_retryable.
-func retryDecision(cause taskCause, failures []ecsFailure, probe ecrProbe) (bool, string, string) {
+func retryDecision(cause taskCause, failures []manifests.ProviderLaunchFailure, probe manifests.ProviderLaunchECRProbe) (bool, string, string) {
 	if len(failures) > 0 {
 		for _, item := range failures {
 			if strings.HasPrefix(item.Reason, "RESOURCE:") || strings.Contains(item.Reason, "CannotPullContainerError") || strings.Contains(item.Detail, "CannotPullContainerError") {
@@ -1122,7 +1098,7 @@ func retryDecision(cause taskCause, failures []ecsFailure, probe ecrProbe) (bool
 	return false, "pre-start failure is not a transient image-pull candidate", "not_retryable"
 }
 
-func sameFailures(got, want []ecsFailure) bool {
+func sameFailures(got, want []manifests.ProviderLaunchFailure) bool {
 	if len(got) != len(want) {
 		return false
 	}
