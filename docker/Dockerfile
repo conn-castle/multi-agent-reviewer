@@ -61,11 +61,11 @@ FROM runtime-base AS codex
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=codex-0.161.0
+ENV MAR_NATIVE_VERSION=codex-0.162.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:d50e02c2755be551b576527b2b13c6b6a4af3340149afdf792d5491e5d899978 \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.161.0-linux-x64.tgz \
+ADD --checksum=sha256:dbd342e7ad896d53dbb505e926f1b82314b79a9d33e209b0b7616ced6b06c983 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.162.0-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
