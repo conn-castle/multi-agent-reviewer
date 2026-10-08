@@ -48,126 +48,171 @@ type Handler struct {
 }
 
 func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-	started := time.Now()
-	logger := h.Logger
-	if logger == nil {
-		logger = slog.Default()
+	d := newDelivery(ctx, h.Logger, req)
+	body, headers, resp, ok := h.authenticate(d, req)
+	if !ok {
+		return resp, nil
 	}
-	fields := []any{"request_id", req.RequestContext.RequestID}
+	switch headers["x-github-event"] {
+	case "ping":
+		return d.reply(200, "pong"), nil
+	case "check_run":
+		return h.resumeCheckRun(d, body, headers["x-github-delivery"]), nil
+	case "pull_request":
+		return h.reviewPullRequest(d, body, headers["x-github-delivery"]), nil
+	}
+	return d.reply(200, "event ignored"), nil
+}
+
+// delivery is one request's decision state: the attributes every record
+// carries, the correlated ctx, and the cause and severity of the decision.
+// The ctx is held rather than passed because run correlation is added
+// mid-request and every later record and dependency call must carry it.
+type delivery struct {
+	ctx     context.Context
+	logger  *slog.Logger
+	started time.Time
+	fields  []any
+	cause   error
+	// operatorAction marks a client-status decision only the owner can
+	// resolve, so it is logged at ERROR rather than WARN.
+	operatorAction bool
+}
+
+func newDelivery(ctx context.Context, logger *slog.Logger, req events.LambdaFunctionURLRequest) *delivery {
+	d := &delivery{ctx: ctx, logger: logger, started: time.Now()}
+	if d.logger == nil {
+		d.logger = slog.Default()
+	}
+	d.fields = []any{"request_id", req.RequestContext.RequestID}
 	// Correlation carried in ctx reaches records logged by shared code (the
 	// service_failure records of settings, deployment and input storage).
 	correlation := []any{"request_id", req.RequestContext.RequestID}
-	if invocation, ok := lambdacontext.FromContext(ctx); ok {
-		fields = append(fields, "lambda_request_id", invocation.AwsRequestID)
+	if invocation, ok := lambdacontext.FromContext(d.ctx); ok {
+		d.fields = append(d.fields, "lambda_request_id", invocation.AwsRequestID)
 		correlation = append(correlation, "lambda_request_id", invocation.AwsRequestID)
 	}
-	var cause error
-	// operatorAction marks a client-status decision only the owner can
-	// resolve, so it is logged at ERROR rather than WARN.
-	operatorAction := false
 	for key, value := range req.Headers {
 		if strings.EqualFold(key, "x-github-event") && safeLogIdentity(value) {
-			fields = append(fields, "event", value)
+			d.fields = append(d.fields, "event", value)
 		}
 		if strings.EqualFold(key, "x-github-delivery") {
 			sum := sha256.Sum256([]byte(value))
-			fields = append(fields, "delivery_sha256", hex.EncodeToString(sum[:]))
+			d.fields = append(d.fields, "delivery_sha256", hex.EncodeToString(sum[:]))
 			correlation = append(correlation, "delivery_sha256", hex.EncodeToString(sum[:]))
 			if safeLogIdentity(value) {
-				fields = append(fields, "delivery_id", value)
+				d.fields = append(d.fields, "delivery_id", value)
 				correlation = append(correlation, "delivery_id", value)
 			}
 		}
 	}
-	ctx = logctx.With(ctx, correlation...)
-	logger.InfoContext(ctx, "webhook_received", fields...)
-	// Emit before blocking calls: a runtime timeout cannot reliably emit a final
-	// decision, but its last operation can still be correlated with Lambda REPORT.
-	operation := func(name string) func(error) {
-		begin := time.Now()
-		attrs := append(append([]any{}, fields...), "operation", name)
-		logger.InfoContext(ctx, "webhook_operation_started", attrs...)
-		return func(err error) {
-			attrs = append(attrs, "duration_ms", time.Since(begin).Milliseconds(), "success", err == nil)
-			level := slog.LevelInfo
-			if err != nil {
-				level = slog.LevelError
-				attrs = append(attrs, "error_code", safeErrorCode(err), "error_type", fmt.Sprintf("%T", err))
-				if detail, ok := failureDetail(err); ok {
-					attrs = append(attrs, "detail", detail)
-				}
-			}
-			logger.Log(ctx, level, "webhook_operation_completed", attrs...)
-		}
-	}
-	reply := func(code int, message string) (events.LambdaFunctionURLResponse, error) {
-		decision := "ignored"
+	d.ctx = logctx.With(d.ctx, correlation...)
+	d.logger.InfoContext(d.ctx, "webhook_received", d.fields...)
+	return d
+}
+
+// Emit before blocking calls: a runtime timeout cannot reliably emit a final
+// decision, but its last operation can still be correlated with Lambda REPORT.
+func (d *delivery) operation(name string) func(error) {
+	begin := time.Now()
+	attrs := append(append([]any{}, d.fields...), "operation", name)
+	d.logger.InfoContext(d.ctx, "webhook_operation_started", attrs...)
+	return func(err error) {
+		attrs = append(attrs, "duration_ms", time.Since(begin).Milliseconds(), "success", err == nil)
 		level := slog.LevelInfo
-		switch {
-		case code >= 500:
-			decision, level = "failed", slog.LevelError
-		case code >= 400:
-			decision, level = "rejected", slog.LevelWarn
-		case code == 202:
-			decision = "accepted"
-		case message == "delivery already accepted":
-			decision = "already_accepted"
-		case message == "pong":
-			decision = "ping"
-		}
-		if operatorAction {
+		if err != nil {
 			level = slog.LevelError
-		}
-		attrs := append(append([]any{}, fields...), "decision", decision, "reason", message, "http_status", code, "duration_ms", time.Since(started).Milliseconds())
-		if cause != nil {
-			attrs = append(attrs, "error_type", fmt.Sprintf("%T", cause))
-			if detail, ok := failureDetail(cause); ok {
+			attrs = append(attrs, "error_code", safeErrorCode(err), "error_type", fmt.Sprintf("%T", err))
+			if detail, ok := failureDetail(err); ok {
 				attrs = append(attrs, "detail", detail)
 			}
-			if detail, ok := artifacts.ServiceMessage(cause); ok {
-				attrs = append(attrs, "service_failure", detail)
-			}
-			var requestID interface{ ServiceRequestID() string }
-			if errors.As(cause, &requestID) && safeLogIdentity(requestID.ServiceRequestID()) {
-				attrs = append(attrs, "service_request_id", requestID.ServiceRequestID())
-			}
-			var httpStatus interface{ HTTPStatusCode() int }
-			if errors.As(cause, &httpStatus) {
-				attrs = append(attrs, "service_http_status", httpStatus.HTTPStatusCode())
-			}
-			attrs = append(attrs, "deadline_exceeded", errors.Is(cause, context.DeadlineExceeded), "cancelled", errors.Is(cause, context.Canceled))
 		}
-		logger.Log(ctx, level, "webhook_decision", attrs...)
-		return events.LambdaFunctionURLResponse{StatusCode: code, Body: message, Headers: map[string]string{"Content-Type": "text/plain", "Cache-Control": "no-store"}}, nil
+		d.logger.Log(d.ctx, level, "webhook_operation_completed", attrs...)
 	}
+}
+
+func (d *delivery) reply(code int, message string) events.LambdaFunctionURLResponse {
+	decision := "ignored"
+	level := slog.LevelInfo
+	switch {
+	case code >= 500:
+		decision, level = "failed", slog.LevelError
+	case code >= 400:
+		decision, level = "rejected", slog.LevelWarn
+	case code == 202:
+		decision = "accepted"
+	case message == "delivery already accepted":
+		decision = "already_accepted"
+	case message == "pong":
+		decision = "ping"
+	}
+	if d.operatorAction {
+		level = slog.LevelError
+	}
+	attrs := append(append([]any{}, d.fields...), "decision", decision, "reason", message, "http_status", code, "duration_ms", time.Since(d.started).Milliseconds())
+	if d.cause != nil {
+		attrs = append(attrs, "error_type", fmt.Sprintf("%T", d.cause))
+		if detail, ok := failureDetail(d.cause); ok {
+			attrs = append(attrs, "detail", detail)
+		}
+		if detail, ok := artifacts.ServiceMessage(d.cause); ok {
+			attrs = append(attrs, "service_failure", detail)
+		}
+		var requestID interface{ ServiceRequestID() string }
+		if errors.As(d.cause, &requestID) && safeLogIdentity(requestID.ServiceRequestID()) {
+			attrs = append(attrs, "service_request_id", requestID.ServiceRequestID())
+		}
+		var httpStatus interface{ HTTPStatusCode() int }
+		if errors.As(d.cause, &httpStatus) {
+			attrs = append(attrs, "service_http_status", httpStatus.HTTPStatusCode())
+		}
+		attrs = append(attrs, "deadline_exceeded", errors.Is(d.cause, context.DeadlineExceeded), "cancelled", errors.Is(d.cause, context.Canceled))
+	}
+	d.logger.Log(d.ctx, level, "webhook_decision", attrs...)
+	return events.LambdaFunctionURLResponse{StatusCode: code, Body: message, Headers: map[string]string{"Content-Type": "text/plain", "Cache-Control": "no-store"}}
+}
+
+func (d *delivery) fail(operation string, err error, code int, message string) events.LambdaFunctionURLResponse {
+	d.cause = err
+	d.fields = append(d.fields, "operation", operation, "error_code", safeErrorCode(err))
+	return d.reply(code, message)
+}
+
+// More enabled reviewers than the limit is an invalid configuration the
+// owner must fix, not a delivery or service fault: no workflow starts.
+func (d *delivery) refuseRoster(operation, message string, err error) events.LambdaFunctionURLResponse {
+	d.cause, d.operatorAction = err, true
+	d.fields = append(d.fields, "operation", operation, "code", "too_many_reviewers", "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
+	return d.reply(422, message)
+}
+
+func (h Handler) authenticate(d *delivery, req events.LambdaFunctionURLRequest) ([]byte, map[string]string, events.LambdaFunctionURLResponse, bool) {
 	if req.RequestContext.HTTP.Method != "POST" {
-		return reply(405, "POST required")
+		return nil, nil, d.reply(405, "POST required"), false
 	}
 	if len(req.Body) > 2<<20 {
-		return reply(413, "delivery too large")
+		return nil, nil, d.reply(413, "delivery too large"), false
 	}
 	body := []byte(req.Body)
 	if req.IsBase64Encoded {
 		var err error
 		body, err = base64.StdEncoding.DecodeString(req.Body)
 		if err != nil {
-			return reply(400, "invalid body encoding")
+			return nil, nil, d.reply(400, "invalid body encoding"), false
 		}
 	}
 	headers := make(map[string]string, len(req.Headers))
 	for key, value := range req.Headers {
 		headers[strings.ToLower(key)] = value
 	}
-	done := operation("load_webhook_secret")
-	secret, err := h.Secret(ctx)
+	done := d.operation("load_webhook_secret")
+	secret, err := h.Secret(d.ctx)
 	if err == nil && len(secret) == 0 {
 		err = failure.New("webhook secret unavailable")
 	}
 	done(err)
-	if err != nil || len(secret) == 0 {
-		cause = err
-		fields = append(fields, "operation", "load_webhook_secret", "error_code", safeErrorCode(err))
-		return reply(503, "webhook authentication unavailable; redeliver from GitHub after resolving configuration")
+	if err != nil {
+		return nil, nil, d.fail("load_webhook_secret", err, 503, "webhook authentication unavailable; redeliver from GitHub after resolving configuration"), false
 	}
 	want := hmac.New(sha256.New, secret)
 	_, _ = want.Write(body)
@@ -178,260 +223,267 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 	// check failed so a misconfigured sender is told apart from a forgery.
 	signature := headers["x-hub-signature-256"]
 	if signature == "" {
-		fields = append(fields, "code", "signature_missing")
-		return reply(401, "invalid signature")
+		d.fields = append(d.fields, "code", "signature_missing")
+		return nil, nil, d.reply(401, "invalid signature"), false
 	}
 	if !strings.HasPrefix(signature, "sha256=") {
-		fields = append(fields, "code", "signature_prefix_missing")
-		return reply(401, "invalid signature")
+		d.fields = append(d.fields, "code", "signature_prefix_missing")
+		return nil, nil, d.reply(401, "invalid signature"), false
 	}
 	got, err := hex.DecodeString(strings.TrimPrefix(signature, "sha256="))
 	if err != nil {
-		fields = append(fields, "code", "signature_not_hex")
-		return reply(401, "invalid signature")
+		d.fields = append(d.fields, "code", "signature_not_hex")
+		return nil, nil, d.reply(401, "invalid signature"), false
 	}
 	if !hmac.Equal(got, want.Sum(nil)) {
-		fields = append(fields, "code", "signature_mismatch")
-		return reply(401, "invalid signature")
+		d.fields = append(d.fields, "code", "signature_mismatch")
+		return nil, nil, d.reply(401, "invalid signature"), false
 	}
-	fields = append(fields, "authenticated", true)
+	d.fields = append(d.fields, "authenticated", true)
 	bodyHash := sha256.Sum256(body)
-	fields = append(fields, "body_sha256", hex.EncodeToString(bodyHash[:]))
-	if headers["x-github-event"] == "ping" {
-		return reply(200, "pong")
+	d.fields = append(d.fields, "body_sha256", hex.EncodeToString(bodyHash[:]))
+	return body, headers, events.LambdaFunctionURLResponse{}, true
+}
+
+func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) events.LambdaFunctionURLResponse {
+	a, err := decodeCheckAction(body, deliveryID)
+	if err != nil {
+		return d.reply(400, "invalid Check action")
 	}
-	if headers["x-github-event"] == "check_run" {
-		a, err := decodeCheckAction(body, headers["x-github-delivery"])
-		if err != nil {
-			return reply(400, "invalid Check action")
-		}
-		if a == nil {
-			return reply(200, "Check action ignored")
-		}
-		if a.InstallationID != h.InstallationID || h.InstallationID <= 0 {
-			return reply(403, "installation not configured")
-		}
-		if h.Resume == nil {
-			return reply(503, "review recovery is unavailable")
-		}
-		if err = h.Resume(ctx, *a); err != nil {
-			cause = err
-			return reply(503, "resume request could not be queued; redeliver from GitHub")
-		}
-		return reply(202, "resume request queued for administrator authorization")
+	if a == nil {
+		return d.reply(200, "Check action ignored")
 	}
-	if headers["x-github-event"] != "pull_request" {
-		return reply(200, "event ignored")
+	if a.InstallationID != h.InstallationID || h.InstallationID <= 0 {
+		return d.reply(403, "installation not configured")
 	}
-	var event struct {
-		Action       string `json:"action"`
-		Number       int    `json:"number"`
-		Installation struct {
-			ID int64 `json:"id"`
-		} `json:"installation"`
-		Repository struct {
-			ID       int64  `json:"id"`
-			FullName string `json:"full_name"`
-		} `json:"repository"`
-		PullRequest struct {
-			State string `json:"state"`
-			Head  struct {
-				SHA string `json:"sha"`
-			} `json:"head"`
-			Base struct {
-				SHA string `json:"sha"`
-			} `json:"base"`
-		} `json:"pull_request"`
+	if h.Resume == nil {
+		return d.reply(503, "review recovery is unavailable")
 	}
+	if err = h.Resume(d.ctx, *a); err != nil {
+		d.cause = err
+		return d.reply(503, "resume request could not be queued; redeliver from GitHub")
+	}
+	return d.reply(202, "resume request queued for administrator authorization")
+}
+
+type pullRequestEvent struct {
+	Action       string `json:"action"`
+	Number       int    `json:"number"`
+	Installation struct {
+		ID int64 `json:"id"`
+	} `json:"installation"`
+	Repository struct {
+		ID       int64  `json:"id"`
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+	PullRequest struct {
+		State string `json:"state"`
+		Head  struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
+	} `json:"pull_request"`
+}
+
+func (h Handler) admitPullRequest(d *delivery, body []byte, deliveryID string) (pullRequestEvent, events.LambdaFunctionURLResponse, bool) {
+	var event pullRequestEvent
 	if err := json.Unmarshal(body, &event); err != nil {
-		return reply(400, "invalid delivery")
+		return event, d.reply(400, "invalid delivery"), false
 	}
-	fields = append(fields, "repository_id", event.Repository.ID, "pull_number", event.Number, "installation_id", event.Installation.ID)
+	d.fields = append(d.fields, "repository_id", event.Repository.ID, "pull_number", event.Number, "installation_id", event.Installation.ID)
 	for label, value := range map[string]string{"event_head": event.PullRequest.Head.SHA, "event_base": event.PullRequest.Base.SHA} {
 		if len(value) == 40 {
 			if _, err := hex.DecodeString(value); err == nil {
-				fields = append(fields, label, value)
+				d.fields = append(d.fields, label, value)
 			}
 		}
 	}
 	if safeLogIdentity(event.Action) {
-		fields = append(fields, "action", event.Action)
+		d.fields = append(d.fields, "action", event.Action)
 	}
 	if event.Installation.ID != h.InstallationID || h.InstallationID <= 0 {
-		fields = append(fields, "code", "installation_not_configured")
-		return reply(403, "installation not configured")
+		d.fields = append(d.fields, "code", "installation_not_configured")
+		return event, d.reply(403, "installation not configured"), false
 	}
 	switch event.Action {
 	case "opened", "reopened", "synchronize", "ready_for_review":
 	default:
-		return reply(200, "action ignored")
+		return event, d.reply(200, "action ignored"), false
 	}
 	if event.PullRequest.State == "closed" {
-		return reply(200, "closed pull request ignored")
+		return event, d.reply(200, "closed pull request ignored"), false
 	}
 	if event.PullRequest.State != "open" {
-		fields = append(fields, "code", "pull_request_not_open")
+		d.fields = append(d.fields, "code", "pull_request_not_open")
 		if safeLogIdentity(event.PullRequest.State) {
-			fields = append(fields, "pull_request_state", event.PullRequest.State)
+			d.fields = append(d.fields, "pull_request_state", event.PullRequest.State)
 		}
-		return reply(400, "invalid pull request")
+		return event, d.reply(400, "invalid pull request"), false
 	}
 	if event.Number <= 0 {
-		fields = append(fields, "code", "pull_number_invalid")
-		return reply(400, "invalid pull request")
+		d.fields = append(d.fields, "code", "pull_number_invalid")
+		return event, d.reply(400, "invalid pull request"), false
 	}
 	if event.Repository.ID <= 0 {
-		fields = append(fields, "code", "repository_id_invalid")
-		return reply(400, "invalid pull request")
+		d.fields = append(d.fields, "code", "repository_id_invalid")
+		return event, d.reply(400, "invalid pull request"), false
 	}
 	if _, _, err := prepare.ParseRepository(event.Repository.FullName); err != nil {
-		return reply(400, "invalid repository")
+		return event, d.reply(400, "invalid repository"), false
 	}
-	delivery := headers["x-github-delivery"]
-	if delivery == "" || len(delivery) > 128 {
-		fields = append(fields, "code", "delivery_identity_invalid")
-		return reply(400, "delivery identity required")
+	if deliveryID == "" || len(deliveryID) > 128 {
+		d.fields = append(d.fields, "code", "delivery_identity_invalid")
+		return event, d.reply(400, "delivery identity required"), false
+	}
+	return event, events.LambdaFunctionURLResponse{}, true
+}
+
+func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) events.LambdaFunctionURLResponse {
+	event, resp, ok := h.admitPullRequest(d, body, deliveryID)
+	if !ok {
+		return resp
 	}
 	if strings.TrimSpace(h.Machine) == "" {
-		cause = failure.New("state machine ARN is not configured")
-		fields = append(fields, "operation", "validate_configuration")
-		return reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
+		d.cause = failure.New("state machine ARN is not configured")
+		d.fields = append(d.fields, "operation", "validate_configuration")
+		return d.reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
 	}
 	if !artifacts.ValidBucket(h.Bucket) {
-		cause = failure.New("artifact bucket name is invalid")
-		fields = append(fields, "operation", "validate_configuration")
-		return reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
+		d.cause = failure.New("artifact bucket name is invalid")
+		d.fields = append(d.fields, "operation", "validate_configuration")
+		return d.reply(503, "webhook is misconfigured; redeliver from GitHub after resolving configuration")
 	}
 	// Delivery identity pins the run prefix and Step Functions name so a
 	// redelivery reuses the first stored input instead of leaking another.
-	id := sha256.Sum256([]byte(delivery))
+	id := sha256.Sum256([]byte(deliveryID))
 	runID := hex.EncodeToString(id[:])[:16]
 	name := fmt.Sprintf("github-%x", id[:])
-	fields = append(fields, "run_id", runID, "execution_name", name, "state_machine_arn", h.Machine)
-	ctx = logctx.With(ctx, "run_id", runID, "execution_name", name)
-	start := func(raw []byte) (events.LambdaFunctionURLResponse, error) {
-		done := operation("start_workflow")
-		result, err := h.SFN.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(h.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
-		if result != nil && result.ExecutionArn != nil {
-			fields = append(fields, "execution_arn", *result.ExecutionArn)
-		}
-		var exists *types.ExecutionAlreadyExists
-		if errors.As(err, &exists) {
-			done(nil) // An existing execution is the intended redelivery outcome.
-			return reply(200, "delivery already accepted")
-		}
-		done(err)
-		if err != nil {
-			cause = err
-			fields = append(fields, "operation", "start_workflow", "error_code", safeErrorCode(err))
-			return reply(503, "workflow could not be started; redeliver from GitHub")
-		}
-		return reply(202, "review trigger accepted")
-	}
-	// More enabled reviewers than the limit is an invalid configuration the
-	// owner must fix, not a delivery or service fault: no workflow starts.
-	rosterRejected := func(operation, message string, err error) (events.LambdaFunctionURLResponse, error) {
-		cause, operatorAction = err, true
-		fields = append(fields, "operation", operation, "code", "too_many_reviewers", "max_enabled_reviewers", reviewsettings.MaxEnabledReviewers)
-		return reply(422, message)
-	}
+	d.fields = append(d.fields, "run_id", runID, "execution_name", name, "state_machine_arn", h.Machine)
+	d.ctx = logctx.With(d.ctx, "run_id", runID, "execution_name", name)
 	probe := hosted.ExecutionInput{Automatic: true, RunID: runID, Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket}
-	done = operation("reuse_execution_input")
-	reused, exists, reuseErr := hosted.ReuseStoredExecution(ctx, h.Store, probe)
-	done(reuseErr)
-	if err := reuseErr; errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+	done := d.operation("reuse_execution_input")
+	reused, exists, err := hosted.ReuseStoredExecution(d.ctx, h.Store, probe)
+	done(err)
+	switch {
+	case errors.Is(err, reviewsettings.ErrTooManyReviewers):
 		// The stored input is immutable and keyed by this delivery, so a
 		// redelivery is refused again whatever the current settings: only a
 		// new delivery resolves the fixed settings.
-		return rosterRejected("reuse_execution_input", fmt.Sprintf("this delivery's stored review input enables more than %d reviewers and is refused on every redelivery; disable or remove reviewers in review settings, then trigger a new delivery by pushing a commit or reopening the pull request", reviewsettings.MaxEnabledReviewers), err)
-	} else if err != nil {
-		cause = err
-		fields = append(fields, "operation", "reuse_execution_input", "error_code", safeErrorCode(err))
+		return d.refuseRoster("reuse_execution_input", fmt.Sprintf("this delivery's stored review input enables more than %d reviewers and is refused on every redelivery; disable or remove reviewers in review settings, then trigger a new delivery by pushing a commit or reopening the pull request", reviewsettings.MaxEnabledReviewers), err)
+	case err != nil:
+		code, message := 500, "stored review input rejected; see the webhook decision detail"
 		if storageUnavailable(err) {
-			return reply(503, "stored review input unavailable; redeliver from GitHub after resolving storage access")
+			code, message = 503, "stored review input unavailable; redeliver from GitHub after resolving storage access"
 		}
-		return reply(500, "stored review input rejected; see the webhook decision detail")
-	} else if exists {
-		fields = append(fields, "execution_input_reused", true)
-		return start(reused)
+		return d.fail("reuse_execution_input", err, code, message)
+	case exists:
+		d.fields = append(d.fields, "execution_input_reused", true)
+		return h.startWorkflow(d, name, reused)
 	}
-	var settings *reviewsettings.Snapshot
-	if h.Settings != nil {
-		done := operation("load_settings")
-		document, loadErr := h.Settings.Load(ctx)
-		done(loadErr)
-		if loadErr != nil {
-			cause = loadErr
-			fields = append(fields, "operation", "load_settings", "error_code", safeErrorCode(loadErr))
-			return reply(503, "review settings unavailable; redeliver after resolving configuration")
-		}
-		resolved, resolveErr := document.Resolve(event.Repository.ID)
-		if resolveErr != nil {
-			cause = resolveErr
-			fields = append(fields, "operation", "resolve_settings", "error_code", safeErrorCode(resolveErr))
-			return reply(503, "review settings invalid; redeliver after resolving configuration")
-		}
-		// enabled_reviewers counts scheduled reviewer instances; several
-		// instances can share one provider.
-		fields = append(fields, "settings_revision", resolved.Revision, "enabled_reviewers", resolved.Settings.EnabledReviewers(), "enabled_providers", len(resolved.Settings.Enabled()))
-		// Refused before the deployment snapshot is retained or any input is
-		// stored; settings saved before the limit existed still load.
-		if rosterErr := resolved.Settings.ValidateRoster(); rosterErr != nil {
-			// A redelivery resolves the settings again, so it succeeds once
-			// they are fixed.
-			return rosterRejected("resolve_settings", fmt.Sprintf("review settings enable more than %d reviewers for this repository; disable or remove reviewers in review settings, then redeliver from GitHub", reviewsettings.MaxEnabledReviewers), rosterErr)
-		}
-		if len(resolved.Settings.Enabled()) == 0 {
-			return reply(200, "all reviewers disabled for repository")
-		}
-		settings = &resolved
+	settings, resp, ok := h.resolveSettings(d, event.Repository.ID)
+	if !ok {
+		return resp
 	}
 	input, err := hosted.NewExecutionInput(hosted.StartOptions{Automatic: true, Repository: event.Repository.FullName, PullNumber: event.Number, Bucket: h.Bucket, Settings: settings})
 	if err != nil {
-		cause = err
+		d.cause = err
 		code := "execution_input_creation_failed"
 		var selection *reviewsettings.SelectionError
 		if errors.As(err, &selection) {
 			code = "settings_invalid"
 		}
-		fields = append(fields, "operation", "create_execution_input", "code", code)
-		return reply(500, "review input could not be created")
+		d.fields = append(d.fields, "operation", "create_execution_input", "code", code)
+		return d.reply(500, "review input could not be created")
 	}
 	input.RunID = runID
+	if resp, ok := h.retainDeployment(d, &input); !ok {
+		return resp
+	}
+	done = d.operation("store_execution_input")
+	raw, err := hosted.EncodeExecution(d.ctx, input, h.Store)
+	done(err)
+	if err != nil {
+		code, message := 500, "review input rejected; see the webhook decision detail"
+		if storageUnavailable(err) {
+			code, message = 503, "review input could not be stored; redeliver from GitHub after resolving storage access"
+		}
+		return d.fail("store_execution_input", err, code, message)
+	}
+	return h.startWorkflow(d, name, raw)
+}
+
+func (h Handler) resolveSettings(d *delivery, repositoryID int64) (*reviewsettings.Snapshot, events.LambdaFunctionURLResponse, bool) {
+	if h.Settings == nil {
+		return nil, events.LambdaFunctionURLResponse{}, true
+	}
+	done := d.operation("load_settings")
+	document, err := h.Settings.Load(d.ctx)
+	done(err)
+	if err != nil {
+		return nil, d.fail("load_settings", err, 503, "review settings unavailable; redeliver after resolving configuration"), false
+	}
+	resolved, err := document.Resolve(repositoryID)
+	if err != nil {
+		return nil, d.fail("resolve_settings", err, 503, "review settings invalid; redeliver after resolving configuration"), false
+	}
+	// enabled_reviewers counts scheduled reviewer instances; several
+	// instances can share one provider.
+	d.fields = append(d.fields, "settings_revision", resolved.Revision, "enabled_reviewers", resolved.Settings.EnabledReviewers(), "enabled_providers", len(resolved.Settings.Enabled()))
+	// Refused before the deployment snapshot is retained or any input is
+	// stored; settings saved before the limit existed still load.
+	if err := resolved.Settings.ValidateRoster(); err != nil {
+		// A redelivery resolves the settings again, so it succeeds once
+		// they are fixed.
+		return nil, d.refuseRoster("resolve_settings", fmt.Sprintf("review settings enable more than %d reviewers for this repository; disable or remove reviewers in review settings, then redeliver from GitHub", reviewsettings.MaxEnabledReviewers), err), false
+	}
+	if len(resolved.Settings.Enabled()) == 0 {
+		return nil, d.reply(200, "all reviewers disabled for repository"), false
+	}
+	return &resolved, events.LambdaFunctionURLResponse{}, true
+}
+
+func (h Handler) retainDeployment(d *delivery, input *hosted.ExecutionInput) (events.LambdaFunctionURLResponse, bool) {
 	if h.Store != nil && h.Deployment == nil {
-		cause = failure.New("deployment configuration loader is unavailable")
-		fields = append(fields, "operation", "load_deployment")
-		return reply(503, "deployment configuration unavailable; redeliver after resolving configuration")
+		d.cause = failure.New("deployment configuration loader is unavailable")
+		d.fields = append(d.fields, "operation", "load_deployment")
+		return d.reply(503, "deployment configuration unavailable; redeliver after resolving configuration"), false
 	}
 	if h.Deployment != nil {
 		deploymentOperation := "load_deployment"
-		done := operation(deploymentOperation)
-		snapshot, loadErr := h.Deployment(ctx)
+		done := d.operation(deploymentOperation)
+		snapshot, loadErr := h.Deployment(d.ctx)
 		if loadErr == nil {
 			done(nil)
 			deploymentOperation = "retain_deployment"
-			done = operation(deploymentOperation)
-			input.Deployment, loadErr = deployment.Retain(ctx, h.Store, h.Bucket, snapshot)
+			done = d.operation(deploymentOperation)
+			input.Deployment, loadErr = deployment.Retain(d.ctx, h.Store, h.Bucket, snapshot)
 		}
 		done(loadErr)
 		if loadErr != nil {
-			cause = loadErr
-			fields = append(fields, "operation", deploymentOperation, "error_code", safeErrorCode(loadErr))
-			return reply(503, "deployment configuration unavailable; redeliver after resolving configuration")
+			return d.fail(deploymentOperation, loadErr, 503, "deployment configuration unavailable; redeliver after resolving configuration"), false
 		}
 	}
-	done = operation("store_execution_input")
-	raw, err := hosted.EncodeExecution(ctx, input, h.Store)
+	return events.LambdaFunctionURLResponse{}, true
+}
+
+func (h Handler) startWorkflow(d *delivery, name string, raw []byte) events.LambdaFunctionURLResponse {
+	done := d.operation("start_workflow")
+	result, err := h.SFN.StartExecution(d.ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(h.Machine), Name: aws.String(name), Input: aws.String(string(raw))})
+	if result != nil && result.ExecutionArn != nil {
+		d.fields = append(d.fields, "execution_arn", *result.ExecutionArn)
+	}
+	var exists *types.ExecutionAlreadyExists
+	if errors.As(err, &exists) {
+		done(nil) // An existing execution is the intended redelivery outcome.
+		return d.reply(200, "delivery already accepted")
+	}
 	done(err)
 	if err != nil {
-		cause = err
-		fields = append(fields, "operation", "store_execution_input", "error_code", safeErrorCode(err))
-		if storageUnavailable(err) {
-			return reply(503, "review input could not be stored; redeliver from GitHub after resolving storage access")
-		}
-		return reply(500, "review input rejected; see the webhook decision detail")
+		return d.fail("start_workflow", err, 503, "workflow could not be started; redeliver from GitHub")
 	}
-	return start(raw)
+	return d.reply(202, "review trigger accepted")
 }
 
 // failureDetail is the MAR-authored message naming the specific check or step
