@@ -1022,13 +1022,53 @@ func verifyLaunchReference(ctx context.Context, store artifacts.Store, bucket, r
 
 func makeEvidence(e Event, cause taskCause, failures []manifests.ProviderLaunchFailure, probe manifests.ProviderLaunchECRProbe, now time.Time) manifests.ProviderLaunchEvidence {
 	retryable, retryReason, _ := retryDecision(cause, failures, probe)
-	evidence := manifests.ProviderLaunchEvidence{SchemaVersion: manifests.LaunchEvidenceSchema, RecordedAt: now.Format(time.RFC3339Nano), RunID: e.RunID, Provider: e.Provider, ProviderAttemptID: e.ProviderAttemptID, LaunchAttempt: e.LaunchAttempt, ExecutionARN: e.ExecutionARN, Error: e.Error, OriginalRequestID: "unavailable", ExpectedCluster: e.ExpectedCluster, ExpectedTaskDefinition: e.ExpectedTaskDefinition, ExpectedExecutionRole: e.ExpectedExecutionRole, ExpectedImage: e.ExpectedImage, ECRProbe: probe, Retryable: retryable, RetryReason: retryReason}
+	evidence := manifests.ProviderLaunchEvidence{
+		SchemaVersion:          manifests.LaunchEvidenceSchema,
+		RecordedAt:             now.Format(time.RFC3339Nano),
+		RunID:                  e.RunID,
+		Provider:               e.Provider,
+		ProviderAttemptID:      e.ProviderAttemptID,
+		LaunchAttempt:          e.LaunchAttempt,
+		ExecutionARN:           e.ExecutionARN,
+		Error:                  e.Error,
+		OriginalRequestID:      "unavailable",
+		ExpectedCluster:        e.ExpectedCluster,
+		ExpectedTaskDefinition: e.ExpectedTaskDefinition,
+		ExpectedExecutionRole:  e.ExpectedExecutionRole,
+		ExpectedImage:          e.ExpectedImage,
+		ECRProbe:               probe,
+		Retryable:              retryable,
+		RetryReason:            retryReason,
+	}
 	if len(failures) > 0 {
 		evidence.Failures = failures
 		return evidence
 	}
 	c := cause.Containers[0]
-	evidence.Task = &manifests.ProviderLaunchTask{TaskARN: cause.TaskARN, TaskDefinitionARN: cause.TaskDefinitionARN, ClusterARN: cause.ClusterARN, AvailabilityZone: safeOrUnavailable(cause.AvailabilityZone, 128), LaunchType: safeOrUnavailable(cause.LaunchType, 64), PlatformVersion: safeOrUnavailable(cause.PlatformVersion, 64), CreatedAt: stamp(cause.CreatedAt), PullStartedAt: stamp(cause.PullStartedAt), PullStoppedAt: stamp(cause.PullStoppedAt), ExecutionStoppedAt: stamp(cause.ExecutionStoppedAt), StartedAt: stampOrUnavailable(cause.StartedAt), StoppingAt: stamp(cause.StoppingAt), StoppedAt: stamp(cause.StoppedAt), StopCode: cause.StopCode, StoppedReason: safeOrUnavailable(cause.StoppedReason, 2048), ContainerARN: safeOrUnavailable(c.ContainerARN, 2048), ContainerImage: c.Image, ContainerImageDigest: safeOrUnavailable(c.ImageDigest, 128), ContainerLastStatus: c.LastStatus, ContainerStartedAt: stampOrUnavailable(c.StartedAt), ContainerExitCode: c.ExitCode, ContainerReason: diagnosticOrUnavailable(c.Reason, 2048)}
+	evidence.Task = &manifests.ProviderLaunchTask{
+		TaskARN:              cause.TaskARN,
+		TaskDefinitionARN:    cause.TaskDefinitionARN,
+		ClusterARN:           cause.ClusterARN,
+		AvailabilityZone:     safeOrUnavailable(cause.AvailabilityZone, 128),
+		LaunchType:           safeOrUnavailable(cause.LaunchType, 64),
+		PlatformVersion:      safeOrUnavailable(cause.PlatformVersion, 64),
+		CreatedAt:            stamp(cause.CreatedAt),
+		PullStartedAt:        stamp(cause.PullStartedAt),
+		PullStoppedAt:        stamp(cause.PullStoppedAt),
+		ExecutionStoppedAt:   stamp(cause.ExecutionStoppedAt),
+		StartedAt:            stampOrUnavailable(cause.StartedAt),
+		StoppingAt:           stamp(cause.StoppingAt),
+		StoppedAt:            stamp(cause.StoppedAt),
+		StopCode:             cause.StopCode,
+		StoppedReason:        safeOrUnavailable(cause.StoppedReason, 2048),
+		ContainerARN:         safeOrUnavailable(c.ContainerARN, 2048),
+		ContainerImage:       c.Image,
+		ContainerImageDigest: safeOrUnavailable(c.ImageDigest, 128),
+		ContainerLastStatus:  c.LastStatus,
+		ContainerStartedAt:   stampOrUnavailable(c.StartedAt),
+		ContainerExitCode:    c.ExitCode,
+		ContainerReason:      diagnosticOrUnavailable(c.Reason, 2048),
+	}
 	return evidence
 }
 
