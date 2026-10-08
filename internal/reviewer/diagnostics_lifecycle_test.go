@@ -420,7 +420,7 @@ func TestDiagnosticSourceLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	index, text := diagnosticText(t, dir)
-	// The recorded gap is deduplicated; its count says nothing about call count.
+	// Source admission stops at the first source past the cap, recording one gap.
 	requireDiagnosticGaps(t, index, "native diagnostic source limit exceeded")
 	for i := 0; i < 33; i++ {
 		want := 1
@@ -588,8 +588,17 @@ func TestDiagnosticDisabledScopeStillDrains(t *testing.T) {
 	if err := os.Rename(logs, logs+".old"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(logs+".old", "capture"), []byte("before disable\nafter disable\n"), 0600); err != nil {
+	f, err := os.OpenFile(filepath.Join(logs+".old", "capture"), os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
 		t.Fatal(err)
+	}
+	_, writeErr := f.WriteString("after disable\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
 	}
 	stop()
 	if err := sequence.Finish(nil); err != nil {

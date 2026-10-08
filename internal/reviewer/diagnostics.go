@@ -347,7 +347,7 @@ func (c *evidenceCapture) diagnosticNames(s *diagnosticScope, dir *os.File) []st
 			if exceeded {
 				s.gap("native diagnostic cumulative directory entry limit exceeded")
 				s.disabled = true
-				break
+				return nil
 			}
 			s.names[name] = true
 		}
