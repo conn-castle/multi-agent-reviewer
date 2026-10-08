@@ -104,18 +104,18 @@ without that variable it is recorded as an explicit optional skip.
 The PR and release workflows build the Codex image and set the variable, making
 this check required in their existing qualification jobs before release pushes.
 
+The platform bundle is authenticated and separately distributed. An existing
+configured session can sync it through the supported CLI path. Qualification
+provenance is the captured helper file plus its matching bundle manifest checksum,
+as recorded in the fixture README. The test mounts the helper; it does not prove
+that the native CLI loads or invokes the fixture.
+
 For the Grok native review helper prerequisite:
 
 ```bash
 docker build --target grok -t mar-grok-qualification:local -f docker/Dockerfile .
 MAR_GROK_IMAGE=mar-grok-qualification:local go test ./internal/cloudstage -run '^TestGrokRuntime(Helpers|RepositoryDiscovery)$' -count=1 -v
 ```
-
-The platform bundle is authenticated and separately distributed. An existing
-configured session can sync it through the supported CLI path. Qualification
-provenance is the captured helper file plus its matching bundle manifest checksum,
-as recorded in the fixture README. The test mounts the helper; it does not prove
-that the native CLI loads or invokes the fixture.
 
 This executes the exact captured, version-bound vendor `host.py` setup and
 cleanup helper as UID 65532, with a read-only root, writable temporary scratch,
