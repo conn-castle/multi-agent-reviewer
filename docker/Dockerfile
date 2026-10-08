@@ -120,13 +120,13 @@ ADD --checksum=sha256:41626a53292324140b92556b9d42ff5542e3dcd04aff85eafb8689dd4a
 RUN chmod -R a-w /opt/providers/grok
 
 FROM runtime-base AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.3-R5018.1
+ENV MAR_NATIVE_VERSION=muse-1.4.4-R5419.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:e671790882bc88d65edb4ae0f713becf378ebf91011034ab75abebe3592dde4f \
+ADD --checksum=sha256:cfc9d068441ff46036ad6bbf30dd794043b25b7efb69648c92c022ccf65f7d19 \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.3-R5018.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.4-R5419.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod -R a-w /opt/providers/muse

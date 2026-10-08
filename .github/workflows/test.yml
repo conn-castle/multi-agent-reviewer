@@ -5,13 +5,15 @@ on:
     branches: ["**"]
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   local-integration:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     env:
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
       MAR_GROK_IMAGE: mar-grok-qualification:ci
@@ -30,7 +32,7 @@ jobs:
         run: |
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-      # setup-go's go.sum-only key never refreshes after an exact hit.
+      # Exact keys are immutable; each commit saves additions while prefixes reuse caches.
       - name: Restore and refresh Go build cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -69,7 +71,7 @@ jobs:
           npm ci --prefix browser-tests
           browser-tests/node_modules/.bin/playwright install --with-deps chromium
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      # This pin needs explicit REST lookup inputs to reduce cache API throttling.
+      # The pinned build-push action needs explicit REST inputs for all three cache exports.
       - name: Build codex qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
