@@ -831,6 +831,7 @@ func TestClientOutcomesAreLoggedAsRejections(t *testing.T) {
 	assertFields(t, logs.find("management_request_rejected", "sign_in_required"), map[string]any{"level": "WARN", "response_status": 401})
 	owner := f.login(t)
 	token := csrf(t, f.request("GET", "/", nil, owner))
+	logs.excludes("not-a-number", token)
 	for _, tc := range []struct {
 		method, path string
 		form         url.Values
@@ -839,18 +840,20 @@ func TestClientOutcomesAreLoggedAsRejections(t *testing.T) {
 		fields       map[string]any
 	}{
 		{"GET", "/missing", nil, 404, "page_not_found", nil},
+		{"GET", "/connections/nonexistent", nil, 404, "page_not_found", nil},
 		{"POST", "/access/preview", url.Values{"csrf": {token}, "username": {"owner"}}, 409, "grant_owner", map[string]any{"subject_id": 10}},
 		{"POST", "/access/remove", url.Values{"csrf": {token}, "id": {"not-a-number"}}, 400, "grant_subject_invalid", nil},
 		{"POST", "/access/remove", url.Values{"csrf": {token}, "id": {"10"}}, 400, "owner_not_removable", map[string]any{"subject_id": 10}},
 	} {
+		logs.buf.Reset()
 		if w := f.request(tc.method, tc.path, tc.form, owner); w.Code != tc.status {
 			t.Fatalf("%s %s status=%d, want %d", tc.method, tc.path, w.Code, tc.status)
 		}
 		r := logs.find("management_request_rejected", tc.reason)
 		assertFields(t, r, map[string]any{"level": "WARN", "actor_id": 10, "response_status": tc.status})
 		assertFields(t, r, tc.fields)
+		logs.excludes("not-a-number", token)
 	}
-	logs.excludes("not-a-number", token)
 }
 
 func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {

@@ -90,11 +90,11 @@ ADD --checksum=sha256:4503bfe11a6c7fcc1e0b39b5e0d347c04248f750b03b0977b3ad6b531f
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.3.1-4582356770750464
+ENV MAR_NATIVE_VERSION=antigravity-1.3.2-5813501495738368
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:0e313b309ea58c71431ce86bb820936a3700e17e44eabce7bf2264617dc822db \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.1-4582356770750464/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:bf8504c72097c97de77d271b160bdb10b956031cf79cf95d96cb948df161c25f \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.2-5813501495738368/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \

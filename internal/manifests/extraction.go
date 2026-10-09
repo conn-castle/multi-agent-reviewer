@@ -111,7 +111,7 @@ func DecodeExtractionAttempt(data []byte) (ExtractionAttempt, error) {
 
 // ValidReviewerKey accepts a reviewer instance ID or a canonical provider name.
 func ValidReviewerKey(provider, reviewerID string) bool {
-	if !validProvider(provider) {
+	if !reviewsettings.Known(provider) {
 		return false
 	}
 	return reviewerID == "" || reviewsettings.ValidInstanceID(reviewerID)

@@ -439,7 +439,7 @@ func validateProviderWork(providers []ProviderWork) error {
 		}
 		if !reviewsettings.Known(item.Provider) {
 			// The value is request input; it is never repeated.
-			return failure.New("provider work names an unknown provider; use " + strings.Join(reviewer.IDs, ", "))
+			return failure.New("provider work names an unknown provider; use " + strings.Join(reviewsettings.Providers, ", "))
 		}
 		if seen[item.ReviewerKey()] || attempts[item.ProviderAttemptID] {
 			return failure.New("reviewer instance and attempt identities must be unique")
