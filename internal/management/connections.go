@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/release"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const codexApprovalURL = "https://auth.openai.com/codex/device"
@@ -85,7 +86,7 @@ func (c *Connections) provider() string {
 }
 func (c *Connections) key() string { return "connection:" + c.provider() }
 func (c *Connections) forProvider(provider string) *Connections {
-	if c == nil || providerNames[provider] == "" {
+	if c == nil || !reviewsettings.Known(provider) {
 		return nil
 	}
 	next := *c

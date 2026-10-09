@@ -16,6 +16,19 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
+func TestProviderDisplayNamesMatchCanonicalProviders(t *testing.T) {
+	for _, provider := range reviewsettings.Providers {
+		if name, ok := providerNames[provider]; !ok || name == "" {
+			t.Errorf("missing display name for canonical provider %q", provider)
+		}
+	}
+	for provider := range providerNames {
+		if !reviewsettings.Known(provider) {
+			t.Errorf("display name exists for noncanonical provider %q", provider)
+		}
+	}
+}
+
 func TestProviderFailuresIdentifyTheAffectedProvider(t *testing.T) {
 	for _, provider := range reviewsettings.Providers {
 		t.Run(provider, func(t *testing.T) {

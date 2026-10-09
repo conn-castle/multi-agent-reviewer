@@ -223,7 +223,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/settings":
 		h.settings(w, r, c, s)
-	case strings.HasPrefix(r.URL.Path, "/connections/") && providerNames[strings.TrimPrefix(r.URL.Path, "/connections/")] != "":
+	case strings.HasPrefix(r.URL.Path, "/connections/") && reviewsettings.Known(strings.TrimPrefix(r.URL.Path, "/connections/")):
 		h.connection(w, r, c, s)
 	case r.URL.Path == "/" && r.Method == "GET":
 		h.home(w, r, c, s, nil)
