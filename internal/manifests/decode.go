@@ -20,14 +20,6 @@ import (
 
 const maxManifestBytes = 1 << 20
 
-var canonicalProviders = map[string]struct{}{
-	reviewer.Codex:       {},
-	reviewer.Claude:      {},
-	reviewer.Antigravity: {},
-	reviewer.Grok:        {},
-	reviewer.Muse:        {},
-}
-
 var classifications = map[string]struct{}{
 	string(reviewer.Success):                {},
 	string(reviewer.InvalidRequest):         {},
@@ -143,7 +135,7 @@ func validateProviderAttempt(m ProviderAttempt) error {
 	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) {
 		return fmt.Errorf("provider attempt identity is invalid")
 	}
-	if !validProvider(m.Provider) {
+	if !reviewsettings.Known(m.Provider) {
 		return fmt.Errorf("provider is invalid")
 	}
 	if !m.UnverifiedInput() && (m.Input.RunManifestPath != "run-manifest.json" ||
@@ -481,7 +473,7 @@ func validateNormalizationInput(m NormalizationAttempt, input NormalizationInput
 	}
 	seen := map[string]struct{}{}
 	for _, item := range input.Providers {
-		if !validProvider(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) || (current && !ValidReviewerKey(item.Provider, item.ReviewerID)) {
+		if !reviewsettings.Known(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) || (current && !ValidReviewerKey(item.Provider, item.ReviewerID)) {
 			return fmt.Errorf("normalization provider identity is invalid")
 		}
 		if _, dup := seen[item.ReviewerKey()]; dup {
@@ -570,11 +562,6 @@ func validateTimes(started, completed string, elapsed int64) error {
 		return fmt.Errorf("attempt timestamps are invalid")
 	}
 	return nil
-}
-
-func validProvider(provider string) bool {
-	_, ok := canonicalProviders[provider]
-	return ok
 }
 
 // ProviderAttemptPath is the run-relative path for a provider attempt manifest.

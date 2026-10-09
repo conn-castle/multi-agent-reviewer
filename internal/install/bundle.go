@@ -7,17 +7,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/google/go-containerregistry/pkg/name"
 )
 
 //go:embed assets/*
 var assets embed.FS
 
-var Targets = []string{"trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"}
+var Targets = slices.Concat([]string{"trusted"}, reviewsettings.Providers, []string{"webhook", "review-status", "management"})
 var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$`)
 var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 func buildFakeCLI(t *testing.T) string {
@@ -127,18 +129,20 @@ func seedTestCredentials(t *testing.T, provider, dir string) {
 func TestMapWiresProviders(t *testing.T) {
 	t.Parallel()
 	got := Map(Config{})
-	for _, id := range IDs {
+	for _, id := range reviewsettings.Providers {
 		if _, ok := got[id]; !ok {
 			t.Fatalf("missing provider %s", id)
 		}
 	}
-	if len(got) != 5 {
-		t.Fatalf("len=%d", len(got))
+	for id := range got {
+		if !reviewsettings.Known(id) {
+			t.Fatalf("unexpected provider %s", id)
+		}
 	}
 }
 
 func TestReviewContractRejectsMalformedInputBeforeNativeLaunch(t *testing.T) {
-	for _, provider := range []string{Codex, Claude, Antigravity, Grok, Muse} {
+	for _, provider := range reviewsettings.Providers {
 		for _, tc := range []struct {
 			name   string
 			change func(*ReviewRequest)
@@ -280,7 +284,7 @@ func (r *recordingRunner) Run(_ context.Context, spec ProcessSpec) (ProcessResul
 
 func TestAdaptersExtractNativeBodies(t *testing.T) {
 	bin := buildFakeCLI(t)
-	for _, provider := range IDs {
+	for _, provider := range reviewsettings.Providers {
 		provider := provider
 		t.Run(provider, func(t *testing.T) {
 			req, root := testRequest(t)
@@ -507,7 +511,7 @@ func containsAdjacentArgs(args []string, first, second string) bool {
 
 func TestAdaptersRejectInvalidAndCredentialOutput(t *testing.T) {
 	bin := buildFakeCLI(t)
-	for _, provider := range IDs {
+	for _, provider := range reviewsettings.Providers {
 		provider := provider
 		t.Run(provider+"/invalid", func(t *testing.T) {
 			req, root := testRequest(t)
@@ -548,7 +552,7 @@ func TestAdaptersRejectInvalidAndCredentialOutput(t *testing.T) {
 
 func TestAdaptersRejectAuthenticationBodyInsideSuccessEnvelope(t *testing.T) {
 	bin := buildFakeCLI(t)
-	for _, provider := range IDs {
+	for _, provider := range reviewsettings.Providers {
 		provider := provider
 		t.Run(provider, func(t *testing.T) {
 			req, root := testRequest(t)
@@ -617,7 +621,7 @@ func TestNativeUsageDiagnosticsRequireProviderStderr(t *testing.T) {
 
 func TestAdaptersRecordNativeExitCodeWithoutReturningNativeText(t *testing.T) {
 	bin := buildFakeCLI(t)
-	for _, provider := range IDs {
+	for _, provider := range reviewsettings.Providers {
 		provider := provider
 		t.Run(provider, func(t *testing.T) {
 			req, root := testRequest(t)
@@ -656,7 +660,7 @@ func TestFailClosedWithoutSubscriptionDoesNotUseAPIKey(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "gemini-metered-forbidden")
 	t.Setenv("XAI_API_KEY", "xai-metered-forbidden")
 	t.Setenv("GROK_CODE_XAI_API_KEY", "xai-grok-metered-forbidden")
-	for _, provider := range IDs {
+	for _, provider := range reviewsettings.Providers {
 		provider := provider
 		t.Run(provider, func(t *testing.T) {
 			req, root := testRequest(t)
@@ -932,7 +936,7 @@ func (r injectingRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResu
 
 func TestAdaptersRetainOnlyFinalReviewAndCaptureChatterAsEvidence(t *testing.T) {
 	bin := buildFakeCLI(t)
-	for _, provider := range IDs {
+	for _, provider := range reviewsettings.Providers {
 		t.Run(provider, func(t *testing.T) {
 			req, root := testRequest(t)
 			dir := filepath.Join(root, "evidence")

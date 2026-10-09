@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // Options configures demo-native.
@@ -226,8 +227,8 @@ func selectedProviders(requested []string, shortTimeoutProvider string) ([]strin
 		if len(requested) != 0 {
 			return nil, failure.New("provider selection cannot be combined with a short-timeout provider")
 		}
-		if containerrun.Defaults[shortTimeoutProvider] == (containerrun.Selection{}) {
-			return nil, failure.New("short-timeout provider is not a known provider (" + strings.Join(reviewer.IDs, ", ") + ")")
+		if !reviewsettings.Known(shortTimeoutProvider) {
+			return nil, failure.New("short-timeout provider is not a known provider (" + strings.Join(reviewsettings.Providers, ", ") + ")")
 		}
 		return []string{shortTimeoutProvider}, nil
 	}

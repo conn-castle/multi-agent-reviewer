@@ -55,6 +55,7 @@ func attemptSectionPrefix(runID, provider, attemptID, section string) (string, e
 	if !ValidID(runID) || !ValidID(attemptID) {
 		return "", failure.New("attempt identity is invalid")
 	}
+	// Must match reviewsettings.Providers; importing reviewsettings would create an import cycle.
 	switch provider {
 	case "codex", "claude", "antigravity", "grok", "muse":
 	default:

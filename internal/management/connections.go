@@ -76,7 +76,6 @@ var (
 )
 
 var providerNames = map[string]string{"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity", "grok": "Grok", "muse": "Muse"}
-var connectionProviders = []string{"codex", "claude", "antigravity", "grok", "muse"}
 
 func (c *Connections) provider() string {
 	if c.Provider == "" {
