@@ -25,12 +25,51 @@ export function captureBuildInputs(root) {
     if(['**/*_test.go','**/testdata'].includes(pattern)) exclusions.push(pattern);
     else if(!/^[\w.-]+(?:\/[\w.-]+)*$/.test(pattern) || pattern.split('/').some(part=>['.','..'].includes(part)) || roots.includes(pattern.split('/')[0])) fail('unsupported_dockerignore');
   }
-  const instructions=dockerfile.toString('utf8').replace(/\\\r?\n/g,' ').split('\n')
-    .map(line=>line.trim().replace(/\s+/g,' '));
+  // Default Dockerfile escaping only: comments and empty continuation lines
+  // disappear before folding, and continuation fragments concatenate verbatim.
+  // Other escape directives and heredocs require parsing outside this contract.
+  const instructions=[];
+  let pending='', continuing=false;
+  for(const physical of dockerfile.toString('utf8').replace(/^\uFEFF/,'').split(/\r?\n/)) {
+    const escape=physical.trim().match(/^#\s*escape\s*=\s*(.*?)\s*$/i);
+    if(escape && escape[1]!=='\\') fail('unsupported_dockerfile_escape');
+    if(!physical.trim() || physical.trimStart().startsWith('#')) continue;
+    const line=continuing ? physical : physical.trimStart();
+    continuing=/(?:[^\\]|^)\\[ \t]*$/.test(line);
+    pending+=continuing ? line.replace(/\\[ \t]*$/,'') : line;
+    if(continuing) continue;
+    instructions.push(pending.trim().replace(/\s+/g,' ').replace(/^\S+/,word=>word.toUpperCase()));
+    pending='';
+  }
+  if(continuing) fail('unsupported_dockerfile_continuation');
+  if(instructions.some(line=>/^(?:RUN|ADD|COPY)\s.*<</.test(line))) fail('unsupported_dockerfile_heredoc');
+  // ONBUILD registers a downstream trigger; it is outside today's contract.
+  if(instructions.some(line=>/^ONBUILD\b/.test(line))) fail('unsupported_onbuild_inputs');
   // Today's ADD instructions only fetch checksum-pinned HTTPS artifacts.
   // Refuse local, mixed-source or unsupported forms instead of omitting inputs.
-  if(instructions.some(line=>/^ADD\s/i.test(line) && !/^ADD --checksum=sha256:[a-f0-9]{64}(?: --chmod=0[0-7]{3})? https:\/\/\S+ \S+$/.test(line))) fail('unsupported_add_inputs');
-  const copies=instructions.filter(line=>/^COPY\s/i.test(line) && !/^COPY --from=/.test(line));
+  if(instructions.some(line=>/^ADD\b/.test(line) && !/^ADD --checksum=sha256:[a-f0-9]{64}(?: --chmod=0[0-7]{3})? https:\/\/\S+ \S+$/.test(line))) fail('unsupported_add_inputs');
+  const copies=[], earlierStages=new Set();
+  let stage;
+  for(const line of instructions) {
+    if(/^FROM\b/.test(line)) {
+      if(stage) earlierStages.add(stage);
+      const from=line.match(/^FROM (?:--platform=\S+ )?\S+(?: AS ([\w.-]+))?$/i);
+      if(!from) fail('unsupported_stage_inputs');
+      stage=from[1]?.toLowerCase();
+    } else if(/^COPY\b/.test(line)) {
+      if(line.startsWith('COPY --from=')) {
+        const from=line.match(/^COPY --from=([\w.-]+)(?: --chmod=0[0-7]{3})? \/\S+ \/\S+$/);
+        if(!from || !earlierStages.has(from[1].toLowerCase())) fail('unsupported_copy_source');
+      } else copies.push(line);
+    } else if(/^RUN\b/.test(line)) {
+      // Bind is the default mount type. Only simple cache mounts without a
+      // source context are supported; quoted/escaped options fail explicitly.
+      for(const flag of line.slice(4).split(' ')) {
+        if(!flag.startsWith('--')) break;
+        if(!/^--mount=type=cache(?:,(?:id|target|dst|destination|sharing|mode|uid|gid|source)=[\w/.-]+|,(?:ro|readonly))*$/.test(flag)) fail('unsupported_run_inputs');
+      }
+    }
+  }
   if(JSON.stringify(copies)!==JSON.stringify(['COPY go.mod go.sum ./','COPY cmd ./cmd','COPY internal ./internal','COPY schemas /opt/mar/schemas'])) fail('unsupported_copy_roots');
   const records=[];
   let bytes=0;

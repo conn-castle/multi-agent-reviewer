@@ -301,3 +301,87 @@ test('build input evidence CLI retains source identity and hashes, never file co
   assert.ok(!raw.includes('secret-env-value'));
   assert.ok(!result.stdout.includes('secret-source-value'));
 });
+
+test('build input evidence rejects ADD and COPY hidden behind comment-ending backslashes',()=>{
+  for(const [instruction,reason] of [['ADD fixtures /fixtures','unsupported_add_inputs'],['COPY fixtures /fixtures','unsupported_copy_roots']]) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n  # ignored comment \\\n'+instruction+'\n');
+    mkdirSync(join(repo,'fixtures'));
+    for(const content of ['before','after']) {
+      writeFileSync(join(repo,'fixtures/input'),content);
+      assert.throws(()=>captureBuildInputs(repo),error=>error.reason===reason);
+    }
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,reason);
+    assert.equal(report.records,undefined);
+    assert.equal(report.inputs_sha256,undefined);
+  }
+});
+
+test('build input evidence folds ADD continuations through empty and comment lines',()=>{
+  const pinned='ADD --checksum=sha256:'+ 'a'.repeat(64)+' https://example.invalid/artifact /dest';
+  for(const gap of ['\n','  \t\n','# ignored \\\n']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n'+pinned+' \\\n'+gap+'fixtures /fixtures\n');
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_add_inputs');
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.failure.reason,'unsupported_add_inputs');
+    assert.equal(report.status,'failed');
+    assert.equal(report.records,undefined);
+  }
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  writeFileSync(dockerfile,readFileSync(dockerfile,'utf8').replace(/\\\n/g,'\\\n\n# continuation comment\n'));
+  assert.ok(captureBuildInputs(repo).inputs_sha256,'supported remote ADD still works through empty/comment lines');
+});
+
+test('build input evidence supports default escaping and rejects unsupported parser forms',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const original=readFileSync(dockerfile,'utf8');
+  writeFileSync(dockerfile,'# escape=\\\n'+original.replace(/\\\n/g,'\\ \t\r\n'));
+  assert.ok(captureBuildInputs(repo).inputs_sha256);
+  // Two backslashes are not a continuation: the following ADD is independent.
+  writeFileSync(dockerfile,original+'\nRUN echo escaped \\\\\nADD fixtures /fixtures\n');
+  assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_add_inputs');
+  for(const [suffix,reason] of [['# escape=`\n','unsupported_dockerfile_escape'],['RUN echo unfinished \\','unsupported_dockerfile_continuation'],['RUN <<EOF\nADD fixtures /fixtures\nEOF\n','unsupported_dockerfile_heredoc']]) {
+    writeFileSync(dockerfile,suffix.startsWith('#') ? suffix+original : original+'\n'+suffix);
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason===reason);
+  }
+});
+
+test('build input evidence rejects uncaptured RUN mounts and ONBUILD while retaining cache mounts',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const original=readFileSync(dockerfile,'utf8');
+  writeFileSync(dockerfile,original+'\nRUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod,sharing=locked go build ./cmd/reviewer\n');
+  assert.ok(captureBuildInputs(repo).inputs_sha256);
+  for(const instruction of ['RUN --mount=type=bind,source=fixtures,target=/fx make','RUN --mount=source=fixtures,target=/fx make','RUN --mount=type=cache,target=/cache --mount=target=/fx make','RUN --mount=type=cache,from=assets,target=/fx make','RUN --mount=type=cache,type=bind,target=/fx make','RUN --mount="type=bind,source=fixtures,target=/fx" make']) {
+    writeFileSync(dockerfile,original+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_run_inputs');
+  }
+  writeFileSync(dockerfile,original+'\nONBUILD ADD . /app\n');
+  assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_onbuild_inputs');
+});
+
+test('build input evidence permits only earlier known stage COPY sources',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const original=readFileSync(dockerfile,'utf8');
+  assert.ok(captureBuildInputs(repo).inputs_sha256,'all current stage copies and pinned downloads remain supported');
+  for(const instruction of ['COPY --from=assets /input /x','COPY --from=alpine /input /x','COPY --from=muse /input /x','COPY --from=later /input /x\nFROM alpine AS later','COPY --from=build --from=assets /input /x']) {
+    writeFileSync(dockerfile,original+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_copy_source');
+  }
+});
+
+test('build input evidence normalizes instruction case while retaining raw control hashes',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const before=captureBuildInputs(repo);
+  writeFileSync(dockerfile,readFileSync(dockerfile,'utf8').replace(/^(FROM|COPY|ADD|RUN)\b/gm,word=>word.toLowerCase()).replace(/ AS /g,' as '));
+  const after=captureBuildInputs(repo);
+  assert.deepEqual(after.records,before.records);
+  assert.notEqual(after.controls.dockerfile_sha256,before.controls.dockerfile_sha256);
+  assert.notEqual(after.inputs_sha256,before.inputs_sha256);
+});
