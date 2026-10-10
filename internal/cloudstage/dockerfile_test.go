@@ -148,24 +148,78 @@ func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(data)
-	runtimeIdx := strings.Index(text, "FROM --platform=linux/amd64 debian:trixie-slim AS runtime-base")
-	trustedIdx := strings.Index(text, "FROM runtime-base AS trusted")
-	codexIdx := strings.Index(text, "FROM runtime-base AS codex")
-	if runtimeIdx < 0 || trustedIdx < 0 || codexIdx < 0 || trustedIdx < runtimeIdx || codexIdx < trustedIdx {
+	runtimeIdx := strings.Index(text, "FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps")
+	aliasIdx := strings.Index(text, "FROM runtime-deps AS runtime-base\n")
+	trustedIdx := strings.Index(text, "FROM runtime-deps AS trusted")
+	codexIdx := strings.Index(text, "FROM runtime-deps AS codex")
+	if runtimeIdx < 0 || aliasIdx < runtimeIdx || trustedIdx < aliasIdx || codexIdx < trustedIdx {
 		t.Fatalf("dockerfile stage order is unexpected")
 	}
-	runtime := text[runtimeIdx:trustedIdx]
+	runtime := text[runtimeIdx:aliasIdx]
 	if !strings.Contains(runtime, "COPY schemas /opt/mar/schemas") {
-		t.Fatal("runtime-base does not copy schemas; the Codex normalizer image would lack /opt/mar/schemas")
+		t.Fatal("runtime-deps does not copy schemas; the Codex normalizer image would lack /opt/mar/schemas")
 	}
 	if strings.Contains(text[trustedIdx:codexIdx], "COPY schemas /opt/mar/schemas") {
-		t.Fatal("trusted image redundantly copies schemas already present in runtime-base")
+		t.Fatal("trusted image redundantly copies schemas already present in runtime-deps")
 	}
 	if !strings.Contains(runtime, "useradd --uid 65532 --gid 65532") {
-		t.Fatal("runtime-base does not create the unprivileged native identity")
+		t.Fatal("runtime-deps does not create the unprivileged native identity")
 	}
 	if !strings.Contains(runtime, "install -d -m 0711 /var/lib/mar") {
-		t.Fatal("runtime-base does not allow the native child to traverse to shared auth")
+		t.Fatal("runtime-deps does not allow the native child to traverse to shared auth")
+	}
+}
+
+func TestRuntimeTargetsContainReviewerEntrypoint(t *testing.T) {
+	data, err := os.ReadFile(dockerfilePath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	depsStart := strings.Index(text, "\nFROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps\n")
+	aliasStart := strings.Index(text, "\nFROM runtime-deps AS runtime-base\n")
+	if depsStart < 0 || aliasStart < depsStart {
+		t.Fatal("runtime dependency and runnable alias stages are missing or out of order")
+	}
+	deps := text[depsStart:aliasStart]
+	if !strings.Contains(deps, "\nENTRYPOINT [\"/usr/local/bin/reviewer\"]\n") {
+		t.Fatal("runtime dependencies do not supply the reviewer entrypoint")
+	}
+	if strings.Contains(deps, "--from=build") {
+		t.Fatal("runtime dependencies consume the application build before native installation")
+	}
+	const reviewerCopy = "COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer"
+	for _, target := range []string{"runtime-base", "trusted", "codex", "claude", "antigravity", "grok", "muse"} {
+		t.Run(target, func(t *testing.T) {
+			header := "\nFROM runtime-deps AS " + target + "\n"
+			start := strings.Index(text, header)
+			if start < 0 {
+				t.Fatalf("%s does not inherit the shared runtime dependencies", target)
+			}
+			stage := text[start+len(header):]
+			if end := strings.Index(stage, "\nFROM "); end >= 0 {
+				stage = stage[:end]
+			}
+			hasReviewer := false
+			for _, line := range strings.Split(stage, "\n") {
+				line = strings.TrimSpace(line)
+				if line == reviewerCopy {
+					hasReviewer = true
+					continue
+				}
+				if strings.HasPrefix(line, "ENTRYPOINT ") {
+					t.Fatal("runtime target overrides the inherited reviewer entrypoint")
+				}
+				// Installer work must stay independent of the reviewer binary.
+				// Later metadata such as ENV or LABEL does not affect that cache order.
+				if hasReviewer && (strings.HasPrefix(line, "RUN ") || strings.HasPrefix(line, "ADD ") || strings.HasPrefix(line, "COPY ")) {
+					t.Fatal("runtime target installs or copies files after the reviewer COPY")
+				}
+			}
+			if !hasReviewer {
+				t.Fatal("runtime target lacks the terminal build reviewer COPY, mode 0555")
+			}
+		})
 	}
 }
 

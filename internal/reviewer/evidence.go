@@ -716,7 +716,9 @@ func (c *evidenceCapture) input(raw []byte) {
 	// pass cannot see escaped credential fields inside those records. Apply the
 	// same record interpretation used by SafeDiagnostic before publishing. Keep
 	// the whole-document pass first so multiline PEM payloads remain protected.
-	if !json.Valid(safe) {
+	// Unchanged input without LF would repeat the same scan on identical bytes.
+	// Changed input still needs rechecking: masking can form a registered secret.
+	if !json.Valid(safe) && (changed || bytes.ContainsRune(safe, '\n')) {
 		var records []byte
 		for _, line := range bytes.SplitAfter(safe, []byte("\n")) {
 			redacted, recordChanged := redactEvidence(line, c.cfg.Secrets)
