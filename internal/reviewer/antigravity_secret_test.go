@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestAntigravitySecretOwnershipForNativeChild(t *testing.T) {
@@ -194,6 +196,13 @@ func TestAntigravitySecretRejectsSymlinkedNestedProfile(t *testing.T) {
 	if !errors.As(err, &failure) || failure.Provider != Antigravity || failure.Phase != "auth-source" || failure.Message != "credential path contains an unsafe symlink" {
 		t.Fatalf("unsafe nested profile storage error=%v", err)
 	}
+	if !errors.Is(err, errCredentialSymlink) {
+		t.Fatal("unsafe nested profile lost the credential safety cause")
+	}
+	wantMessage := "antigravity auth-source: launch_failed: credential path contains an unsafe symlink"
+	if err.Error() != wantMessage || FailureMessage(err) != wantMessage {
+		t.Fatalf("unsafe nested profile exposed unsafe diagnostic detail: %v", err)
+	}
 	if runner.spec.Path != "" {
 		t.Fatal("unsafe nested profile launched the native CLI")
 	}
@@ -202,5 +211,125 @@ func TestAntigravitySecretRejectsSymlinkedNestedProfile(t *testing.T) {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("unsafe profile caused a write to %s: %v", path, err)
 		}
+	}
+	if body, err := os.ReadFile(src); err != nil || string(body) != "synthetic-token" {
+		t.Fatal("unsafe nested profile modified the source secret")
+	}
+}
+
+func TestAntigravitySecretInstallFailureCauses(t *testing.T) {
+	var binary, childTemp string
+	if os.Geteuid() == 0 {
+		// Root bypasses file modes. Copy this test binary into a test-owned
+		// traversable directory and rerun each case as an ordinary identity.
+		root := t.TempDir()
+		for _, dir := range []string{filepath.Dir(root), root} {
+			if err := os.Chmod(dir, 0o711); err != nil {
+				t.Fatal(err)
+			}
+		}
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := os.ReadFile(executable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary = filepath.Join(root, "reviewer.test")
+		if err := os.WriteFile(binary, body, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		childTemp = filepath.Join(root, "tmp")
+		if err := os.Mkdir(childTemp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(childTemp, 65532, 65532); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, origin := range []string{"source", "store"} {
+		t.Run(origin, func(t *testing.T) {
+			if binary != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, binary, "-test.run=^TestAntigravitySecretInstallFailureCauses$/^"+origin+"$", "-test.v", "-test.count=1", "-test.timeout=20s")
+				cmd.Dir = childTemp
+				cmd.Env = append(os.Environ(), "TMPDIR="+childTemp)
+				cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532}}
+				cmd.WaitDelay = 5 * time.Second
+				output, err := cmd.CombinedOutput()
+				t.Logf("unprivileged %s case:\n%s", origin, output)
+				if err != nil {
+					t.Fatalf("unprivileged %s case failed: %v", origin, err)
+				}
+				return
+			}
+			req, root := testRequest(t)
+			dest := filepath.Join(root, "auth")
+			if err := os.Mkdir(dest, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			src := filepath.Join(root, "secret")
+			if err := os.WriteFile(src, []byte("synthetic-token"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("ANTIGRAVITY_SECRET_FILE", src)
+			blocked, mode := src, os.FileMode(0)
+			if origin == "store" {
+				blocked, mode = dest, 0o500
+			}
+			restore := func() {
+				t.Helper()
+				mode := os.FileMode(0o600)
+				if blocked == dest {
+					mode = 0o700
+				}
+				if err := os.Chmod(blocked, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(restore)
+			if err := os.Chmod(blocked, mode); err != nil {
+				t.Fatal(err)
+			}
+			runner := &captureRunner{}
+			adapter := AntigravityReviewer{Config: Config{Binary: "/bin/true", AuthSource: dest, Runtime: filepath.Join(root, "runtime"), Runner: runner}}
+			err := adapter.Review(context.Background(), req)
+			if Classify(err) != LaunchFailed {
+				t.Fatalf("%s failure classification=%s: %v", origin, Classify(err), err)
+			}
+			if !errors.Is(err, syscall.EACCES) {
+				t.Errorf("%s failure lost EACCES: %v", origin, err)
+			}
+			var pathErr *os.PathError
+			if !errors.As(err, &pathErr) {
+				t.Errorf("%s failure lost filesystem origin: %v", origin, err)
+			} else if pathErr.Op != "open" || (origin == "source" && pathErr.Path != src) || (origin == "store" && filepath.Dir(pathErr.Path) != dest) {
+				t.Errorf("%s failure has wrong filesystem origin: %v", origin, pathErr)
+			}
+			wantMessage := "antigravity auth-source: launch_failed: Antigravity secret could not be installed"
+			if err.Error() != wantMessage || FailureMessage(err) != wantMessage {
+				t.Errorf("%s failure changed the safe diagnostic: %v", origin, err)
+			}
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Provider != Antigravity || failure.Phase != "auth-source" {
+				t.Errorf("%s failure lost auth-source classification: %v", origin, err)
+			}
+			if runner.spec.Path != "" {
+				t.Fatal("installer failure launched the native CLI")
+			}
+			restore()
+			if body, err := os.ReadFile(src); err != nil || string(body) != "synthetic-token" {
+				t.Fatal("installer failure modified the source secret")
+			}
+			if entries, err := os.ReadDir(dest); err != nil || len(entries) != 0 {
+				t.Fatalf("installer failure wrote to the durable store: %v", err)
+			}
+			if _, err := os.Lstat(req.OutputPath); !os.IsNotExist(err) {
+				t.Fatalf("installer failure published output: %v", err)
+			}
+			t.Logf("public %s failure uid=%d gid=%d; errno, filesystem origin, safe messages and no writes verified", origin, os.Geteuid(), os.Getegid())
+		})
 	}
 }
