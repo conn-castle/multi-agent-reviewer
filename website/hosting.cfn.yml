@@ -1,0 +1,375 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Multi-Agent Reviewer public website on managed Amplify Hosting
+
+Parameters:
+  Repository:
+    Type: String
+    Default: https://github.com/conn-castle/multi-agent-reviewer
+  SourceBranch:
+    Type: String
+    Default: main
+    AllowedPattern: "[a-z0-9][a-z0-9-]*"
+  GitHubAccessToken:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "github_pat_[A-Za-z0-9_]+"
+    ConstraintDescription: Use a fine-grained GitHub token scoped to the website repository
+    Description: Fine-grained setup token for the installed regional Amplify GitHub App
+  ClerkPublishableKey:
+    Type: String
+    AllowedPattern: "pk_(live|test)_[A-Za-z0-9=]+"
+  ClerkSecretParameter:
+    Type: String
+    Default: /mar/website/clerk-secret-key
+    AllowedPattern: "/[A-Za-z0-9_./-]+"
+    Description: Existing SSM SecureString containing this website's Clerk secret
+  MailDomain:
+    Type: String
+    Default: multiagentreviewer.com
+  ContactFrom:
+    Type: String
+    Default: no-reply@multiagentreviewer.com
+  ContactTo:
+    Type: String
+    Default: contact@conncastle.com
+  ComingSoon:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Show coming soon unless a visitor opens the URL with preview=1
+  ConnectDomain:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Connect the mail domain after qualifying the temporary Amplify URL
+  LicenseWorkerBucket:
+    Type: String
+    Description: Private artifact bucket containing the packaged licensing maintenance worker
+  LicenseWorkerKey:
+    Type: String
+    Description: Immutable S3 object key for the packaged licensing maintenance worker
+
+Conditions:
+  HasWebsiteDomain: !Equals [!Ref ConnectDomain, "true"]
+
+Resources:
+  LicenseDeliveryKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Temporary encrypted installation-key delivery
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+  LicenseWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LicenseMaintenance
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  [
+                    dynamodb:GetItem,
+                    dynamodb:Query,
+                    dynamodb:PutItem,
+                    dynamodb:DeleteItem,
+                    dynamodb:UpdateItem,
+                    dynamodb:ConditionCheckItem,
+                  ]
+                Resource: !GetAtt Accounts.Arn
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClerkSecretParameter}"
+              - Effect: Allow
+                Action: [kms:Encrypt, kms:Decrypt]
+                Resource: !GetAtt LicenseDeliveryKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:EncryptionContext:purpose: mar-installation-delivery
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LicenseWorkerLogs.Arn
+  LicenseWorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+  LicenseWorker:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: nodejs24.x
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 60
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt LicenseWorkerRole.Arn
+      Code:
+        S3Bucket: !Ref LicenseWorkerBucket
+        S3Key: !Ref LicenseWorkerKey
+      LoggingConfig:
+        LogGroup: !Ref LicenseWorkerLogs
+      Environment:
+        Variables:
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: !Ref ClerkPublishableKey
+          MAR_AWS_REGION: !Ref AWS::Region
+          MAR_CLERK_SECRET_PARAMETER: !Ref ClerkSecretParameter
+          MAR_ACCOUNT_TABLE: !Ref Accounts
+          MAR_LICENSE_DELIVERY_KEY: !GetAtt LicenseDeliveryKey.Arn
+  LicenseMaintenanceSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt LicenseWorker.Arn
+          Id: LicenseMaintenance
+  LicenseMaintenancePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref LicenseWorker
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt LicenseMaintenanceSchedule.Arn
+  Accounts:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  ContactRateLimits:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  MailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref MailDomain
+
+  HostingServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: amplify.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:amplify:${AWS::Region}:${AWS::AccountId}:apps/*"
+      Policies:
+        - PolicyName: HostingLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:DescribeLogStreams
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/amplify/*"
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+
+  HostingComputeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: amplify.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "${WebsiteApp.Arn}/branches/${SourceBranch}"
+      Policies:
+        - PolicyName: WebsiteRuntime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClerkSecretParameter}"
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt ContactRateLimits.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:ConditionCheckItem
+                Resource: !GetAtt Accounts.Arn
+              - Effect: Allow
+                Action: [kms:Encrypt, kms:Decrypt]
+                Resource: !GetAtt LicenseDeliveryKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:EncryptionContext:purpose: mar-installation-delivery
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${MailDomain}"
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${ContactTo}"
+                Condition:
+                  StringEquals:
+                    ses:FromAddress: !Ref ContactFrom
+                  ForAllValues:StringEquals:
+                    ses:Recipients:
+                      - !Ref ContactTo
+
+  WebsiteApp:
+    Type: AWS::Amplify::App
+    Properties:
+      Name: multi-agent-reviewer-website
+      Description: Public website; customer repository content and provider credentials remain in customer AWS accounts
+      Platform: WEB_COMPUTE
+      Repository: !Ref Repository
+      AccessToken: !Ref GitHubAccessToken
+      IAMServiceRole: !GetAtt HostingServiceRole.Arn
+      EnableBranchAutoDeletion: false
+      CacheConfig:
+        Type: AMPLIFY_MANAGED
+      EnvironmentVariables:
+        - Name: AMPLIFY_MONOREPO_APP_ROOT
+          Value: website
+        - Name: NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY
+          Value: !Ref ClerkPublishableKey
+        - Name: MAR_AWS_REGION
+          Value: !Ref AWS::Region
+        - Name: MAR_CLERK_SECRET_PARAMETER
+          Value: !Ref ClerkSecretParameter
+        - Name: MAR_CONTACT_RATE_LIMIT_TABLE
+          Value: !Ref ContactRateLimits
+        - Name: MAR_ACCOUNT_TABLE
+          Value: !Ref Accounts
+        - Name: MAR_LICENSE_DELIVERY_KEY
+          Value: !GetAtt LicenseDeliveryKey.Arn
+        - Name: MAR_CONTACT_FROM
+          Value: !Ref ContactFrom
+        - Name: MAR_CONTACT_TO
+          Value: !Ref ContactTo
+        - Name: MAR_WEBSITE_COMING_SOON
+          Value: !Ref ComingSoon
+
+  HostingRuntimeLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/amplify/${WebsiteApp.AppId}"
+      RetentionInDays: 30
+
+  WebsiteBranch:
+    Type: AWS::Amplify::Branch
+    DependsOn: HostingRuntimeLogs
+    Properties:
+      AppId: !GetAtt WebsiteApp.AppId
+      BranchName: !Ref SourceBranch
+      ComputeRoleArn: !GetAtt HostingComputeRole.Arn
+      Framework: Next.js - SSR
+      Stage: PRODUCTION
+      EnableAutoBuild: true
+      EnablePullRequestPreview: false
+      EnablePerformanceMode: false
+
+  WebsiteDomain:
+    Type: AWS::Amplify::Domain
+    Condition: HasWebsiteDomain
+    DependsOn: WebsiteBranch
+    Properties:
+      AppId: !GetAtt WebsiteApp.AppId
+      DomainName: !Ref MailDomain
+      EnableAutoSubDomain: false
+      SubDomainSettings:
+        - BranchName: !Ref SourceBranch
+          Prefix: ""
+
+Outputs:
+  AppId:
+    Value: !GetAtt WebsiteApp.AppId
+  WebsiteUrl:
+    Value: !Sub "https://${SourceBranch}.${WebsiteApp.DefaultDomain}"
+  DomainUrl:
+    Condition: HasWebsiteDomain
+    Value: !Sub "https://${MailDomain}"
+  WebsiteCertificateRecord:
+    Condition: HasWebsiteDomain
+    Value: !GetAtt WebsiteDomain.CertificateRecord
+  ComputeRoleArn:
+    Value: !GetAtt HostingComputeRole.Arn
+  ContactRateLimitTable:
+    Value: !Ref ContactRateLimits
+  AccountTable:
+    Value: !Ref Accounts
+  LicenseDeliveryKeyArn:
+    Value: !GetAtt LicenseDeliveryKey.Arn
+  LicenseMaintenanceFunction:
+    Value: !Ref LicenseWorker
+  MailDkimName1:
+    Value: !GetAtt MailIdentity.DkimDNSTokenName1
+  MailDkimValue1:
+    Value: !GetAtt MailIdentity.DkimDNSTokenValue1
+  MailDkimName2:
+    Value: !GetAtt MailIdentity.DkimDNSTokenName2
+  MailDkimValue2:
+    Value: !GetAtt MailIdentity.DkimDNSTokenValue2
+  MailDkimName3:
+    Value: !GetAtt MailIdentity.DkimDNSTokenName3
+  MailDkimValue3:
+    Value: !GetAtt MailIdentity.DkimDNSTokenValue3

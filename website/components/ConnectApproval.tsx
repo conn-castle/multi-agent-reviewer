@@ -1,0 +1,210 @@
+"use client";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+type Preview = {
+  label: string;
+  use: string | null;
+  expires_at: string;
+  status: string;
+};
+export default function ConnectApproval({ email }: { email: string }) {
+  const code = useRef<string | null>(null),
+    started = useRef(false);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [error, setError] = useState(""),
+    [busy, setBusy] = useState(false),
+    [result, setResult] = useState("");
+  const refresh = useCallback(async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch("/api/connect", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+        ...(code.current
+          ? {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ code: code.current }),
+            }
+          : {}),
+      });
+      const value = await response.json();
+      if (!response.ok)
+        throw new Error(
+          value.message ?? "The connection request could not be loaded.",
+        );
+      setPreview(value);
+      if (code.current) {
+        code.current = null;
+        const url = new URL(location.href);
+        url.searchParams.delete("code");
+        history.replaceState(null, "", url.pathname + url.search);
+      }
+    } catch (failure) {
+      setPreview(null);
+      setError(
+        failure instanceof Error ? failure.message : "Refresh to try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+  useEffect(() => {
+    // React development replays effects. Binding is a foreground browser
+    // action and must not issue two competing approval cookies.
+    if (started.current) return;
+    started.current = true;
+    code.current = new URL(location.href).searchParams.get("code");
+    void refresh();
+  }, [refresh]);
+  async function decide(action: "approve" | "deny") {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/connect/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      });
+      const value = await response.json();
+      if (!response.ok)
+        throw new Error(
+          value.message ?? "The approval could not be confirmed.",
+        );
+      setResult(action === "approve" ? "approved" : "denied");
+    } catch (failure) {
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : "Refresh to confirm the current connection.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="connection-approval" aria-labelledby="connection-title">
+      <p className="eyebrow">AWS installation</p>
+      <h1 id="connection-title">Connect to your MAR account</h1>
+      <p>
+        Signed in as <strong>{email}</strong>
+      </p>
+      {result ? (
+        <div role="status">
+          <h2>
+            {result === "approved"
+              ? "Connection approved"
+              : "Connection declined"}
+          </h2>
+          <p>
+            {result === "approved"
+              ? "Return to your AWS dashboard. It will securely finish the connection; this approval does not start a review or trial."
+              : "This attempt will not connect. Your existing setup is retained."}
+          </p>
+          <a className="button" href="/account#installations">
+            View installations
+          </a>
+        </div>
+      ) : (
+        <>
+          {preview && (
+            <>
+              <section className="setting-row">
+                <div>
+                  <h2>{preview.label}</h2>
+                  <p>
+                    {preview.use === "noncommercial"
+                      ? "Free non-commercial use"
+                      : preview.use === "commercial"
+                        ? "Commercial use · $5 per licensed GitHub account / month after the trial"
+                        : "Choose how you will use MAR before connecting."}
+                  </p>
+                </div>
+              </section>
+              <p>
+                Only approve an installation you are connecting from your own
+                AWS dashboard. Source code, PRs, reviews and provider
+                credentials stay in your AWS account.
+              </p>
+              <p>
+                Linking retains your original trial and account selections.
+                Opening this page approves nothing.
+              </p>
+              {!preview.use && (
+                <p>
+                  <a href="/account#account" target="_blank" rel="noopener">
+                    Choose commercial or non-commercial use
+                  </a>
+                  , then refresh this page.
+                </p>
+              )}
+              <div className="actions">
+                <button
+                  className="primary"
+                  disabled={busy || !preview.use || preview.status === "denied"}
+                  onClick={() => void decide("approve")}
+                >
+                  Approve connection
+                </button>
+                <button
+                  disabled={busy || preview.status !== "pending"}
+                  onClick={() => void decide("deny")}
+                >
+                  Decline
+                </button>
+                <button disabled={busy} onClick={() => void refresh()}>
+                  Refresh status
+                </button>
+              </div>
+            </>
+          )}
+          {busy && !preview && <p role="status">Loading connection…</p>}
+        </>
+      )}
+      {error && (
+        <div className="field-error" role="alert">
+          {error}
+          <div className="actions">
+            <button disabled={busy} onClick={() => void refresh()}>
+              Refresh status
+            </button>
+            <a href="/account#installations">Your installations</a>
+          </div>
+        </div>
+      )}
+      {!preview && !busy && !result && !code.current && (
+        <form
+          className="form-stack"
+          onSubmit={(event) => {
+            event.preventDefault();
+            code.current = String(
+              new FormData(event.currentTarget).get("code") ?? "",
+            )
+              .trim()
+              .toLowerCase();
+            void refresh();
+          }}
+        >
+          <label htmlFor="connection-code">Connection code</label>
+          <p>
+            Opening the approval link from your AWS dashboard includes this
+            automatically. Enter it here only if you opened this page
+            separately.
+          </p>
+          <input
+            id="connection-code"
+            name="code"
+            autoComplete="off"
+            required
+            pattern="[a-fA-F0-9]{32}"
+            maxLength={32}
+          />
+          <button type="submit">Load connection</button>
+        </form>
+      )}
+    </section>
+  );
+}

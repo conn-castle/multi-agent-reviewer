@@ -25,6 +25,7 @@ jobs:
           cache-dependency-path: |
             infrastructure/package-lock.json
             browser-tests/package-lock.json
+            website/package-lock.json
       - name: Lint workflows
         run: |
           curl --fail --location --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$RUNNER_TEMP/actionlint.tar.gz"
@@ -33,8 +34,8 @@ jobs:
           "$RUNNER_TEMP/actionlint"
       - name: Install pinned Agent Layer CLI for hermetic integration tests
         run: |
-          curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v0.24.0/al-linux-amd64 --output "$RUNNER_TEMP/al"
-          echo "4cf837e997eec4b1987c1cd5be156d3566908f00ba8e34564965e71733f71f71  $RUNNER_TEMP/al" | sha256sum --check
+          curl --fail --location --retry 3 https://github.com/conn-castle/agent-layer/releases/download/v0.24.3/al-linux-amd64 --output "$RUNNER_TEMP/al"
+          echo "17d5edf3b7377f5927cb2fcaf962c412065824db167b6a4ed1d9afadb69ff8be  $RUNNER_TEMP/al" | sha256sum --check
           chmod 0555 "$RUNNER_TEMP/al"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       # Qualification packages a real release, which synthesizes with the
@@ -45,6 +46,14 @@ jobs:
         run: |
           npm ci --prefix browser-tests
           browser-tests/node_modules/.bin/playwright install --with-deps chromium
+      - name: Public website checks
+        run: |
+          npm ci --prefix website
+          website/node_modules/.bin/prettier --check amplify.yml
+          npm run format:check --prefix website
+          npm run typecheck --prefix website
+          npm test --prefix website
+          npm run build --prefix website
       - name: Local integration and regression tests (no cloud credentials)
         env:
           MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci

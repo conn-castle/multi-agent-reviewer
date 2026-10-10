@@ -24,6 +24,7 @@ type Record struct {
 	Verifier   string             `json:"verifier"`
 	Expires    int64              `json:"expires"`
 	Connection *ConnectionAttempt `json:"connection,omitempty"`
+	License    *licenseState      `json:"license,omitempty"`
 }
 
 type Store interface {

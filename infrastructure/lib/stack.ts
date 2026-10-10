@@ -1380,6 +1380,22 @@ export class ReviewerStack extends cdk.Stack {
     // The internet-facing console never uses review-progress admission claims.
     management.addToRolePolicy(
       new iam.PolicyStatement({
+        actions: [
+          "ssm:GetParameter",
+          "ssm:PutParameter",
+          "ssm:DeleteParameter",
+        ],
+        resources: [
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: "multi-agent-reviewer/license/*",
+          }),
+        ],
+      }),
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
         effect: iam.Effect.DENY,
         actions: ["dynamodb:*"],
         resources: [authTable.tableArn],
@@ -1718,6 +1734,7 @@ function trustedStage(
   });
   mountScratch(container);
   denyDeletes(task.taskRole);
+  denyLicenseReads(scope, task.taskRole);
   if (opts.bucket) {
     grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
   }
@@ -1728,6 +1745,30 @@ function trustedStage(
     grantVerifiedWrites(opts.bucket, task.taskRole, opts.s3VerifiedWrites);
   }
   return { definition: task, securityGroup: opts.securityGroup };
+}
+
+function denyLicenseReads(scope: Construct, role: iam.IRole): void {
+  role.addToPrincipalPolicy(
+    new iam.PolicyStatement({
+      effect: iam.Effect.DENY,
+      actions: ["ssm:GetParameter", "ssm:GetParameters"],
+      resources: [
+        cdk.Stack.of(scope).formatArn({
+          service: "ssm",
+          resource: "parameter",
+          resourceName: "multi-agent-reviewer/license/*",
+        }),
+      ],
+    }),
+  );
+  // AWS recursive reads of a parent path can bypass a child-resource denial.
+  role.addToPrincipalPolicy(
+    new iam.PolicyStatement({
+      effect: iam.Effect.DENY,
+      actions: ["ssm:GetParametersByPath"],
+      resources: ["*"],
+    }),
+  );
 }
 
 function providerStage(
@@ -1807,6 +1848,7 @@ function providerStage(
     );
   }
   denyDeletes(task.taskRole);
+  denyLicenseReads(scope, task.taskRole);
   if (opts.bucket) {
     grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
   }

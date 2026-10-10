@@ -1,0 +1,383 @@
+package management
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+)
+
+const licensePrefix = "/multi-agent-reviewer/license/"
+
+type licenseParameters interface {
+	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
+	PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error)
+	DeleteParameter(context.Context, *ssm.DeleteParameterInput, ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error)
+}
+
+// Only safe metadata goes in the auth table. Both credentials are separate
+// SecureStrings, inaccessible to review-task IAM policies.
+type licensePending struct{ ID, URL, Expires string }
+type licenseState struct {
+	Installation                       string
+	Pending                            *licensePending `json:",omitempty"`
+	KeyAttempt                         string          `json:",omitempty"`
+	AccountID, Use, Status, Connection string
+	Cleanup                            []string `json:",omitempty"`
+}
+type LicenseConnection struct {
+	Store      ConnectionStore
+	Parameters licenseParameters
+	Client     *licensing.Client
+}
+type licenseView struct {
+	State, Message, URL, Use, Status string
+	Poll                             bool
+}
+
+func uuid() string {
+	var b [16]byte
+	if _, e := rand.Read(b[:]); e != nil {
+		panic("secure random installation identity is unavailable")
+	}
+	b[6] = (b[6] & 15) | 64
+	b[8] = (b[8] & 63) | 128
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+func (p *LicenseConnection) read(ctx context.Context, name string) (string, error) {
+	out, e := p.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
+	var missing *ssmtypes.ParameterNotFound
+	if errors.As(e, &missing) {
+		return "", ErrMissing
+	}
+	if e != nil {
+		return "", fail("license_secret_read_failed", "Private licensing storage could not be read.", e)
+	}
+	if out == nil || out.Parameter == nil || out.Parameter.Type != ssmtypes.ParameterTypeSecureString || aws.ToString(out.Parameter.Value) == "" {
+		return "", fail("license_secret_invalid", "Private licensing storage is invalid.", nil)
+	}
+	return aws.ToString(out.Parameter.Value), nil
+}
+func (p *LicenseConnection) saveSecret(ctx context.Context, name, value string) error {
+	_, e := p.Parameters.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(name), Type: ssmtypes.ParameterTypeSecureString, Value: aws.String(value), Overwrite: aws.Bool(false)})
+	if e == nil {
+		return nil
+	}
+	// Create-only immutable paths make response-loss recovery safe: an old
+	// invocation cannot overwrite a newer connection's credential.
+	saved, readErr := p.read(ctx, name)
+	if readErr == nil && saved == value {
+		return nil
+	}
+	return fail("license_secret_write_failed", "The private licensing credential could not be saved. Refresh before retrying.", e)
+}
+func (p *LicenseConnection) initial(ctx context.Context) (Record, error) {
+	r, e := p.Store.Get(ctx, "licensing", "state")
+	if !errors.Is(e, ErrMissing) {
+		return r, e
+	}
+	id, e := p.read(ctx, licensePrefix+"installation")
+	if errors.Is(e, ErrMissing) {
+		id = uuid()
+		if writeErr := p.saveSecret(ctx, licensePrefix+"installation", id); writeErr != nil {
+			var readErr error
+			id, readErr = p.read(ctx, licensePrefix+"installation")
+			if readErr != nil {
+				return Record{}, writeErr
+			}
+		}
+	} else if e != nil {
+		return Record{}, e
+	}
+	if len(id) != 36 {
+		return Record{}, fail("license_identity_invalid", "The saved installation identity is invalid.", nil)
+	}
+	r = Record{License: &licenseState{Installation: id, Connection: "unlinked"}}
+	if e = p.Store.Create(ctx, "licensing", "state", r); errors.Is(e, ErrExists) {
+		return p.Store.Get(ctx, "licensing", "state")
+	}
+	return r, e
+}
+func (p *LicenseConnection) update(ctx context.Context, before Record, state licenseState) (Record, error) {
+	next := Record{License: &state}
+	if e := p.Store.Replace(ctx, "licensing", "state", before, next); e != nil {
+		return Record{}, e
+	}
+	return p.Store.Get(ctx, "licensing", "state")
+}
+func (p *LicenseConnection) locked(ctx context.Context, run func(context.Context) error) error {
+	old, e := p.Store.Get(ctx, "licensing", "lock")
+	if e != nil && !errors.Is(e, ErrMissing) {
+		return e
+	}
+	now := time.Now().Unix()
+	if e == nil && old.Expires > now {
+		return fail("license_connection_busy", "Another connection request is still running. Refresh shortly.", nil)
+	}
+	lock := Record{Generation: secret(), Expires: now + 45}
+	if errors.Is(e, ErrMissing) {
+		e = p.Store.Create(ctx, "licensing", "lock", lock)
+	} else {
+		e = p.Store.Replace(ctx, "licensing", "lock", old, lock)
+	}
+	if e != nil {
+		return e
+	}
+	// All network/SSM operations finish within this foreground request, before
+	// the lock can expire. The metadata pointer also uses exact-record CAS.
+	bounded, cancel := context.WithTimeout(ctx, 24*time.Second)
+	defer cancel()
+	runErr := run(bounded)
+	releaseCtx, releaseCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer releaseCancel()
+	releaseErr := p.Store.Replace(releaseCtx, "licensing", "lock", lock, Record{Generation: lock.Generation})
+	if runErr != nil {
+		return runErr
+	}
+	return releaseErr
+}
+func (p *LicenseConnection) cleanup(ctx context.Context, r Record) (Record, error) {
+	if r.License == nil {
+		return r, errors.New("the saved licensing metadata is invalid")
+	}
+	state := *r.License
+	for _, name := range state.Cleanup {
+		_, e := p.Parameters.DeleteParameter(ctx, &ssm.DeleteParameterInput{Name: aws.String(name)})
+		var missing *ssmtypes.ParameterNotFound
+		if e != nil && !errors.As(e, &missing) {
+			return r, fail("license_secret_cleanup_failed", "The connection is confirmed, but obsolete private credential cleanup needs another refresh.", e)
+		}
+	}
+	if len(state.Cleanup) > 0 {
+		state.Cleanup = nil
+		return p.update(ctx, r, state)
+	}
+	return r, nil
+}
+func (p *LicenseConnection) view(ctx context.Context, start bool, label string) (licenseView, error) {
+	var view licenseView
+	if p.Store == nil || p.Parameters == nil || p.Client == nil {
+		return view, fail("license_connection_unavailable", "MAR account linking is not configured for this deployment.", nil)
+	}
+	e := p.locked(ctx, func(ctx context.Context) error {
+		r, e := p.initial(ctx)
+		if e != nil {
+			return e
+		}
+		if r.License == nil {
+			return fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+		}
+		r, e = p.cleanup(ctx, r)
+		if e != nil {
+			if r.License != nil && r.License.Connection == "connected" {
+				view = licenseView{State: "Previously confirmed connection", Message: "Obsolete private credential cleanup needs another refresh. Your saved connection and original trial are retained.", Use: r.License.Use, Status: r.License.Status}
+			}
+			return e
+		}
+		state := *r.License
+		if start && state.Pending == nil {
+			attempt, e := p.Client.Start(ctx, state.Installation, label)
+			if e != nil {
+				return e
+			}
+			if e = p.saveSecret(ctx, licensePrefix+"claim/"+attempt.ID, attempt.Secret); e != nil {
+				return e
+			}
+			state.Pending = &licensePending{ID: attempt.ID, URL: attempt.URL, Expires: attempt.Expires}
+			r, e = p.update(ctx, r, state)
+			if e != nil {
+				return e
+			}
+		}
+		if state.Pending != nil {
+			attempt := state.Pending
+			key, e := p.read(ctx, licensePrefix+"key/"+attempt.ID)
+			if errors.Is(e, ErrMissing) {
+				expires, parseErr := time.Parse(time.RFC3339Nano, attempt.Expires)
+				if parseErr != nil {
+					return fail("license_attempt_invalid", "The saved connection attempt is invalid.", nil)
+				}
+				if !expires.After(time.Now()) {
+					state.Pending = nil
+					state.Cleanup = append(state.Cleanup, licensePrefix+"claim/"+attempt.ID)
+					if _, e = p.update(ctx, r, state); e != nil {
+						return e
+					}
+					view = licenseView{State: "Connection expired", Message: "Start a new connection. Your existing setup and original trial are retained."}
+					return nil
+				}
+				claimSecret, readErr := p.read(ctx, licensePrefix+"claim/"+attempt.ID)
+				if readErr != nil {
+					return readErr
+				}
+				claim, claimErr := p.Client.Claim(ctx, licensing.Attempt{ID: attempt.ID, Secret: claimSecret})
+				if claimErr != nil {
+					var failure *licensing.Error
+					if errors.As(claimErr, &failure) && failure.Status == 429 {
+						view = licenseView{State: "Waiting for connection status", Message: "The service requested a short delay. Checking again automatically.", URL: attempt.URL, Poll: true}
+						return nil
+					}
+					if errors.As(claimErr, &failure) && (failure.Code == "link_denied" || failure.Code == "link_expired" || failure.Code == "key_delivery_interrupted") {
+						state.Pending = nil
+						state.Cleanup = append(state.Cleanup, licensePrefix+"claim/"+attempt.ID)
+						if _, e = p.update(ctx, r, state); e != nil {
+							return e
+						}
+						view = licenseView{State: "Connection not approved", Message: failure.Message}
+						return nil
+					}
+					return claimErr
+				}
+				if claim.Status == "pending" {
+					view = licenseView{State: "Waiting for your approval", Message: "Open the approval page, sign in to your MAR account and explicitly approve this installation, then return here.", URL: attempt.URL, Poll: true}
+					return nil
+				}
+				// Persist before the first authenticated licensing request. On response
+				// loss the next request finds this same key instead of claiming another.
+				if e = p.saveSecret(ctx, licensePrefix+"key/"+attempt.ID, claim.Key); e != nil {
+					return e
+				}
+				key = claim.Key
+			} else if e != nil {
+				return e
+			}
+			license, e := p.Client.License(ctx, key)
+			if e != nil {
+				var failure *licensing.Error
+				if errors.As(e, &failure) && (failure.Code == "link_expired" || failure.Code == "invalid_installation_key" || failure.Code == "installation_disconnected") {
+					state.Pending = nil
+					state.Cleanup = append(state.Cleanup, licensePrefix+"claim/"+attempt.ID, licensePrefix+"key/"+attempt.ID)
+					if _, e = p.update(ctx, r, state); e != nil {
+						return e
+					}
+					view = licenseView{State: "Connection needs approval again", Message: "This private delivery is no longer valid. Reconnect to the same MAR account; setup and original trial are retained."}
+					return nil
+				}
+				return e
+			}
+			if state.AccountID != "" && state.AccountID != license.AccountID {
+				return fail("license_account_changed", "Reconnect using the MAR account previously associated with this installation.", nil)
+			}
+			if state.KeyAttempt != "" && state.KeyAttempt != attempt.ID {
+				state.Cleanup = append(state.Cleanup, licensePrefix+"key/"+state.KeyAttempt)
+			}
+			state.Cleanup = append(state.Cleanup, licensePrefix+"claim/"+attempt.ID)
+			state.KeyAttempt = attempt.ID
+			state.Pending = nil
+			state.AccountID = license.AccountID
+			state.Use = license.Use
+			state.Status = license.Status
+			state.Connection = "connected"
+			r, e = p.update(ctx, r, state)
+			if e != nil {
+				return e
+			}
+			if _, e = p.cleanup(ctx, r); e != nil {
+				view = licenseView{State: "Connected", Message: "The connection is confirmed. Obsolete private credential cleanup needs another refresh.", Use: state.Use, Status: state.Status}
+				return e
+			}
+		} else if state.KeyAttempt != "" {
+			key, e := p.read(ctx, licensePrefix+"key/"+state.KeyAttempt)
+			if e != nil {
+				return e
+			}
+			license, e := p.Client.License(ctx, key)
+			if e != nil {
+				var failure *licensing.Error
+				if errors.As(e, &failure) && (failure.Code == "installation_disconnected" || failure.Code == "invalid_installation_key") {
+					state.Connection = "disconnected"
+					if _, e = p.update(ctx, r, state); e != nil {
+						return e
+					}
+					view = licenseView{State: "Disconnected", Message: "Choose Reconnect and approve this same MAR account. Billing, setup and original trial are retained."}
+					return nil
+				}
+				return e
+			}
+			if license.AccountID != state.AccountID {
+				return fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+			}
+			if state.Use != license.Use || state.Status != license.Status || state.Connection != "connected" {
+				state.Use = license.Use
+				state.Status = license.Status
+				state.Connection = "connected"
+				if _, e = p.update(ctx, r, state); e != nil {
+					return e
+				}
+			}
+		}
+		if state.Connection == "connected" {
+			view = licenseView{State: "Connected", Message: "Licensing is connected to your MAR account. Linking starts no review, purchase or trial.", Use: state.Use, Status: state.Status}
+		} else {
+			view = licenseView{State: "Connect your MAR account", Message: "Connect this installation to your MAR account. The approval link includes the code; no credentials to copy."}
+		}
+		return nil
+	})
+	return view, e
+}
+func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Config, s Record) {
+	if h.Licensing == nil {
+		reject(r.Context(), w, 503, "license_connection_unavailable", "MAR account linking is not configured for this deployment.")
+		return
+	}
+	if s.User.ID != c.Owner.ID {
+		reject(r.Context(), w, 403, "license_owner_required", "Only this installation's owner can change or inspect its MAR account connection.")
+		return
+	}
+	start := r.Method == "POST" && r.PostForm.Get("action") == "connect"
+	if r.Method == "POST" && !start {
+		reject(r.Context(), w, 400, "license_action_invalid", "Choose Connect or Reconnect from the connection page.")
+		return
+	}
+	if start {
+		for key := range r.PostForm {
+			if (key != "action" && key != "csrf" && key != "label") || len(r.PostForm[key]) != 1 {
+				reject(r.Context(), w, 400, "license_field_invalid", "The connection request contains an unsupported field.")
+				return
+			}
+		}
+		label := r.PostForm.Get("label")
+		if !utf8.ValidString(label) || len(label) > 320 || strings.IndexFunc(label, unicode.IsControl) >= 0 {
+			reject(r.Context(), w, 400, "license_label_invalid", "Use a label of at most 80 characters without control characters.")
+			return
+		}
+		// HTML maxlength and JavaScript count UTF-16 code units.
+		units := 0
+		for _, c := range label {
+			units++
+			if c > 0xffff {
+				units++
+			}
+		}
+		if units > 80 {
+			reject(r.Context(), w, 400, "license_label_invalid", "Use a label of at most 80 characters.")
+			return
+		}
+	}
+	view, e := h.Licensing.view(r.Context(), start, r.PostForm.Get("label"))
+	if e != nil {
+		var failure *licensing.Error
+		if errors.As(e, &failure) {
+			operationFailed(r.Context(), 503, "license_service_failed", e, "service_status", failure.Status, "service_code", failure.Code, "service_request_id", failure.RequestID)
+		} else {
+			operationFailed(r.Context(), 503, "license_connection_failed", e)
+		}
+		if view.State == "" {
+			view = licenseView{State: "Unable to confirm connection", Message: "Refresh shortly. Previously saved credentials, setup and your original trial are retained."}
+		}
+		render(r.Context(), w, 503, page{Title: "MAR account connection", User: s.User, Owner: c.Owner, CSRF: s.CSRF, License: &view})
+		return
+	}
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	render(r.Context(), w, 200, page{Title: "MAR account connection", CSRF: s.CSRF, User: s.User, Owner: c.Owner, License: &view})
+}

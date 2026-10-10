@@ -1,0 +1,42 @@
+export type AccountUse = "commercial" | "noncommercial";
+export type GitHubAccount = {
+  id: number;
+  login: string;
+  name: string | null;
+  email: string | null;
+};
+export type AccountRecord = {
+  id: string;
+  owner: string;
+  revision: number;
+  use: AccountUse | null;
+  createdAt: string;
+};
+export type AccountWorkspace = {
+  account: AccountRecord;
+  github: GitHubAccount[];
+};
+export class AccountError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "AccountError";
+    this.status = status;
+    this.code = code;
+  }
+}
+export function accountConflict(): never {
+  throw new AccountError(
+    409,
+    "account_changed",
+    "This account changed in another tab. Refresh its saved settings before trying again.",
+  );
+}
+export type AccountStore = {
+  workspace(owner: string): Promise<AccountWorkspace>;
+  changeUse(account: AccountRecord, use: AccountUse): Promise<void>;
+  add(account: AccountRecord, profile: GitHubAccount): Promise<void>;
+  remove(account: AccountRecord, id: number): Promise<void>;
+  limitLookup(owner: string): Promise<void>;
+};

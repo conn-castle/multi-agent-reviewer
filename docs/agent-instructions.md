@@ -9,26 +9,27 @@ The reviewed checkout and mechanical diff are immutable run artifacts.
 
 ## Product instructions and native entrypoints
 
-| File | What reaches an agent |
-| --- | --- |
-| `internal/reviewer/validate.go` | `reviewInstruction`: target commit range directly in the review prompt. No findings rubric or output schema. |
-| `internal/reviewer/codex.go` | Native `codex exec review --base`; no supplemental developer instruction, model/effort, diagnostic transport and runtime isolation flags. |
-| `internal/reviewer/claude.go` | Native `/review` with independent review intensity plus the review range; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt. |
-| `internal/reviewer/antigravity.go` | Native print-mode review request and vendor harness; native slash commands remain available, with model/effort and diagnostic flags. No MAR review rubric or findings schema. |
-| `internal/reviewer/grok.go` | Native single-turn review request and vendor harness; model/effort, permissions, stream/diagnostic flags. No replacement system prompt. |
-| `internal/normalize/instructions/extract.md` | Extraction prompt (`source-extraction.v8`): extract findings from `$MAR_FINDINGS_SOURCE`, preserve quoted native code with source byte ranges, keep source-stated priority and file/line context, and treat review text as data; names the supported Python 3 runtime helpers. |
-| `internal/normalize/instructions/findings-help.txt` | `reviewer findings --help`: the full CLI contract and the semantic extraction and comment-writing rules. The agent reads it as instructions; its hash is retained per call. |
-| `internal/normalize/instructions/correct-tool.md` | Same-session continuation when extraction is incomplete or invalid; accepted entries remain saved. |
-| `internal/normalize/instructions/group.md` | Grouping prompt (`duplicate-selection.v5`): group equivalent findings, select an existing comment without rewriting it, include every ID once, and report suspected meaning changes as nonblocking warnings; names the supported Python 3 runtime helpers. |
-| `internal/normalize/instructions/correct.md` | Same-session correction instructions for grouping JSON, with validator feedback. |
-| `internal/normalize/findings.go` | Host-owned `source-extraction.v5` document schema, `duplicate-selection.v2` grouping schema, grouping validation and deterministic review rendering (summary, attribution, placement). |
-| `internal/normalize/finding_tool.go` | Local CLI: exact byte-range and quoted-code validation, opaque entry IDs, union coverage, comment validation, and host revalidation; not native reviewer instructions. |
-| `internal/normalize/code_fidelity.go` | Source-linked Markdown code validation; checks complete native code nodes and rejects raw HTML code/pre quotations in comments. |
-| `internal/normalize/normalize.go` | Operation selection and per-operation instruction versions. |
-| `internal/normalize/codex.go` | Extraction references the native Markdown and the finding tool; grouping references mounted input/schema files. Validates results and sends correction feedback; no reviewed checkout. |
-| `internal/normalize/dispatch.go` | Isolated Agent Layer project, dispatch start/continue/wait/cancel, full artifact retention. Agent Layer owns native session handling; adds no review rubric. |
-| `internal/normalize/compose.go` | Reviewer source identity (instance, provider, model, attempt) and availability used for attribution and the host summary. |
-| `internal/normalize/pipeline.go` | `RunExtraction` and `RunGrouping`; materializes per-call instruction/schema/input/output and retains the resolved bytes. |
+| File                                                | What reaches an agent                                                                                                                                                                                                                                                          |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `internal/reviewer/validate.go`                     | `reviewInstruction`: target commit range directly in the review prompt. No findings rubric or output schema.                                                                                                                                                                   |
+| `internal/reviewer/codex.go`                        | Native `codex exec review --base`; no supplemental developer instruction; supplies model/effort, diagnostic transport and runtime isolation flags.                                                                                                                             |
+| `internal/reviewer/claude.go`                       | Native `/review` with independent review intensity plus the review range; model/reasoning effort, safe-mode and streaming/diagnostic flags. No replacement system prompt.                                                                                                      |
+| `internal/reviewer/antigravity.go`                  | Native print-mode review request and vendor harness; native slash commands remain available, with model/effort and diagnostic flags. No MAR review rubric or findings schema.                                                                                                  |
+| `internal/reviewer/grok.go`                         | Native single-turn review request and vendor harness; model/effort, fast via the selected model ID, permissions, stream/diagnostic flags. No replacement system prompt.                                                                                                        |
+| `internal/reviewer/muse.go`                         | Native headless exec with the minimal commit-range review request, model/effort and isolation flags; retains the selected terminal native text. No MAR review rubric or findings schema.                                                                                       |
+| `internal/normalize/instructions/extract.md`        | Extraction prompt (`source-extraction.v8`): extract findings from `$MAR_FINDINGS_SOURCE`, preserve quoted native code with source byte ranges, keep source-stated priority and file/line context, and treat review text as data; names the supported Python 3 runtime helpers. |
+| `internal/normalize/instructions/findings-help.txt` | `reviewer findings --help`: the full CLI contract and the semantic extraction and comment-writing rules. The agent reads it as instructions; its hash is retained per call.                                                                                                    |
+| `internal/normalize/instructions/correct-tool.md`   | Same-session continuation when extraction is incomplete or invalid; accepted entries remain saved.                                                                                                                                                                             |
+| `internal/normalize/instructions/group.md`          | Grouping prompt (`duplicate-selection.v5`): group equivalent findings, select an existing comment without rewriting it, include every ID once, and report suspected meaning changes as nonblocking warnings; names the supported Python 3 runtime helpers.                     |
+| `internal/normalize/instructions/correct.md`        | Same-session correction instructions for grouping JSON, with validator feedback.                                                                                                                                                                                               |
+| `internal/normalize/findings.go`                    | Host-owned `source-extraction.v5` document schema, `duplicate-selection.v2` grouping schema, grouping validation and deterministic review rendering (summary, attribution, placement).                                                                                         |
+| `internal/normalize/finding_tool.go`                | Local CLI: exact byte-range and quoted-code validation, opaque entry IDs, union coverage, comment validation, and host revalidation; not native reviewer instructions.                                                                                                         |
+| `internal/normalize/code_fidelity.go`               | Source-linked Markdown code validation; checks complete native code nodes and rejects raw HTML code/pre quotations in comments.                                                                                                                                                |
+| `internal/normalize/normalize.go`                   | Operation selection and per-operation instruction versions.                                                                                                                                                                                                                    |
+| `internal/normalize/codex.go`                       | Extraction references the native Markdown and the finding tool; grouping references mounted input/schema files. Validates results and sends correction feedback; no reviewed checkout.                                                                                         |
+| `internal/normalize/dispatch.go`                    | Isolated Agent Layer project, dispatch start/continue/wait/cancel, full artifact retention. Agent Layer owns native session handling; adds no review rubric.                                                                                                                   |
+| `internal/normalize/compose.go`                     | Reviewer source identity (instance, provider, model, attempt) and availability used for attribution and the host summary.                                                                                                                                                      |
+| `internal/normalize/pipeline.go`                    | `RunExtraction` and `RunGrouping`; materializes per-call instruction/schema/input/output and retains the resolved bytes.                                                                                                                                                       |
 
 Composition order is: native vendor behavior → review target invocation
 → reviewed repository source material. Normalization is separate. Extraction,
@@ -40,7 +41,7 @@ grouping selects among those comments, and the host renders the summary,
 attribution, and placement notes.
 
 Codex and Claude have explicit built-in review entrypoints. The pinned
-Antigravity/Grok integrations use their native general agent harnesses with
+Antigravity/Grok/Muse integrations use their native general agent harnesses with
 the minimal review request; they do not have a MAR-authored review skill.
 Vendor-owned internal/system prompts and native review implementation details
 are not maintained by MAR and cannot be fully enumerated from this repository.
@@ -90,14 +91,8 @@ Do not claim that a particular file was read without emitted evidence.
 - `.agent-layer/skills/*/SKILL.md` contains the canonical development workflow
   skills. `al sync` copies them into gitignored client directories such as
   `.agents/skills/`; do not edit those copies. The direct
-  PR 23 hardening implementation uses `implement/SKILL.md`; earlier implementation
-  work also used dispatch and documentation research skills. These are not sent to native
-  product reviewers. System-provided skills/instructions are also separate from
+  development skills are not sent to native product reviewers. System-provided skills/instructions are also separate from
   MAR's product source and may not exist as repository files.
-- `.agent-layer/tmp/write-plan.20260909-140000-review-evidence.*.md`,
-  `.agent-layer/tmp/review-evidence-opus-plan-review.md`, and the final
-  `.agent-layer/tmp/review-evidence-fable-review.md` implementation-review prompt are agent-only planning/review inputs,
-  not product prompts. They remain private scratch artifacts.
 
 For a future run, inspect its recorded invocation/call log and immutable input
 artifacts to determine the actual resolved instructions, rather than assuming

@@ -36,16 +36,16 @@ RUN apt-get update \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
-ADD --checksum=sha256:4cf837e997eec4b1987c1cd5be156d3566908f00ba8e34564965e71733f71f71 \
+ADD --checksum=sha256:17d5edf3b7377f5927cb2fcaf962c412065824db167b6a4ed1d9afadb69ff8be \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v0.24.0/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v0.24.3/al-linux-amd64 \
     /usr/local/bin/al
 COPY schemas /opt/mar/schemas
 WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]
 
 FROM runtime-base AS trusted
-ADD --checksum=sha256:e5bb2084ccf45087bda1c9bffdea0eb15ee67f0b91646106e466714f9de3c7e3 \
+ADD --checksum=sha256:fe45bbebf92ad3e27a583bbb2ddd1553c521ed4d49af5514dc0a40372ea5395c \
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
     /etc/ssl/certs/rds-ca-bundle.pem
@@ -61,11 +61,11 @@ FROM runtime-base AS codex
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=codex-0.160.1
+ENV MAR_NATIVE_VERSION=codex-0.162.1
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:dc9ebd133d3af19ccac4bd5515a5049005b8b05ef3bd558d257d44f32a94f758 \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.160.1-linux-x64.tgz \
+ADD --checksum=sha256:7417711678b464eee70664126e39e88bb3c84c2928da0e71f14b56e04ff5c09f \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.162.1-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -80,21 +80,21 @@ RUN set -eux; \
     chmod -R a-w /opt/providers/codex
 
 FROM runtime-base AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.291
+ENV MAR_NATIVE_VERSION=claude-2.1.296
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:078fad28d0297c9a25d306b635b2d8816c6839347520f29eb54ffea5d56142fb \
+ADD --checksum=sha256:24972e3bc859fab2b46ed4c1e51f7d6130f06d3bd550811a114640de3370d0de \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.291/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.296/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
 
 FROM runtime-base AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.3.0-6233328509124608
+ENV MAR_NATIVE_VERSION=antigravity-1.3.3-5524738307653632
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:54731cc8ed8fe4a1840c38626b7e3251c6dc4484387f98005dba682507f495be \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.0-6233328509124608/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:8ee3ca32574c431285efbf4d4732f7f8d53e959370bc4a61646e4fa496f7f2b6 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.3-5524738307653632/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -109,24 +109,24 @@ FROM runtime-base AS grok
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=grok-1.0.46
+ENV MAR_NATIVE_VERSION=grok-1.0.50
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:41626a53292324140b92556b9d42ff5542e3dcd04aff85eafb8689dd4adb44fc \
+ADD --checksum=sha256:c80de0155706ff2d995623887b102f2d0abd2c62b2643dea3a0cebaf7dd724d5 \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.46-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.50-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok
 
 FROM runtime-base AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.3-R5018.1
+ENV MAR_NATIVE_VERSION=muse-1.4.4-R5419.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:e671790882bc88d65edb4ae0f713becf378ebf91011034ab75abebe3592dde4f \
+ADD --checksum=sha256:cfc9d068441ff46036ad6bbf30dd794043b25b7efb69648c92c022ccf65f7d19 \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.3-R5018.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.4-R5419.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod -R a-w /opt/providers/muse

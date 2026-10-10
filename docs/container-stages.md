@@ -29,8 +29,9 @@ mount Docker sockets or AWS credential files into native containers.
 Before launching a native child, the parent restores `/tmp` to sticky mode
 `1777`: Fargate's empty volume otherwise hides the image's directory permissions.
 
-Each container needs AWS S3 access and a region. Supply credentials through
-environment variables, never literal command arguments. Only prepare/finalize
+Review-pipeline containers need AWS S3 access and a region. Authentication uses
+SSM/EFS, not S3. Hosted identity comes from task roles; local parent credentials
+may use environment variables, never literal command arguments. Only prepare/finalize
 receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
 `MAR_GITHUB_APP_PRIVATE_KEY`. Finalize receives `MAR_DATABASE_URL` or the
 injected Aurora secret `MAR_DATABASE_SECRET`. When `MAR_DATABASE_SECRET` is
@@ -47,16 +48,20 @@ not pass these credentials to the native child.
 All reviewers and the Codex normalizer use native YOLO permissions, with no
 interactive approval or command-specific allowlist. The outer container, not
 the agent's approval UI, enforces isolation. Provider auth remains accessible
-to its own native child; trusted orchestration credentials do not. This does
-not require an Agent Layer installation in the images. Do not run the native
+to its own native child; trusted orchestration credentials are not forwarded
+to native environments. Fargate's task endpoint remains a residual authority
+risk: see [trust boundaries](architecture.md#trust-and-credentials). Native
+reviewer adapters invoke their tools directly; extraction/grouping require the
+checksum-pinned Agent Layer executable bundled in the images. Do not run the native
 `review`/`normalize` entrypoints directly on an unsandboxed development host.
 
-Hosted review, normalize, and auth tasks mount shared provider credentials at
-`/var/lib/mar/auth`. The root-owned parent permits traversal by the native child.
+Hosted Codex, Antigravity, Grok, and Muse review/auth tasks and Codex
+extraction/grouping mount provider credentials at `/var/lib/mar/auth`. Hosted
+Claude uses SSM, not EFS. Auth uses provider-specific private candidate or shared
+credential layouts and publishes credentials after native login succeeds. The root-owned parent permits traversal by the native child.
 `CODEX_HOME`, `GROK_HOME`, and `JETSKI_APP_DATA_DIR` remain private: credential
 links (or Grok's separate `GROK_AUTH_PATH`) point at shared files without sharing
-sessions, caches, or memories. Native credential updates go directly to the
-shared store. There is no exit-time copy-back. Native failures, invalid or
+sessions, caches, or memories. Review-time credential refresh updates the shared store. There is no exit-time copy-back. Native failures, invalid or
 missing credentials, and detached credential links are explicit failures.
 Shared storage is not a guarantee against native refresh races.
 
@@ -71,27 +76,30 @@ loaded before native execution and excluded from command arguments and evidence.
 Native qualification requires this path. The legacy local `.credentials.json`
 link remains supported only with its existing fail-closed replacement check;
 it does not qualify hosted authentication and can fail on native atomic writes.
-`cloud-stage auth` and `hosted-auth` run native
-login; they also use a fresh home and persist only credentials. Fixture tasks
+`cloud-stage auth` runs browser-driven native login in a fresh home and persists
+only credentials. `hosted-auth` starts native auth tasks for other providers,
+but imports a pre-created Claude setup token from stdin directly to SSM. Fixture tasks
 do not mount EFS or receive provider secrets.
 
-See [Persistent provider authentication](architecture.md#persistent-provider-authentication)
+See [Trust and credentials](architecture.md#trust-and-credentials)
 for the accepted native-concurrency risk and the shared-store contract.
 
 ## Requests and results
 
-Supply one JSON request through `MAR_CLOUD_REQUEST`. IDs are 16 lowercase
-letters/digits, generated once per run/attempt. Unknown fields are rejected.
+Supply one JSON request through `MAR_CLOUD_REQUEST`. Run and attempt IDs are 16
+lowercase letters/digits, generated once per run/attempt. Stable reviewer IDs use
+`[a-z][a-z0-9_-]{0,63}` and cannot be `synthesis`; auth handoff IDs are 32
+hexadecimal characters. Unknown fields are rejected.
 Repository identity for downstream work comes from the verified run manifest.
 
-| Stage | Required request fields |
-| --- | --- |
-| `prepare` | `run_id`, `repository` (`owner/name`), `pull_number`, `bucket`, `normalization_attempt_id`, `providers` |
-| `review` | `run_id`, `bucket`, `provider`, `provider_attempt_id` |
-| `extract` | `run_id`, `bucket`, `provider`, `provider_attempt_id`, `normalization_attempt_id`; optional `reviewer_id` (as in the review request) |
-| `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers` |
-| `fixture-prepare` | same required fields as `prepare` |
-| `auth` | `provider`, `attempt_id`, `handoff_id`, `checkpoint_parameter`; Antigravity also sends `response_parameter` |
+| Stage                   | Required request fields                                                                                                                                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prepare`               | `run_id`, `repository` (`owner/name`), `pull_number`, `bucket`, `normalization_attempt_id`, `providers`                                                          |
+| `review`                | `run_id`, `bucket`, `provider`, `provider_attempt_id`                                                                                                            |
+| `extract`               | `run_id`, `bucket`, `provider`, `provider_attempt_id`, `normalization_attempt_id`; optional `reviewer_id` (as in the review request)                             |
+| `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers`                                                                                                      |
+| `fixture-prepare`       | same required fields as `prepare`                                                                                                                                |
+| `auth`                  | `provider`, `attempt_id`, `handoff_id`, `checkpoint_parameter`; Claude and Antigravity also send `response_parameter`; optional attempt-bound `result_parameter` |
 
 `providers` is an array of objects with `provider` and `provider_attempt_id`.
 Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
@@ -178,5 +186,5 @@ creates native output or native execution evidence.
 Local Docker invocations do not replace the hosted CDK stack. Fargate
 scheduling, Aurora resume, and scale-to-zero infrastructure are defined in
 `infrastructure/` and started with `hosted-fixture` or `hosted-start`.
-`hosted-auth` starts the declared auth task definitions. Auth has a 15-minute
-deadline. Live input must not contain fixture `product_outcome` values.
+`hosted-auth` starts declared native auth tasks except for Claude's direct token
+import. Native task auth has a 15-minute deadline. Live input must not contain fixture `product_outcome` values.

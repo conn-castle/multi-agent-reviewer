@@ -3415,6 +3415,48 @@ test("task security groups have no inbound access", () => {
   }
 });
 
+test("management alone stores license keys; every task is denied direct and recursive licensing reads", () => {
+  const template = synth();
+  const role = Object.keys(template.findResources("AWS::IAM::Role")).find(
+    (id) => id.startsWith("ManagementServiceRole"),
+  )!;
+  const grants = statementsForRole(template, role).filter(
+    (statement) =>
+      statement.Effect === "Allow" &&
+      JSON.stringify(statement.Resource).includes(
+        "multi-agent-reviewer/license/",
+      ),
+  );
+  expect(grants).toHaveLength(1);
+  expect(actionsOf(grants[0]).sort()).toEqual([
+    "ssm:DeleteParameter",
+    "ssm:GetParameter",
+    "ssm:PutParameter",
+  ]);
+  for (const [id, task] of Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
+    const statements = statementsForRole(template, taskRoleId(task));
+    const direct = statements.some(
+      (statement) =>
+        statement.Effect === "Deny" &&
+        actionsOf(statement).includes("ssm:GetParameter") &&
+        actionsOf(statement).includes("ssm:GetParameters") &&
+        JSON.stringify(statement.Resource).includes(
+          "multi-agent-reviewer/license/",
+        ),
+    );
+    const recursive = statements.some(
+      (statement) =>
+        statement.Effect === "Deny" &&
+        actionsOf(statement).includes("ssm:GetParametersByPath") &&
+        JSON.stringify(statement.Resource).includes('"*"'),
+    );
+    if (!direct || !recursive)
+      throw new Error(`${id} can read private licensing credentials`);
+  }
+});
+
 test("every task role is denied artifact deletion", () => {
   const template = synth();
   const tasks = template.findResources("AWS::ECS::TaskDefinition");

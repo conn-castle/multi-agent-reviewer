@@ -25,15 +25,15 @@ internals. Abrupt host destruction may lose the final unflushed samples; retaine
 ECS lifecycle evidence remains necessary. A complete capture is not a claim that
 every provider-internal failure can be diagnosed.
 
-| Gate | Actual boundaries exercised | Deliberate substitutions / limits |
-| --- | --- | --- |
-| Local integration | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real per-reviewer extraction and grouping stages with a controlled model, an unchanged selected comment and a nonblocking fidelity warning, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility. |
-| Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex normalization adapter and subprocess, extraction/grouping, real GitHub publisher protocol handling, PostgreSQL history and publication recovery | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
-| Native corpus | Real native Codex normalization with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI. |
-| Native containers | Current provider images, all four actual tools, configured models/efforts, credential projection, local git fixture, output admission and retained results | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality. |
-| Native end-to-end | Actual git/gh preparation, four provider containers, containerized native normalization, S3 handoffs, finalization, PostgreSQL, GitHub publication and readback | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate. |
-| Hosted integration | Candidate image digests, IAM, EFS credentials, Fargate, Step Functions, Lambda/Checks and Aurora | Optional deployment compatibility check. LocalStack cannot prove AWS IAM, scheduling, encryption-at-rest or failure behavior. No release tag is needed to deploy a candidate to dev. |
-| Hosted live canary | The deployed stack's images, stored native credentials and current subscription allowances through every selected reviewer, extraction, grouping and GitHub publication on a private canary PR | Optional targeted qualification (below), not a prerequisite to `ship-pr` or part of the automated suite. Proves allowance only when run; a subscription can be exhausted afterward. Consumes provider usage and writes a real review. |
+| Gate                                            | Actual boundaries exercised                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Deliberate substitutions / limits                                                                                                                                                                                                                                                                          |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local integration                               | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through extraction validation, grouping, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real per-reviewer extraction and grouping stages with a controlled model, an unchanged selected comment and a nonblocking fidelity warning, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility.                                                                 |
+| Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex normalization adapter and subprocess, extraction/grouping, real GitHub publisher protocol handling, PostgreSQL history and publication recovery                                                                                                                                                                                                                                          | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
+| Native corpus                                   | Real native Codex normalization with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions                                                                                                                                                                                                                                                                                                                                               | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI.                                                                                                                                                                                         |
+| Native containers                               | Current provider images and native tools, configured models/efforts, credential projection, local git fixture, output admission and retained results                                                                                                                                                                                                                                                                                                                                              | Does not exercise normalization, GitHub or database history. Provider completion alone does not establish review quality.                                                                                                                                                                                  |
+| Native end-to-end                               | Legacy four-provider git/gh preparation, provider containers, containerized native normalization, S3 handoffs, finalization, PostgreSQL, GitHub publication and readback                                                                                                                                                                                                                                                                                                                          | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate.                                                                 |
+| Hosted integration                              | Candidate image digests, IAM, EFS credentials, Fargate, Step Functions, Lambda/Checks and Aurora                                                                                                                                                                                                                                                                                                                                                                                                  | Optional deployment compatibility check. LocalStack cannot prove AWS IAM, scheduling, encryption-at-rest or failure behavior. No release tag is needed to deploy a candidate to dev.                                                                                                                       |
+| Hosted live canary                              | The deployed stack's images, stored native credentials and current subscription allowances through every selected reviewer, extraction, grouping and GitHub publication on a private canary PR                                                                                                                                                                                                                                                                                                    | Optional targeted qualification (below), not a prerequisite to `ship-pr` or part of the automated suite. Proves allowance only when run; a subscription can be exhausted afterward. Consumes provider usage and writes a real review.                                                                      |
 
 Required automated tests must be hermetic: no real GitHub repository, provider
 subscription, AWS account or operator approval. Use local services and controlled
@@ -45,9 +45,9 @@ failed provider, missing evidence or wrong model is **not a pass** for that chec
 Do not switch models, weaken assertions or keep retrying until a model produces
 a passing answer. Investigate each failure and retain it.
 
-Local integration requires the Agent Layer executable pinned in `.agent-layer/al.version` on
-`PATH`, as CI installs it—not a version launcher that needs the developer's
-home/cache. Native fixtures deliberately use isolated homes and disable network
+Local integration requires the standalone Agent Layer executable/checksum pinned
+in the CI workflow on `PATH`, not a workstation version launcher that needs the
+developer's home/cache. The workstation `.agent-layer/al.version` pin may differ. Native fixtures deliberately use isolated homes and disable network
 access. A launcher reporting "version is not cached" in that environment is a
 missing test prerequisite; point `PATH` at the installed pinned executable.
 
@@ -85,9 +85,38 @@ the failure, then fix it. Add a connected test when the defect is in the handoff
 between blocks. If sensitive data must be withheld or a dependency was not
 captured, record that limitation rather than inventing an exact replay.
 
+## Known gate limitations
+
+These existing code gaps are not fixed by documentation cleanup:
+
+- **Native containers:** the test requires every current provider (five) but
+  accepts only four completed results. Four entries fail its prerequisite;
+  five successful entries fail its count check. This optional gate is blocked
+  until [qualification_test.go](../internal/demo/qualification_test.go) is fixed.
+- **Native end-to-end:** the test reads legacy `Settings.Reviewers` and requires
+  exactly four providers. It does not qualify current reviewer-instance settings
+  or the complete supported roster. See
+  [qualification_test.go](../internal/reviewpr/qualification_test.go).
+- **Local Muse evidence:** native traces can be skipped during S3 mirroring;
+  see [the diagnostic limitation](review-evidence.md#retention-and-security).
+
+Do not weaken the gate or claim it passed to work around these limitations.
+Hermetic CI, other targeted native contracts, and real PR validation are distinct
+boundaries; these gaps do not establish their outcome.
+
 ## Commands
 
-From the repository root:
+From the repository root. Before the local gate:
+
+```bash
+npm ci --prefix infrastructure
+npm ci --prefix browser-tests
+browser-tests/node_modules/.bin/playwright install chromium
+```
+
+Use `--with-deps` when Chromium's system libraries are also missing. The local
+qualification script does not replace infrastructure build/lint/test checks;
+see [development](development.md#local-checks).
 
 For a changed normalization runtime, build its candidate image and exercise
 Python plus the actual CLI-help byte-slicing example without native credentials:
@@ -197,7 +226,8 @@ that directory instead. The script does not log or import credentials.
 
 Container and end-to-end qualification take an administrator settings
 `Snapshot` JSON file: `revision`, `repository_id`, and `settings` containing
-the four enabled reviewer selections and the independent synthesis selection.
+complete effective reviewer-instance selections and the independent synthesis
+selection, subject to the per-gate [known limitations](#known-gate-limitations).
 The file contains configuration, not credentials.
 Repository sparse overrides belong only in the live settings document. Generate
 qualification input through canonical `Document.Resolve`: snapshots contain the
@@ -279,66 +309,13 @@ The script does not automatically clean up containers or test data.
 
 ## Trigger and admission corpus
 
-Keep full historical corpora, run configurations and provenance inventories outside
-Git. Preserve original evidence in artifact storage or ignored investigation
-directories. Commit only the smallest regression inputs needed to distinguish
-desired behavior; do not copy repeated historical runs into the test suite.
-Required tests must not download that external evidence or depend on scratch files.
-
-`TestSavedAdmissionHandoff` covers four distinct saved-decision cases using real
-local DynamoDB/S3: full, incremental, duplicate and limit. It verifies stable
-retries and accepted/rejected preparation handoffs, not initial decision logic.
-
-`TestWebhookAdmissionSequence` exercises initial admission, duplicate suppression,
-two follow-ups, limit rejection and ignored deliveries through production receiver
-and admission boundaries. Real local S3/DynamoDB retain settings, deployment
-references and immutable handoffs. Two instances of the same provider distinguish
-reviewer identities; changing settings/deployment must affect new deliveries but
-not redelivery. Tampered handoffs fail before checkout. Separate receiver cases
-cover eligible actions, invalid requests and ignored events.
-
-These compact behavior cases replace the checked-in PR25–28 JSON corpora. They are
-not claimed as a replay of every historical run. Full checkout and native agent
-execution are covered separately.
-
-## PR24 regression provenance
-
-- The first Grok response discussed PEM syntax and was rejected because a
-  standalone private-key header counted as a credential. Header-only examples
-  now survive both provider admission and trusted-host revalidation. Payloads,
-  including encrypted PEM, and known invocation credentials remain protected;
-  credential-shaped synthetic tokens are not globally exempted.
-- The subsequent Claude response was truncated by conservative diagnostic
-  redaction. Its complete original text is unavailable; no reconstruction is
-  claimed. Real-process JSONL tests cover preserving marker discussions while
-  withholding encrypted key payloads. Empty JSON deltas must not clear
-  continuation protection.
-- `internal/normalize/testdata/pr24-grok.txt` is retained native output from
-  run `ebibxv6jpggnabqh`. Manual inventory: six numbered defects; positive
-  overview, fixed-issue recap, merge bar and publication disclaimer are context.
-  The extract/group JSON files are captured successful native normalization
-  responses used for host integration replay, not evidence of model accuracy.
-  The separate live corpus gate applies the same independent six-defect oracle.
-- Hosted call-log evidence uses full S3 keys. The diagnostic reader must strip
-  only the matching run prefix, reject cross-run references, and validate the
-  actual index. Both real downloaded PR24 runs exposed the previous false
-  missing-index reports.
-- Connected local replay exposed a second evidence handoff defect: mixed
-  instruction/JSON prompts were sanitized as one text document but rechecked
-  as individual JSON records by the host. Embedded escaped credential fields
-  caused the host to reject the captured normalization prompt. Input capture
-  now applies both interpretations before persistence; the independent host
-  safety check remains unchanged. Native review wording is not modified.
-- The first new local container run completed Claude's model call but failed
-  its post-run auth check: the legacy credential-file path had been atomically
-  replaced. Local setup-token support now matches the hosted auth contract,
-  instead of weakening the shared-credential invariant or copying a stale
-  snapshot back. The legacy refresh-token path is not claimed to be fixed.
-
-The repeated merge-bar extraction error is a model-quality regression case,
-not a proven deterministic parser defect. A passing live sample is not a
-guarantee against recurrence. No model-specific native review instructions or
-summary-heading deletion heuristics are added to conceal this limitation.
+Retain independent expected admission/side-effect behavior for real webhook,
+settings, coverage, and recovery cases. Use the production public boundaries
+and controlled external protocol responses. The retained extraction corpus and
+provenance are indexed in
+[retained-audit.md](../internal/normalize/testdata/retained-audit.md); current
+admission/recovery cases live with their boundary tests. Historical run reports
+are [indexed separately](history/README.md), not qualification instructions.
 
 ## Antigravity renderer stall containment
 
@@ -358,35 +335,17 @@ run remains failed. This contains the native rendering defect; it does not fix i
 
 ## Resume review qualification
 
-The offline recovery corpus represents PR 31's evidence shape: five successful
-native reviewers, one Codex usage-limit failure and five usage-limit extractions.
-It exercises the production recovery controller, immutable storage boundaries,
-stage extraction/grouping and finalizer. It requires five retained native attempts,
-one newly executed Codex attempt, six fresh extraction manifests, one combined
-review pinned to the original commit and reuse of that publication on repetition.
-Tests also cover concurrent claims/clicks, delivery receipts after termination,
-new deliberate generations, corrupt retained output, revoked authorization,
-active predecessor tasks, lost launch responses and a deployment change during
-an unstarted claim. Real conditional DynamoDB transactions are covered by the
-loopback service qualification suite; ordinary unit tests skip that service test.
+The offline recovery tests chain reporter, signed Check action, webhook,
+controller, reused native output, fresh extraction/grouping, finalizer, and
+publication readback. They cover concurrent/stale requests, revoked grants,
+corrupt evidence, active predecessor tasks, lost launch responses, and deployment
+changes. Controlled provider/GitHub responses prove MAR's contracts, not live
+provider allowance or GitHub delivery. Conditional transactions additionally use
+the loopback service integration suite.
 
-`TestSignedResumeRecoversOnceThroughPublication` (`internal/recovery`) chains
-the production boundaries locally: the reporter creates the failed Check, its
-retry registers the recovery root and attaches **Resume review**, a synthetic
-HMAC-signed `check_run.requested_action` for that Check passes the production
-webhook, and the review-status composition (controller, then reporter) starts
-exactly one recovery generation. The new attempt Check supersedes the old one,
-five native results are reused, Codex runs once more, six extractions and
-grouping run, and the finalizer publishes one review on the pinned commit. The
-reporter then reads that publication back as **Review published**; clicks on the
-superseded or published Check start nothing. GitHub is an in-process
-substitute, provider outcomes are controlled test fixtures and storage is in
-memory, so it proves MAR's contracts, not GitHub delivery or UI.
-
-`hosted-fixture --usage-limit` is a credential-free failure injection: Codex's
-native attempt and other reviewers' extractions commit usage-limit failures. It
-uses the fixture workflow and does not publish GitHub reviews or prove provider
-capacity. Its success verdict means the injected outcomes were retained.
+`hosted-fixture --usage-limit` injects native/extraction usage-limit failures
+without provider credentials or GitHub publication. Its success means injected
+outcomes were retained. The deployed Check/recovery lifecycle is qualified below.
 
 ### Hosted resume canary
 
@@ -440,7 +399,7 @@ signed-in GitHub account that is the MAR owner or a management administrator.
 6. Optionally, use GitHub's generic **Re-run** control and record its event and
    decision. This observes event routing, not recovery controller idempotence.
 7. Close the pull request without merging (`gh pr close <number> --repo
-   <owner>/<name>`).
+<owner>/<name>`).
 
 The dedicated **Resume review** path qualifies GitHub delivery from an
 authorized account, recovery lineage, native-output reuse, Check transitions
@@ -459,8 +418,8 @@ capacity or provider review content; normal `ship-pr` remains the first real
 review validation, and the canary is not a prerequisite for it.
 
 A completed Check cannot return to `in_progress`; each recovery therefore
-creates a same-name Check with a distinct attempt identity. MAR is not a
-required check here. Only if requiring it is proposed, separately verify under
+creates a same-name Check with a distinct attempt identity. This canary does not establish required-check mergeability. If requiring MAR
+is proposed, separately verify under
 a required-check ruleset that a running recovery blocks merging and a successful
 one permits it without altering the original failure or weakening the ruleset;
 primary GitHub docs do not establish latest-same-name App Check mergeability.

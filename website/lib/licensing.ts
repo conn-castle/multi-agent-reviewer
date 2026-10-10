@@ -1,0 +1,709 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { AccountError, type AccountRecord } from "./account.ts";
+import {
+  LicenseStore,
+  change,
+  conflict,
+  type Lease,
+  type Saved,
+} from "./license-store.ts";
+
+export const scopes = ["license:read", "license:trial-start"];
+export const hash = (value: string) =>
+  createHash("sha256").update(value).digest("hex");
+export type Link = {
+  id: string;
+  installation: string;
+  label: string;
+  claimHash: string;
+  expires: number;
+  status:
+    | "pending"
+    | "approved"
+    | "issuing"
+    | "ready"
+    | "delivered"
+    | "denied"
+    | "expired"
+    | "failed";
+  account?: string;
+  owner?: string;
+  keyId?: string;
+  keyHash?: string;
+  encryptedKey?: string;
+};
+export type Installation = {
+  id: string;
+  label: string;
+  account: string;
+  owner: string;
+  status: "pending" | "connected" | "disconnected";
+  pending?: string;
+  keyId?: string;
+  keyHash?: string;
+};
+type Registration = {
+  installation: string;
+  account: string;
+  owner: string;
+  link: string;
+  keyId: string;
+  status: "pending" | "active" | "retired" | "disconnected";
+};
+type Trial = { started: string };
+export type License = {
+  account_id: string;
+  use: "commercial" | "noncommercial";
+  status:
+    "noncommercial" | "trial_not_started" | "trial_active" | "trial_expired";
+  trial_started_at?: string;
+  trial_ends_at?: string;
+};
+export type ProviderKey = {
+  id: string;
+  subject: string;
+  claims: Record<string, unknown>;
+  scopes: string[];
+  revoked: boolean;
+  expired: boolean;
+  expiration?: number | null;
+  secret?: string;
+};
+export type Keys = {
+  create(link: Link): Promise<ProviderKey>;
+  verify(secret: string): Promise<ProviderKey>;
+  get(id: string): Promise<ProviderKey | null>;
+  list(owner: string): Promise<ProviderKey[]>;
+  revoke(id: string): Promise<void>;
+};
+export type Delivery = {
+  encrypt(secret: string, link: string): Promise<string>;
+  decrypt(encrypted: string, link: string): Promise<string>;
+};
+export type LicensingDependencies = {
+  store: LicenseStore;
+  keys: Keys;
+  delivery: Delivery;
+  account(id: string): Promise<AccountRecord>;
+  now(): number;
+  origin: string;
+};
+const error = (status: number, code: string, message: string): never => {
+  throw new AccountError(status, code, message);
+};
+const expired = (): never =>
+  error(
+    410,
+    "link_expired",
+    "This connection attempt expired. Start a new connection in your AWS dashboard.",
+  );
+const invalid = (): never =>
+  error(
+    401,
+    "invalid_installation_key",
+    "This installation key is invalid. Reconnect from your AWS dashboard.",
+  );
+const disconnected = (): never =>
+  error(
+    403,
+    "installation_disconnected",
+    "This installation was disconnected. Reconnect from your AWS dashboard.",
+  );
+const busy = (): never =>
+  error(
+    410,
+    "key_delivery_interrupted",
+    "Private key delivery could not be confirmed. Start a new connection in your AWS dashboard.",
+  );
+
+export class Licensing {
+  readonly deps: LicensingDependencies;
+  constructor(deps: LicensingDependencies) {
+    this.deps = deps;
+  }
+  get store() {
+    return this.deps.store;
+  }
+  async create(installation: string, label: string, address: string) {
+    const now = this.deps.now();
+    await this.store.limit(hash(address), now);
+    const code = randomBytes(16).toString("hex");
+    const secret = randomBytes(32).toString("base64url");
+    const link: Link = {
+      id: randomUUID(),
+      installation,
+      label,
+      claimHash: hash(secret),
+      expires: now + 900_000,
+      status: "pending",
+    };
+    await this.store.save([
+      change(`link/${link.id}`, link),
+      change(`code/${hash(code)}`, { link: link.id, expires: link.expires }),
+      change(
+        "license-maintenance",
+        { link: link.id },
+        null,
+        `${String(link.expires).padStart(15, "0")}/${link.id}`,
+      ),
+    ]);
+    return {
+      link_id: link.id,
+      approval_url: `${this.deps.origin}/connect?code=${code}`,
+      expires_at: new Date(link.expires).toISOString(),
+      poll_interval_seconds: 2,
+      claim_secret: secret,
+    };
+  }
+  async link(id: string) {
+    const saved = await this.store.get<Link>(`link/${id}`);
+    if (!saved)
+      error(404, "link_not_found", "This connection attempt does not exist.");
+    return saved!;
+  }
+  async byCode(code: string) {
+    const mapping = await this.store.get<{ link: string }>(
+      `code/${hash(code)}`,
+    );
+    if (!mapping)
+      error(
+        404,
+        "link_not_found",
+        "This connection code is invalid. Start again in your AWS dashboard.",
+      );
+    const saved = await this.link(mapping!.data.link);
+    if (saved.data.expires <= this.deps.now()) expired();
+    return saved;
+  }
+  async preview(code: string, account: AccountRecord) {
+    const saved = await this.byCode(code);
+    const existing = await this.store.get<Installation>(
+      `installation/${saved.data.installation}`,
+    );
+    if (existing && existing.data.account !== account.id)
+      error(
+        409,
+        "different_account",
+        "Sign in to the MAR account already associated with this installation.",
+      );
+    return {
+      link_id: saved.data.id,
+      label: saved.data.label || "AWS installation",
+      expires_at: new Date(saved.data.expires).toISOString(),
+      use: account.use,
+      status: saved.data.status,
+    };
+  }
+  async approve(id: string, account: AccountRecord, deny = false) {
+    const first = await this.link(id);
+    return this.store.lock(
+      first.data.installation,
+      this.deps.now,
+      async (lease) => {
+        const saved = await this.link(id),
+          link = saved.data;
+        if (link.expires <= this.deps.now()) expired();
+        const pk = `installation/${link.installation}`;
+        const existing = await this.store.get<Installation>(pk);
+        if (existing && existing.data.account !== account.id)
+          error(
+            409,
+            "different_account",
+            "Sign in to the MAR account already associated with this installation.",
+          );
+        if (link.account && link.account !== account.id) conflict();
+        if (link.status !== "pending") {
+          if (
+            !deny &&
+            ["approved", "issuing", "ready", "delivered"].includes(
+              link.status,
+            ) &&
+            link.account === account.id
+          )
+            return { status: link.status };
+          conflict();
+        }
+        if (deny) {
+          await this.store.save(
+            [change(saved.pk, { ...link, status: "denied" }, saved)],
+            lease,
+          );
+          return { status: "denied" };
+        }
+        const current = await this.deps.account(account.id);
+        if (
+          current.owner !== account.owner ||
+          current.revision !== account.revision
+        )
+          conflict();
+        if (!current.use)
+          error(
+            409,
+            "use_required",
+            "Choose commercial or non-commercial use in your MAR account before connecting.",
+          );
+        if (existing?.data.pending && existing.data.pending !== id) {
+          const previous = await this.link(existing.data.pending);
+          if (
+            previous.data.expires > this.deps.now() &&
+            !["failed", "expired", "denied"].includes(previous.data.status)
+          )
+            error(
+              409,
+              "connection_pending",
+              "Finish the existing connection attempt or wait for it to expire before reconnecting.",
+            );
+        }
+        const installation: Installation = {
+          ...(existing?.data ?? {
+            id: link.installation,
+            status: "pending" as const,
+          }),
+          label: link.label,
+          account: account.id,
+          owner: account.owner,
+          pending: id,
+        };
+        const membership = await this.store.get<{ installation: string }>(
+          `account/${account.id}`,
+          `installation/${link.installation}`,
+        );
+        await this.store.save(
+          [
+            change(
+              saved.pk,
+              {
+                ...link,
+                account: account.id,
+                owner: account.owner,
+                status: "approved",
+              },
+              saved,
+            ),
+            change(pk, installation, existing),
+            ...(!membership
+              ? [
+                  change(
+                    `account/${account.id}`,
+                    { installation: link.installation },
+                    null,
+                    `installation/${link.installation}`,
+                  ),
+                ]
+              : []),
+          ],
+          lease,
+        );
+        return { status: "approved" };
+      },
+    );
+  }
+  async claim(id: string, secret: string) {
+    const first = await this.store.get<Link>(`link/${id}`);
+    if (!first || hash(secret) !== first.data.claimHash)
+      error(401, "invalid_claim", "The private connection claim is invalid.");
+    await this.store.poll(id, this.deps.now());
+    return this.store.lock(
+      first!.data.installation,
+      this.deps.now,
+      async (lease) => {
+        let saved = await this.link(id),
+          link = saved.data;
+        if (link.expires <= this.deps.now()) expired();
+        if (link.status === "denied")
+          error(403, "link_denied", "This connection request was declined.");
+        if (link.status === "pending") return { status: "pending" as const };
+        if (link.status === "issuing") {
+          // The previous issuer finished or lost its lease. Never repeat
+          // ambiguous creation; a fresh attempt can now be approved.
+          await this.store.save(
+            [change(saved.pk, { ...link, status: "failed" }, saved)],
+            lease,
+          );
+          busy();
+        }
+        if (link.status === "failed") busy();
+        if (["expired", "delivered"].includes(link.status)) expired();
+        const installation = await this.store.get<Installation>(
+          `installation/${link.installation}`,
+        );
+        if (installation?.data.pending !== id) conflict();
+        if (link.status === "approved") {
+          link = { ...link, status: "issuing" };
+          await this.store.save([change(saved.pk, link, saved)], lease);
+          saved = (await this.store.get<Link>(saved.pk))!;
+          // Persist the issuance marker before contacting Clerk. An ambiguous
+          // response never causes a second creation for this same attempt.
+          await this.store.held(lease);
+          let key: ProviderKey, encryptedKey: string;
+          try {
+            key = await this.deps.keys.create(link);
+            if (!key.secret)
+              throw new Error("Clerk did not return the created key secret.");
+            encryptedKey = await this.deps.delivery.encrypt(key.secret, id);
+          } catch (failure) {
+            await this.store.save(
+              [change(saved.pk, { ...link, status: "failed" }, saved)],
+              lease,
+            );
+            throw failure;
+          }
+          link = {
+            ...link,
+            status: "ready",
+            keyId: key.id,
+            keyHash: hash(key.secret),
+            encryptedKey,
+          };
+          const registration: Registration = {
+            installation: link.installation,
+            account: link.account!,
+            owner: link.owner!,
+            link: id,
+            keyId: key.id,
+            status: "pending",
+          };
+          await this.store.save(
+            [
+              change(saved.pk, link, saved),
+              change(`license-key/${link.keyHash}`, registration),
+            ],
+            lease,
+          );
+        }
+        if (link.status !== "ready" || !link.encryptedKey)
+          throw new Error("The approved key delivery record is invalid.");
+        return {
+          status: "approved" as const,
+          installation_key: await this.deps.delivery.decrypt(
+            link.encryptedKey,
+            id,
+          ),
+        };
+      },
+    );
+  }
+  private matches(key: ProviderKey, registration: Registration) {
+    return (
+      key.id === registration.keyId &&
+      key.subject === registration.owner &&
+      key.claims.mar_account_id === registration.account &&
+      key.claims.mar_installation_id === registration.installation &&
+      key.claims.mar_link_id === registration.link &&
+      key.scopes.length === scopes.length &&
+      scopes.every((scope) => key.scopes.includes(scope))
+    );
+  }
+  async authenticate(
+    secret: string,
+  ): Promise<Registration & { license: License }> {
+    const registration = await this.store.get<Registration>(
+      `license-key/${hash(secret)}`,
+    );
+    if (!registration) invalid();
+    const record = registration!.data;
+    if (record.status === "disconnected") disconnected();
+    if (record.status === "retired") invalid();
+    let key: ProviderKey;
+    try {
+      key = await this.deps.keys.verify(secret);
+    } catch (failure) {
+      // A disabled feature and a revoked key can look alike to verify().
+      // Only authoritative key state establishes invalidity for a registered key.
+      const observed = await this.deps.keys.get(record.keyId);
+      if (!observed || observed.revoked || observed.expired) invalid();
+      throw failure;
+    }
+    if (!this.matches(key!, record) || key!.revoked || key!.expired) invalid();
+    // Dependency failure while computing licensing must not retire the
+    // working key. The customer has already saved the candidate key.
+    const license = await this.license(record);
+    await this.store.lock(record.installation, this.deps.now, async (lease) => {
+      const current = await this.store.get<Registration>(registration!.pk);
+      const installation = await this.store.get<Installation>(
+        `installation/${record.installation}`,
+      );
+      if (!current || !installation)
+        throw new Error("The registered installation is missing.");
+      if (current.data.status === "disconnected") disconnected();
+      if (current.data.status === "retired") invalid();
+      if (current.data.status === "active") {
+        if (
+          installation.data.status !== "connected" ||
+          installation.data.keyId !== record.keyId
+        )
+          invalid();
+        return;
+      }
+      const saved = await this.link(record.link),
+        link = saved.data;
+      if (link.expires <= this.deps.now()) expired();
+      if (installation.data.pending !== record.link || link.status !== "ready")
+        conflict();
+      const old = installation.data.keyHash
+        ? await this.store.get<Registration>(
+            `license-key/${installation.data.keyHash}`,
+          )
+        : null;
+      const { encryptedKey: _encrypted, ...delivered } = link;
+      const { pending: _pending, ...connected } = installation.data;
+      const changes = [
+        change(saved.pk, { ...delivered, status: "delivered" }, saved),
+        change(
+          installation.pk,
+          {
+            ...connected,
+            status: "connected",
+            keyId: key!.id,
+            keyHash: hash(secret),
+          },
+          installation,
+        ),
+        change(current.pk, { ...current.data, status: "active" }, current),
+      ];
+      if (old && old.data.keyId !== key!.id) {
+        changes.push(change(old.pk, { ...old.data, status: "retired" }, old));
+        const queueKey = `000000000000000/revoke/${old.data.keyId}`;
+        const queued = await this.store.get("license-maintenance", queueKey);
+        if (!queued)
+          changes.push(
+            change(
+              "license-maintenance",
+              { revoke: old.data.keyId },
+              null,
+              queueKey,
+            ),
+          );
+      }
+      await this.store.save(changes, lease);
+    });
+    return { ...record, license };
+  }
+  async license(registration: Pick<Registration, "account">): Promise<License> {
+    const account = await this.deps.account(registration.account);
+    if (!account.use)
+      throw new Error("The connected account has no use declaration.");
+    if (account.use === "noncommercial")
+      return {
+        account_id: account.id,
+        use: account.use,
+        status: "noncommercial",
+      };
+    const trial = await this.store.get<Trial>(`trial/${account.id}`);
+    if (!trial)
+      return {
+        account_id: account.id,
+        use: account.use,
+        status: "trial_not_started",
+      };
+    const end = new Date(
+      Date.parse(trial.data.started) + 14 * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    return {
+      account_id: account.id,
+      use: account.use,
+      status:
+        Date.parse(end) > this.deps.now() ? "trial_active" : "trial_expired",
+      trial_started_at: trial.data.started,
+      trial_ends_at: end,
+    };
+  }
+  async trial(
+    registration: Pick<Registration, "account">,
+    operation: string,
+    started: string,
+  ) {
+    const account = registration.account;
+    const operationPK = `trial-operation/${account}/${operation}`;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const used = await this.store.get<Trial>(operationPK);
+      if (used) {
+        if (used.data.started !== started)
+          error(
+            409,
+            "idempotency_conflict",
+            "This trial operation was already used with a different start time.",
+          );
+        return this.license(registration);
+      }
+      const before = await this.store.get<Trial>(`trial/${account}`);
+      const earlier =
+        !before || Date.parse(started) < Date.parse(before.data.started);
+      try {
+        await this.store.save([
+          change(operationPK, { started }),
+          ...(earlier ? [change(`trial/${account}`, { started }, before)] : []),
+        ]);
+        return this.license(registration);
+      } catch (failure) {
+        if (!(failure instanceof AccountError && failure.status === 409))
+          throw failure;
+      }
+    }
+    conflict();
+  }
+  async installations(account: AccountRecord) {
+    const entries = await this.store.list<{ installation: string }>(
+      `account/${account.id}`,
+      "installation/",
+    );
+    return Promise.all(
+      entries.map(async (entry) => {
+        const saved = await this.store.get<Installation>(
+          `installation/${entry.data.installation}`,
+        );
+        if (!saved || saved.data.account !== account.id)
+          throw new Error("Invalid installation membership.");
+        const pending = saved.data.pending
+          ? await this.store.get<Link>(`link/${saved.data.pending}`)
+          : null;
+        const status =
+          saved.data.status === "pending" &&
+          (!pending ||
+            pending.data.expires <= this.deps.now() ||
+            ["failed", "expired", "denied"].includes(pending.data.status))
+            ? "connection_incomplete"
+            : saved.data.status;
+        return {
+          id: saved.data.id,
+          label: saved.data.label || "AWS installation",
+          status,
+        };
+      }),
+    );
+  }
+  async disconnect(account: AccountRecord, id: string) {
+    return this.store.lock(id, this.deps.now, async (lease) => {
+      const saved = await this.store.get<Installation>(`installation/${id}`);
+      if (
+        !saved ||
+        saved.data.account !== account.id ||
+        saved.data.owner !== account.owner
+      )
+        error(
+          404,
+          "installation_not_found",
+          "This installation is not associated with your MAR account.",
+        );
+      const installation = saved!.data;
+      if (installation.status === "disconnected" && !installation.pending)
+        return;
+      const writes = [];
+      if (installation.keyHash) {
+        const record = await this.store.get<Registration>(
+          `license-key/${installation.keyHash}`,
+        );
+        if (!record)
+          throw new Error("The connected key registration is missing.");
+        writes.push(
+          change(record.pk, { ...record.data, status: "disconnected" }, record),
+        );
+        const queueKey = `000000000000000/revoke/${record.data.keyId}`;
+        const queue = await this.store.get("license-maintenance", queueKey);
+        writes.push(
+          change(
+            "license-maintenance",
+            { revoke: record.data.keyId },
+            queue,
+            queueKey,
+          ),
+        );
+      }
+      if (installation.pending) {
+        const pending = await this.link(installation.pending);
+        writes.push(
+          change(pending.pk, { ...pending.data, status: "denied" }, pending),
+        );
+        if (pending.data.keyHash) {
+          const candidate = await this.store.get<Registration>(
+            `license-key/${pending.data.keyHash}`,
+          );
+          if (candidate) {
+            writes.push(
+              change(
+                candidate.pk,
+                { ...candidate.data, status: "disconnected" },
+                candidate,
+              ),
+            );
+            const queueKey = `000000000000000/revoke/${candidate.data.keyId}`;
+            const queue = await this.store.get("license-maintenance", queueKey);
+            writes.push(
+              change(
+                "license-maintenance",
+                { revoke: candidate.data.keyId },
+                queue,
+                queueKey,
+              ),
+            );
+          }
+        }
+      }
+      const { pending: _pending, ...rest } = installation;
+      writes.push(
+        change(saved!.pk, { ...rest, status: "disconnected" }, saved),
+      );
+      await this.store.save(writes, lease);
+    });
+  }
+  async cleanup() {
+    const deadline = Date.now() + 30_000;
+    let processed = 0;
+    const jobs = await this.store.list<{ link?: string; revoke?: string }>(
+      "license-maintenance",
+      "",
+      50,
+    );
+    for (const job of jobs) {
+      if (Date.now() + 15_000 > deadline) break;
+      if (Number(job.sk.split("/")[0]) > this.deps.now()) break;
+      if (job.data.revoke) {
+        await this.deps.keys.revoke(job.data.revoke);
+        await this.store.save([change(job.pk, null, job, job.sk)]);
+        processed++;
+        continue;
+      }
+      if (!job.data.link) throw new Error("Invalid licensing maintenance job.");
+      const first = await this.link(job.data.link);
+      await this.store.lock(
+        first.data.installation,
+        this.deps.now,
+        async (lease) => {
+          const saved = await this.link(first.data.id),
+            link = saved.data;
+          if (link.status !== "delivered") {
+            if (link.expires > this.deps.now()) return;
+            if (link.owner) {
+              for (const key of await this.deps.keys.list(link.owner)) {
+                if (
+                  key.claims.mar_link_id === link.id &&
+                  key.claims.mar_installation_id === link.installation &&
+                  key.claims.mar_account_id === link.account
+                ) {
+                  if (Date.now() + 15_000 > deadline) return;
+                  await this.store.held(lease);
+                  await this.deps.keys.revoke(key.id);
+                }
+              }
+            }
+            const { encryptedKey: _encrypted, ...rest } = link;
+            const updates = [
+              change(saved.pk, { ...rest, status: "expired" }, saved),
+            ];
+            const installation = await this.store.get<Installation>(
+              `installation/${link.installation}`,
+            );
+            if (installation?.data.pending === link.id) {
+              const { pending: _pending, ...inst } = installation.data;
+              updates.push(change(installation.pk, inst, installation));
+            }
+            await this.store.save(updates, lease);
+          }
+          await this.store.save([change(job.pk, null, job, job.sk)], lease);
+          processed++;
+        },
+      );
+    }
+    return { processed };
+  }
+}
