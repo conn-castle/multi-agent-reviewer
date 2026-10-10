@@ -31,6 +31,11 @@ export function captureBuildInputs(root) {
   const instructions=[];
   let pending='', continuing=false;
   for(const physical of dockerfile.toString('utf8').replace(/^\uFEFF/,'').split(/\r?\n/)) {
+    // Unicode folding can split a builder flag that BuildKit keeps intact.
+    // Reject that unsupported form before comments, trimming or normalization.
+    if(/[^\S\x00-\x7f]/u.test(physical)) fail('unsupported_dockerfile_whitespace');
+    const syntax=physical.trim().match(/^#\s*syntax\s*=\s*(.*?)\s*$/i);
+    if(syntax && syntax[1]!=='docker/dockerfile:1.7') fail('unsupported_dockerfile_syntax');
     const escape=physical.trim().match(/^#\s*escape\s*=\s*(.*?)\s*$/i);
     if(escape && escape[1]!=='\\') fail('unsupported_dockerfile_escape');
     if(!physical.trim() || physical.trimStart().startsWith('#')) continue;
@@ -51,6 +56,7 @@ export function captureBuildInputs(root) {
   const copies=[], earlierStages=new Set();
   let stage;
   for(const line of instructions) {
+    if(!/^(?:ADD|ARG|CMD|COPY|ENTRYPOINT|ENV|EXPOSE|FROM|HEALTHCHECK|LABEL|MAINTAINER|ONBUILD|RUN|SHELL|STOPSIGNAL|USER|VOLUME|WORKDIR)(?: |$)/.test(line)) fail('unsupported_dockerfile_instruction');
     if(/^FROM\b/.test(line)) {
       if(stage) earlierStages.add(stage);
       const from=line.match(/^FROM (?:--platform=\S+ )?\S+(?: AS ([\w.-]+))?$/i);

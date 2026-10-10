@@ -385,3 +385,49 @@ test('build input evidence normalizes instruction case while retaining raw contr
   assert.notEqual(after.controls.dockerfile_sha256,before.controls.dockerfile_sha256);
   assert.notEqual(after.inputs_sha256,before.inputs_sha256);
 });
+
+
+test('build input evidence rejects Unicode whitespace before it can conceal RUN bind mounts',()=>{
+  for(const whitespace of ['\u2003','\u00a0','\u2028']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\nRUN --mount=type=cache,target=/tmp'+whitespace+',type=bind,source=fixtures,target=/fx true\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_whitespace'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_dockerfile_whitespace');
+    assert.equal(report.records,undefined);
+    assert.equal(report.inputs_sha256,undefined);
+  }
+});
+
+test('build input evidence rejects alternative frontend syntax before reporting captured inputs',()=>{
+  for(const syntax of ['docker/dockerfile:1-labs','example.invalid/frontend:latest']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8').replace('# syntax=docker/dockerfile:1.7','# syntax='+syntax));
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_syntax'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_dockerfile_syntax');
+    assert.equal(report.records,undefined);
+  }
+  const repo=buildInputsFixture();
+  assert.ok(captureBuildInputs(repo).inputs_sha256,'the current pinned frontend remains supported');
+});
+
+test('build input evidence rejects unknown instruction keywords rather than silently omitting them',()=>{
+  for(const instruction of ['FIXTURES /fixtures','unknown --mount=type=bind,source=fixtures,target=/fx true']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_instruction'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_dockerfile_instruction');
+    assert.equal(report.records,undefined);
+  }
+});
