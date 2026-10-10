@@ -1,9 +1,11 @@
 # Account management and browser installation plan
 
-Status: implementation plan, 2026-10-10. The account-management UI and
+Status: account workspace and installation linking deployed and qualified,
+2026-10-10. The account-management UI and
 [licensing flow](licensing-api.md) are approved. The user clarified that those
 approvals stand; no repeated API approval is required.
-The account workspace and installation-linking slice are implemented locally;
+The account workspace and installation-linking slice are live on the website
+and existing development AWS installation;
 billing, browser installation and review eligibility remain future steps.
 This plan follows the [approved experience](user-experience.md).
 
@@ -11,7 +13,7 @@ This plan follows the [approved experience](user-experience.md).
 
 The public website already uses Next.js on Amplify, Clerk GitHub/Google sign-in,
 SSM-backed server credentials, DynamoDB contact rate limits and SES. Its
-`/account` now has a local implementation of the approved account workspace:
+`/account` now implements the approved account workspace:
 Clerk-authorized purpose changes, saved public GitHub selections, filtering
 and removal, backed by a dedicated DynamoDB table and conditional account
 revisions. The earlier `/get-started` declaration remains a browser preference;
@@ -20,8 +22,14 @@ linking now implements the four-call API, explicit browser approval, scoped
 Clerk keys, encrypted temporary delivery, customer SecureString storage,
 Disconnect/Reconnect and account-wide original trial storage. Stripe billing
 and review eligibility are not implemented yet.
-These slices are locally qualified; their table/IAM/Amplify deployment still
-requires publication authorization and hosted qualification.
+Hosted qualification exercised production Clerk sign-in, account purpose,
+GitHub-account selection, browser approval, encrypted key delivery, actual
+customer SecureString storage, Disconnect/Reconnect and deployed key cleanup.
+Reconnect preserved the account, installation identity and original trial
+dates, replaced the credential and removed the obsolete private key. Existing
+reviewer settings and all five provider connections were preserved.
+The customer linking fixture used an owned disposable administrator session;
+it did not exercise customer GitHub OAuth sign-in or a new AWS installation.
 
 Customer AWS already has the packaged installer, image import and guarded
 update flow, GitHub App manifest onboarding, customer-owned GitHub dashboard
@@ -84,8 +92,8 @@ installation and CLI until its browser replacement is qualified.
 | Step | Build | Completion evidence |
 | --- | --- | --- |
 | 1. Record approved interface (complete) | Document the agreed four-call licensing flow and data boundary | Existing user approval; routine implementation detail requires qualification, not another approval |
-| 2. Account workspace (implemented locally) | Implement the approved sidebar, account-purpose persistence, public GitHub lookup, compact account table/filter and real selected-account storage | Real Clerk authorization, cross-account rejection, keyboard/mobile behavior and public/missing email; no simulated payments or connection status |
-| 3. Installation linking (implemented locally) | Implement browser approval, private key claim, save-before-verification, Disconnect/Reconnect and account-wide trial storage | Link an existing development installation; lost-response/expiry/concurrency tests; reconnect retains setup, ledger and trial; sign-out does not disconnect |
+| 2. Account workspace (deployed and qualified) | Implement the approved sidebar, account-purpose persistence, public GitHub lookup, compact account table/filter and real selected-account storage | Real Clerk authorization, cross-account rejection, keyboard/mobile behavior and public/missing email; no simulated payments or connection status |
+| 3. Installation linking (deployed and qualified) | Implement browser approval, private key claim, save-before-verification, Disconnect/Reconnect and account-wide trial storage | Link an existing development installation; lost-response/expiry/concurrency tests; reconnect retains setup, ledger and trial; sign-out does not disconnect |
 | 4. Browser AWS installation | Resolve initial-owner authorization, then package a customer-hosted installer and deployment role; launch from CloudFormation; authenticated progress, completion and restart | Actual AWS approval/Outputs captures; no vendor AWS access; installation and retry reuse the intended stacks/resources; existing image/capacity checks preserved |
 | 5. Connect accounts | Implement the approved GitHub-owner chooser after authorizing discovery; reuse manifest exchange, GitHub dashboard login and provider sign-in | Real personal/org ownership discovery and GitHub approval; credentials delivered directly to customer AWS; interrupted setup resumes without new Apps or overrides |
 | 6. PR dashboard | Design/approve the deferred PR page, then implement it; Try a review navigates there | Explicit user actions, real repository/PR scope, visible review status/failures and existing Resume behavior; clicking navigation alone starts nothing |
@@ -223,11 +231,10 @@ Ask the user one material decision at a time, after preparing a concrete
 proposal. Do not reopen agreed pricing, honor-system purpose, per-GitHub-account
 seats, proration, multiple AWS installations or the approved account layout.
 
-1. **Next work:** Publish and qualify the local account/linking slice, after request-specific deployment authorization; its real development Clerk keys, KMS delivery, customer SSM storage and cleanup worker have been exercised against a loopback website and disposable DynamoDB. Hosted deployment and review eligibility are separate qualification steps.
-2. **Before browser-installer work:** Choose initial owner authorization, including secure return/recovery before the GitHub App exists; no CloudFormation output or preview flag may be assumed to be authentication.
-3. **Before the GitHub owner chooser:** Review how personal/organization discovery is authorized before the customer App exists; preserve credentials going directly to customer AWS.
-4. **Before PR-dashboard work:** Design the PR page's scope, navigation and actions; account-table approval does not approve an undesigned PR page.
-5. **Before public paid launch:** Review final commercial-use terms and configure the dedicated Stripe live account/tax settings.
+1. **Next work, before browser-installer implementation:** Choose initial owner authorization, including secure return/recovery before the GitHub App exists; no CloudFormation output or preview flag may be assumed to be authentication.
+2. **Before the GitHub owner chooser:** Review how personal/organization discovery is authorized before the customer App exists; preserve credentials going directly to customer AWS.
+3. **Before PR-dashboard work:** Design the PR page's scope, navigation and actions; account-table approval does not approve an undesigned PR page.
+4. **Before public paid launch:** Review final commercial-use terms and configure the dedicated Stripe live account/tax settings.
 
 Also verify provider API-key enablement/quotas in the dedicated Clerk
 development application and prepare isolated Stripe test configuration. Secret
