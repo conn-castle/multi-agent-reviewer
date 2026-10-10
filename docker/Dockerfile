@@ -25,7 +25,7 @@ FROM public.ecr.aws/lambda/provided:al2023 AS review-status
 COPY --from=build --chmod=0555 /out/review-status /var/runtime/bootstrap
 CMD ["bootstrap"]
 
-FROM --platform=linux/amd64 debian:trixie-slim AS runtime-base
+FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git \
@@ -35,7 +35,6 @@ RUN apt-get update \
  && install -d -m 0755 /opt/providers /runtime /checkout /input /output /work /opt/mar \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
-COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 ADD --checksum=sha256:17d5edf3b7377f5927cb2fcaf962c412065824db167b6a4ed1d9afadb69ff8be \
     --chmod=0555 \
     https://github.com/conn-castle/agent-layer/releases/download/v0.24.3/al-linux-amd64 \
@@ -44,7 +43,10 @@ COPY schemas /opt/mar/schemas
 WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]
 
-FROM runtime-base AS trusted
+FROM runtime-deps AS runtime-base
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
+
+FROM runtime-deps AS trusted
 ADD --checksum=sha256:e5bb2084ccf45087bda1c9bffdea0eb15ee67f0b91646106e466714f9de3c7e3 \
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
@@ -56,8 +58,9 @@ RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
     install -m 0555 /tmp/gh_2.102.0_linux_amd64/bin/gh /usr/local/bin/gh; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.102.0_linux_amd64
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
-FROM runtime-base AS codex
+FROM runtime-deps AS codex
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
@@ -78,8 +81,9 @@ RUN set -eux; \
     test -x /opt/providers/codex/vendor/bin/codex; \
     rm -rf /tmp/codex /tmp/codex.tgz; \
     chmod -R a-w /opt/providers/codex
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
-FROM runtime-base AS claude
+FROM runtime-deps AS claude
 ENV MAR_NATIVE_VERSION=claude-2.1.296
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
@@ -88,8 +92,9 @@ ADD --checksum=sha256:24972e3bc859fab2b46ed4c1e51f7d6130f06d3bd550811a114640de33
     https://downloads.claude.ai/claude-code-releases/2.1.296/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod -R a-w /opt/providers/claude
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
-FROM runtime-base AS antigravity
+FROM runtime-deps AS antigravity
 ENV MAR_NATIVE_VERSION=antigravity-1.3.2-5813501495738368
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
@@ -103,8 +108,9 @@ RUN set -eux; \
     install -m 0555 /tmp/agy/antigravity /opt/providers/antigravity/agy; \
     rm -rf /tmp/agy /tmp/agy.tgz; \
     chmod -R a-w /opt/providers/antigravity
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
-FROM runtime-base AS grok
+FROM runtime-deps AS grok
 # Bundled native review skills use Python 3 for host setup and cleanup.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 \
@@ -118,8 +124,9 @@ ADD --checksum=sha256:c80de0155706ff2d995623887b102f2d0abd2c62b2643dea3a0cebaf7d
     https://x.ai/cli/grok-1.0.50-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
-FROM runtime-base AS muse
+FROM runtime-deps AS muse
 ENV MAR_NATIVE_VERSION=muse-1.4.4-R5419.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
@@ -130,3 +137,4 @@ ADD --checksum=sha256:cfc9d068441ff46036ad6bbf30dd794043b25b7efb69648c92c022ccf6
     https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.4-R5419.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod -R a-w /opt/providers/muse
+COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer

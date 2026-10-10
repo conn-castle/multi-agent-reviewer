@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -98,13 +99,67 @@ func TestDiagnosticRetainedBeforeDeadlineAndAfterCancellation(t *testing.T) {
 				source.Stream = "muse-trace-1"
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			defer cancel()
-			done := make(chan error, 1)
+			done := make(chan struct{})
+			var result ProcessResult
+			var runErr error
+			// Keep source bytes and native output private even when this fails.
+			snapshot := func(phase string) {
+				t.Logf("diagnostic snapshot %s at %s: stream=%s rotating=%v", phase, time.Now().UTC().Format(time.RFC3339Nano), source.Stream, source.Pattern != nil)
+				info, err := os.Lstat(path)
+				if err != nil {
+					t.Logf("source stat: %v", err)
+				} else {
+					stat := info.Sys().(*syscall.Stat_t)
+					t.Logf("source: bytes=%d mode=%s modified=%s device=%d inode=%d links=%d uid=%d", info.Size(), info.Mode(), info.ModTime().UTC().Format(time.RFC3339Nano), stat.Dev, stat.Ino, stat.Nlink, stat.Uid)
+				}
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					t.Logf("capture directory: %v", err)
+				}
+				for _, entry := range entries {
+					info, err := entry.Info()
+					if err != nil {
+						t.Logf("capture %s stat: %v", entry.Name(), err)
+						continue
+					}
+					t.Logf("capture %s: bytes=%d mode=%s modified=%s", entry.Name(), info.Size(), info.Mode(), info.ModTime().UTC().Format(time.RFC3339Nano))
+				}
+				body, err := os.ReadFile(filepath.Join(dir, "index.json"))
+				if err != nil {
+					t.Logf("capture index: %v", err)
+					return
+				}
+				var index EvidenceIndex
+				if err := json.Unmarshal(body, &index); err != nil {
+					t.Logf("capture index decode: %v", err)
+					return
+				}
+				t.Logf("capture index: complete=%v outcome=%s gap=%q gaps=%+v chunks=%+v", index.Complete, index.Outcome, index.Gap, index.Gaps, index.Chunks)
+			}
 			go func() {
-				result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `printf 'workflow.child.lifecycle state=started secret-fixture-value\n' > "$1"; sleep 30`, "sh", path}, DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Muse, Secrets: []string{"secret-fixture-value"}}})
+				result, runErr = (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `printf 'workflow.child.lifecycle state=started secret-fixture-value\n' > "$1"; sleep 30`, "sh", path}, DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native", Provider: Muse, Secrets: []string{"secret-fixture-value"}}})
 				result.Zero()
-				done <- err
+				close(done)
 			}()
+			// Registered after TempDir, so fatal assertions also reap the runner
+			// and its final evidence drain before temporary files are removed.
+			t.Cleanup(func() {
+				if t.Failed() {
+					select {
+					case <-done:
+						t.Log("native runner already returned before cleanup")
+					default:
+						t.Log("native runner still active before cleanup cancellation")
+					}
+					snapshot("before cancellation")
+				}
+				cancel()
+				<-done
+				if t.Failed() {
+					t.Logf("native exit: started=%s exited=%s code=%d signal=%q class=%s error=%v", result.StartedAt.UTC().Format(time.RFC3339Nano), result.ExitedAt.UTC().Format(time.RFC3339Nano), result.ExitCode, result.Signal, Classify(runErr), runErr)
+					snapshot("after runner reaped")
+				}
+			})
 			deadline := time.NewTimer(10 * time.Second)
 			defer deadline.Stop()
 			poll := time.NewTicker(50 * time.Millisecond)
@@ -112,8 +167,8 @@ func TestDiagnosticRetainedBeforeDeadlineAndAfterCancellation(t *testing.T) {
 			found := false
 			for !found {
 				select {
-				case err := <-done:
-					t.Fatalf("process exited before retained evidence: %v", err)
+				case <-done:
+					t.Fatalf("process exited before retained evidence: %v", runErr)
 				case <-deadline.C:
 					t.Fatal("no trace retained while process was silent")
 				case <-poll.C:
@@ -135,8 +190,9 @@ func TestDiagnosticRetainedBeforeDeadlineAndAfterCancellation(t *testing.T) {
 				}
 			}
 			cancel()
-			if err := <-done; Classify(err) != Cancelled {
-				t.Fatalf("native cancellation changed: %v", err)
+			<-done
+			if Classify(runErr) != Cancelled {
+				t.Fatalf("native cancellation changed: %v", runErr)
 			}
 			index, text := traceEvidence(t, dir)
 			if !index.Complete || !strings.Contains(text, "state=started [REDACTED]") || strings.Contains(text, "secret-fixture-value") {
