@@ -136,7 +136,7 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	require := !login && !(provider == Claude && cfg.ClaudeOAuthToken != "")
 	if provider == Antigravity && !login {
 		if err := installAntigravitySecret(durable, cfg.Credential); err != nil {
-			return projectedRuntime{}, "", err
+			return projectedRuntime{}, "", classified(provider, "auth-source", LaunchFailed, credentialMessage(err, "Antigravity secret could not be installed"))
 		}
 	}
 	// Codex device login deletes auth.json before acquiring a new credential.
