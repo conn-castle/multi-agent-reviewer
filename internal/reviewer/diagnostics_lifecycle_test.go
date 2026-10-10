@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -386,5 +387,263 @@ func TestDiagnosticRotationPreservesRecordAndPEMState(t *testing.T) {
 				t.Fatalf("split credential record leaked or lost: %+v %q", index, text)
 			}
 		})
+	}
+}
+
+func requireDiagnosticGaps(t *testing.T, index EvidenceIndex, reasons ...string) {
+	t.Helper()
+	var got []string
+	for _, gap := range index.Gaps {
+		got = append(got, gap.Reason)
+	}
+	if !reflect.DeepEqual(got, reasons) {
+		t.Fatalf("gap order: got %q want %q", got, reasons)
+	}
+	if index.Complete != (len(reasons) == 0) {
+		t.Fatalf("completeness: %+v", index)
+	}
+}
+
+func TestDiagnosticSourceLimit(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	var paths []string
+	for i := 0; i < 33; i++ {
+		name := fmt.Sprintf("capture-%02d", i)
+		if err := os.WriteFile(filepath.Join(root, name), []byte(fmt.Sprintf("source body %02d\n", i)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, name)
+	}
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence.FollowOptionalFiles(root, paths)()
+	if err := sequence.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	index, text := diagnosticText(t, dir)
+	// Source admission stops at the first source past the cap, recording one gap.
+	requireDiagnosticGaps(t, index, "native diagnostic source limit exceeded")
+	for i := 0; i < 33; i++ {
+		want := 1
+		if i == 32 {
+			want = 0
+		}
+		if got := strings.Count(text, fmt.Sprintf("source body %02d\n", i)); got != want {
+			t.Fatalf("source %d copied %d times, want %d", i, got, want)
+		}
+	}
+}
+
+func TestDiagnosticInvalidDeclarationsPreserveSiblings(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "valid"), []byte("valid sibling\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	sequence.FollowOptionalFiles(root, []string{filepath.Join(root, "valid"), "../valid", "child/../valid", "valid"})()
+	if err := sequence.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	index, text := diagnosticText(t, dir)
+	requireDiagnosticGaps(t, index,
+		"native diagnostic source declaration is invalid",
+		"native diagnostic source declaration is invalid",
+		"native diagnostic source declaration is invalid")
+	if text != "valid sibling\n" {
+		t.Fatalf("invalid declarations copied or valid sibling lost: %q", text)
+	}
+}
+
+func TestDiagnosticCumulativeDirectoryEntryLimit(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	write := func(name string, body []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"first", "second"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Non-matching entries still count toward the shared limit: 200 here.
+	for j := 0; j < 199; j++ {
+		write(fmt.Sprintf("first/unmatched-%03d", j), nil)
+	}
+	write("first/native.log", []byte("first listing body\n"))
+	// Every entry matches, so whatever the read order, matching names are
+	// listed before the limit trips; none of them may be admitted.
+	for j := 0; j < 100; j++ {
+		write(fmt.Sprintf("second/native.log.%03d", j), []byte(fmt.Sprintf("second listing body %03d\n", j)))
+	}
+	pattern := regexp.MustCompile(`^native\.log`)
+	sources := []DiagnosticSource{
+		{Root: root, Path: "first", Stream: "diagnostic-1", Pattern: pattern, Optional: true},
+		{Root: root, Path: "second", Stream: "diagnostic-2", Pattern: pattern, Optional: true},
+	}
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: sources, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+	result.Zero()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, text := diagnosticText(t, dir)
+	requireDiagnosticGaps(t, index, "native diagnostic cumulative directory entry limit exceeded")
+	if text != "first listing body\n" {
+		t.Fatalf("over-limit listing admitted or first listing lost: %q", text)
+	}
+}
+
+func TestDiagnosticInvalidRotationNamesRejectListing(t *testing.T) {
+	for _, suffix := range []string{".x", ".0"} {
+		t.Run(suffix, func(t *testing.T) {
+			root, dir := t.TempDir(), t.TempDir()
+			for _, name := range []string{"native.log", "native.log.1", "native.log" + suffix} {
+				if err := os.WriteFile(filepath.Join(root, name), []byte(name+" body\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			source := DiagnosticSource{Root: root, Path: ".", Stream: "diagnostic", Pattern: regexp.MustCompile(`^(?P<source>native\.log)(?:\..+)?$`), Optional: true}
+			result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+			result.Zero()
+			if err != nil {
+				t.Fatal(err)
+			}
+			index, text := diagnosticText(t, dir)
+			requireDiagnosticGaps(t, index, "native diagnostic rotation segment naming is invalid")
+			if text != "" {
+				t.Fatalf("invalid listing copied: %q", text)
+			}
+		})
+	}
+}
+
+func TestDiagnosticDrainIdentityFailure(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	path := filepath.Join(root, "capture")
+	if err := os.WriteFile(path, []byte("admitted body\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	stop := sequence.FollowOptionalFiles(root, []string{"capture"})
+	defer stop()
+	if err := os.Link(path, path+".alias"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("admitted body\nwithheld append\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	if err := sequence.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	index, text := diagnosticText(t, dir)
+	requireDiagnosticGaps(t, index, "native diagnostic file is not a private regular file", "native diagnostic file identity or read failed")
+	if text != "admitted body\n" {
+		t.Fatalf("unsafe append copied or admitted body lost: %q", text)
+	}
+}
+
+func TestDiagnosticNeverSeenMissingDirectory(t *testing.T) {
+	for _, optional := range []bool{true, false} {
+		t.Run(fmt.Sprintf("optional=%t", optional), func(t *testing.T) {
+			root, dir := t.TempDir(), t.TempDir()
+			if optional {
+				sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+				sequence.FollowOptionalFiles(root, []string{"never-seen/capture"})()
+				if err := sequence.Finish(nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{{Root: root, Path: "never-seen/capture", Stream: "diagnostic-1"}}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+				result.Zero()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			index, text := diagnosticText(t, dir)
+			if optional {
+				requireDiagnosticGaps(t, index)
+			} else {
+				requireDiagnosticGaps(t, index, "native diagnostic source was not emitted")
+			}
+			if text != "" {
+				t.Fatalf("missing source copied: %q", text)
+			}
+		})
+	}
+}
+
+func TestDiagnosticDisabledScopeStillDrains(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	logs := filepath.Join(root, "logs")
+	if err := os.Mkdir(logs, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logs, "capture"), []byte("before disable\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}}).NewProcessSequence(context.Background())
+	stop := sequence.FollowOptionalFiles(root, []string{"logs/capture"})
+	defer stop()
+	if err := os.Rename(logs, logs+".old"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(logs+".old", "capture"), os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.WriteString("after disable\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	stop()
+	if err := sequence.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	index, text := diagnosticText(t, dir)
+	requireDiagnosticGaps(t, index, "native diagnostic directory disappeared")
+	if text != "before disable\nafter disable\n" {
+		t.Fatalf("disabled scope did not drain: %q", text)
+	}
+}
+
+func TestDiagnosticAdmissionLimitStopsRemainingItems(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	for i := 0; i < 33; i++ {
+		name := fmt.Sprintf("capture-%02d", i)
+		if err := os.WriteFile(filepath.Join(root, name), []byte(fmt.Sprintf("ordered body %02d\n", i)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "private")
+	if err := os.WriteFile(outside, []byte("later hardlink body\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, filepath.Join(root, "capture-z")); err != nil {
+		t.Fatal(err)
+	}
+	source := DiagnosticSource{Root: root, Path: ".", Stream: "diagnostic", Pattern: regexp.MustCompile(`^capture-`), Optional: true}
+	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{Path: "/bin/true", DiagnosticSources: []DiagnosticSource{source}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "native"}})
+	result.Zero()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, text := diagnosticText(t, dir)
+	requireDiagnosticGaps(t, index, "native diagnostic rotating identity limit exceeded")
+	for i := 0; i < 33; i++ {
+		want := 1
+		if i == 32 {
+			want = 0
+		}
+		if got := strings.Count(text, fmt.Sprintf("ordered body %02d\n", i)); got != want {
+			t.Fatalf("ordered item %d copied %d times, want %d", i, got, want)
+		}
+	}
+	if strings.Contains(text, "later hardlink body") {
+		t.Fatal("later hardlink admitted")
 	}
 }

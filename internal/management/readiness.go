@@ -43,8 +43,8 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		index int
 		view  connectionView
 	}
-	results := make(chan result, len(connectionProviders))
-	for i, provider := range connectionProviders {
+	results := make(chan result, len(reviewsettings.Providers))
+	for i, provider := range reviewsettings.Providers {
 		go func(i int, provider string) {
 			v := connectionView{Provider: provider, Name: providerNames[provider], State: "Connection unavailable"}
 			if c := h.Connections.forProvider(provider); c != nil {
@@ -63,8 +63,8 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		}(i, provider)
 	}
 	p.Ready = true
-	p.Providers = make([]connectionView, len(connectionProviders))
-	for range connectionProviders {
+	p.Providers = make([]connectionView, len(reviewsettings.Providers))
+	for range reviewsettings.Providers {
 		r := <-results
 		p.Providers[r.index] = r.view
 	}

@@ -20,14 +20,6 @@ import (
 
 const maxManifestBytes = 1 << 20
 
-var canonicalProviders = map[string]struct{}{
-	reviewer.Codex:       {},
-	reviewer.Claude:      {},
-	reviewer.Antigravity: {},
-	reviewer.Grok:        {},
-	reviewer.Muse:        {},
-}
-
 var classifications = map[string]struct{}{
 	string(reviewer.Success):                {},
 	string(reviewer.InvalidRequest):         {},
@@ -143,7 +135,7 @@ func validateProviderAttempt(m ProviderAttempt) error {
 	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.ProviderAttemptID) {
 		return fmt.Errorf("provider attempt identity is invalid")
 	}
-	if !validProvider(m.Provider) {
+	if !reviewsettings.Known(m.Provider) {
 		return fmt.Errorf("provider is invalid")
 	}
 	if !m.UnverifiedInput() && (m.Input.RunManifestPath != "run-manifest.json" ||
@@ -204,28 +196,33 @@ func ProviderLaunchAttempt(value, provider, attemptID string) (int, error) {
 	return n, nil
 }
 
-type launchEvidenceDocument struct {
-	SchemaVersion          string              `json:"schema_version"`
-	RecordedAt             string              `json:"recorded_at"`
-	RunID                  string              `json:"run_id"`
-	Provider               string              `json:"provider"`
-	ProviderAttemptID      string              `json:"provider_attempt_id"`
-	LaunchAttempt          int                 `json:"launch_attempt"`
-	ExecutionARN           string              `json:"execution_arn"`
-	Error                  string              `json:"error"`
-	OriginalRequestID      string              `json:"original_request_id"`
-	ExpectedCluster        string              `json:"expected_cluster"`
-	ExpectedTaskDefinition string              `json:"expected_task_definition"`
-	ExpectedExecutionRole  string              `json:"expected_execution_role"`
-	ExpectedImage          string              `json:"expected_image"`
-	Task                   *launchTaskDocument `json:"task"`
-	Failures               []launchFailure     `json:"failures"`
-	ECRProbe               launchECRProbe      `json:"ecr_probe"`
-	Retryable              bool                `json:"retryable"`
-	RetryReason            string              `json:"retry_reason"`
+// ProviderLaunchEvidence is the provider-launch-evidence.v1 document that
+// launch reconciliation writes for a provider task that failed before starting.
+// Exactly one of Task or Failures is present; the v1 schema requires the other
+// key to be absent, not null, so both keep omitempty.
+type ProviderLaunchEvidence struct {
+	SchemaVersion          string                  `json:"schema_version"`
+	RecordedAt             string                  `json:"recorded_at"`
+	RunID                  string                  `json:"run_id"`
+	Provider               string                  `json:"provider"`
+	ProviderAttemptID      string                  `json:"provider_attempt_id"`
+	LaunchAttempt          int                     `json:"launch_attempt"`
+	ExecutionARN           string                  `json:"execution_arn"`
+	Error                  string                  `json:"error"`
+	OriginalRequestID      string                  `json:"original_request_id"`
+	ExpectedCluster        string                  `json:"expected_cluster"`
+	ExpectedTaskDefinition string                  `json:"expected_task_definition"`
+	ExpectedExecutionRole  string                  `json:"expected_execution_role"`
+	ExpectedImage          string                  `json:"expected_image"`
+	Task                   *ProviderLaunchTask     `json:"task,omitempty"`
+	ECRProbe               ProviderLaunchECRProbe  `json:"ecr_probe"`
+	Failures               []ProviderLaunchFailure `json:"failures,omitempty"`
+	Retryable              bool                    `json:"retryable"`
+	RetryReason            string                  `json:"retry_reason"`
 }
 
-type launchTaskDocument struct {
+// ProviderLaunchTask is the retained terminal ECS task of a pre-start failure.
+type ProviderLaunchTask struct {
 	TaskARN              string `json:"task_arn"`
 	TaskDefinitionARN    string `json:"task_definition_arn"`
 	ClusterARN           string `json:"cluster_arn"`
@@ -250,13 +247,15 @@ type launchTaskDocument struct {
 	ContainerReason      string `json:"container_reason"`
 }
 
-type launchFailure struct {
+// ProviderLaunchFailure is one ECS failure reported instead of a task.
+type ProviderLaunchFailure struct {
 	ARN    string `json:"arn,omitempty"`
 	Reason string `json:"reason"`
 	Detail string `json:"detail,omitempty"`
 }
 
-type launchECRProbe struct {
+// ProviderLaunchECRProbe records the image lookup made when evidence was written.
+type ProviderLaunchECRProbe struct {
 	At         string `json:"at"`
 	Identity   string `json:"identity"`
 	LatencyMS  int64  `json:"latency_ms"`
@@ -279,7 +278,7 @@ func VerifyProviderLaunchEvidence(raw []byte, manifest ProviderAttempt) error {
 	if err != nil {
 		return err
 	}
-	var evidence launchEvidenceDocument
+	var evidence ProviderLaunchEvidence
 	if err := DecodeJSON(raw, &evidence); err != nil {
 		return fmt.Errorf("provider launch evidence is invalid")
 	}
@@ -292,7 +291,7 @@ func VerifyProviderLaunchEvidence(raw []byte, manifest ProviderAttempt) error {
 	return nil
 }
 
-func validateLaunchEvidence(e launchEvidenceDocument) error {
+func validateLaunchEvidence(e ProviderLaunchEvidence) error {
 	if e.SchemaVersion != LaunchEvidenceSchema || e.RecordedAt == "" || e.ExecutionARN == "" || e.OriginalRequestID == "" || e.ExpectedCluster == "" || e.ExpectedTaskDefinition == "" || e.ExpectedExecutionRole == "" || e.ExpectedImage == "" || e.RetryReason == "" {
 		return fmt.Errorf("provider launch evidence is invalid")
 	}
@@ -474,7 +473,7 @@ func validateNormalizationInput(m NormalizationAttempt, input NormalizationInput
 	}
 	seen := map[string]struct{}{}
 	for _, item := range input.Providers {
-		if !validProvider(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) || (current && !ValidReviewerKey(item.Provider, item.ReviewerID)) {
+		if !reviewsettings.Known(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) || (current && !ValidReviewerKey(item.Provider, item.ReviewerID)) {
 			return fmt.Errorf("normalization provider identity is invalid")
 		}
 		if _, dup := seen[item.ReviewerKey()]; dup {
@@ -563,11 +562,6 @@ func validateTimes(started, completed string, elapsed int64) error {
 		return fmt.Errorf("attempt timestamps are invalid")
 	}
 	return nil
-}
-
-func validProvider(provider string) bool {
-	_, ok := canonicalProviders[provider]
-	return ok
 }
 
 // ProviderAttemptPath is the run-relative path for a provider attempt manifest.

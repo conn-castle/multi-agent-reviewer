@@ -900,3 +900,425 @@ func TestRecoveryStaysOnOriginalWorkflow(t *testing.T) {
 		})
 	}
 }
+
+// These wrappers inject failures at public service boundaries.
+type claimScript struct {
+	*progress
+	claim func(context.Context, reviewprogress.Recovery, string) (bool, error)
+}
+
+func (p *claimScript) ClaimRecovery(ctx context.Context, r reviewprogress.Recovery, d string) (bool, error) {
+	return p.claim(ctx, r, d)
+}
+
+type executionScript struct {
+	Executions
+	describe func(context.Context, *sfn.DescribeExecutionInput) (*sfn.DescribeExecutionOutput, error)
+	history  func(context.Context, *sfn.GetExecutionHistoryInput) (*sfn.GetExecutionHistoryOutput, error)
+}
+
+func (s executionScript) DescribeExecution(ctx context.Context, in *sfn.DescribeExecutionInput, _ ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+	if s.describe != nil {
+		return s.describe(ctx, in)
+	}
+	return s.Executions.DescribeExecution(ctx, in)
+}
+func (s executionScript) GetExecutionHistory(ctx context.Context, in *sfn.GetExecutionHistoryInput, _ ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
+	if s.history != nil {
+		return s.history(ctx, in)
+	}
+	return s.Executions.GetExecutionHistory(ctx, in)
+}
+
+type storeScript struct {
+	artifacts.Store
+	put func(context.Context, string, string, io.Reader, int64, string, string) error
+	get func(context.Context, string, string, io.Writer, int64) (int64, string, error)
+}
+
+func (s storeScript) PutImmutable(ctx context.Context, b, k string, body io.Reader, n int64, h, content string) error {
+	if s.put != nil {
+		return s.put(ctx, b, k, body, n, h, content)
+	}
+	return s.Store.PutImmutable(ctx, b, k, body, n, h, content)
+}
+func (s storeScript) GetExact(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+	if s.get != nil {
+		return s.get(ctx, b, k, w, max)
+	}
+	return s.Store.GetExact(ctx, b, k, w, max)
+}
+
+type tasksScript struct {
+	Tasks
+	list func(context.Context, *ecs.ListTasksInput) (*ecs.ListTasksOutput, error)
+}
+
+func (s tasksScript) ListTasks(ctx context.Context, in *ecs.ListTasksInput, _ ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	return s.list(ctx, in)
+}
+
+var identityMutations = []struct {
+	name   string
+	change func(*reviewstatus.CheckActionRequest)
+}{
+	{"installation", func(a *reviewstatus.CheckActionRequest) { a.InstallationID++ }},
+	{"app", func(a *reviewstatus.CheckActionRequest) { a.AppID++ }},
+	{"sender", func(a *reviewstatus.CheckActionRequest) { a.SenderID = 0 }},
+	{"check", func(a *reviewstatus.CheckActionRequest) { a.CheckID = 0 }},
+	{"generation", func(a *reviewstatus.CheckActionRequest) { a.Generation = -1 }},
+	{"run", func(a *reviewstatus.CheckActionRequest) { a.RunID = "!" }},
+	{"delivery", func(a *reviewstatus.CheckActionRequest) { a.Delivery = "!" }},
+	{"action", func(a *reviewstatus.CheckActionRequest) { a.Action = "unknown" }},
+	{"identifier", func(a *reviewstatus.CheckActionRequest) { a.Identifier = "wrong" }},
+}
+
+func TestHandleRejectsInvalidActionIdentity(t *testing.T) {
+	for _, tc := range identityMutations {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			calls := 0
+			f.controller.Authorize = func(context.Context, int64) (bool, error) { calls++; return true, nil }
+			a := f.action
+			tc.change(&a)
+			arn, err := f.controller.Handle(context.Background(), a)
+			if arn != "" || err == nil || !strings.Contains(err.Error(), "invalid resume action identity") || calls != 0 || f.ex.starts != 0 || len(f.pr.receipts) != 0 {
+				t.Fatalf("arn=%q err=%v auth=%d starts=%d receipts=%v", arn, err, calls, f.ex.starts, f.pr.receipts)
+			}
+		})
+	}
+	t.Run("rerequested without identifier", func(t *testing.T) {
+		f := newFixture(t)
+		a := f.action
+		a.Action, a.Identifier = "rerequested", ""
+		arn, err := f.controller.Handle(context.Background(), a)
+		if err != nil || arn == "" || f.ex.starts != 1 {
+			t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+		}
+	})
+}
+
+func TestHandleAuthorizationErrorStartsNothing(t *testing.T) {
+	f := newFixture(t)
+	injected := errors.New("authorization unavailable")
+	f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, injected }
+	arn, err := f.controller.Handle(context.Background(), f.action)
+	if arn != "" || !errors.Is(err, injected) || f.ex.starts != 0 || len(f.pr.receipts) != 0 {
+		t.Fatalf("arn=%q err=%v starts=%d receipts=%v", arn, err, f.ex.starts, f.pr.receipts)
+	}
+}
+
+func stealClaim(f *fixture) {
+	f.controller.Progress = &claimScript{progress: f.pr, claim: func(ctx context.Context, r reviewprogress.Recovery, _ string) (bool, error) {
+		ok, err := f.pr.ClaimRecovery(ctx, r, strings.Repeat("e", 64))
+		if !ok || err != nil {
+			return false, fmt.Errorf("stealing claim: %v", err)
+		}
+		f.ex.input[r.Execution], f.ex.status[r.Execution] = "winner input", st.ExecutionStatusRunning
+		return false, nil
+	}}
+}
+func TestHandleLostClaimReentersAsWinner(t *testing.T) {
+	for _, mode := range []string{"allowed", "denied", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			stealClaim(f)
+			calls := 0
+			injected := errors.New("reentry authorization unavailable")
+			f.controller.Authorize = func(context.Context, int64) (bool, error) {
+				calls++
+				if calls == 2 && mode == "denied" {
+					return false, nil
+				}
+				if calls == 2 && mode == "error" {
+					return false, injected
+				}
+				return true, nil
+			}
+			arn, err := f.controller.Handle(context.Background(), f.action)
+			want := f.pr.r.Execution
+			if mode != "allowed" {
+				want = ""
+			}
+			if arn != want || (mode == "error" && !errors.Is(err, injected)) || (mode != "error" && err != nil) || calls != 2 || f.ex.starts != 0 || !f.pr.receipts[f.action.Delivery] || f.pr.r.Generation != 1 {
+				t.Fatalf("arn=%q err=%v auth=%d starts=%d root=%+v receipts=%v", arn, err, calls, f.ex.starts, f.pr.r, f.pr.receipts)
+			}
+		})
+	}
+}
+func TestHandleClaimConflictWithoutWinnerFails(t *testing.T) {
+	f := newFixture(t)
+	f.controller.Progress = &claimScript{progress: f.pr, claim: func(context.Context, reviewprogress.Recovery, string) (bool, error) { return false, nil }}
+	arn, err := f.controller.Handle(context.Background(), f.action)
+	if arn != "" || err == nil || !strings.Contains(err.Error(), "recovery claim conflict has no winning generation") || f.ex.starts != 0 {
+		t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+	}
+}
+
+func interruptedInput(t *testing.T, f *fixture) string {
+	t.Helper()
+	injected := errors.New("claim interrupted")
+	calls := 0
+	f.controller.Progress = &claimScript{progress: f.pr, claim: func(ctx context.Context, r reviewprogress.Recovery, d string) (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, injected
+		}
+		return f.pr.ClaimRecovery(ctx, r, d)
+	}}
+	arn, err := f.controller.Handle(context.Background(), f.action)
+	if arn != "" || !errors.Is(err, injected) || f.pr.r.Generation != 0 || f.ex.starts != 0 {
+		t.Fatalf("interruption: arn=%q err=%v root=%+v starts=%d", arn, err, f.pr.r, f.ex.starts)
+	}
+	key := "runs/" + runID + "/" + cloudstage.RecoveryInputPath(1)
+	if _, ok := f.s.objects[key]; !ok {
+		t.Fatal("interrupted write absent")
+	}
+	return key
+}
+func changeDeployment(f *fixture) {
+	prior := f.controller.Deployment
+	f.controller.Deployment = func(ctx context.Context) (deployment.Snapshot, error) {
+		s, err := prior(ctx)
+		s.Images["trusted"] = "sha256:" + strings.Repeat("b", 64)
+		return s, err
+	}
+}
+func TestHandleReusesInterruptedRecoveryInput(t *testing.T) {
+	for _, mode := range []string{"existing", "wrapped conditional conflict", "release changed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			key := interruptedInput(t, f)
+			var previous cloudstage.PrepareRequest
+			if err := json.Unmarshal(f.s.objects[key], &previous); err != nil {
+				t.Fatal(err)
+			}
+			// An insignificant formatting change must affect the claimed identity.
+			body, err := json.MarshalIndent(previous, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, oldHash := artifacts.HashBytes(f.s.objects[key])
+			f.s.objects[key] = body
+			size, sum := artifacts.HashBytes(body)
+			if sum == oldHash {
+				t.Fatal("input bytes unchanged")
+			}
+			if mode == "release changed" {
+				changeDeployment(f)
+			}
+			if mode == "wrapped conditional conflict" {
+				f.controller.Store = storeScript{Store: f.s, put: func(ctx context.Context, b, k string, r io.Reader, n int64, h, content string) error {
+					if _, ok := f.s.objects[k]; ok {
+						return fmt.Errorf("%w: %w", artifacts.ErrConditionalConflict, errors.New("409"))
+					}
+					return f.s.PutImmutable(ctx, b, k, r, n, h, content)
+				}}
+			}
+			arn, err := f.controller.Handle(context.Background(), f.action)
+			if arn != executionARN(f.controller.Machine, "resume-"+runID+"-1") || f.pr.r.Input != (manifests.ObjectIdentity{Path: previous.StoredInputPath, SizeBytes: size, SHA256: sum}) {
+				t.Fatalf("arn=%q err=%v root=%+v", arn, err, f.pr.r)
+			}
+			if mode == "release changed" {
+				if err == nil || !strings.Contains(err.Error(), "release changed") || f.ex.starts != 0 {
+					t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+				}
+				return
+			}
+			if err != nil || f.ex.starts != 1 {
+				t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+			}
+			started, err := cloudstage.DecodeExecutionInput([]byte(f.ex.input[arn]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if started.StoredInput == nil || started.StoredInput.SizeBytes != size || started.StoredInput.SHA256 != sum || started.Recovery == nil || *started.Recovery != *previous.Recovery {
+				t.Fatalf("started=%+v previous=%+v", started, previous)
+			}
+		})
+	}
+}
+func TestHandleRejectsConflictingRecoveryInput(t *testing.T) {
+	for _, mode := range []string{"generation", "run", "read error", "undecodable"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			key := interruptedInput(t, f)
+			injected := errors.New("reuse unavailable")
+			switch mode {
+			case "generation", "run":
+				var req cloudstage.PrepareRequest
+				if err := json.Unmarshal(f.s.objects[key], &req); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "generation" {
+					req.Recovery.Generation++
+				} else {
+					req.RunID = "anotherrun000001"
+				}
+				f.s.objects[key] = encoded(req)
+			case "undecodable":
+				f.s.objects[key] = []byte("{")
+			case "read error":
+				f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+					if k == key {
+						return 0, "", injected
+					}
+					return f.s.GetExact(ctx, b, k, w, max)
+				}}
+			}
+			arn, err := f.controller.Handle(context.Background(), f.action)
+			if arn != "" || err == nil || f.pr.r.Generation != 0 || f.ex.starts != 0 || len(f.pr.receipts) != 0 {
+				t.Fatalf("arn=%q err=%v root=%+v starts=%d receipts=%v", arn, err, f.pr.r, f.ex.starts, f.pr.receipts)
+			}
+			if (mode == "generation" || mode == "run") && !strings.Contains(err.Error(), "recovery generation input conflicts") {
+				t.Fatal(err)
+			}
+			if mode == "read error" && !errors.Is(err, injected) {
+				t.Fatal(err)
+			}
+			if mode == "undecodable" && err.Error() != manifests.DecodeJSON([]byte("{"), &cloudstage.PrepareRequest{}).Error() {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+func lostLaunch(t *testing.T, f *fixture) {
+	t.Helper()
+	f.ex.lost = true
+	arn, err := f.controller.Handle(context.Background(), f.action)
+	if err == nil || arn == "" || f.pr.r.Generation != 1 {
+		t.Fatalf("lost launch: arn=%q err=%v root=%+v", arn, err, f.pr.r)
+	}
+	delete(f.ex.input, arn)
+	delete(f.ex.status, arn)
+	f.ex.starts = 0
+	f.ex.lost = false
+}
+func TestHandleLostLaunchRelaunchGuards(t *testing.T) {
+	for _, mode := range []string{"active", "denied", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			lostLaunch(t, f)
+			a := f.action
+			a.Delivery = strings.Repeat("c", 64)
+			calls, observed := 0, false
+			injected := errors.New("relaunch authorization unavailable")
+			f.controller.Authorize = func(context.Context, int64) (bool, error) {
+				calls++
+				if calls == 2 {
+					observed = f.pr.receipts[a.Delivery]
+					if mode == "denied" {
+						return false, nil
+					}
+					if mode == "error" {
+						return false, injected
+					}
+				}
+				return true, nil
+			}
+			if mode == "active" {
+				f.tasks.active = true
+				f.controller.Tasks = tasksScript{Tasks: f.tasks, list: func(ctx context.Context, in *ecs.ListTasksInput) (*ecs.ListTasksOutput, error) {
+					observed = f.pr.receipts[a.Delivery]
+					return f.tasks.ListTasks(ctx, in)
+				}}
+			}
+			arn, err := f.controller.Handle(context.Background(), a)
+			if arn != "" || f.ex.starts != 0 || !observed || !f.pr.receipts[a.Delivery] || (mode == "active" && (err == nil || !strings.Contains(err.Error(), "still active"))) || (mode == "denied" && err != nil) || (mode == "error" && !errors.Is(err, injected)) {
+				t.Fatalf("arn=%q err=%v auth=%d starts=%d receiptObserved=%v", arn, err, calls, f.ex.starts, observed)
+			}
+			wantCalls := 2
+			if mode == "active" {
+				wantCalls = 1
+			}
+			if calls != wantCalls {
+				t.Fatalf("auth=%d want=%d", calls, wantCalls)
+			}
+		})
+	}
+}
+func TestHandleDescribeExecutionFailure(t *testing.T) {
+	f := newFixture(t)
+	injected := errors.New("describe unavailable")
+	f.controller.SFN = executionScript{Executions: f.ex, describe: func(context.Context, *sfn.DescribeExecutionInput) (*sfn.DescribeExecutionOutput, error) {
+		return nil, injected
+	}}
+	arn, err := f.controller.Handle(context.Background(), f.action)
+	if arn != "" || !errors.Is(err, injected) || f.ex.starts != 0 || len(f.pr.receipts) != 0 {
+		t.Fatalf("arn=%q err=%v starts=%d receipts=%v", arn, err, f.ex.starts, f.pr.receipts)
+	}
+}
+func TestHandleAbsentExecutionRequiresLostLaunchGuards(t *testing.T) {
+	for _, mode := range []string{"original", "recorded successor"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			a := f.action
+			if mode == "recorded successor" {
+				lostLaunch(t, f)
+				f.pr.r.LatestCheckID = 8
+				a.Generation, a.CheckID = 1, 8
+				a.Delivery = strings.Repeat("c", 64)
+			} else {
+				delete(f.ex.input, originalARN)
+				delete(f.ex.status, originalARN)
+			}
+			injected := &st.ExecutionDoesNotExist{}
+			f.controller.SFN = executionScript{Executions: f.ex, describe: func(context.Context, *sfn.DescribeExecutionInput) (*sfn.DescribeExecutionOutput, error) {
+				return nil, injected
+			}}
+			arn, err := f.controller.Handle(context.Background(), a)
+			if arn != "" || !errors.Is(err, injected) || f.ex.starts != 0 || f.pr.receipts[a.Delivery] {
+				t.Fatalf("arn=%q err=%v starts=%d receipts=%v", arn, err, f.ex.starts, f.pr.receipts)
+			}
+		})
+	}
+}
+func generationTwoLostLaunch(t *testing.T, f *fixture) reviewstatus.CheckActionRequest {
+	t.Helper()
+	ctx := context.Background()
+	arn, err := f.controller.Handle(ctx, f.action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := f.controller.input(ctx, f.pr.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range req.Providers {
+		if !p.ReuseNative {
+			f.nativeReview(t, p, "success")
+		}
+		f.extract(t, p, req.NormalizationAttemptID, true)
+	}
+	f.group(t, req.Providers, req.NormalizationAttemptID)
+	f.ex.status[arn] = st.ExecutionStatusSucceeded
+	f.pr.r.LatestCheckID = 8
+	a := f.action
+	a.Generation, a.CheckID, a.Delivery = 1, 8, strings.Repeat("e", 64)
+	f.ex.lost = true
+	arn, err = f.controller.Handle(ctx, a)
+	if err == nil || arn == "" || f.pr.r.Generation != 2 {
+		t.Fatalf("second claim: arn=%q err=%v root=%+v", arn, err, f.pr.r)
+	}
+	delete(f.ex.input, arn)
+	delete(f.ex.status, arn)
+	f.ex.starts = 0
+	f.ex.lost = false
+	a.Delivery = strings.Repeat("c", 64)
+	return a
+}
+func TestHandleGenerationTwoRelaunchChecksPredecessor(t *testing.T) {
+	f := newFixture(t)
+	a := generationTwoLostLaunch(t, f)
+	var histories []string
+	f.controller.SFN = executionScript{Executions: f.ex, history: func(ctx context.Context, in *sfn.GetExecutionHistoryInput) (*sfn.GetExecutionHistoryOutput, error) {
+		histories = append(histories, aws.ToString(in.ExecutionArn))
+		return f.ex.GetExecutionHistory(ctx, in)
+	}}
+	arn, err := f.controller.Handle(context.Background(), a)
+	wantPrevious := executionARN(f.controller.Machine, "resume-"+runID+"-1")
+	wantNext := executionARN(f.controller.Machine, "resume-"+runID+"-2")
+	if err != nil || arn != wantNext || f.ex.starts != 1 || len(histories) != 1 || histories[0] != wantPrevious {
+		t.Fatalf("arn=%q err=%v starts=%d histories=%v", arn, err, f.ex.starts, histories)
+	}
+}

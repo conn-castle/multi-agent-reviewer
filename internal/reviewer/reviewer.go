@@ -7,6 +7,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // Canonical provider identifiers used in manifests, paths, and the adapter map.
@@ -20,9 +22,6 @@ const (
 
 // DefaultTimeout is the product hard limit for one native review.
 const DefaultTimeout = 30 * time.Minute
-
-// IDs lists the canonical provider identifiers.
-var IDs = []string{Codex, Claude, Antigravity, Grok, Muse}
 
 // Reviewer is the common native review boundary for all providers.
 // Review validates ReviewRequest before launching a native process. Success
@@ -117,7 +116,7 @@ func Lookup(provider string, cfg Config) (Reviewer, error) {
 			Classification: InvalidRequest,
 			Phase:          "select",
 			Reason:         "provider_unknown",
-			Message:        "unknown provider; use " + strings.Join(IDs, ", "),
+			Message:        "unknown provider; use " + strings.Join(reviewsettings.Providers, ", "),
 		}
 	}
 	return reviewer, nil

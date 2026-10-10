@@ -133,6 +133,12 @@ without that variable it is recorded as an explicit optional skip.
 The PR and release workflows build the Codex image and set the variable, making
 this check required in their existing qualification jobs before release pushes.
 
+The platform bundle is authenticated and separately distributed. An existing
+configured session can sync it through the supported CLI path. Qualification
+provenance is the captured helper file plus its matching bundle manifest checksum,
+as recorded in the fixture README. The test mounts the helper; it does not prove
+that the native CLI loads or invokes the fixture.
+
 For the Grok native review helper prerequisite:
 
 ```bash

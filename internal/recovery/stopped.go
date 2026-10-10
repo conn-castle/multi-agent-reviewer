@@ -31,32 +31,45 @@ func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, clus
 	if ex.Status != st.ExecutionStatusSucceeded {
 		return failure.New("previous workflow is not confirmed successfully stopped; operator investigation required")
 	}
+	arns, stopped, err := retainedTasks(ctx, api, arn)
+	if err != nil {
+		return err
+	}
+	if len(arns) == 0 {
+		return failure.New("previous workflow has no retained ECS task identities")
+	}
+	if err := confirmStopped(ctx, tasks, cluster, arns, stopped); err != nil {
+		return err
+	}
+	for _, desired := range []et.DesiredStatus{et.DesiredStatusRunning, et.DesiredStatusStopped} {
+		if err := noActiveTask(ctx, tasks, cluster, desired, run); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func retainedTasks(ctx context.Context, api reviewstatus.Executions, arn string) (map[string]bool, map[string]bool, error) {
 	arns := map[string]bool{}
 	stopped := map[string]bool{}
 	var next *string
 	for {
 		page, err := api.GetExecutionHistory(ctx, &sfn.GetExecutionHistoryInput{ExecutionArn: aws.String(arn), IncludeExecutionData: aws.Bool(true), MaxResults: 1000, NextToken: next})
 		if err != nil {
-			return artifacts.ServiceFailure(ctx, "StepFunctions", "GetExecutionHistory", arn, err)
+			return nil, nil, artifacts.ServiceFailure(ctx, "StepFunctions", "GetExecutionHistory", arn, err)
 		}
 		for _, e := range page.Events {
 			if d := e.TaskSucceededEventDetails; d != nil && strings.Contains(aws.ToString(d.ResourceType), "ecs") {
-				if d.OutputDetails != nil && d.OutputDetails.Truncated {
-					return failure.New("task completion history is truncated")
-				}
-				var obj any
-				if json.Unmarshal([]byte(aws.ToString(d.Output)), &obj) != nil {
-					return failure.New("task completion history is invalid")
+				obj, err := taskOutput(d.Output, d.OutputDetails, "task completion history is truncated", "task completion history is invalid")
+				if err != nil {
+					return nil, nil, err
 				}
 				collectStopped(obj, stopped)
 			}
 			if d := e.TaskSubmittedEventDetails; d != nil && strings.Contains(aws.ToString(d.ResourceType), "ecs") {
-				if d.OutputDetails != nil && d.OutputDetails.Truncated {
-					return failure.New("task history is truncated")
-				}
-				var obj any
-				if json.Unmarshal([]byte(aws.ToString(d.Output)), &obj) != nil {
-					return failure.New("task launch history is invalid")
+				obj, err := taskOutput(d.Output, d.OutputDetails, "task history is truncated", "task launch history is invalid")
+				if err != nil {
+					return nil, nil, err
 				}
 				collectTaskARNs(obj, arns)
 			}
@@ -66,9 +79,21 @@ func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, clus
 			break
 		}
 	}
-	if len(arns) == 0 {
-		return failure.New("previous workflow has no retained ECS task identities")
+	return arns, stopped, nil
+}
+
+func taskOutput(output *string, details *st.HistoryEventExecutionDataDetails, truncated, invalid string) (any, error) {
+	if details != nil && details.Truncated {
+		return nil, failure.New(truncated)
 	}
+	var obj any
+	if json.Unmarshal([]byte(aws.ToString(output)), &obj) != nil {
+		return nil, failure.New(invalid)
+	}
+	return obj, nil
+}
+
+func confirmStopped(ctx context.Context, tasks Tasks, cluster string, arns, stopped map[string]bool) error {
 	for arn := range arns {
 		if stopped[arn] {
 			continue
@@ -81,50 +106,57 @@ func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, clus
 			return failure.New("previous ECS task is not confirmed stopped")
 		}
 	}
-	for _, desired := range []et.DesiredStatus{et.DesiredStatusRunning, et.DesiredStatusStopped} {
-		next = nil
-		for {
-			out, err := tasks.ListTasks(ctx, &ecs.ListTasksInput{Cluster: aws.String(cluster), DesiredStatus: desired, NextToken: next})
+	return nil
+}
+
+func noActiveTask(ctx context.Context, tasks Tasks, cluster string, desired et.DesiredStatus, run string) error {
+	var next *string
+	for {
+		out, err := tasks.ListTasks(ctx, &ecs.ListTasksInput{Cluster: aws.String(cluster), DesiredStatus: desired, NextToken: next})
+		if err != nil {
+			return artifacts.ServiceFailure(ctx, "ECS", "ListTasks", cluster, err)
+		}
+		for start := 0; start < len(out.TaskArns); start += 100 {
+			batch := out.TaskArns[start:min(start+100, len(out.TaskArns))]
+			details, err := tasks.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: batch})
 			if err != nil {
-				return artifacts.ServiceFailure(ctx, "ECS", "ListTasks", cluster, err)
+				return artifacts.ServiceFailure(ctx, "ECS", "DescribeTasks", cluster, err)
 			}
-			for start := 0; start < len(out.TaskArns); start += 100 {
-				end := start + 100
-				if end > len(out.TaskArns) {
-					end = len(out.TaskArns)
-				}
-				details, err := tasks.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: out.TaskArns[start:end]})
-				if err != nil {
-					return artifacts.ServiceFailure(ctx, "ECS", "DescribeTasks", cluster, err)
-				}
-				if len(details.Failures) > 0 || len(details.Tasks) != end-start {
-					return failure.New("active task inventory is incomplete")
-				}
-				for _, t := range details.Tasks {
-					// DescribeTasks omits overrides when a task has none.
-					if t.Overrides == nil {
-						continue
-					}
-					for _, c := range t.Overrides.ContainerOverrides {
-						for _, v := range c.Environment {
-							if aws.ToString(v.Name) == "MAR_CLOUD_REQUEST" {
-								var req struct {
-									RunID string `json:"run_id"`
-								}
-								if json.Unmarshal([]byte(aws.ToString(v.Value)), &req) != nil {
-									return failure.New("active task request is invalid")
-								}
-								if req.RunID == run && aws.ToString(t.LastStatus) != "STOPPED" {
-									return failure.New("a previous task for this review is still active")
-								}
-							}
-						}
-					}
+			if len(details.Failures) > 0 || len(details.Tasks) != len(batch) {
+				return failure.New("active task inventory is incomplete")
+			}
+			for _, t := range details.Tasks {
+				if err := activeRequest(t, run); err != nil {
+					return err
 				}
 			}
-			next = out.NextToken
-			if next == nil || *next == "" {
-				break
+		}
+		next = out.NextToken
+		if next == nil || *next == "" {
+			break
+		}
+	}
+	return nil
+}
+
+func activeRequest(t et.Task, run string) error {
+	// DescribeTasks omits overrides when a task has none.
+	if t.Overrides == nil {
+		return nil
+	}
+	for _, container := range t.Overrides.ContainerOverrides {
+		for _, v := range container.Environment {
+			if aws.ToString(v.Name) != "MAR_CLOUD_REQUEST" {
+				continue
+			}
+			var req struct {
+				RunID string `json:"run_id"`
+			}
+			if json.Unmarshal([]byte(aws.ToString(v.Value)), &req) != nil {
+				return failure.New("active task request is invalid")
+			}
+			if req.RunID == run && aws.ToString(t.LastStatus) != "STOPPED" {
+				return failure.New("a previous task for this review is still active")
 			}
 		}
 	}

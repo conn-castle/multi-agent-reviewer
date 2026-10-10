@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -462,7 +461,7 @@ func runReview(args []string) int {
 func reviewFailed(statusPath, provider string, err error) int {
 	writeStatus(statusPath, "review", err)
 	attrs := failureAttrs(err)
-	if slices.Contains(reviewer.IDs, provider) {
+	if reviewsettings.Known(provider) {
 		attrs = append([]any{"provider", provider}, attrs...)
 	}
 	slog.Error("review_failed", attrs...)

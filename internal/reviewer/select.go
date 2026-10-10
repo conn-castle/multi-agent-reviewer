@@ -27,8 +27,8 @@ func SelectIDs(requested []string) ([]string, error) {
 		if provider == "" {
 			return nil, failure.New("provider selection contains an empty value")
 		}
-		if _, ok := Map(Config{})[provider]; !ok {
-			return nil, failure.New("provider selection names an unknown provider; use " + strings.Join(IDs, ", "))
+		if !reviewsettings.Known(provider) {
+			return nil, failure.New("provider selection names an unknown provider; use " + strings.Join(reviewsettings.Providers, ", "))
 		}
 		if _, dup := seen[provider]; dup {
 			// provider is a known ID here, so naming it is safe.

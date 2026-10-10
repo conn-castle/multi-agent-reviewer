@@ -16,8 +16,21 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
+func TestProviderDisplayNamesMatchCanonicalProviders(t *testing.T) {
+	for _, provider := range reviewsettings.Providers {
+		if name, ok := providerNames[provider]; !ok || name == "" {
+			t.Errorf("missing display name for canonical provider %q", provider)
+		}
+	}
+	for provider := range providerNames {
+		if !reviewsettings.Known(provider) {
+			t.Errorf("display name exists for noncanonical provider %q", provider)
+		}
+	}
+}
+
 func TestProviderFailuresIdentifyTheAffectedProvider(t *testing.T) {
-	for _, provider := range connectionProviders {
+	for _, provider := range reviewsettings.Providers {
 		t.Run(provider, func(t *testing.T) {
 			f, cloud := connectionFixture(t)
 			c := f.h.Connections
@@ -48,14 +61,17 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 	doc.Defaults.Reviewers["muse"] = muse
 	f.h.Settings = &settingsMemory{doc: doc}
 	f.h.Connections.Machines = map[string]string{}
-	for _, p := range connectionProviders {
+	for _, p := range reviewsettings.Providers {
+		if providerNames[p] == "" {
+			t.Fatalf("missing display name for provider %s", p)
+		}
 		f.h.Connections.Machines[p] = "arn:aws:states:us-east-1:123456789012:stateMachine:" + p
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
 		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 1, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/1"}, nil
 	}
 	cookie := f.login(t)
-	for _, p := range connectionProviders {
+	for _, p := range reviewsettings.Providers {
 		path := "/connections/" + p
 		if w := f.request("GET", path, nil); w.Code != 401 {
 			t.Fatal("anonymous provider access")
@@ -367,7 +383,7 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 				f.h.Settings = nil
 			}
 			f.h.Connections.Machines = map[string]string{}
-			for _, provider := range connectionProviders {
+			for _, provider := range reviewsettings.Providers {
 				f.h.Connections.Machines[provider] = "arn:aws:states:us-east-1:123456789012:stateMachine:" + provider
 			}
 			for _, provider := range tc.connected {
