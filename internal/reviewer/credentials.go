@@ -1,7 +1,9 @@
 package reviewer
 
 import (
+	"bytes"
 	"regexp"
+	"strings"
 )
 
 // High-confidence credential forms. Matches are never included in errors or
@@ -32,6 +34,21 @@ var credentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?access[_-]?key\s*[=:]\s*\S+`),
 }
 
+// Prefix metadata is derived solely from the canonical regexes.
+var credentialPrefixes = func() [][]byte {
+	prefixes := make([][]byte, len(credentialPatterns))
+	for i, pattern := range credentialPatterns {
+		analysis := pattern
+		if expression := pattern.String(); strings.HasPrefix(expression, `\b`) {
+			// Removing only this leading zero-width assertion broadens matches.
+			analysis = regexp.MustCompile(strings.TrimPrefix(expression, `\b`))
+		}
+		prefix, _ := analysis.LiteralPrefix()
+		prefixes[i] = []byte(prefix)
+	}
+	return prefixes
+}()
+
 // ContainsCredential reports whether body matches a high-confidence credential
 // form. Matches are never included in errors or manifests.
 func ContainsCredential(body []byte) bool {
@@ -39,7 +56,10 @@ func ContainsCredential(body []byte) bool {
 }
 
 func containsCredential(body []byte) bool {
-	for _, pattern := range credentialPatterns {
+	for i, pattern := range credentialPatterns {
+		if len(credentialPrefixes[i]) > 0 && !bytes.Contains(body, credentialPrefixes[i]) {
+			continue
+		}
 		if pattern.Find(body) != nil {
 			return true
 		}

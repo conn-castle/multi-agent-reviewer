@@ -160,6 +160,51 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := NewCodex(cfg).Normalize(ctx, req); err != nil {
+		// TempDir cleanup removes this synthetic fixture's private dispatch
+		// records. Keep bounded failure diagnostics in the test log first.
+		indexRaw, readErr := readBoundedFile(filepath.Join(dir, "evidence", "index.json"), 1<<20, "fixture evidence index")
+		var index reviewer.EvidenceIndex
+		if readErr == nil {
+			readErr = json.Unmarshal(indexRaw, &index)
+		}
+		if readErr != nil {
+			t.Logf("fixture evidence index unavailable: %v", readErr)
+		}
+		logged := 0
+		for _, chunk := range index.Chunks {
+			if chunk.Stream != "dispatch-dispatch.json" && chunk.Stream != "dispatch-provider.stderr" {
+				continue
+			}
+			if logged == 16 {
+				t.Log("fixture diagnostics truncated after 16 chunks")
+				break
+			}
+			logged++
+			body, readErr := readBoundedFile(filepath.Join(dir, "evidence", filepath.Base(chunk.Key)), 64<<10, "fixture evidence chunk")
+			if readErr != nil {
+				t.Logf("fixture invocation %d %s unavailable: %v", chunk.Invocation, chunk.Stream, readErr)
+				continue
+			}
+			if !reviewer.SafeDiagnostic(body) || reviewer.ContainsCredential(body) {
+				t.Logf("fixture invocation %d %s withheld: unsafe diagnostic", chunk.Invocation, chunk.Stream)
+				continue
+			}
+			if chunk.Stream == "dispatch-provider.stderr" {
+				t.Logf("fixture invocation %d stderr (first %d/%d bytes): %q", chunk.Invocation, min(len(body), 4096), len(body), body[:min(len(body), 4096)])
+				continue
+			}
+			var record struct {
+				dispatchRecord
+				TerminalReason string `json:"terminal_reason"`
+				Stopped        bool   `json:"termination_confirmed"`
+				Proof          string `json:"termination_proof"`
+			}
+			if readErr := json.Unmarshal(body, &record); readErr != nil {
+				t.Logf("fixture invocation %d dispatch record invalid: %v", chunk.Invocation, readErr)
+				continue
+			}
+			t.Logf("fixture invocation %d dispatch id=%q mode=%q state=%q terminal_reason=%q termination_confirmed=%t termination_proof=%q", chunk.Invocation, record.ID, record.Mode, record.State, record.TerminalReason[:min(len(record.TerminalReason), 2048)], record.Stopped, record.Proof)
+		}
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(req.OutputPath)
