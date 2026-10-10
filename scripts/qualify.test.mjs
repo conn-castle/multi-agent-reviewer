@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
 import {resolve, join} from 'node:path';
 import {captureBuildInputs} from './ci-build-evidence.mjs';
 
@@ -229,11 +229,44 @@ test('build input evidence rejects unsupported filters, COPY roots and ignore ov
   assert.throws(()=>captureBuildInputs(override),{reason:'unsupported_dockerfile_ignore'});
 });
 
+test('build input evidence rejects local ADD sources before and after their content changes',()=>{
+  for(const instruction of ['ADD fixtures /fixtures','ADD ["fixtures", "/fixtures"]','ADD --checksum=sha256:'+ 'a'.repeat(64)+' https://example.invalid/artifact fixtures /fixtures']) {
+    const repo=buildInputsFixture();
+    mkdirSync(join(repo,'fixtures'));
+    writeFileSync(join(repo,'fixtures/input'),'before');
+    writeFileSync(join(repo,'docker/Dockerfile'),readFileSync(join(repo,'docker/Dockerfile'),'utf8')+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_add_inputs'});
+    writeFileSync(join(repo,'fixtures/input'),'after');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_add_inputs'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8'});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_add_inputs');
+  }
+});
+
 test('build input evidence rejects special filesystem inputs before trying to read them',()=>{
   const repo=buildInputsFixture();
   const result=spawnSync('mkfifo',[join(repo,'internal/pipe')],{timeout:10000});
   assert.equal(result.status,0);
   assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_input_type',path:'internal/pipe'});
+});
+
+test('build input evidence CLI rejects oversized sparse inputs with retained failure evidence',()=>{
+  const repo=buildInputsFixture();
+  const input=join(repo,'internal/oversized.go');
+  writeFileSync(input,'secret-oversized-source-value');
+  truncateSync(input,128*1024*1024+1);
+  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+  assert.equal(result.status,1,result.stderr);
+  const raw=readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8');
+  const report=JSON.parse(raw);
+  assert.equal(report.status,'failed');
+  assert.equal(report.failure.reason,'input_byte_limit');
+  assert.equal(report.records,undefined);
+  assert.equal(report.inputs_sha256,undefined);
+  assert.ok(!raw.includes('secret-oversized-source-value'));
 });
 
 test('build input evidence CLI retains safe failure evidence and returns nonzero',()=>{

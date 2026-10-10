@@ -25,8 +25,12 @@ export function captureBuildInputs(root) {
     if(['**/*_test.go','**/testdata'].includes(pattern)) exclusions.push(pattern);
     else if(!/^[\w.-]+(?:\/[\w.-]+)*$/.test(pattern) || pattern.split('/').some(part=>['.','..'].includes(part)) || roots.includes(pattern.split('/')[0])) fail('unsupported_dockerignore');
   }
-  const copies=dockerfile.toString('utf8').replace(/\\\r?\n/g,' ').split('\n')
-    .map(line=>line.trim().replace(/\s+/g,' ')).filter(line=>/^COPY\s/i.test(line) && !/^COPY --from=/.test(line));
+  const instructions=dockerfile.toString('utf8').replace(/\\\r?\n/g,' ').split('\n')
+    .map(line=>line.trim().replace(/\s+/g,' '));
+  // Today's ADD instructions only fetch checksum-pinned HTTPS artifacts.
+  // Refuse local, mixed-source or unsupported forms instead of omitting inputs.
+  if(instructions.some(line=>/^ADD\s/i.test(line) && !/^ADD --checksum=sha256:[a-f0-9]{64}(?: --chmod=0[0-7]{3})? https:\/\/\S+ \S+$/.test(line))) fail('unsupported_add_inputs');
+  const copies=instructions.filter(line=>/^COPY\s/i.test(line) && !/^COPY --from=/.test(line));
   if(JSON.stringify(copies)!==JSON.stringify(['COPY go.mod go.sum ./','COPY cmd ./cmd','COPY internal ./internal','COPY schemas /opt/mar/schemas'])) fail('unsupported_copy_roots');
   const records=[];
   let bytes=0;
