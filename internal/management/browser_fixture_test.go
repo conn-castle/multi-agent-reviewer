@@ -4,6 +4,7 @@ package management
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"net/url"
@@ -34,9 +35,22 @@ func TestWriteBrowserFixtures(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, name+".html"), w.Body.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		headers, err := json.Marshal(w.Header())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".headers.json"), headers, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	write := func(name string, w *httptest.ResponseRecorder) { writeOutcome(name, w, 200) }
+	license := newLicenseFixture(t)
+	licenseSession := license.login(t)
+	licensePage := license.request("GET", "/license", nil, licenseSession)
+	write("license-connect", licensePage)
+	write("license-waiting", license.request("POST", "/license", url.Values{"csrf": {csrf(t, licensePage)}, "action": {"connect"}}, licenseSession))
+
 	settings := newFixture(t)
 	settings.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 	settings.h.Readiness = func(context.Context) (InstallationStatus, error) {

@@ -378,6 +378,5 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 		render(r.Context(), w, 503, page{Title: "MAR account connection", User: s.User, Owner: c.Owner, CSRF: s.CSRF, License: &view})
 		return
 	}
-	w.Header().Set("Referrer-Policy", "no-referrer")
 	render(r.Context(), w, 200, page{Title: "MAR account connection", CSRF: s.CSRF, User: s.User, Owner: c.Owner, License: &view})
 }

@@ -8,6 +8,7 @@ const root = resolve(import.meta.dirname, '..');
 let server;
 let baseURL;
 let pages;
+let headers;
 
 test.beforeAll(async () => {
   const scratch = join(root, '.agent-layer/tmp');
@@ -21,8 +22,9 @@ test.beforeAll(async () => {
   if (generated.error || generated.status !== 0) {
     throw new Error(`management page fixture generation failed: ${generated.error?.message ?? generated.stderr}`);
   }
-  pages = Object.fromEntries(['settings-installation', 'settings-repository', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
+  pages = Object.fromEntries(['license-connect', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
     .map(name => [name, readFileSync(join(fixtures, `${name}.html`), 'utf8')]));
+  headers = Object.fromEntries(Object.keys(pages).map(name => [name, JSON.parse(readFileSync(join(fixtures, `${name}.headers.json`), 'utf8'))]));
   const assets = {
     '/assets/settings.js': readFileSync(join(root, 'internal/management/settings.js')),
     '/assets/connection.js': readFileSync(join(root, 'internal/management/connection.js')),
@@ -35,7 +37,8 @@ test.beforeAll(async () => {
       response.end(asset);
       return;
     }
-    const key = path === '/settings'
+    const key = path === '/license' ? request.method === 'POST' ? 'license-waiting' : 'license-connect'
+      : path === '/settings'
       ? new URL(request.url, 'http://localhost').searchParams.get('fixture') || (new URL(request.url, 'http://localhost').searchParams.get('repository') === '42' ? 'settings-repository' : 'settings-installation')
       : path === '/connections/claude' ? 'connection-response'
       : path === '/connections/codex' ? 'connection-waiting' : null;
@@ -45,7 +48,7 @@ test.beforeAll(async () => {
       return;
     }
     const status = key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') || key.endsWith('-unconfirmed') ? 503 : 200;
-    response.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    response.writeHead(status, { ...headers[key], 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(pages[key]);
   });
   await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
@@ -54,6 +57,25 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   if (server) await new Promise(resolveClose => server.close(resolveClose));
+});
+
+test('license connection forms preserve browser Origin and approval links disclose no referrer', async ({ page, context }) => {
+  await page.goto(`${baseURL}/license`);
+  const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/license');
+  await page.getByRole('button', { name: 'Connect MAR account', exact: true }).click();
+  expect((await submitted).headers().origin).toBe(baseURL);
+  await expect(page.getByRole('heading', { name: 'Waiting for your approval', exact: true })).toBeVisible();
+  let referrer;
+  await context.route('https://multiagentreviewer.com/connect?*', route => {
+    referrer = route.request().headers().referer ?? '';
+    return route.fulfill({ status: 200, contentType: 'text/html', body: 'Approval fixture' });
+  });
+  const opened = context.waitForEvent('page');
+  await page.getByRole('link', { name: 'Open MAR approval page', exact: true }).click();
+  const approval = await opened;
+  await approval.waitForLoadState();
+  expect(referrer).toBe('');
+  await approval.close();
 });
 
 test('connection polling reports an outage and recovers to the completed state', async ({ page }) => {
@@ -442,22 +464,23 @@ test('recovery can retry after canceled submission and returning through browser
   expect(errors).toEqual([]);
 });
 
-test('recovery can submit again when a cached page is restored', async ({ page }) => {
+test('recovery can submit again when a cached page is restored', async ({ page, context }) => {
   await page.goto(`${baseURL}/settings?repository=42&fixture=settings-recovery`);
   const remove = page.getByRole('button', { name: 'Remove all repository overrides', exact: true });
   page.on('dialog', dialog => dialog.accept());
   // Submit into another browsing context to retain the latched source
   // document for the restoration event.
+  const opened = context.waitForEvent('page');
   await page.evaluate(() => {
     const recovery = document.getElementById('remove-overrides-form');
-    const container = document.createElement('iframe');
-    container.name = 'removal-target';
-    container.hidden = true;
-    document.body.append(container);
-    recovery.target = container.name;
+    // Management's real CSP prohibits child frames. A separate tab retains
+    // the source document without bypassing that policy in the fixture.
+    window.open('about:blank', 'removal-target');
+    recovery.target = 'removal-target';
   });
+  const target = await opened;
   await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
-  const first = page.waitForRequest(request => request.method() === 'POST');
+  const first = context.waitForEvent('request', request => request.method() === 'POST');
   await remove.click();
   await first;
   // Deliver the persisted-page lifecycle event; Chromium's test launch can
@@ -470,6 +493,7 @@ test('recovery can submit again when a cached page is restored', async ({ page }
   await remove.click();
   expect(new URLSearchParams((await submitted).postData()).get('remove_all')).toBe('on');
   await expect(page.locator('#review-settings-form')).toBeVisible();
+  await target.close();
 });
 
 for (const action of ['reset button', 'inherit checkbox']) {
