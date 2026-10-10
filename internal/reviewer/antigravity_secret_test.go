@@ -222,6 +222,8 @@ func TestAntigravitySecretInstallFailureCauses(t *testing.T) {
 	if os.Geteuid() == 0 {
 		// Root bypasses file modes. Copy this test binary into a test-owned
 		// traversable directory and rerun each case as an ordinary identity.
+		// Keep the binary outside any inherited root-only Go temp ancestry.
+		t.Setenv("GOTMPDIR", os.TempDir())
 		root := t.TempDir()
 		for _, dir := range []string{filepath.Dir(root), root} {
 			if err := os.Chmod(dir, 0o711); err != nil {
@@ -255,7 +257,7 @@ func TestAntigravitySecretInstallFailureCauses(t *testing.T) {
 				defer cancel()
 				cmd := exec.CommandContext(ctx, binary, "-test.run=^TestAntigravitySecretInstallFailureCauses$/^"+origin+"$", "-test.v", "-test.count=1", "-test.timeout=20s")
 				cmd.Dir = childTemp
-				cmd.Env = append(os.Environ(), "TMPDIR="+childTemp)
+				cmd.Env = append(os.Environ(), "TMPDIR="+childTemp, "GOTMPDIR="+childTemp)
 				cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532}}
 				cmd.WaitDelay = 5 * time.Second
 				output, err := cmd.CombinedOutput()
