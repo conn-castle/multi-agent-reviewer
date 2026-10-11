@@ -18,10 +18,13 @@ func buildFakeCLI(t *testing.T) string {
 	bin := filepath.Join(t.TempDir(), "fakecli")
 	cmd := exec.Command("go", "build", "-o", bin, "./testdata/fakecli")
 	cmd.Dir = packageDir(t)
+	started := time.Now()
 	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(started).Milliseconds()
 	if err != nil {
 		t.Fatalf("build fakecli: %v\n%s", err, out)
 	}
+	t.Logf("fakecli_build_ms=%d", elapsed)
 	return bin
 }
 

@@ -29,10 +29,15 @@ jobs:
           cache: false
       - name: Locate Go caches
         id: go-cache
+        shell: bash
         run: |
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-      # Module archives are stable; each commit refreshes complete compiled caches.
+          # Checkout is still pristine: include tracked paths/modes as well as contents.
+          # These roots cover Go, embeds, fixtures and every caller/build variant.
+          inputs=$(git ls-tree -r -z HEAD -- go.mod go.sum cmd internal schemas fixtures scripts infrastructure browser-tests .github/workflows/test.yml | sha256sum | cut -d ' ' -f 1)
+          echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
+      # Refresh compiled caches on build-input changes; identical inputs reuse exact keys.
       - name: Restore Go module cache
         id: go-module-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -46,7 +51,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.go-cache.outputs.build }}
-          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ steps.go-cache.outputs.inputs }}
           restore-keys: |
             go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
             go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}-

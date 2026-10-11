@@ -190,17 +190,22 @@ func (healthySlowStore) PutImmutable(ctx context.Context, _, _ string, _ io.Read
 }
 
 func TestHealthyStoreAcceptsDebugLogBurst(t *testing.T) {
+	setupStart := time.Now()
 	c := startEvidence(context.Background(), &EvidenceConfig{Store: healthySlowStore{}, Bucket: "test", Prefix: "native"})
+	setupEnd := time.Now()
 	w := c.stream("diagnostic-1")
 	for i := 0; i < 40; i++ {
 		w.Write([]byte(strings.Repeat("x", 64<<10) + "\n"))
 	}
+	writeEnd := time.Now()
 	if err := c.finish(ProcessResult{}, nil); err != nil {
 		t.Fatal(err)
 	}
+	finishEnd := time.Now()
 	if len(c.index.Chunks) != 40 {
 		t.Fatalf("lost burst chunks: %d", len(c.index.Chunks))
 	}
+	t.Logf("setup_ms=%d write_ms=%d finish_ms=%d assert_ms=%d", setupEnd.Sub(setupStart).Milliseconds(), writeEnd.Sub(setupEnd).Milliseconds(), finishEnd.Sub(writeEnd).Milliseconds(), time.Since(finishEnd).Milliseconds())
 }
 
 func TestCancelledUploadDrainStillWritesTerminalIndex(t *testing.T) {
