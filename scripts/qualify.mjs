@@ -70,9 +70,9 @@ function run(name,command,args,env={},inspect) {
   finally { closeSync(fd); }
   const step={name,exit:result.status,signal:result.signal,elapsed_ms:Date.now()-start};
   if(result.error) step.error=result.error.code ?? result.error.name;
+  console.error(name+': completed '+(!result.error && step.exit===0?'PASS':'FAIL')+' elapsed_ms='+step.elapsed_ms+' exit='+step.exit);
   if(inspect && !result.error) inspect(step,log);
   report.steps.push(step);
-  console.error(name+': completed '+(!result.error && step.exit===0?'PASS':'FAIL')+' elapsed_ms='+step.elapsed_ms+' exit='+step.exit);
   const skipped=step.skipped?.length ? ' ('+step.skipped.length+' skipped)' : '';
   console.log(name+': '+(!result.error && result.status===0?'PASS':'FAIL')+skipped);
   save();
