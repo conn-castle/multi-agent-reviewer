@@ -114,10 +114,15 @@ func projectAntigravityHome(runtime projectedRuntime) (string, error) {
 	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
 		return "", classified(Antigravity, "runtime", LaunchFailed, "could not project Antigravity home state")
 	}
-	if nested := filepath.Join(runtime.Auth, "antigravity-cli"); isDir(nested) {
-		return nested, nil
+	return filepath.Join(runtime.Auth, antigravityProfileRel(runtime.Auth)), nil
+}
+
+// antigravityProfileRel preserves the native profile when its directory exists.
+func antigravityProfileRel(auth string) string {
+	if isDir(filepath.Join(auth, "antigravity-cli")) {
+		return "antigravity-cli"
 	}
-	return runtime.Auth, nil
+	return ""
 }
 
 // antigravityRun is one classified native invocation. Its captured streams are
@@ -503,7 +508,7 @@ func installAntigravitySecret(authDest string, credential *syscall.Credential) e
 		return err
 	}
 	defer zero(body)
-	return writeConfinedFile(authDest, antigravityOAuthTokenName, body, credential)
+	return writeConfinedFile(authDest, filepath.Join(antigravityProfileRel(authDest), antigravityOAuthTokenName), body, credential)
 }
 
 func isDir(path string) bool {

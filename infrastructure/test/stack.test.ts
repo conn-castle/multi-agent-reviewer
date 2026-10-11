@@ -30,18 +30,23 @@ const releaseImages = {
   ) as Record<ImageTarget, string>,
 };
 
+let defaultTemplateJson: ReturnType<Template["toJSON"]> | undefined;
+
 function synth(): Template {
-  const app = shippedApp();
-  const stack = new ReviewerStack(app, "Test", {
-    ...releaseImages,
-    env: { account: "333344445555", region: "us-east-1" },
-    githubAppId: 4697897,
-    githubInstallationId: 156094796,
-    githubPrivateKeyParameterName:
-      "/multi-agent-reviewer/github-app/conn-castle/private-key",
-    artifactBucketName: "mar-v3-development-artifacts-333344445555",
-  });
-  return Template.fromStack(stack);
+  if (defaultTemplateJson === undefined) {
+    const app = shippedApp();
+    const stack = new ReviewerStack(app, "Test", {
+      ...releaseImages,
+      env: { account: "333344445555", region: "us-east-1" },
+      githubAppId: 4697897,
+      githubInstallationId: 156094796,
+      githubPrivateKeyParameterName:
+        "/multi-agent-reviewer/github-app/conn-castle/private-key",
+      artifactBucketName: "mar-v3-development-artifacts-333344445555",
+    });
+    defaultTemplateJson = Template.fromStack(stack).toJSON();
+  }
+  return Template.fromJSON(structuredClone(defaultTemplateJson));
 }
 
 test("webhook operational logs remain available for 30 days", () => {
