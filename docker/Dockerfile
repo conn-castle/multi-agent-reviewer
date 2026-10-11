@@ -13,6 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/bootstrap ./cmd/webhook
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/review-status ./cmd/review-status
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/management ./cmd/management
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/trusted-stage ./cmd/trusted-stage
 
 FROM public.ecr.aws/lambda/provided:al2023 AS management
 COPY --from=build --chmod=0555 /out/management /var/runtime/bootstrap
@@ -48,6 +49,7 @@ FROM runtime-deps AS runtime-base
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS trusted
+COPY --from=build --chmod=0555 /out/trusted-stage /opt/mar/trusted-stage
 ADD --checksum=sha256:fe45bbebf92ad3e27a583bbb2ddd1553c521ed4d49af5514dc0a40372ea5395c \
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \

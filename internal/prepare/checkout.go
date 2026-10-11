@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
@@ -65,7 +66,10 @@ func fetchReviewedCommits(ctx context.Context, deps Deps, dest, url string, pull
 	// Fork PR heads are often reachable only through the base repository's
 	// pull ref. Fetch that first so the pinned SHA can be named locally even
 	// when the remote refuses a raw SHA want.
-	_ = deps.gitFetch(ctx, dest, url, []string{fmt.Sprintf("+refs/pull/%d/head:refs/mar/pull-head", pullNumber)})
+	first := deps.gitFetch(ctx, dest, url, []string{fmt.Sprintf("+refs/pull/%d/head:refs/mar/pull-head", pullNumber)})
+	if errors.Is(first, syscall.ENOSPC) || errors.Is(first, syscall.EDQUOT) {
+		return fetchFailed(first)
+	}
 	if err := fetchPinnedRef(ctx, deps, dest, url, "refs/mar/base", base); err != nil {
 		return err
 	}

@@ -1002,6 +1002,9 @@ func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWo
 }
 
 func stageName(name string) string {
+	if strings.HasSuffix(name, "PrepareCapacityFallback") {
+		return "Prepare"
+	}
 	for _, suffix := range []string{"NormalizeRetry2", "NormalizeRetry3", "NormalizeRetryWait1", "NormalizeRetryWait2"} {
 		if strings.HasSuffix(name, suffix) {
 			return "Normalize"

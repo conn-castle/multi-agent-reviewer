@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -35,6 +36,18 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 	}
 	stdout := &limitedBuffer{limit: commandOutputLimit}
 	stderr := &limitedBuffer{limit: 1 << 16}
+	var storageCause error
+	if name == "git" && opts.Dir != "" {
+		// Inspect the live stream, before the caller or Git's next operation can
+		// reclaim partial objects. Text only triggers a real local allocation probe;
+		// it is never itself exhaustion evidence.
+		stderr.observe = func() {
+			if storageCause == nil && (bytes.Contains(stderr.buf.Bytes(), []byte("No space left on device")) || bytes.Contains(stderr.buf.Bytes(), []byte("Disk quota exceeded"))) {
+				storageCause = storageProbe(opts.Dir)
+				stderr.observe = nil // one bounded probe per command, even on noisy failures
+			}
+		}
+	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = opts.Dir
 	cmd.Env = opts.Env
@@ -48,14 +61,21 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 	} else {
 		cmd.Stdin = nil
 	}
+	finishGroup := commandGroup(cmd)
 	cmd.WaitDelay = 4 * time.Second
 	runErr := cmd.Run()
+	if err := finishGroup(); err != nil {
+		runErr = errors.Join(runErr, err)
+	}
 	if runErr != nil || stdout.overflow {
 		exitCode := -1
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
 		cause := runErr
+		if runErr != nil && storageCause != nil {
+			cause = errors.Join(cause, storageCause)
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if cause == nil {
 				cause = ctxErr
@@ -80,9 +100,13 @@ type limitedBuffer struct {
 	buf      bytes.Buffer
 	limit    int
 	overflow bool
+	observe  func()
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.observe != nil {
+		defer b.observe()
+	}
 	if b.overflow {
 		return len(p), nil
 	}
@@ -95,6 +119,25 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return b.buf.Write(p)
+}
+
+func storageProbe(dir string) error {
+	f, err := os.CreateTemp(dir, ".mar-capacity-*")
+	if err == nil {
+		defer os.Remove(f.Name())
+		defer f.Close()
+		err = allocateStorageProbe(f)
+		if err == nil {
+			err = f.Sync()
+		}
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return syscall.ENOSPC
+	}
+	if errors.Is(err, syscall.EDQUOT) {
+		return syscall.EDQUOT
+	}
+	return nil
 }
 
 // AllowEnv copies the named process environment variables.

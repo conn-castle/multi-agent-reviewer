@@ -40,6 +40,11 @@ additional provider types.
 
 ## Review inputs and native behavior
 
+Hosted preparation runs the existing trusted image in a non-VPC Lambda, with
+the existing Fargate preparer retained for proven scratch exhaustion before
+upload. Invocation replay verifies the immutable snapshot; both paths share the
+original stage budget and identity.
+
 Preparation pins the repository, pull request, base/head commits, review range,
 reviewer identities/selections, and Codex synthesis selection. It writes an
 archive, full postable diff, metadata, and checksums before committing the run

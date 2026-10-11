@@ -167,7 +167,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 
 	checkout := filepath.Join(req.WorkDir, "checkout")
 	if err := os.MkdirAll(checkout, 0o755); err != nil {
-		return Result{}, failure.New("checkout directory could not be created")
+		return Result{}, failure.Wrap("checkout directory could not be created", err)
 	}
 	if err := materializeCheckout(ctx, deps, req, &resolved, checkout); err != nil {
 		return Result{}, err
@@ -183,7 +183,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 
 	archivePath := filepath.Join(req.WorkDir, "checkout.tar.gz")
-	if err := PackCheckout(checkout, archivePath); err != nil {
+	if err := PackCheckoutContext(ctx, checkout, archivePath); err != nil {
 		return Result{}, err
 	}
 
@@ -193,7 +193,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 	}
 	manifestPath := filepath.Join(req.WorkDir, "run-manifest.json")
 	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
-		return Result{}, failure.New("run manifest could not be written")
+		return Result{}, failure.Wrap("run manifest could not be written", err)
 	}
 	size, sum := artifacts.HashBytes(raw)
 	return Result{

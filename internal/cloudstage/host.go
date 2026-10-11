@@ -33,6 +33,11 @@ type Host struct {
 	Prepare         func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
 	Lookup          func(string) (string, bool)
 	Mint            func(ctx context.Context, owner, repo string, publication bool) (string, error)
+	// Preparation Lambda owns a private workspace and token-scoped runner.
+	PrepareRoot   string
+	TokenRunner   func(string) prepare.Runner
+	CheckAlive    func(context.Context) error
+	CapacityCheck func(string, error) bool
 	// ReviewerConfig and PrepareRuntime default to StageReviewerConfig and
 	// PrepareNativeRuntime. Tests replace them to run the hosted review path
 	// without the container's fixed provider paths and native UID.
@@ -244,4 +249,14 @@ func WithExecutionDeadline(ctx context.Context, deadline time.Time) (context.Con
 func ExecutionBound(ctx context.Context) (time.Time, bool) {
 	deadline, ok := ctx.Value(executionDeadlineKey{}).(time.Time)
 	return deadline, ok
+}
+
+func (h Host) checkAlive(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if h.CheckAlive != nil {
+		return h.CheckAlive(ctx)
+	}
+	return nil
 }

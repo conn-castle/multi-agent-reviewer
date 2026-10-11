@@ -32,6 +32,11 @@ var prepareWorkRoot = WorkRoot
 
 func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer describeStage("prepare", raw, &outcome, &retErr)
+	ctx, outerCancel, err := preparationContext(ctx)
+	defer outerCancel()
+	if err != nil {
+		return preparationFailed("original_budget", err)
+	}
 	ctx = telemetry.Local(ctx, "prepare", stageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
@@ -73,7 +78,12 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return preparationFailed("acquire_github_credentials", err)
 	}
 	phase = telemetry.Start(ctx, "write_github_credentials")
-	err = writeGHToken(token)
+	var deps prepare.Deps
+	if host.TokenRunner != nil {
+		deps.Run = host.TokenRunner(token)
+	} else {
+		err = writeGHToken(token)
+	}
 	phase(err)
 	if err != nil {
 		return preparationFailed("write_github_credentials", err)
@@ -91,10 +101,14 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return preparationFailed("verify_admission", err)
 	}
 	phase = telemetry.Start(ctx, "create_workspace")
-	workDir, err := createPrepareWorkDir(prepareWorkRoot)
+	root := host.PrepareRoot
+	if root == "" {
+		root = prepareWorkRoot
+	}
+	workDir, err := createPrepareWorkDir(root)
 	phase(err)
 	if err != nil {
-		return preparationFailed("create_workspace", err)
+		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
 	phase = telemetry.Start(ctx, "prepare_snapshot")
 	prepared, err := host.Prepare(ctx, prepare.Request{
@@ -107,19 +121,23 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		ReviewerIDs:  SelectedReviewers(req.Providers),
 		RunID:        req.RunID,
 		WorkDir:      workDir,
-	}, prepare.Deps{})
+	}, deps)
 	phase(err)
 	if err != nil {
-		return preparationFailed("prepare_snapshot", err)
+		return preparationFailed("prepare_snapshot", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "upload_snapshot")
-	err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	if err = host.checkAlive(ctx); err == nil {
+		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	}
 	phase(err)
 	if err != nil {
 		return preparationFailed("upload_snapshot", err)
 	}
 	phase = telemetry.Start(ctx, "write_preparation_result")
-	err = writePreparationResult(ctx, store, req, false)
+	if err = host.checkAlive(ctx); err == nil {
+		err = writePreparationResult(ctx, store, req, false)
+	}
 	phase(err)
 	if err != nil {
 		return preparationFailed("write_preparation_result", err)
@@ -188,4 +206,19 @@ func createPrepareWorkDir(root string) (string, error) {
 		return "", failure.Wrap("run directory could not be created", err)
 	}
 	return workDir, nil
+}
+
+// ECS capacity fallback carries the Lambda stage's original envelope. Local
+// invocations retain their existing deadline when no override is present.
+func preparationContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	value := os.Getenv("MAR_PREPARATION_DEADLINE")
+	if value == "" {
+		return ctx, func() {}, nil
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || !time.Now().Before(deadline) {
+		return ctx, func() {}, failure.New("original preparation budget expired or invalid")
+	}
+	bounded, cancel := context.WithDeadline(ctx, deadline)
+	return bounded, cancel, nil
 }

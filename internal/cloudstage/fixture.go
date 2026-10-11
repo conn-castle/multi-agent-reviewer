@@ -26,6 +26,11 @@ import (
 // record and phase timing as Prepare; a failure is never a finalizer failure.
 func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer describeStage("fixture-prepare", raw, &outcome, &retErr)
+	ctx, outerCancel, err := preparationContext(ctx)
+	defer outerCancel()
+	if err != nil {
+		return preparationFailed("original_budget", err)
+	}
 	ctx = telemetry.Local(ctx, "fixture-prepare", stageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
@@ -60,10 +65,14 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		return preparationFailed("load_execution_input", err)
 	}
 	phase = telemetry.Start(ctx, "create_workspace")
-	workDir, err := createPrepareWorkDir(prepareWorkRoot)
+	root := host.PrepareRoot
+	if root == "" {
+		root = prepareWorkRoot
+	}
+	workDir, err := createPrepareWorkDir(root)
 	phase(err)
 	if err != nil {
-		return preparationFailed("create_workspace", err)
+		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
 	phase = telemetry.Start(ctx, "init_fixture_repo")
 	head, err := initFixtureRepo(ctx, filepath.Join(workDir, "git"))
@@ -72,10 +81,10 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		return preparationFailed("init_fixture_repo", err)
 	}
 	phase = telemetry.Start(ctx, "pack_checkout")
-	err = prepare.PackCheckout(filepath.Join(workDir, "git"), filepath.Join(workDir, "checkout.tar.gz"))
+	err = prepare.PackCheckoutContext(ctx, filepath.Join(workDir, "git"), filepath.Join(workDir, "checkout.tar.gz"))
 	phase(err)
 	if err != nil {
-		return preparationFailed("pack_checkout", err)
+		return preparationFailed("pack_checkout", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "write_diff")
 	err = os.WriteFile(filepath.Join(workDir, "diff.patch"), []byte(fixtureDiff), 0o600)
@@ -84,16 +93,18 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	}
 	phase(err)
 	if err != nil {
-		return preparationFailed("write_diff", err)
+		return preparationFailed("write_diff", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "build_manifest")
 	prepared, err := fixturePrepared(req, workDir, owner, name, head, host.Now())
 	phase(err)
 	if err != nil {
-		return preparationFailed("build_manifest", err)
+		return preparationFailed("build_manifest", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "upload_run")
-	err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	if err = host.checkAlive(ctx); err == nil {
+		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	}
 	phase(err)
 	if err != nil {
 		return preparationFailed("upload_run", err)

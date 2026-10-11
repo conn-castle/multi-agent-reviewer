@@ -674,6 +674,7 @@ func TestPreparationProgressRequiresEnteredTaskAfterSuccessfulAdmission(t *testi
 		{"admitted but preparation not entered", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}, false},
 		{"preparation without admission", []types.HistoryEvent{entered(1, "Prepare")}, false},
 		{"failed admission", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskFailed), entered(3, "Prepare")}, false},
+		{"capacity fallback running", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskFailed), entered(5, "ReviewMachinePrepareCapacityFallback")}, true},
 		{"preparation running", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare")}, true},
 		{"preparation retry scheduled", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskScheduled), ended(5, 4, types.HistoryEventTypeTaskStartFailed), ended(6, 5, types.HistoryEventTypeTaskScheduled)}, true},
 	} {
