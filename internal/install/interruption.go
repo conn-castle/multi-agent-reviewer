@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -272,11 +273,14 @@ func taskBelongs(id, cluster string) bool {
 	return strings.HasPrefix(id, prefix) && safeName(name, 64) && !strings.ContainsAny(name, ":/.")
 }
 
-func (c *releaseCloud) clusterTasks(ctx context.Context, cluster string) ([]string, error) {
+func (c *releaseCloud) clusterTasks(ctx context.Context, cluster string, statuses ...ecstypes.DesiredStatus) ([]string, error) {
 	result := map[string]bool{}
 	// desired RUNNING includes tasks whose last status is PENDING. desired
 	// STOPPED includes tasks still stopping after best-effort SFN cancellation.
-	for _, status := range []ecstypes.DesiredStatus{ecstypes.DesiredStatusRunning, ecstypes.DesiredStatusStopped} {
+	if len(statuses) == 0 {
+		statuses = []ecstypes.DesiredStatus{ecstypes.DesiredStatusRunning, ecstypes.DesiredStatusStopped}
+	}
+	for _, status := range statuses {
 		var token *string
 		seen := map[string]bool{}
 		for {
@@ -311,10 +315,15 @@ func (c *releaseCloud) clusterTasks(ctx context.Context, cluster string) ([]stri
 	return ids, nil
 }
 
+var errReleaseTaskMissing = errors.New("owned task is missing from DescribeTasks")
+
 func (c *releaseCloud) task(ctx context.Context, id, cluster string) (*ecstypes.Task, error) {
 	result, err := c.tasks.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: []string{id}})
 	if err != nil {
 		return nil, awsFailure(ctx, "release_task_unconfirmed", "task stop could not be confirmed; no update executed", "ECS", "DescribeTasks", id, err)
+	}
+	if result != nil && len(result.Tasks) == 0 && len(result.Failures) == 1 && aws.ToString(result.Failures[0].Arn) == id && aws.ToString(result.Failures[0].Reason) == "MISSING" {
+		return nil, fail("release_task_unconfirmed", "AWS reports the owned task missing; this does not confirm STOPPED; no update executed", errReleaseTaskMissing)
 	}
 	if result == nil || len(result.Failures) != 0 || len(result.Tasks) != 1 || aws.ToString(result.Tasks[0].TaskArn) != id || aws.ToString(result.Tasks[0].ClusterArn) != cluster || aws.ToString(result.Tasks[0].LastStatus) == "" {
 		return nil, fail("release_task_unconfirmed", "AWS did not confirm the owned task's state; no update executed", nil)
@@ -337,17 +346,19 @@ func (c *releaseCloud) stopTask(ctx context.Context, id, cluster string) (bool, 
 	return true, nil
 }
 
-func (c *releaseCloud) waitTaskStopped(ctx context.Context, id, cluster string) error {
+func (c *releaseCloud) waitTaskStopped(ctx context.Context, id, cluster string) (bool, error) {
+	observedActive := false
 	for {
 		current, err := c.task(ctx, id, cluster)
 		if err != nil {
-			return err
+			return observedActive, err
 		}
 		if aws.ToString(current.LastStatus) == "STOPPED" {
-			return nil
+			return observedActive, nil
 		}
+		observedActive = true
 		if err = releaseWait(ctx); err != nil {
-			return err
+			return observedActive, err
 		}
 	}
 }
@@ -365,6 +376,21 @@ func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack,
 	}
 	// Two quiet sweeps are an observation, not an admission lock. The operator
 	// must keep the documented maintenance window in effect throughout.
+	activeTasks := map[string]bool{}
+	missingTasks := map[string]bool{}
+	reconcileMissing := func(id string, err error) bool {
+		if !errors.Is(err, errReleaseTaskMissing) || activeTasks[id] {
+			return false
+		}
+		// Stopped task history can expire before ListTasks catches up.
+		// MISSING is not STOPPED: wait for a valid description or for
+		// removal from both listings, within the existing stop deadline.
+		if !missingTasks[id] {
+			fmt.Fprintf(out, "ECS lists task %s only with desired STOPPED but DescribeTasks reports MISSING; waiting for reconciliation, no update executed.\n", id)
+		}
+		missingTasks[id] = true
+		return true
+	}
 	for quiet := 0; quiet < 2; {
 		changed := false
 		for _, machine := range inventory.machines {
@@ -383,23 +409,55 @@ func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack,
 				changed = changed || stopped
 			}
 		}
-		ids, err := c.clusterTasks(ctx, inventory.cluster)
+		running, err := c.clusterTasks(ctx, inventory.cluster, ecstypes.DesiredStatusRunning)
 		if err != nil {
 			return err
 		}
+		for _, id := range running {
+			activeTasks[id] = true
+		}
+		stopping, err := c.clusterTasks(ctx, inventory.cluster, ecstypes.DesiredStatusStopped)
+		if err != nil {
+			return err
+		}
+		ids := append(running, stopping...)
+		sort.Strings(ids)
+		ids = slices.Compact(ids)
+		for id := range missingTasks {
+			if !slices.Contains(ids, id) {
+				fmt.Fprintf(out, "Previously missing ECS task %s disappeared from both desired-status listings; observing quiet sweeps before the update.\n", id)
+				delete(missingTasks, id)
+			}
+		}
+		var described []string
 		for _, id := range ids {
 			stopped, err := c.stopTask(ctx, id, inventory.cluster)
+			if reconcileMissing(id, err) {
+				changed = true
+				continue
+			}
 			if err != nil {
 				return err
 			}
+			if stopped {
+				activeTasks[id] = true
+			}
+			described = append(described, id)
 			changed = changed || stopped
 		}
 		// Send every stop before waiting: each ECS task can take up to 120s
 		// to exit, and those shutdown windows should overlap.
-		for _, id := range ids {
-			if err := c.waitTaskStopped(ctx, id, inventory.cluster); err != nil {
+		for _, id := range described {
+			observedActive, err := c.waitTaskStopped(ctx, id, inventory.cluster)
+			activeTasks[id] = activeTasks[id] || observedActive
+			if reconcileMissing(id, err) {
+				changed = true
+				continue
+			}
+			if err != nil {
 				return err
 			}
+			delete(missingTasks, id)
 		}
 		if changed {
 			quiet = 0
@@ -408,11 +466,14 @@ func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack,
 		}
 		if quiet < 2 {
 			if err := releaseWait(ctx); err != nil {
+				if len(missingTasks) != 0 {
+					return fail("release_task_unconfirmed", "ECS still lists tasks that DescribeTasks reports MISSING; STOPPED was not confirmed and no update executed; keep new starts paused and rerun", err)
+				}
 				return err
 			}
 		}
 	}
-	fmt.Fprintln(out, "Observed terminal workflows and stopped tasks; applying the application update.")
+	fmt.Fprintln(out, "Observed terminal workflows and confirmed all listed tasks STOPPED in two quiet sweeps; applying the application update.")
 	return nil
 }
 
