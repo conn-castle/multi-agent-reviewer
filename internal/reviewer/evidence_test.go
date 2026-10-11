@@ -245,6 +245,7 @@ func TestEvidenceInvocationRecordsStdinDigestNotPayload(t *testing.T) {
 	dir := t.TempDir()
 	stdin := []byte(strings.Repeat("n", 4<<20))
 	ref := &EvidenceReference{}
+	runStart := time.Now()
 	result, err := (NativeRunner{}).Run(context.Background(), ProcessSpec{
 		Path:  "/bin/sh",
 		Args:  []string{"-c", "cat >/dev/null"},
@@ -256,6 +257,7 @@ func TestEvidenceInvocationRecordsStdinDigestNotPayload(t *testing.T) {
 			Provider:  Codex,
 		},
 	})
+	runEnd := time.Now()
 	defer result.Zero()
 	if err != nil {
 		t.Fatalf("large stdin failed the process: %v", err)
@@ -295,6 +297,7 @@ func TestEvidenceInvocationRecordsStdinDigestNotPayload(t *testing.T) {
 	if meta.Stdin != "" || meta.StdinBytes != len(stdin) || meta.StdinSHA256 != sha256Hex(stdin) {
 		t.Fatalf("invocation metadata=%+v", meta)
 	}
+	t.Logf("run_ms=%d assert_ms=%d pre_start_ms=%d native_wait_ms=%d post_wait_ms=%d", runEnd.Sub(runStart).Milliseconds(), time.Since(runEnd).Milliseconds(), result.StartedAt.Sub(runStart).Milliseconds(), result.ExitedAt.Sub(result.StartedAt).Milliseconds(), runEnd.Sub(result.ExitedAt).Milliseconds())
 }
 
 func TestPublicationCredentialScreenDoesNotRejectSecurityFindings(t *testing.T) {

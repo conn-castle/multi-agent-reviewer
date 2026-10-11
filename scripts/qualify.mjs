@@ -65,10 +65,12 @@ function run(name,command,args,env={},inspect) {
   let result;
   // Steps never inherit the opt-in live lifecycle test's AWS-mutating mode.
   const {MAR_LIFECYCLE_MODE,MAR_LIFECYCLE_EVIDENCE_DIR,...inherited}=process.env;
+  console.error(name+': started');
   try { result=spawnSync(command,args,{cwd:root,env:{...inherited,TMPDIR:temporary,...env},stdio:['ignore',fd,fd]}); }
   finally { closeSync(fd); }
   const step={name,exit:result.status,signal:result.signal,elapsed_ms:Date.now()-start};
   if(result.error) step.error=result.error.code ?? result.error.name;
+  console.error(name+': completed '+(!result.error && step.exit===0?'PASS':'FAIL')+' elapsed_ms='+step.elapsed_ms+' exit='+step.exit);
   if(inspect && !result.error) inspect(step,log);
   report.steps.push(step);
   const skipped=step.skipped?.length ? ' ('+step.skipped.length+' skipped)' : '';
