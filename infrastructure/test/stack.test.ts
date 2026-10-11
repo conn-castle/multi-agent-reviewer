@@ -1236,8 +1236,12 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         ]);
         continue;
       }
-      if (name.includes("ExtractRetryProbe")) {
-        expect(state.Output).toContain('"extraction_retry"');
+      if (/ExtractRetryProbe|NormalizeRetryProbe/.test(name)) {
+        expect(state.Output).toContain(
+          name.includes("Extract")
+            ? '"extraction_retry"'
+            : '"normalization_retry"',
+        );
         expect(state.Catch).toEqual([
           expect.objectContaining({
             ErrorEquals: ["States.ALL"],
@@ -1366,6 +1370,7 @@ test("extraction reports use independent capacity without Check authority", () =
     "dynamodb:",
     "lambda:",
     "ecs:",
+    "ecr:",
     "states:StartExecution",
   ]) {
     expect(actions.join(" ")).not.toContain(forbidden);
@@ -1390,9 +1395,11 @@ test("extraction reports use independent capacity without Check authority", () =
       const uses = parts.flatMap((part: unknown, index: number) =>
         JSON.stringify(part).includes(extractionId) ? [index] : [],
       );
-      expect(uses).toHaveLength(3);
+      expect(uses).toHaveLength(5);
       for (const index of uses) {
-        expect(parts[index - 1]).toMatch(/ReportExtraction|ExtractRetryProbe/);
+        expect(parts[index - 1]).toMatch(
+          /ReportExtraction|ExtractRetryProbe|NormalizeRetryProbe/,
+        );
       }
     }
   }
@@ -1621,7 +1628,13 @@ type Failure = { Error: string; Cause?: string };
 type TaskOutcome = { result: unknown } | { error: Failure };
 interface BranchCall {
   state: string;
-  kind: "review" | "extract" | "reporting" | "reconciler";
+  kind:
+    | "review"
+    | "extract"
+    | "normalize"
+    | "finalize"
+    | "reporting"
+    | "reconciler";
   // Zero-based count of earlier calls of the same kind in this branch.
   index: number;
   args: any;
@@ -1683,6 +1696,8 @@ function kindOf(state: any, args: any): BranchCall["kind"] {
   }
   if (state.Resource === "arn:aws:states:::ecs:runTask.sync") {
     if (/"(Fixture)?ExtractTask/.test(target)) return "extract";
+    if (/"(Fixture)?NormalizeTask/.test(target)) return "normalize";
+    if (/"(Fixture)?FinalizeTask/.test(target)) return "finalize";
     if (/ReviewTask|LaunchFailedTask/.test(target)) return "review";
   }
   throw new Error(`unexpected task target ${target}`);
@@ -1710,10 +1725,39 @@ async function runBranch(
   let input = plain(
     await evaluateField(map.ItemSelector, { input: execution, context }),
   );
+  return runStateGraph(processor, context, input, respond);
+}
+
+// Shared interpreter for synthesized branch and aggregate control flow.
+async function runStateGraph(
+  processor: Record<string, any>,
+  context: Record<string, any>,
+  input: any,
+  respond: (call: BranchCall) => TaskOutcome,
+): Promise<{ result: any; calls: BranchCall[]; visited: string[] }> {
   const calls: BranchCall[] = [];
   let name: string = processor.StartAt;
+  const visited: string[] = [];
   for (let step = 0; step < 50; step++) {
+    visited.push(name);
     const state = processor.States[name];
+    if (state.Type === "Fail")
+      return {
+        result: { orchestration: "failed", error: state.Error },
+        calls,
+        visited,
+      };
+    if (state.Type === "Succeed")
+      return {
+        result: plain(
+          await evaluateField(state.Output ?? "{% $states.input %}", {
+            input,
+            context,
+          }),
+        ),
+        calls,
+        visited,
+      };
     const states = { input, context };
     if (state.Type === "Choice") {
       let next: string | undefined = state.Default;
@@ -1766,7 +1810,7 @@ async function runBranch(
     } else {
       throw new Error(`${name}: unsupported state type ${state.Type}`);
     }
-    if (state.End) return { result: input, calls };
+    if (state.End) return { result: input, calls, visited };
     name = state.Next;
   }
   throw new Error("branch did not finish");
@@ -2173,6 +2217,188 @@ test("each branch extracts after its own review and maps every outcome to a type
       scenarios.filter((s) => s.extracted || s.reported).length,
   );
 });
+
+test("Normalize shares bounded pre-start pull recovery and fails closed", async () => {
+  for (const [machine, definition] of Object.entries(boundMachines(synth()))) {
+    for (const scenario of [
+      "recovers",
+      "exhausts",
+      "started model",
+      "probe unavailable",
+      "invalid verdict",
+    ]) {
+      const execution = {
+        run_id: "r000000000000001",
+        bucket: "mar-artifacts",
+        repository: "acme/widgets",
+        pull_number: 7,
+        normalization_attempt_id: "n000000000000001",
+        providers: [
+          {
+            provider: "claude",
+            reviewer_id: "claude-low",
+            provider_attempt_id: "a000000000000001",
+          },
+        ],
+        ...(machine === "live"
+          ? { stored_input: { size_bytes: 100, sha256: "a".repeat(64) } }
+          : {}),
+      };
+      const states = definition.States as Record<string, any>;
+      const start = Object.keys(states).find((name) =>
+        name.endsWith("Normalize"),
+      )!;
+      let aggregateCommitted = false;
+      const nativeCalls: BranchCall[] = [];
+      let failureCause = "";
+      const { result, calls, visited } = await runStateGraph(
+        { ...definition, StartAt: start },
+        { Execution: { Id: EXECUTION }, State: { RetryCount: 0 } },
+        execution,
+        (call) => {
+          if (call.kind === "normalize") {
+            nativeCalls.push(call);
+            // A full successful native invocation happens only after a proven
+            // pre-start failure. A failure of started model work stays terminal.
+            if (scenario === "recovers" && call.index === 1) {
+              aggregateCommitted = true;
+              return { result: {} };
+            }
+            const pinnedImage =
+              states[
+                `${machine === "live" ? "ReviewMachine" : "FixtureMachine"}NormalizeRetryProbe1`
+              ].Arguments.Payload.normalization.task.image;
+            failureCause = JSON.stringify({
+              TaskArn:
+                "arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef",
+              ClusterArn: call.args.Cluster,
+              TaskDefinitionArn: call.args.TaskDefinition,
+              CreatedAt: 1789184759913,
+              StoppedAt: 1789184824142,
+              StopCode: "TaskFailedToStart",
+              StoppedReason: "CannotPullContainerError: manifest unavailable",
+              ...(scenario === "started model"
+                ? { StartedAt: 1789184801158 }
+                : {}),
+              Containers: [
+                { Name: "host", Image: pinnedImage, LastStatus: "STOPPED" },
+              ],
+              Overrides: call.args.Overrides,
+            });
+            return {
+              error: { Error: "States.TaskFailed", Cause: failureCause },
+            };
+          }
+          if (call.kind === "reporting" && call.args.Payload.normalization) {
+            const decoded = reportContract(["normalization"], {
+              event: call.args.Payload,
+              execution,
+            }) as any;
+            expect(decoded.event.normalization.task_failure.error).toBe(
+              "States.TaskFailed",
+            );
+            expect(decoded.event.normalization.task_failure.cause).toBe(
+              failureCause,
+            );
+            expect(decoded.event.normalization.fixture).toBe(
+              machine === "fixture",
+            );
+            expect(decoded.event.normalization.skip_github).toBe(
+              machine === "fixture",
+            );
+            expect(decoded.event.normalization.task.task_definition_arn).toBe(
+              nativeCalls[0].args.TaskDefinition,
+            );
+            if (scenario === "probe unavailable")
+              return { error: { Error: "Lambda.ServiceException" } };
+            return {
+              result: {
+                Payload: {
+                  normalization_retry:
+                    scenario === "invalid verdict"
+                      ? "true"
+                      : decoded.result.normalization_retry,
+                },
+              },
+            };
+          }
+          if (call.kind === "finalize") {
+            return aggregateCommitted
+              ? { result: {} }
+              : {
+                  error: {
+                    Error: "States.TaskFailed",
+                    Cause:
+                      "normalization completion manifest was not committed",
+                  },
+                };
+          }
+          return { result: { Payload: {} } };
+        },
+      );
+      const launches = calls.filter((c) => c.kind === "normalize");
+      expect(launches).toHaveLength(
+        scenario === "recovers" ? 2 : scenario === "exhausts" ? 3 : 1,
+      );
+      const waits = visited.filter((name) =>
+        /NormalizeRetryWait\d+$/.test(name),
+      );
+      expect(waits.map((name) => states[name].Seconds)).toEqual(
+        scenario === "recovers"
+          ? [15]
+          : scenario === "exhausts"
+            ? [15, 30]
+            : [],
+      );
+      // Recovered input carries no stale failure into the next task or status;
+      // all launched native aggregate inputs remain the original exact input.
+      const expectedRequest = {
+        run_id: execution.run_id,
+        bucket: execution.bucket,
+        repository: execution.repository,
+        pull_number: 7,
+        normalization_attempt_id: execution.normalization_attempt_id,
+        providers: machine === "fixture" ? execution.providers : null,
+        stored_input:
+          machine === "live"
+            ? { size_bytes: 100, sha256: "a".repeat(64) }
+            : null,
+        stored_input_path: "",
+        fixture: machine === "fixture",
+        skip_github: machine === "fixture",
+      };
+      for (const launch of launches) {
+        expect(cloudRequest(launch.args)).toEqual(expectedRequest);
+        expect(
+          states[launch.state].Retry.flatMap((r: any) => r.ErrorEquals),
+        ).not.toContain("States.TaskFailed");
+      }
+      expect(calls.filter((c) => c.kind === "finalize")).toHaveLength(1);
+      expect(result.orchestration).toBe(
+        scenario === "recovers" ? "completed" : "failed",
+      );
+      if (scenario !== "recovers")
+        expect(result.error).toBe("finalizer_failed");
+      // Inspect the actual synthesized retry-input projection, not a duplicate
+      // cleanup implementation: both stale fields must be removed.
+      const clean = Object.values(states).find(
+        (state: any) =>
+          state.Type === "Pass" &&
+          String(state.Output).includes('"normalization_failure"') &&
+          String(state.Output).includes("$sift"),
+      ) as any;
+      expect(
+        await evaluateField(clean.Output, {
+          input: {
+            ...execution,
+            normalization_failure: { Error: "old" },
+            normalization_retry: true,
+          },
+        }),
+      ).toEqual(execution);
+    }
+  }
+}, 60000);
 
 test("a proven pre-start extraction pull retries without retaining the old failure", async () => {
   const identity = {
@@ -2917,14 +3143,16 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
     walkStates(definition, (name, state) => {
       if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
       const stage =
-        /(Prepare|Review\d|Extract(?:Retry\d)?|Normalize|Finalize)$/.exec(
+        /(Prepare|Review\d|Extract(?:Retry\d)?|Normalize(?:Retry\d)?|Finalize)$/.exec(
           name,
         )![1];
       const key = stage.startsWith("Review")
         ? "Review"
         : stage.startsWith("Extract")
           ? "Extract"
-          : stage;
+          : stage.startsWith("Normalize")
+            ? "Normalize"
+            : stage;
       ecs[key] = Math.max(ecs[key] ?? 0, state.TimeoutSeconds as number);
     });
     expect(ecs).toEqual({
@@ -3011,7 +3239,25 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
           reportExtraction +
           (6 * 100 + 62) +
           (2700 + 155);
-    expect({ machine, worstPath }).toEqual({ machine, worstPath: expected });
+    const normalizeLaunches = Object.entries(top).filter(([name]) =>
+      /Normalize(?:Retry[23])?$/.test(name),
+    );
+    const normalizeProbes = Object.entries(top).filter(([name]) =>
+      /NormalizeRetryProbe\d+$/.test(name),
+    );
+    const normalizeWaits = Object.entries(top).filter(([name]) =>
+      /NormalizeRetryWait\d+$/.test(name),
+    );
+    expect(normalizeLaunches).toHaveLength(3);
+    expect(normalizeProbes).toHaveLength(2);
+    expect(normalizeWaits.map(([, state]) => state.Seconds)).toEqual([15, 30]);
+    // Top-level Task enumeration already includes all three launches and both
+    // probes; only explicit Wait states still need adding to the path budget.
+    const normalizeExtraTasks = 2 * (2700 + 155) + 2 * (7 * 100 + 90);
+    expect({ machine, worstPath }).toEqual({
+      machine,
+      worstPath: expected + normalizeExtraTasks,
+    });
     const extractRetryProbes = Object.entries(branch)
       .filter(([name]) => /ExtractRetryProbe\d+$/.test(name))
       .map(([, state]) => {
@@ -3045,6 +3291,7 @@ test("sequential stage deadlines leave headroom inside the workflow deadline", (
       2 * one(/Extract$/);
     expect(
       worstPath +
+        normalizeWaits.reduce((sum, [, state]) => sum + state.Seconds, 0) +
         retryBudget +
         failedLaunches * FAILED_LAUNCH_ALLOWANCE_SECONDS,
     ).toBeLessThan(definition.TimeoutSeconds);
@@ -4265,7 +4512,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
   });
   expect(snapshot.functions.reporting.reserved_concurrency).toBe(1);
   expect(snapshot.workflow).toEqual({
-    timeout_seconds: 25200,
+    timeout_seconds: 32400,
     provider_concurrency: 40,
     platform_version: "LATEST",
   });
@@ -4681,6 +4928,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
           if (
             caught.Output?.includes("launch_failure") ||
             caught.Output?.includes("extraction_failure") ||
+            caught.Output?.includes("normalization_failure") ||
             caught.Output?.includes("workflow_failure")
           ) {
             expect(caught.Output).toContain("$states.errorOutput");
@@ -4701,7 +4949,7 @@ test("workflow controls fixture mode and leaves deadline headroom", () => {
     def.includes("MachinePrepare"),
   )) {
     const parsed = parseDefinition(def);
-    expect(parsed.TimeoutSeconds).toBe(7 * 60 * 60);
+    expect(parsed.TimeoutSeconds).toBe(9 * 60 * 60);
     const fixtureMachine = def.includes("FixtureMachinePrepare");
     walkStates(parsed, (name, state) => {
       if (

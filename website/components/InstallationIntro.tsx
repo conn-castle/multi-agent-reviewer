@@ -80,7 +80,7 @@ export default function InstallationIntro() {
             {commercial ? "Commercial" : "Non-commercial"}
           </h3>
           <div className="price">
-            {commercial ? "$5 / developer / month" : "Free"}
+            {commercial ? "$5 / GitHub account / month" : "Free"}
           </div>
           <p>
             {commercial

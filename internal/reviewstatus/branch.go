@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -35,12 +36,46 @@ type ExtractionReport struct {
 	RetryProbe        *ExtractionRetryProbe `json:"retry_probe,omitempty"`
 }
 
-// ExtractionRetryProbe is used before recording a caught task failure. Static
-// workflow identities bind the AWS task cause to the exact extraction task.
-type ExtractionRetryProbe struct {
+// StageRetryProbe binds an ECS task cause to its immutable workflow identity.
+type StageRetryProbe struct {
 	ClusterARN        string `json:"cluster_arn"`
 	TaskDefinitionARN string `json:"task_definition_arn"`
 	Image             string `json:"image"`
+}
+
+// ExtractionRetryProbe preserves the branch reporting wire contract.
+type ExtractionRetryProbe = StageRetryProbe
+
+// NormalizationRetryProbe asks the same least-privileged host reader to prove
+// a pre-start aggregate pull failure. Fixture flags are frozen by the workflow.
+type NormalizationRetryProbe struct {
+	TaskFailure *TaskFailure    `json:"task_failure"`
+	Task        StageRetryProbe `json:"task"`
+	Fixture     bool            `json:"fixture"`
+	SkipGitHub  bool            `json:"skip_github"`
+}
+
+func (r Reporter) normalizationRetry(ctx context.Context, req cloudstage.PrepareRequest, probe NormalizationRetryProbe, result *Result) error {
+	if probe.TaskFailure == nil {
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "normalization retry probe requires a task failure"}
+	}
+	raw, retry := launchreconcile.PrestartPullRequest(probe.TaskFailure.Error, probe.TaskFailure.Cause, launchreconcile.PullTaskIdentity{ClusterARN: probe.Task.ClusterARN, TaskDefinitionARN: probe.Task.TaskDefinitionARN, Image: probe.Task.Image})
+	if retry {
+		request, err := cloudstage.DecodeNormalize(raw)
+		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.NormalizationAttemptID == req.NormalizationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.StoredInputPath == req.StoredInputPath && request.Recovery == nil
+		if req.StoredInput != nil {
+			retry = retry && reflect.DeepEqual(request.StoredInput, req.StoredInput) && len(request.Providers) == 0
+		} else {
+			// Only fixture aggregates carry the full roster instead of a verified
+			// immutable execution-input descriptor. Compare all instance identities.
+			retry = retry && probe.Fixture && request.StoredInput == nil && reflect.DeepEqual(request.Providers, req.Providers)
+		}
+	}
+	if retry {
+		slog.WarnContext(ctx, "normalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.NormalizationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
+	}
+	*result = Result{RunID: req.RunID, NormalizationRetry: &retry}
+	return nil
 }
 
 // TaskFailure is a caught Step Functions task error name and cause.

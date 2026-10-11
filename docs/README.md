@@ -32,16 +32,18 @@ Some optional qualification gates and local Muse diagnostic mirroring have
 roles also have [broader authority than individual run requests](architecture.md#trust-and-credentials).
 These are stated limits, not guarantees provided by the documentation.
 
-## Proposed experience
+## Current and planned experience
 
 [User experience design](user-experience.md) records the agreed direction and
 open design work for multiagentreviewer.com, browser installation, licensing,
-Clerk sign-in, and Stripe billing. The approved public website is implemented in
-[website/](../website/README.md) and deployed through Amplify. AWS browser
-installation, dashboard redesign, and billing remain subsequent work. The
-[implementation plan](account-and-installation-plan.md) maps that work to
-delivery and validation gates; the [licensing API specification](licensing-api.md)
-documents the approved flow, which remains to be implemented and qualified.
+Clerk sign-in, and Stripe billing. The public website, account workspace,
+installation linking, and account-wide original trial storage are implemented,
+deployed, and qualified; see [website/](../website/README.md). AWS browser
+installation, dashboard redesign, Stripe billing, and review admission remain
+subsequent work. The [implementation plan](account-and-installation-plan.md)
+maps those remaining delivery and validation gates; the
+[licensing API specification](licensing-api.md) distinguishes implemented
+linking and trial storage from remaining Stripe access states and review admission.
 
 ## Historical evidence
 

@@ -31,6 +31,45 @@ func TestMuseExpiredLoginReturnsReconnectGuidance(t *testing.T) {
 	}
 }
 
+func TestNativeAntigravityQuotaRequiresStructuredIndividualLimit(t *testing.T) {
+	const notice = "Model request failed: Individual quota reached. Resets in 75h0m2s; private@example.test"
+	valid := antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "http", notice)
+	for _, tc := range []struct {
+		name, provider, stderr, stdout, want string
+	}{
+		{"structured quota", Antigravity, valid, "", "subscription usage limit was reached; vendor reports reset in 75h0m2s"},
+		{"without reset", Antigravity, antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "http", "Individual quota reached. private@example.test"), "", "subscription usage limit was reached"},
+		{"invalid reset", Antigravity, antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "http", "Individual quota reached. Resets in private@example.test"), "", "subscription usage limit was reached"},
+		{"service capacity", Antigravity, antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "http", "model capacity exhausted"), "", ""},
+		{"project quota", Antigravity, antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "http", "quota for project private-project exceeded"), "", ""},
+		{"wrong status", Antigravity, antigravityQuotaDiagnostic("UNAVAILABLE", 429, "http", notice), "", ""},
+		{"wrong code", Antigravity, antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 503, "http", notice), "", ""},
+		{"wrong code kind", Antigravity, antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "grpc", notice), "", ""},
+		{"unframed notice", Antigravity, notice, "", ""},
+		{"malformed diagnostic", Antigravity, `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","short_error":"Individual quota reached."`, "", ""},
+		{"review prose", Antigravity, "", valid, ""},
+		{"different provider", Codex, valid, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ClassifyNativeFailure(tc.provider, "print", ProcessResult{ExitCode: 3, Stderr: []byte(tc.stderr), Stdout: []byte(tc.stdout)}, nil)
+			var failed *Error
+			if !errors.As(err, &failed) {
+				t.Fatalf("expected terminal native error: %v", err)
+			}
+			if tc.want != "" {
+				if failed.Classification != UsageLimit || failed.Reason != "native_usage_limit" || failed.Message != tc.want {
+					t.Fatalf("individual quota not classified: %v", err)
+				}
+			} else if failed.Classification != NativeFailed {
+				t.Fatalf("unproven quota promoted to usage limit: %v", err)
+			}
+			if failed.ExitCode == nil || *failed.ExitCode != 3 {
+				t.Fatal("native exit code lost")
+			}
+		})
+	}
+}
+
 func TestInvocationRuntimeProjectsCredentialsNotAuthSource(t *testing.T) {
 	root := t.TempDir()
 	auth := filepath.Join(root, "durable-auth")

@@ -132,7 +132,7 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 		RetryProbe:  &reviewstatus.ExtractionRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: "task", Image: "image"}}
 	detail := reviewstatus.Event{ExecutionARN: arn, Extraction: branch}
 	detail.Detail.ExecutionARN = "PRIVATE_DETAIL_ARN"
-	for _, event := range []reviewstatus.Event{
+	events := []reviewstatus.Event{
 		{ExecutionARN: arn},
 		{ExecutionARN: arn, Extraction: branch, Failed: true},
 		{ExecutionARN: arn, Extraction: branch, ProviderBranch: &reviewstatus.BranchIdentity{}},
@@ -141,14 +141,22 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 		{ExecutionARN: arn, Extraction: branch, WorkflowFailure: &reviewstatus.WorkflowFailure{}},
 		{ExecutionARN: arn, Extraction: branch, FixtureJoin: true},
 		detail,
-	} {
+	}
+	normalization := &reviewstatus.NormalizationRetryProbe{TaskFailure: branch.TaskFailure, Task: *branch.RetryProbe}
+	for _, event := range events[1:] {
+		event.Extraction = nil
+		event.Normalization = normalization
+		events = append(events, event)
+	}
+	events = append(events, reviewstatus.Event{ExecutionARN: arn, Extraction: branch, Normalization: normalization})
+	for _, event := range events {
 		ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "extraction-rejection-request"})
 		if _, err := report(ctx, event); invokeError(t, err).Type != "ReportFailed.invalid_request" {
 			t.Fatalf("Check-writing event accepted: %+v: %v", event, err)
 		}
 	}
 	rejections := records(t, logs, "review_extraction_request_rejected")
-	if len(rejections) != 8 || objects.gets != 0 || objects.lists != 0 || objects.puts != 0 || objects.heads != 0 || strings.Contains(logs.String(), "PRIVATE_DETAIL_ARN") || strings.Contains(logs.String(), "invalid cause") {
+	if len(rejections) != len(events) || objects.gets != 0 || objects.lists != 0 || objects.puts != 0 || objects.heads != 0 || strings.Contains(logs.String(), "PRIVATE_DETAIL_ARN") || strings.Contains(logs.String(), "invalid cause") {
 		t.Fatal("rejected event performed reporting work")
 	}
 	for _, record := range rejections {
@@ -166,6 +174,11 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	if err != nil || result.ExtractionRetry == nil || *result.ExtractionRetry || result.Branch != nil {
 		t.Fatalf("retry probe result = %+v, %v", result, err)
 	}
+	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Normalization: normalization})
+	if err != nil || result.NormalizationRetry == nil || *result.NormalizationRetry || result.Branch != nil {
+		t.Fatalf("normalization probe = %+v, %v", result, err)
+	}
+
 }
 
 func TestNewHandlerRejectsInvalidGitHubIdentity(t *testing.T) {
