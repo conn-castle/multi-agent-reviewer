@@ -440,7 +440,7 @@ func SafeDiagnostic(body []byte) bool {
 	if changed {
 		return false
 	}
-	if !json.Valid(body) {
+	if bytes.IndexByte(body, '\n') >= 0 && !json.Valid(body) {
 		for _, line := range bytes.Split(body, []byte("\n")) {
 			safe, changed := redactEvidence(line, nil)
 			zero(safe)
@@ -601,7 +601,10 @@ func redactEvidenceText(raw []byte, secrets []string) ([]byte, bool) {
 			out = bytes.ReplaceAll(out, escaped[1:len(escaped)-1], []byte("[REDACTED]"))
 		}
 	}
-	for _, pattern := range credentialPatterns {
+	for i, pattern := range credentialPatterns {
+		if len(credentialPrefixes[i]) > 0 && !bytes.Contains(out, credentialPrefixes[i]) {
+			continue
+		}
 		out = pattern.ReplaceAll(out, []byte("[REDACTED]"))
 	}
 	for _, pattern := range diagnosticSecrets {
