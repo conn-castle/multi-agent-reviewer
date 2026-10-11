@@ -190,15 +190,26 @@ func (c *Client) call(ctx context.Context, method, path, credential, operation s
 	}
 	return response.StatusCode, nil
 }
-func (c *Client) Start(ctx context.Context, id, label string) (Attempt, error) {
+
+// ValidLabel matches the browser's UTF-16 maxlength and rejects invalid text.
+func ValidLabel(label string) bool {
+	if !utf8.ValidString(label) || strings.IndexFunc(label, unicode.IsControl) >= 0 {
+		return false
+	}
 	units := 0
 	for _, char := range label {
 		units++
 		if char > 0xffff {
 			units++
 		}
+		if units > 80 {
+			return false
+		}
 	}
-	if !uuidPattern.MatchString(id) || !utf8.ValidString(label) || units > 80 || strings.IndexFunc(label, unicode.IsControl) >= 0 {
+	return true
+}
+func (c *Client) Start(ctx context.Context, id, label string) (Attempt, error) {
+	if !uuidPattern.MatchString(id) || !ValidLabel(label) {
 		return Attempt{}, clientFailure("create_link", "invalid_request", 0, "the installation identity or label is invalid", nil)
 	}
 	var attempt Attempt

@@ -155,3 +155,18 @@ func TestClientFailuresRetainSafeDiagnostics(t *testing.T) {
 type clientTestTransport func(*http.Request) (*http.Response, error)
 
 func (f clientTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestValidLabelMatchesUTF16AndRejectsInvalidText(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		valid bool
+	}{
+		{"", true}, {strings.Repeat("a", 80), true}, {strings.Repeat("a", 81), false},
+		{strings.Repeat("😀", 40), true}, {strings.Repeat("😀", 40) + "a", false},
+		{"line\nbreak", false}, {string([]byte{0xff}), false},
+	} {
+		if ValidLabel(tc.label) != tc.valid {
+			t.Fatalf("label validity mismatch: bytes=%d want=%v", len(tc.label), tc.valid)
+		}
+	}
+}

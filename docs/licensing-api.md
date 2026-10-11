@@ -1,8 +1,9 @@
 # Customer-installation licensing API
 
-Status: approved implementation specification; installation linking and trial
-storage are implemented and qualified locally, while Stripe access states and
-review admission remain future work. Hosted qualification is still required.
+Status: installation linking and original trial storage are deployed and
+qualified, as recorded in the [account and installation plan](account-and-installation-plan.md).
+Stripe access states and customer-side review admission remain future work;
+their payment, outage-grace and admission paths still require qualification.
 
 The licensing flow was approved on 2026-10-09. The user clarified that the existing
 approvals stand; writing this specification does not create a new approval
@@ -68,8 +69,8 @@ Response, HTTP 201:
 
 ```json
 {
-  "link_id": "link_example",
-  "approval_url": "https://multiagentreviewer.com/connect?code=ABCD-EFGH",
+  "link_id": "5920965c-2ff7-4b42-991f-bb7fb7aefea5",
+  "approval_url": "https://multiagentreviewer.com/connect?code=0123456789abcdef0123456789abcdef",
   "expires_at": "2026-10-09T17:15:00Z",
   "poll_interval_seconds": 2,
   "claim_secret": "<private random secret>"
@@ -102,7 +103,7 @@ logical installation. An ambiguous failure is never displayed as Connected.
 Only the customer's backend polls this operation:
 
 ```http
-POST /api/installation-links/link_example/claim
+POST /api/installation-links/5920965c-2ff7-4b42-991f-bb7fb7aefea5/claim
 Authorization: Bearer <claim_secret>
 ```
 
@@ -158,8 +159,9 @@ An unused key is revoked on expiration. If key creation succeeds but local
 persistence fails or its response is lost, reconcile keys by the server-issued
 attempt claim and revoke unused keys; do not report approval until delivery
 state is durable. Concurrent approval/claim/cleanup requests must not produce
-two active replacement keys or revoke a completed connection. These failure
-cases require integration qualification before release.
+two active replacement keys or revoke a completed connection. These linking failure
+cases are covered by the qualification recorded in the account and installation
+plan. Billing and customer-side admission require their own qualification.
 
 Clerk keys are created without physical expiration, with names unique to the
 pairing attempt. MAR enforces the delivery deadline before accepting a pending
@@ -267,9 +269,14 @@ review across every linked installation. Repeated calls, different idempotency
 keys, reconnection, changed use declarations and concurrent AWS installations
 never create another trial or move its start/end later. A delayed report from
 an earlier review may correct the start/end earlier; the website then shows
-the corrected dates. Reject malformed or future times, and make this update
-atomic. Existing paid or non-commercial access is not changed by reporting
-the historical start; the response always reflects current licensing.
+the corrected dates. Reject malformed times or timestamps more than five minutes
+ahead of the server clock. Cap accepted future timestamps at server time when
+storing trial dates; keep the original reported timestamp as the idempotency
+identity so a delayed retry remains the same operation. Make this update atomic.
+Require a current commercial use declaration before accepting a start report;
+reject non-commercial requests without writing trial or idempotency records.
+Changing use declarations retains any original commercial trial dates; the
+response always reflects current licensing.
 
 Call only after a genuine review is eligible to proceed and preparation has
 real changes, immediately before agent work. Website visits, linking, the Try

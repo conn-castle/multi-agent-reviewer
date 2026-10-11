@@ -1,6 +1,16 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { readJSONResponse } from "../lib/client-response";
 type Installation = { id: string; label: string; status: string };
+const validInstallations = (value: { installations?: unknown }) =>
+  Array.isArray(value.installations) &&
+  value.installations.every(
+    (item) =>
+      item &&
+      typeof item.id === "string" &&
+      typeof item.label === "string" &&
+      typeof item.status === "string",
+  );
 export default function Installations() {
   const [items, setItems] = useState<Installation[]>([]),
     [loading, setLoading] = useState(true);
@@ -16,9 +26,11 @@ export default function Installations() {
           cache: "no-store",
           signal: AbortSignal.timeout(30_000),
         }),
-        value = await response.json();
-      if (!response.ok)
-        throw new Error(value.message ?? "Installations could not be loaded.");
+        value = await readJSONResponse(
+          response,
+          "Installations could not be loaded. Refresh to try again.",
+          validInstallations,
+        );
       setItems(value.installations);
     } catch (failure) {
       setItems([]);
@@ -51,10 +63,10 @@ export default function Installations() {
           cache: "no-store",
           signal: AbortSignal.timeout(30_000),
         }),
-        value = await response.json();
-      if (!response.ok)
-        throw new Error(
-          value.message ?? "Disconnection could not be confirmed.",
+        value = await readJSONResponse(
+          response,
+          "Disconnection could not be confirmed. Refresh installations before trying again.",
+          validInstallations,
         );
       setItems(value.installations);
       setSelected(null);

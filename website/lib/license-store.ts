@@ -8,6 +8,7 @@ import {
   type AttributeValue,
 } from "@aws-sdk/client-dynamodb";
 import { AccountError } from "./account.ts";
+import { licenseFailureDetails } from "./license-errors.ts";
 
 export type Saved<T> = { pk: string; sk: string; version: number; data: T };
 export type Change = {
@@ -225,7 +226,14 @@ export class LicenseStore {
         ]);
       } catch (error) {
         if (!(error instanceof AccountError && error.status === 409))
-          throw error;
+          console.error(
+            JSON.stringify({
+              level: "error",
+              event: "license_lock_release_failed",
+              lease_expires_at: new Date(lease.data.until).toISOString(),
+              ...licenseFailureDetails(error),
+            }),
+          );
       }
     }
   }

@@ -7,10 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -140,13 +137,15 @@ func (p *LicenseConnection) locked(ctx context.Context, run func(context.Context
 	bounded, cancel := context.WithTimeout(ctx, 24*time.Second)
 	defer cancel()
 	runErr := run(bounded)
-	releaseCtx, releaseCancel := context.WithTimeout(ctx, 2*time.Second)
+	releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer releaseCancel()
 	releaseErr := p.Store.Replace(releaseCtx, "licensing", "lock", lock, Record{Generation: lock.Generation})
-	if runErr != nil {
-		return runErr
+	if releaseErr != nil {
+		operationFailed(releaseCtx, 503, "license_lock_release_failed", releaseErr, "lease_expires_at", lock.Expires)
 	}
-	return releaseErr
+	// Cleanup cannot replace the primary result; the exact-record lease expires
+	// within 45 seconds if its bounded release could not finish.
+	return runErr
 }
 func (p *LicenseConnection) cleanup(ctx context.Context, r Record) (Record, error) {
 	if r.License == nil {
@@ -283,7 +282,13 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string) 
 				return e
 			}
 			if state.AccountID != "" && state.AccountID != license.AccountID {
-				return fail("license_account_changed", "Reconnect using the MAR account previously associated with this installation.", nil)
+				state.Pending = nil
+				state.Cleanup = append(state.Cleanup, licensePrefix+"claim/"+attempt.ID, licensePrefix+"key/"+attempt.ID)
+				if _, e = p.update(ctx, r, state); e != nil {
+					return e
+				}
+				view = licenseView{State: "Connection account mismatch", Message: "Reconnect using the MAR account previously associated with this installation. Your saved connection and original trial are retained."}
+				return fail("license_account_changed", view.Message, nil)
 			}
 			if state.KeyAttempt != "" && state.KeyAttempt != attempt.ID {
 				state.Cleanup = append(state.Cleanup, licensePrefix+"key/"+state.KeyAttempt)
@@ -363,21 +368,8 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 				return
 			}
 		}
-		label := r.PostForm.Get("label")
-		if !utf8.ValidString(label) || len(label) > 320 || strings.IndexFunc(label, unicode.IsControl) >= 0 {
+		if !licensing.ValidLabel(r.PostForm.Get("label")) {
 			reject(r.Context(), w, 400, "license_label_invalid", "Use a label of at most 80 characters without control characters.")
-			return
-		}
-		// HTML maxlength and JavaScript count UTF-16 code units.
-		units := 0
-		for _, c := range label {
-			units++
-			if c > 0xffff {
-				units++
-			}
-		}
-		if units > 80 {
-			reject(r.Context(), w, 400, "license_label_invalid", "Use a label of at most 80 characters.")
 			return
 		}
 	}

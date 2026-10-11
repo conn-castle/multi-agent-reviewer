@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ClientResponseError, readJSONResponse } from "../lib/client-response";
 
 type Preview = {
   link_id: string;
@@ -30,11 +31,17 @@ export default function ConnectApproval({ email }: { email: string }) {
             }
           : {}),
       });
-      const value = await response.json();
-      if (!response.ok)
-        throw new Error(
-          value.message ?? "The connection request could not be loaded.",
-        );
+      const value = await readJSONResponse(
+        response,
+        "The connection request could not be loaded. Refresh status to retry. If the code is invalid or expired, reopen the approval link from your AWS dashboard.",
+        (value) =>
+          typeof value.link_id === "string" &&
+          typeof value.label === "string" &&
+          typeof value.expires_at === "string" &&
+          typeof value.status === "string" &&
+          (value.use === null ||
+            ["commercial", "noncommercial"].includes(value.use)),
+      );
       setPreview(value);
       if (code.current) {
         code.current = null;
@@ -43,6 +50,15 @@ export default function ConnectApproval({ email }: { email: string }) {
         history.replaceState(null, "", url.pathname + url.search);
       }
     } catch (failure) {
+      // Only authoritative invalid/expired responses discard an unbound code.
+      // Network, service and unreadable responses can retry that same code.
+      if (
+        failure instanceof ClientResponseError &&
+        ((failure.status === 400 && failure.code === "invalid_request") ||
+          (failure.status === 404 && failure.code === "link_not_found") ||
+          (failure.status === 410 && failure.code === "link_expired"))
+      )
+        code.current = null;
       setPreview(null);
       setError(
         failure instanceof Error ? failure.message : "Refresh to try again.",
@@ -71,11 +87,12 @@ export default function ConnectApproval({ email }: { email: string }) {
         cache: "no-store",
         signal: AbortSignal.timeout(30_000),
       });
-      const value = await response.json();
-      if (!response.ok)
-        throw new Error(
-          value.message ?? "The approval could not be confirmed.",
-        );
+      await readJSONResponse(
+        response,
+        "The approval could not be confirmed. Refresh status before trying again.",
+        (value) =>
+          value.status === (action === "approve" ? "approved" : "denied"),
+      );
       setResult(action === "approve" ? "approved" : "denied");
     } catch (failure) {
       setError(

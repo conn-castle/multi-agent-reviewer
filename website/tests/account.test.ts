@@ -166,6 +166,33 @@ test("declarations require explicit confirmation and cross-site requests cannot 
   assert.equal(f.records.get("owner-a")!.account.use, "noncommercial");
 });
 
+test("account mutations support the actual local and hosted origin while rejecting foreign origins", async () => {
+  for (const origin of [
+    "http://localhost:3000",
+    "https://branch-preview.amplifyapp.com",
+  ]) {
+    const f = fixture();
+    f.setOwner("owner-a");
+    const request = (source: string) =>
+      new Request(`${origin}/api/account/use`, {
+        method: "POST",
+        headers: { origin: source, "content-type": "application/json" },
+        body: JSON.stringify({
+          use: "commercial",
+          confirmed: true,
+          revision: 0,
+        }),
+      });
+    assert.equal(
+      (await handleAccount(request("https://attacker.example"), f.deps)).status,
+      403,
+    );
+    assert.equal(f.records.size, 0);
+    assert.equal((await handleAccount(request(origin), f.deps)).status, 200);
+    assert.equal(f.records.get("owner-a")?.account.use, "commercial");
+  }
+});
+
 test("public GitHub identities are rechecked before saving; missing emails and renames do not create duplicate seats", async () => {
   const f = fixture();
   await f.call("/use", { revision: 0, use: "commercial", confirmed: true });

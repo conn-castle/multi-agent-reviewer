@@ -537,8 +537,7 @@ function binding(value: unknown): string {
   if (typeof value === "string") return value;
   if (value && typeof value === "object") {
     const join = (value as Record<string, unknown>)["Fn::Join"] as
-      | [string, unknown[]]
-      | undefined;
+      [string, unknown[]] | undefined;
     if (join) return join[1].map(binding).join(join[0]);
   }
   return encodeURIComponent(JSON.stringify(value));
@@ -567,8 +566,7 @@ function walkStates(
   visit: (name: string, state: Record<string, unknown>) => void,
 ): void {
   const states = root.States as
-    | Record<string, Record<string, unknown>>
-    | undefined;
+    Record<string, Record<string, unknown>> | undefined;
   if (!states) {
     return;
   }
@@ -2323,6 +2321,9 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
             };
           }
           if (call.kind === "finalize") {
+            expect(JSON.stringify(call.args)).not.toMatch(
+              /normalization_failure|normalization_retry|CannotPullContainerError/,
+            );
             return aggregateCommitted
               ? { result: {} }
               : {
@@ -2374,6 +2375,9 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
         ).not.toContain("States.TaskFailed");
       }
       expect(calls.filter((c) => c.kind === "finalize")).toHaveLength(1);
+      expect(visited.some((name) => name.endsWith("NormalizeComplete"))).toBe(
+        true,
+      );
       expect(result.orchestration).toBe(
         scenario === "recovers" ? "completed" : "failed",
       );

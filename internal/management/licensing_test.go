@@ -330,3 +330,111 @@ func TestLicenseOwnerAndFormProtectionPrecedesExternalCalls(t *testing.T) {
 		t.Fatal("administrator could inspect owner licensing connection")
 	}
 }
+
+func TestLicenseAccountMismatchClearsOnlyCandidateAndAllowsReconnect(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	initial := f.request("GET", "/license", nil, cookie)
+	token := csrf(t, initial)
+	state, err := f.store.Get(context.Background(), "licensing", "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := *state.License
+	previous.AccountID = "482438be-98c0-4a7a-91f5-8a890a64e053"
+	previous.KeyAttempt = "previous-attempt"
+	previous.Connection = "connected"
+	previous.Use, previous.Status = "commercial", "trial_active"
+	state.License = &previous
+	f.store.records["licensing/state"] = state
+	f.parameters.values[licensePrefix+"key/previous-attempt"] = "previous-private-key"
+	form := url.Values{"csrf": {token}, "action": {"connect"}}
+	if result := f.request("POST", "/license", form, cookie); result.Code != 303 {
+		t.Fatal(result.Code)
+	}
+	f.approved = true
+	result := f.request("GET", "/license", nil, cookie)
+	if result.Code != 503 || !strings.Contains(result.Body.String(), "Connection account mismatch") {
+		t.Fatal(result.Code, result.Body.String())
+	}
+	saved, _ := f.store.Get(context.Background(), "licensing", "state")
+	if saved.License.Pending != nil || saved.License.AccountID != previous.AccountID || saved.License.KeyAttempt != previous.KeyAttempt || saved.License.Status != previous.Status {
+		t.Fatal("candidate rejection replaced the previous connection")
+	}
+	if result := f.request("POST", "/license", form, cookie); result.Code != 303 || f.starts != 2 {
+		t.Fatal("Reconnect remained stuck", result.Code, f.starts)
+	}
+	if f.parameters.values[licensePrefix+"key/"+qaAttempt] != "" || f.parameters.values[licensePrefix+"key/previous-attempt"] != "previous-private-key" {
+		t.Fatal("cleanup failed to isolate the rejected candidate")
+	}
+	noLicenseSecrets(t, f, result)
+}
+
+type licenseReleaseStore struct {
+	ConnectionStore
+	cancel                 context.CancelFunc
+	releaseErr             error
+	releaseContextCanceled bool
+}
+
+func (s *licenseReleaseStore) Get(ctx context.Context, pk, sk string) (Record, error) {
+	if pk == "licensing" && sk == "state" && s.cancel != nil {
+		s.cancel()
+		return Record{}, ctx.Err()
+	}
+	return s.ConnectionStore.Get(ctx, pk, sk)
+}
+func (s *licenseReleaseStore) Replace(ctx context.Context, pk, sk string, before, after Record) error {
+	if pk == "licensing" && sk == "lock" && after.Expires == 0 {
+		s.releaseContextCanceled = ctx.Err() != nil
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.releaseErr != nil {
+			return s.releaseErr
+		}
+	}
+	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
+}
+func TestLicenseLockReleaseOutlivesCanceledClientRequest(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &licenseReleaseStore{ConnectionStore: f.store, cancel: cancel}
+	f.h.Licensing.Store = store
+	r := httptest.NewRequest("GET", f.config.Origin+"/license", nil).WithContext(ctx)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+	if w.Code != 503 {
+		t.Fatal("primary cancellation should remain failed", w.Code)
+	}
+	lock, err := f.store.Get(context.Background(), "licensing", "lock")
+	if err != nil || lock.Expires != 0 || store.releaseContextCanceled {
+		t.Fatal("disconnected request left a busy lease", lock, err)
+	}
+}
+func TestLicenseLockReleaseFailurePreservesSuccessfulHTTPOutcomeAndLogsExpiry(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	logs := captureLogs(t)
+	f.h.Licensing.Store = &licenseReleaseStore{ConnectionStore: f.store, releaseErr: errors.New("PRIVATE_CLEANUP_CAUSE")}
+	w := f.request("GET", "/license", nil, cookie)
+	if w.Code != 200 {
+		t.Fatal("cleanup replaced primary success", w.Code)
+	}
+	lock, _ := f.store.Get(context.Background(), "licensing", "lock")
+	if lock.Expires <= time.Now().Unix() {
+		t.Fatal("failed release must retain the original bounded lease")
+	}
+	found := false
+	for _, record := range logs.all() {
+		if record["level"] == "ERROR" && record["reason"] == "license_lock_release_failed" && record["lease_expires_at"] != nil {
+			found = true
+		}
+	}
+	if !found || strings.Contains(logs.buf.String(), "PRIVATE_CLEANUP_CAUSE") {
+		t.Fatal("cleanup lacks safe actionable ERROR diagnostics")
+	}
+}

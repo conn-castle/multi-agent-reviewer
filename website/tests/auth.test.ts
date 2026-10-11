@@ -6,8 +6,11 @@ import { authenticationConfigured } from "../lib/auth.ts";
 
 test("request authentication reads a decrypted Clerk secret without placing it in output", async (context) => {
   const original = { ...process.env };
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
   const calls: unknown[] = [];
   const errors: string[] = [];
+  let dependencyUnavailable = false;
   context.mock.method(console, "error", (value: unknown) =>
     errors.push(String(value)),
   );
@@ -19,6 +22,19 @@ test("request authentication reads a decrypted Clerk secret without placing it i
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     calls.push(JSON.parse(Buffer.concat(chunks).toString()));
+    if (dependencyUnavailable) {
+      response.writeHead(503, {
+        "content-type": "application/x-amz-json-1.1",
+        "x-amzn-requestid": "fixture-ssm-request",
+      });
+      response.end(
+        JSON.stringify({
+          __type: "ServiceUnavailable",
+          message: "SyntheticServerCredential must stay private",
+        }),
+      );
+      return;
+    }
     response.writeHead(200, {
       "content-type": "application/x-amz-json-1.1",
     });
@@ -62,15 +78,47 @@ test("request authentication reads a decrypted Clerk secret without placing it i
     ]) {
       delete process.env.CLERK_SECRET_KEY;
       parameter = invalid;
-      await assert.rejects(authenticationConfigured(), {
-        message: "Website authentication could not be configured.",
-      });
+      assert.equal(await authenticationConfigured(), false);
       assert.equal(process.env.CLERK_SECRET_KEY, undefined);
       assert.equal(
         JSON.parse(errors.at(-1)!).event,
         "website_auth_configuration_failed",
       );
+      assert.equal(JSON.parse(errors.at(-1)!).level, "error");
+      const count: number = calls.length;
+      assert.deepEqual(
+        await Promise.all(
+          Array.from({ length: 5 }, () => authenticationConfigured()),
+        ),
+        Array(5).fill(false),
+      );
+      assert.equal(calls.length, count);
+      now += 5001;
     }
+    parameter = {
+      Type: "SecureString",
+      Value: "sk_test_SyntheticServerCredential",
+    };
+    assert.deepEqual(
+      await Promise.all(
+        Array.from({ length: 5 }, () => authenticationConfigured()),
+      ),
+      Array(5).fill(true),
+    );
+    assert.equal(process.env.CLERK_SECRET_KEY, parameter.Value);
+    delete process.env.CLERK_SECRET_KEY;
+    delete process.env.MAR_AWS_REGION;
+    assert.equal(await authenticationConfigured(), false);
+    assert.equal(JSON.parse(errors.at(-1)!).operation, "configure_client");
+    process.env.MAR_AWS_REGION = "us-east-1";
+    now += 5001;
+    dependencyUnavailable = true;
+    assert.equal(await authenticationConfigured(), false);
+    assert.equal(JSON.parse(errors.at(-1)!).operation, "read_parameter");
+    assert.equal(
+      JSON.parse(errors.at(-1)!).aws_request_id,
+      "fixture-ssm-request",
+    );
     assert.doesNotMatch(errors.join("\n"), /SyntheticServerCredential/);
   } finally {
     for (const key of Object.keys(process.env))

@@ -2575,6 +2575,17 @@ function guardedPullFlow(
   const prefix = stage === "Extract" ? "extraction" : "normalization";
   const failure = `${prefix}_failure`;
   const retry = `${prefix}_retry`;
+  // Aggregate reporting derives failures from durable completion artifacts.
+  // Branch extraction reporting still needs its caught ECS failure contract.
+  const completed =
+    stage === "Normalize"
+      ? new sfn.Pass(scope, `${id}${stage}Complete`, {
+          queryLanguage: sfn.QueryLanguage.JSONATA,
+          outputs: `{% $sift($states.input, function($v, $k) {$k != "${failure}" and $k != "${retry}"}) %}`,
+        })
+      : undefined;
+  completed?.next(next);
+  const exit = completed ?? next;
   let first!: sfn.CustomState;
   let previousRetryInput: sfn.Pass | undefined;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -2591,12 +2602,15 @@ function guardedPullFlow(
     );
     if (attempt === 0) first = launch;
     if (previousRetryInput) previousRetryInput.next(launch);
-    launch.next(next);
+    launch.next(exit);
     const caught = {
       outputs: `{% $merge([$states.input, {"${failure}": $states.errorOutput}]) %}`,
     };
     if (attempt === 2) {
-      launch.addCatch(next, caught);
+      launch.addCatch(
+        exit,
+        stage === "Normalize" ? { outputs: "{% $states.input %}" } : caught,
+      );
       break;
     }
     const probe = stageRetryProbe(
@@ -2621,8 +2635,8 @@ function guardedPullFlow(
       sfn.Condition.jsonata(`{% $states.input.${retry} = true %}`),
       wait,
     );
-    decision.otherwise(next);
-    probe.addCatch(next, { outputs: "{% $states.input %}" });
+    decision.otherwise(exit);
+    probe.addCatch(exit, { outputs: "{% $states.input %}" });
     const retryInput = new sfn.Pass(
       scope,
       `${id}${stage}RetryInput${attempt + 1}`,

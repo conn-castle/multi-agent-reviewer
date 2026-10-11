@@ -12,7 +12,7 @@ browser installation workflow are not implemented.
 - MAR runs in the customer's own AWS account. The customer's installation
   controls repository access and provider credentials.
 - One full-featured, source-available product is free for non-commercial use
-  and $5/developer/month for commercial use, with no minimum spend. Both plans
+  and $5/licensed GitHub account/month for commercial use, with no minimum spend. Both plans
   include the same browser installation, full UI, and all supported reviewers.
 - Commercial use has a 14-day free trial that starts when the first real review
   starts, preserving trial time while the user installs MAR and connects
@@ -92,8 +92,8 @@ mockups are not evidence of the actual console experience.
 
 | Screen                    | What the user sees                                                                                                                                                                           | Main action                                   | Next destination                                             |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------ |
-| Public home               | Independent PR reviews using existing provider accounts, customer-owned AWS deployment, free non-commercial use, and $5/developer/month commercial use with no minimum after a no-card trial | Get started                                   | Use declaration                                              |
-| Use declaration           | Commercial-use question, the $5/developer/month warning after the trial, or the non-commercial confirmation checkbox                                                                         | Continue                                      | Installation introduction for either plan                    |
+| Public home               | Independent PR reviews using existing provider accounts, customer-owned AWS deployment, free non-commercial use, and $5/licensed GitHub account/month commercial use with no minimum after a no-card trial | Get started                                   | Use declaration                                              |
+| Use declaration           | Commercial-use question, the $5/licensed GitHub account/month warning after the trial, or the non-commercial confirmation checkbox                                                                         | Continue                                      | Installation introduction for either plan                    |
 | Installation introduction | What will be installed, required AWS permissions, required GitHub access, provider accounts, and the distinction between AWS charges, MAR licensing, and provider usage                      | Continue to AWS                               | AWS browser installation                                     |
 | AWS installation          | Account, region, resources, permissions approval, deployment progress, and actionable failures                                                                                               | Approve installation, then Open MAR           | Setup in the customer's installation                         |
 | Connect GitHub            | Choose the GitHub App's personal or organization owner, approve App creation, and select authorized repositories                                                                             | Connect GitHub                                | Dashboard sign-in using the newly created customer-owned App |
@@ -122,7 +122,7 @@ can continue.
 
 Ask at the start: Will you use MAR for commercial purposes?
 
-Explain alongside the choice: Commercial use costs $5/developer/month after
+Explain alongside the choice: Commercial use costs $5/licensed GitHub account/month after
 your 14-day free trial, with no minimum spend. No payment card is required to
 try MAR. AWS costs and provider usage are separate.
 
@@ -139,7 +139,7 @@ incompatible with the [Open Source Definition](https://opensource.org/osd).
 | Plan           | Price                                                        | Product access                                             |
 | -------------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
 | Non-commercial | Free                                                         | Browser installation, full UI, and all supported reviewers |
-| Commercial     | $5/developer/month, no minimum, after a 14-day no-card trial | The same product, with ongoing commercial-use rights       |
+| Commercial     | $5/licensed GitHub account/month, no minimum, after a 14-day no-card trial | The same product, with ongoing commercial-use rights       |
 
 For pricing, one seat licenses one GitHub account that authors commercial PRs
 MAR reviews, counted once across repositories and linked AWS accounts. Human
@@ -179,20 +179,24 @@ provider credentials, AWS credentials or organization rosters to our service.
 Use existing Clerk website sign-in and Clerk-managed installation API keys,
 rather than building our own OAuth service. Drop the proposed `/v1` prefix.
 Automatic browser linking, the four-operation licensing flow and private
-credential delivery are approved, as described below. Their retry/failure
-mechanics still require implementation qualification.
+credential delivery are approved, as described below. Installation linking, private
+credential delivery and original trial storage are deployed and qualified, as
+recorded in the [account and installation plan](account-and-installation-plan.md).
+Billing and customer-side review admission remain planned.
 
 This direction was approved on 2026-10-09. The user clarified that the existing
 licensing and interface approvals stand; writing a more detailed implementation
 specification does not create another approval gate. Ask again only for a
 substantive change to approved behavior or data boundaries. The website
-account-management interface is approved; pairing and refresh/retry mechanics
-still require qualification. The 14-day no-card trial and access to the
+account-management interface and pairing/refresh/retry mechanics are deployed
+and qualified; billing and customer-side admission still require implementation
+and qualification. The 14-day no-card trial and access to the
 dashboard/history are preserved.
 
 There is no middle tier or per-repository charge in the launch offer. The
-approved account-management behavior is defined below; no billing or licensing
-implementation exists yet.
+approved account-management behavior is defined below. Account purpose, GitHub
+selections, installation linking and trial storage are implemented; Stripe
+billing and customer-side review eligibility remain future work.
 
 The concrete [account and installation implementation plan](account-and-installation-plan.md)
 maps the approved screens to the existing website/customer-AWS boundaries and
@@ -201,12 +205,15 @@ records payloads, automatic credential delivery, recovery and data exposure
 for the approved flow. The first-review timestamp is an implementation detail
 that preserves the agreed trial timing during an outage without changing
 outage grace or exposing PR data; it was added during specification, not part
-of the earlier outline. No implementation or live qualification is claimed.
+of the earlier outline. Hosted qualification of the implemented account and
+linking slice is recorded in the implementation plan; the remaining billing
+and customer-side admission behavior still requires qualification.
 
 ## Approved website account management
 
 Approved on 2026-10-09 after review of the account-management prototype. This
-describes the intended website interface, not implemented functionality.
+describes the approved website interface. Account settings, Licensed accounts
+and Installations are implemented; Billing and purchase actions remain planned.
 
 Use a persistent application sidebar with Licensed accounts, Billing,
 Installations and Account settings. Keep the marketing website's logo, Inter

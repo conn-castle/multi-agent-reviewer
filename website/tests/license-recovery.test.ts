@@ -1,0 +1,846 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  DynamoDBClient,
+  GetItemCommand,
+  CreateTableCommand,
+  QueryCommand,
+  TransactWriteItemsCommand,
+  type AttributeValue,
+} from "@aws-sdk/client-dynamodb";
+import { LicenseStore, change } from "../lib/license-store.ts";
+import {
+  Licensing,
+  hash,
+  scopes,
+  type Keys,
+  type Delivery,
+} from "../lib/licensing.ts";
+import { handleLicense } from "../lib/license-http.ts";
+import { AccountError } from "../lib/account.ts";
+
+// SDK boundary fixture: persistent items and optimistic conditions, with an
+// independent fault only when a lease release reaches the database.
+function database() {
+  const items = new Map<string, Record<string, AttributeValue>>();
+  let releaseFailure: Error | undefined;
+  const identity = (key: Record<string, AttributeValue>) =>
+    `${key.pk.S}/${key.sk.S}`;
+  const client = {
+    async send(
+      command: GetItemCommand | QueryCommand | TransactWriteItemsCommand,
+    ) {
+      if (command instanceof GetItemCommand)
+        return { Item: items.get(identity(command.input.Key!)) };
+      if (command instanceof QueryCommand) {
+        const pk = command.input.ExpressionAttributeValues![":pk"].S;
+        const prefix =
+          command.input.ExpressionAttributeValues![":prefix"]?.S ?? "";
+        return {
+          Items: [...items.values()]
+            .filter((v) => v.pk.S === pk && v.sk.S!.startsWith(prefix))
+            .sort((a, b) => a.sk.S!.localeCompare(b.sk.S!))
+            .slice(0, command.input.Limit),
+        };
+      }
+      const conditional = () =>
+        Object.assign(new Error("Conditional conflict"), {
+          name: "TransactionCanceledException",
+          CancellationReasons: [{ Code: "ConditionalCheckFailed" }],
+        });
+      for (const item of command.input.TransactItems!) {
+        if (item.ConditionCheck) {
+          const check = item.ConditionCheck,
+            current = items.get(identity(check.Key!));
+          if (
+            current?.data.S !== check.ExpressionAttributeValues![":data"].S ||
+            Number(current?.leaseUntil?.N) <=
+              Number(check.ExpressionAttributeValues![":now"].N)
+          )
+            throw conditional();
+          continue;
+        }
+        const write = item.Put ?? item.Delete!;
+        const key = item.Put?.Item ?? item.Delete!.Key!;
+        const current = items.get(identity(key!));
+        if (
+          write.ConditionExpression === "attribute_not_exists(pk)"
+            ? current
+            : current?.version.N !==
+              write.ExpressionAttributeValues?.[":version"].N
+        )
+          throw conditional();
+        if (item.Put?.Item?.leaseUntil?.N === "0" && releaseFailure)
+          throw releaseFailure;
+      }
+      for (const item of command.input.TransactItems!) {
+        if (item.Put)
+          items.set(identity(item.Put.Item!), structuredClone(item.Put.Item!));
+        if (item.Delete) items.delete(identity(item.Delete.Key!));
+      }
+      return {};
+    },
+  } as unknown as DynamoDBClient;
+  return {
+    client,
+    items,
+    failRelease: (failure?: Error) => {
+      releaseFailure = failure;
+    },
+  };
+}
+
+test("lease cleanup failure retains committed result or primary error, logs safe ERROR and remains busy until expiry", async (t) => {
+  for (const primaryFails of [false, true]) {
+    const db = database();
+    let now = Date.parse("2026-10-11T04:00:00Z");
+    const store = new LicenseStore(db.client, "fixture", () => now);
+    const logs: string[] = [];
+    const logger = t.mock.method(console, "error", (value: unknown) =>
+      logs.push(String(value)),
+    );
+    const releaseFailure = Object.assign(
+      new Error("private-token-should-not-leak"),
+      {
+        name: "ProvisionedThroughputExceededException",
+        $metadata: { requestId: "fixture-request", httpStatusCode: 400 },
+      },
+    );
+    db.failRelease(releaseFailure);
+    const primary = new Error("original operation failed");
+    const operation = store.lock(
+      "private-installation",
+      () => now,
+      async () => {
+        if (primaryFails) throw primary;
+        await store.save([change("committed-license", { connected: true })]);
+        return { connected: true };
+      },
+    );
+    if (primaryFails)
+      await assert.rejects(
+        operation,
+        (failure: unknown) => failure === primary,
+      );
+    else {
+      assert.deepEqual(await operation, { connected: true });
+      assert.deepEqual((await store.get("committed-license"))?.data, {
+        connected: true,
+      });
+    }
+    assert.equal(logs.length, 1);
+    const diagnostic = JSON.parse(logs[0]);
+    assert.equal(diagnostic.level, "error");
+    assert.equal(diagnostic.event, "license_lock_release_failed");
+    assert.equal(diagnostic.dependency_request_id, "fixture-request");
+    assert.equal(
+      diagnostic.lease_expires_at,
+      new Date(now + 120_000).toISOString(),
+    );
+    assert.doesNotMatch(
+      logs.join("\n"),
+      /private-token|private-installation|original operation failed/,
+    );
+    let acquired = false;
+    await assert.rejects(
+      store.lock(
+        "private-installation",
+        () => now,
+        async () => {
+          acquired = true;
+        },
+      ),
+      (failure: unknown) =>
+        failure instanceof AccountError && failure.code === "connection_busy",
+    );
+    assert.equal(acquired, false);
+    now += 120_001;
+    db.failRelease();
+    assert.equal(
+      await store.lock(
+        "private-installation",
+        () => now,
+        async () => "recovered",
+      ),
+      "recovered",
+    );
+    logger.mock.restore();
+  }
+});
+
+test("trial HTTP boundary accepts bounded skew without extending first or existing trial and retains raw idempotency identity", async (t) => {
+  const db = database();
+  let now = Date.parse("2026-10-11T04:00:00Z");
+  const store = new LicenseStore(db.client, "fixture", () => now);
+  let use: "commercial" | "noncommercial" = "commercial";
+  const service = new Licensing({
+    store,
+    keys: {} as Keys,
+    delivery: {} as Delivery,
+    now: () => now,
+    origin: "https://multiagentreviewer.com",
+    account: async (id) => ({
+      id,
+      owner: "fixture-owner",
+      use,
+      revision: 0,
+      createdAt: new Date(now).toISOString(),
+    }),
+  });
+  const registration = {
+    installation: "fixture",
+    account: "fixture-account",
+    owner: "fixture-owner",
+    link: "fixture-link",
+    keyId: "fixture-key",
+    status: "active" as const,
+    license: await service.license({ account: "fixture-account" }),
+  };
+  t.mock.method(service, "authenticate", async () => registration);
+  const call = (started: string, operation = crypto.randomUUID()) =>
+    handleLicense(
+      new Request("https://multiagentreviewer.com/api/license/trial-start", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer synthetic-installation-credential",
+          "idempotency-key": operation,
+        },
+        body: JSON.stringify({ started_at: started }),
+      }),
+      async () => service,
+    );
+  use = "noncommercial";
+  assert.equal((await call(new Date(now).toISOString())).status, 409);
+  assert.equal(
+    db.items.size,
+    0,
+    "noncommercial calls must not write trial or operation rows",
+  );
+  use = "commercial";
+  for (const invalid of [
+    new Date(now + 300_001).toISOString(),
+    "2026-02-31T01:00:00Z",
+    "not-a-date",
+  ])
+    assert.equal((await call(invalid)).status, 400);
+  assert.equal(
+    (await service.license(registration)).status,
+    "trial_not_started",
+  );
+  const original = new Date(now).toISOString(),
+    fast = new Date(now + 300_000).toISOString(),
+    operation = crypto.randomUUID();
+  const started = await call(fast, operation);
+  assert.equal(started.status, 200);
+  const first = await started.json();
+  assert.equal(first.trial_started_at, original);
+  assert.equal(Date.parse(first.trial_ends_at), now + 14 * 24 * 60 * 60 * 1000);
+  use = "noncommercial";
+  const rowCount = db.items.size;
+  assert.equal((await call(original)).status, 409);
+  assert.equal(db.items.size, rowCount);
+  use = "commercial";
+  assert.deepEqual(
+    await service.license(registration),
+    first,
+    "switching use must retain original commercial dates",
+  );
+  now += 1000;
+  assert.deepEqual(
+    await (await call(fast, operation)).json(),
+    first,
+    "replaying the same raw future timestamp must be idempotent after the server clock advances",
+  );
+  assert.equal((await call(original, operation)).status, 409);
+  assert.deepEqual(
+    await (await call(new Date(now + 1).toISOString())).json(),
+    first,
+    "later reports cannot move original trial dates",
+  );
+  const earlier = new Date(now - 60_000).toISOString();
+  const corrected = await (await call(earlier)).json();
+  assert.equal(corrected.trial_started_at, earlier);
+  assert.equal(
+    Date.parse(corrected.trial_ends_at),
+    Date.parse(earlier) + 14 * 24 * 60 * 60 * 1000,
+  );
+});
+
+test("a stale lease release cannot clear a newer owner or mask the original outcome", async (t) => {
+  const db = database();
+  let now = Date.parse("2026-10-11T04:00:00Z");
+  const store = new LicenseStore(db.client, "fixture", () => now);
+  const logs: string[] = [];
+  t.mock.method(console, "error", (value: unknown) => logs.push(String(value)));
+  const result = await store.lock(
+    "installation",
+    () => now,
+    async (lease) => {
+      // Another invocation legitimately acquires the expired lease.
+      now += 120_001;
+      const newer = {
+        pk: { S: lease.pk },
+        sk: { S: lease.sk },
+        version: { N: String(lease.version + 1) },
+        data: {
+          S: JSON.stringify({ token: "new-owner", until: now + 120_000 }),
+        },
+        leaseUntil: { N: String(now + 120_000) },
+      };
+      db.items.set(`${lease.pk}/${lease.sk}`, newer);
+      return "original result";
+    },
+  );
+  assert.equal(result, "original result");
+  assert.equal(
+    (await store.get<{ token: string }>("license-lock/installation"))?.data
+      .token,
+    "new-owner",
+  );
+  assert.deepEqual(
+    logs,
+    [],
+    "conditional stale-owner release remains an expected conflict",
+  );
+  await assert.rejects(
+    store.lock(
+      "installation",
+      () => now,
+      async () => "must-not-run",
+    ),
+    (failure: unknown) =>
+      failure instanceof AccountError && failure.code === "connection_busy",
+  );
+});
+
+test("maintenance keeps failed jobs queued, continues independent expired links, logs ERROR and fails the invocation", async (t) => {
+  const db = database(),
+    now = Date.parse("2026-10-11T04:00:00Z");
+  const store = new LicenseStore(db.client, "fixture", () => now);
+  const logs: string[] = [];
+  t.mock.method(console, "error", (value: unknown) => logs.push(String(value)));
+  const service = new Licensing({
+    store,
+    now: () => now,
+    origin: "https://multiagentreviewer.com",
+    account: async () => {
+      throw Error("not used");
+    },
+    delivery: {} as Delivery,
+    keys: {
+      revoke: async () => {
+        throw Object.assign(Error("private-key-failure"), {
+          operation: "revoke",
+          status: 503,
+        });
+      },
+    } as unknown as Keys,
+  });
+  const link = {
+    id: "expired",
+    installation: "expired-installation",
+    label: "fixture",
+    claimHash: "hash",
+    expires: now - 1,
+    status: "pending",
+  };
+  await store.save([
+    change(
+      "license-maintenance",
+      { revoke: "failed-private-key" },
+      null,
+      "000000000000000/revoke/failed",
+    ),
+    change(
+      "license-maintenance",
+      { link: "missing-link" },
+      null,
+      "000000000000001/link/missing",
+    ),
+    change(
+      "license-maintenance",
+      { link: link.id },
+      null,
+      "000000000000002/link/expired",
+    ),
+    change("link/expired", link),
+    change("installation/expired-installation", {
+      id: link.installation,
+      status: "pending",
+      pending: link.id,
+    }),
+  ]);
+  await assert.rejects(
+    service.cleanup(),
+    (failure: unknown) =>
+      failure instanceof AggregateError && failure.errors.length === 2,
+  );
+  assert.equal(
+    (await store.get<{ status: string }>("link/expired"))?.data.status,
+    "expired",
+  );
+  assert.equal(
+    (await store.get<{ pending?: string }>("installation/expired-installation"))
+      ?.data.pending,
+    undefined,
+  );
+  assert.equal(
+    await store.get("license-maintenance", "000000000000002/link/expired"),
+    null,
+  );
+  const retained = await store.list<{ revoke?: string; link?: string }>(
+    "license-maintenance",
+  );
+  assert.equal(retained.length, 2);
+  assert.ok(retained.some((job) => job.data.revoke === "failed-private-key"));
+  assert.ok(retained.some((job) => job.data.link === "missing-link"));
+  assert.ok(
+    retained.every((job) => Number(job.sk.split("/")[0]) === now + 60_000),
+  );
+  assert.equal(logs.length, 2);
+  assert.ok(logs.every((v) => JSON.parse(v).level === "error"));
+  assert.ok(logs.every((v) => /^[a-f0-9]{64}$/.test(JSON.parse(v).job_id)));
+  assert.doesNotMatch(
+    logs.join("\n"),
+    /private-key|missing-link|expired-installation/,
+  );
+});
+
+test("reconnect shows pending delivery without reviving disconnected keys or invalidating connected keys", async () => {
+  for (const status of ["disconnected", "connected"] as const) {
+    const db = database(),
+      now = Date.parse("2026-10-11T04:00:00Z");
+    const store = new LicenseStore(db.client, "fixture", () => now);
+    const account = {
+      id: "account",
+      owner: "owner",
+      use: "commercial" as const,
+      revision: 0,
+      createdAt: new Date(now).toISOString(),
+    };
+    const secret = "synthetic-existing-installation-key",
+      keyId = "existing-key";
+    const link = {
+      id: "reconnect",
+      installation: "installation",
+      label: "fixture",
+      claimHash: "claim",
+      expires: now + 60_000,
+      status: "pending",
+    };
+    const service = new Licensing({
+      store,
+      now: () => now,
+      origin: "https://multiagentreviewer.com",
+      account: async () => account,
+      delivery: {} as Delivery,
+      keys: {
+        verify: async () => ({
+          id: keyId,
+          subject: account.owner,
+          scopes,
+          revoked: false,
+          expired: false,
+          claims: {
+            mar_account_id: account.id,
+            mar_installation_id: link.installation,
+            mar_link_id: "previous",
+          },
+        }),
+      } as unknown as Keys,
+    });
+    await store.save([
+      change("link/reconnect", link),
+      change("installation/installation", {
+        id: link.installation,
+        label: "fixture",
+        account: account.id,
+        owner: account.owner,
+        status,
+        keyId,
+        keyHash: hash(secret),
+      }),
+      change(`license-key/${hash(secret)}`, {
+        installation: link.installation,
+        account: account.id,
+        owner: account.owner,
+        link: "previous",
+        keyId,
+        status: status === "connected" ? "active" : "disconnected",
+      }),
+      change(
+        "account/account",
+        { installation: link.installation },
+        null,
+        "installation/installation",
+      ),
+    ]);
+    await service.approve(link.id, account, false);
+    assert.equal(
+      (await service.installations(account))[0].status,
+      status === "connected" ? "connected" : "pending",
+    );
+    if (status === "disconnected")
+      await assert.rejects(
+        service.authenticate(secret),
+        (failure: unknown) =>
+          failure instanceof AccountError &&
+          failure.code === "installation_disconnected",
+      );
+    else
+      assert.equal(
+        (await service.authenticate(secret)).license.status,
+        "trial_not_started",
+      );
+  }
+});
+
+for (const realDatabase of [false, true]) {
+  test(
+    `maintenance rotates more than 50 permanent failures so later due work completes (${realDatabase ? "real DynamoDB" : "SDK fixture"})`,
+    {
+      skip:
+        realDatabase && !process.env.MAR_TEST_DYNAMODB_ENDPOINT
+          ? "Requires a disposable loopback DynamoDB endpoint."
+          : false,
+    },
+    async (t) => {
+      const now = Date.now();
+      let store: LicenseStore;
+      if (realDatabase) {
+        const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT!;
+        assert.ok(
+          ["localhost", "127.0.0.1", "[::1]"].includes(
+            new URL(endpoint).hostname,
+          ),
+        );
+        const client = new DynamoDBClient({
+          endpoint,
+          region: "us-east-1",
+          credentials: {
+            accessKeyId: "synthetic",
+            secretAccessKey: "synthetic",
+          },
+          maxAttempts: 2,
+        });
+        t.after(() => client.destroy());
+        const table = `mar-maintenance-fairness-${crypto.randomUUID()}`;
+        await client.send(
+          new CreateTableCommand({
+            TableName: table,
+            BillingMode: "PAY_PER_REQUEST",
+            AttributeDefinitions: [
+              { AttributeName: "pk", AttributeType: "S" },
+              { AttributeName: "sk", AttributeType: "S" },
+            ],
+            KeySchema: [
+              { AttributeName: "pk", KeyType: "HASH" },
+              { AttributeName: "sk", KeyType: "RANGE" },
+            ],
+          }),
+        );
+        store = new LicenseStore(client, table, () => now);
+      } else store = new LicenseStore(database().client, "fixture", () => now);
+      const logs: string[] = [];
+      t.mock.method(console, "error", (v: unknown) => logs.push(String(v)));
+      let attempts = 0;
+      const service = new Licensing({
+        store,
+        now: () => now,
+        origin: "https://multiagentreviewer.com",
+        account: async () => {
+          throw Error("not used");
+        },
+        delivery: {} as Delivery,
+        keys: {
+          revoke: async () => {
+            attempts++;
+            throw Error("synthetic persistent revoke failure");
+          },
+        } as unknown as Keys,
+      });
+      const link = {
+        id: "independent-expired",
+        installation: "independent-installation",
+        label: "fixture",
+        claimHash: "hash",
+        expires: now - 1,
+        status: "pending",
+      };
+      await store.save([
+        ...Array.from({ length: 51 }, (_, i) =>
+          change(
+            "license-maintenance",
+            { revoke: `failed-${i}` },
+            null,
+            `000000000000000/revoke/${String(i).padStart(3, "0")}`,
+          ),
+        ),
+        change("link/independent-expired", link),
+        change("installation/independent-installation", {
+          id: link.installation,
+          status: "pending",
+          pending: link.id,
+        }),
+        change(
+          "license-maintenance",
+          { link: link.id },
+          null,
+          `${String(now - 1).padStart(15, "0")}/${link.id}`,
+        ),
+      ]);
+      await assert.rejects(
+        service.cleanup(),
+        (failure: unknown) =>
+          failure instanceof AggregateError && failure.errors.length === 50,
+      );
+      assert.equal(
+        (await store.get<{ status: string }>("link/independent-expired"))?.data
+          .status,
+        "pending",
+      );
+      await assert.rejects(
+        service.cleanup(),
+        (failure: unknown) =>
+          failure instanceof AggregateError && failure.errors.length === 1,
+      );
+      assert.equal(
+        (await store.get<{ status: string }>("link/independent-expired"))?.data
+          .status,
+        "expired",
+      );
+      const retained = await store.list<{ revoke: string }>(
+        "license-maintenance",
+      );
+      assert.equal(retained.length, 51, "every failed job remains durable");
+      assert.equal(new Set(retained.map((job) => job.data.revoke)).size, 51);
+      assert.ok(
+        retained.every((job) => Number(job.sk.split("/")[0]) === now + 60_000),
+      );
+      assert.equal(attempts, 51);
+      assert.deepEqual(
+        await service.cleanup(),
+        { processed: 0, deferred: 0 },
+        "future retries must not be executed early",
+      );
+      assert.equal(attempts, 51);
+      assert.equal(logs.length, 51);
+    },
+  );
+}
+
+test("slow failed and busy maintenance jobs rotate without starving independent work", async (t) => {
+  let now = Date.parse("2026-10-11T04:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(console, "error", () => {});
+  const store = new LicenseStore(database().client, "fixture", () => now);
+  const service = new Licensing({
+    store,
+    now: () => now,
+    origin: "https://multiagentreviewer.com",
+    account: async () => {
+      throw Error("not used");
+    },
+    delivery: {} as Delivery,
+    keys: {
+      revoke: async () => {
+        now += 12_000;
+        throw Error("synthetic twelve-second revoke failure");
+      },
+    } as unknown as Keys,
+  });
+  await store.save([
+    change(
+      "license-maintenance",
+      { revoke: "slow-one" },
+      null,
+      "000000000000000/revoke/1",
+    ),
+    change(
+      "license-maintenance",
+      { revoke: "slow-two" },
+      null,
+      "000000000000000/revoke/2",
+    ),
+    ...["busy", "available"].flatMap((id) => [
+      change(`link/${id}`, {
+        id,
+        installation: id,
+        label: "fixture",
+        claimHash: "hash",
+        expires: now - 1,
+        status: "pending",
+      }),
+      change(`installation/${id}`, { id, status: "pending", pending: id }),
+      change(
+        "license-maintenance",
+        { link: id },
+        null,
+        `${String(now - 1).padStart(15, "0")}/${id === "busy" ? "0" : "1"}`,
+      ),
+    ]),
+  ]);
+  await store.lock(
+    "busy",
+    () => now,
+    async () => {
+      const start = now;
+      await assert.rejects(
+        service.cleanup(),
+        (failure: unknown) =>
+          failure instanceof AggregateError && failure.errors.length === 2,
+      );
+      assert.equal(
+        now - start,
+        24_000,
+        "the bounded batch must stop before attempting another twelve-second job",
+      );
+      assert.equal(
+        (await store.get<{ status: string }>("link/available"))?.data.status,
+        "pending",
+      );
+      assert.deepEqual(await service.cleanup(), { processed: 1, deferred: 1 });
+      assert.equal(
+        (await store.get<{ status: string }>("link/available"))?.data.status,
+        "expired",
+      );
+      assert.equal(
+        (await store.get<{ status: string }>("link/busy"))?.data.status,
+        "pending",
+      );
+    },
+  );
+  const retained = await store.list<{ link?: string; revoke?: string }>(
+    "license-maintenance",
+  );
+  assert.equal(retained.length, 3);
+  assert.ok(retained.every((job) => Number(job.sk.split("/")[0]) > now));
+});
+
+test("failed atomic maintenance rotation retains the original job and launches no external work", async (t) => {
+  const db = database(),
+    now = Date.now();
+  const store = new LicenseStore(db.client, "fixture", () => now);
+  await store.save([
+    change(
+      "license-maintenance",
+      { revoke: "queued-key" },
+      null,
+      "000000000000000/revoke/queued",
+    ),
+  ]);
+  const send = db.client.send.bind(db.client);
+  t.mock.method(db.client, "send", async (command: any) => {
+    if (command instanceof TransactWriteItemsCommand)
+      throw Error("synthetic queue write outage");
+    return send(command);
+  });
+  t.mock.method(console, "error", () => {});
+  let attempts = 0;
+  const service = new Licensing({
+    store,
+    now: () => now,
+    origin: "https://multiagentreviewer.com",
+    account: async () => {
+      throw Error("not used");
+    },
+    delivery: {} as Delivery,
+    keys: {
+      revoke: async () => {
+        attempts++;
+      },
+    } as unknown as Keys,
+  });
+  await assert.rejects(service.cleanup(), AggregateError);
+  assert.equal(attempts, 0);
+  assert.equal((await store.list("license-maintenance")).length, 1);
+  assert.ok(
+    await store.get("license-maintenance", "000000000000000/revoke/queued"),
+  );
+});
+
+test("partial slow link cleanup resumes from authoritative revoked-key state without repeating work", async (t) => {
+  let now = Date.parse("2026-10-11T04:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const store = new LicenseStore(database().client, "fixture", () => now);
+  const link = {
+    id: "partial",
+    installation: "partial-installation",
+    label: "fixture",
+    claimHash: "hash",
+    owner: "fixture-owner",
+    account: "fixture-account",
+    expires: now - 1,
+    status: "ready",
+  };
+  const keys = Array.from({ length: 5 }, (_, i) => ({
+    id: `key-${i}`,
+    subject: link.owner,
+    scopes,
+    claims: {
+      mar_link_id: link.id,
+      mar_installation_id: link.installation,
+      mar_account_id: link.account,
+    },
+    revoked: false,
+    expired: false,
+  }));
+  const revoked: string[] = [];
+  const service = new Licensing({
+    store,
+    now: () => now,
+    origin: "https://multiagentreviewer.com",
+    account: async () => {
+      throw Error("not used");
+    },
+    delivery: {} as Delivery,
+    keys: {
+      list: async () => keys,
+      revoke: async (id: string) => {
+        now += 12_000;
+        revoked.push(id);
+        keys.find((key) => key.id === id)!.revoked = true;
+      },
+    } as unknown as Keys,
+  });
+  await store.save([
+    change("link/partial", link),
+    change("installation/partial-installation", {
+      id: link.installation,
+      status: "pending",
+      pending: link.id,
+    }),
+    change(
+      "license-maintenance",
+      { link: link.id },
+      null,
+      "000000000000000/partial",
+    ),
+  ]);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await service.cleanup();
+    assert.deepEqual(
+      result,
+      attempt === 2
+        ? { processed: 1, deferred: 0 }
+        : { processed: 0, deferred: 1 },
+    );
+    if (attempt !== 2) {
+      const retained = await store.list("license-maintenance");
+      assert.equal(retained.length, 1);
+      assert.ok(Number(retained[0].sk.split("/")[0]) > now);
+      now += 60_001;
+    }
+  }
+  assert.deepEqual(
+    revoked,
+    keys.map((key) => key.id),
+    "previously revoked keys must not consume subsequent batches",
+  );
+  assert.equal(
+    (await store.get<{ status: string }>("link/partial"))?.data.status,
+    "expired",
+  );
+  assert.equal((await store.list("license-maintenance")).length, 0);
+});

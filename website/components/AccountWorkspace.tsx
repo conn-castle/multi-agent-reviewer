@@ -3,6 +3,7 @@
 import { SignOutButton } from "@clerk/nextjs";
 import Installations from "./Installations";
 import type { License } from "../lib/licensing";
+import { readJSONResponse } from "../lib/client-response";
 import {
   useCallback,
   useEffect,
@@ -39,13 +40,19 @@ async function request(path = "", value?: unknown) {
     cache: "no-store",
     signal: AbortSignal.timeout(30_000),
   });
-  const result = await response.json();
-  if (!response.ok)
-    throw new Error(
-      result.message ??
-        "The account request failed. Refresh before trying again.",
-    );
-  return result;
+  return readJSONResponse(
+    response,
+    "The account request could not be confirmed. Refresh the saved account before trying again.",
+    (value) =>
+      path === "/license"
+        ? typeof value.license?.status === "string"
+        : path === "/github/lookup"
+          ? Number.isSafeInteger(value.profile?.id) &&
+            typeof value.profile?.login === "string"
+          : typeof value.account?.id === "string" &&
+            Number.isSafeInteger(value.account?.revision) &&
+            Array.isArray(value.github),
+  );
 }
 function message(error: unknown) {
   return error instanceof Error && error.name !== "TimeoutError"

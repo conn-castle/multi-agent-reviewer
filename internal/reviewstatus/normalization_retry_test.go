@@ -49,6 +49,9 @@ func TestNormalizationRetryProbeBindsAggregateBeforeAnyModelStarted(t *testing.T
 				}},
 				{"wrong fixture flag", func(_, req map[string]any, _ *NormalizationRetryProbe) { req["fixture"] = stored }},
 				{"wrong publication flag", func(_, req map[string]any, _ *NormalizationRetryProbe) { req["skip_github"] = stored }},
+				{"unexpected native recovery metadata", func(_, req map[string]any, _ *NormalizationRetryProbe) {
+					req["recovery"] = map[string]any{"generation": 1}
+				}},
 				{"wrong input descriptor or roster", func(_, req map[string]any, _ *NormalizationRetryProbe) {
 					if stored {
 						req["stored_input"].(map[string]any)["sha256"] = strings.Repeat("b", 64)

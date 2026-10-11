@@ -1628,7 +1628,7 @@ footer {
   width: 48px;
   height: 48px;
 }
-.flow-symbol img[src="github.svg"] {
+.flow-symbol img[src="/github.svg"] {
   width: 42px;
   height: 42px;
 }

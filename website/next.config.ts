@@ -7,6 +7,7 @@ const config: NextConfig = {
     "@aws-sdk/client-dynamodb",
     "@aws-sdk/client-sesv2",
     "@aws-sdk/client-ssm",
+    "@aws-sdk/client-kms",
   ],
   async headers() {
     return [

@@ -230,7 +230,7 @@ export async function handleLicense(
         value.started_at as string,
       ) ||
       !Number.isFinite(Date.parse(value.started_at as string)) ||
-      Date.parse(value.started_at as string) > service.deps.now()
+      Date.parse(value.started_at as string) > service.deps.now() + 300_000
     )
       bad();
     const started = new Date(

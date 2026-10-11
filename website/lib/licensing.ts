@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { AccountError, type AccountRecord } from "./account.ts";
+import { licenseFailureDetails } from "./license-errors.ts";
 import {
   LicenseStore,
   change,
@@ -263,6 +264,10 @@ export class Licensing {
           account: account.id,
           owner: account.owner,
           pending: id,
+          // A disconnected installation is awaiting new delivery. Existing
+          // connected credentials stay usable until promotion retires them.
+          status:
+            existing?.data.status === "connected" ? "connected" : "pending",
         };
         const membership = await this.store.get<{ installation: string }>(
           `account/${account.id}`,
@@ -524,7 +529,18 @@ export class Licensing {
     started: string,
   ) {
     const account = registration.account;
+    if ((await this.deps.account(account)).use !== "commercial")
+      error(
+        409,
+        "commercial_use_required",
+        "Confirm commercial use in your MAR account before starting a trial.",
+      );
     const operationPK = `trial-operation/${account}/${operation}`;
+    // Preserve the caller's timestamp as the idempotency identity, but never
+    // grant trial time beyond the server clock because a client runs fast.
+    const effectiveStart = new Date(
+      Math.min(Date.parse(started), this.deps.now()),
+    ).toISOString();
     for (let attempt = 0; attempt < 5; attempt++) {
       const used = await this.store.get<Trial>(operationPK);
       if (used) {
@@ -538,11 +554,13 @@ export class Licensing {
       }
       const before = await this.store.get<Trial>(`trial/${account}`);
       const earlier =
-        !before || Date.parse(started) < Date.parse(before.data.started);
+        !before || Date.parse(effectiveStart) < Date.parse(before.data.started);
       try {
         await this.store.save([
           change(operationPK, { started }),
-          ...(earlier ? [change(`trial/${account}`, { started }, before)] : []),
+          ...(earlier
+            ? [change(`trial/${account}`, { started: effectiveStart }, before)]
+            : []),
         ]);
         return this.license(registration);
       } catch (failure) {
@@ -567,11 +585,19 @@ export class Licensing {
         const pending = saved.data.pending
           ? await this.store.get<Link>(`link/${saved.data.pending}`)
           : null;
-        const status =
-          saved.data.status === "pending" &&
-          (!pending ||
-            pending.data.expires <= this.deps.now() ||
-            ["failed", "expired", "denied"].includes(pending.data.status))
+        const awaitingDelivery =
+          saved.data.status === "disconnected" &&
+          pending &&
+          pending.data.expires > this.deps.now() &&
+          !["failed", "expired", "denied", "delivered"].includes(
+            pending.data.status,
+          );
+        const status = awaitingDelivery
+          ? "pending"
+          : saved.data.status === "pending" &&
+              (!pending ||
+                pending.data.expires <= this.deps.now() ||
+                ["failed", "expired", "denied"].includes(pending.data.status))
             ? "connection_incomplete"
             : saved.data.status;
         return {
@@ -660,39 +686,58 @@ export class Licensing {
     const deadline = Date.now() + 30_000;
     let processed = 0;
     let deferred = 0;
+    const failures: unknown[] = [];
     const jobs = await this.store.list<{ link?: string; revoke?: string }>(
       "license-maintenance",
       "",
       50,
     );
-    for (const job of jobs) {
+    for (let job of jobs) {
       if (Date.now() + 15_000 > deadline) break;
       if (Number(job.sk.split("/")[0]) > this.deps.now()) break;
-      if (job.data.revoke) {
-        await this.deps.keys.revoke(job.data.revoke);
-        await this.store.save([change(job.pk, null, job, job.sk)]);
-        processed++;
-        continue;
-      }
-      if (!job.data.link) throw new Error("Invalid licensing maintenance job.");
-      const first = await this.link(job.data.link);
       try {
-        await this.store.lock(
+        // Rotate before external work so even a timeout or process interruption
+        // cannot leave a slow/failed job permanently ahead of other due work.
+        // The version-checked transaction either keeps the old job or creates
+        // this fresh retry; it never loses a job between deletion and insertion.
+        const scheduled = {
+          ...job,
+          sk: `${String(this.deps.now() + 60_000).padStart(15, "0")}/${randomUUID()}`,
+          version: 0,
+        };
+        await this.store.save([
+          change(job.pk, null, job, job.sk),
+          change(scheduled.pk, scheduled.data, null, scheduled.sk),
+        ]);
+        // save() creates a fresh record at version zero. Successful commit is
+        // authoritative; no additional read or retry subsystem is needed.
+        job = scheduled;
+        if (job.data.revoke) {
+          await this.deps.keys.revoke(job.data.revoke);
+          await this.store.save([change(job.pk, null, job, job.sk)]);
+          processed++;
+          continue;
+        }
+        if (!job.data.link)
+          throw new Error("Invalid licensing maintenance job.");
+        const first = await this.link(job.data.link);
+        const finished = await this.store.lock(
           first.data.installation,
           this.deps.now,
           async (lease) => {
             const saved = await this.link(first.data.id),
               link = saved.data;
             if (link.status !== "delivered") {
-              if (link.expires > this.deps.now()) return;
+              if (link.expires > this.deps.now()) return false;
               if (link.owner) {
                 for (const key of await this.deps.keys.list(link.owner)) {
                   if (
+                    !key.revoked &&
                     key.claims.mar_link_id === link.id &&
                     key.claims.mar_installation_id === link.installation &&
                     key.claims.mar_account_id === link.account
                   ) {
-                    if (Date.now() + 15_000 > deadline) return;
+                    if (Date.now() + 15_000 > deadline) return false;
                     await this.store.held(lease);
                     await this.deps.keys.revoke(key.id);
                   }
@@ -713,18 +758,40 @@ export class Licensing {
             }
             await this.store.save([change(job.pk, null, job, job.sk)], lease);
             processed++;
+            return true;
           },
         );
+        if (!finished) deferred++;
       } catch (failure) {
-        // A busy installation retains its job; other installations must still
-        // be maintained. Actual dependency/lease/mutation failures propagate.
-        if (!(
-          failure instanceof AccountError && failure.code === "connection_busy"
-        ))
-          throw failure;
-        deferred++;
+        if (
+          failure instanceof AccountError &&
+          failure.code === "connection_busy"
+        ) {
+          deferred++;
+          continue;
+        }
+        // Failed work remains durably queued, at its original or scheduled
+        // key if a queue-write response is lost. Keep independent work moving
+        // in this and subsequent bounded invocations; still fail loud.
+        failures.push(failure);
+        console.error(
+          JSON.stringify({
+            level: "error",
+            event: "license_maintenance_job_failed",
+            job_type: job.data.revoke ? "revoke" : "link",
+            job_id: hash(job.sk),
+            error_code:
+              failure instanceof AccountError ? failure.code : undefined,
+            ...licenseFailureDetails(failure),
+          }),
+        );
       }
     }
+    if (failures.length)
+      throw new AggregateError(
+        failures,
+        "Licensing maintenance failed for retained jobs; inspect ERROR diagnostics.",
+      );
     return { processed, deferred };
   }
 }

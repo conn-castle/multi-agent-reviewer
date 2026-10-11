@@ -421,7 +421,7 @@ test(
         async () => {
           for (const value of [
             { started_at: "2026-02-31T01:00:00Z" },
-            { started_at: new Date(now + 1000).toISOString() },
+            { started_at: new Date(now + 300_001).toISOString() },
             {
               started_at: new Date(now).toISOString(),
               repository: "must-not-be-sent",
@@ -665,6 +665,13 @@ test(
               assert.equal(unused(available.link_id).revoked, true);
             },
           );
+          await service.cleanup();
+          assert.equal(
+            unused(busy.link_id).revoked,
+            false,
+            "busy work keeps its bounded retry due time",
+          );
+          now += 60_001;
           await service.cleanup();
           assert.equal(unused(busy.link_id).revoked, true);
         },

@@ -1,8 +1,11 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import SiteFrame from "../components/SiteFrame";
-import { authenticationConfigured, clerkClientConfigured } from "../lib/auth";
+import { authenticationConfigured } from "../lib/auth";
 import "./globals.css";
+
+// Clerk readiness is available at compute runtime, not during Amplify builds.
+export const dynamic = "force-dynamic";
 
 const authElements = {
   rootBox: { width: "100%", minWidth: "0" },
@@ -56,8 +59,7 @@ export default async function RootLayout({
 }: {
   children: ReactNode;
 }) {
-  const authenticationReady = clerkClientConfigured();
-  if (authenticationReady) await authenticationConfigured();
+  const authenticationReady = await authenticationConfigured();
   const { ClerkProvider } = await import("@clerk/nextjs");
   const content = (
     <SiteFrame authenticationReady={authenticationReady}>{children}</SiteFrame>

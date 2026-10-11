@@ -12,6 +12,16 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 function handle(request: Request) {
   return safely("manage_installation", async () => {
+    const path = new URL(request.url).pathname;
+    if (!(
+      (path === "/api/account/installations" && request.method === "GET") ||
+      (path === "/api/account/installations/disconnect" &&
+        request.method === "POST")
+    ))
+      return json(404, {
+        error: "not_found",
+        message: "This installation action does not exist.",
+      });
     if (!(await authenticationConfigured()))
       throw new Error("Website authentication is unavailable.");
     const { auth } = await import("@clerk/nextjs/server");
@@ -23,7 +33,6 @@ function handle(request: Request) {
       });
     const service = await licensing(),
       account = (await accountStore().workspace(owner)).account;
-    const path = new URL(request.url).pathname;
     if (path === "/api/account/installations" && request.method === "GET")
       return json(200, { installations: await service.installations(account) });
     if (

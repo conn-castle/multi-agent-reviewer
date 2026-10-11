@@ -473,7 +473,7 @@ func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack,
 			}
 		}
 	}
-	fmt.Fprintln(out, "Observed terminal workflows and confirmed all listed tasks STOPPED in two quiet sweeps; applying the application update.")
+	fmt.Fprintln(out, "Observed terminal workflows and confirmed tasks STOPPED or, if never observed active, absent from both listings in two quiet sweeps within the stop deadline; applying the application update.")
 	return nil
 }
 

@@ -77,7 +77,7 @@ export default async function proxy(
     pathname.startsWith("/sign-in/") ||
     pathname === "/sign-up" ||
     pathname.startsWith("/sign-up/");
-  const authenticationReady = await authenticationConfigured();
+  const authenticationReady = authRoute && (await authenticationConfigured());
   // Clerk captures its environment at import time. Load the key first.
   const response =
     (authRoute && authenticationReady

@@ -3,19 +3,22 @@ export function clerkClientConfigured() {
 }
 
 let loading: Promise<void> | undefined;
+let unavailableUntil = 0;
 
 async function loadSecret() {
-  const { GetParameterCommand, SSMClient } =
-    await import("@aws-sdk/client-ssm");
-  const region = process.env.MAR_AWS_REGION;
-  if (!region) throw new Error("The website AWS region is not configured.");
-  const client = new SSMClient({
-    region,
-    maxAttempts: 2,
-    requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-  });
-  let operation = "read_parameter";
+  let client: import("@aws-sdk/client-ssm").SSMClient | undefined;
+  let operation = "configure_client";
   try {
+    const { GetParameterCommand, SSMClient } =
+      await import("@aws-sdk/client-ssm");
+    const region = process.env.MAR_AWS_REGION;
+    if (!region) throw new Error("The website AWS region is not configured.");
+    client = new SSMClient({
+      region,
+      maxAttempts: 2,
+      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
+    });
+    operation = "read_parameter";
     const result = await client.send(
       new GetParameterCommand({
         Name: process.env.MAR_CLERK_SECRET_PARAMETER,
@@ -67,7 +70,7 @@ async function loadSecret() {
     );
     throw new Error("Website authentication could not be configured.");
   } finally {
-    client.destroy();
+    client?.destroy();
   }
 }
 
@@ -80,9 +83,16 @@ export async function authenticationConfigured() {
   ) {
     // Amplify supplies compute credentials during requests, not server startup.
     // Deduplicate concurrent cold requests and retain only the validated key.
-    loading ??= loadSecret().finally(() => {
-      loading = undefined;
-    });
+    if (Date.now() < unavailableUntil) return false;
+    loading ??= loadSecret()
+      .catch(() => {
+        // Keep public rendering available without hammering an unavailable
+        // dependency; loadSecret already emitted the sanitized ERROR.
+        unavailableUntil = Date.now() + 5000;
+      })
+      .finally(() => {
+        loading = undefined;
+      });
     await loading;
   }
   return Boolean(process.env.CLERK_SECRET_KEY);

@@ -431,3 +431,15 @@ test('build input evidence rejects unknown instruction keywords rather than sile
     assert.equal(report.records,undefined);
   }
 });
+
+
+test('website database integration receives the disposable endpoint and its failure blocks qualification',()=>{
+  const repo=candidate({docker:'exit 0',go:'exit 0',node:'exit 0',npm:'if [ "$3" = website ]; then\n  if [ "$MAR_TEST_DYNAMODB_ENDPOINT" != http://127.0.0.1:14566 ]; then exit 91; fi\n  exit 17\nfi\nexit 0'});
+  const {result,report}=qualify(repo,'local',{MAR_TEST_DYNAMODB_ENDPOINT:''});
+  assert.equal(result.status,1);
+  assert.equal(report.status,'failed');
+  const step=report.steps.find(step=>step.name==='website');
+  assert.equal(step.exit,17,'must invoke the public database suite with a usable endpoint');
+  assert.equal(report.failure.reason,'step_failed');
+  assert.ok(!report.steps.some(step=>step.name==='management-browser'),'must stop after the failed integration boundary');
+});
