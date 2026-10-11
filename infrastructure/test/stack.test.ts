@@ -5417,10 +5417,18 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
             expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
           }
           expect(payload.stage_started_at).toBe(redrive);
-          // Existing task catches handle typed expiry locally: no new Fail.
-          expect(
-            task.Catch.some((c: any) => c.ErrorEquals.includes("States.ALL")),
-          ).toBe(true);
+          // Standalone fixture preparation retains terminal application failure;
+          // only capacity is caught. Live preparation and existing reporting
+          // tasks retain their local expiry catches.
+          if (name === "FixtureMachinePrepare") {
+            expect(task.Catch).toEqual([
+              expect.objectContaining({ ErrorEquals: ["PrepareCapacity"] }),
+            ]);
+          } else {
+            expect(
+              task.Catch.some((c: any) => c.ErrorEquals.includes("States.ALL")),
+            ).toBe(true);
+          }
         }
         if (task.Resource === "arn:aws:states:::ecs:runTask.sync") {
           const env =

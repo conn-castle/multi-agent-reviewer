@@ -83,8 +83,12 @@ func main() {
 // Lambda serializes invocations in one environment. The poller is joined and
 // Git command groups are terminated before the handler returns to that runtime.
 func handlePreparation(ctx context.Context, input preparationInput, mode, scratch string, store artifacts.Store, check func(context.Context) error, makeHost func(string) cloudstage.Host) (out cloudstage.Outcome, err error) {
+	executionLimited := false
 	failed := func(err error) (cloudstage.Outcome, error) {
 		kind := "PreparationFailed"
+		if errors.Is(err, cloudstage.ErrExecutionDeadline) || (executionLimited && errors.Is(err, context.DeadlineExceeded)) {
+			kind = cloudstage.ExecutionDeadlineFailure
+		}
 		var capacity *cloudstage.PrepareCapacity
 		if errors.As(err, &capacity) {
 			kind = "PrepareCapacity"
@@ -97,19 +101,31 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	if input.Execution == "" || input.ExecutionStartedAt.IsZero() || input.StageStartedAt.IsZero() || input.RedriveCount < 0 || check == nil {
 		return failed(errors.New("original preparation identity or budget missing"))
 	}
+	now := time.Now()
+	if input.ExecutionStartedAt.After(now) || input.StageStartedAt.After(now) {
+		return failed(errors.New("original preparation start timestamp is invalid"))
+	}
+	hour := input.ExecutionStartedAt.Add(time.Hour)
 	deadline := input.StageStartedAt.Add(900 * time.Second)
-	if hour := input.ExecutionStartedAt.Add(time.Hour); hour.Before(deadline) {
+	if !hour.After(deadline) {
 		deadline = hour
+		executionLimited = true
 	}
 	if runtime, ok := ctx.Deadline(); !ok {
 		return failed(errors.New("preparation runtime deadline missing"))
 	} else if runtime.Before(deadline) {
 		deadline = runtime
+		executionLimited = false
 	}
 	deadline = deadline.Add(-5 * time.Second)
-	if ctx.Err() != nil || !time.Now().Before(deadline) {
-		return failed(errors.New("original preparation budget expired"))
+	if ctx.Err() != nil {
+		return failed(context.Cause(ctx))
 	}
+	if !time.Now().Before(deadline) {
+		return failed(context.DeadlineExceeded)
+	}
+	ctx, cancelExecution := cloudstage.WithExecutionDeadline(ctx, hour)
+	defer cancelExecution()
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	ctx, stop := context.WithCancelCause(ctx)

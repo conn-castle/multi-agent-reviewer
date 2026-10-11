@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
@@ -124,7 +125,7 @@ func TestPreparationHandlerReplaysExactSnapshotAndRejectsPartialOrChangedIdentit
 	}
 }
 func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
-	for _, kind := range []string{"stage", "hour", "cancelled", "stopped", "poller"} {
+	for _, kind := range []string{"stage", "hour", "future_stage", "future_execution", "cancelled", "stopped", "poller"} {
 		t.Run(kind, func(t *testing.T) {
 			store := &memoryStore{objects: map[string][]byte{}}
 			input := inputFor("abcdefghijklmnop")
@@ -134,6 +135,12 @@ func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
 			}
 			if kind == "hour" {
 				input.ExecutionStartedAt = time.Now().Add(-time.Hour - time.Second)
+			}
+			if kind == "future_stage" {
+				input.StageStartedAt = time.Now().Add(time.Hour)
+			}
+			if kind == "future_execution" {
+				input.ExecutionStartedAt = time.Now().Add(time.Hour)
 			}
 			if kind == "cancelled" {
 				c, cancel := context.WithCancel(ctx)
@@ -160,6 +167,11 @@ func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
 			_, err := handlePreparation(ctx, input, "prepare", t.TempDir(), store, check, makeHost)
 			if err == nil || store.writes != 0 {
 				t.Fatalf("err=%v writes=%d", err, store.writes)
+			}
+			if kind == "hour" {
+				if typed, ok := err.(messages.InvokeResponse_Error); !ok || typed.Type != cloudstage.ExecutionDeadlineFailure {
+					t.Fatalf("hour expiry must retain the orchestration timeout type: %v", err)
+				}
 			}
 			mu.Lock()
 			atReturn := calls
