@@ -1,8 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
 import {resolve, join} from 'node:path';
+import {captureBuildInputs} from './ci-build-evidence.mjs';
 
 const root=resolve(import.meta.dirname,'..');
 const gitPath=spawnSync('sh',['-c','command -v git'],{encoding:'utf8'}).stdout.trim();
@@ -154,4 +155,279 @@ test('local qualification runs every script test file and the management browser
   assert.deepEqual(ran,expected);
   assert.deepEqual(readFileSync(join(repo.bin,'npm-args'),'utf8').trim().split('\n'),['test','--prefix','browser-tests']);
   assert.ok(report.steps.some(step=>step.name==='management-browser' && step.exit===0));
+});
+
+function buildInputsFixture({omitModule=false}={}) {
+  const parent=join(root,'.agent-layer/tmp/ci-build-evidence');
+  mkdirSync(parent,{recursive:true});
+  const repo=mkdtempSync(join(parent,'inputs-test-'));
+  for(const name of ['cmd','internal','schemas','scripts','docker']) mkdirSync(join(repo,name));
+  for(const name of ['.dockerignore','docker/Dockerfile','scripts/ci-build-evidence.mjs']) copyFileSync(join(root,name),join(repo,name));
+  if(!omitModule) writeFileSync(join(repo,'go.mod'),'module fixture\n');
+  writeFileSync(join(repo,'go.sum'),'');
+  writeFileSync(join(repo,'internal/main.go'),'package fixture\n');
+  return repo;
+}
+
+test('build input evidence is sorted, deterministic and invariant under excluded edits',()=>{
+  const repo=buildInputsFixture();
+  mkdirSync(join(repo,'internal/nested'));
+  mkdirSync(join(repo,'internal/nested/testdata'));
+  writeFileSync(join(repo,'internal/nested/example_test.go'),'excluded before');
+  writeFileSync(join(repo,'internal/nested/testdata/fixture'),'excluded before');
+  const before=captureBuildInputs(repo);
+  writeFileSync(join(repo,'internal/nested/example_test.go'),'excluded after');
+  writeFileSync(join(repo,'internal/nested/testdata/fixture'),'excluded after');
+  assert.deepEqual(captureBuildInputs(repo),before);
+  assert.deepEqual(before.records.map(record=>record.path),before.records.map(record=>record.path).sort());
+  assert.ok(before.records.some(record=>record.path==='internal/nested' && record.type==='directory'));
+  assert.ok(!before.records.some(record=>record.path.includes('testdata') || record.path.endsWith('_test.go')));
+});
+
+test('build input evidence exposes production, untracked and mode changes',()=>{
+  const repo=buildInputsFixture();
+  let before=captureBuildInputs(repo).inputs_sha256;
+  writeFileSync(join(repo,'internal/main.go'),'package changed\n');
+  let after=captureBuildInputs(repo);
+  assert.notEqual(after.inputs_sha256,before);
+  before=after.inputs_sha256;
+  writeFileSync(join(repo,'cmd/untracked.go'),'package untracked\n');
+  after=captureBuildInputs(repo);
+  assert.notEqual(after.inputs_sha256,before);
+  assert.ok(after.records.some(record=>record.path==='cmd/untracked.go' && record.type==='file'));
+  before=after.inputs_sha256;
+  chmodSync(join(repo,'cmd/untracked.go'),0o700);
+  after=captureBuildInputs(repo);
+  assert.notEqual(after.inputs_sha256,before);
+  assert.equal(after.records.find(record=>record.path==='cmd/untracked.go').mode,'0700');
+});
+
+test('build input evidence hashes symlink targets without traversing or disclosing them',()=>{
+  const first=buildInputsFixture(), second=buildInputsFixture();
+  symlinkSync('https://user:secret-link-value@example.invalid/input',join(first,'internal/link'));
+  symlinkSync('different-target',join(second,'internal/link'));
+  const a=captureBuildInputs(first), b=captureBuildInputs(second);
+  assert.notEqual(a.inputs_sha256,b.inputs_sha256);
+  const link=a.records.find(record=>record.path==='internal/link');
+  assert.equal(link.type,'symlink');
+  assert.match(link.target_sha256,/^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(a).includes('secret-link-value'));
+  assert.ok(!JSON.stringify(a).includes('https://'));
+});
+
+test('build input evidence rejects unsupported filters, COPY roots and ignore overrides',()=>{
+  for(const rule of ['!internal/main.go','**/*.go','other/../internal']) {
+    const repo=buildInputsFixture();
+    writeFileSync(join(repo,'.dockerignore'),readFileSync(join(repo,'.dockerignore'),'utf8')+'\n'+rule+'\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerignore'});
+  }
+  const repo=buildInputsFixture();
+  writeFileSync(join(repo,'docker/Dockerfile'),readFileSync(join(repo,'docker/Dockerfile'),'utf8')+'\nCOPY fixtures /fixtures\n');
+  assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_copy_roots'});
+  const override=buildInputsFixture();
+  writeFileSync(join(override,'docker/Dockerfile.dockerignore'),'internal\n');
+  assert.throws(()=>captureBuildInputs(override),{reason:'unsupported_dockerfile_ignore'});
+});
+
+test('build input evidence rejects local ADD sources before and after their content changes',()=>{
+  for(const instruction of ['ADD fixtures /fixtures','ADD ["fixtures", "/fixtures"]','ADD --checksum=sha256:'+ 'a'.repeat(64)+' https://example.invalid/artifact fixtures /fixtures']) {
+    const repo=buildInputsFixture();
+    mkdirSync(join(repo,'fixtures'));
+    writeFileSync(join(repo,'fixtures/input'),'before');
+    writeFileSync(join(repo,'docker/Dockerfile'),readFileSync(join(repo,'docker/Dockerfile'),'utf8')+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_add_inputs'});
+    writeFileSync(join(repo,'fixtures/input'),'after');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_add_inputs'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8'});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_add_inputs');
+  }
+});
+
+test('build input evidence rejects special filesystem inputs before trying to read them',()=>{
+  const repo=buildInputsFixture();
+  const result=spawnSync('mkfifo',[join(repo,'internal/pipe')],{timeout:10000});
+  assert.equal(result.status,0);
+  assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_input_type',path:'internal/pipe'});
+});
+
+test('build input evidence CLI rejects oversized sparse inputs with retained failure evidence',()=>{
+  const repo=buildInputsFixture();
+  const input=join(repo,'internal/oversized.go');
+  writeFileSync(input,'secret-oversized-source-value');
+  truncateSync(input,128*1024*1024+1);
+  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+  assert.equal(result.status,1,result.stderr);
+  const raw=readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8');
+  const report=JSON.parse(raw);
+  assert.equal(report.status,'failed');
+  assert.equal(report.failure.reason,'input_byte_limit');
+  assert.equal(report.records,undefined);
+  assert.equal(report.inputs_sha256,undefined);
+  assert.ok(!raw.includes('secret-oversized-source-value'));
+});
+
+test('build input evidence CLI retains safe failure evidence and returns nonzero',()=>{
+  const repo=buildInputsFixture({omitModule:true});
+  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{
+    cwd:repo,encoding:'utf8',env:{...process.env,GH_TOKEN:'secret-env-value'}});
+  assert.equal(result.status,1);
+  const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+  assert.equal(report.status,'failed');
+  assert.equal(report.failure.reason,'input_read_failed');
+  assert.equal(report.failure.path,'go.mod');
+  assert.equal(report.failure.code,'ENOENT');
+  assert.ok(!JSON.stringify(report).includes('secret-env-value'));
+  assert.ok(!result.stderr.includes('at Object.'));
+});
+
+test('build input evidence CLI retains source identity and hashes, never file contents or credentials',()=>{
+  const repo=buildInputsFixture();
+  writeFileSync(join(repo,'internal/main.go'),'secret-source-value');
+  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{
+    cwd:repo,encoding:'utf8',env:{...process.env,GH_TOKEN:'secret-env-value',GITHUB_EVENT_NAME:'push',GITHUB_REF:'refs/heads/fixture',GITHUB_SHA:'a'.repeat(40)}});
+  assert.equal(result.status,0,result.stderr);
+  const raw=readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8');
+  const report=JSON.parse(raw);
+  assert.equal(report.status,'passed');
+  assert.match(report.source.sha,/^[a-f0-9]{40}$/);
+  assert.match(report.source.tree,/^[a-f0-9]{40}$/);
+  assert.equal(report.source.ref,'refs/heads/fixture');
+  assert.equal(report.source.event,'push');
+  assert.equal(report.source.workflow_sha,'a'.repeat(40));
+  assert.ok(!raw.includes('secret-source-value'));
+  assert.ok(!raw.includes('secret-env-value'));
+  assert.ok(!result.stdout.includes('secret-source-value'));
+});
+
+test('build input evidence rejects ADD and COPY hidden behind comment-ending backslashes',()=>{
+  for(const [instruction,reason] of [['ADD fixtures /fixtures','unsupported_add_inputs'],['COPY fixtures /fixtures','unsupported_copy_roots']]) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n  # ignored comment \\\n'+instruction+'\n');
+    mkdirSync(join(repo,'fixtures'));
+    for(const content of ['before','after']) {
+      writeFileSync(join(repo,'fixtures/input'),content);
+      assert.throws(()=>captureBuildInputs(repo),error=>error.reason===reason);
+    }
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,reason);
+    assert.equal(report.records,undefined);
+    assert.equal(report.inputs_sha256,undefined);
+  }
+});
+
+test('build input evidence folds ADD continuations through empty and comment lines',()=>{
+  const pinned='ADD --checksum=sha256:'+ 'a'.repeat(64)+' https://example.invalid/artifact /dest';
+  for(const gap of ['\n','  \t\n','# ignored \\\n']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n'+pinned+' \\\n'+gap+'fixtures /fixtures\n');
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_add_inputs');
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.failure.reason,'unsupported_add_inputs');
+    assert.equal(report.status,'failed');
+    assert.equal(report.records,undefined);
+  }
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  writeFileSync(dockerfile,readFileSync(dockerfile,'utf8').replace(/\\\n/g,'\\\n\n# continuation comment\n'));
+  assert.ok(captureBuildInputs(repo).inputs_sha256,'supported remote ADD still works through empty/comment lines');
+});
+
+test('build input evidence supports default escaping and rejects unsupported parser forms',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const original=readFileSync(dockerfile,'utf8');
+  writeFileSync(dockerfile,'# escape=\\\n'+original.replace(/\\\n/g,'\\ \t\r\n'));
+  assert.ok(captureBuildInputs(repo).inputs_sha256);
+  // Two backslashes are not a continuation: the following ADD is independent.
+  writeFileSync(dockerfile,original+'\nRUN echo escaped \\\\\nADD fixtures /fixtures\n');
+  assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_add_inputs');
+  for(const [suffix,reason] of [['# escape=`\n','unsupported_dockerfile_escape'],['RUN echo unfinished \\','unsupported_dockerfile_continuation'],['RUN <<EOF\nADD fixtures /fixtures\nEOF\n','unsupported_dockerfile_heredoc']]) {
+    writeFileSync(dockerfile,suffix.startsWith('#') ? suffix+original : original+'\n'+suffix);
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason===reason);
+  }
+});
+
+test('build input evidence rejects uncaptured RUN mounts and ONBUILD while retaining cache mounts',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const original=readFileSync(dockerfile,'utf8');
+  writeFileSync(dockerfile,original+'\nRUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod,sharing=locked go build ./cmd/reviewer\n');
+  assert.ok(captureBuildInputs(repo).inputs_sha256);
+  for(const instruction of ['RUN --mount=type=bind,source=fixtures,target=/fx make','RUN --mount=source=fixtures,target=/fx make','RUN --mount=type=cache,target=/cache --mount=target=/fx make','RUN --mount=type=cache,from=assets,target=/fx make','RUN --mount=type=cache,type=bind,target=/fx make','RUN --mount="type=bind,source=fixtures,target=/fx" make']) {
+    writeFileSync(dockerfile,original+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_run_inputs');
+  }
+  writeFileSync(dockerfile,original+'\nONBUILD ADD . /app\n');
+  assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_onbuild_inputs');
+});
+
+test('build input evidence permits only earlier known stage COPY sources',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const original=readFileSync(dockerfile,'utf8');
+  assert.ok(captureBuildInputs(repo).inputs_sha256,'all current stage copies and pinned downloads remain supported');
+  for(const instruction of ['COPY --from=assets /input /x','COPY --from=alpine /input /x','COPY --from=muse /input /x','COPY --from=later /input /x\nFROM alpine AS later','COPY --from=build --from=assets /input /x']) {
+    writeFileSync(dockerfile,original+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_copy_source');
+  }
+});
+
+test('build input evidence normalizes instruction case while retaining raw control hashes',()=>{
+  const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+  const before=captureBuildInputs(repo);
+  writeFileSync(dockerfile,readFileSync(dockerfile,'utf8').replace(/^(FROM|COPY|ADD|RUN)\b/gm,word=>word.toLowerCase()).replace(/ AS /g,' as '));
+  const after=captureBuildInputs(repo);
+  assert.deepEqual(after.records,before.records);
+  assert.notEqual(after.controls.dockerfile_sha256,before.controls.dockerfile_sha256);
+  assert.notEqual(after.inputs_sha256,before.inputs_sha256);
+});
+
+
+test('build input evidence rejects Unicode whitespace before it can conceal RUN bind mounts',()=>{
+  for(const whitespace of ['\u2003','\u00a0','\u2028']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\nRUN --mount=type=cache,target=/tmp'+whitespace+',type=bind,source=fixtures,target=/fx true\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_whitespace'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_dockerfile_whitespace');
+    assert.equal(report.records,undefined);
+    assert.equal(report.inputs_sha256,undefined);
+  }
+});
+
+test('build input evidence rejects alternative frontend syntax before reporting captured inputs',()=>{
+  for(const syntax of ['docker/dockerfile:1-labs','example.invalid/frontend:latest']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8').replace('# syntax=docker/dockerfile:1.7','# syntax='+syntax));
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_syntax'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_dockerfile_syntax');
+    assert.equal(report.records,undefined);
+  }
+  const repo=buildInputsFixture();
+  assert.ok(captureBuildInputs(repo).inputs_sha256,'the current pinned frontend remains supported');
+});
+
+test('build input evidence rejects unknown instruction keywords rather than silently omitting them',()=>{
+  for(const instruction of ['FIXTURES /fixtures','unknown --mount=type=bind,source=fixtures,target=/fx true']) {
+    const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
+    writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n'+instruction+'\n');
+    assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_instruction'});
+    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    assert.equal(result.status,1,result.stderr);
+    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
+    assert.equal(report.status,'failed');
+    assert.equal(report.failure.reason,'unsupported_dockerfile_instruction');
+    assert.equal(report.records,undefined);
+  }
 });

@@ -23,6 +23,7 @@ func TestNativeInputEvidencePreservesTextAndRemovesCredentials(t *testing.T) {
 		input, want []byte
 		secrets     []string
 		redacted    bool
+		hostReject  bool
 	}{
 		{
 			name:  "plain text preserves original bytes",
@@ -52,9 +53,80 @@ func TestNativeInputEvidencePreservesTextAndRemovesCredentials(t *testing.T) {
 			input: []byte("before -----BEGIN PRIVATE KEY-----\n" + strings.Repeat("A", 64) + "\n-----END PRIVATE KEY-----\nafter\n"),
 			want:  []byte("before [REDACTED PRIVATE KEY]\nafter\n"), redacted: true,
 		},
+		{
+			name:  "recursive JSON decodes an escaped credential prefix",
+			input: []byte(`{"nested":[{"text":"\u0067hp_` + strings.Repeat("A", 36) + `"}],"safe":"keep"}`),
+			want:  []byte("{\"nested\":[{\"text\":\"[REDACTED]\"}],\"safe\":\"keep\"}\n"), redacted: true, hostReject: true,
+		},
+		{
+			name:  "JSONL decodes an escaped credential prefix",
+			input: []byte("{\"text\":\"\\u0067hp_" + strings.Repeat("A", 36) + "\"}\n{\"text\":\"keep\"}\n"),
+			want:  []byte("{\"text\":\"[REDACTED]\"}\n{\"text\":\"keep\"}\n"), redacted: true, hostReject: true,
+		},
+		{
+			name:    "registered secret masking creates a credential word boundary",
+			input:   []byte("maskmeghp_" + strings.Repeat("A", 36)),
+			want:    []byte("[REDACTED][REDACTED]"),
+			secrets: []string{"maskme"}, redacted: true,
+		},
 	}
+	// Exercise each accepted credential form through capture and the trusted
+	// host recheck, including case-insensitive forms without a literal prefix.
+	var credentialInput, credentialWant strings.Builder
+	for _, form := range []struct{ name, token string }{
+		{"aws id", "AKIA" + strings.Repeat("A", 16)},
+		{"github personal", "ghp_" + strings.Repeat("A", 36)},
+		{"github oauth", "gho_" + strings.Repeat("A", 36)},
+		{"github user", "ghu_" + strings.Repeat("A", 36)},
+		{"github server", "ghs_" + strings.Repeat("A", 36)},
+		{"github refresh", "ghr_" + strings.Repeat("A", 36)},
+		{"github fine grained", "github_pat_" + strings.Repeat("A", 20)},
+		{"anthropic", "sk-ant-" + strings.Repeat("A", 20)},
+		{"openai", "sk-" + strings.Repeat("A", 20)},
+		{"openai project", "sk-proj-" + strings.Repeat("A", 20)},
+		{"openai service", "sk-svcacct-" + strings.Repeat("A", 20)},
+		{"xai", "xai-" + strings.Repeat("A", 20)},
+		{"google", "AIza" + strings.Repeat("A", 20)},
+		{"google oauth", "ya29." + strings.Repeat("A", 20)},
+		{"google refresh", "1//" + strings.Repeat("A", 20)},
+		{"postgres", "postgres://user:password@"},
+		{"mysql uppercase", "MYSQL://user:password@"},
+		{"mongodb", "mongodb://user:password@"},
+		{"redis", "redis://user:password@"},
+		{"postgres unicode case", "poſtgreſ://user:password@"},
+		{"mysql unicode case", "myſql://user:password@"},
+		{"redis unicode case", "rediſ://user:password@"},
+		{"aws secret", "aws_secret_access_key = opaque"},
+		{"aws secret uppercase", "AWS-SECRET-ACCESS-KEY: opaque"},
+		{"aws secret camel case", "awsSecretAccessKey=opaque"},
+		{"aws secret unicode case", "awſ_ſecret_acceſſ_Key=opaque"},
+	} {
+		t.Run("credential form "+form.name, func(t *testing.T) {
+			if reviewer.SafeDiagnostic([]byte("before " + form.token + " after")) {
+				t.Fatal("trusted host accepted unredacted credential material")
+			}
+		})
+		fmt.Fprintf(&credentialInput, "%s: before %s after\n", form.name, form.token)
+		fmt.Fprintf(&credentialWant, "%s: before [REDACTED] after\n", form.name)
+	}
+	// One real capture verifies every expected replacement without repeating
+	// subprocess startup and durable writes for each small credential fixture.
+	cases = append(cases, struct {
+		name        string
+		input, want []byte
+		secrets     []string
+		redacted    bool
+		hostReject  bool
+	}{
+		name:  "all credential forms retained safely",
+		input: []byte(credentialInput.String()), want: []byte(credentialWant.String()),
+		redacted: true, hostReject: true,
+	})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.hostReject && reviewer.SafeDiagnostic(tc.input) {
+				t.Fatal("trusted host accepted unredacted credential material")
+			}
 			dir := t.TempDir()
 			ref := &reviewer.EvidenceReference{}
 			result, err := (reviewer.NativeRunner{}).Run(context.Background(), reviewer.ProcessSpec{
@@ -99,6 +171,9 @@ func TestNativeInputEvidencePreservesTextAndRemovesCredentials(t *testing.T) {
 			}
 			if stdinChunks != 1 || !bytes.Equal(stdin, tc.want) {
 				t.Fatal("retained stdin changed diagnostic bytes or retained credential material")
+			}
+			if !reviewer.SafeDiagnostic(stdin) {
+				t.Fatal("trusted host rejected sanitized stdin")
 			}
 			var meta struct {
 				Stdin       string `json:"stdin"`
