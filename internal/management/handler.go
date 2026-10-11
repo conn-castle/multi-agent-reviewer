@@ -30,6 +30,7 @@ const flowCookie = "__Host-mar-flow"
 type Handler struct {
 	Settings    reviewsettings.Store
 	Connections *Connections
+	Licensing   *LicenseConnection
 	Readiness   func(context.Context) (InstallationStatus, error)
 	Store       Store
 	GitHub      GitHub
@@ -45,6 +46,7 @@ type page struct {
 	Grants               []Record
 	Candidate            *User
 	Connection           *connectionView
+	License              *licenseView
 	HasConnections       bool
 	BackURL              string
 	Providers            []connectionView
@@ -221,6 +223,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/license":
+		h.licenseConnection(w, r, c, s)
 	case r.URL.Path == "/settings":
 		h.settings(w, r, c, s)
 	case strings.HasPrefix(r.URL.Path, "/connections/") && reviewsettings.Known(strings.TrimPrefix(r.URL.Path, "/connections/")):

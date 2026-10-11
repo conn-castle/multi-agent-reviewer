@@ -1,0 +1,440 @@
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+)
+
+type privateLicenseParameters struct {
+	values                map[string]string
+	loseWrite, failDelete bool
+}
+
+func (s *privateLicenseParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if !aws.ToBool(in.WithDecryption) {
+		return nil, errors.New("private read requires decryption")
+	}
+	value, ok := s.values[aws.ToString(in.Name)]
+	if !ok {
+		return nil, &ssmtypes.ParameterNotFound{}
+	}
+	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Type: ssmtypes.ParameterTypeSecureString, Value: aws.String(value)}}, nil
+}
+func (s *privateLicenseParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	if in.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(in.Overwrite) {
+		return nil, errors.New("credentials require create-only SecureString")
+	}
+	name := aws.ToString(in.Name)
+	if _, ok := s.values[name]; ok {
+		return nil, &ssmtypes.ParameterAlreadyExists{}
+	}
+	s.values[name] = aws.ToString(in.Value)
+	if s.loseWrite {
+		s.loseWrite = false
+		return nil, errors.New("write response was lost after saving")
+	}
+	return &ssm.PutParameterOutput{}, nil
+}
+func (s *privateLicenseParameters) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+	if s.failDelete {
+		return nil, errors.New("cleanup temporarily unavailable")
+	}
+	delete(s.values, aws.ToString(in.Name))
+	return &ssm.DeleteParameterOutput{}, nil
+}
+
+type licenseTestTransport func(*http.Request) (*http.Response, error)
+
+func (f licenseTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type licenseFixture struct {
+	*fixture
+	parameters             *privateLicenseParameters
+	approved, outage, deny bool
+	htmlFailure            bool
+	starts, claims, reads  int
+	installation           string
+}
+
+const qaAttempt = "0c1283e7-a4d2-4757-87fa-8936d7a48189"
+const qaAccount = "f7240b7e-86f9-4c0e-b0f7-6dfe3edb8c87"
+const qaKey = "synthetic-key-for-private-license-tests"
+const qaClaim = "synthetic-claim-for-private-license-tests"
+
+func newLicenseFixture(t *testing.T) *licenseFixture {
+	t.Helper()
+	f := &licenseFixture{fixture: newFixture(t), parameters: &privateLicenseParameters{values: map[string]string{}}}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "private, no-store")
+		switch r.URL.Path {
+		case "/api/installation-links":
+			f.starts++
+			var input map[string]string
+			if json.NewDecoder(r.Body).Decode(&input) != nil || len(input) < 1 || len(input) > 2 || input["installation_id"] == "" {
+				t.Error("unsupported installation metadata")
+			}
+			f.installation = input["installation_id"]
+			w.WriteHeader(201)
+			json.NewEncoder(w).Encode(licensing.Attempt{ID: qaAttempt, URL: licensing.Origin + "/connect?code=" + strings.Repeat("a", 32), Secret: qaClaim, Expires: time.Now().Add(15 * time.Minute).UTC().Format(time.RFC3339), Poll: 2})
+		case "/api/installation-links/" + qaAttempt + "/claim":
+			f.claims++
+			if r.Header.Get("Authorization") != "Bearer "+qaClaim {
+				t.Error("claim did not use private secret")
+			}
+			if f.approved {
+				json.NewEncoder(w).Encode(licensing.Claim{Status: "approved", Key: qaKey})
+			} else {
+				w.WriteHeader(202)
+				json.NewEncoder(w).Encode(licensing.Claim{Status: "pending"})
+			}
+		case "/api/license":
+			f.reads++
+			if r.Header.Get("Authorization") != "Bearer "+qaKey || f.parameters.values[licensePrefix+"key/"+qaAttempt] != qaKey {
+				t.Error("license was fetched before credential was privately persisted")
+			}
+			if f.htmlFailure {
+				w.WriteHeader(502)
+				w.Write([]byte("<html>synthetic-private-gateway-body</html>"))
+				return
+			}
+			if f.outage {
+				w.Header().Set("Retry-After", "5")
+				w.WriteHeader(503)
+				json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "Retry shortly", "request_id": "qa-error"})
+				return
+			}
+			if f.deny {
+				w.WriteHeader(403)
+				json.NewEncoder(w).Encode(map[string]string{"error": "installation_disconnected", "message": "Reconnect"})
+				return
+			}
+			json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
+		default:
+			t.Errorf("unexpected license boundary %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(server.Close)
+	target, _ := url.Parse(server.URL)
+	previous := http.DefaultTransport
+	http.DefaultTransport = licenseTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Scheme+"://"+r.URL.Host != licensing.Origin {
+			return previous.RoundTrip(r)
+		}
+		clone := r.Clone(r.Context())
+		u := *r.URL
+		u.Scheme = target.Scheme
+		u.Host = target.Host
+		clone.URL = &u
+		return server.Client().Transport.RoundTrip(clone)
+	})
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	f.h.Licensing = &LicenseConnection{Store: f.store, Parameters: f.parameters, Client: licensing.NewClient()}
+	return f
+}
+func noLicenseSecrets(t *testing.T, f *licenseFixture, w *httptest.ResponseRecorder) {
+	t.Helper()
+	raw, _ := json.Marshal(f.store.records)
+	for _, value := range []string{qaKey, qaClaim} {
+		if strings.Contains(w.Body.String(), value) || strings.Contains(string(raw), value) {
+			t.Fatal("private credential escaped into HTML or metadata")
+		}
+	}
+}
+func TestLicenseConnectionSaveBeforeFetchAndLostResponseRecovery(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	first := f.request("GET", "/license", nil, cookie)
+	token := csrf(t, first)
+	f.parameters.loseWrite = true
+	form := url.Values{"csrf": {token}, "action": {"connect"}, "label": {"Development"}}
+	pending := f.request("POST", "/license", form, cookie)
+	if pending.Code != 303 || pending.Header().Get("Location") != "/license" {
+		t.Fatal("connection action did not redirect to a read-only result")
+	}
+	if f.claims != 0 {
+		t.Fatal("creation polled before redirecting")
+	}
+	if !strings.Contains(f.request("GET", "/license", nil, cookie).Body.String(), "Waiting for your approval") {
+		t.Fatal("connection did not wait for explicit approval")
+	}
+	if f.claims != 1 {
+		t.Fatal("redirected page did not make the first status check")
+	}
+	f.request("POST", "/license", form, cookie)
+	if f.starts != 1 {
+		t.Fatal("repeated connect created another live attempt")
+	}
+	f.approved = true
+	f.outage = true
+	claims := f.claims
+	lost := f.request("GET", "/license", nil, cookie)
+	if lost.Code != 503 || strings.Contains(lost.Body.String(), "<h2>Connected</h2>") {
+		t.Fatal("lost license response was reported as connected")
+	}
+	if lost.Header().Get("Retry-After") != "5" {
+		t.Fatal("licensing retry delay was not preserved for the browser")
+	}
+	if f.claims != claims+1 {
+		t.Fatal("approved key was not claimed once")
+	}
+	noLicenseSecrets(t, f, lost)
+	f.outage = false
+	recovered := f.request("GET", "/license", nil, cookie)
+	if recovered.Code != 200 || !strings.Contains(recovered.Body.String(), "<h2>Connected</h2>") || f.claims != claims+1 {
+		t.Fatal("saved credential did not recover without reclaiming")
+	}
+	if f.parameters.values[licensePrefix+"claim/"+qaAttempt] != "" || f.parameters.values[licensePrefix+"installation"] != f.installation {
+		t.Fatal("claim cleanup or stable installation identity failed")
+	}
+	noLicenseSecrets(t, f, recovered)
+	f.outage = true
+	unavailable := f.request("GET", "/license", nil, cookie)
+	if unavailable.Code != 503 || strings.Contains(unavailable.Body.String(), "<h2>Disconnected</h2>") {
+		t.Fatal("service outage became an explicit denial")
+	}
+	f.outage = false
+	f.deny = true
+	disconnected := f.request("GET", "/license", nil, cookie)
+	if disconnected.Code != 200 || !strings.Contains(disconnected.Body.String(), "<h2>Disconnected</h2>") {
+		t.Fatal("explicit central disconnect was not actionable")
+	}
+}
+func TestLicenseResultRefreshDoesNotStartAnotherAttempt(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, cookie))
+	f.approved = true
+	w := f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/license" {
+		t.Fatalf("successful connection must redirect: %d", w.Code)
+	}
+	if f.claims != 0 {
+		t.Fatal("Connect POST consumed the hosted poll gate before its redirect")
+	}
+	for i := 0; i < 2; i++ {
+		w = f.request("GET", "/license", nil, cookie)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "<h2>Connected</h2>") {
+			t.Fatal("result navigation did not preserve the connection")
+		}
+	}
+	if f.starts != 1 {
+		t.Fatal("refresh created another connection attempt")
+	}
+}
+
+type pendingLicenseWriteFailure struct {
+	ConnectionStore
+	failed bool
+}
+
+func (s *pendingLicenseWriteFailure) Replace(ctx context.Context, pk, sk string, before, after Record) error {
+	if pk == "licensing" && sk == "state" && after.License != nil && after.License.Pending != nil && !s.failed {
+		s.failed = true
+		return errors.New("pending metadata write failed")
+	}
+	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
+}
+
+func TestLicenseInterruptedMetadataWriteRetainsDurableSecretCleanup(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, cookie))
+	f.h.Licensing.Store = &pendingLicenseWriteFailure{ConnectionStore: f.store}
+	w := f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+	if w.Code != 503 || f.parameters.values[licensePrefix+"claim/"+qaAttempt] != qaClaim {
+		t.Fatal("fixture did not fail after the private secret was saved")
+	}
+	f.parameters.failDelete = true
+	if f.request("GET", "/license", nil, cookie).Code != 503 {
+		t.Fatal("cleanup failure was silently discarded")
+	}
+	f.parameters.failDelete = false
+	if f.request("GET", "/license", nil, cookie).Code != 200 || f.parameters.values[licensePrefix+"claim/"+qaAttempt] != "" {
+		t.Fatal("refresh did not remove the unreferenced claim secret")
+	}
+	if f.starts != 1 {
+		t.Fatal("cleanup implicitly started a new attempt")
+	}
+}
+
+func TestLicenseGatewayFailureHasSafeActionableDiagnostics(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, cookie))
+	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+	f.approved, f.htmlFailure = true, true
+	logs := captureLogs(t)
+	if w := f.invoke(t, "GET", "/license", nil, cookie); w.StatusCode != 503 {
+		t.Fatal("gateway failure was not reported")
+	}
+	record := logs.find("management_operation_failed", "license_client_invalid_error_response")
+	assertFields(t, record, map[string]any{"license_operation": "license", "license_category": "invalid_error_response", "license_status": 502})
+	logs.excludes("synthetic-private-gateway-body", qaKey, qaClaim)
+}
+
+func TestLicenseConfirmedStateSurvivesCleanupFailure(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, cookie))
+	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+	f.approved = true
+	f.parameters.failDelete = true
+	confirmed := f.request("GET", "/license", nil, cookie)
+	if confirmed.Code != 503 || !strings.Contains(confirmed.Body.String(), "<h2>Connected</h2>") || !strings.Contains(confirmed.Body.String(), "cleanup needs another refresh") {
+		t.Fatal("confirmed connection facts disappeared after cleanup failure")
+	}
+	f.parameters.failDelete = false
+	if recovered := f.request("GET", "/license", nil, cookie); recovered.Code != 200 {
+		t.Fatal("credential cleanup did not recover")
+	}
+}
+func TestLicenseOwnerAndFormProtectionPrecedesExternalCalls(t *testing.T) {
+	f := newLicenseFixture(t)
+	if w := f.request("GET", "/license", nil); w.Code != 401 {
+		t.Fatal("unauthenticated connection access accepted")
+	}
+	owner := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, owner))
+	for _, form := range []url.Values{
+		{"action": {"connect"}},
+		{"csrf": {token}, "action": {"connect"}, "label": {strings.Repeat("a", 81)}},
+		{"csrf": {token}, "action": {"connect"}, "repository": {"must not be sent"}},
+		{"csrf": {token}, "action": {"connect", "connect"}},
+	} {
+		if w := f.request("POST", "/license", form, owner); w.Code != 400 && w.Code != 403 {
+			t.Fatal("invalid connection form was accepted")
+		}
+	}
+	if f.starts != 0 || f.claims != 0 || f.reads != 0 {
+		t.Fatal("rejected request reached licensing service")
+	}
+	// A granted dashboard administrator is not the installation owner.
+	f.user = User{ID: 20, Login: "alice", Type: "User"}
+	f.store.Create(context.Background(), grantsKey(f.config), userKey(20), Record{User: f.user, Grant: secret()})
+	admin := f.login(t)
+	if w := f.request("GET", "/license", nil, admin); w.Code != 403 {
+		t.Fatal("administrator could inspect owner licensing connection")
+	}
+}
+
+func TestLicenseAccountMismatchClearsOnlyCandidateAndAllowsReconnect(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	initial := f.request("GET", "/license", nil, cookie)
+	token := csrf(t, initial)
+	state, err := f.store.Get(context.Background(), "licensing", "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := *state.License
+	previous.AccountID = "482438be-98c0-4a7a-91f5-8a890a64e053"
+	previous.KeyAttempt = "previous-attempt"
+	previous.Connection = "connected"
+	previous.Use, previous.Status = "commercial", "trial_active"
+	state.License = &previous
+	f.store.records["licensing/state"] = state
+	f.parameters.values[licensePrefix+"key/previous-attempt"] = "previous-private-key"
+	form := url.Values{"csrf": {token}, "action": {"connect"}}
+	if result := f.request("POST", "/license", form, cookie); result.Code != 303 {
+		t.Fatal(result.Code)
+	}
+	f.approved = true
+	result := f.request("GET", "/license", nil, cookie)
+	if result.Code != 503 || !strings.Contains(result.Body.String(), "Connection account mismatch") {
+		t.Fatal(result.Code, result.Body.String())
+	}
+	saved, _ := f.store.Get(context.Background(), "licensing", "state")
+	if saved.License.Pending != nil || saved.License.AccountID != previous.AccountID || saved.License.KeyAttempt != previous.KeyAttempt || saved.License.Status != previous.Status {
+		t.Fatal("candidate rejection replaced the previous connection")
+	}
+	if result := f.request("POST", "/license", form, cookie); result.Code != 303 || f.starts != 2 {
+		t.Fatal("Reconnect remained stuck", result.Code, f.starts)
+	}
+	if f.parameters.values[licensePrefix+"key/"+qaAttempt] != "" || f.parameters.values[licensePrefix+"key/previous-attempt"] != "previous-private-key" {
+		t.Fatal("cleanup failed to isolate the rejected candidate")
+	}
+	noLicenseSecrets(t, f, result)
+}
+
+type licenseReleaseStore struct {
+	ConnectionStore
+	cancel                 context.CancelFunc
+	releaseErr             error
+	releaseContextCanceled bool
+}
+
+func (s *licenseReleaseStore) Get(ctx context.Context, pk, sk string) (Record, error) {
+	if pk == "licensing" && sk == "state" && s.cancel != nil {
+		s.cancel()
+		return Record{}, ctx.Err()
+	}
+	return s.ConnectionStore.Get(ctx, pk, sk)
+}
+func (s *licenseReleaseStore) Replace(ctx context.Context, pk, sk string, before, after Record) error {
+	if pk == "licensing" && sk == "lock" && after.Expires == 0 {
+		s.releaseContextCanceled = ctx.Err() != nil
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.releaseErr != nil {
+			return s.releaseErr
+		}
+	}
+	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
+}
+func TestLicenseLockReleaseOutlivesCanceledClientRequest(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &licenseReleaseStore{ConnectionStore: f.store, cancel: cancel}
+	f.h.Licensing.Store = store
+	r := httptest.NewRequest("GET", f.config.Origin+"/license", nil).WithContext(ctx)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+	if w.Code != 503 {
+		t.Fatal("primary cancellation should remain failed", w.Code)
+	}
+	lock, err := f.store.Get(context.Background(), "licensing", "lock")
+	if err != nil || lock.Expires != 0 || store.releaseContextCanceled {
+		t.Fatal("disconnected request left a busy lease", lock, err)
+	}
+}
+func TestLicenseLockReleaseFailurePreservesSuccessfulHTTPOutcomeAndLogsExpiry(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	logs := captureLogs(t)
+	f.h.Licensing.Store = &licenseReleaseStore{ConnectionStore: f.store, releaseErr: errors.New("PRIVATE_CLEANUP_CAUSE")}
+	w := f.request("GET", "/license", nil, cookie)
+	if w.Code != 200 {
+		t.Fatal("cleanup replaced primary success", w.Code)
+	}
+	lock, _ := f.store.Get(context.Background(), "licensing", "lock")
+	if lock.Expires <= time.Now().Unix() {
+		t.Fatal("failed release must retain the original bounded lease")
+	}
+	found := false
+	for _, record := range logs.all() {
+		if record["level"] == "ERROR" && record["reason"] == "license_lock_release_failed" && record["lease_expires_at"] != nil {
+			found = true
+		}
+	}
+	if !found || strings.Contains(logs.buf.String(), "PRIVATE_CLEANUP_CAUSE") {
+		t.Fatal("cleanup lacks safe actionable ERROR diagnostics")
+	}
+}

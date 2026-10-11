@@ -25,6 +25,8 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -43,6 +45,8 @@ func main() {
 		err = extraction(os.Stdin, os.Stdout)
 	case len(os.Args) == 3 && os.Args[1] == "provider":
 		err = provider(os.Stdin, os.Stdout, os.Args[2])
+	case len(os.Args) == 2 && os.Args[1] == "normalization":
+		err = normalization(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "join":
 		err = join(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "outputs":
@@ -102,6 +106,40 @@ func extraction(in io.Reader, out io.Writer) error {
 		RetriesRemaining *int                      `json:"retries_remaining"`
 		Branch           reviewstatus.BranchResult `json:"branch"`
 	}{event.ExecutionARN, event.RetriesRemaining, branch})
+}
+
+// normalization runs the production aggregate guard against trusted execution
+// input, so the synthesized flow test cannot replace no-start proof with a mock.
+func normalization(in io.Reader, out io.Writer) error {
+	var input struct {
+		Event     reviewstatus.Event        `json:"event"`
+		Execution cloudstage.PrepareRequest `json:"execution"`
+	}
+	if err := strict(in, &input); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(input.Execution)
+	if err != nil {
+		return err
+	}
+	reporter := reviewstatus.Reporter{SFN: normalizationExecution{input: string(raw)}, Bucket: input.Execution.Bucket, ExecutionPrefix: input.Event.ExecutionARN[:strings.LastIndex(input.Event.ExecutionARN, ":")+1]}
+	result, err := reporter.ReportResult(context.Background(), input.Event)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Event  reviewstatus.Event  `json:"event"`
+		Result reviewstatus.Result `json:"result"`
+	}{input.Event, result})
+}
+
+type normalizationExecution struct{ input string }
+
+func (e normalizationExecution) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+	return &sfn.DescribeExecutionOutput{Input: aws.String(e.input), Status: types.ExecutionStatusRunning}, nil
+}
+func (normalizationExecution) GetExecutionHistory(context.Context, *sfn.GetExecutionHistoryInput, ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
+	return nil, fmt.Errorf("normalization probe must not read execution history")
 }
 
 // provider decodes a provider Check-update Payload and prints the result

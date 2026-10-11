@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -87,6 +88,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
+	h.Licensing = &management.LicenseConnection{Store: store, Parameters: p, Client: licensing.NewClient()}
 	return h, nil
 }
 

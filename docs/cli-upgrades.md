@@ -1,7 +1,7 @@
 # Bundled CLI upgrade gate
 
 Every PR, branch push and release checks the Dockerfile pins for Codex, Claude, Antigravity,
-Grok, Agent Layer and GitHub CLI against their official current release feeds.
+Grok, Muse, Agent Layer and GitHub CLI against their official current release feeds.
 Already-current pins pass without an artificial bump. A failed lookup fails the
 gate, rather than treating an unknown version as current. Antigravity's build ID
 is included. This checks versions and artifact URL consistency; it does not
@@ -33,9 +33,10 @@ and the `stale` and `unverified` CLIs), `cli_freshness_failed`, or
 `not_current`, and `unexpected_error`. Each upstream request has a 30-second
 budget. Upstream response bodies and network error text are never logged.
 
-The active `Require all PR CI` ruleset on `main` requires `local-integration` and
-`CLI upgrades` from GitHub Actions, tested against the latest base branch, with
-no bypass actors. New PR CI jobs must also be added to the required-check list;
+Repository policy requires the `Require all PR CI` ruleset on `main` to require
+all PR CI jobs, including `local-integration` and `CLI upgrades`, without weakening
+checks to merge failures. These names come from the workflows; verify the live
+ruleset when changing required jobs. New PR CI jobs must also be added to the required-check list;
 GitHub does not automatically require newly added jobs. The workflow itself does
 not change repository protection settings. Both jobs run on branch pushes so a
 candidate commit can earn its required checks before a direct `main` update.

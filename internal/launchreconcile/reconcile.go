@@ -146,25 +146,51 @@ type ExtractionPullFailure struct {
 	Image                  string
 }
 
-func RetryableExtractionPull(errorName, rawCause string, expected ExtractionPullFailure) bool {
-	if errorName != "States.TaskFailed" || len(rawCause) == 0 || len(rawCause) > maxCauseBytes ||
-		expected.RunID == "" || expected.Bucket == "" || expected.Provider == "" ||
-		expected.ProviderAttemptID == "" || expected.NormalizationAttemptID == "" ||
-		expected.ClusterARN == "" || expected.TaskDefinitionARN == "" || expected.Image == "" {
-		return false
+// PullTaskIdentity is the immutable task identity supplied by the workflow.
+type PullTaskIdentity struct {
+	ClusterARN        string
+	TaskDefinitionARN string
+	Image             string
+}
+
+// PrestartPullRequest returns the sole host request only when ECS proves that
+// this exact task failed to pull its image before any container could start.
+// Callers must additionally bind the request to their trusted execution input.
+func PrestartPullRequest(errorName, rawCause string, expected PullTaskIdentity) (json.RawMessage, bool) {
+	if errorName != "States.TaskFailed" || len(rawCause) == 0 || len(rawCause) > maxCauseBytes || expected.ClusterARN == "" || expected.TaskDefinitionARN == "" || expected.Image == "" {
+		return nil, false
 	}
 	var task taskCause
-	if json.Unmarshal([]byte(rawCause), &task) != nil ||
-		task.StopCode != "TaskFailedToStart" || !task.StartedAt.IsZero() ||
-		task.TaskARN == "" || task.CreatedAt.IsZero() || task.StoppedAt.IsZero() ||
-		task.ClusterARN != expected.ClusterARN || task.TaskDefinitionARN != expected.TaskDefinitionARN ||
-		len(task.Containers) != 1 || !strings.Contains(task.StoppedReason, "CannotPullContainerError") {
-		return false
+	if json.Unmarshal([]byte(rawCause), &task) != nil || task.StopCode != "TaskFailedToStart" || !task.StartedAt.IsZero() || task.TaskARN == "" || task.CreatedAt.IsZero() || task.StoppedAt.IsZero() || task.ClusterARN != expected.ClusterARN || task.TaskDefinitionARN != expected.TaskDefinitionARN || len(task.Containers) != 1 || !strings.Contains(task.StoppedReason, "CannotPullContainerError") {
+		return nil, false
 	}
 	container := task.Containers[0]
-	if container.Name != "host" || container.Image != expected.Image ||
-		container.ExitCode != nil || !container.StartedAt.IsZero() ||
-		(container.LastStatus != "STOPPED" && container.LastStatus != "PENDING") {
+	if container.Name != "host" || container.Image != expected.Image || container.ExitCode != nil || !container.StartedAt.IsZero() || (container.LastStatus != "STOPPED" && container.LastStatus != "PENDING") {
+		return nil, false
+	}
+	rawRequest := ""
+	for _, override := range task.Overrides.ContainerOverrides {
+		for _, item := range override.Environment {
+			if item.Name == "MAR_CLOUD_REQUEST" {
+				if override.Name != "host" || rawRequest != "" || item.Value == "" {
+					return nil, false
+				}
+				rawRequest = item.Value
+			}
+		}
+	}
+	if rawRequest == "" || !json.Valid([]byte(rawRequest)) {
+		return nil, false
+	}
+	return json.RawMessage(rawRequest), true
+}
+
+func RetryableExtractionPull(errorName, rawCause string, expected ExtractionPullFailure) bool {
+	if expected.RunID == "" || expected.Bucket == "" || expected.Provider == "" || expected.ProviderAttemptID == "" || expected.NormalizationAttemptID == "" {
+		return false
+	}
+	raw, ok := PrestartPullRequest(errorName, rawCause, PullTaskIdentity{ClusterARN: expected.ClusterARN, TaskDefinitionARN: expected.TaskDefinitionARN, Image: expected.Image})
+	if !ok {
 		return false
 	}
 	var request struct {
@@ -175,24 +201,10 @@ func RetryableExtractionPull(errorName, rawCause string, expected ExtractionPull
 		ProviderAttemptID      string `json:"provider_attempt_id"`
 		NormalizationAttemptID string `json:"normalization_attempt_id"`
 	}
-	rawRequest := ""
-	for _, override := range task.Overrides.ContainerOverrides {
-		for _, item := range override.Environment {
-			if item.Name == "MAR_CLOUD_REQUEST" {
-				if override.Name != "host" || rawRequest != "" || item.Value == "" {
-					return false
-				}
-				rawRequest = item.Value
-			}
-		}
-	}
-	if rawRequest == "" || json.Unmarshal([]byte(rawRequest), &request) != nil {
+	if json.Unmarshal(raw, &request) != nil {
 		return false
 	}
-	return request.RunID == expected.RunID && request.Bucket == expected.Bucket &&
-		request.Provider == expected.Provider && request.ReviewerID == expected.ReviewerID &&
-		request.ProviderAttemptID == expected.ProviderAttemptID &&
-		request.NormalizationAttemptID == expected.NormalizationAttemptID
+	return request.RunID == expected.RunID && request.Bucket == expected.Bucket && request.Provider == expected.Provider && request.ReviewerID == expected.ReviewerID && request.ProviderAttemptID == expected.ProviderAttemptID && request.NormalizationAttemptID == expected.NormalizationAttemptID
 }
 
 type taskContainer struct {

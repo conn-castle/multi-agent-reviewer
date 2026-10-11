@@ -14,3 +14,8 @@ custom review layer.
 Every finding should be traceable, and review activity and outcomes should be
 measurable through tracking and analytics. Setup and daily use should require
 minimal thought while consistently producing high-quality reviews.
+
+MAR runs in the customer's own AWS account, with repository access and provider
+credentials under the customer's control. Its source is available for inspection,
+and commercial use requires a paid license. Purchasing, installation, and updates
+must be self-service and exceptionally easy for end users.

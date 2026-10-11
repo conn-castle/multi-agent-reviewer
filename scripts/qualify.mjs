@@ -104,6 +104,11 @@ try {
       MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
       MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
     },goSkips);
+    // Reuse the qualification database; the ordinary website command skips
+    // this public integration boundary when no disposable endpoint is set.
+    run('website','npm',['test','--prefix','website'],{
+      MAR_TEST_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
+    });
     run('vet','go',['vet','./...']);
     // The opt-in live lifecycle test is excluded from default builds.
     run('vet-live','go',['vet','-tags','live','./internal/install']);

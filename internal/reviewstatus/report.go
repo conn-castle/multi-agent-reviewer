@@ -63,6 +63,8 @@ type Event struct {
 	// Extraction requests one branch's typed extraction result instead of a
 	// Check update. It never reaches the native-provider reconciler.
 	Extraction *ExtractionReport `json:"extraction,omitempty"`
+	// Normalization probes aggregate startup without writing a Check.
+	Normalization *NormalizationRetryProbe `json:"normalization,omitempty"`
 	// ProviderBranch names the branch whose native review this Check update
 	// follows; the result then also carries that branch's verified native
 	// outcome, so the workflow need not launch extraction to skip a failure.
@@ -96,12 +98,13 @@ func (r Reporter) Report(ctx context.Context, event Event) error {
 // Result is the same artifact-derived health projection sent to GitHub, not a
 // second persisted status. Unknown remains explicit when reporting cannot finish.
 type Result struct {
-	RunID           string         `json:"run_id,omitempty"`
-	Status          string         `json:"status,omitempty"`
-	Conclusion      string         `json:"conclusion,omitempty"`
-	Branch          *BranchResult  `json:"branch,omitempty"`
-	ExtractionRetry *bool          `json:"extraction_retry,omitempty"`
-	Native          *NativeOutcome `json:"native,omitempty"`
+	RunID              string         `json:"run_id,omitempty"`
+	Status             string         `json:"status,omitempty"`
+	Conclusion         string         `json:"conclusion,omitempty"`
+	Branch             *BranchResult  `json:"branch,omitempty"`
+	ExtractionRetry    *bool          `json:"extraction_retry,omitempty"`
+	NormalizationRetry *bool          `json:"normalization_retry,omitempty"`
+	Native             *NativeOutcome `json:"native,omitempty"`
 }
 
 // ServiceFailureClass is the report classification of an unclassified AWS
@@ -189,6 +192,9 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 		logUnretainedJoin(ctx, arn, event.Join, "invalid_input")
 		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}
 	}
+	if event.Normalization != nil && (event.Extraction != nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin || event.Detail.ExecutionARN != "") {
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "normalization retry probe cannot be combined with a Check update or branch report"}
+	}
 	if event.ProviderBranch != nil {
 		branch, found := branchOf(req, *event.ProviderBranch)
 		if !found || event.Extraction != nil || event.Join != nil || event.Failed {
@@ -204,7 +210,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	// Extraction/join evidence stays with its own generation. Superseded
 	// executions cannot create Checks or overwrite the latest attempt.
 	knownCheckID := int64(0)
-	if event.Extraction == nil && r.Recovery != nil {
+	if event.Extraction == nil && event.Normalization == nil && r.Recovery != nil {
 		latest, e := r.Recovery(ctx, req.RunID)
 		if e != nil {
 			return e
@@ -279,6 +285,9 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 				}
 			}()
 		}
+	}
+	if event.Normalization != nil {
+		return r.normalizationRetry(ctx, req, *event.Normalization, result)
 	}
 	if event.Extraction != nil {
 		return r.reportBranch(ctx, arn, req, *event.Extraction, result)
@@ -1019,6 +1028,11 @@ func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWo
 }
 
 func stageName(name string) string {
+	for _, suffix := range []string{"NormalizeRetry2", "NormalizeRetry3", "NormalizeRetryWait1", "NormalizeRetryWait2"} {
+		if strings.HasSuffix(name, suffix) {
+			return "Normalize"
+		}
+	}
 	for _, stage := range []string{"Admission", "Prepare", "Normalize", "Finalize"} {
 		if strings.HasSuffix(name, stage) {
 			return stage

@@ -53,6 +53,45 @@ func TestAntigravityServiceErrorIsNativeFailureNotMalformedOutput(t *testing.T) 
 	}
 }
 
+func TestAntigravityStructuredIndividualQuotaIsTerminalUsageLimit(t *testing.T) {
+	// Observed native protocol: ERROR result, exit 3, and a structured stderr
+	// diagnostic with HTTP 429 and retryable=true. Only the individual quota
+	// notice establishes subscription exhaustion; retryable is not a request
+	// to repeat already-started model work. Account details remain evidence only.
+	const notice = "Model request failed: Individual quota reached. Resets in 75h0m2s; private@example.test"
+	process := successfulRecoveryProcess()
+	process.initial = recoveryStream(recoveryConversation, "ERROR", "Private incomplete review.", notice)
+	process.stderr = antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "http", notice)
+	process.exitCode = "3"
+	adapter, req, dir, _ := recoveryAdapter(t, process)
+	err := adapter.Review(context.Background(), req)
+	var failed *Error
+	if !errors.As(err, &failed) || failed.Classification != UsageLimit || failed.Reason != "native_usage_limit" || failed.Message != "subscription usage limit was reached; vendor reports reset in 75h0m2s" || failed.ExitCode == nil || *failed.ExitCode != 3 {
+		t.Fatalf("quota diagnosis=%v", err)
+	}
+	if len(process.specs) != 1 {
+		t.Fatalf("quota triggered another model invocation: %d", len(process.specs))
+	}
+	if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+		t.Fatal("quota failure published incomplete review")
+	}
+	index := readEvidenceIndex(t, dir)
+	if index.Outcome != string(UsageLimit) || len(index.Invocations) != 1 || index.Invocations[0].Outcome != string(UsageLimit) || index.Invocations[0].ExitCode != 3 || index.Invocations[0].NativeStatus != "ERROR" {
+		t.Fatal("native quota outcome or exit evidence was lost")
+	}
+	if strings.Contains(FailureSummary(err), "private") {
+		t.Fatal("native account details copied into public diagnosis")
+	}
+}
+
+func antigravityQuotaDiagnostic(status string, code int, kind, notice string) string {
+	body, _ := json.Marshal(map[string]any{
+		"status": status, "error_code": code, "code_kind": kind,
+		"short_error": notice, "retryable": true, "error_id": "private-error-id",
+	})
+	return "AGY_ERROR: " + string(body) + "\n"
+}
+
 // A declared native ERROR result is described at the adapter from allowlisted
 // status fields only. PR #32's 1.2.11 result exited zero; CLI 1.2.10 notes
 // say other headless API failures exit 3. Both keep native_failed, so no

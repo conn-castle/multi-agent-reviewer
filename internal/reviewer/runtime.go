@@ -165,6 +165,11 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 	if provider == Muse && strings.Contains(text, "your saved login is no longer valid") {
 		return AuthenticationRequired, "Muse browser sign-in has expired; reconnect Muse", true
 	}
+	if provider == Antigravity {
+		if message, ok := antigravityUsageLimitMessage(stderr); ok {
+			return UsageLimit, message, true
+		}
+	}
 	if authFailureDiagnostic.MatchString(stderr) {
 		return AuthenticationRequired, "subscription authentication is required", true
 	}
@@ -186,6 +191,36 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 		return UsageLimit, "subscription usage limit was reached", true
 	}
 	return "", "", false
+}
+
+var antigravityQuotaReset = regexp.MustCompile(`\bResets in ([0-9]{1,4}h[0-9]{1,2}m[0-9]{1,2}s)\b`)
+
+// Antigravity's AGY_ERROR diagnostic distinguishes the individual subscription
+// quota from generic RESOURCE_EXHAUSTED service capacity failures. Its native
+// retryable flag does not authorize another model invocation. Copy only the
+// bounded reset interval into our authored message, never native error text.
+func antigravityUsageLimitMessage(stderr string) (string, bool) {
+	for _, line := range strings.Split(stderr, "\n") {
+		raw, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "AGY_ERROR: ")
+		if !ok {
+			continue
+		}
+		var diagnostic struct {
+			Status     string `json:"status"`
+			ErrorCode  int    `json:"error_code"`
+			CodeKind   string `json:"code_kind"`
+			ShortError string `json:"short_error"`
+		}
+		if json.Unmarshal([]byte(raw), &diagnostic) != nil || diagnostic.Status != "RESOURCE_EXHAUSTED" || diagnostic.ErrorCode != 429 || diagnostic.CodeKind != "http" || !strings.Contains(diagnostic.ShortError, "Individual quota reached.") {
+			continue
+		}
+		message := "subscription usage limit was reached"
+		if reset := antigravityQuotaReset.FindStringSubmatch(diagnostic.ShortError); len(reset) == 2 {
+			message += "; vendor reports reset in " + reset[1]
+		}
+		return message, true
+	}
+	return "", false
 }
 
 func processResultError(provider, phase string, class Classification, message string, result ProcessResult) error {

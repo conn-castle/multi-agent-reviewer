@@ -72,6 +72,7 @@ jobs:
           cache-dependency-path: |
             infrastructure/package-lock.json
             browser-tests/package-lock.json
+            website/package-lock.json
       - name: Lint workflows
         run: |
           curl --fail --location --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$RUNNER_TEMP/actionlint.tar.gz"
@@ -92,6 +93,14 @@ jobs:
         run: |
           npm ci --prefix browser-tests
           browser-tests/node_modules/.bin/playwright install --with-deps chromium
+      - name: Public website checks
+        run: |
+          npm ci --prefix website
+          website/node_modules/.bin/prettier --check amplify.yml
+          npm run format:check --prefix website
+          npm run typecheck --prefix website
+          npm test --prefix website
+          npm run build --prefix website
       - name: Record disk usage before image builds
         if: ${{ !cancelled() }}
         run: |

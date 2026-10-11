@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,11 @@ type interruptionCloud struct {
 	reportStatus                             int32
 	describeFailures                         bool
 	executionLag, taskLag                    map[string]int
+	taskResponses                            map[string][]*ecs.DescribeTasksOutput
+	taskExpiry                               map[string]int
+	missingAfterStop                         bool
+	listFailureAfter                         int
+	taskScans                                int
 	late                                     string // execution name that starts after the first scan
 	scans                                    int
 	resourcePages, executionPages, taskPages int
@@ -171,6 +177,23 @@ func (f *interruptionCloud) ListTasks(_ context.Context, in *ecs.ListTasksInput,
 	if f.fail == "list tasks" {
 		return nil, errors.New("service failure")
 	}
+	if in.NextToken == nil {
+		f.taskScans++
+		f.events = append(f.events, "list tasks "+string(in.DesiredStatus))
+		if f.listFailureAfter > 0 && f.taskScans > f.listFailureAfter {
+			return nil, errors.New("reconciliation list failure")
+		}
+		if in.DesiredStatus == ecstypes.DesiredStatusStopped {
+			for id, remaining := range f.taskExpiry {
+				if remaining == 0 {
+					delete(f.tasks, id)
+					delete(f.taskExpiry, id)
+				} else {
+					f.taskExpiry[id]--
+				}
+			}
+		}
+	}
 	if aws.ToString(in.Cluster) != testCluster {
 		f.t.Fatal("foreign cluster")
 	}
@@ -201,11 +224,21 @@ func (f *interruptionCloud) DescribeTasks(_ context.Context, in *ecs.DescribeTas
 		return &ecs.DescribeTasksOutput{Failures: []ecstypes.Failure{{Reason: aws.String("MISSING")}}}, nil
 	}
 	id := in.Tasks[0]
+	if responses := f.taskResponses[id]; len(responses) > 0 {
+		f.events = append(f.events, "scripted task observation "+id)
+		if len(responses) > 1 {
+			f.taskResponses[id] = responses[1:]
+		}
+		return responses[0], nil
+	}
 	task := f.tasks[id]
 	if task == nil || aws.ToString(in.Cluster) != testCluster {
 		f.t.Fatal("foreign task")
 	}
 	copy := *task
+	if f.missingAfterStop && f.taskLag[id] > 0 {
+		return &ecs.DescribeTasksOutput{Failures: []ecstypes.Failure{{Arn: aws.String(id), Reason: aws.String("MISSING")}}}, nil
+	}
 	if f.taskLag[id] > 0 {
 		for _, other := range f.tasks {
 			if aws.ToString(other.LastStatus) != "STOPPED" {
@@ -327,6 +360,113 @@ func TestReleaseStopFailuresBlockExecution(t *testing.T) {
 				if strings.HasPrefix(event, "report ") {
 					t.Fatal("report before deployment")
 				}
+			}
+		})
+	}
+}
+
+func TestReleaseReconcilesExpiredStoppedTaskBeforeExecute(t *testing.T) {
+	for _, recovery := range []string{"listing expires", "description expires during sweep", "description returns"} {
+		t.Run(recovery, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			id := strings.Replace(testCluster, ":cluster/", ":task/", 1) + "/finished"
+			missing := &ecs.DescribeTasksOutput{Failures: []ecstypes.Failure{{Arn: aws.String(id), Reason: aws.String("MISSING")}}}
+			f.taskResponses = map[string][]*ecs.DescribeTasksOutput{id: {missing}}
+			if recovery != "description returns" {
+				// The stopped listing outlives DescribeTasks for three sweeps.
+				f.taskExpiry = map[string]int{id: 3}
+				if recovery == "description expires during sweep" {
+					f.taskResponses[id] = []*ecs.DescribeTasksOutput{{Tasks: []ecstypes.Task{*f.tasks[id]}}, missing}
+				}
+			} else {
+				f.taskResponses[id] = []*ecs.DescribeTasksOutput{missing, missing, {Tasks: []ecstypes.Task{*f.tasks[id]}}}
+			}
+			var out bytes.Buffer
+			if _, err := ensureStack(context.Background(), c, updateInput(), "new", &out); err != nil {
+				t.Fatal(err)
+			}
+			if f.executions != 1 || slices.Contains(f.events, "stop task "+id) || !strings.Contains(out.String(), "waiting for reconciliation, no update executed") {
+				t.Fatalf("stale history was not safely reconciled: events=%v output=%s", f.events, &out)
+			}
+			if recovery != "description returns" && (f.taskScans < 10 || !strings.Contains(out.String(), "disappeared from both desired-status listings")) {
+				t.Fatalf("update skipped disappearance or two quiet sweeps: scans=%d output=%s", f.taskScans, &out)
+			}
+		})
+	}
+}
+
+func TestReleaseMissingTasksRemainFailClosed(t *testing.T) {
+	for _, scenario := range []string{"persistent stopped listing", "relist fails", "running listing", "missing after stop", "stopped listing becomes active", "active during confirmation", "wrong failure ARN", "other failure", "multiple failures", "task and failure", "empty response", "nil response", "wrong task cluster"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			id := strings.Replace(testCluster, ":cluster/", ":task/", 1) + "/finished"
+			response := &ecs.DescribeTasksOutput{Failures: []ecstypes.Failure{{Arn: aws.String(id), Reason: aws.String("MISSING")}}}
+			switch scenario {
+			case "relist fails":
+				f.listFailureAfter = 2
+			case "running listing":
+				f.tasks[id].DesiredStatus = aws.String("RUNNING")
+				f.tasks[id].LastStatus = aws.String("RUNNING")
+			case "missing after stop":
+				f.missingAfterStop = true
+			case "wrong failure ARN":
+				response.Failures[0].Arn = aws.String(id + "foreign")
+			case "other failure":
+				response.Failures[0].Reason = aws.String("ACCESS_DENIED")
+			case "multiple failures":
+				response.Failures = append(response.Failures, response.Failures[0])
+			case "task and failure":
+				response.Tasks = []ecstypes.Task{*f.tasks[id]}
+			case "empty response":
+				response = &ecs.DescribeTasksOutput{}
+			case "nil response":
+				response = nil
+			case "wrong task cluster":
+				copy := *f.tasks[id]
+				copy.ClusterArn = aws.String(testCluster + "foreign")
+				response = &ecs.DescribeTasksOutput{Tasks: []ecstypes.Task{copy}}
+			}
+			if scenario != "missing after stop" {
+				f.taskResponses = map[string][]*ecs.DescribeTasksOutput{id: {response}}
+			}
+			if scenario == "stopped listing becomes active" {
+				active := *f.tasks[id]
+				active.LastStatus = aws.String("RUNNING")
+				f.taskResponses[id] = []*ecs.DescribeTasksOutput{response, {Tasks: []ecstypes.Task{active}}, response}
+			}
+			if scenario == "active during confirmation" {
+				active := *f.tasks[id]
+				active.LastStatus = aws.String("RUNNING")
+				f.taskResponses[id] = []*ecs.DescribeTasksOutput{{Tasks: []ecstypes.Task{*f.tasks[id]}}, {Tasks: []ecstypes.Task{active}}, response}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			var out bytes.Buffer
+			_, err := ensureStack(ctx, c, updateInput(), "new", &out)
+			if err == nil || f.executions != 0 || releaseID(f.stack) != "old" {
+				t.Fatalf("unconfirmed task allowed release: err=%v events=%v", err, f.events)
+			}
+			var failure *Error
+			wantReason := "release_task_unconfirmed"
+			if scenario == "relist fails" {
+				wantReason = "release_task_list_failed"
+			}
+			if !errors.As(err, &failure) || failure.Reason != wantReason {
+				t.Fatalf("missing actionable release failure: %v", err)
+			}
+			for _, event := range f.events {
+				if strings.HasPrefix(event, "report ") {
+					t.Fatal("unconfirmed release posted interruption reports")
+				}
+			}
+			if scenario == "persistent stopped listing" && (!strings.Contains(err.Error(), "MISSING") || !strings.Contains(err.Error(), "keep new starts paused and rerun") || f.taskScans <= 2) {
+				t.Fatalf("missing history did not wait with actionable failure: %v", err)
+			}
+			if (scenario == "running listing" || scenario == "active during confirmation") && strings.Contains(out.String(), "waiting for reconciliation") {
+				t.Fatal("active task received stale-history recovery")
+			}
+			if scenario == "stopped listing becomes active" && !slices.Contains(f.events, "stop task "+id) {
+				t.Fatal("active task was not stopped before requiring confirmation")
 			}
 		})
 	}

@@ -293,12 +293,14 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 					target = "submit_reminder_decision"
 					args = map[string]any{"decision": "none", "reason": "Controlled fixture.", "advisory_text": nil, "confidence": nil, "priority": nil, "skill_id": nil, "visible_for_steps": nil}
 				case child:
-					delay := 2 * time.Second
 					if hung {
-						delay = 10 * time.Second
+						// Keep the child blocked until the review deadline, rather
+						// than coupling its simulated hang to native startup speed.
+						<-r.Context().Done()
+						return
 					}
 					select {
-					case <-time.After(delay):
+					case <-time.After(2 * time.Second):
 					case <-r.Context().Done():
 						return
 					}
@@ -354,11 +356,7 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 			if err := config.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: dir, Prefix: "native", Result: ref}); err != nil {
 				t.Fatal(err)
 			}
-			timeout := 20 * time.Second
-			if hung {
-				timeout = 8 * time.Second
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			err := (MuseReviewer{config}).Review(ctx, req)
 			want := Success
