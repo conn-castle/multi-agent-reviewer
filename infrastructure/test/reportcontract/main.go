@@ -2,7 +2,7 @@
 // API types so TypeScript mocks cannot conceal a Go wire mismatch.
 //
 // With no argument it decodes an extraction report Payload and prints the
-// branch result reporting would return with the decoded retries_remaining.
+// branch result reporting would return with the decoded stage start.
 // "provider OUTCOME" decodes a provider Check-update Payload and prints a
 // result carrying that verified native outcome. With "join" it decodes a join report Payload
 // and each branch result, then prints the decoded decision and results.
@@ -102,10 +102,10 @@ func extraction(in io.Reader, out io.Writer) error {
 		Reconciliation:    reviewstatus.ReconciliationRecorded, Extraction: status,
 	}
 	return json.NewEncoder(out).Encode(struct {
-		ExecutionARN     string                    `json:"execution_arn"`
-		RetriesRemaining *int                      `json:"retries_remaining"`
-		Branch           reviewstatus.BranchResult `json:"branch"`
-	}{event.ExecutionARN, event.RetriesRemaining, branch})
+		ExecutionARN   string                    `json:"execution_arn"`
+		StageStartedAt string                    `json:"stage_started_at"`
+		Branch         reviewstatus.BranchResult `json:"branch"`
+	}{event.ExecutionARN, event.StageStartedAt, branch})
 }
 
 // normalization runs the production aggregate guard against trusted execution

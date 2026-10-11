@@ -850,3 +850,49 @@ func TestReleaseInterruptedBeforePreparationStillReportsFailure(t *testing.T) {
 		t.Fatalf("interruption before snapshot: %+v", c)
 	}
 }
+
+func TestWholeExecutionTimeoutPreservesCompletedSiblingAndMissingTail(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview"), entered(2, "ClaudeReview")}
+	progress := h.report(t)
+	if progress.Status != "in_progress" {
+		t.Fatalf("progress=%+v", progress)
+	}
+	h.provider(0, "success")
+	h.extraction(0, nil)
+	h.execution.description.Status = types.ExecutionStatusTimedOut
+	// A whole-execution timeout need not produce TaskTimedOut or a branch
+	// completion. Standard execution status is the terminal authority.
+	terminal := h.report(t)
+	if terminal.Status != "completed" || terminal.Conclusion != "timed_out" || len(h.checks) != 1 {
+		t.Fatalf("terminal=%+v checks=%d", terminal, len(h.checks))
+	}
+	for _, text := range []string{"**codex:** finished successfully", "**claude:** failed to record a completion outcome", "**Normalization:** did not run", "**Publication and history:** did not run", "workflow timed out"} {
+		if !strings.Contains(terminal.Output.Summary, text) {
+			t.Fatalf("missing %q:\n%s", text, terminal.Output.Summary)
+		}
+	}
+}
+
+func TestRedriveDeadlineFailureRemainsTimedOutAndPublicationStillWins(t *testing.T) {
+	for _, status := range []types.ExecutionStatus{types.ExecutionStatusFailed, types.ExecutionStatusSucceeded} {
+		for _, published := range []bool{false, true} {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = status
+			h.execution.description.StartDate = aws.Time(time.Now().Add(-2 * time.Hour))
+			h.execution.description.RedriveDate = aws.Time(time.Now())
+			h.execution.history = []types.HistoryEvent{entered(1, "ReviewMachineReportPrepared"), {Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed, TaskFailedEventDetails: &types.TaskFailedEventDetails{Error: aws.String(cloudstage.ExecutionDeadlineFailure)}}}
+			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
+			check := h.report(t) // asynchronous terminal reporting remains allowed
+			want := "timed_out"
+			if published {
+				want = "success"
+			}
+			if check.Conclusion != want || check.Status != "completed" {
+				t.Fatalf("status=%s published=%t check=%+v", status, published, check)
+			}
+		}
+	}
+}

@@ -576,6 +576,19 @@ func runCloudStage(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var out cloudstage.Outcome
+	if args[0] != "auth" {
+		var cancel context.CancelFunc
+		ctx, cancel, err = cloudstage.ExecutionContext(ctx, os.Getenv("MAR_EXECUTION_DEADLINE"))
+		defer cancel()
+		if err != nil {
+			out = cloudstage.Outcome{Stage: args[0], Status: args[0] + "_failed", Classification: string(reviewer.Classify(err)), Phase: "execution_deadline", Message: reviewer.FailureMessage(err)}
+			slog.Error("stage_failure", "stage", args[0], "classification", out.Classification, "phase", out.Phase, "message", out.Message)
+			if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
+				slog.Error("stage_outcome_write_failed", "stage", args[0], "reason", "stdout_write_failed")
+			}
+			return 1
+		}
+	}
 	switch args[0] {
 	case "prepare":
 		out, err = cloudstage.Prepare(ctx, raw, cloudstage.Host{})

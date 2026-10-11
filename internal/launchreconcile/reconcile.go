@@ -36,8 +36,8 @@ const (
 	probeTimeout  = 3 * time.Second
 	probeAttempts = 2
 	// deadlineReserve ends the handler's work this long before the Lambda
-	// deadline, so a hung storage call returns ReconciliationTransient (and its
-	// failure record is retained) instead of the sandbox timing out unretried.
+	// deadline, so a hung storage call returns a terminal ReconciliationTransient
+	// and retains its failure record before the sandbox times out.
 	deadlineReserve = 5 * time.Second
 )
 
@@ -59,10 +59,6 @@ type Event struct {
 	ImageDigest            string `json:"image_digest"`
 	LaunchAttempt          int    `json:"launch_attempt"`
 	Fixture                bool   `json:"fixture,omitempty"`
-	// RetriesRemaining is how many more times the workflow will retry this
-	// invocation after a ReconciliationTransient. Absent means unknown and is
-	// treated as the final attempt, so a terminal failure is never under-logged.
-	RetriesRemaining *int `json:"retries_remaining,omitempty"`
 }
 
 type Result struct {
@@ -283,8 +279,9 @@ func failure(phase, code, detail string, cause error) error {
 	return &reconciliationFailure{Phase: phase, Code: code, Detail: detail, Err: cause}
 }
 
-// ReconciliationTransient is the only error the Step Functions reconciler
-// task retries (besides Lambda service errors): a retryable S3 storage failure.
+// ReconciliationTransient identifies a transient storage failure or handler
+// deadline. It is terminal for this branch; Step Functions catches it as
+// unreconciled without replaying the handler.
 // Lambda reports the type name as the errorType, so HandleRaw returns it
 // unwrapped. Error() is MAR-authored text and allowlisted service metadata
 // only, because Lambda copies it into the Step Functions Cause.
@@ -406,16 +403,6 @@ func (r Reconciler) HandleRaw(ctx context.Context, raw json.RawMessage) (Result,
 	}
 	work, cancel := workContext(ctx)
 	defer cancel()
-	if event.RetriesRemaining != nil && *event.RetriesRemaining > 0 {
-		// A storage failure the workflow will retry logs its service_failure
-		// at WARN, matching the WARN provider_reconciliation_failure; the
-		// final attempt and deterministic failures (denials) stay ERROR.
-		deadline := work
-		work = artifacts.WithExpectedFailure(work, slog.LevelWarn, func(err error) bool {
-			_, retryable := transient(deadline, err)
-			return retryable
-		})
-	}
 	result, done, err := r.handle(work, event)
 	if err != nil {
 		t, retryable := transient(work, err)
@@ -611,10 +598,9 @@ func lambdaRequestID(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-// recordFailure logs and retains one failed invocation. t is the retryable
-// form of runErr, or nil when the failure is deterministic. A retryable
-// failure the workflow will retry again is WARN; a deterministic failure, or
-// a retryable one on the final (or unknown) attempt, is ERROR.
+// recordFailure logs and retains one failed invocation at ERROR. t describes
+// a transient failure, or is nil when the failure is deterministic; both are
+// terminal for the branch.
 func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error, t *ReconciliationTransient) {
 	phase, code, detail := "reconciliation", "reconciliation_failed", "launch reconciliation failed"
 	var classified *reconciliationFailure
@@ -635,10 +621,6 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 		service = artifacts.ServiceDiagnostic{Service: "unavailable", Operation: "unavailable", Code: "unavailable", RequestID: "unavailable", Transport: "unavailable"}
 	}
 	retryable := t != nil
-	level := slog.LevelError
-	if retryable && event.RetriesRemaining != nil && *event.RetriesRemaining > 0 {
-		level = slog.LevelWarn
-	}
 	record := retainedFailure{
 		SchemaVersion: "provider-reconciliation-failure.v2", RecordedAt: r.now().Format(time.RFC3339Nano),
 		WorkflowError: diagnosticOrUnavailable(event.Error, 128),
@@ -655,9 +637,6 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 	if fromLambda {
 		attrs = append(attrs, "lambda_request_id", requestID)
 	}
-	if event.RetriesRemaining != nil {
-		attrs = append(attrs, "retries_remaining", *event.RetriesRemaining)
-	}
 	body, marshalErr := json.Marshal(record)
 	if marshalErr != nil {
 		slog.ErrorContext(ctx, "provider_reconciliation_failure", append(attrs, "phase", "diagnostic_encoding", "code", "encoding_failed",
@@ -669,7 +648,7 @@ func (r Reconciler) recordFailure(ctx context.Context, event Event, runErr error
 	if retryable {
 		failureAttrs = append(failureAttrs, "reason", t.Reason)
 	}
-	slog.Log(ctx, level, "provider_reconciliation_failure", failureAttrs...)
+	slog.ErrorContext(ctx, "provider_reconciliation_failure", failureAttrs...)
 	if record.Path == "" || r.Store == nil || !artifacts.ValidBucket(event.Bucket) {
 		return
 	}

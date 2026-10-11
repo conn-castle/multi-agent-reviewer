@@ -69,12 +69,10 @@ type Event struct {
 	// follows; the result then also carries that branch's verified native
 	// outcome, so the workflow need not launch extraction to skip a failure.
 	ProviderBranch *BranchIdentity `json:"provider_branch,omitempty"`
-	// RetriesRemaining is how many more times the workflow will rerun this
-	// report after a failure it retries (the extraction-report state reruns
-	// ReportFailed.artifact_transfer_failed and ReportFailed.service). Absent
-	// means none, so a final failure is never under-logged.
-	RetriesRemaining *int `json:"retries_remaining,omitempty"`
-	Detail           struct {
+	// StageStartedAt is overwritten by SFN from a once-captured host timestamp.
+	StageStartedAt    string `json:"stage_started_at,omitempty"`
+	ExecutionDeadline string `json:"execution_deadline,omitempty"`
+	Detail            struct {
 		ExecutionARN string `json:"executionArn"`
 	} `json:"detail"`
 }
@@ -111,39 +109,16 @@ type Result struct {
 // service failure; its Lambda error type is ReportFailed.service.
 const ServiceFailureClass = "service"
 
-// retriedAttemptKey marks a report attempt its caller may retry.
-type retriedAttemptKey struct{}
-
-// WithRetriedAttempt marks ctx as a report attempt that its caller retries
-// when the report fails with an error retried accepts. Storage failures of
-// work that fails the report are then expected (WARN with
-// expected_failure=true), and review_report_completed for a failure retried
-// accepts is WARN; a loss the report tolerates and never retries (its
-// control history) keeps its own level.
-func WithRetriedAttempt(ctx context.Context, retried func(error) bool) context.Context {
-	return context.WithValue(ctx, retriedAttemptKey{}, retried)
-}
-
 func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
 	ctx = telemetry.Local(ctx, "report", "")
-	// tolerated is ctx without the retry hint, for work whose loss never
-	// fails (and so never retries) the report.
-	tolerated := ctx
-	retried, _ := ctx.Value(retriedAttemptKey{}).(func(error) bool)
-	if retried != nil {
-		ctx = artifacts.WithExpectedFailureLevel(ctx, slog.LevelWarn)
-	}
 	started := time.Now()
 	finish := telemetry.Start(ctx, "report_invocation")
 	result := Result{Status: "unknown"}
 	diagnosticsIncomplete := false
-	err := r.report(ctx, tolerated, event, &result, &diagnosticsIncomplete)
+	err := r.report(ctx, event, &result, &diagnosticsIncomplete)
 	finish(err)
 	level := slog.LevelInfo
-	switch {
-	case err != nil && retried != nil && retried(err):
-		level = slog.LevelWarn
-	case err != nil:
+	if err != nil {
 		level = slog.LevelError
 	}
 	slog.Log(ctx, level, "review_report_completed", "run_id", result.RunID, "status", result.Status,
@@ -155,7 +130,7 @@ func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error)
 // report sets diagnosticsIncomplete when the report's own timing evidence
 // could not be retained after its work finished, or the workflow's control
 // history could not be retained; neither fails the report.
-func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Result, diagnosticsIncomplete *bool) (retErr error) {
+func (r Reporter) report(ctx context.Context, event Event, result *Result, diagnosticsIncomplete *bool) (retErr error) {
 	arn := event.ExecutionARN
 	if arn == "" {
 		arn = event.Detail.ExecutionARN
@@ -367,9 +342,8 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 	var retentionErr error
 	if r.Evidence != nil {
 		finish := telemetry.Start(ctx, "retain_control_history")
-		// Losing control history is tolerated, never retried, so its storage
-		// failures keep their own level outside the retry hint.
-		retainCtx := logctx.With(tolerated, "execution_arn", arn, "run_id", req.RunID)
+		// Losing control history is tolerated; its storage failures remain errors.
+		retainCtx := logctx.With(ctx, "execution_arn", arn, "run_id", req.RunID)
 		retentionErr = retainControlHistory(retainCtx, r.Evidence, r.Bucket, req.RunID, history, req.Providers)
 		finish(retentionErr)
 	}
@@ -645,7 +619,7 @@ func (r Reporter) report(ctx, tolerated context.Context, event Event, result *Re
 			check.Conclusion = "action_required"
 			check.Output.Title = "Review incomplete — action required"
 		}
-		if execution.Status == types.ExecutionStatusTimedOut {
+		if execution.Status == types.ExecutionStatusTimedOut || originalExecutionTimedOut(history, aws.ToString(execution.Error)) {
 			check.Conclusion = "timed_out"
 			summary.WriteString("\nThe workflow timed out. Ask the operator to inspect the execution.\n")
 		}
@@ -1054,4 +1028,18 @@ func stageName(name string) string {
 		}
 	}
 	return ""
+}
+
+// A caught deadline failure can end redrive control flow as FAILED/SUCCEEDED.
+// Keep its explicit timeout truthful; publication verification still overrides.
+func originalExecutionTimedOut(history []types.HistoryEvent, terminalError string) bool {
+	if terminalError == cloudstage.ExecutionDeadlineFailure {
+		return true
+	}
+	for _, event := range history {
+		if failed := event.TaskFailedEventDetails; failed != nil && aws.ToString(failed.Error) == cloudstage.ExecutionDeadlineFailure {
+			return true
+		}
+	}
+	return false
 }

@@ -109,7 +109,7 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 			}
 			// A deterministic refusal is not retried.
 			failed := records(t, logs, "review_status_update_failed")
-			if len(failed) != 1 || failed[0]["level"] != "ERROR" || failed[0]["will_retry"] != false || failed[0]["retry_skipped"] != "not_transient" {
+			if len(failed) != 1 || failed[0]["level"] != "ERROR" || failed[0]["will_retry"] != false {
 				t.Fatalf("records = %v", failed)
 			}
 		})
@@ -220,126 +220,29 @@ func TestStartupFailureLogIsClassifiedWithoutCauseText(t *testing.T) {
 	}
 }
 
-func TestRetryingReporterLogsEachFailedAttempt(t *testing.T) {
-	classified := &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "extraction record could not be read from storage", Cause: errors.New("PRIVATE_CAUSE")}
-	event := reviewstatus.Event{ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run"}
-	event.Detail.ExecutionARN = "arn:aws:states:us-east-1:123456789012:execution:review:detail"
-	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request"})
-	reporter := func(failures int, err error) (retryingReporter, *[]int) {
-		calls, delays := 0, []int{}
-		return retryingReporter{
-			report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
-				calls++
-				if calls <= failures {
-					return reviewstatus.Result{RunID: "testrun000000001", Status: "unknown"}, err
-				}
-				return reviewstatus.Result{RunID: "testrun000000001", Status: "completed"}, nil
-			},
-			backoff: func(attempt int) time.Duration { delays = append(delays, attempt); return 0 },
-		}, &delays
-	}
-	t.Run("recovers after retries", func(t *testing.T) {
-		logs := captureLogs(t)
-		r, delays := reporter(2, classified)
-		result, err := r.handle(ctx, event)
-		if err != nil || result.Status != "completed" || len(*delays) != 2 || (*delays)[0] != 1 || (*delays)[1] != 2 {
-			t.Fatalf("result=%+v err=%v delays=%v", result, err, *delays)
-		}
-		got := records(t, logs, "review_status_update_failed")
-		if len(got) != 2 {
-			t.Fatalf("records = %v", got)
-		}
-		for i, record := range got {
-			want := map[string]any{"level": "WARN", "attempt": float64(i + 1), "max_attempts": float64(reportAttempts), "will_retry": true, "reason": "report_failed",
-				"classification": "artifact_transfer_failed", "phase": "evidence", "failure": "reviewer evidence: artifact_transfer_failed: extraction record could not be read from storage", "run_id": "testrun000000001",
-				"execution_arn": event.ExecutionARN, "event_execution_arn": event.Detail.ExecutionARN, "lambda_request_id": "report-request"}
-			for key, value := range want {
-				if record[key] != value {
-					t.Fatalf("%s=%v want %v in %v", key, record[key], value, record)
-				}
-			}
-		}
-		if strings.Contains(logs.String(), "PRIVATE_CAUSE") {
-			t.Fatalf("raw cause leaked: %s", logs)
-		}
-	})
-	t.Run("final failure is an error", func(t *testing.T) {
-		logs := captureLogs(t)
-		storage := artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", event.ExecutionARN, &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_CAUSE"})
-		r, _ := reporter(reportAttempts, storage)
-		_, err := r.handle(ctx, event)
-		const message = "StepFunctions DescribeExecution arn:aws:states:us-east-1:123456789012:execution:review:run failed: code=ThrottlingException http_status=0 request_id=unavailable transport=service cause_types=*smithy.GenericAPIError"
-		if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.service" || lambdaErr.Message != message || strings.Contains(err.Error(), "PRIVATE_CAUSE") {
-			t.Fatalf("final error = %#v", err)
-		}
-		got := records(t, logs, "review_status_update_failed")
-		if len(got) != reportAttempts || got[1]["level"] != "WARN" {
-			t.Fatalf("records = %v", got)
-		}
-		final := got[reportAttempts-1]
-		service, _ := final["service"].(map[string]any)
-		if final["level"] != "ERROR" || final["will_retry"] != false || final["retry_skipped"] != "attempts_exhausted" || final["classification"] != "service" || service["code"] != "ThrottlingException" || service["operation"] != "DescribeExecution" {
-			t.Fatalf("final record = %v", final)
-		}
-		if strings.Contains(logs.String(), "PRIVATE_CAUSE") {
-			t.Fatalf("raw cause leaked: %s", logs)
-		}
-	})
-	// Invalid requests or evidence, a run without a matching admission, an
-	// unclassified failure and a GitHub rejection end the same way again, so
-	// they are not retried; a GitHub transport failure or 5xx is.
-	for _, tc := range []struct {
-		name  string
-		err   error
-		calls int
-	}{
-		{"invalid request", &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "review execution input is invalid"}, 1},
-		{"no matching admission", &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "checkpoint", Message: "reviewed commit checkpoint has no matching accepted admission for this run"}, 1},
-		{"invalid evidence", &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "evidence", Message: "provider attempt could not be verified: native source is missing"}, 1},
-		{"unclassified", errors.New("PRIVATE_CAUSE"), 1},
-		{"GitHub rejection", githubcli.HTTPFailure("PATCH", "/repos/acme/widget/check-runs/1", 422, nil, nil, nil), 1},
-		{"GitHub 502", githubcli.HTTPFailure("PATCH", "/repos/acme/widget/check-runs/1", 502, nil, nil, nil), reportAttempts},
+func TestReportHandlerDoesNotReplayApplicationFailures(t *testing.T) {
+	for _, err := range []error{
+		&reviewer.Error{Classification: reviewer.ArtifactTransfer, Message: "storage failure"},
+		artifacts.ServiceFailure(context.Background(), "StepFunctions", "DescribeExecution", "execution", &smithy.GenericAPIError{Code: "ThrottlingException"}),
+		githubcli.HTTPFailure("POST", "/repos/acme/widget/check-runs", 502, nil, nil, nil),
+		githubcli.HTTPFailure("GET", "/repos/acme/widget/pulls/1", 403, nil, nil, nil),
+		context.DeadlineExceeded,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
-			r, _ := reporter(reportAttempts, tc.err)
-			calls := 0
-			report := r.report
-			r.report = func(ctx context.Context, e reviewstatus.Event) (reviewstatus.Result, error) {
-				calls++
-				return report(ctx, e)
-			}
-			if _, err := r.handle(ctx, event); err == nil || calls != tc.calls {
-				t.Fatalf("calls=%d want %d err=%v", calls, tc.calls, err)
-			}
-			got := records(t, logs, "review_status_update_failed")
-			want := map[bool]string{true: "not_transient", false: "attempts_exhausted"}[tc.calls == 1]
-			if final := got[len(got)-1]; len(got) != tc.calls || final["level"] != "ERROR" || final["retry_skipped"] != want {
-				t.Fatalf("records = %v", got)
-			}
-		})
-	}
-	t.Run("deadline during backoff", func(t *testing.T) {
+		calls := 0
 		logs := captureLogs(t)
-		cancelled, cancel := context.WithCancel(ctx)
-		defer cancel()
-		r := retryingReporter{
-			report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
-				// The invocation ends while the retry waits.
-				time.AfterFunc(10*time.Millisecond, cancel)
-				return reviewstatus.Result{}, classified
-			},
-			backoff: func(int) time.Duration { return time.Hour },
+		r := reportHandler{report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
+			calls++
+			return reviewstatus.Result{}, err
+		}}
+		_, got := r.handle(context.Background(), reviewstatus.Event{})
+		if got == nil || calls != 1 {
+			t.Fatalf("calls=%d error=%v", calls, got)
 		}
-		_, err := r.handle(cancelled, event)
-		if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.timed_out" || lambdaErr.Message != "reviewer report: timed_out: GitHub reporting deadline exceeded during retry backoff" {
-			t.Fatalf("err = %#v", err)
+		failed := records(t, logs, "review_status_update_failed")
+		if len(failed) != 1 || failed[0]["level"] != "ERROR" || failed[0]["will_retry"] != false {
+			t.Fatalf("records=%v", failed)
 		}
-		got := records(t, logs, "review_status_update_failed")
-		if len(got) != 2 || got[0]["level"] != "WARN" || got[1]["level"] != "ERROR" || got[1]["reason"] != "deadline_exceeded" || got[1]["will_retry"] != false || got[1]["classification"] != "timed_out" {
-			t.Fatalf("records = %v", got)
-		}
-	})
+	}
 }
 
 // objectStub is the reporting S3 surface. listed names keys the exact-key
@@ -455,12 +358,6 @@ func invokeError(t *testing.T, err error) messages.InvokeResponse_Error {
 	return lambdaErr
 }
 
-func TestReportBackoffIsLinear(t *testing.T) {
-	if reportBackoff(1) != time.Second || reportBackoff(2) != 2*time.Second {
-		t.Fatalf("backoff = %v, %v", reportBackoff(1), reportBackoff(2))
-	}
-}
-
 // The final failure's Lambda error type is the Step Functions error name the
 // workflow retains, so it names a stable class and never raw error text.
 func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
@@ -478,7 +375,7 @@ func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			_, err := retryingReporter{report: tc.report, backoff: func(int) time.Duration { return 0 }}.handle(context.Background(), event)
+			_, err := reportHandler{report: tc.report}.handle(context.Background(), event)
 			lambdaErr := invokeError(t, err)
 			if lambdaErr.Type != tc.typ || lambdaErr.Message != tc.message || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") || strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
 				t.Fatalf("err = %#v", lambdaErr)
@@ -492,7 +389,7 @@ func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 	err := githubcli.HTTPFailure("POST", "repos/acme/widget/check-runs", 503,
 		map[string][]string{"X-Github-Request-Id": {"request-123"}}, []byte(`{"message":"PRIVATE_GITHUB_TEXT"}`), nil)
 	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
-	logUpdateFailure(context.Background(), event, reviewstatus.Result{RunID: "testrun000000001"}, 1, false, "report_failed", "not_transient", err)
+	logUpdateFailure(context.Background(), event, reviewstatus.Result{RunID: "testrun000000001"}, err)
 	got := records(t, logs, "review_status_update_failed")
 	if len(got) != 1 || got[0]["classification"] != "github" || got[0]["github_operation"] != "POST" ||
 		got[0]["github_endpoint"] != "repos/acme/widget/check-runs" || got[0]["github_status"] != float64(503) ||
@@ -501,26 +398,24 @@ func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 	}
 }
 
-// Storage failures on attempts this invocation retries are expected (WARN);
-// the final attempt's stays ERROR. Every record joins the invocation.
-func TestRetriedAttemptServiceFailuresAreExpected(t *testing.T) {
+// Storage failures remain final ERROR records joined to the invocation.
+func TestReportServiceFailuresAreFinal(t *testing.T) {
 	const key = "runs/testrun000000001/preparation.json"
 	logs := captureLogs(t)
 	stub := &objectStub{listed: []string{key}, getErr: apiError{"SlowDown", 503}}
 	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request-2"})
 	reporter := reviewstatus.Reporter{SFN: executionStub{input: reportInput(t)}, ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"], Bucket: testBucket, Read: statusReader(stub, testBucket)}
-	r := retryingReporter{backoff: func(int) time.Duration { return 0 }, report: reporter.ReportResult}
+	r := reportHandler{report: reporter.ReportResult}
 	if _, err := r.handle(ctx, event); err == nil {
 		t.Fatal("storage failure succeeded")
 	}
 	got := records(t, logs, "service_failure")
-	if len(got) != reportAttempts {
+	if len(got) != 1 {
 		t.Fatalf("service_failure records = %v", got)
 	}
 	for i, record := range got {
-		final := i == reportAttempts-1
-		if want := map[bool]string{true: "ERROR", false: "WARN"}[final]; record["level"] != want || (record["expected_failure"] == true) == final {
+		if record["level"] != "ERROR" || record["expected_failure"] == true {
 			t.Fatalf("attempt %d record = %v", i+1, record)
 		}
 		if record["lambda_request_id"] != "report-request-2" || record["execution_arn"] != event.ExecutionARN || record["operation"] != "GetObject" {
@@ -626,8 +521,7 @@ func reportInput(t *testing.T) string {
 }
 
 // The reporter keeps reportReserve before the Lambda deadline for its own
-// work, and does not start a retry that cannot finish before that reserve:
-// the final failure is logged and returned as the typed Lambda error while
+// work. The final failure is logged and returned as the typed Lambda error while
 // the invocation is still alive.
 func TestReporterKeepsADeadlineReserve(t *testing.T) {
 	logs := captureLogs(t)
@@ -636,14 +530,12 @@ func TestReporterKeepsADeadlineReserve(t *testing.T) {
 	defer cancel()
 	var workDeadline time.Time
 	calls := 0
-	r := retryingReporter{
+	r := reportHandler{
 		report: func(ctx context.Context, _ reviewstatus.Event) (reviewstatus.Result, error) {
 			calls++
 			workDeadline, _ = ctx.Deadline()
 			return reviewstatus.Result{RunID: "testrun000000001"}, &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "extraction record could not be read from storage"}
 		},
-		// One attempt plus its backoff needs more than the minute left.
-		backoff: func(int) time.Duration { return 2 * time.Minute },
 	}
 	_, err := r.handle(ctx, reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"})
 	if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.artifact_transfer_failed" || calls != 1 {
@@ -653,7 +545,7 @@ func TestReporterKeepsADeadlineReserve(t *testing.T) {
 		t.Fatalf("work deadline = %v, want %v", workDeadline, deadline.Add(-reportReserve))
 	}
 	got := records(t, logs, "review_status_update_failed")
-	if len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["will_retry"] != false || got[0]["retry_skipped"] != "deadline_reserve" {
+	if len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["will_retry"] != false {
 		t.Fatalf("records = %v", got)
 	}
 }
@@ -678,7 +570,7 @@ func TestJoinedReportFailureNamesOnePrimaryFailure(t *testing.T) {
 		t.Fatalf("err = %#v", lambdaErr)
 	}
 	got := records(t, logs, "review_status_update_failed")
-	if len(got) != 1 || got[0]["classification"] != "invalid_output" || got[0]["failure"] != primary || got[0]["retry_skipped"] != "not_transient" {
+	if len(got) != 1 || got[0]["classification"] != "invalid_output" || got[0]["failure"] != primary {
 		t.Fatalf("records = %v", got)
 	}
 	if completed := records(t, logs, "review_report_completed"); len(completed) != 1 || completed[0]["failure"] != primary {
@@ -694,94 +586,180 @@ func TestJoinedReportFailureNamesOnePrimaryFailure(t *testing.T) {
 	}
 }
 
-// throttledExecutions fails every DescribeExecution the way a Step Functions
-// throttle does.
-type throttledExecutions struct{ executionStub }
-
-func (throttledExecutions) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
-	return nil, &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_SDK_TEXT"}
+func TestOriginalStageBudgetCannotResetAcrossInvocations(t *testing.T) {
+	captureLogs(t)
+	entered := time.Now().Add(-20 * time.Second).UTC()
+	event := reviewstatus.Event{StageStartedAt: entered.Format(time.RFC3339Nano)}
+	want := entered.Add(90*time.Second - reportReserve)
+	for _, invocation := range []time.Duration{80 * time.Second, 90 * time.Second} {
+		ctx, cancel := context.WithTimeout(context.Background(), invocation)
+		calls := 0
+		r := reportHandler{report: func(work context.Context, _ reviewstatus.Event) (reviewstatus.Result, error) {
+			calls++
+			deadline, _ := work.Deadline()
+			if !deadline.Equal(want) {
+				t.Errorf("retry deadline = %v, want original %v", deadline, want)
+			}
+			return reviewstatus.Result{}, nil
+		}}
+		_, err := r.handle(ctx, event)
+		cancel()
+		if err != nil || calls != 1 {
+			t.Fatalf("calls=%d error=%v", calls, err)
+		}
+	}
 }
 
-// The extraction-report state reruns ReportFailed.artifact_transfer_failed and
-// ReportFailed.service and passes retries_remaining. While reruns remain, the
-// final in-process attempt of such a failure is WARN, because a retry still
-// follows: its service_failure, review_report_completed, and
-// review_status_update_failed records. The last workflow attempt, a request
-// without retries_remaining, and a failure class the workflow does not rerun
-// stay ERROR.
-func TestFinalAttemptLogsWarnWhileTheWorkflowWillRerun(t *testing.T) {
-	remaining := func(n int) *int { return &n }
-	arn := githubEnv["MAR_EXECUTION_PREFIX"] + "run"
-	extraction := &reviewstatus.ExtractionReport{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001"}
-	for _, tc := range []struct {
-		name      string
-		remaining *int
-		err       error // nil runs the real reporter against a throttled DescribeExecution
-		level     string
-		errorType string
-	}{
-		{name: "service throttle with reruns left", remaining: remaining(1), level: "WARN", errorType: "ReportFailed.service"},
-		{name: "service throttle on the last workflow attempt", remaining: remaining(0), level: "ERROR", errorType: "ReportFailed.service"},
-		{name: "service throttle without retries_remaining", level: "ERROR", errorType: "ReportFailed.service"},
-		{name: "artifact transfer with reruns left", remaining: remaining(2), level: "WARN", errorType: "ReportFailed.artifact_transfer_failed",
-			err: &reviewer.Error{Classification: reviewer.ArtifactTransfer, Phase: "evidence", Message: "extraction record could not be read from storage"}},
-		{name: "deterministic failure with reruns left", remaining: remaining(2), level: "ERROR", errorType: "ReportFailed.invalid_output",
-			err: &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "evidence", Message: "provider attempt could not be verified: native source is missing"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
-			reporter := reviewstatus.Reporter{SFN: throttledExecutions{}, ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"], Bucket: testBucket}
-			report := reporter.ReportResult
-			if tc.err != nil {
-				report = func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
-					return reviewstatus.Result{}, tc.err
-				}
+func TestHandlersRejectExhaustedOrInvalidStageBeforeDependencies(t *testing.T) {
+	captureLogs(t)
+	for _, mode := range []string{"", "extraction", "admission", "reconcile-launch"} {
+		for _, tc := range []struct{ started, want string }{
+			{time.Now().Add(-2 * time.Minute).Format(time.RFC3339Nano), "StageBudget.timed_out"},
+			{"invalid", "StageBudget.invalid_request"},
+			{time.Now().Add(time.Hour).Format(time.RFC3339Nano), "StageBudget.invalid_request"},
+		} {
+			started := tc.started
+			h, err := newHandler(mode, env(githubEnv), awsClients{})
+			if err != nil {
+				t.Fatal(err)
 			}
+			if raw, ok := h.(func(context.Context, json.RawMessage) (cloudstage.AdmissionResult, error)); ok {
+				_, err = raw(context.Background(), json.RawMessage(fmt.Sprintf(`{"stage_started_at":%q}`, started)))
+			} else if raw, ok := h.(func(context.Context, json.RawMessage) (launchreconcile.Result, error)); ok {
+				_, err = raw(context.Background(), json.RawMessage(fmt.Sprintf(`{"stage_started_at":%q}`, started)))
+			} else {
+				e := reviewstatus.Event{StageStartedAt: started}
+				if mode == "extraction" {
+					e.Extraction = &reviewstatus.ExtractionReport{}
+				}
+				_, err = h.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), e)
+			}
+
+			if got := invokeError(t, err).Type; got != tc.want {
+				t.Fatalf("%s %s: error=%s want %s", mode, started, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestRawStageMetadataDoesNotReachStrictDecoders(t *testing.T) {
+	started := time.Now().Add(-10 * time.Second).UTC()
+	for _, budget := range []time.Duration{30 * time.Second, 60 * time.Second} {
+		ctx, raw, cancel, err := rawStageContext(context.Background(), json.RawMessage(fmt.Sprintf(`{"stage_started_at":%q,"run_id":"testrun000000001"}`, started.Format(time.RFC3339Nano))), budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline, _ := ctx.Deadline()
+		cancel()
+		if !deadline.Equal(started.Add(budget)) || strings.Contains(string(raw), "stage_started_at") || !strings.Contains(string(raw), "testrun000000001") {
+			t.Fatalf("deadline=%v raw=%s", deadline, raw)
+		}
+	}
+}
+
+func TestStageCancellationRemainsDistinctFromTimeout(t *testing.T) {
+	captureLogs(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls := 0
+	h := reportHandler{report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
+		calls++
+		return reviewstatus.Result{}, nil
+	}}
+	_, err := h.handle(ctx, reviewstatus.Event{})
+	if got := invokeError(t, err).Type; got != "StageBudget.cancelled" || calls != 0 {
+		t.Fatalf("calls=%d type=%s", calls, got)
+	}
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		h.report = func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
+			return reviewstatus.Result{}, cause
+		}
+		_, err := h.handle(context.Background(), reviewstatus.Event{})
+		want := "ReportFailed.cancelled"
+		if cause == context.DeadlineExceeded {
+			want = "ReportFailed.timed_out"
+		}
+		if got := invokeError(t, err).Type; got != want {
+			t.Fatalf("type=%s want %s", got, want)
+		}
+	}
+}
+
+func TestExpiredExecutionRejectsEveryWorkflowLambdaBeforeEffects(t *testing.T) {
+	captureLogs(t)
+	deadline := time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
+	started := time.Now().Add(-time.Second).Format(time.RFC3339Nano) // fresh redrive stage
+	for _, mode := range []string{"", "extraction", "admission", "reconcile-launch"} {
+		h, err := newHandler(mode, env(githubEnv), awsClients{}) // nil dependencies would panic if used
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := json.RawMessage(fmt.Sprintf(`{"execution_deadline":%q,"stage_started_at":%q}`, deadline, started))
+		switch handler := h.(type) {
+		case func(context.Context, json.RawMessage) (cloudstage.AdmissionResult, error):
+			_, err = handler(context.Background(), raw)
+		case func(context.Context, json.RawMessage) (launchreconcile.Result, error):
+			_, err = handler(context.Background(), raw)
+		case func(context.Context, reviewstatus.Event) (reviewstatus.Result, error):
+			e := reviewstatus.Event{ExecutionDeadline: deadline, StageStartedAt: started}
+			if mode == "extraction" {
+				e.Extraction = &reviewstatus.ExtractionReport{}
+			}
+			_, err = handler(context.Background(), e)
+		}
+		if got := invokeError(t, err).Type; got != cloudstage.ExecutionDeadlineFailure {
+			t.Fatalf("mode=%s error=%s", mode, got)
+		}
+	}
+}
+
+func TestInvocationBudgetUsesEarlierOriginalStageOrExecutionDeadline(t *testing.T) {
+	captureLogs(t)
+	entered := time.Now().Add(-20 * time.Second).UTC()
+	for _, remaining := range []time.Duration{30 * time.Second, 80 * time.Second} {
+		executionEnd := time.Now().Add(remaining).UTC()
+		want := entered.Add(90 * time.Second)
+		if executionEnd.Before(want) {
+			want = executionEnd
+		}
+		want = want.Add(-reportReserve)
+		for retry := 0; retry < 3; retry++ {
 			calls := 0
-			r := retryingReporter{
-				report: func(ctx context.Context, e reviewstatus.Event) (reviewstatus.Result, error) {
-					calls++
-					return report(ctx, e)
-				},
-				backoff: func(int) time.Duration { return 0 },
-			}
-			_, err := r.handle(context.Background(), reviewstatus.Event{ExecutionARN: arn, Extraction: extraction, RetriesRemaining: tc.remaining})
-			if lambdaErr := invokeError(t, err); lambdaErr.Type != tc.errorType {
-				t.Fatalf("error type = %q, want %q", lambdaErr.Type, tc.errorType)
-			}
-			got := records(t, logs, "review_status_update_failed")
-			if len(got) != calls || calls == 0 {
-				t.Fatalf("calls=%d records=%v", calls, got)
-			}
-			final := got[len(got)-1]
-			if final["level"] != tc.level || final["will_retry"] != false || final["workflow_will_retry"] != (tc.level == "WARN") {
-				t.Fatalf("final record = %v", final)
-			}
-			if want, ok := final["retries_remaining"]; (tc.remaining != nil) != ok || ok && want != float64(*tc.remaining) {
-				t.Fatalf("retries_remaining = %v in %v", want, final)
-			}
-			if tc.err != nil {
-				return
-			}
-			// The real reporter's records of the final attempt follow the
-			// same rule; earlier attempts are retried in process and are WARN.
-			failures := records(t, logs, "service_failure")
-			completed := records(t, logs, "review_report_completed")
-			if len(failures) != reportAttempts || len(completed) != reportAttempts {
-				t.Fatalf("service failures=%v completions=%v", failures, completed)
-			}
-			for i := range reportAttempts {
-				want := "WARN"
-				if i == reportAttempts-1 {
-					want = tc.level
+			h := reportHandler{report: func(ctx context.Context, _ reviewstatus.Event) (reviewstatus.Result, error) {
+				calls++
+				if got, _ := ctx.Deadline(); !got.Equal(want) {
+					t.Errorf("attempt=%d deadline=%s want %s", retry, got, want)
 				}
-				if failures[i]["level"] != want || completed[i]["level"] != want || failures[i]["execution_arn"] != arn {
-					t.Fatalf("attempt %d: service_failure=%v review_report_completed=%v, want %s", i+1, failures[i], completed[i], want)
-				}
+				return reviewstatus.Result{}, nil
+			}}
+			_, err := h.handle(context.Background(), reviewstatus.Event{StageStartedAt: entered.Format(time.RFC3339Nano), ExecutionDeadline: executionEnd.Format(time.RFC3339Nano)})
+			if err != nil || calls != 1 {
+				t.Fatalf("calls=%d error=%v", calls, err)
 			}
-			if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
-				t.Fatalf("SDK text leaked: %s", logs)
-			}
-		})
+		}
+	}
+	// Terminal events deliberately omit workflow budget metadata: an ended
+	// execution can still receive its truthful Check update afterward.
+	calls := 0
+	h := reportHandler{report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
+		calls++
+		return reviewstatus.Result{}, nil
+	}}
+	if _, err := h.handle(context.Background(), reviewstatus.Event{}); err != nil || calls != 1 {
+		t.Fatalf("terminal calls=%d error=%v", calls, err)
+	}
+}
+
+func TestProactiveOriginalExecutionTimeoutIsTypedAndDoesNoWork(t *testing.T) {
+	calls := 0
+	h := reportHandler{report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
+		calls++
+		return reviewstatus.Result{}, nil
+	}}
+	// Preserve the existing reporter's five-second reserve, without a new
+	// global reserve. A redrive cannot turn this no-work timeout into success.
+	_, err := h.handle(context.Background(), reviewstatus.Event{StageStartedAt: time.Now().Add(-time.Second).Format(time.RFC3339Nano), ExecutionDeadline: time.Now().Add(time.Second).Format(time.RFC3339Nano)})
+	if got := invokeError(t, err).Type; got != cloudstage.ExecutionDeadlineFailure || calls != 0 {
+		t.Fatalf("calls=%d type=%s", calls, got)
 	}
 }

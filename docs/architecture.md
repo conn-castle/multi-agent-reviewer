@@ -169,7 +169,24 @@ session; its stall detector and cleanup rules are documented in
 
 Stage deadlines are bounded: preparation 12 minutes, native review/extraction/
 grouping 30 minutes each, finalization 2 minutes, and native login 15 minutes.
-Hosted task/workflow limits include additional startup/cleanup time. Native
+Hosted task limits include additional startup/cleanup time. The entire hosted
+review execution has a one-hour elapsed wall-clock ceiling shared by parallel
+branches. It may cut off later stages even when their individual maxima have
+not elapsed. Step Functions uses the existing ECS `.sync` cancellation path;
+the terminal execution reporter projects a timeout to the GitHub Check.
+Redrive resets AWS timeout counters, so every workflow Lambda and trusted ECS
+host also receives an absolute deadline derived from `Execution.StartTime +
+3600s`, independently of `RedriveTime` and caller input. The host rejects
+expired work before stage effects; Lambda stage budgets remain capped by that
+original deadline. Existing bounded result, evidence and telemetry tails can
+finish after cancellation, as can asynchronous terminal Check reporting. Caught
+`ExecutionDeadline.timed_out` failures remain timeouts even if redrive control
+flow ends as FAILED or SUCCEEDED; verified publication still takes precedence.
+Lambda invocation retries are limited to two service-error retries with
+1/2-second maximum delays and full jitter; all attempts share the original
+stage budget. Application failures and timeouts are not replayed. Reporting
+retries safe GET/PATCH operations and token minting, while Check/reaction POSTs
+remain single attempts with existing external-ID reconciliation on later reports. Native
 process groups receive termination and then hard kill if needed; normalization
 cancels dispatch and requires durable termination proof. An uncatchable kill can leave incomplete evidence; missing completion evidence
 never establishes success. A valid completion committed before the kill can

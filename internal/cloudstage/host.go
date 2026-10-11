@@ -176,6 +176,8 @@ func logEndedDeadline(ctx context.Context, stage string, attrs ...any) {
 	ended := "task_canceled"
 	if errors.Is(context.Cause(ctx), errStageDeadline) {
 		ended = "stage_deadline"
+	} else if errors.Is(context.Cause(ctx), ErrExecutionDeadline) {
+		ended = "execution_deadline"
 	}
 	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"stage", stage, "deadline", ended}, attrs...)...)
 }
@@ -186,4 +188,48 @@ func loadNormalizationSchemas() (normalize.OperationSchemas, error) {
 		return normalize.OperationSchemas{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "normalized review schema is missing")
 	}
 	return schemas, nil
+}
+
+// ExecutionDeadlineFailure is the Lambda error retained by SFN history when
+// the original execution's hour is exhausted (including a redrive).
+const ExecutionDeadlineFailure = "ExecutionDeadline.timed_out"
+
+// ExecutionContext consumes host-only metadata, derived by SFN from the
+// original Execution.StartTime. It is deliberately absent for local stages,
+// native login, and asynchronous terminal reporting.
+func ExecutionContext(ctx context.Context, value string) (context.Context, context.CancelFunc, error) {
+	if value == "" {
+		return ctx, func() {}, nil
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || deadline.After(time.Now().Add(time.Hour)) {
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline is invalid"}
+	}
+	bounded, cancel := WithExecutionDeadline(ctx, deadline)
+	if !time.Now().Before(deadline) {
+		cancel()
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Message: "original review execution hour exhausted", Cause: context.DeadlineExceeded}
+	}
+	return bounded, cancel, nil
+}
+
+// executionDeadlineKey carries the original execution cap across the host and
+// Lambda stage contexts without confusing it with an individual stage timeout.
+type executionDeadlineKey struct{}
+
+var ErrExecutionDeadline = errors.New("original review execution deadline exceeded")
+
+func WithExecutionDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if prior, ok := ctx.Value(executionDeadlineKey{}).(time.Time); ok && prior.Before(deadline) {
+		deadline = prior
+	}
+	ctx = context.WithValue(ctx, executionDeadlineKey{}, deadline)
+	return context.WithDeadlineCause(ctx, deadline, ErrExecutionDeadline)
+}
+
+// ExecutionBound identifies the original cap without confusing it with an
+// individual native or Lambda stage's timeout.
+func ExecutionBound(ctx context.Context) (time.Time, bool) {
+	deadline, ok := ctx.Value(executionDeadlineKey{}).(time.Time)
+	return deadline, ok
 }

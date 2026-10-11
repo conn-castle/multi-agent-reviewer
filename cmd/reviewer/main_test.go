@@ -840,3 +840,29 @@ func TestResumeCanaryVerdictDoesNotClaimTheResumeAction(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
+	bin := buildReviewer(t)
+	for _, stage := range []string{"prepare", "review", "extract", "normalize", "finalize", "fixture-prepare"} {
+		cmd := exec.Command(bin, "cloud-stage", stage)
+		// Even a fresh/extended caller field cannot replace the host-only bound.
+		cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`, "MAR_EXECUTION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "AWS_EC2_METADATA_DISABLED=true")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("%s expired execution succeeded", stage)
+		}
+		var out cloudstage.Outcome
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out.Classification != "timed_out" || out.Phase != "execution_deadline" || out.Status != stage+"_failed" {
+			t.Fatalf("%s outcome=%s error=%v", stage, stdout.Bytes(), err)
+		}
+		// No stage decoder, store initialization, timing write, native launch,
+		// token mint, database, or publication path ran; only the boundary log.
+		for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
+			var record map[string]any
+			if json.Unmarshal(line, &record) != nil || record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
+				t.Fatalf("%s unexpected effect/log: %s", stage, line)
+			}
+		}
+	}
+}

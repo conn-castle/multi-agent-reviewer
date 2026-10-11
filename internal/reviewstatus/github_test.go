@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestAmbiguousCreateRecoversExistingCheckOnRetry(t *testing.T) {
@@ -233,5 +235,62 @@ func TestCheckCreationResponseAndRecordedIDAvoidListLag(t *testing.T) {
 	terminal, err := g.Upsert(context.Background(), "acme/widget", check, created.ID)
 	if err != nil || terminal.Conclusion != "action_required" || patches != 1 {
 		t.Fatalf("terminal regressed: %+v %v patches=%d", terminal, err, patches)
+	}
+}
+
+func TestCheckUpsertRetriesOnlySafeOperations(t *testing.T) {
+	for _, tc := range []struct {
+		method                      string
+		status, failures, wantCalls int
+		success                     bool
+	}{
+		{"GET", 503, 2, 3, true}, {"PATCH", 502, 2, 3, true},
+		{"GET", 503, 3, 3, false}, {"PATCH", 503, 3, 3, false},
+		{"GET", 403, 1, 1, false}, {"PATCH", 403, 1, 1, false},
+		{"GET", 429, 1, 1, false}, {"PATCH", 422, 1, 1, false},
+		{"POST", 503, 1, 1, false},
+	} {
+		t.Run(fmt.Sprintf("%s-%d-%d", tc.method, tc.status, tc.failures), func(t *testing.T) {
+			calls := 0
+			check := Check{Name: CheckName, RunID: runID, Head: strings.Repeat("a", 40), Status: "completed", Conclusion: "success"}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == tc.method {
+					calls++
+					if calls <= tc.failures {
+						w.WriteHeader(tc.status)
+						return
+					}
+				}
+				identity := map[string]any{"id": 42, "external_id": runID, "head_sha": check.Head, "app": map[string]int{"id": 17}}
+				if r.Method == "GET" {
+					items := []any{identity}
+					if tc.method == "POST" {
+						items = nil
+					}
+					json.NewEncoder(w).Encode(map[string]any{"check_runs": items})
+					return
+				}
+				json.NewEncoder(w).Encode(identity)
+			}))
+			defer server.Close()
+			_, err := (GitHub{URL: server.URL, AppID: 17}).Upsert(context.Background(), "acme/widget", check, 0)
+			if (err == nil) != tc.success || calls != tc.wantCalls {
+				t.Fatalf("calls=%d error=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestCheckReadTimeoutIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); <-release }))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := (GitHub{URL: server.URL}).Head(ctx, "acme/widget", 1)
+	close(release)
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("calls=%d error=%v", calls.Load(), err)
 	}
 }
