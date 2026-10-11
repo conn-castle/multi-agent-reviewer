@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -43,6 +44,7 @@ type LicenseConnection struct {
 type licenseView struct {
 	State, Message, URL, Use, Status string
 	Poll                             bool
+	RetryAfter                       int
 }
 
 func uuid() string {
@@ -185,19 +187,34 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string) 
 			return e
 		}
 		state := *r.License
-		if start && state.Pending == nil {
+		if start {
+			// POST creates an attempt; its303 target performs the first status
+			// read. Never consume the hosted poll gate before that redirect.
+			if state.Pending != nil {
+				return nil
+			}
 			attempt, e := p.Client.Start(ctx, state.Installation, label)
 			if e != nil {
 				return e
 			}
-			if e = p.saveSecret(ctx, licensePrefix+"claim/"+attempt.ID, attempt.Secret); e != nil {
-				return e
-			}
-			state.Pending = &licensePending{ID: attempt.ID, URL: attempt.URL, Expires: attempt.Expires}
+			// Reserve durable cleanup before creating the SecureString. If the
+			// secret write or the final pending-state write is lost, a refresh can
+			// remove the orphan without relying on the failing request to undo it.
+			state.Cleanup = []string{licensePrefix + "claim/" + attempt.ID}
 			r, e = p.update(ctx, r, state)
 			if e != nil {
 				return e
 			}
+			if e = p.saveSecret(ctx, state.Cleanup[0], attempt.Secret); e != nil {
+				return e
+			}
+			state.Pending = &licensePending{ID: attempt.ID, URL: attempt.URL, Expires: attempt.Expires}
+			state.Cleanup = nil
+			r, e = p.update(ctx, r, state)
+			if e != nil {
+				return e
+			}
+			return nil
 		}
 		if state.Pending != nil {
 			attempt := state.Pending
@@ -224,7 +241,7 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string) 
 				if claimErr != nil {
 					var failure *licensing.Error
 					if errors.As(claimErr, &failure) && failure.Status == 429 {
-						view = licenseView{State: "Waiting for connection status", Message: "The service requested a short delay. Checking again automatically.", URL: attempt.URL, Poll: true}
+						view = licenseView{State: "Waiting for connection status", Message: "The service requested a short delay. Checking again automatically.", URL: attempt.URL, Poll: true, RetryAfter: failure.RetryAfter}
 						return nil
 					}
 					if errors.As(claimErr, &failure) && (failure.Code == "link_denied" || failure.Code == "link_expired" || failure.Code == "key_delivery_interrupted") {
@@ -365,9 +382,15 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 		}
 	}
 	view, e := h.Licensing.view(r.Context(), start, r.PostForm.Get("label"))
+	if view.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(view.RetryAfter))
+	}
 	if e != nil {
 		var failure *licensing.Error
 		if errors.As(e, &failure) {
+			if failure.RetryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(failure.RetryAfter))
+			}
 			operationFailed(r.Context(), 503, "license_service_failed", e, "service_status", failure.Status, "service_code", failure.Code, "service_request_id", failure.RequestID)
 		} else {
 			operationFailed(r.Context(), 503, "license_connection_failed", e)
@@ -376,6 +399,10 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 			view = licenseView{State: "Unable to confirm connection", Message: "Refresh shortly. Previously saved credentials, setup and your original trial are retained."}
 		}
 		render(r.Context(), w, 503, page{Title: "MAR account connection", User: s.User, Owner: c.Owner, CSRF: s.CSRF, License: &view})
+		return
+	}
+	if start {
+		http.Redirect(w, r, "/license", http.StatusSeeOther)
 		return
 	}
 	render(r.Context(), w, 200, page{Title: "MAR account connection", CSRF: s.CSRF, User: s.User, Owner: c.Owner, License: &view})

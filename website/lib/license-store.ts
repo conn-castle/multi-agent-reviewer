@@ -41,6 +41,13 @@ export function conflict(): never {
     "The connection changed. Refresh its status before trying again.",
   );
 }
+function busy(): never {
+  throw new AccountError(
+    429,
+    "connection_busy",
+    "This installation is updating its connection. Retry shortly.",
+  );
+}
 function conditional(error: unknown) {
   if (!(error instanceof Error)) return false;
   return (
@@ -191,19 +198,23 @@ export class LicenseStore {
   ): Promise<T> {
     const pk = `license-lock/${installation}`;
     const previous = await this.get<Lease["data"]>(pk);
-    if (previous && previous.data.until > now())
-      throw new AccountError(
-        429,
-        "connection_busy",
-        "This installation is updating its connection. Retry shortly.",
-      );
+    if (previous && previous.data.until > now()) busy();
     const lease: Lease = {
       pk,
       sk: "value",
       version: (previous?.version ?? -1) + 1,
       data: { token: randomUUID(), until: now() + 120_000 },
     };
-    await this.save([{ before: previous, pk, sk: "value", data: lease.data }]);
+    try {
+      await this.save([
+        { before: previous, pk, sk: "value", data: lease.data },
+      ]);
+    } catch (error) {
+      // Losing acquisition to another owner is contention, not a failed
+      // mutation inside an acquired lease.
+      if (error instanceof AccountError && error.status === 409) busy();
+      throw error;
+    }
     try {
       return await run(lease);
     } finally {

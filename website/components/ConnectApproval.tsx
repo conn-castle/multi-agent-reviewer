@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Preview = {
+  link_id: string;
   label: string;
   use: string | null;
   expires_at: string;
@@ -59,13 +60,14 @@ export default function ConnectApproval({ email }: { email: string }) {
     void refresh();
   }, [refresh]);
   async function decide(action: "approve" | "deny") {
+    if (!preview || busy) return;
     setBusy(true);
     setError("");
     try {
       const response = await fetch(`/api/connect/${action}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ link_id: preview.link_id }),
         cache: "no-store",
         signal: AbortSignal.timeout(30_000),
       });
@@ -141,10 +143,33 @@ export default function ConnectApproval({ email }: { email: string }) {
                   , then refresh this page.
                 </p>
               )}
+              {["failed", "expired"].includes(preview.status) && (
+                <p role="status">
+                  This connection attempt could not finish. Start a new
+                  connection from your AWS dashboard; your existing setup and
+                  original trial are retained.
+                </p>
+              )}
+              {preview.status === "denied" && (
+                <p role="status">
+                  This connection was declined. Start a new connection from your
+                  AWS dashboard if you want to try again.
+                </p>
+              )}
+              {["approved", "issuing", "ready", "delivered"].includes(
+                preview.status,
+              ) && (
+                <p role="status">
+                  Approval is already recorded. Return to your AWS dashboard to
+                  confirm the connection.
+                </p>
+              )}
               <div className="actions">
                 <button
                   className="primary"
-                  disabled={busy || !preview.use || preview.status === "denied"}
+                  disabled={
+                    busy || !preview.use || preview.status !== "pending"
+                  }
                   onClick={() => void decide("approve")}
                 >
                   Approve connection

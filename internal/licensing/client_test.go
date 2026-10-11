@@ -3,6 +3,7 @@ package licensing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -110,3 +111,47 @@ func TestCredentialRedirectsAndCachePolicyAreRejected(t *testing.T) {
 		t.Fatal("cacheable licensing response accepted")
 	}
 }
+
+func TestClientFailuresRetainSafeDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, category, body, cache string
+		status                      int
+	}{
+		{"gateway", "invalid_error_response", "<html>synthetic-private-body</html>", "", 502},
+		{"json", "response_json", "synthetic-private-body", "no-store", 200},
+		{"cache", "cache_policy", `{}`, "public", 200},
+		{"schema", "response_schema", `{}`, "no-store", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Cache-Control", tc.cache)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			_, err := client.License(context.Background(), "synthetic-private-key")
+			var failure *ClientError
+			if !errors.As(err, &failure) || failure.Operation != "license" || failure.Category != tc.category || failure.Status != tc.status {
+				t.Fatalf("missing safe diagnostics: %#v", failure)
+			}
+			if strings.Contains(err.Error(), "synthetic-private") {
+				t.Fatal("private response or credential escaped in the error")
+			}
+		})
+	}
+	client := NewClient()
+	client.http.Transport = clientTestTransport(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("synthetic-private-transport: %w", context.DeadlineExceeded)
+	})
+	_, err := client.License(context.Background(), "synthetic-private-key")
+	var failure *ClientError
+	if !errors.As(err, &failure) || failure.Category != "transport" || failure.Status != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("transport failure lost its category or wrapped cause")
+	}
+	if strings.Contains(err.Error(), "synthetic-private") {
+		t.Fatal("transport text escaped in the error")
+	}
+}
+
+type clientTestTransport func(*http.Request) (*http.Response, error)
+
+func (f clientTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

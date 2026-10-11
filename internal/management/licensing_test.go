@@ -63,6 +63,7 @@ type licenseFixture struct {
 	*fixture
 	parameters             *privateLicenseParameters
 	approved, outage, deny bool
+	htmlFailure            bool
 	starts, claims, reads  int
 	installation           string
 }
@@ -104,7 +105,13 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			if r.Header.Get("Authorization") != "Bearer "+qaKey || f.parameters.values[licensePrefix+"key/"+qaAttempt] != qaKey {
 				t.Error("license was fetched before credential was privately persisted")
 			}
+			if f.htmlFailure {
+				w.WriteHeader(502)
+				w.Write([]byte("<html>synthetic-private-gateway-body</html>"))
+				return
+			}
 			if f.outage {
+				w.Header().Set("Retry-After", "5")
 				w.WriteHeader(503)
 				json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "Retry shortly", "request_id": "qa-error"})
 				return
@@ -155,8 +162,17 @@ func TestLicenseConnectionSaveBeforeFetchAndLostResponseRecovery(t *testing.T) {
 	f.parameters.loseWrite = true
 	form := url.Values{"csrf": {token}, "action": {"connect"}, "label": {"Development"}}
 	pending := f.request("POST", "/license", form, cookie)
-	if pending.Code != 200 || !strings.Contains(pending.Body.String(), "Waiting for your approval") {
+	if pending.Code != 303 || pending.Header().Get("Location") != "/license" {
+		t.Fatal("connection action did not redirect to a read-only result")
+	}
+	if f.claims != 0 {
+		t.Fatal("creation polled before redirecting")
+	}
+	if !strings.Contains(f.request("GET", "/license", nil, cookie).Body.String(), "Waiting for your approval") {
 		t.Fatal("connection did not wait for explicit approval")
+	}
+	if f.claims != 1 {
+		t.Fatal("redirected page did not make the first status check")
 	}
 	f.request("POST", "/license", form, cookie)
 	if f.starts != 1 {
@@ -168,6 +184,9 @@ func TestLicenseConnectionSaveBeforeFetchAndLostResponseRecovery(t *testing.T) {
 	lost := f.request("GET", "/license", nil, cookie)
 	if lost.Code != 503 || strings.Contains(lost.Body.String(), "<h2>Connected</h2>") {
 		t.Fatal("lost license response was reported as connected")
+	}
+	if lost.Header().Get("Retry-After") != "5" {
+		t.Fatal("licensing retry delay was not preserved for the browser")
 	}
 	if f.claims != claims+1 {
 		t.Fatal("approved key was not claimed once")
@@ -194,6 +213,79 @@ func TestLicenseConnectionSaveBeforeFetchAndLostResponseRecovery(t *testing.T) {
 		t.Fatal("explicit central disconnect was not actionable")
 	}
 }
+func TestLicenseResultRefreshDoesNotStartAnotherAttempt(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, cookie))
+	f.approved = true
+	w := f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/license" {
+		t.Fatalf("successful connection must redirect: %d", w.Code)
+	}
+	if f.claims != 0 {
+		t.Fatal("Connect POST consumed the hosted poll gate before its redirect")
+	}
+	for i := 0; i < 2; i++ {
+		w = f.request("GET", "/license", nil, cookie)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "<h2>Connected</h2>") {
+			t.Fatal("result navigation did not preserve the connection")
+		}
+	}
+	if f.starts != 1 {
+		t.Fatal("refresh created another connection attempt")
+	}
+}
+
+type pendingLicenseWriteFailure struct {
+	ConnectionStore
+	failed bool
+}
+
+func (s *pendingLicenseWriteFailure) Replace(ctx context.Context, pk, sk string, before, after Record) error {
+	if pk == "licensing" && sk == "state" && after.License != nil && after.License.Pending != nil && !s.failed {
+		s.failed = true
+		return errors.New("pending metadata write failed")
+	}
+	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
+}
+
+func TestLicenseInterruptedMetadataWriteRetainsDurableSecretCleanup(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, cookie))
+	f.h.Licensing.Store = &pendingLicenseWriteFailure{ConnectionStore: f.store}
+	w := f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+	if w.Code != 503 || f.parameters.values[licensePrefix+"claim/"+qaAttempt] != qaClaim {
+		t.Fatal("fixture did not fail after the private secret was saved")
+	}
+	f.parameters.failDelete = true
+	if f.request("GET", "/license", nil, cookie).Code != 503 {
+		t.Fatal("cleanup failure was silently discarded")
+	}
+	f.parameters.failDelete = false
+	if f.request("GET", "/license", nil, cookie).Code != 200 || f.parameters.values[licensePrefix+"claim/"+qaAttempt] != "" {
+		t.Fatal("refresh did not remove the unreferenced claim secret")
+	}
+	if f.starts != 1 {
+		t.Fatal("cleanup implicitly started a new attempt")
+	}
+}
+
+func TestLicenseGatewayFailureHasSafeActionableDiagnostics(t *testing.T) {
+	f := newLicenseFixture(t)
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, cookie))
+	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
+	f.approved, f.htmlFailure = true, true
+	logs := captureLogs(t)
+	if w := f.invoke(t, "GET", "/license", nil, cookie); w.StatusCode != 503 {
+		t.Fatal("gateway failure was not reported")
+	}
+	record := logs.find("management_operation_failed", "license_client_invalid_error_response")
+	assertFields(t, record, map[string]any{"license_operation": "license", "license_category": "invalid_error_response", "license_status": 502})
+	logs.excludes("synthetic-private-gateway-body", qaKey, qaClaim)
+}
+
 func TestLicenseConfirmedStateSurvivesCleanupFailure(t *testing.T) {
 	f := newLicenseFixture(t)
 	cookie := f.login(t)

@@ -98,3 +98,28 @@ test("provider configuration failures remain actionable in diagnostics without l
     console.error = previousLog;
   }
 });
+
+test("non-JSON Clerk failures retain HTTP diagnostics without exposing their body", async () => {
+  const previous = globalThis.fetch,
+    previousLog = console.error;
+  const logs: string[] = [];
+  const secret = "synthetic-private-gateway-page";
+  globalThis.fetch = async () =>
+    new Response(`<html>${secret}</html>`, { status: 502 });
+  console.error = (value) => logs.push(String(value));
+  try {
+    const response = await safely("license", async () => {
+      await new ClerkKeys(secret).verify(secret);
+      return Response.json({});
+    });
+    assert.equal(response.status, 503);
+    const log = JSON.parse(logs[0]);
+    assert.equal(log.dependency_status, 502);
+    assert.equal(log.dependency_operation, "POST /api_keys/verify");
+    assert.ok(!logs.join("").includes(secret));
+    assert.ok(!JSON.stringify(await response.json()).includes(secret));
+  } finally {
+    globalThis.fetch = previous;
+    console.error = previousLog;
+  }
+});

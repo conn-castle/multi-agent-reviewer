@@ -3,15 +3,18 @@
 (() => {
   let timer;
   const status = () => document.querySelector('#connection-status, #license-status');
-  const schedule = () => {
+  const schedule = (delay = 2000) => {
     clearTimeout(timer);
-    if (status()?.dataset.poll === 'true') timer = setTimeout(update, 2000);
+    if (status()?.dataset.poll === 'true') timer = setTimeout(update, delay);
   };
   async function update() {
     const current = status();
     if (!current || current.querySelector('input[name="response"]')) return;
+    let delay = 2000;
     try {
       const response = await fetch(location.href, {credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000)});
+      const retryAfter = Number(response.headers.get('Retry-After'));
+      if (Number.isFinite(retryAfter) && retryAfter > 0) delay = Math.max(delay, retryAfter * 1000);
       if (!response.ok || response.redirected) throw new Error('status unavailable');
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
       const next = page.getElementById(current.id);
@@ -21,7 +24,7 @@
     } catch {
       document.getElementById('connection-network').textContent = 'Status is temporarily unavailable. Retrying automatically; you can also refresh this page.';
     }
-    schedule();
+    schedule(delay);
   }
   document.addEventListener('submit', event => {
     if (!event.target.closest('#connection-status, #license-status')) return;

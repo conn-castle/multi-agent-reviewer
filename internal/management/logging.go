@@ -11,6 +11,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -61,6 +62,10 @@ func Reason(err error) (string, bool) {
 	if errors.As(err, &g) && g.Reason != "" {
 		return g.Reason, true
 	}
+	var license *licensing.ClientError
+	if errors.As(err, &license) {
+		return "license_client_" + license.Category, true
+	}
 	return "", false
 }
 
@@ -88,6 +93,13 @@ func failureAttrs(fallback string, err error) []any {
 	}
 	if attempt := attemptOf(err); attempt != "" {
 		attrs = append(attrs, "attempt_id", attempt)
+	}
+	var license *licensing.ClientError
+	if errors.As(err, &license) {
+		attrs = append(attrs, "license_operation", license.Operation, "license_category", license.Category)
+		if license.Status > 0 {
+			attrs = append(attrs, "license_status", license.Status)
+		}
 	}
 	var g *GitHubError
 	if errors.As(err, &g) {

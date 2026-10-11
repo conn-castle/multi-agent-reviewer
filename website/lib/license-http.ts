@@ -122,7 +122,12 @@ export async function safely(operation: string, run: () => Promise<Response>) {
         failure.status,
         { error: failure.code, message: failure.message, request_id: id },
         failure.status === 429
-          ? { "Retry-After": operation === "claim" ? "2" : "60" }
+          ? {
+              "Retry-After":
+                operation === "claim" || failure.code === "connection_busy"
+                  ? "2"
+                  : "60",
+            }
           : {},
       );
     console.error(
@@ -321,7 +326,13 @@ export async function handleConnect(
     request.method === "POST" &&
     ["/api/connect/approve", "/api/connect/deny"].includes(path)
   ) {
-    await data(request, []);
+    const value = await data(request, ["link_id"]);
+    if (uuid(value.link_id) !== flow!.data.link)
+      reject(
+        409,
+        "approval_changed",
+        "Another connection was opened in this browser. Refresh to review the current request, or reopen the intended approval link from your AWS dashboard.",
+      );
     return json(
       200,
       await service.approve(saved.data.id, account, path.endsWith("/deny")),

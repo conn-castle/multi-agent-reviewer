@@ -49,7 +49,8 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	licenseSession := license.login(t)
 	licensePage := license.request("GET", "/license", nil, licenseSession)
 	write("license-connect", licensePage)
-	write("license-waiting", license.request("POST", "/license", url.Values{"csrf": {csrf(t, licensePage)}, "action": {"connect"}}, licenseSession))
+	writeOutcome("license-start", license.request("POST", "/license", url.Values{"csrf": {csrf(t, licensePage)}, "action": {"connect"}}, licenseSession), 303)
+	write("license-waiting", license.request("GET", "/license", nil, licenseSession))
 
 	settings := newFixture(t)
 	settings.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}

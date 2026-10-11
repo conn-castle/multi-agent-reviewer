@@ -188,7 +188,13 @@ test(
         cookie,
         response: await safely("browser_connection", () =>
           handleConnect(
-            request("/api/connect/approve", "POST", {}, undefined, { cookie }),
+            request(
+              "/api/connect/approve",
+              "POST",
+              { link_id: attempt.link_id },
+              undefined,
+              { cookie },
+            ),
             service,
             account,
           ),
@@ -256,6 +262,79 @@ test(
         },
       );
       await t.test(
+        "approval and decline require the request displayed in that tab",
+        async () => {
+          const first = await create(crypto.randomUUID());
+          const second = await create(crypto.randomUUID());
+          const code = new URL(second.approval_url).searchParams.get("code");
+          const bound = await handleConnect(
+            request("/api/connect", "POST", { code }),
+            service,
+            accountA,
+          );
+          const cookie = bound.headers.get("set-cookie")!.split(";")[0];
+          for (const action of ["approve", "deny"]) {
+            // A tab showing the first request now shares the cookie written
+            // by the second tab. Neither action may target that other request.
+            const missing = await safely("browser_connection", () =>
+              handleConnect(
+                request(`/api/connect/${action}`, "POST", {}, undefined, {
+                  cookie,
+                }),
+                service,
+                accountA,
+              ),
+            );
+            assert.equal(missing.status, 400);
+            const stale = await safely("browser_connection", () =>
+              handleConnect(
+                request(
+                  `/api/connect/${action}`,
+                  "POST",
+                  { link_id: first.link_id },
+                  undefined,
+                  { cookie },
+                ),
+                service,
+                accountA,
+              ),
+            );
+            assert.equal(stale.status, 409);
+            assert.equal((await stale.json()).error, "approval_changed");
+            assert.equal(
+              (await service.link(first.link_id)).data.status,
+              "pending",
+            );
+            assert.equal(
+              (await service.link(second.link_id)).data.status,
+              "pending",
+            );
+          }
+          const current = await safely("browser_connection", () =>
+            handleConnect(
+              request(
+                "/api/connect/approve",
+                "POST",
+                { link_id: second.link_id },
+                undefined,
+                { cookie },
+              ),
+              service,
+              accountA,
+            ),
+          );
+          assert.equal(current.status, 200);
+          assert.equal(
+            (await service.link(first.link_id)).data.status,
+            "pending",
+          );
+          assert.equal(
+            (await service.link(second.link_id)).data.status,
+            "approved",
+          );
+        },
+      );
+      await t.test(
         "lost claim response returns the identical key; first license retires encrypted delivery",
         async () => {
           assert.equal((await approve(attempt)).response.status, 200);
@@ -292,6 +371,21 @@ test(
             !JSON.stringify(await service.installations(accountA)).includes(
               firstKey,
             ),
+          );
+        },
+      );
+      await t.test(
+        "active license checks succeed concurrently and while a connection update holds the lock",
+        async () => {
+          const check = () => call("/api/license", "GET", undefined, firstKey);
+          const concurrent = await Promise.all([check(), check(), check()]);
+          for (const response of concurrent) assert.equal(response.status, 200);
+          await store.lock(
+            installation,
+            () => now,
+            async () => {
+              assert.equal((await check()).status, 200);
+            },
           );
         },
       );
@@ -369,8 +463,7 @@ test(
               { "idempotency-key": crypto.randomUUID() },
             ),
           ]);
-          for (const response of reports)
-            assert.ok([200, 409, 429].includes(response.status));
+          for (const response of reports) assert.equal(response.status, 200);
           assert.equal(
             (
               await call(
@@ -549,6 +642,34 @@ test(
         },
       );
       await t.test(
+        "maintenance skips a busy installation and still revokes another expired candidate",
+        async () => {
+          now += 60_001;
+          const busy = await create(crypto.randomUUID());
+          const available = await create(crypto.randomUUID());
+          for (const candidate of [busy, available]) {
+            assert.equal((await approve(candidate)).response.status, 200);
+            assert.equal((await claim(candidate)).status, 200);
+          }
+          now += 901_000;
+          const unused = (id: string) =>
+            [...issued.values()].find((key) => key.claims.mar_link_id === id)!;
+          const busyInstallation = (await service.link(busy.link_id)).data
+            .installation;
+          await store.lock(
+            busyInstallation,
+            () => now,
+            async () => {
+              assert.ok((await service.cleanup()).deferred > 0);
+              assert.equal(unused(busy.link_id).revoked, false);
+              assert.equal(unused(available.link_id).revoked, true);
+            },
+          );
+          await service.cleanup();
+          assert.equal(unused(busy.link_id).revoked, true);
+        },
+      );
+      await t.test(
         "trial expiry is a 200 access state, not an invalid credential; reconnect starts no new trial",
         async () => {
           now += 14 * 24 * 60 * 60 * 1000;
@@ -560,6 +681,45 @@ test(
           );
           assert.equal(response.status, 200);
           assert.equal((await response.json()).status, "trial_expired");
+        },
+      );
+      await t.test(
+        "a concurrent disconnect returns its explicit denial even between consistent reads",
+        async () => {
+          const target = `license-key/${hash(firstKey)}`;
+          let reads = 0;
+          // Real DynamoDB still executes every read and transaction. This
+          // scheduler commits Disconnect after the active registration read
+          // and before the installation read, exercising the public HTTP race.
+          client.middlewareStack.add(
+            (next, context) => async (args) => {
+              const result = await next(args);
+              const input = args.input as { Key?: { pk?: { S?: string } } };
+              if (
+                context.commandName === "GetItemCommand" &&
+                input.Key?.pk?.S === target &&
+                ++reads === 2
+              )
+                await service.disconnect(accountA, installation);
+              return result;
+            },
+            { step: "initialize", name: "disconnectBetweenReads" },
+          );
+          try {
+            const response = await call(
+              "/api/license",
+              "GET",
+              undefined,
+              firstKey,
+            );
+            assert.equal(response.status, 403);
+            assert.equal(
+              (await response.json()).error,
+              "installation_disconnected",
+            );
+          } finally {
+            client.middlewareStack.remove("disconnectBetweenReads");
+          }
         },
       );
     } finally {

@@ -46,14 +46,30 @@ export class ClerkKeys implements Keys {
       redirect: "error",
       signal,
     });
-    const data = await response.json();
+    const route = path.split("?")[0];
+    const operation =
+      method +
+      " " +
+      (route === "/api_keys/verify"
+        ? route
+        : route.replace(/\/api_keys\/[^/]+/g, "/api_keys/:key"));
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      // Gateway and provider HTML error pages still carry useful HTTP context.
+      // Never retain or log their body, which can contain private input.
+      throw new ClerkFailure(response.status, ["invalid_response"], operation);
+    }
     if (!response.ok)
       throw new ClerkFailure(
         response.status,
-        (data.errors ?? []).map((error: { code: string }) => error.code),
-        method +
-          " " +
-          path.split("?")[0].replace(/\/api_keys\/[^/]+/g, "/api_keys/:key"),
+        Array.isArray(data?.errors)
+          ? data.errors.flatMap((error: { code?: unknown } | null) =>
+              typeof error?.code === "string" ? [error.code] : [],
+            )
+          : [],
+        operation,
       );
     return data;
   }

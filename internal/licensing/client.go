@@ -32,6 +32,23 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
+// ClientError retains safe diagnostics without exposing response bodies,
+// headers, credentials, or a transport's raw error text.
+type ClientError struct {
+	Operation, Category string
+	Status              int
+	message             string
+	cause               error
+}
+
+func (e *ClientError) Error() string    { return e.message }
+func (e *ClientError) Unwrap() error    { return e.cause }
+func (e *ClientError) AuthoredFailure() {}
+
+func clientFailure(operation, category string, status int, message string, cause error) error {
+	return &ClientError{Operation: operation, Category: category, Status: status, message: message, cause: cause}
+}
+
 type License struct {
 	AccountID      string  `json:"account_id"`
 	Use            string  `json:"use"`
@@ -102,21 +119,30 @@ func NewClient() *Client {
 	return &Client{origin: Origin, http: &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("licensing redirects are not allowed") }}}
 }
 func (c *Client) call(ctx context.Context, method, path, credential, operation string, input, output any) (int, error) {
+	action := "license"
+	switch {
+	case path == "/api/installation-links":
+		action = "create_link"
+	case strings.HasSuffix(path, "/claim"):
+		action = "claim"
+	case path == "/api/license/trial-start":
+		action = "trial_start"
+	}
 	var body io.Reader
 	if input != nil {
 		raw, e := json.Marshal(input)
 		if e != nil {
-			return 0, errors.New("licensing request could not be encoded")
+			return 0, clientFailure(action, "request_encode", 0, "licensing request could not be encoded", e)
 		}
 		body = bytes.NewReader(raw)
 	}
 	req, e := http.NewRequestWithContext(ctx, method, c.origin+path, body)
 	if e != nil {
-		return 0, errors.New("licensing request is invalid")
+		return 0, clientFailure(action, "invalid_request", 0, "licensing request is invalid", e)
 	}
 	if credential != "" {
 		if !credentialPattern.MatchString(credential) {
-			return 0, errors.New("the saved licensing credential is invalid")
+			return 0, clientFailure(action, "invalid_request", 0, "the saved licensing credential is invalid", nil)
 		}
 		req.Header.Set("Authorization", "Bearer "+credential)
 	}
@@ -126,18 +152,18 @@ func (c *Client) call(ctx context.Context, method, path, credential, operation s
 	req.Header.Set("Accept", "application/json")
 	if operation != "" {
 		if !uuidPattern.MatchString(operation) {
-			return 0, errors.New("the saved trial operation is invalid")
+			return 0, clientFailure(action, "invalid_request", 0, "the saved trial operation is invalid", nil)
 		}
 		req.Header.Set("Idempotency-Key", operation)
 	}
 	response, e := c.http.Do(req)
 	if e != nil {
-		return 0, errors.New("the MAR licensing service could not be reached; retry shortly")
+		return 0, clientFailure(action, "transport", 0, "the MAR licensing service could not be reached; retry shortly", e)
 	}
 	defer response.Body.Close()
 	raw, e := io.ReadAll(io.LimitReader(response.Body, 65537))
 	if e != nil || len(raw) > 65536 {
-		return response.StatusCode, errors.New("the MAR licensing response is invalid")
+		return response.StatusCode, clientFailure(action, "response_read", response.StatusCode, "the MAR licensing response is invalid", e)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		var value struct {
@@ -146,18 +172,21 @@ func (c *Client) call(ctx context.Context, method, path, credential, operation s
 			RequestID string `json:"request_id"`
 		}
 		if json.Unmarshal(raw, &value) != nil || value.Code == "" || value.Message == "" {
-			return response.StatusCode, errors.New("the MAR licensing service returned an invalid error")
+			return response.StatusCode, clientFailure(action, "invalid_error_response", response.StatusCode, "the MAR licensing service returned an invalid error", nil)
 		}
 		retry, _ := strconv.Atoi(response.Header.Get("Retry-After"))
 		return response.StatusCode, &Error{Status: response.StatusCode, Code: value.Code, Message: value.Message, RequestID: value.RequestID, RetryAfter: retry}
 	}
 	if !strings.Contains(strings.ToLower(response.Header.Get("Cache-Control")), "no-store") {
-		return response.StatusCode, errors.New("the MAR licensing response is missing its cache policy")
+		return response.StatusCode, clientFailure(action, "cache_policy", response.StatusCode, "the MAR licensing response is missing its cache policy", nil)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(output) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-		return response.StatusCode, errors.New("the MAR licensing response is invalid")
+	if e := decoder.Decode(output); e != nil {
+		return response.StatusCode, clientFailure(action, "response_json", response.StatusCode, "the MAR licensing response is invalid", e)
+	}
+	if e := decoder.Decode(&struct{}{}); e != io.EOF {
+		return response.StatusCode, clientFailure(action, "response_json", response.StatusCode, "the MAR licensing response is invalid", e)
 	}
 	return response.StatusCode, nil
 }
@@ -170,7 +199,7 @@ func (c *Client) Start(ctx context.Context, id, label string) (Attempt, error) {
 		}
 	}
 	if !uuidPattern.MatchString(id) || !utf8.ValidString(label) || units > 80 || strings.IndexFunc(label, unicode.IsControl) >= 0 {
-		return Attempt{}, errors.New("the installation identity or label is invalid")
+		return Attempt{}, clientFailure("create_link", "invalid_request", 0, "the installation identity or label is invalid", nil)
 	}
 	var attempt Attempt
 	status, e := c.call(ctx, "POST", "/api/installation-links", "", "", struct {
@@ -184,13 +213,13 @@ func (c *Client) Start(ctx context.Context, id, label string) (Attempt, error) {
 	expiry, xerr := time.Parse(time.RFC3339Nano, attempt.Expires)
 	expected, _ := url.Parse(c.origin)
 	if status != 201 || !uuidPattern.MatchString(attempt.ID) || !credentialPattern.MatchString(attempt.Secret) || err != nil || u.Scheme != expected.Scheme || u.Host != expected.Host || u.User != nil || u.Path != "/connect" || u.Fragment != "" || len(u.Query()) != 1 || len(u.Query()["code"]) != 1 || !codePattern.MatchString(u.Query().Get("code")) || xerr != nil || !expiry.After(time.Now()) || expiry.After(time.Now().Add(16*time.Minute)) || attempt.Poll != 2 {
-		return Attempt{}, errors.New("the MAR connection attempt is invalid")
+		return Attempt{}, clientFailure("create_link", "response_schema", status, "the MAR connection attempt is invalid", nil)
 	}
 	return attempt, nil
 }
 func (c *Client) Claim(ctx context.Context, attempt Attempt) (Claim, error) {
 	if !uuidPattern.MatchString(attempt.ID) {
-		return Claim{}, errors.New("the saved connection attempt is invalid")
+		return Claim{}, clientFailure("claim", "invalid_request", 0, "the saved connection attempt is invalid", nil)
 	}
 	var value Claim
 	status, e := c.call(ctx, "POST", "/api/installation-links/"+attempt.ID+"/claim", attempt.Secret, "", nil, &value)
@@ -200,7 +229,7 @@ func (c *Client) Claim(ctx context.Context, attempt Attempt) (Claim, error) {
 	if (status == 202 && value.Status == "pending" && value.Key == "") || (status == 200 && value.Status == "approved" && credentialPattern.MatchString(value.Key)) {
 		return value, nil
 	}
-	return Claim{}, errors.New("the MAR key claim response is invalid")
+	return Claim{}, clientFailure("claim", "response_schema", status, "the MAR key claim response is invalid", nil)
 }
 func (c *Client) License(ctx context.Context, key string) (License, error) {
 	var value License
@@ -209,13 +238,13 @@ func (c *Client) License(ctx context.Context, key string) (License, error) {
 		return License{}, e
 	}
 	if status != 200 || !value.Valid() {
-		return License{}, errors.New("the MAR license response is invalid")
+		return License{}, clientFailure("license", "response_schema", status, "the MAR license response is invalid", nil)
 	}
 	return value, nil
 }
 func (c *Client) StartTrial(ctx context.Context, key, operation string, started time.Time) (License, error) {
 	if started.IsZero() || started.After(time.Now()) {
-		return License{}, errors.New("the original commercial review start is invalid")
+		return License{}, clientFailure("trial_start", "invalid_request", 0, "the original commercial review start is invalid", nil)
 	}
 	var value License
 	status, e := c.call(ctx, "POST", "/api/license/trial-start", key, operation, struct {
@@ -225,7 +254,7 @@ func (c *Client) StartTrial(ctx context.Context, key, operation string, started 
 		return License{}, e
 	}
 	if status != 200 || !value.Valid() {
-		return License{}, errors.New("the MAR trial response is invalid")
+		return License{}, clientFailure("trial_start", "response_schema", status, "the MAR trial response is invalid", nil)
 	}
 	return value, nil
 }

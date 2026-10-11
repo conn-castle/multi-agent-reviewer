@@ -85,9 +85,13 @@ URL and safe status to the browser.
 Opening the URL or signing in approves nothing. A Clerk-authenticated billing
 administrator sees the installation label, the selected MAR account and its use
 declaration, then explicitly confirms Connect. Approval requires a protected
-POST and is bound to this attempt. Reconnection must select the installation's
-existing MAR account; moving it to a different billing account is outside this
-contract. An expired attempt offers Try again without resetting setup or trial.
+POST and is bound to this attempt. Approve and Decline send the `link_id` shown
+in that tab; the server rejects a mismatch with its protected approval cookie
+before changing either attempt. Opening another connection in a separate tab
+therefore cannot approve or decline a different installation inadvertently.
+Reconnection must select the installation's existing MAR account; moving it to
+a different billing account is outside this contract. An expired attempt offers
+Try again without resetting setup or trial.
 
 A lost creation response can leave an unused attempt; it expires. Starting a
 new attempt does not anonymously revoke an earlier connection or create another
@@ -121,7 +125,8 @@ An explicitly denied attempt returns HTTP 403 with `link_denied`; an expired
 attempt returns HTTP 410 with `link_expired`. A missing/incorrect secret returns
 HTTP 401 without revealing approval state. Polling too quickly returns HTTP 429
 with Retry-After. Transient service failures return HTTP 503 and are retried
-within the attempt's deadline, not treated as denial.
+within the attempt's deadline, not treated as denial. The customer dashboard
+preserves that retry delay and waits for it before polling again.
 
 The approved key is associated with the billing administrator's Clerk identity,
 with server-issued account/installation claims and only `license:read` and
@@ -135,6 +140,9 @@ authenticated use lets our backend mark the connection complete, delete
 temporary key-delivery material, and retire the previous connection key. If
 the license response is lost, the saved new key can repeat that request.
 The backend shows Connected only after it receives a valid license response.
+Subsequent checks of an active key use consistent reads without taking the
+installation's mutation lock. Approval, promotion, reconnect and disconnect
+remain serialized; concurrent ordinary checks do not report a false conflict.
 
 Until first authenticated use, a lost claim response can be repeated with the
 same private secret and returns the same key. Store a temporary encrypted copy
@@ -142,6 +150,8 @@ of the creation result for this delivery window; never rely on being able to
 recover a secret later from Clerk. Our service persists only the claim secret's
 hash for authentication and uses KMS encryption for the temporary key copy.
 The customer backend retains its own private claim secret until delivery.
+Before writing that secret, it records durable cleanup so a failed metadata
+write cannot leave an unreferenced customer SecureString behind.
 Expiration is enforced in requests, not by DynamoDB's eventual TTL deletion.
 
 An unused key is revoked on expiration. If key creation succeeds but local

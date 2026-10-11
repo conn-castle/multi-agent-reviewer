@@ -418,7 +418,7 @@ export class Licensing {
     // Dependency failure while computing licensing must not retire the
     // working key. The customer has already saved the candidate key.
     const license = await this.license(record);
-    await this.store.lock(record.installation, this.deps.now, async (lease) => {
+    const connection = async () => {
       const current = await this.store.get<Registration>(registration!.pk);
       const installation = await this.store.get<Installation>(
         `installation/${record.installation}`,
@@ -428,13 +428,23 @@ export class Licensing {
       if (current.data.status === "disconnected") disconnected();
       if (current.data.status === "retired") invalid();
       if (current.data.status === "active") {
+        if (installation.data.status === "disconnected") disconnected();
         if (
           installation.data.status !== "connected" ||
           installation.data.keyId !== record.keyId
         )
           invalid();
-        return;
       }
+      return { current, installation };
+    };
+    // Active registrations and their installation are read consistently.
+    // Only pending delivery needs a write lease to promote its candidate;
+    // connected customers can check licensing during unrelated maintenance.
+    if ((await connection()).current.data.status === "active")
+      return { ...record, license };
+    await this.store.lock(record.installation, this.deps.now, async (lease) => {
+      const { current, installation } = await connection();
+      if (current.data.status === "active") return;
       const saved = await this.link(record.link),
         link = saved.data;
       if (link.expires <= this.deps.now()) expired();
@@ -649,6 +659,7 @@ export class Licensing {
   async cleanup() {
     const deadline = Date.now() + 30_000;
     let processed = 0;
+    let deferred = 0;
     const jobs = await this.store.list<{ link?: string; revoke?: string }>(
       "license-maintenance",
       "",
@@ -665,45 +676,55 @@ export class Licensing {
       }
       if (!job.data.link) throw new Error("Invalid licensing maintenance job.");
       const first = await this.link(job.data.link);
-      await this.store.lock(
-        first.data.installation,
-        this.deps.now,
-        async (lease) => {
-          const saved = await this.link(first.data.id),
-            link = saved.data;
-          if (link.status !== "delivered") {
-            if (link.expires > this.deps.now()) return;
-            if (link.owner) {
-              for (const key of await this.deps.keys.list(link.owner)) {
-                if (
-                  key.claims.mar_link_id === link.id &&
-                  key.claims.mar_installation_id === link.installation &&
-                  key.claims.mar_account_id === link.account
-                ) {
-                  if (Date.now() + 15_000 > deadline) return;
-                  await this.store.held(lease);
-                  await this.deps.keys.revoke(key.id);
+      try {
+        await this.store.lock(
+          first.data.installation,
+          this.deps.now,
+          async (lease) => {
+            const saved = await this.link(first.data.id),
+              link = saved.data;
+            if (link.status !== "delivered") {
+              if (link.expires > this.deps.now()) return;
+              if (link.owner) {
+                for (const key of await this.deps.keys.list(link.owner)) {
+                  if (
+                    key.claims.mar_link_id === link.id &&
+                    key.claims.mar_installation_id === link.installation &&
+                    key.claims.mar_account_id === link.account
+                  ) {
+                    if (Date.now() + 15_000 > deadline) return;
+                    await this.store.held(lease);
+                    await this.deps.keys.revoke(key.id);
+                  }
                 }
               }
+              const { encryptedKey: _encrypted, ...rest } = link;
+              const updates = [
+                change(saved.pk, { ...rest, status: "expired" }, saved),
+              ];
+              const installation = await this.store.get<Installation>(
+                `installation/${link.installation}`,
+              );
+              if (installation?.data.pending === link.id) {
+                const { pending: _pending, ...inst } = installation.data;
+                updates.push(change(installation.pk, inst, installation));
+              }
+              await this.store.save(updates, lease);
             }
-            const { encryptedKey: _encrypted, ...rest } = link;
-            const updates = [
-              change(saved.pk, { ...rest, status: "expired" }, saved),
-            ];
-            const installation = await this.store.get<Installation>(
-              `installation/${link.installation}`,
-            );
-            if (installation?.data.pending === link.id) {
-              const { pending: _pending, ...inst } = installation.data;
-              updates.push(change(installation.pk, inst, installation));
-            }
-            await this.store.save(updates, lease);
-          }
-          await this.store.save([change(job.pk, null, job, job.sk)], lease);
-          processed++;
-        },
-      );
+            await this.store.save([change(job.pk, null, job, job.sk)], lease);
+            processed++;
+          },
+        );
+      } catch (failure) {
+        // A busy installation retains its job; other installations must still
+        // be maintained. Actual dependency/lease/mutation failures propagate.
+        if (!(
+          failure instanceof AccountError && failure.code === "connection_busy"
+        ))
+          throw failure;
+        deferred++;
+      }
     }
-    return { processed };
+    return { processed, deferred };
   }
 }
