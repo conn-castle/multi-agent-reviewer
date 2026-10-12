@@ -913,7 +913,7 @@ func TestRedriveECSFailureUsesOriginalHourAndPublicationWins(t *testing.T) {
 			h.execution.history = []types.HistoryEvent{
 				entered(1, "ReviewMachinePrepare"),
 				{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed,
-					Timestamp: aws.Time(failedAt), TaskFailedEventDetails: &types.TaskFailedEventDetails{Error: aws.String("States.TaskFailed")}},
+					Timestamp: aws.Time(failedAt), TaskFailedEventDetails: &types.TaskFailedEventDetails{ResourceType: aws.String("ecs"), Error: aws.String("States.TaskFailed")}},
 			}
 			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
 			check := h.report(t)
@@ -928,5 +928,32 @@ func TestRedriveECSFailureUsesOriginalHourAndPublicationWins(t *testing.T) {
 				t.Fatalf("after_hour=%t published=%t conclusion=%s want=%s", afterHour, published, check.Conclusion, want)
 			}
 		}
+	}
+}
+
+func TestLateNonECSFailuresDoNotExhaustOriginalHour(t *testing.T) {
+	for _, tc := range []struct{ service, code string }{
+		{"lambda", "ReportFailed.github"},
+		{"lambda", "AdmissionFailed.invalid_request"},
+		{"lambda", "States.TaskFailed"},
+		{"ecs", "ResourceInitializationError"},
+		{"ecs", "ECS.AmazonECSException"},
+		{"", "States.TaskFailed"},
+	} {
+		t.Run(tc.service+"/"+tc.code, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = types.ExecutionStatusFailed
+			h.execution.description.StartDate = aws.Time(time.Now().Add(-2 * time.Hour))
+			h.execution.description.RedriveDate = aws.Time(time.Now())
+			h.execution.history = []types.HistoryEvent{
+				entered(1, "ReviewMachineReportPrepared"),
+				{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed, Timestamp: aws.Time(time.Now()),
+					TaskFailedEventDetails: &types.TaskFailedEventDetails{ResourceType: aws.String(tc.service), Error: aws.String(tc.code)}},
+			}
+			if check := h.report(t); check.Conclusion != "failure" {
+				t.Fatalf("unrelated late error became %s", check.Conclusion)
+			}
+		})
 	}
 }

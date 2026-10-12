@@ -93,6 +93,14 @@ func retried(ctx context.Context, operation string, run func(context.Context) er
 // correlation attributes (see internal/logctx). It is also used by reporting,
 // whose reads do not pass through the S3 Store.
 func ServiceFailure(ctx context.Context, service, operation, key string, err error) error {
+	// AWS transport/retry cancellation replaces a custom context cause with
+	// ctx.Err(). Retain that cause at the failed operation boundary, before
+	// later evidence/timing cleanup can expire an otherwise-live context.
+	var canceled interface{ CanceledError() bool }
+	if errors.As(err, &canceled) && canceled.CanceledError() && ctx.Err() != nil &&
+		errors.Is(err, ctx.Err()) && context.Cause(ctx) != ctx.Err() {
+		err = errors.Join(err, context.Cause(ctx))
+	}
 	failure := newServiceFailure(service, operation, key, err)
 	d := failure.diagnostic
 	level := slog.LevelError

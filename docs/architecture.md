@@ -180,12 +180,19 @@ host also receives an absolute deadline derived from `Execution.StartTime +
 expired work before stage effects; Lambda stage budgets remain capped by that
 original deadline. Clock differences never extend these bounds: handlers choose
 the earlier captured deadline or local maximum instead of rejecting future
-orchestration timestamps. Existing bounded result, evidence and telemetry tails can
+orchestration timestamps. Original execution deadlines allow at most five seconds
+of forward clock skew beyond the local one-hour maximum for validation only;
+larger values fail explicitly. This allowance never extends the original absolute
+deadline or the local one-hour cap. Existing bounded result, evidence and telemetry tails can
 finish after cancellation, as can asynchronous terminal Check reporting. Caught
 `ExecutionDeadline.timed_out` failures remain timeouts even if redrive control
-flow ends as FAILED or SUCCEEDED. ECS task failures at or after the original
-hour also remain timeouts, using AWS history timestamps; an independent
-dependency timeout while the work context is live does not exhaust the hour.
+flow ends as FAILED or SUCCEEDED. ECS `States.TaskFailed` events at or after
+the original hour also remain timeouts, using AWS history timestamps. Other
+task/service errors retain their own classification. An independent dependency
+timeout is not reclassified when later cleanup outlives the work context:
+original-hour attribution requires its cancellation cause at the failed
+operation boundary. Earlier stage, invocation and local safety caps do not
+establish exhaustion of AWS's original hour.
 Verified publication still takes precedence.
 Lambda invocation retries are limited to two service-error retries with
 1/2-second maximum delays and full jitter; all attempts share the original

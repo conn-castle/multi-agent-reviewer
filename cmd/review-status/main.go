@@ -133,7 +133,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			}
 			defer cancel()
 			result, err := reconciler.HandleRaw(ctx, raw)
-			if invocationExecutionTimeout(ctx, ctx, err) {
+			if invocationExecutionTimeout(ctx, err) {
 				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 			}
 			if err == nil {
@@ -206,7 +206,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			}
 			defer cancel()
 			result, err := cloudstage.Admit(withInvocation(ctx), raw, host)
-			if invocationExecutionTimeout(ctx, ctx, err) {
+			if invocationExecutionTimeout(ctx, err) {
 				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 			}
 			if err == nil {
@@ -351,42 +351,49 @@ func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (re
 	work, cancelWork := workContext(stage)
 	defer cancelWork()
 	if work.Err() != nil {
-		err := reportContextFailure(work.Err())
+		err := reportContextFailure(stage, context.Cause(work))
 		logUpdateFailure(ctx, event, reviewstatus.Result{}, err)
-		return reviewstatus.Result{}, invocationError(stage, work, err)
+		return reviewstatus.Result{}, invocationError(stage, err)
 	}
 	result, err := r.report(work, event)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			err = reportContextFailure(err)
+		primary := reviewstatus.PrimaryFailure(err)
+		if errors.Is(primary, context.DeadlineExceeded) || errors.Is(primary, context.Canceled) || errors.Is(primary, cloudstage.ErrExecutionDeadline) {
+			err = reportContextFailure(stage, err)
 		}
 		logUpdateFailure(ctx, event, result, err)
 	}
-	return result, invocationError(stage, work, err)
+	return result, invocationError(stage, err)
 }
 
 // A Lambda's existing reserve can end work just before the original hour.
 // Name that bound explicitly, so a caught proactive timeout stays truthful.
-func invocationExecutionTimeout(ctx, work context.Context, err error) bool {
+func invocationExecutionTimeout(ctx context.Context, err error) bool {
 	original, ok := cloudstage.ExecutionBound(ctx)
 	bounded, hasDeadline := ctx.Deadline()
+	primary := reviewstatus.PrimaryFailure(err)
+	// Only a failure carrying this context's cause proves attribution. Reading
+	// ctx.Err after cleanup could relabel an earlier dependency timeout.
 	return ok && hasDeadline && original.Equal(bounded) &&
-		errors.Is(work.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
+		errors.Is(primary, cloudstage.ErrExecutionDeadline)
 }
 
-func invocationError(ctx, work context.Context, err error) error {
-	if invocationExecutionTimeout(ctx, work, err) {
+func invocationError(ctx context.Context, err error) error {
+	if invocationExecutionTimeout(ctx, err) {
 		return messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 	}
 	return lambdaError(err)
 }
 
-func reportContextFailure(err error) error {
-	class, message := reviewer.TimedOut, "GitHub reporting deadline exceeded"
+func reportContextFailure(ctx context.Context, err error) error {
+	class, phase, message := reviewer.TimedOut, "report", "GitHub reporting deadline exceeded"
+	if invocationExecutionTimeout(ctx, err) {
+		phase, message = "execution_deadline", "original review execution hour exhausted"
+	}
 	if !errors.Is(err, context.DeadlineExceeded) && errors.Is(err, context.Canceled) {
 		class, message = reviewer.Cancelled, "GitHub reporting cancelled"
 	}
-	return &reviewer.Error{Classification: class, Phase: "report", Message: message, Cause: err}
+	return &reviewer.Error{Classification: class, Phase: phase, Message: message, Cause: reviewstatus.PrimaryFailure(err)}
 }
 
 // stageContext caps retries at the original host-captured budget and at this
@@ -468,6 +475,9 @@ func rawStageContext(ctx context.Context, raw json.RawMessage, budget time.Durat
 // deadline. Without a deadline (direct callers) it only adds cancellation.
 func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if deadline, ok := ctx.Deadline(); ok {
+		if original, ok := cloudstage.ExecutionBound(ctx); ok && original.Equal(deadline) {
+			return context.WithDeadlineCause(ctx, deadline.Add(-reportReserve), cloudstage.ErrExecutionDeadline)
+		}
 		return context.WithDeadline(ctx, deadline.Add(-reportReserve))
 	}
 	return context.WithCancel(ctx)

@@ -866,3 +866,33 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
+	bin := buildReviewer(t)
+	for _, stage := range []string{"prepare", "review", "extract", "normalize", "finalize", "fixture-prepare"} {
+		for _, value := range []string{
+			time.Now().Add(time.Hour + 10*time.Second).Format(time.RFC3339Nano),
+			"3000-01-01T00:00:00Z",
+			"invalid",
+		} {
+			cmd := exec.Command(bin, "cloud-stage", stage)
+			cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`,
+				"MAR_EXECUTION_DEADLINE="+value, "AWS_EC2_METADATA_DISABLED=true")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err == nil {
+				t.Fatalf("%s invalid deadline %s succeeded", stage, value)
+			}
+			var out cloudstage.Outcome
+			if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out.Classification != "invalid_request" || out.Phase != "execution_deadline" || out.Status != stage+"_failed" {
+				t.Fatalf("%s deadline=%s outcome=%s error=%v", stage, value, stdout.Bytes(), err)
+			}
+			for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
+				var record map[string]any
+				if json.Unmarshal(line, &record) != nil || record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
+					t.Fatalf("%s unexpected effect/log: %s", stage, line)
+				}
+			}
+		}
+	}
+}

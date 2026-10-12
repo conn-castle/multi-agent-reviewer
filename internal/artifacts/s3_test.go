@@ -28,6 +28,22 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
+func TestServiceFailureRetainsCancellationCauseBeforeCleanup(t *testing.T) {
+	cause := errors.New("original operation deadline")
+	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(20*time.Millisecond), cause)
+	defer cancel()
+	earlier := ServiceFailure(ctx, "StepFunctions", "DescribeExecution", "fixture",
+		fmt.Errorf("independent transport timeout: %w", context.DeadlineExceeded))
+	<-ctx.Done()
+	if errors.Is(earlier, cause) {
+		t.Fatal("earlier timeout acquired a later context cause")
+	}
+	canceled := ServiceFailure(ctx, "StepFunctions", "DescribeExecution", "fixture", &smithy.CanceledError{Err: ctx.Err()})
+	if !errors.Is(canceled, cause) || !errors.Is(canceled, context.DeadlineExceeded) {
+		t.Fatalf("SDK cancellation lost its original cause: %v", canceled)
+	}
+}
+
 func TestValidBucketAndPaths(t *testing.T) {
 	if !ValidBucket("mar-dev-artifacts") || ValidBucket("AB") || ValidBucket("192.168.1.1") {
 		t.Fatal("bucket validation")

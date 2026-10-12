@@ -1044,7 +1044,10 @@ func originalExecutionTimedOut(history []types.HistoryEvent, terminalError strin
 		// cannot transport the host's typed deadline error. Use AWS's task
 		// failure timestamp and original execution start, never reporter time
 		// or RedriveDate, to retain exhaustion of the original hour.
+		failed := event.TaskFailedEventDetails
 		if started != nil && event.Type == types.HistoryEventTypeTaskFailed &&
+			failed != nil && aws.ToString(failed.ResourceType) == "ecs" &&
+			aws.ToString(failed.Error) == "States.TaskFailed" &&
 			event.Timestamp != nil && !event.Timestamp.Before(started.Add(time.Hour)) {
 			return true
 		}

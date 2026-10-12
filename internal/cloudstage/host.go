@@ -162,6 +162,7 @@ func writeGHToken(token string) error {
 // errStageDeadline identifies expiry of the stage's own bound, as distinct
 // from orchestration stopping the task (signal cancellation).
 var errStageDeadline = errors.New("stage deadline exceeded")
+var errLocalExecutionCeiling = errors.New("local review execution ceiling exceeded")
 
 func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeoutCause(ctx, limit, errStageDeadline)
@@ -178,6 +179,8 @@ func logEndedDeadline(ctx context.Context, stage string, attrs ...any) {
 		ended = "stage_deadline"
 	} else if errors.Is(context.Cause(ctx), ErrExecutionDeadline) {
 		ended = "execution_deadline"
+	} else if errors.Is(context.Cause(ctx), errLocalExecutionCeiling) {
+		ended = "local_execution_ceiling"
 	}
 	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"stage", stage, "deadline", ended}, attrs...)...)
 }
@@ -205,10 +208,14 @@ func ExecutionContext(ctx context.Context, value string) (context.Context, conte
 	if err != nil {
 		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline is invalid"}
 	}
+	// Forward skew is a validation allowance, never additional work time.
+	if deadline.After(time.Now().Add(time.Hour + 5*time.Second)) {
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline exceeds one hour plus the five-second clock skew allowance; verify the execution timestamp and clock synchronization"}
+	}
 	// The timestamp comes from the orchestration clock. Keep the original
 	// absolute bound and a local one-hour ceiling; clock skew can only shorten
 	// work, never reject a valid timestamp or grant more time.
-	local, cancelLocal := context.WithTimeout(ctx, time.Hour)
+	local, cancelLocal := context.WithTimeoutCause(ctx, time.Hour, errLocalExecutionCeiling)
 	bounded, cancelExecution := WithExecutionDeadline(local, deadline)
 	cancel := func() { cancelExecution(); cancelLocal() }
 	if !time.Now().Before(deadline) {
