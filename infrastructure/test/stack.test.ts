@@ -505,7 +505,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(7);
+  expect(functions).toHaveLength(9);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -667,7 +667,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 7);
+  template.resourceCountIs("AWS::Lambda::Function", 9);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -962,16 +962,16 @@ test("admission skips finish before Fargate and accepted work carries a verified
   for (const choice of decision.Choices) {
     const next = states[choice.Next];
     if (choice.Condition.includes('"accepted"')) {
-      expect(next.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
-      const request =
-        next.Arguments.Overrides.ContainerOverrides[0].Environment.find(
-          (entry: { Name: string }) => entry.Name === "MAR_CLOUD_REQUEST",
-        );
-      expect(request.Value).toContain(
+      expect(next.Type).toBe("Pass");
+      const preparation = states[next.Next];
+      expect(preparation.Resource).toBe("arn:aws:states:::lambda:invoke");
+      expect(preparation.Arguments.Payload.request).toContain(
         '"admission": $exists($states.input.admission)',
       );
-      const report = states[states[next.Next].Next];
+      const reportBudget = states[preparation.Next];
+      const report = states[reportBudget.Next];
       expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
+      expect(reportBudget.Type).toBe("Pass");
       expect(states[report.Next].Type).toBe("Map");
     } else {
       expect(next.Type).toBe("Succeed");
@@ -1002,10 +1002,13 @@ test("admission skips finish before Fargate and accepted work carries a verified
   expect(report.Arguments.Payload.workflow_failure).toBe(
     "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
   );
-  const prepare = states[decision.Choices[0].Next];
-  expect(prepare.Catch[0].Output).toContain('"stage": "prepare"');
-  expect(prepare.Catch[0].Output).toContain("$states.errorOutput.Error");
-  expect(prepare.Catch[0].Next).toBe(admission.Catch[0].Next);
+  const prepare = states[states[decision.Choices[0].Next].Next];
+  const failedPreparation = prepare.Catch.find((c: any) =>
+    c.ErrorEquals.includes("States.ALL"),
+  );
+  expect(failedPreparation.Output).toContain('"stage": "prepare"');
+  expect(failedPreparation.Output).toContain("$states.errorOutput.Error");
+  expect(failedPreparation.Next).toBe(admission.Catch[0].Next);
   expect(states[report.Next]).toMatchObject({
     Type: "Fail",
     Error: "prepare_failed",
@@ -1196,7 +1199,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         expect(state.Output).toContain('"reconciliation"');
         continue;
       }
-      if (name.endsWith("Admission")) continue;
+      if (name.endsWith("Admission") || name.endsWith("Prepare")) continue;
       if (name.endsWith("ReportExtraction")) {
         expect(state.Output).toContain('"extraction_status"');
         expect(state.Retry).toEqual([lambdaInvocationRetry]);
@@ -3138,6 +3141,14 @@ test("all hosted reviews share a one-hour ceiling and independent parallel stage
           )) as any;
           expect(payload.stage_started_at).toBe(entered);
           expect(payload.execution_deadline).toBe("2026-10-11T12:00:00.000Z");
+          expect(payload.execution_started_at).toBeUndefined();
+          if (name.endsWith("Prepare")) {
+            const decoded = reportContract(["trusted"], payload) as any;
+            expect(Date.parse(decoded.stage_started_at)).toBe(
+              Date.parse(entered),
+            );
+            expect({ ...decoded, stage_started_at: entered }).toEqual(payload);
+          }
           expect(payload.retries_remaining).toBeUndefined();
         }
       }
@@ -3816,6 +3827,26 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   // exact prefix (artifacts.ExactObjectExists, ProbeExists, Absent, and
   // PutVerified recovery). Inputs read only by digest are never probed.
   const roles: Record<string, { reads: string[]; probes: string[] }> = {
+    PrepareLambda: {
+      reads: [
+        ...prepared,
+        "preparation",
+        "stored_input",
+        "admission",
+        "deployment",
+      ],
+      probes: [...prepared, "preparation"],
+    },
+    FixturePrepareLambda: {
+      reads: [
+        ...prepared,
+        "preparation",
+        "stored_input",
+        "admission",
+        "deployment",
+      ],
+      probes: [...prepared, "preparation"],
+    },
     PrepareTask: {
       reads: [
         ...prepared,
@@ -4092,12 +4123,13 @@ test("log groups keep their documented retention", () => {
     [/^ReviewAuthorizer/, 7, "Retain"],
     [/^Management/, 7, "Retain"],
     [/^ReviewAdmission/, 14, "Retain"],
+    [/^(Fixture)?PrepareLambda/, 14, "Retain"],
     [/^LaunchReconciliation/, 14, "Retain"],
     [/^AuthTiming/, 14, "Retain"],
     [/Task/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 8);
+  expect(groups).toHaveLength(tasks.length + 10);
   for (const [id, resource] of groups) {
     const rule = retention.find(([pattern]) => pattern.test(id));
     expect({
@@ -4552,6 +4584,8 @@ test("deployed snapshot decodes and validates through deployment.Decode", () => 
   });
   expect(Object.keys(decoded.functions).sort()).toEqual([
     "admission",
+    "fixture_prepare",
+    "prepare",
     "reconciliation",
     "reporting",
     "webhook",
@@ -4802,7 +4836,8 @@ test("workflow controls fixture mode and bounds elapsed review time", () => {
         expect(request).not.toBe("{% $string($states.input) %}");
         expect(request).not.toContain("fixture");
         expect(request).not.toContain("skip_github");
-        expect(state.TimeoutSeconds).toBe(15 * 60);
+        expect(state.TimeoutSeconds).toContain("900000");
+        expect(state.TimeoutSeconds).toContain("PrepareStartedAt");
       } else if (name.includes("Normalize") || name.includes("Finalize")) {
         expect(request).not.toContain("$states.input.settings");
         expect(request).toContain(`"fixture": ${fixtureMachine}`);
@@ -5378,9 +5413,27 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
             variables,
           )) as any;
           expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
+          expect(payload.execution_started_at).toBeUndefined();
+          if (name.endsWith("Prepare")) {
+            expect(payload.redrive_count).toBe(1);
+            const decoded = reportContract(["trusted"], payload) as any;
+            expect(Date.parse(decoded.stage_started_at)).toBe(
+              Date.parse(redrive),
+            );
+          }
           expect(payload.stage_started_at).toBe(redrive);
-          // Existing task catches handle typed expiry locally: no new Fail.
-          expect(task.Catch[0].ErrorEquals).toContain("States.ALL");
+          // Standalone fixture preparation retains terminal application failure;
+          // only capacity is caught. Live preparation and existing reporting
+          // tasks retain their local expiry catches.
+          if (name === "FixtureMachinePrepare") {
+            expect(task.Catch).toEqual([
+              expect.objectContaining({ ErrorEquals: ["PrepareCapacity"] }),
+            ]);
+          } else {
+            expect(
+              task.Catch.some((c: any) => c.ErrorEquals.includes("States.ALL")),
+            ).toBe(true);
+          }
         }
         if (task.Resource === "arn:aws:states:::ecs:runTask.sync") {
           const env =
@@ -5445,5 +5498,144 @@ test("expired branches retain local catches and do not run extraction or abort s
     expect(result.unreconciled_error).toBe("ExecutionDeadline.timed_out");
     expect(result.orchestration).toBeUndefined(); // returns the Map item, no uncaught Fail
     expect(calls.some((c) => c.kind === "extract")).toBe(false);
+  }
+});
+
+test("preparation Lambda and capacity fallback share original identity and budget in every topology", async () => {
+  const machines = [
+    ...Object.values(boundMachines(synth())),
+    canaryMachine(synthCanary()),
+  ];
+  const started = "2026-10-11T12:00:00.000Z";
+  const executionStart = "2026-10-11T11:15:00.000Z";
+  for (const machine of machines) {
+    const states = machine.States;
+    const [name, task] = Object.entries<any>(states).find(([name]) =>
+      name.endsWith("Prepare"),
+    )!;
+    const budget = states[`${name}Budget`];
+    expect(budget.Next).toBe(name);
+    const variable = Object.keys(budget.Assign)[0];
+    const capture = await evaluateField(budget.Assign[variable], {
+      context: { State: { EnteredTime: started } },
+    });
+    expect(capture).toBe(started);
+    expect(task.Resource).toBe("arn:aws:states:::lambda:invoke");
+    expect(task.Retry).toEqual([
+      {
+        ErrorEquals: [
+          "Lambda.TooManyRequestsException",
+          "Lambda.ServiceException",
+          "Lambda.AWSLambdaException",
+          "Lambda.SdkClientException",
+        ],
+        IntervalSeconds: 1,
+        BackoffRate: 2,
+        MaxDelaySeconds: 2,
+        JitterStrategy: "FULL",
+        MaxAttempts: 2,
+      },
+    ]);
+    const capacity = task.Catch.find((c: any) =>
+      c.ErrorEquals.includes("PrepareCapacity"),
+    );
+    expect(capacity).toBeDefined();
+    const fallback = states[capacity.Next];
+    expect(fallback.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+    const env = fallback.Arguments.Overrides.ContainerOverrides[0].Environment;
+    expect(env.find((e: any) => e.Name === "MAR_CLOUD_REQUEST").Value).toBe(
+      task.Arguments.Payload.request,
+    );
+    expect(
+      fallback.Retry.every(
+        (r: any) => !r.ErrorEquals.includes("States.TaskFailed"),
+      ),
+    ).toBe(true);
+    const calc = async (expression: string, elapsed: number) => {
+      const parsed = jsonata(expression.slice(2, -2));
+      parsed.registerFunction(
+        "millis",
+        () => Date.parse(started) + elapsed * 1000,
+      );
+      return parsed.evaluate(
+        {},
+        {
+          [variable]: capture,
+          states: { context: { Execution: { StartTime: executionStart } } },
+        },
+      );
+    };
+    expect(await calc(task.TimeoutSeconds, 0)).toBe(900);
+    expect(await calc(task.TimeoutSeconds, 3)).toBe(897);
+    expect(await calc(fallback.TimeoutSeconds, 60)).toBe(840);
+    // The fallback host's immutable commit bound is five seconds before the
+    // same original physical envelope; fallback does not create a new stage.
+    expect(
+      await calc(
+        env.find((e: any) => e.Name === "MAR_PREPARATION_DEADLINE").Value,
+        60,
+      ),
+    ).toBe("2026-10-11T12:14:55.000Z");
+    const runCap = jsonata(task.TimeoutSeconds.slice(2, -2));
+    runCap.registerFunction("millis", () => Date.parse(started));
+    expect(
+      await runCap.evaluate(
+        {},
+        {
+          [variable]: capture,
+          states: {
+            context: { Execution: { StartTime: "2026-10-11T11:02:00.000Z" } },
+          },
+        },
+      ),
+    ).toBe(120);
+    expect(task.Arguments.Payload.execution_deadline).toBe(
+      "{% $fromMillis($toMillis($states.context.Execution.StartTime) + 3600000) %}",
+    );
+    expect(task.Arguments.Payload.stage_started_at).toBe(`{% $${variable} %}`);
+  }
+});
+
+test("preparation Lambda reuses trusted digest with no VPC, database or provider authority", () => {
+  const template = synth();
+  const functions = template.findResources("AWS::Lambda::Function");
+  const preparations = Object.entries(functions).filter(([id]) =>
+    /^(Fixture)?PrepareLambda/.test(id),
+  );
+  expect(preparations).toHaveLength(2);
+  for (const [id, resource] of preparations) {
+    const p = resource.Properties;
+    expect(p.VpcConfig).toBeUndefined();
+    expect(p.MemorySize).toBe(2048);
+    expect(p.Timeout).toBe(895);
+    expect(p.EphemeralStorage.Size).toBe(10240);
+    expect(p.ImageConfig.EntryPoint).toEqual(["/opt/mar/trusted-stage"]);
+    expect(p.Environment.Variables.MAR_HANDLER_MODE).toBe(
+      id.startsWith("Fixture") ? "fixture-prepare" : "prepare",
+    );
+    expect(JSON.stringify(p.Code.ImageUri)).toContain(
+      releaseImages.imageDigests.trusted,
+    );
+    const roleId = p.Role["Fn::GetAtt"][0];
+    const policies = Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    ).filter((policy: any) =>
+      policy.Properties.Roles.some((r: any) => r.Ref === roleId),
+    );
+    expect(policies.length).toBeGreaterThan(0);
+    const text = JSON.stringify(policies);
+    expect(text).toContain("states:DescribeExecution");
+    expect(text).not.toMatch(
+      /states:(?:SendTask|StartExecution|StopExecution)|secretsmanager:|elasticfilesystem:/,
+    );
+    expect(p.Environment.Variables.MAR_DATABASE_SECRET_ARN).toBeUndefined();
+    if (id.startsWith("Fixture"))
+      expect(
+        p.Environment.Variables.MAR_GITHUB_PRIVATE_KEY_PARAMETER,
+      ).toBeUndefined();
+    else
+      expect(
+        p.Environment.Variables.MAR_GITHUB_PRIVATE_KEY_PARAMETER,
+      ).toBeDefined();
   }
 });

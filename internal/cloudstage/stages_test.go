@@ -23,7 +23,7 @@ import (
 
 func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
 	records := captureStageLogs(t)
-	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), errLocalExecutionCeiling)
+	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), ErrLocalExecutionCeiling)
 	defer cancel()
 	logEndedDeadline(ctx, "review")
 	record := onlyRecord(t, records(), "stage_deadline_ended_work")
@@ -80,7 +80,7 @@ func TestExecutionDeadlineRejectsInvalidMetadata(t *testing.T) {
 }
 
 func TestExecutionContextRetainsParentBoundAndCause(t *testing.T) {
-	for _, cause := range []error{ErrExecutionDeadline, context.DeadlineExceeded, errLocalExecutionCeiling} {
+	for _, cause := range []error{ErrExecutionDeadline, context.DeadlineExceeded, ErrLocalExecutionCeiling} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			parentEnd := time.Now().Add(20 * time.Millisecond)
 			parent, cancel := context.WithDeadlineCause(context.Background(), parentEnd, cause)

@@ -18,6 +18,7 @@ type RunOpts = githubcli.RunOpts
 type CommandError = githubcli.CommandError
 
 func hostRunner(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
+	opts.ManageProcessGroup = true
 	return githubcli.Run(ctx, name, args, opts)
 }
 

@@ -17,7 +17,7 @@ func writeDiff(ctx context.Context, deps Deps, checkout, mergeBase, head, dest s
 		out += "\n"
 	}
 	if err := os.WriteFile(dest, []byte(out), 0o600); err != nil {
-		return failure.New("mechanical diff could not be written")
+		return failure.Wrap("mechanical diff could not be written", err)
 	}
 	return nil
 }

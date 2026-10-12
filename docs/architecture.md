@@ -40,6 +40,11 @@ additional provider types.
 
 ## Review inputs and native behavior
 
+Hosted preparation runs the existing trusted image in a non-VPC Lambda, with
+the existing Fargate preparer retained for proven scratch exhaustion before
+upload. Invocation replay verifies the immutable snapshot; both paths share the
+original stage budget and identity.
+
 Preparation pins the repository, pull request, base/head commits, review range,
 reviewer identities/selections, and Codex synthesis selection. It writes an
 archive, full postable diff, metadata, and checksums before committing the run
@@ -183,7 +188,10 @@ the earlier captured deadline or local maximum instead of rejecting future
 orchestration timestamps. Original execution deadlines allow at most five seconds
 of forward clock skew beyond the local one-hour maximum for validation only;
 larger values fail explicitly. This allowance never extends the original absolute
-deadline or the local one-hour cap. Existing bounded result, evidence and telemetry tails can
+deadline or the local one-hour cap. Trusted preparation applies the same validation
+allowance to execution and stage starts; its five-second exit reserve keeps slight
+forward skew conservative. Retries retain the original captured starts and never
+reset the 900-second stage or original-hour envelopes. Existing bounded result, evidence and telemetry tails can
 finish after cancellation, as can asynchronous terminal Check reporting. Caught
 `ExecutionDeadline.timed_out` failures remain timeouts even if redrive control
 flow ends as FAILED or SUCCEEDED. ECS `States.TaskFailed` events at or after
@@ -224,7 +232,7 @@ user's UID. Both use closed credential environments, private homes, and
 independent inputs. Native reviewers do not inherit GitHub, database, or
 AWS credential environment variables, sibling sessions, or metered API keys.
 Normalizers receive source/findings and do not receive the repository checkout.
-Hosted prepare/finalize mint scoped GitHub installation tokens in trusted code;
+Hosted preparation and the trusted ECS finalizer mint scoped GitHub installation tokens in trusted code;
 local preparation/publication use trusted host GitHub authentication.
 
 Hosted task IAM roles are reusable and authorize matching artifact prefixes
@@ -247,7 +255,7 @@ fail-closed credential check. Scanning is not a general secret-discovery guarant
 The deployment uses one-shot Fargate, scale-to-zero Lambda, Standard Step
 Functions, and one Aurora Serverless v2 writer. There is no ECS service, NAT
 gateway, or load balancer. Tasks use outbound network access; only the trusted
-finalizer has database ingress. Aurora can pause after inactivity; storage,
+finalizer ECS tasks have database ingress. Aurora can pause after inactivity; storage,
 backups, EFS, S3, and ECR remain billable.
 
 `mar` embeds account-independent templates and digest-pinned images. The assets

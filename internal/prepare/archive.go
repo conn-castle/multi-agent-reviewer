@@ -3,6 +3,7 @@ package prepare
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -34,13 +35,18 @@ func packUnstable(err error) bool {
 
 // PackCheckout writes a gzip tar of checkout without following links.
 func PackCheckout(checkout, dest string) error {
+	return PackCheckoutContext(context.Background(), checkout, dest)
+}
+
+// PackCheckoutContext stops local archival when trusted orchestration cancels.
+func PackCheckoutContext(ctx context.Context, checkout, dest string) error {
 	absCheckout, err := filepath.Abs(checkout)
 	if err != nil {
-		return failure.New("checkout archive could not be created")
+		return failure.Wrap("checkout archive could not be created", err)
 	}
-	err = packOnce(absCheckout, dest)
+	err = packOnce(ctx, absCheckout, dest)
 	for attempt := 1; packUnstable(err) && attempt < packAttempts; attempt++ {
-		err = packOnce(absCheckout, dest)
+		err = packOnce(ctx, absCheckout, dest)
 	}
 	if err != nil {
 		var authored *failure.Error
@@ -52,13 +58,13 @@ func PackCheckout(checkout, dest string) error {
 	return nil
 }
 
-func packOnce(absCheckout, dest string) error {
-	if err := validatePackedLinks(absCheckout); err != nil {
+func packOnce(ctx context.Context, absCheckout, dest string) error {
+	if err := validatePackedLinks(ctx, absCheckout); err != nil {
 		return err
 	}
 	file, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return failure.New("checkout archive could not be created")
+		return failure.Wrap("checkout archive could not be created", err)
 	}
 	success := false
 	defer func() {
@@ -88,6 +94,9 @@ func packOnce(absCheckout, dest string) error {
 		return err
 	}
 	err = filepath.Walk(absCheckout, func(full string, info os.FileInfo, walkErr error) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		if walkErr != nil {
 			return vanished(full, walkErr)
 		}
@@ -157,7 +166,7 @@ func packOnce(absCheckout, dest string) error {
 				_ = f.Close()
 				return err
 			}
-			written, copyErr := io.Copy(tw, f)
+			written, copyErr := io.Copy(tw, archiveReader{ctx, f})
 			closeErr := f.Close()
 			if copyErr != nil {
 				if errors.Is(copyErr, tar.ErrWriteTooLong) {
@@ -265,7 +274,7 @@ func ExtractCheckout(archive, dest string) error {
 	}
 }
 
-func validatePackedLinks(root string) error {
+func validatePackedLinks(ctx context.Context, root string) error {
 	vanished := func(full string, err error) error {
 		if err == nil {
 			return nil
@@ -279,6 +288,9 @@ func validatePackedLinks(root string) error {
 		return err
 	}
 	return filepath.Walk(root, func(full string, info os.FileInfo, err error) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		if err != nil {
 			return vanished(full, err)
 		}
@@ -340,4 +352,16 @@ func withinRoot(root, target string) bool {
 	}
 	sep := string(os.PathSeparator)
 	return strings.HasPrefix(target, root+sep)
+}
+
+type archiveReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r archiveReader) Read(p []byte) (int, error) {
+	if r.ctx.Err() != nil {
+		return 0, context.Cause(r.ctx)
+	}
+	return r.r.Read(p)
 }

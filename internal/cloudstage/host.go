@@ -33,6 +33,11 @@ type Host struct {
 	Prepare         func(context.Context, prepare.Request, prepare.Deps) (prepare.Result, error)
 	Lookup          func(string) (string, bool)
 	Mint            func(ctx context.Context, owner, repo string, publication bool) (string, error)
+	// Preparation Lambda owns a private workspace and token-scoped runner.
+	PrepareRoot   string
+	TokenRunner   func(string) prepare.Runner
+	CheckAlive    func(context.Context) error
+	CapacityCheck func(string, error) bool
 	// ReviewerConfig and PrepareRuntime default to StageReviewerConfig and
 	// PrepareNativeRuntime. Tests replace them to run the hosted review path
 	// without the container's fixed provider paths and native UID.
@@ -56,6 +61,9 @@ func (h Host) loadProgress(ctx context.Context) (reviewprogress.Store, error) {
 }
 
 func (h Host) defaults() Host {
+	if h.PrepareRoot == "" {
+		h.PrepareRoot = prepareWorkRoot
+	}
 	if h.Schemas == nil {
 		h.Schemas = loadNormalizationSchemas
 	}
@@ -162,7 +170,9 @@ func writeGHToken(token string) error {
 // errStageDeadline identifies expiry of the stage's own bound, as distinct
 // from orchestration stopping the task (signal cancellation).
 var errStageDeadline = errors.New("stage deadline exceeded")
-var errLocalExecutionCeiling = errors.New("local review execution ceiling exceeded")
+
+// ErrLocalExecutionCeiling names a local safety cap, never AWS's original hour.
+var ErrLocalExecutionCeiling = errors.New("local review execution ceiling exceeded")
 
 func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeoutCause(ctx, limit, errStageDeadline)
@@ -179,7 +189,7 @@ func logEndedDeadline(ctx context.Context, stage string, attrs ...any) {
 		ended = "stage_deadline"
 	} else if errors.Is(context.Cause(ctx), ErrExecutionDeadline) {
 		ended = "execution_deadline"
-	} else if errors.Is(context.Cause(ctx), errLocalExecutionCeiling) {
+	} else if errors.Is(context.Cause(ctx), ErrLocalExecutionCeiling) {
 		ended = "local_execution_ceiling"
 	}
 	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"stage", stage, "deadline", ended}, attrs...)...)
@@ -197,6 +207,9 @@ func loadNormalizationSchemas() (normalize.OperationSchemas, error) {
 // the original execution's hour is exhausted (including a redrive).
 const ExecutionDeadlineFailure = "ExecutionDeadline.timed_out"
 
+// ExecutionClockSkewAllowance validates remote clocks; it grants no work time.
+const ExecutionClockSkewAllowance = 5 * time.Second
+
 // ExecutionContext consumes host-only metadata, derived by SFN from the
 // original Execution.StartTime. It is deliberately absent for local stages,
 // native login, and asynchronous terminal reporting.
@@ -209,13 +222,13 @@ func ExecutionContext(ctx context.Context, value string) (context.Context, conte
 		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline is invalid"}
 	}
 	// Forward skew is a validation allowance, never additional work time.
-	if deadline.After(time.Now().Add(time.Hour + 5*time.Second)) {
+	if deadline.After(time.Now().Add(time.Hour + ExecutionClockSkewAllowance)) {
 		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline exceeds one hour plus the five-second clock skew allowance; verify the execution timestamp and clock synchronization"}
 	}
 	// The timestamp comes from the orchestration clock. Keep the original
 	// absolute bound and a local one-hour ceiling; clock skew can only shorten
 	// work, never reject a valid timestamp or grant more time.
-	local, cancelLocal := context.WithTimeoutCause(ctx, time.Hour, errLocalExecutionCeiling)
+	local, cancelLocal := context.WithTimeoutCause(ctx, time.Hour, ErrLocalExecutionCeiling)
 	bounded, cancelExecution := WithExecutionDeadline(local, deadline)
 	cancel := func() { cancelExecution(); cancelLocal() }
 	if !time.Now().Before(deadline) {
@@ -244,4 +257,14 @@ func WithExecutionDeadline(ctx context.Context, deadline time.Time) (context.Con
 func ExecutionBound(ctx context.Context) (time.Time, bool) {
 	deadline, ok := ctx.Value(executionDeadlineKey{}).(time.Time)
 	return deadline, ok
+}
+
+func (h Host) checkAlive(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if h.CheckAlive != nil {
+		return h.CheckAlive(ctx)
+	}
+	return nil
 }

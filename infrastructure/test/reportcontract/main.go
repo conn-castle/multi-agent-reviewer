@@ -33,6 +33,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
 
 func main() {
@@ -50,6 +51,12 @@ func main() {
 		err = outputs(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "deployment":
 		err = snapshot(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "trusted":
+		var input trustedworkflow.StageInput
+		err = strict(os.Stdin, &input)
+		if err == nil {
+			err = json.NewEncoder(os.Stdout).Encode(input)
+		}
 	case len(os.Args) == 2 && os.Args[1] == "keys":
 		err = keys(os.Stdout)
 	default:

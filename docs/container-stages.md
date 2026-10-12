@@ -8,7 +8,7 @@ S3 objects; containers need no shared checkout or output volume.
 
 ## Runtime requirements
 
-Build `trusted` for preparation/publication and the corresponding provider
+Build `trusted` for preparation/finalization and the corresponding provider
 target for reviews; extraction and grouping use the `codex` target. All targets
 come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
 
@@ -31,7 +31,7 @@ Before launching a native child, the parent restores `/tmp` to sticky mode
 
 Review-pipeline containers need AWS S3 access and a region. Authentication uses
 SSM/EFS, not S3. Hosted identity comes from task roles; local parent credentials
-may use environment variables, never literal command arguments. Only prepare/finalize
+may use environment variables, never literal command arguments. Direct prepare/finalize
 receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
 `MAR_GITHUB_APP_PRIVATE_KEY`. Finalize receives `MAR_DATABASE_URL` or the
 injected Aurora secret `MAR_DATABASE_SECRET`. When `MAR_DATABASE_SECRET` is
@@ -161,9 +161,16 @@ that completed but could not store its own timing evidence still succeeds
 `stage_timing_storage_failed` record; see
 [operational logs](review-evidence.md#operational-logs). Native review, extraction, and
 grouping each have a 30-minute deadline. Preparation and fixture preparation
-have a 12-minute deadline, leaving about 3 minutes of their 900-second hosted
-task timeout for Fargate provisioning, image pull, and the writes after the
-deadline, and finalization has a 2-minute deadline.
+retain their 12-minute work deadline. Hosted preparation now invokes the
+existing trusted image through `/opt/mar/trusted-stage` in a non-VPC Lambda
+with 10 GiB scratch. Each invocation owns its GitHub token, Git/gh environment
+and temporary workspace; a completed immutable snapshot is verified on replay
+without cloning again. Only proven local storage exhaustion before any snapshot
+upload selects the existing larger-scratch Fargate preparation task. Partial or
+ambiguous uploads, permission errors and application failures fail explicitly.
+Lambda invocation retries and every capacity-fallback attempt share the original
+900-second preparation envelope, capped by the original execution's one-hour
+limit. Finalization retains its 2-minute deadline and Fargate path.
 
 Hosted review tasks carry their owning Step Functions execution ARN in the ECS
 task group. Their `RUNNING` events refresh the existing serialized PR Check
@@ -188,3 +195,15 @@ scheduling, Aurora resume, and scale-to-zero infrastructure are defined in
 `infrastructure/` and started with `hosted-fixture` or `hosted-start`.
 `hosted-auth` starts declared native auth tasks except for Claude's direct token
 import. Native task auth has a 15-minute deadline. Live input must not contain fixture `product_outcome` values.
+
+Preparation Lambda observes its owning execution and generation during work and
+checks again before immutable writes. On cancellation it joins the Git command
+groups and its status poller before returning. AWS execution status is eventually
+consistent; installer ECS inventory checks do not prove immediate Lambda
+quiescence. Local/container preparation keeps its existing entrypoint and paths.
+
+Preparation's Lambda invocation carries `execution_deadline` derived from the
+original Execution.StartTime plus one hour and uses the shared `ExecutionContext`
+validation. The legacy `execution_started_at` field is rejected. Captured stage
+and physical runtime reserves retain their actual deadline causes; a dependency
+failure remains primary if diagnostic cleanup later crosses the hour cutoff.

@@ -32,35 +32,46 @@ var prepareWorkRoot = WorkRoot
 
 func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer describeStage("prepare", raw, &outcome, &retErr)
+	ctx, outerCancel, err := preparationContext(ctx)
+	defer outerCancel()
+	if err != nil {
+		return preparationFailed("original_budget", err)
+	}
 	ctx = telemetry.Local(ctx, "prepare", stageRunID(raw))
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
 	defer func() {
 		if retErr != nil {
-			logEndedDeadline(ctx, "prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
+			if ctx.Err() == nil || errors.Is(retErr, context.Cause(ctx)) {
+				logEndedDeadline(ctx, "prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
+			}
 		}
 	}()
 	host = host.defaults()
 	phase := telemetry.Start(ctx, "decode_request")
 	req, err := DecodePrepare(raw)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("decode_request", err)
 	}
 	phase = telemetry.Start(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("validate_repository", err)
 	}
 	phase = telemetry.Start(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("load_artifact_store", err)
 	}
 	phase = telemetry.Start(ctx, "initialize_durable_timing")
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, artifacts.RunPrefix(req.RunID)+"/preparation/timing")
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Phase: "initialize_durable_timing", DiagnosticsIncomplete: true}, err
@@ -68,33 +79,44 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	defer finishStageTrace(&outcome, &retErr, trace)
 	phase = telemetry.Start(ctx, "acquire_github_credentials")
 	token, err := host.mintToken(ctx, owner, name, false)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("acquire_github_credentials", err)
 	}
 	phase = telemetry.Start(ctx, "write_github_credentials")
-	err = writeGHToken(token)
+	var deps prepare.Deps
+	if host.TokenRunner != nil {
+		deps.Run = host.TokenRunner(token)
+	} else {
+		err = writeGHToken(token)
+	}
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("write_github_credentials", err)
 	}
 	phase = telemetry.Start(ctx, "load_execution_input")
 	err = req.hydrate(ctx, store)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("load_execution_input", err)
 	}
 	phase = telemetry.Start(ctx, "verify_admission")
 	handoff, err := loadAdmission(ctx, store, req)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("verify_admission", err)
 	}
 	phase = telemetry.Start(ctx, "create_workspace")
-	workDir, err := createPrepareWorkDir(prepareWorkRoot)
+	root := host.PrepareRoot
+	workDir, err := createPrepareWorkDir(root)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
-		return preparationFailed("create_workspace", err)
+		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
 	phase = telemetry.Start(ctx, "prepare_snapshot")
 	prepared, err := host.Prepare(ctx, prepare.Request{
@@ -107,19 +129,26 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		ReviewerIDs:  SelectedReviewers(req.Providers),
 		RunID:        req.RunID,
 		WorkDir:      workDir,
-	}, prepare.Deps{})
+	}, deps)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
-		return preparationFailed("prepare_snapshot", err)
+		return preparationFailed("prepare_snapshot", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "upload_snapshot")
-	err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	if err = host.checkAlive(ctx); err == nil {
+		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
+	}
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("upload_snapshot", err)
 	}
 	phase = telemetry.Start(ctx, "write_preparation_result")
-	err = writePreparationResult(ctx, store, req, false)
+	if err = host.checkAlive(ctx); err == nil {
+		err = writePreparationResult(ctx, store, req, false)
+	}
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("write_preparation_result", err)
@@ -179,7 +208,12 @@ func writePreparationResult(ctx context.Context, store artifacts.Store, req Prep
 // preparationFailed records the telemetry phase that failed; describeStage
 // keeps it unless a classified error names its own phase.
 func preparationFailed(phase string, err error) (Outcome, error) {
-	return Outcome{Status: StatusFinalizerFailed, Phase: phase}, err
+	out := Outcome{Status: StatusFinalizerFailed, Phase: phase}
+	var classified *reviewer.Error
+	if errors.As(err, &classified) && classified.Phase == "execution_deadline" && classified.Classification == reviewer.TimedOut {
+		out.Classification = string(reviewer.TimedOut)
+	}
+	return out, err
 }
 
 func createPrepareWorkDir(root string) (string, error) {
@@ -188,4 +222,50 @@ func createPrepareWorkDir(root string) (string, error) {
 		return "", failure.Wrap("run directory could not be created", err)
 	}
 	return workDir, nil
+}
+
+// ECS capacity fallback carries the Lambda stage's original envelope. Local
+// invocations retain their existing deadline when no override is present.
+func preparationContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	value := os.Getenv("MAR_PREPARATION_DEADLINE")
+	if value == "" {
+		return ctx, func() {}, nil
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return ctx, func() {}, failure.New("original preparation budget expired or invalid")
+	}
+	cause := errStageDeadline
+	// The ECS override is min(captured stage+900s, original hour)-5s.
+	// Match the Lambda exit reserve without mistaking an older stage for an hour.
+	if hour, ok := ExecutionBound(ctx); ok && !hour.After(deadline.Add(5*time.Second)) {
+		cause = ErrExecutionDeadline
+	}
+	bounded, cancel := context.WithDeadlineCause(ctx, deadline, cause)
+	if bounded.Err() != nil {
+		cancel()
+		if errors.Is(context.Cause(bounded), ErrExecutionDeadline) {
+			return ctx, func() {}, preparationHourFailure(context.DeadlineExceeded)
+		}
+		return ctx, func() {}, failure.New("original preparation budget expired or invalid")
+	}
+	return bounded, cancel, nil
+}
+
+func preparationHourFailure(err error) error {
+	return &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Reason: "execution_deadline", Message: "original review execution hour exhausted", Cause: errors.Join(err, ErrExecutionDeadline)}
+}
+
+// Attribute work failure before phase/evidence cleanup can expire its context.
+func preparationOperationError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil && err == ctx.Err() {
+		err = errors.Join(err, context.Cause(ctx))
+	}
+	if errors.Is(err, ErrExecutionDeadline) {
+		return preparationHourFailure(err)
+	}
+	return err
 }

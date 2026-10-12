@@ -823,11 +823,66 @@ export class ReviewerStack extends cdk.Stack {
     grantReadOnly(bucket, prepareTask.definition.taskRole, [
       "runs/*/admission.json",
     ]);
+    // ECS remains reachable for proven local scratch exhaustion before uploads.
+    const prepareFunction = (id: string, mode: string) => {
+      const fn = new lambda.DockerImageFunction(this, id, {
+        code: lambda.DockerImageCode.fromEcr(repository, {
+          tagOrDigest: props.imageDigests.trusted,
+          entrypoint: ["/opt/mar/trusted-stage"],
+          // Override the image’s ECS command; the Go Lambda entrypoint ignores argv.
+          cmd: ["bootstrap"],
+        }),
+        architecture: lambda.Architecture.X86_64,
+        memorySize: 2048,
+        timeout: cdk.Duration.seconds(895),
+        ephemeralStorageSize: cdk.Size.gibibytes(10),
+        environment: { MAR_HANDLER_MODE: mode },
+        logGroup: new logs.LogGroup(this, `${id}Logs`, {
+          retention: logs.RetentionDays.TWO_WEEKS,
+        }),
+      });
+      (fn.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+        "Code.ImageUri",
+        repository.repositoryUriForDigest(props.imageDigests.trusted),
+      );
+      grantReadOnly(bucket, fn.role!, [
+        ...PREPARED_RUN_OBJECTS,
+        "runs/*/execution-input.json",
+        "runs/*/admission.json",
+        "deployments/*.json",
+      ]);
+      grantVerifiedWrites(bucket, fn.role!, [
+        ...PREPARED_RUN_OBJECTS,
+        "runs/*/preparation.json",
+      ]);
+      grantCreateOnly(bucket, fn.role!, "runs/*/preparation/timing/");
+      return fn;
+    };
+    const prepareLambda = prepareFunction("PrepareLambda", "prepare");
+    const fixturePrepareLambda = prepareFunction(
+      "FixturePrepareLambda",
+      "fixture-prepare",
+    );
+    githubKey.grantRead(prepareLambda);
+    prepareLambda.addEnvironment(
+      "MAR_GITHUB_PRIVATE_KEY_PARAMETER",
+      props.githubPrivateKeyParameterName,
+    );
+    prepareLambda.addEnvironment(
+      "MAR_GITHUB_APP_ID",
+      githubIdString(props.githubAppId),
+    );
+    prepareLambda.addEnvironment(
+      "MAR_GITHUB_INSTALLATION_ID",
+      githubIdString(props.githubInstallationId),
+    );
+
     const reviewMachine = stateMachine(this, "ReviewMachine", {
       admission,
       vpc,
       cluster,
       prepare: prepareTask,
+      prepareLambda,
       prepareSg,
       reviewTasks,
       modelSg,
@@ -847,6 +902,7 @@ export class ReviewerStack extends cdk.Stack {
       vpc,
       cluster,
       prepare: fixturePrepareTask,
+      prepareLambda: fixturePrepareLambda,
       prepareSg,
       reviewTasks: fixtureReviewTasks,
       modelSg,
@@ -882,6 +938,7 @@ export class ReviewerStack extends cdk.Stack {
             vpc,
             cluster,
             prepare: prepareTask,
+            prepareLambda,
             prepareSg,
             reviewTasks: fixtureReviewTasks,
             modelSg,
@@ -902,6 +959,28 @@ export class ReviewerStack extends cdk.Stack {
     const reportedMachines = canaryMachine
       ? [reviewMachine, canaryMachine]
       : [reviewMachine];
+    // A separate policy avoids a cycle: machine definitions invoke these
+    // functions, while these read-only grants reference the resulting machines.
+    new iam.Policy(this, "PreparationWorkflowStatus", {
+      roles: [prepareLambda.role!, fixturePrepareLambda.role!],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ["states:DescribeExecution"],
+          resources: [
+            reviewMachine,
+            fixtureMachine,
+            ...(canaryMachine ? [canaryMachine] : []),
+          ].map((machine) =>
+            this.formatArn({
+              service: "states",
+              resource: "execution",
+              resourceName: `${machine.stateMachineName}:*`,
+              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+            }),
+          ),
+        }),
+      ],
+    });
     // A task entering RUNNING refreshes the Check while its stage is active,
     // rather than leaving the last completion report visible until it ends.
     // Group is the owning execution ARN, set by ecsTask; standalone fixture
@@ -1536,19 +1615,24 @@ export class ReviewerStack extends cdk.Stack {
         ]),
       ),
       functions: Object.fromEntries(
-        Object.entries({ webhook, admission, reporting, reconciliation }).map(
-          ([name, fn]) => {
-            const resource = fn.node.defaultChild as lambda.CfnFunction;
-            return [
-              name,
-              {
-                memory_mib: resource.memorySize,
-                timeout_seconds: resource.timeout,
-                reserved_concurrency: resource.reservedConcurrentExecutions,
-              },
-            ];
-          },
-        ),
+        Object.entries({
+          webhook,
+          admission,
+          reporting,
+          reconciliation,
+          prepare: prepareLambda,
+          fixture_prepare: fixturePrepareLambda,
+        }).map(([name, fn]) => {
+          const resource = fn.node.defaultChild as lambda.CfnFunction;
+          return [
+            name,
+            {
+              memory_mib: resource.memorySize,
+              timeout_seconds: resource.timeout,
+              reserved_concurrency: resource.reservedConcurrentExecutions,
+            },
+          ];
+        }),
       ),
       workflow: WORKFLOW_RUNTIME,
     };
@@ -1988,6 +2072,7 @@ interface MachineOpts {
   vpc: ec2.Vpc;
   cluster: ecs.Cluster;
   prepare: StageTask;
+  prepareLambda: lambda.IFunction;
   prepareSg: ec2.ISecurityGroup;
   reviewTasks: Record<string, StageTask>;
   modelSg: ec2.ISecurityGroup;
@@ -2051,6 +2136,7 @@ function stateMachine(
     }),
   );
 
+  opts.prepareLambda.grantInvoke(role);
   const definition = reviewDefinition(scope, id, opts);
   if (opts.reporting) opts.reporting.grantInvoke(role);
   if (opts.joinReporting) opts.joinReporting.grantInvoke(role);
@@ -2071,16 +2157,47 @@ function reviewDefinition(
   id: string,
   opts: MachineOpts,
 ): sfn.IChainable {
-  const prepare = ecsTask(
+  const prepare = new sfn.CustomState(scope, `${id}Prepare`, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: {
+        FunctionName: opts.prepareLambda.functionArn,
+        Payload: {
+          request: prepareRequest(),
+          execution_arn: "{% $states.context.Execution.Id %}",
+          execution_deadline: executionDeadline(),
+          stage_started_at: lambdaStartedAt(`${id}Prepare`),
+          redrive_count:
+            "{% $exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0 %}",
+        },
+      },
+      TimeoutSeconds: preparationRemaining(id),
+      Retry: [LAMBDA_INVOCATION_RETRY],
+      Output: "{% $states.input %}",
+    },
+  });
+  (prepare as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
+    sfn.QueryLanguage.JSONATA;
+  const prepareEntry = captureLambdaStart(scope, `${id}Prepare`, prepare);
+  const fallback = ecsTask(
     scope,
-    `${id}Prepare`,
+    `${id}PrepareCapacityFallback`,
     opts.cluster,
     opts.vpc,
     opts.prepare,
     opts.prepareSg,
-    15 * 60,
+    900,
     prepareRequest(),
+    true,
+    true,
+    id,
   );
+  prepare.addCatch(fallback, {
+    errors: ["PrepareCapacity"],
+    outputs: "{% $states.input %}",
+  });
   const map = new sfn.Map(scope, `${id}Providers`, {
     maxConcurrency: WORKFLOW_RUNTIME.provider_concurrency,
     queryLanguage: sfn.QueryLanguage.JSONATA,
@@ -2187,7 +2304,9 @@ function reviewDefinition(
   );
   map.next(reconciliationGate);
   if (opts.fixture) {
-    return prepare.next(map);
+    prepare.next(map);
+    fallback.next(map);
+    return prepareEntry;
   }
   if (!opts.admission) throw new Error("Live reviews require admission Lambda");
   const admit = new sfn.CustomState(scope, `${id}Admission`, {
@@ -2214,7 +2333,7 @@ function reviewDefinition(
     sfn.Condition.jsonata(
       '{% $states.input.admission_result.decision = "accepted" %}',
     ),
-    prepare,
+    prepareEntry,
   );
   admissionDecision.when(
     sfn.Condition.jsonata(
@@ -2259,8 +2378,16 @@ function reviewDefinition(
     true,
   );
   prepare.addCatch(reportPreparationFailure, caughtStage("prepare"));
+  fallback.addCatch(reportPreparationFailure, caughtStage("prepare"));
   admit.addCatch(reportPreparationFailure, caughtStage("admission"));
-  prepare.next(reportThen(scope, `${id}ReportPrepared`, opts.reporting, map));
+  const reportPrepared = reportThen(
+    scope,
+    `${id}ReportPrepared`,
+    opts.reporting,
+    map,
+  );
+  prepare.next(reportPrepared);
+  fallback.next(reportPrepared);
   admit.next(admissionDecision);
   const mode = new sfn.Choice(scope, `${id}RecoveryMode`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
@@ -2881,6 +3008,13 @@ function reportThen(
   return captureLambdaStart(scope, id, report);
 }
 
+function preparationDeadline(id: string): string {
+  return `$min([$toMillis($${id}PrepareStartedAt) + 900000, $toMillis($states.context.Execution.StartTime) + 3600000])`;
+}
+function preparationRemaining(id: string): string {
+  return `{% $max([1, $floor((${preparationDeadline(id)} - $millis()) / 1000)]) %}`;
+}
+
 function ecsTask(
   scope: Construct,
   id: string,
@@ -2892,6 +3026,7 @@ function ecsTask(
   request: string = "{% $string($states.input) %}",
   retryTransient = true,
   reviewExecution = true,
+  preparationId?: string,
 ): sfn.CustomState {
   task.timeoutSeconds = timeoutSeconds;
   const state: Record<string, unknown> = {
@@ -2928,12 +3063,22 @@ function ecsTask(
                     },
                   ]
                 : []),
+              ...(preparationId
+                ? [
+                    {
+                      Name: "MAR_PREPARATION_DEADLINE",
+                      Value: `{% $fromMillis(${preparationDeadline(preparationId)} - 5000) %}`,
+                    },
+                  ]
+                : []),
             ],
           },
         ],
       },
     },
-    TimeoutSeconds: timeoutSeconds,
+    TimeoutSeconds: preparationId
+      ? preparationRemaining(preparationId)
+      : timeoutSeconds,
     Output: "{% $states.input %}",
   };
   // Pre-start ECS API/capacity transients only; executed task failures never replay.
