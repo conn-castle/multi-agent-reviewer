@@ -836,7 +836,7 @@ export class ReviewerStack extends cdk.Stack {
         memorySize: 2048,
         timeout: cdk.Duration.seconds(895),
         ephemeralStorageSize: cdk.Size.gibibytes(10),
-        environment: { MAR_PREPARE_MODE: mode },
+        environment: { MAR_HANDLER_MODE: mode },
         logGroup: new logs.LogGroup(this, `${id}Logs`, {
           retention: logs.RetentionDays.TWO_WEEKS,
         }),
@@ -2167,7 +2167,7 @@ function reviewDefinition(
         Payload: {
           request: prepareRequest(),
           execution_arn: "{% $states.context.Execution.Id %}",
-          execution_started_at: "{% $states.context.Execution.StartTime %}",
+          execution_deadline: executionDeadline(),
           stage_started_at: lambdaStartedAt(`${id}Prepare`),
           redrive_count:
             "{% $exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0 %}",

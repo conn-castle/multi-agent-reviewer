@@ -3140,12 +3140,14 @@ test("all hosted reviews share a one-hour ceiling and independent parallel stage
             variables,
           )) as any;
           expect(payload.stage_started_at).toBe(entered);
+          expect(payload.execution_deadline).toBe("2026-10-11T12:00:00.000Z");
+          expect(payload.execution_started_at).toBeUndefined();
           if (name.endsWith("Prepare")) {
-            expect(payload.execution_started_at).toBe(
-              "2026-10-11T11:00:00.000Z",
+            const decoded = reportContract(["trusted"], payload) as any;
+            expect(Date.parse(decoded.stage_started_at)).toBe(
+              Date.parse(entered),
             );
-          } else {
-            expect(payload.execution_deadline).toBe("2026-10-11T12:00:00.000Z");
+            expect({ ...decoded, stage_started_at: entered }).toEqual(payload);
           }
           expect(payload.retries_remaining).toBeUndefined();
         }
@@ -5410,11 +5412,14 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
             { input: malicious, context },
             variables,
           )) as any;
+          expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
+          expect(payload.execution_started_at).toBeUndefined();
           if (name.endsWith("Prepare")) {
-            expect(payload.execution_started_at).toBe(original);
             expect(payload.redrive_count).toBe(1);
-          } else {
-            expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
+            const decoded = reportContract(["trusted"], payload) as any;
+            expect(Date.parse(decoded.stage_started_at)).toBe(
+              Date.parse(redrive),
+            );
           }
           expect(payload.stage_started_at).toBe(redrive);
           // Standalone fixture preparation retains terminal application failure;
@@ -5584,8 +5589,8 @@ test("preparation Lambda and capacity fallback share original identity and budge
         },
       ),
     ).toBe(120);
-    expect(task.Arguments.Payload.execution_started_at).toBe(
-      "{% $states.context.Execution.StartTime %}",
+    expect(task.Arguments.Payload.execution_deadline).toBe(
+      "{% $fromMillis($toMillis($states.context.Execution.StartTime) + 3600000) %}",
     );
     expect(task.Arguments.Payload.stage_started_at).toBe(`{% $${variable} %}`);
   }
@@ -5605,6 +5610,9 @@ test("preparation Lambda reuses trusted digest with no VPC, database or provider
     expect(p.Timeout).toBe(895);
     expect(p.EphemeralStorage.Size).toBe(10240);
     expect(p.ImageConfig.EntryPoint).toEqual(["/opt/mar/trusted-stage"]);
+    expect(p.Environment.Variables.MAR_HANDLER_MODE).toBe(
+      id.startsWith("Fixture") ? "fixture-prepare" : "prepare",
+    );
     expect(JSON.stringify(p.Code.ImageUri)).toContain(
       releaseImages.imageDigests.trusted,
     );

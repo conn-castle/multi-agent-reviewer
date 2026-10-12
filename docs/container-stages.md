@@ -8,7 +8,7 @@ S3 objects; containers need no shared checkout or output volume.
 
 ## Runtime requirements
 
-Build `trusted` for preparation/publication and the corresponding provider
+Build `trusted` for preparation/finalization and the corresponding provider
 target for reviews; extraction and grouping use the `codex` target. All targets
 come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
 
@@ -31,7 +31,7 @@ Before launching a native child, the parent restores `/tmp` to sticky mode
 
 Review-pipeline containers need AWS S3 access and a region. Authentication uses
 SSM/EFS, not S3. Hosted identity comes from task roles; local parent credentials
-may use environment variables, never literal command arguments. Only prepare/finalize
+may use environment variables, never literal command arguments. Direct prepare/finalize
 receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
 `MAR_GITHUB_APP_PRIVATE_KEY`. Finalize receives `MAR_DATABASE_URL` or the
 injected Aurora secret `MAR_DATABASE_SECRET`. When `MAR_DATABASE_SECRET` is
@@ -201,3 +201,9 @@ checks again before immutable writes. On cancellation it joins the Git command
 groups and its status poller before returning. AWS execution status is eventually
 consistent; installer ECS inventory checks do not prove immediate Lambda
 quiescence. Local/container preparation keeps its existing entrypoint and paths.
+
+Preparation's Lambda invocation carries `execution_deadline` derived from the
+original Execution.StartTime plus one hour and uses the shared `ExecutionContext`
+validation. The legacy `execution_started_at` field is rejected. Captured stage
+and physical runtime reserves retain their actual deadline causes; a dependency
+failure remains primary if diagnostic cleanup later crosses the hour cutoff.

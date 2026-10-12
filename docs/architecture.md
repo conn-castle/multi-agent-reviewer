@@ -232,7 +232,7 @@ user's UID. Both use closed credential environments, private homes, and
 independent inputs. Native reviewers do not inherit GitHub, database, or
 AWS credential environment variables, sibling sessions, or metered API keys.
 Normalizers receive source/findings and do not receive the repository checkout.
-Hosted prepare/finalize mint scoped GitHub installation tokens in trusted code;
+Hosted preparation and the trusted ECS finalizer mint scoped GitHub installation tokens in trusted code;
 local preparation/publication use trusted host GitHub authentication.
 
 Hosted task IAM roles are reusable and authorize matching artifact prefixes
@@ -255,7 +255,7 @@ fail-closed credential check. Scanning is not a general secret-discovery guarant
 The deployment uses one-shot Fargate, scale-to-zero Lambda, Standard Step
 Functions, and one Aurora Serverless v2 writer. There is no ECS service, NAT
 gateway, or load balancer. Tasks use outbound network access; only the trusted
-finalizer has database ingress. Aurora can pause after inactivity; storage,
+finalizer ECS tasks have database ingress. Aurora can pause after inactivity; storage,
 backups, EFS, S3, and ECR remain billable.
 
 `mar` embeds account-independent templates and digest-pinned images. The assets

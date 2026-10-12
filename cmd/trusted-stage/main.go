@@ -20,68 +20,51 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
 
-type preparationInput struct {
-	Request            string    `json:"request"`
-	Execution          string    `json:"execution_arn"`
-	ExecutionStartedAt time.Time `json:"execution_started_at"`
-	StageStartedAt     time.Time `json:"stage_started_at"`
-	RedriveCount       int32     `json:"redrive_count"`
-}
-
 func main() {
+	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
-		panic("preparation AWS configuration unavailable")
+		panic("trusted stage AWS configuration unavailable")
+	}
+	if cfg.Region == "" {
+		panic("AWS Region is not configured")
 	}
 	store, _, err := artifacts.LoadDefault(context.Background())
 	if err != nil {
 		panic("preparation artifact configuration unavailable")
 	}
-	parameters := ssm.NewFromConfig(cfg)
 	workflows := sfn.NewFromConfig(cfg, func(o *sfn.Options) {
 		o.Retryer = retry.NewStandard(func(r *retry.StandardOptions) { r.MaxAttempts = 3; r.MaxBackoff = time.Second })
 	})
-	lambda.Start(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
-		check := func(ctx context.Context) error {
-			bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			out, err := workflows.DescribeExecution(bounded, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(input.Execution), IncludedData: st.IncludedDataMetadataOnly})
-			if err != nil {
-				return artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", input.Execution, err)
-			}
-			if out == nil || aws.ToString(out.ExecutionArn) != input.Execution || out.Status != st.ExecutionStatusRunning || aws.ToInt32(out.RedriveCount) != input.RedriveCount {
-				return errors.New("preparation workflow is no longer running in this generation")
-			}
-			return nil
-		}
-		return handlePreparation(ctx, input, os.Getenv("MAR_PREPARE_MODE"), "/tmp", store, check, func(root string) cloudstage.Host {
-			return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(token string) prepare.Runner { return scopedRunner(token, root, githubcli.Run) }, Mint: func(ctx context.Context, owner, repo string, _ bool) (string, error) {
-				parameter := os.Getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")
-				out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(parameter), WithDecryption: aws.Bool(true)})
-				if err != nil {
-					return "", artifacts.ServiceFailure(ctx, "SSM", "GetParameter", parameter, err)
-				}
-				if out == nil || out.Parameter == nil || aws.ToString(out.Parameter.Value) == "" {
-					return "", errors.New("preparation GitHub key unavailable")
-				}
-				app, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_APP_ID"), 10, 64)
-				installation, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
-				return (githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: app, InstallationID: installation}}).Mint(ctx, repo, aws.ToString(out.Parameter.Value))
-			}}
+	parameters := ssm.NewFromConfig(cfg)
+	mode := os.Getenv("MAR_HANDLER_MODE")
+	if mode == "prepare" || mode == "fixture-prepare" {
+		lambda.Start(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
+			check := trustedworkflow.Checker{API: workflows, Identity: input.Identity()}.Check
+			return handlePreparation(ctx, input, mode, "/tmp", store, check, func(root string) cloudstage.Host {
+				return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(token string) prepare.Runner { return scopedRunner(token, root, githubcli.Run) }, Mint: func(ctx context.Context, owner, repo string, _ bool) (string, error) {
+					return mintGitHubToken(ctx, parameters, owner, repo)
+				}}
+			})
 		})
-	})
+		return
+	}
+	panic("invalid preparation handler mode")
 }
+
+type preparationInput = trustedworkflow.StageInput
 
 // Lambda serializes invocations in one environment. The poller is joined and
 // Git command groups are terminated before the handler returns to that runtime.
@@ -100,76 +83,34 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	if mode != "prepare" && mode != "fixture-prepare" {
 		return failed(errors.New("invalid preparation mode"))
 	}
-	if input.Execution == "" || input.ExecutionStartedAt.IsZero() || input.StageStartedAt.IsZero() || input.RedriveCount < 0 || check == nil {
+	if input.Execution == "" || input.ExecutionDeadline == "" || input.StageStartedAt.IsZero() || input.RedriveCount < 0 || check == nil {
 		return failed(errors.New("original preparation identity or budget missing"))
 	}
-	now := time.Now()
-	if input.ExecutionStartedAt.After(now.Add(cloudstage.ExecutionClockSkewAllowance)) || input.StageStartedAt.After(now.Add(cloudstage.ExecutionClockSkewAllowance)) {
-		return failed(failure.New("original preparation start timestamp exceeds the five-second clock skew allowance; verify the execution/stage timestamps and clock synchronization"))
-	}
-	hour := input.ExecutionStartedAt.Add(time.Hour)
-	// An expired original hour takes priority even if an old stage ended earlier.
-	if !now.Before(hour) {
-		return out, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
-	}
 	runtime, ok := ctx.Deadline()
+	ctx, cancelExecution, err := originalContext(ctx, input)
+	defer cancelExecution()
+	if err != nil {
+		return failed(err)
+	}
 	if !ok {
 		return failed(errors.New("preparation runtime deadline missing"))
 	}
-	localHour := now.Add(time.Hour)
-	ctx, cancelLocal := context.WithDeadlineCause(ctx, localHour, cloudstage.ErrLocalExecutionCeiling)
-	defer cancelLocal()
-	ctx, cancelExecution := cloudstage.WithExecutionDeadline(ctx, hour)
-	defer cancelExecution()
-	// Keep canonical original-hour identity, including an earlier parent cap.
-	hour, _ = cloudstage.ExecutionBound(ctx)
-	deadline := input.StageStartedAt.Add(900 * time.Second)
-	if localStage := now.Add(900 * time.Second); localStage.Before(deadline) {
-		deadline = localStage
-	}
-	deadlineCause := context.DeadlineExceeded
-	if localHour.Before(deadline) {
-		deadline = localHour
-		deadlineCause = cloudstage.ErrLocalExecutionCeiling
-	}
-	if !hour.After(deadline) {
-		deadline = hour
-		deadlineCause = cloudstage.ErrExecutionDeadline
-	}
-	if runtime.Before(deadline) {
-		deadline = runtime
-		deadlineCause = context.DeadlineExceeded
-	}
-	// Retain the existing exit reserve, with the actual timer's cause. Nested
-	// service deadlines and poller cancellation cannot impersonate that timer.
-	ctx, cancel := context.WithDeadlineCause(ctx, deadline.Add(-5*time.Second), deadlineCause)
+	deadline, cause := stageDeadline(ctx, runtime, input.StageStartedAt, 900*time.Second, 5*time.Second)
+	ctx, cancel := context.WithDeadlineCause(ctx, deadline, cause)
 	defer cancel()
 	if ctx.Err() != nil {
 		return failed(context.Cause(ctx))
 	}
-	ctx, stop := context.WithCancelCause(ctx)
-	if err := preparationCheckError(ctx, check(ctx)); err != nil {
-		stop(err)
+	preparationCheck := check
+	guard, err := trustedworkflow.Start(ctx, func(checkCtx context.Context) error {
+		return trustedCheckError(checkCtx, preparationCheck(checkCtx))
+	}, trustedworkflow.PollInterval)
+	if err != nil {
 		return failed(err)
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		timer := time.NewTicker(time.Second)
-		defer timer.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-				if err := preparationCheckError(ctx, check(ctx)); err != nil {
-					stop(err)
-					return
-				}
-			}
-		}
-	}()
-	defer func() { stop(context.Canceled); <-done }()
+	defer guard.Stop()
+	ctx = guard.Context
+	check = guard.Check
 	request, decodeErr := cloudstage.DecodePrepare([]byte(input.Request))
 	if decodeErr != nil {
 		return failed(decodeErr)
@@ -181,7 +122,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(err)
 	}
 	if replayed {
-		if err := preparationCheckError(ctx, check(ctx)); err != nil {
+		if err := trustedCheckError(ctx, check(ctx)); err != nil {
 			return failed(err)
 		}
 		return cloudstage.Outcome{Status: cloudstage.StatusRecorded, Classification: "success"}, nil
@@ -222,7 +163,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		out, err = cloudstage.FixturePrepare(ctx, []byte(input.Request), host)
 	}
 	if err == nil {
-		err = preparationCheckError(ctx, check(ctx))
+		err = trustedCheckError(ctx, check(ctx))
 	}
 	if err != nil {
 		return failed(err)
@@ -262,23 +203,6 @@ func (s checkedStore) ExactObjectExists(ctx context.Context, bucket, key string)
 	return present, nil
 }
 
-func scopedRunner(token, root string, run githubcli.Runner) githubcli.Runner {
-	return func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
-		var env []string
-		for _, pair := range opts.Env {
-			key, _, _ := strings.Cut(pair, "=")
-			switch key {
-			case "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TMPDIR":
-				continue
-			}
-			env = append(env, pair)
-		}
-		opts.ManageProcessGroup = true
-		opts.Env = append(env, "GH_TOKEN="+token, "HOME="+root, "GH_CONFIG_DIR="+root+"/gh", "XDG_CONFIG_HOME="+root+"/xdg", "XDG_STATE_HOME="+root+"/state", "TMPDIR="+root)
-		return run(ctx, name, args, opts)
-	}
-}
-
 func cleanWorkspaces(root string) error {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -304,10 +228,25 @@ func cleanWorkspaces(root string) error {
 	return nil
 }
 
+func mintGitHubToken(ctx context.Context, parameters *ssm.Client, owner, repo string) (string, error) {
+	parameter := os.Getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")
+	out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(parameter), WithDecryption: aws.Bool(true)})
+	if err != nil {
+		return "", artifacts.ServiceFailure(ctx, "SSM", "GetParameter", parameter, err)
+	}
+	if out == nil || out.Parameter == nil || aws.ToString(out.Parameter.Value) == "" {
+		return "", failure.New("GitHub key unavailable")
+	}
+	app, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_APP_ID"), 10, 64)
+	installation, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
+	client := githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: app, InstallationID: installation}}
+	return client.Mint(ctx, repo, aws.ToString(out.Parameter.Value))
+}
+
 // Plain context signals from the supplied check belong to this operation's
 // context. Wrapped dependency timeouts need their own recorded cause; a later
 // cleanup deadline must not give them the original-hour label.
-func preparationCheckError(ctx context.Context, err error) error {
+func trustedCheckError(ctx context.Context, err error) error {
 	if err != nil && ctx.Err() != nil && err == ctx.Err() {
 		return errors.Join(err, context.Cause(ctx))
 	}
