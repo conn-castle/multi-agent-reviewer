@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
@@ -92,7 +93,8 @@ func TestFixtureInitializationCapacityRequiresLiveAuthoritativeAbsence(t *testin
 				store.probeErr = errors.New("artifact probe failed")
 			}
 			if kind == "unprobed" {
-				host.Store = memory
+				// PR4 adds probing to memStore; keep this case without that capability.
+				host.Store = struct{ artifacts.Store }{memory}
 			}
 			if kind == "stderr" {
 				bin := t.TempDir()

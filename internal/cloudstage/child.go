@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	NativeUID = 65532
+	NativeUID = reviewer.NativeUID
 	NativeGID = 65532
 
 	WorkRoot    = "/work"

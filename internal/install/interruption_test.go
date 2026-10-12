@@ -388,6 +388,9 @@ func TestReleaseReconcilesExpiredStoppedTaskBeforeExecute(t *testing.T) {
 			if f.executions != 1 || slices.Contains(f.events, "stop task "+id) || !strings.Contains(out.String(), "waiting for reconciliation, no update executed") {
 				t.Fatalf("stale history was not safely reconciled: events=%v output=%s", f.events, &out)
 			}
+			if !strings.Contains(out.String(), "Quiet ECS sweeps do not prove Lambda inactivity") || !strings.Contains(out.String(), "retract an issued GitHub POST") {
+				t.Fatal("release interruption overclaimed Lambda termination")
+			}
 			if recovery != "description returns" && (f.taskScans < 10 || !strings.Contains(out.String(), "disappeared from both desired-status listings")) {
 				t.Fatalf("update skipped disappearance or two quiet sweeps: scans=%d output=%s", f.taskScans, &out)
 			}

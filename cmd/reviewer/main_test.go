@@ -846,7 +846,7 @@ func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 	for _, stage := range []string{"prepare", "review", "extract", "normalize", "finalize", "fixture-prepare"} {
 		cmd := exec.Command(bin, "cloud-stage", stage)
 		// Even a fresh/extended caller field cannot replace the host-only bound.
-		cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`, "MAR_EXECUTION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "AWS_EC2_METADATA_DISABLED=true")
+		cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`, "MAR_EXECUTION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_TOKEN=PRIVATE_SYNTHETIC_TOKEN", "MAR_ECS_COMPLETION_BROKER=broker", "AWS_EC2_METADATA_DISABLED=true")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		if err := cmd.Run(); err == nil {

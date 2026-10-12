@@ -175,7 +175,7 @@ func TestRequestFromExactKeysRequiresCommittedNormalizationWhenAProviderSucceede
 	}
 	put(store, "runs/"+runID+"/run-manifest.json", runBody)
 	put(store, "runs/"+runID+"/providers/codex/review/"+attempt+"/manifest.json", providerRaw)
-	_, err = RequestFromExactKeys(context.Background(), store, FinalizeRequest{
+	_, err = RequestFromExactKeys(context.Background(), struct{ artifacts.Store }{store}, FinalizeRequest{
 		RunID:                  runID,
 		Bucket:                 "mar-dev-bucket",
 		NormalizationAttemptID: "aggregatenorm000",
@@ -909,4 +909,11 @@ func TestFinalizeRecordsPublishedFixtureReview(t *testing.T) {
 	if err != nil || stored == nil || stored.ReviewID != fixtureReviewID(runID) {
 		t.Fatalf("history does not name the publication: %+v err=%v", stored, err)
 	}
+}
+
+func (m *memStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.objects[key]
+	return ok, nil
 }

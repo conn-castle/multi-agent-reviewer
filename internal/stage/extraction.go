@@ -412,9 +412,9 @@ func RecordExtractionLaunchFailure(ctx context.Context, store artifacts.Store, n
 	evidence := manifests.ExtractionLaunchEvidence{
 		SchemaVersion: manifests.ExtractionLaunchEvidenceSchema, RecordedAt: recorded.UTC().Format(time.RFC3339Nano),
 		RunID: id.RunID, ReviewerID: id.ReviewerID, Provider: id.Provider, ProviderAttemptID: id.ProviderAttemptID, NormalizationAttemptID: id.NormalizationAttemptID,
-		ExecutionARN: f.ExecutionARN, TaskARN: f.TaskARN, Error: f.Error, Cause: f.Cause,
+		ExecutionARN: f.ExecutionARN, TaskARN: f.TaskARN, Error: f.Error, Cause: artifacts.ScreenTaskCause(f.Cause),
 	}
-	if !manifests.SafeLaunchCause(f.Cause) {
+	if !manifests.SafeLaunchCause(evidence.Cause) || (evidence.Cause == "" && f.Cause != "") {
 		evidence.Cause, evidence.CauseWithheld = "", true
 	}
 	if err := manifests.ValidateExtractionLaunchEvidence(evidence); err != nil {
@@ -512,6 +512,16 @@ func (e *ExtractionLoadError) Unwrap() error { return e.Err }
 // frozen model selection, every referenced object's size and SHA-256, and the
 // extraction document against the immutable source. It trusts no earlier flag.
 func LoadExtraction(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, normalizationAttemptID string) (LoadedExtraction, error) {
+	return loadExtraction(ctx, store, bucket, run, provider, normalizationAttemptID, false)
+}
+
+// LoadExtractionCompletion verifies a committed root-authored failure as well
+// as success. Grouping and recovery retain LoadExtraction's success requirement.
+func LoadExtractionCompletion(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, normalizationAttemptID string) (LoadedExtraction, error) {
+	return loadExtraction(ctx, store, bucket, run, provider, normalizationAttemptID, true)
+}
+
+func loadExtraction(ctx context.Context, store artifacts.Store, bucket string, run LoadedRun, provider LoadedProviderAttempt, normalizationAttemptID string, completion bool) (LoadedExtraction, error) {
 	id := ExtractionIdentity{RunID: run.Manifest.RunID, ReviewerID: provider.Manifest.ReviewerID, Provider: provider.Provider, ProviderAttemptID: provider.AttemptID, NormalizationAttemptID: normalizationAttemptID}
 	invalid := func(err error) (LoadedExtraction, error) {
 		return LoadedExtraction{}, &ExtractionLoadError{ReviewerKey: id.ReviewerKey(), Reason: ExtractionInvalid, Classification: ClassificationArtifactTransfer, Err: err}
@@ -585,6 +595,9 @@ func LoadExtraction(ctx context.Context, store artifacts.Store, bucket string, r
 		}
 	}
 	if m.Outcome != "success" {
+		if completion && m.RecordedBy != "orchestration" {
+			return LoadedExtraction{Identity: id, Manifest: m, ManifestPath: path, ManifestSize: size, ManifestSHA256: sum}, nil
+		}
 		return LoadedExtraction{}, &ExtractionLoadError{ReviewerKey: id.ReviewerKey(), Reason: ExtractionNotOK, Classification: reviewer.Classification(m.Classification), Err: fmt.Errorf("extraction failed: %s", m.Classification)}
 	}
 	doc, err := getVerifiedRunBytes(ctx, store, bucket, id.RunID, LinkedObject{Path: id.path(m.ExtractionOutput.Path), SizeBytes: m.ExtractionOutput.SizeBytes, SHA256: m.ExtractionOutput.SHA256}, normalize.ModelInputLimitBytes)

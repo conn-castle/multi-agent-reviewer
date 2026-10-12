@@ -505,7 +505,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(9);
+  expect(functions).toHaveLength(11);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -667,7 +667,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 9);
+  template.resourceCountIs("AWS::Lambda::Function", 11);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -1137,6 +1137,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   expect(reportingReads).toEqual(
     [
       "deployments/*.json",
+      "ecs-stopped/*.json",
       "runs/*/execution-input.json",
       "runs/*/recovery/*/execution-input.json",
       "runs/*/checkout.tar.gz",
@@ -2964,7 +2965,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   // no checkout, diff, execution input, or other stage outputs.
   for (const prefix of ["ExtractTask", "FixtureExtractTask"]) {
     expect(access(prefix)).toEqual({
-      reads: [...native, "runs/*/run-manifest.json"].sort(),
+      reads: [...native, ...extraction, "runs/*/run-manifest.json"].sort(),
       writes: ["runs/*/extraction/*"],
     });
   }
@@ -2978,6 +2979,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
       ...native,
       ...extraction,
       "runs/*/run-manifest.json",
+      "runs/*/normalization/*/*",
     ].sort(),
     writes: ["runs/*/normalization/*"],
   });
@@ -2988,6 +2990,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
       ...native,
       ...extraction,
       "runs/*/run-manifest.json",
+      "runs/*/normalization/*/*",
     ].sort(),
     writes: ["runs/*/normalization/*"],
   });
@@ -3607,6 +3610,16 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     "runs/*/providers/*/review/*/native-output",
     "runs/*/providers/*/review/*/evidence/launch/*.json",
   ];
+  const extractionOwn = [
+    "manifest.json",
+    "instruction",
+    "extraction-output",
+    "call-log",
+    "launch-evidence",
+    "evidence/*/index.json",
+  ]
+    .map((name) => `runs/*/extraction/*/*/${name}`)
+    .sort();
   const extractionProbes = [...native].sort();
   const groupingProbes = [
     "runs/*/diff.patch",
@@ -3629,7 +3642,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   // The exact-key listing each stage's code probes to prove an object absent
   // instead of reading a 403: Prepare's verified-write recovery and the
   // loaders' absence checks. Inputs read only by digest get no listing.
-  // Review tasks never list the bucket.
+  // Completion reloads each task's own result through exact-key probes.
   const listings: Array<[RegExp, string[][]]> = [
     [
       /^PrepareTask/,
@@ -3652,9 +3665,25 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         ],
       ],
     ],
-    [/^(Fixture)?ExtractTask/, [extractionProbes]],
-    [/^(Fixture)?NormalizeTask/, [groupingProbes]],
     [/^(Fixture)?FinalizeTask/, [finalizeProbes]],
+    [/^(Fixture)?ExtractTask/, [extractionProbes, extractionOwn]],
+    [
+      /^(Fixture)?NormalizeTask/,
+      [groupingProbes, ["runs/*/normalization/*/manifest.json"]],
+    ],
+    [/^FixtureReviewTask/, [[...native].sort()]],
+    ...["codex", "claude", "antigravity", "grok", "muse"].map(
+      (provider): [RegExp, string[][]] => [
+        new RegExp(
+          `^${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`,
+        ),
+        [
+          native
+            .map((p) => p.replace("providers/*/", `providers/${provider}/`))
+            .sort(),
+        ],
+      ],
+    ),
   ];
   for (const [id, resource] of Object.entries(tasks)) {
     const container = (
@@ -3749,7 +3778,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         expect(reads).toContain("checkout.tar.gz");
         expect(reads).not.toContain("diff.patch");
         expect(reads).not.toContain("context/");
-        expect(reads).not.toContain("providers/");
+        expect(reads).toContain("providers/");
         expect(reads).not.toContain("normalization/");
       }
     }
@@ -3768,7 +3797,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       expect(reads).toContain("checkout.tar.gz");
       expect(reads).not.toContain("diff.patch");
       expect(reads).not.toContain("context/");
-      expect(reads).not.toContain("providers/");
+      expect(reads).toContain("providers/");
       expect(secretNames).toEqual([]);
     }
     if (id.startsWith("FixtureNormalizeTask")) {
@@ -3823,6 +3852,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     "extraction_evidence_index",
   ];
   const prepared = ["checkout", "diff", "run_manifest"];
+  const normalization = ["normalization_manifest", "normalization_warnings"];
   // reads: every key the role's code reads. probes: every key it lists by
   // exact prefix (artifacts.ExactObjectExists, ProbeExists, Absent, and
   // PutVerified recovery). Inputs read only by digest are never probed.
@@ -3861,8 +3891,14 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       reads: [...prepared, "stored_input"],
       probes: prepared,
     },
-    ExtractTask: { reads: ["run_manifest", ...native], probes: native },
-    FixtureExtractTask: { reads: ["run_manifest", ...native], probes: native },
+    ExtractTask: {
+      reads: ["run_manifest", ...native, ...extraction],
+      probes: [...native, ...extraction],
+    },
+    FixtureExtractTask: {
+      reads: ["run_manifest", ...native, ...extraction],
+      probes: [...native, ...extraction],
+    },
     NormalizeTask: {
       reads: [
         "recovery_input",
@@ -3873,11 +3909,11 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         ...native,
         ...extraction,
       ],
-      probes: ["diff", ...native, ...extraction],
+      probes: ["diff", ...native, ...extraction, "normalization_manifest"],
     },
     FixtureNormalizeTask: {
       reads: ["run_manifest", "stored_input", "diff", ...native, ...extraction],
-      probes: ["diff", ...native, ...extraction],
+      probes: ["diff", ...native, ...extraction, "normalization_manifest"],
     },
     FinalizeTask: {
       reads: [
@@ -3900,6 +3936,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     },
     ReviewStatus: {
       reads: [
+        "stopped_evidence",
         "deployment",
         "stored_input",
         "recovery_input",
@@ -3914,6 +3951,7 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "normalization_warnings",
       ],
       probes: [
+        "stopped_evidence",
         "head",
         "preparation",
         "run_manifest",
@@ -3940,6 +3978,32 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       probes: ["stored_input"],
     },
   };
+  roles.ECSCompletion = {
+    reads: [
+      "run_manifest",
+      "stored_input",
+      "recovery_input",
+      "deployment",
+      "diff",
+      ...native,
+      ...extraction,
+      ...normalization,
+    ],
+    probes: [...native, ...extraction, "normalization_manifest"],
+  };
+  roles.ECSStoppedEvidence = {
+    reads: ["stopped_evidence"],
+    probes: ["stopped_evidence"],
+  };
+  roles.FixtureReviewTask = {
+    reads: ["run_manifest", "checkout", ...native],
+    probes: native,
+  };
+  for (const provider of ["codex", "claude", "antigravity", "grok", "muse"])
+    roles[`${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`] = {
+      reads: ["run_manifest", "checkout"],
+      probes: [],
+    };
   const roleIds: Record<string, string> = {};
   for (const [id, task] of Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
@@ -3950,6 +4014,20 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
   ))
     roleIds[id.replace(/[0-9A-F]{8}$/, "")] =
       fn.Properties.Role["Fn::GetAtt"][0];
+  for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
+    const own = native.map((key) => {
+      const name = `${provider}_${key}`;
+      keys[name] = keys[key].replace(
+        "providers/codex/",
+        `providers/${provider}/`,
+      );
+      return name;
+    });
+    const role =
+      roles[`${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`];
+    role.reads.push(...own);
+    role.probes.push(...own);
+  }
   for (const [name, want] of Object.entries(roles)) {
     for (const key of [...want.reads, ...want.probes])
       expect({ name, key, known: key in keys }).toEqual({
@@ -4126,10 +4204,11 @@ test("log groups keep their documented retention", () => {
     [/^(Fixture)?PrepareLambda/, 14, "Retain"],
     [/^LaunchReconciliation/, 14, "Retain"],
     [/^AuthTiming/, 14, "Retain"],
+    [/^ECSCompletion|^ECSStoppedEvidence/, 14, "Retain"],
     [/Task/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 10);
+  expect(groups).toHaveLength(tasks.length + 12);
   for (const [id, resource] of groups) {
     const rule = retention.find(([pattern]) => pattern.test(id));
     expect({
@@ -4417,7 +4496,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     }
   }
   const tasks = template.findResources("AWS::ECS::TaskDefinition");
-  for (const prefix of ["PrepareTask", "NormalizeTask", "FinalizeTask"]) {
+  for (const prefix of ["PrepareTask", "NormalizeTask"]) {
     const [, task] = Object.entries(tasks).find(([id]) =>
       id.startsWith(prefix),
     )!;
@@ -4661,7 +4740,6 @@ test("credential-free fixture machine uses only fixture stage tasks", () => {
     "FixtureReviewTask",
     "FixtureExtractTask",
     "FixtureNormalizeTask",
-    "FixtureFinalizeTask",
   ]) {
     expect(definition).toContain(taskId(prefix));
   }
@@ -4673,7 +4751,6 @@ test("credential-free fixture machine uses only fixture stage tasks", () => {
     "GrokReviewTask",
     "ExtractTask",
     "NormalizeTask",
-    "FinalizeTask",
   ]) {
     expect(definition).not.toContain(taskId(prefix));
   }
@@ -5193,6 +5270,8 @@ test("resume canary is operator-only, credential-free and reports like the live 
   }
   expect(taskDefinitions.some((t) => t.startsWith("PrepareTask"))).toBe(true);
   expect(taskDefinitions.some((t) => t.startsWith("FinalizeTask"))).toBe(true);
+  expect(definition).toContain("FinalizeTask");
+  expect(definition).not.toContain("FixtureFinalizeTask");
   const startGrants = (role: string) =>
     Object.values(resources)
       .filter(
@@ -5355,7 +5434,7 @@ test("resume canary injects its usage limit into the original attempt only", asy
     );
     const value =
       finalize.Arguments.Overrides.ContainerOverrides[0].Environment.find(
-        (v: any) => v.Name === "MAR_CLOUD_REQUEST",
+        (e: any) => e.Name === "MAR_CLOUD_REQUEST",
       ).Value;
     return JSON.parse(
       (await evaluateField(value, { input: original })) as string,
@@ -5412,14 +5491,12 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
             { input: malicious, context },
             variables,
           )) as any;
-          expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
-          expect(payload.execution_started_at).toBeUndefined();
           if (name.endsWith("Prepare")) {
+            expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
+            expect(payload.execution_started_at).toBeUndefined();
             expect(payload.redrive_count).toBe(1);
-            const decoded = reportContract(["trusted"], payload) as any;
-            expect(Date.parse(decoded.stage_started_at)).toBe(
-              Date.parse(redrive),
-            );
+          } else {
+            expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
           }
           expect(payload.stage_started_at).toBe(redrive);
           // Standalone fixture preparation retains terminal application failure;
@@ -5610,9 +5687,6 @@ test("preparation Lambda reuses trusted digest with no VPC, database or provider
     expect(p.Timeout).toBe(895);
     expect(p.EphemeralStorage.Size).toBe(10240);
     expect(p.ImageConfig.EntryPoint).toEqual(["/opt/mar/trusted-stage"]);
-    expect(p.Environment.Variables.MAR_HANDLER_MODE).toBe(
-      id.startsWith("Fixture") ? "fixture-prepare" : "prepare",
-    );
     expect(JSON.stringify(p.Code.ImageUri)).toContain(
       releaseImages.imageDigests.trusted,
     );
@@ -5637,5 +5711,281 @@ test("preparation Lambda reuses trusted digest with no VPC, database or provider
       expect(
         p.Environment.Variables.MAR_GITHUB_PRIVATE_KEY_PARAMETER,
       ).toBeDefined();
+  }
+});
+
+test("finalization retains the trusted ECS sync path and IPv4 network", () => {
+  const template = synth();
+  template.resourceCountIs("AWS::EC2::NatGateway", 0);
+  template.resourceCountIs("AWS::EC2::EgressOnlyInternetGateway", 0);
+  template.resourceCountIs("AWS::EC2::VPCCidrBlock", 0);
+  const functions = template.findResources("AWS::Lambda::Function");
+  expect(
+    Object.keys(functions).some((id) => /Finalize|Publisher/.test(id)),
+  ).toBe(false);
+  for (const [name, machine] of Object.entries(boundMachines(template))) {
+    const finalize = Object.values(machine.States as Record<string, any>).find(
+      (s) =>
+        s.Resource === "arn:aws:states:::ecs:runTask.sync" &&
+        JSON.stringify(s.Arguments).includes("FinalizeTask"),
+    )!;
+    expect(finalize).toBeDefined();
+    expect(finalize.TimeoutSeconds).toBe(300);
+    expect(finalize.Arguments.TaskDefinition).toContain(
+      name === "fixture" ? "FixtureFinalizeTask" : "FinalizeTask",
+    );
+    expect(
+      finalize.Arguments.NetworkConfiguration.AwsvpcConfiguration
+        .AssignPublicIp,
+    ).toBe("ENABLED");
+    expect(
+      JSON.stringify(
+        finalize.Arguments.NetworkConfiguration.AwsvpcConfiguration.Subnets,
+      ),
+    ).toContain("Public");
+    const env = finalize.Arguments.Overrides.ContainerOverrides[0].Environment;
+    expect(env.some((e: any) => e.Name.startsWith("MAR_ECS_COMPLETION_"))).toBe(
+      false,
+    );
+    expect(
+      env.find((e: any) => e.Name === "MAR_EXECUTION_DEADLINE").Value,
+    ).toBe(
+      "{% $fromMillis($toMillis($states.context.Execution.StartTime) + 3600000) %}",
+    );
+  }
+});
+
+test("native normal fixture and canary stages retain sync with root-only completion identity", () => {
+  const template = synthCanary();
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
+  const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
+  const broker = Object.entries(
+    template.findResources("AWS::Lambda::Function"),
+  ).find(([id]) => id.startsWith("ECSCompletion"))!;
+  expect(broker[1].Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
+    "ecs-completion",
+  );
+  const pins = JSON.parse(
+    binding(
+      broker[1].Properties.Environment.Variables.MAR_COMPLETION_DEFINITIONS,
+    ),
+  );
+  expect(Object.keys(pins)).toHaveLength(10);
+  let callbacks = 0;
+  for (const [machineID, machine] of Object.entries(machines)) {
+    if (!/^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)/.test(machineID))
+      continue;
+    const graph = JSON.parse(binding(machine.Properties.DefinitionString));
+    walkStates(graph, (_name, state) => {
+      if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
+      const args = state.Arguments as any;
+      const taskID = Object.keys(taskDefinitions).find((id) =>
+        args.TaskDefinition.includes(id),
+      )!;
+      expect(taskID).toBeTruthy();
+      const task = taskDefinitions[taskID].Properties;
+      const host = task.ContainerDefinitions.find(
+        (c: any) => c.Name === "host",
+      );
+      const env = args.Overrides.ContainerOverrides[0].Environment;
+      const native =
+        ["review", "extract", "normalize"].includes(host.Command[1]) &&
+        !taskID.startsWith("FixtureLaunchFailedTask");
+      expect(env.some((e: any) => e.Name === "MAR_ECS_COMPLETION_TOKEN")).toBe(
+        native,
+      );
+      if (!native) return;
+      callbacks++;
+      expect(args.Group).toBe("{% $states.context.Execution.Id %}");
+      expect(state.Catch).toBeDefined();
+      expect(
+        env.find((e: any) => e.Name === "MAR_ECS_COMPLETION_TOKEN").Value,
+      ).toBe("{% $states.context.Task.Token %}");
+      expect(
+        env.find((e: any) => e.Name === "MAR_ECS_COMPLETION_BROKER").Value,
+      ).toContain(broker[0]);
+      expect(
+        env.find((e: any) => e.Name === "MAR_ECS_COMPLETION_DEADLINE").Value,
+      ).toContain("Execution.StartTime");
+      expect(pins[args.TaskDefinition].stage).toBe(host.Command[1]);
+      expect(pins[args.TaskDefinition].image).toBe(binding(host.Image));
+      expect(host.Environment ?? []).not.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ Name: "MAR_ECS_COMPLETION_TOKEN" }),
+        ]),
+      );
+      expect(state.Output).toBe("{% $states.input %}");
+    });
+  }
+  expect(callbacks).toBeGreaterThan(20);
+});
+
+test("completion namespaces match CloudFormation unnamed state machines across all consumers", () => {
+  for (const [template, count] of [
+    [synth(), 2],
+    [synthCanary(), 3],
+  ] as const) {
+    const machines = Object.entries(
+      template.findResources("AWS::StepFunctions::StateMachine"),
+    ).filter(([id]) =>
+      /^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)[0-9A-F]{8}$/.test(
+        id,
+      ),
+    );
+    expect(machines).toHaveLength(count);
+    // Deployed ReviewMachine49B6703C-j2EExb6HMc0p and the independent
+    // ProbeMachine-DjBV44bWYnAB prove the LogicalId-random CFN format.
+    const expected = machines
+      .map(([id, machine]) => {
+        expect(machine.Properties.StateMachineName).toBeUndefined();
+        return `arn:${binding({ Ref: "AWS::Partition" })}:states:us-east-1:333344445555:execution:${id}-`;
+      })
+      .sort();
+    const functions = Object.entries(
+      template.findResources("AWS::Lambda::Function"),
+    );
+    const broker = functions.find(([id]) =>
+      /^ECSCompletion[0-9A-F]{8}$/.test(id),
+    )![1];
+    const writer = functions.find(([id]) =>
+      /^ECSStoppedEvidence[0-9A-F]{8}$/.test(id),
+    )![1];
+    const canaryPrefix = expected.find((prefix) =>
+      prefix.includes(":execution:ResumeCanaryMachine"),
+    );
+    expect(
+      canaryPrefix === undefined
+        ? broker.Properties.Environment.Variables
+            .MAR_COMPLETION_CANARY_EXECUTION
+        : binding(
+            broker.Properties.Environment.Variables
+              .MAR_COMPLETION_CANARY_EXECUTION,
+          ),
+    ).toBe(canaryPrefix);
+    expect(
+      writer.Properties.Environment.Variables.MAR_COMPLETION_CANARY_EXECUTION,
+    ).toBeUndefined();
+    for (const fn of [broker, writer]) {
+      const prefixes: string[] = JSON.parse(
+        binding(fn.Properties.Environment.Variables.MAR_COMPLETION_EXECUTIONS),
+      );
+      expect(prefixes.sort()).toEqual(expected);
+      for (const prefix of prefixes) {
+        expect(prefix).toMatch(
+          /:execution:(ReviewMachine|FixtureMachine|ResumeCanaryMachine)[0-9A-F]{8}-$/,
+        );
+        expect(prefix).not.toContain(":execution:Test-");
+        expect(prefix).not.toContain(":execution:MultiAgentReviewer-");
+      }
+    }
+    const brokerRole = broker.Properties.Role["Fn::GetAtt"][0];
+    const grants = statementsForRole(template, brokerRole).filter((statement) =>
+      actionsOf(statement).includes("states:DescribeExecution"),
+    );
+    expect(grants).toHaveLength(1);
+    expect([grants[0].Resource].flat().map(binding).sort()).toEqual(
+      expected.map((prefix) => `${prefix}*:*`),
+    );
+    const rule = Object.entries(
+      template.findResources("AWS::Events::Rule"),
+    ).find(([id]) => id.startsWith("ECSStoppedEvidenceRule"))![1];
+    expect(
+      rule.Properties.EventPattern.detail.group
+        .map((group: { prefix: unknown }) => binding(group.prefix))
+        .sort(),
+    ).toEqual(expected);
+  }
+});
+
+test("native roles can invoke only the broker and cannot write retained stop proof", () => {
+  const template = synthCanary();
+  const resources = template.toJSON().Resources as Record<string, any>;
+  const policies = Object.values(template.findResources("AWS::IAM::Policy"));
+  const nativeRoleIds = Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )
+    .filter(([id]) => /ReviewTask|ExtractTask|NormalizeTask/.test(id))
+    .map(([, r]) => r.Properties.TaskRoleArn["Fn::GetAtt"][0]);
+  for (const role of nativeRoleIds) {
+    const statements = policies
+      .filter((p) => JSON.stringify(p.Properties.Roles).includes(role))
+      .flatMap((p) => p.Properties.PolicyDocument.Statement);
+    const allows = statements.filter((s: any) => s.Effect === "Allow");
+    const actions = allows.flatMap((s: any) => [s.Action].flat());
+    expect(
+      actions.some(
+        (a: string) => a.startsWith("states:") || a === "ecs:DescribeTasks",
+      ),
+    ).toBe(false);
+    const invokes = allows.filter((s: any) =>
+      [s.Action].flat().includes("lambda:InvokeFunction"),
+    );
+    expect(invokes).toHaveLength(1);
+    expect(JSON.stringify(invokes[0].Resource)).toContain("ECSCompletion");
+    expect(JSON.stringify(invokes[0].Resource)).not.toContain(
+      "ECSStoppedEvidence",
+    );
+    expect(
+      JSON.stringify(
+        allows.filter((s: any) => [s.Action].flat().includes("s3:PutObject")),
+      ),
+    ).not.toContain("ecs-stopped/");
+  }
+  const writer = Object.entries(resources).find(
+    ([id, r]) =>
+      id.startsWith("ECSStoppedEvidence") && r.Type === "AWS::Lambda::Function",
+  )!;
+  expect(writer[1].Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
+    "ecs-stopped",
+  );
+  const rule = Object.entries(resources).find(
+    ([id, r]) =>
+      id.startsWith("ECSStoppedEvidenceRule") && r.Type === "AWS::Events::Rule",
+  )![1];
+  expect(rule.Properties.EventPattern.detail.lastStatus).toEqual(["STOPPED"]);
+  expect(rule.Properties.EventPattern.detail.group).toHaveLength(3);
+  expect(rule.Properties.EventPattern.detail.taskDefinitionArn).toHaveLength(
+    10,
+  );
+  const stopFamilies = JSON.stringify(
+    rule.Properties.EventPattern.detail.taskDefinitionArn,
+  );
+  expect(stopFamilies).not.toContain("PrepareTask");
+  expect(stopFamilies).not.toContain("FinalizeTask");
+  expect(stopFamilies).not.toContain("FixtureLaunchFailedTask");
+  expect(JSON.stringify(rule.Properties.Targets)).toContain(writer[0]);
+  const writerRole = writer[1].Properties.Role["Fn::GetAtt"][0];
+  const writerStatements = policies
+    .filter((p) => JSON.stringify(p.Properties.Roles).includes(writerRole))
+    .flatMap((p) => p.Properties.PolicyDocument.Statement);
+  expect(
+    writerStatements
+      .flatMap((s: any) => [s.Action].flat())
+      .some((a: string) => a.startsWith("states:") || a === "ecs:RunTask"),
+  ).toBe(false);
+});
+
+test("native completion uses the original run hour when a late stage has less time", async () => {
+  const machine = canaryMachine(synthCanary());
+  const expressions: string[] = [];
+  walkStates(machine, (_name, state) => {
+    if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
+    const env = (state.Arguments as any).Overrides.ContainerOverrides[0]
+      .Environment;
+    const value = env.find(
+      (e: any) => e.Name === "MAR_ECS_COMPLETION_DEADLINE",
+    )?.Value;
+    if (value) expressions.push(value);
+  });
+  expect(expressions.length).toBeGreaterThan(0);
+  for (const expression of new Set(expressions)) {
+    const evaluator = jsonata(expression.slice(2, -2).trim());
+    evaluator.assign("states", {
+      context: {
+        Execution: { StartTime: "2026-10-11T00:00:00Z" },
+        State: { EnteredTime: "2026-10-11T00:59:00Z" },
+      },
+    });
+    expect(await evaluator.evaluate({})).toBe("2026-10-11T01:00:00.000Z");
   }
 });

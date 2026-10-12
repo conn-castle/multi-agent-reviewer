@@ -31,7 +31,7 @@ Before launching a native child, the parent restores `/tmp` to sticky mode
 
 Review-pipeline containers need AWS S3 access and a region. Authentication uses
 SSM/EFS, not S3. Hosted identity comes from task roles; local parent credentials
-may use environment variables, never literal command arguments. Direct prepare/finalize
+may use environment variables, never literal command arguments. Direct prepare/finalize containers
 receive `MAR_GITHUB_APP_ID`, `MAR_GITHUB_INSTALLATION_ID`, and
 `MAR_GITHUB_APP_PRIVATE_KEY`. Finalize receives `MAR_DATABASE_URL` or the
 injected Aurora secret `MAR_DATABASE_SECRET`. When `MAR_DATABASE_SECRET` is
@@ -202,8 +202,24 @@ groups and its status poller before returning. AWS execution status is eventuall
 consistent; installer ECS inventory checks do not prove immediate Lambda
 quiescence. Local/container preparation keeps its existing entrypoint and paths.
 
+
+Hosted finalization runs `cloud-stage finalize` in the existing trusted ECS task.
+It verifies exact S3 artifacts, holds the PostgreSQL publication lock, checks
+accepted response and marker identities, and records immutable history in the
+same process that publishes the GitHub review. The workflow waits through
+`ecs:runTask.sync` with a five-minute task envelope; finalization work remains
+bounded to two minutes and the original execution deadline. Finalizer tasks use
+public IPv4 subnets for GitHub access and their own security group for private
+Aurora access. No NAT gateway or IPv6 egress route is needed.
+
 Preparation's Lambda invocation carries `execution_deadline` derived from the
 original Execution.StartTime plus one hour and uses the shared `ExecutionContext`
 validation. The legacy `execution_started_at` field is rejected. Captured stage
 and physical runtime reserves retain their actual deadline causes; a dependency
 failure remains primary if diagnostic cleanup later crosses the hour cutoff.
+
+Explicit `reviewer finalize` and direct `cloud-stage finalize` replay retain the
+same exact-artifact, history, publisher identity, and marker verification rules.
+A missing marker permits Create under the baseline replay policy. An accepted
+review whose marker is not yet visible retains the baseline duplicate risk;
+publication and history failures are reported with available accepted identities.

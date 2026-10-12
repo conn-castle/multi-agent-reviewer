@@ -18,6 +18,9 @@ import (
 )
 
 const (
+	// NativeUID is the isolated native process identity used by both launch
+	// credentials and whole-container termination verification.
+	NativeUID      = 65532
 	terminateGrace = 2 * time.Second
 	waitHangDelay  = 4 * time.Second
 )
@@ -30,6 +33,9 @@ type Runner interface {
 // ProcessSpec is the native process boundary. Child environments start empty
 // plus a short common/provider allowlist and explicit assignments.
 type ProcessSpec struct {
+	// ManagedSession keeps Agent Layer workers alive across start/inspect/wait/continue.
+	// The hosted caller verifies whole-UID termination at actual stage completion.
+	ManagedSession          bool
 	antigravityStallTimeout time.Duration
 	Path                    string
 	Args                    []string
@@ -77,7 +83,9 @@ func (r ProcessResult) Zero() {
 
 // NativeRunner starts a Linux process group and kills the whole group on
 // cancellation or deadline.
-type NativeRunner struct{}
+type NativeRunner struct {
+	terminate func(int, *uint32) error
+}
 
 var commonAllow = []string{
 	"PATH",
@@ -101,7 +109,7 @@ var commonAllow = []string{
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
+func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
 	capture := spec.capture
 	if capture == nil {
 		capture = startEvidence(ctx, spec.Evidence)
@@ -205,16 +213,38 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 		timer.Stop()
 		_ = cmd.Cancel()
 	})
+	defer func() {
+		if finishDiagnostics != nil {
+			finishDiagnostics()
+		}
+	}()
 	waitErr := cmd.Wait()
+	var terminationErr error
+	if !spec.ManagedSession || ctx.Err() != nil {
+		terminate := terminateNative
+		if n.terminate != nil {
+			terminate = n.terminate
+		}
+		if err := terminate(cmd.Process.Pid, nil); err != nil {
+			terminationErr = classified("", "termination", NativeFailed, "native process group termination could not be verified")
+		}
+	}
 	exitedAt := time.Now()
 	finishDiagnostics()
+	finishDiagnostics = nil
 	finishFiles()
 	result := ProcessResult{Stdout: stdout.bytes(), Stderr: stderr.bytes(), StartedAt: startedAt, ExitedAt: exitedAt}
 	if cmd.ProcessState != nil {
 		result.ExitCode, result.Signal = processOutcome(cmd.ProcessState)
 	}
 	diagnostics.exit(ctx, result, cmd.ProcessState, waitErr)
+	// Keep cleanup failure explicit while retaining the native result and
+	// primary cancellation/timeout classification. It must never become success.
+	defer func() { returnedErr = WithSecondary(returnedErr, terminationErr) }()
 	if ctx.Err() != nil {
+		if terminationErr != nil {
+			return result, errors.Join(ctx.Err(), context.Cause(ctx))
+		}
 		return result, ctx.Err()
 	}
 	if stalled {
@@ -235,10 +265,11 @@ func (NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Process
 	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
-		return result, classifiedReason("", "process", NativeFailed, "native process exited nonzero", "native_exit_nonzero")
+		failure := classifiedReason("", "process", NativeFailed, "native process exited nonzero", "native_exit_nonzero").(*Error)
+		failure.Cause = waitErr
+		return result, failure
 	}
-	result.zero()
-	return ProcessResult{}, classified("", "process", NativeFailed, "native process wait failed")
+	return result, &Error{Classification: NativeFailed, Phase: "process", Message: "native process wait failed", Cause: waitErr}
 }
 
 func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics) {

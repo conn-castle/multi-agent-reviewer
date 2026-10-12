@@ -59,6 +59,7 @@ type dispatchObservation struct {
 
 func (d *dispatchConversation) command(ctx context.Context, args ...string) (dispatchObservation, error) {
 	spec := d.spec
+	spec.ManagedSession = true
 	spec.Args = append([]string{"dispatch"}, args...)
 	result, err := d.sequence.Run(ctx, spec)
 	defer result.Zero()

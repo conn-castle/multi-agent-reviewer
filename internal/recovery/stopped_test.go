@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -274,6 +276,35 @@ func TestStoppedCharacterization(t *testing.T) {
 			}
 			if tc.check != nil {
 				tc.check(t, ex, tasks)
+			}
+		})
+	}
+}
+
+func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing.T) {
+	for _, kind := range []string{"trusted stopped", "missed event", "wrong group", "active inventory"} {
+		t.Run(kind, func(t *testing.T) {
+			ex, tasks := stoppedServices()
+			ex.pages[""].out.Events[1] = succeeded(`{"task_arn":"`+retainedTask+`","stage":"review","committed_result_sha256":"small-callback-payload"}`, false)
+			tasks.describe = func(*ecs.DescribeTasksInput) (*ecs.DescribeTasksOutput, error) {
+				return &ecs.DescribeTasksOutput{Failures: []et.Failure{{Arn: aws.String(retainedTask), Reason: aws.String("MISSING")}}}, nil
+			}
+			store := &memory{objects: map[string][]byte{}}
+			group := originalARN
+			if kind == "wrong group" {
+				group = "other-execution"
+			}
+			if kind != "missed event" {
+				if err := taskproof.Write(context.Background(), store, "mar-dev-bucket", taskproof.Stopped{Version: "ecs-stopped.v1", Cluster: "cluster", Task: retainedTask, Group: group, Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/native:1", StoppedAt: time.Now().Add(-4 * time.Hour), StopCode: "EssentialContainerExited"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "active inventory" {
+				inventory(tasks, taskRequest("RUNNING", requestEnv("MAR_CLOUD_REQUEST", `{"run_id":"`+runID+`"}`)))
+			}
+			err := Stopped(context.Background(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: "mar-dev-bucket"})
+			if (err == nil) != (kind == "trusted stopped") {
+				t.Fatalf("recovery error=%v", err)
 			}
 		})
 	}

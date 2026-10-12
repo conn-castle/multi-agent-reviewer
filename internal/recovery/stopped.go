@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -13,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 type Tasks interface {
@@ -23,7 +25,13 @@ type Tasks interface {
 // Stopped demands successful workflow termination plus explicit ECS stop proof.
 // Unknown, timed-out, aborted, expired-history and missing task records fail closed.
 // Scan active cluster tasks as well, covering a launch whose response was lost.
-func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, cluster, arn, run string) error {
+// StopEvidence supplies a trusted immutable source alongside historical/live proof.
+type StopEvidence struct {
+	Store  artifacts.Store
+	Bucket string
+}
+
+func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, cluster, arn, run string, evidence ...StopEvidence) error {
 	ex, err := api.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
 	if err != nil {
 		return artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
@@ -38,7 +46,27 @@ func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, clus
 	if len(arns) == 0 {
 		return failure.New("previous workflow has no retained ECS task identities")
 	}
+	var proofErrors []error
+	for task := range arns {
+		if stopped[task] {
+			continue
+		}
+		for _, source := range evidence {
+			if source.Store == nil {
+				continue
+			}
+			if err := taskproof.Confirm(ctx, source.Store, source.Bucket, cluster, task, arn); err == nil {
+				stopped[task] = true
+				break
+			} else {
+				proofErrors = append(proofErrors, err)
+			}
+		}
+	}
 	if err := confirmStopped(ctx, tasks, cluster, arns, stopped); err != nil {
+		if len(proofErrors) > 0 {
+			return failure.Wrap("previous ECS task is not confirmed stopped; retained STOPPED evidence unavailable", errors.Join(append([]error{err}, proofErrors...)...))
+		}
 		return err
 	}
 	for _, desired := range []et.DesiredStatus{et.DesiredStatusRunning, et.DesiredStatusStopped} {

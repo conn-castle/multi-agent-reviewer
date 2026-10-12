@@ -66,7 +66,7 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 		}
 		return false, err
 	}
-	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID); err != nil {
+	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket}); err != nil {
 		return false, err
 	}
 	root, err := c.Progress.Recovery(ctx, req.RunID)
@@ -279,7 +279,7 @@ func (r *resume) launchNext(ctx context.Context) (string, error) {
 		}
 		return "", err
 	}
-	if err := Stopped(ctx, r.c.SFN, r.c.Tasks, r.c.Cluster, r.root.Execution, r.a.RunID); err != nil {
+	if err := Stopped(ctx, r.c.SFN, r.c.Tasks, r.c.Cluster, r.root.Execution, r.a.RunID, StopEvidence{Store: r.c.Store, Bucket: r.c.Bucket}); err != nil {
 		return "", err
 	}
 	generation := r.root.Generation + 1
@@ -512,7 +512,7 @@ func (c Controller) predecessorStopped(ctx context.Context, machine string, req 
 	if r.Generation > 1 {
 		previous = resumeExecution(machine, r.RunID, r.Generation-1)
 	}
-	return Stopped(ctx, c.SFN, c.Tasks, c.Cluster, previous, r.RunID)
+	return Stopped(ctx, c.SFN, c.Tasks, c.Cluster, previous, r.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket})
 }
 
 func stageRun(ctx context.Context, s artifacts.Store, bucket, run string) (prepare.Manifest, error) {

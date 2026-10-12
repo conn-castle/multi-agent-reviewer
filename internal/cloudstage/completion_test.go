@@ -1,0 +1,46 @@
+package cloudstage
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+)
+
+func TestCompletionVerifiesCommittedSuccessFailureAndSkip(t *testing.T) {
+	for _, kind := range []string{"success", "native failure", "extraction usage limit"} {
+		t.Run(kind, func(t *testing.T) {
+			store, providers := fixtureRun(t, "codex")
+			p := providers[0]
+			product := ""
+			if kind == "native failure" {
+				product = "usage_limit"
+			}
+			reviewBranch(t, store, p, product)
+			review := ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, Fixture: true, ProductOutcome: product}
+			extract := extractRequest(p)
+			if kind == "extraction usage limit" {
+				extract.ProductOutcome = "extraction_usage_limit"
+			}
+			if _, err := runStage(t, Extract, store, extract); err != nil {
+				t.Fatal(err)
+			}
+			norm := NormalizeRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Providers: providers, NormalizationAttemptID: fixtureNorm, Fixture: true}
+			if _, err := runStage(t, Normalize, store, norm); err != nil {
+				t.Fatal(err)
+			}
+			for mode, req := range map[string]any{"review": review, "extract": extract, "normalize": norm} {
+				raw, _ := json.Marshal(req)
+				if sum, err := CompletionResult(context.Background(), mode, raw, store); err != nil || len(sum) != 64 {
+					t.Fatalf("%s completion sum=%s error=%v", mode, sum, err)
+				}
+			}
+			delete(store.objects, "runs/"+fixtureRunID+"/"+manifests.ProviderAttemptPath(p.Provider, p.ProviderAttemptID))
+			raw, _ := json.Marshal(review)
+			if _, err := CompletionResult(context.Background(), "review", raw, store); err == nil {
+				t.Fatal("missing result accepted")
+			}
+		})
+	}
+}

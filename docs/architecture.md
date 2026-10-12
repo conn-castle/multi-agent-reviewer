@@ -270,3 +270,7 @@ boundaries with real S3 and GitHub. Deterministic hosted fixtures replace native
 model work and do not prove provider login or entitlement. See
 [development](development.md), [container stages](container-stages.md), and
 [qualification](review-qualification.md) for commands and their limits.
+
+Native review, extraction and grouping tasks can finish their existing ECS `.sync`
+states through trusted early completion. See [native ECS completion](ecs-early-completion.md)
+for root participation, token custody, termination and retained STOPPED proof.

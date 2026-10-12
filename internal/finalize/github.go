@@ -221,6 +221,9 @@ func (p *GitHubPublisher) Create(ctx context.Context, owner, repo string, pull i
 	if err != nil {
 		return nil, fail("github", "GitHub review request could not be encoded")
 	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	created, err := p.postReview(ctx, path, payload)
 	if err != nil {
 		return created.publication(), err

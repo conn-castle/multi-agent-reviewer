@@ -33,6 +33,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
 
@@ -260,6 +261,7 @@ func keys(out io.Writer) error {
 	if err != nil || manifestKey != result["run_manifest"] {
 		return fmt.Errorf("run manifest key differs from artifacts.ManifestKey")
 	}
+	result["stopped_evidence"] = taskproof.Key("arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef")
 	result["deployment"], err = deployment.Key(manifests.FixedObjectIdentity{SizeBytes: 1, SHA256: strings.Repeat("a", 64)})
 	if err != nil {
 		return err

@@ -92,12 +92,17 @@ func TestReporterRetainsOnlySafeControlAndCheckTiming(t *testing.T) {
 	s := &evidenceStore{objects: map[string][]byte{}}
 	h.r.Evidence = s
 	h.execution.history = []types.HistoryEvent{{Id: 1, Type: types.HistoryEventTypeExecutionStarted, ExecutionStartedEventDetails: &types.ExecutionStartedEventDetails{Input: aws.String("secret input")}}}
+	h.execution.history = append(h.execution.history,
+		types.HistoryEvent{Id: 2, Type: types.HistoryEventTypeTaskScheduled, TaskScheduledEventDetails: &types.TaskScheduledEventDetails{Parameters: aws.String(`{"Overrides":{"MAR_ECS_COMPLETION_TOKEN":"PRIVATE_COMPLETION_TOKEN"}}`)}},
+		types.HistoryEvent{Id: 3, Type: types.HistoryEventTypeTaskSubmitted, TaskSubmittedEventDetails: &types.TaskSubmittedEventDetails{Output: aws.String(`{"MAR_ECS_COMPLETION_TOKEN":"PRIVATE_COMPLETION_TOKEN"}`)}},
+		types.HistoryEvent{Id: 4, Type: types.HistoryEventTypeTaskFailed, TaskFailedEventDetails: &types.TaskFailedEventDetails{Cause: aws.String(`{"MAR_ECS_COMPLETION_TOKEN":"PRIVATE_COMPLETION_TOKEN"}`)}},
+	)
 	h.report(t)
 	var all strings.Builder
 	for _, b := range s.objects {
 		all.Write(b)
 	}
-	if strings.Contains(all.String(), "secret input") || !strings.Contains(all.String(), "workflow-timing.v2") || !strings.Contains(all.String(), "github_check_update") {
+	if strings.Contains(all.String(), "secret input") || strings.Contains(all.String(), "PRIVATE_COMPLETION_TOKEN") || !strings.Contains(all.String(), "workflow-timing.v2") || !strings.Contains(all.String(), "github_check_update") {
 		t.Fatal("unsafe or absent retained telemetry")
 	}
 	s.fail = true

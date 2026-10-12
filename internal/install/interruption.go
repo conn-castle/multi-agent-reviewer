@@ -371,6 +371,7 @@ func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack,
 		return err
 	}
 	fmt.Fprintln(out, "Stopping ongoing MAR work for this release. Keep new webhook, CLI, and connection starts paused until installation finishes.")
+	fmt.Fprintln(out, "StopExecution cannot terminate a running Lambda or retract an issued GitHub POST. Preparation Lambda stops cooperatively. Quiet ECS sweeps do not prove Lambda inactivity.")
 	if c.stoppedReviews == nil {
 		c.stoppedReviews = map[string]bool{}
 	}

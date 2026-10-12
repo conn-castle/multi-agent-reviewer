@@ -34,6 +34,33 @@ import (
 
 const testBucket = "test-artifacts"
 
+func TestCompletionStartupNamesMalformedConfiguration(t *testing.T) {
+	for _, mode := range []string{"ecs-completion", "ecs-stopped"} {
+		for _, variable := range []string{"MAR_COMPLETION_DEFINITIONS", "MAR_COMPLETION_EXECUTIONS"} {
+			for _, bad := range []string{"invalid PRIVATE_CONFIG", "null", "{}", "[]"} {
+				t.Run(mode+"/"+variable+"/"+bad, func(t *testing.T) {
+					values := map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"definition":{"stage":"review","image":"pinned"}}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`}
+					values[variable] = bad
+					_, err := newHandler(mode, env(values), awsClients{})
+					var startup *startupError
+					want := "ecs_completion_definitions_invalid"
+					if variable == "MAR_COMPLETION_EXECUTIONS" {
+						want = "ecs_completion_executions_invalid"
+					}
+					if !errors.As(err, &startup) || startup.Reason != want || strings.Contains(err.Error(), "PRIVATE_CONFIG") {
+						t.Fatalf("configuration diagnostic=%v, want %s", err, want)
+					}
+				})
+			}
+		}
+		_, err := newHandler(mode, env(map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"definition":{"stage":"review","image":"pinned"}}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`, "MAR_COMPLETION_CANARY_EXECUTION": "foreign-prefix-"}), awsClients{})
+		var startup *startupError
+		if !errors.As(err, &startup) || startup.Reason != "ecs_completion_canary_execution_invalid" {
+			t.Fatalf("untrusted canary namespace accepted: %v", err)
+		}
+	}
+}
+
 // captureLogs installs the production slog JSON handler into a buffer.
 func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()

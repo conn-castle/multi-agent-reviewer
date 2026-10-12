@@ -1234,3 +1234,25 @@ func fixture(t *testing.T) (*memoryStore, Event) {
 }
 
 var _ smithy.APIError = testAPIError{}
+
+func TestReconcileLaunchScreensRootTokenFromECSCause(t *testing.T) {
+	store, event := fixture(t)
+	var cause map[string]any
+	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
+		t.Fatal(err)
+	}
+	overrides := cause["Overrides"].(map[string]any)["ContainerOverrides"].([]any)[0].(map[string]any)
+	overrides["Environment"] = append(overrides["Environment"].([]any), map[string]any{"Name": "MAR_ECS_COMPLETION_TOKEN", "Value": "PRIVATE_COMPLETION_TOKEN"})
+	cause["StoppedReason"] = cause["StoppedReason"].(string) + " PRIVATE_COMPLETION_TOKEN"
+	raw, _ := json.Marshal(cause)
+	event.Cause = string(raw)
+	result, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
+	if err != nil || result.Status != "retry" {
+		t.Fatalf("old launch-failure path changed: %+v %v", result, err)
+	}
+	for _, body := range store.objects {
+		if bytes.Contains(body, []byte("PRIVATE_COMPLETION_TOKEN")) || bytes.Contains(body, []byte("MAR_ECS_COMPLETION_TOKEN")) {
+			t.Fatal("launch evidence leaked completion token")
+		}
+	}
+}
