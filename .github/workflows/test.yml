@@ -113,6 +113,13 @@ jobs:
           df -B1 . /var/lib/docker
           df -i . /var/lib/docker
           docker system df
+      # Hosted runners carry unused images that compete with Buildx and image loads.
+      - name: Release unused runner Docker images
+        timeout-minutes: 3
+        run: |
+          timeout -k 30s 120s docker image prune --all --force
+          df -B1 . /var/lib/docker
+          docker system df
       - id: qualification-builder
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Record Docker build inputs
