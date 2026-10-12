@@ -64,6 +64,7 @@ export const IMAGE_TARGETS = [
 export type ImageTarget = (typeof IMAGE_TARGETS)[number];
 
 interface StageTask {
+  completionBroker?: string;
   definition: ecs.FargateTaskDefinition;
   securityGroup: ec2.ISecurityGroup;
   expectedImage?: string;
@@ -626,6 +627,116 @@ export class ReviewerStack extends cdk.Stack {
     const reportingCode = lambda.DockerImageCode.fromEcr(repository, {
       tagOrDigest: props.imageDigests["review-status"],
     });
+    // Keep launch ownership in runTask.sync. These functions only complete
+    // verified native work and retain separate STOPPED recovery evidence.
+    const nativeStages = [
+      ...Object.values(reviewTasks).map((task) => ({
+        task,
+        stage: "review",
+        fixture: false,
+      })),
+      { task: extractTask, stage: "extract", fixture: false },
+      { task: normalizeTask, stage: "normalize", fixture: false },
+      { task: fixtureReviewTask, stage: "review", fixture: true },
+      { task: fixtureExtractTask, stage: "extract", fixture: true },
+      { task: fixtureNormalizeTask, stage: "normalize", fixture: true },
+    ];
+    const completionDefinitions = Object.fromEntries(
+      nativeStages.map(({ task, stage, fixture }) => [
+        task.definition.taskDefinitionArn,
+        { stage, fixture, image: task.expectedImage },
+      ]),
+    );
+    const completionFunction = (id: string, mode: string) => {
+      const fn = new lambda.DockerImageFunction(this, id, {
+        code: reportingCode,
+        architecture: lambda.Architecture.X86_64,
+        memorySize: 256,
+        timeout: cdk.Duration.seconds(20),
+        retryAttempts: mode === "ecs-stopped" ? 2 : 0,
+        environment: {
+          MAR_HANDLER_MODE: mode,
+          MAR_BUCKET: bucket.bucketName,
+          MAR_CLUSTER_ARN: cluster.clusterArn,
+          MAR_COMPLETION_DEFINITIONS: this.toJsonString(completionDefinitions),
+        },
+        logGroup: new logs.LogGroup(this, `${id}Logs`, {
+          retention: logs.RetentionDays.TWO_WEEKS,
+        }),
+      });
+      (fn.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+        "Code.ImageUri",
+        repository.repositoryUriForDigest(props.imageDigests["review-status"]),
+      );
+      return fn;
+    };
+    const completionBroker = completionFunction(
+      "ECSCompletion",
+      "ecs-completion",
+    );
+    const stoppedWriter = completionFunction(
+      "ECSStoppedEvidence",
+      "ecs-stopped",
+    );
+    const completionReads = [
+      "runs/*/run-manifest.json",
+      ...RECOVERY_READS.filter((p) => p !== "runs/*/checkout.tar.gz"),
+      ...NATIVE_SOURCE_OBJECTS,
+      ...EXTRACTION_OBJECTS,
+      "runs/*/normalization/*/*",
+    ];
+    grantReadOnly(bucket, completionBroker.role!, completionReads);
+    grantExactListing(bucket, completionBroker.role!, [
+      ...NATIVE_SOURCE_OBJECTS,
+      ...EXTRACTION_OBJECTS,
+      ...FINALIZE_EXACT_OBJECTS,
+    ]);
+    completionBroker.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:DescribeTasks"],
+        resources: ["*"],
+        conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+      }),
+    );
+    // Task definitions must not depend on the broker: the broker independently
+    // pins those definitions. Pass its ARN in the .sync override instead.
+    new iam.Policy(this, "NativeCompletionInvoke", {
+      roles: nativeStages.map(({ task }) => task.definition.taskRole),
+      statements: [
+        new iam.PolicyStatement({
+          actions: ["lambda:InvokeFunction"],
+          resources: [completionBroker.functionArn],
+        }),
+      ],
+    });
+    for (const { task, stage } of nativeStages) {
+      task.completionBroker = completionBroker.functionArn;
+      const ownReads =
+        stage === "review"
+          ? NATIVE_SOURCE_OBJECTS.map((p) =>
+              p.replace(
+                "providers/*/",
+                task === fixtureReviewTask
+                  ? "providers/*/"
+                  : `providers/${Object.entries(reviewTasks).find(([, t]) => t === task)![0]}/`,
+              ),
+            )
+          : stage === "extract"
+            ? EXTRACTION_OBJECTS
+            : ["runs/*/normalization/*/*"];
+      grantReadOnly(bucket, task.definition.taskRole, ownReads);
+      grantExactListing(
+        bucket,
+        task.definition.taskRole,
+        stage === "normalize"
+          ? ["runs/*/normalization/*/manifest.json"]
+          : ownReads,
+      );
+    }
+    grantCreateOnly(bucket, stoppedWriter.role!, "ecs-stopped/");
+    grantReadOnly(bucket, stoppedWriter.role!, ["ecs-stopped/*.json"]);
+    grantExactListing(bucket, stoppedWriter.role!, ["ecs-stopped/*.json"]);
+
     const reporting = new lambda.DockerImageFunction(this, "ReviewStatus", {
       code: reportingCode,
       architecture: lambda.Architecture.X86_64,
@@ -659,6 +770,7 @@ export class ReviewerStack extends cdk.Stack {
     grantReadOnly(bucket, reporting.role!, [
       ...REPORTING_READS,
       ...RECOVERY_READS,
+      "ecs-stopped/*.json",
     ]);
     reporting.addToRolePolicy(
       new iam.PolicyStatement({
@@ -670,7 +782,10 @@ export class ReviewerStack extends cdk.Stack {
     );
     // Absence is proven by listing the exact key as a prefix; a conditioned
     // ListBucket makes S3 answer 403, never 404, for an absent readable key.
-    grantExactListing(bucket, reporting.role!, REPORTING_READS);
+    grantExactListing(bucket, reporting.role!, [
+      ...REPORTING_READS,
+      "ecs-stopped/*.json",
+    ]);
     // Branch extraction bookkeeping uses the reporting image, but has its
     // own capacity and no GitHub identity or Check-writing permissions.
     const extractionStatus = new lambda.DockerImageFunction(
@@ -978,6 +1093,69 @@ export class ReviewerStack extends cdk.Stack {
               arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
             }),
           ),
+        }),
+      ],
+    });
+    const completionMachines = [...reportedMachines, fixtureMachine];
+    // CloudFormation's generated state machine names begin with logical-ID-. Derive
+    // that namespace without a machine Ref, avoiding a machine -> broker ->
+    // machine cycle. DescribeExecution still binds each exact task Group.
+    const completionPrefixes = completionMachines.map((machine) =>
+      this.formatArn({
+        service: "states",
+        resource: "execution",
+        resourceName: `${this.getLogicalId(machine.node.defaultChild as sfn.CfnStateMachine)}-`,
+        arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+      }),
+    );
+    for (const fn of [completionBroker, stoppedWriter])
+      fn.addEnvironment(
+        "MAR_COMPLETION_EXECUTIONS",
+        this.toJsonString(completionPrefixes),
+      );
+    if (canaryMachine) {
+      completionBroker.addEnvironment(
+        "MAR_COMPLETION_CANARY_EXECUTION",
+        completionPrefixes[completionMachines.indexOf(canaryMachine)],
+      );
+    }
+    completionBroker.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["states:DescribeExecution"],
+        resources: completionPrefixes.map((prefix) => `${prefix}*:*`),
+      }),
+    );
+    // Callback APIs do not support execution ARN resource scoping. Only this
+    // trusted broker holds the permission; native roles get exact Invoke only.
+    completionBroker.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["states:SendTaskSuccess"],
+        resources: ["*"],
+      }),
+    );
+    new events.Rule(this, "ECSStoppedEvidenceRule", {
+      eventPattern: {
+        source: ["aws.ecs"],
+        detailType: ["ECS Task State Change"],
+        detail: {
+          clusterArn: [cluster.clusterArn],
+          taskDefinitionArn: nativeStages.map(({ task }) => ({
+            prefix: this.formatArn({
+              service: "ecs",
+              resource: "task-definition",
+              resourceName: `${task.definition.family}:`,
+              arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+            }),
+          })),
+          lastStatus: ["STOPPED"],
+          desiredStatus: ["STOPPED"],
+          group: completionPrefixes.map((prefix) => ({ prefix })),
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(stoppedWriter, {
+          retryAttempts: 3,
+          maxEventAge: cdk.Duration.hours(24),
         }),
       ],
     });
@@ -3068,6 +3246,24 @@ function ecsTask(
                     {
                       Name: "MAR_PREPARATION_DEADLINE",
                       Value: `{% $fromMillis(${preparationDeadline(preparationId)} - 5000) %}`,
+                    },
+                  ]
+                : []),
+              ...(task.completionBroker
+                ? [
+                    {
+                      Name: "MAR_ECS_COMPLETION_TOKEN",
+                      Value: "{% $states.context.Task.Token %}",
+                    },
+                    {
+                      Name: "MAR_ECS_COMPLETION_BROKER",
+                      Value: task.completionBroker,
+                    },
+                    // Captured at the original stage entry; neither .sync retries
+                    // nor redrive grant another hour. PR1 also transports its cap.
+                    {
+                      Name: "MAR_ECS_COMPLETION_DEADLINE",
+                      Value: `{% $fromMillis($min([$toMillis($states.context.State.EnteredTime) + ${timeoutSeconds * 1000}, $toMillis($states.context.Execution.StartTime) + 3600000])) %}`,
                     },
                   ]
                 : []),

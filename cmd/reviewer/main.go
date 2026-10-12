@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/demo"
+	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/finalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
@@ -581,6 +582,9 @@ func runCloudStage(args []string) int {
 		ctx, cancel, err = cloudstage.ExecutionContext(ctx, os.Getenv("MAR_EXECUTION_DEADLINE"))
 		defer cancel()
 		if err != nil {
+			// Late startup must retain the original execution's classified
+			// outcome before callback setup can reject the same expired bound.
+			_ = os.Unsetenv(ecscompletion.TokenEnv)
 			out = cloudstage.Outcome{Stage: args[0], Status: args[0] + "_failed", Classification: string(reviewer.Classify(err)), Phase: "execution_deadline", Message: reviewer.FailureMessage(err)}
 			slog.Error("stage_failure", "stage", args[0], "classification", out.Classification, "phase", out.Phase, "message", out.Message)
 			if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
@@ -589,6 +593,12 @@ func runCloudStage(args []string) int {
 			return 1
 		}
 	}
+	ctx, finishCompletion, completion, beginErr := ecscompletion.Begin(ctx)
+	if beginErr != nil {
+		slog.Error("stage_completion_setup_failed", "reason", "invalid_completion_bound")
+		return 1
+	}
+	defer finishCompletion()
 	switch args[0] {
 	case "prepare":
 		out, err = cloudstage.Prepare(ctx, raw, cloudstage.Host{})
@@ -607,6 +617,12 @@ func runCloudStage(args []string) int {
 	default:
 		slog.Error("stage_command_invalid", "reason", "unknown_command")
 		return 2
+	}
+	if err == nil && completion != nil {
+		if completionErr := completion.Complete(ctx, args[0], raw); completionErr != nil {
+			slog.Error("stage_completion_failed", "reason", "trusted_completion_unavailable", "failure", completionErr.Error())
+			err = completionErr
+		}
 	}
 	if _, writeErr := os.Stdout.Write(cloudstage.EncodeOutcome(out)); writeErr != nil {
 		slog.Error("stage_outcome_write_failed", append([]any{"stage", args[0], "status", out.Status, "reason", "stdout_write_failed"}, cloudstage.StageLogAttrs(raw)...)...)

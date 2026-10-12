@@ -202,6 +202,10 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 		return result, err
 	}
 	phase = telemetry.Start(ctx, "database_history_write")
+	if ctx.Err() != nil {
+		phase(context.Cause(ctx))
+		return result, context.Cause(ctx)
+	}
 	err = deps.DB.Record(ctx, rec)
 	phase(err)
 	if err != nil {

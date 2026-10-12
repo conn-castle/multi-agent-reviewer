@@ -2,7 +2,9 @@ package reviewer
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -10,6 +12,53 @@ import (
 	"testing"
 	"time"
 )
+
+func TestNativeRunnerPreservesRunResultWhenCleanupFails(t *testing.T) {
+	for _, kind := range []string{"success", "nonzero", "timeout"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			command := "printf native-output; printf native-error >&2"
+			cutoff := errors.New("native cutoff cause")
+			want := NativeFailed
+			if kind == "nonzero" {
+				command += "; exit 7"
+			}
+			if kind == "timeout" {
+				command += "; exec sleep 30"
+				ctx, cancel = context.WithTimeoutCause(ctx, 250*time.Millisecond, cutoff)
+				defer cancel()
+				want = TimedOut
+			}
+			runner := NativeRunner{terminate: func(pid int, uid *uint32) error {
+				// Actually stop our own child scope before injecting the
+				// verification failure; no live test process is left behind.
+				if err := terminateNative(pid, uid); err != nil {
+					return err
+				}
+				return errors.New("forced cleanup failure PRIVATE_DIAGNOSTIC")
+			}}
+			result, err := runner.Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", command}})
+			defer result.Zero()
+			if err == nil || Classify(err) != want || string(result.Stdout) != "native-output" || string(result.Stderr) != "native-error" || result.StartedAt.IsZero() || result.ExitedAt.IsZero() {
+				t.Fatalf("lost native result: %+v, error=%v", result, err)
+			}
+			if kind == "nonzero" && result.ExitCode != 7 {
+				t.Fatalf("exit code=%d", result.ExitCode)
+			}
+			var exit *exec.ExitError
+			if kind == "nonzero" && (!errors.As(err, &exit) || exit.ExitCode() != 7) {
+				t.Fatal("original native exit error lost")
+			}
+			if kind == "timeout" && (!errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, cutoff)) {
+				t.Fatal("original timeout cause lost")
+			}
+			if !strings.Contains(FailureSummary(err), "termination") || strings.Contains(err.Error(), "PRIVATE_DIAGNOSTIC") {
+				t.Fatal("cleanup failure missing or unsafe")
+			}
+		})
+	}
+}
 
 func TestNativeRunnerAllowlistExcludesMeteredKeys(t *testing.T) {
 	bin := buildFakeCLI(t)

@@ -326,3 +326,29 @@ func TestHistoryConflictReasonReachesFinalizationSummary(t *testing.T) {
 		t.Fatalf("summary=%v", summary)
 	}
 }
+
+func TestHistoryTimingCompletesWhenBoundaryRejectsWrite(t *testing.T) {
+	fx := newFixture(t)
+	ctx, cancel := context.WithCancel(telemetry.Local(context.Background(), "finalize", fx.runID))
+	defer cancel()
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	deps := Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "bot"}, AfterGitHub: func() error { cancel(); return nil }}
+	if _, err := Run(ctx, fx.request(true), deps); err == nil {
+		t.Fatal("rejected history write succeeded")
+	}
+	completed := 0
+	for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+		var record struct {
+			Event telemetry.Event `json:"event"`
+		}
+		if json.Unmarshal(line, &record) == nil && record.Event.Name == "database_history_write" && record.Event.Phase == "completed" && record.Event.Outcome == "failed" {
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("history rejection has %d terminal timing events", completed)
+	}
+}

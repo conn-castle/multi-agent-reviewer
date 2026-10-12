@@ -167,6 +167,10 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 }
 
 func commitReview(ctx context.Context, host Host, store artifacts.Store, req ReviewRequest, started time.Time, manifest *stage.AttemptManifest, runErr error, inspected *reviewer.InspectedOutput) (Outcome, error) {
+	if err := reviewer.TerminateContainerNative(); err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
+
 	if manifest == nil {
 		// No snapshot or settings were resolved, so no selection is known. The
 		// configured selection is taken from the verified run manifest by

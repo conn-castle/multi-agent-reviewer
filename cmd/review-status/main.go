@@ -1,6 +1,7 @@
-// Command review-status is one Lambda image serving four functions selected
+// Command review-status is one Lambda image serving trusted functions selected
 // by MAR_HANDLER_MODE: "reconcile-launch" (provider launch reconciliation),
-// "admission", "extraction" (branch bookkeeping), and the GitHub Check reporter.
+// "admission", "extraction" (branch bookkeeping), "ecs-completion",
+// "ecs-stopped" and the GitHub Check reporter.
 package main
 
 import (
@@ -30,6 +31,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
+	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
@@ -124,6 +126,51 @@ func logStartupFailure(mode string, err error) {
 // newHandler returns the lambda.Start handler for mode. Only the admission and
 // reporter modes need the GitHub App identity.
 func newHandler(mode string, env func(string) string, c awsClients) (any, error) {
+	if mode == "ecs-completion" || mode == "ecs-stopped" {
+		var definitions map[string]ecscompletion.Definition
+		var prefixes []string
+		if json.Unmarshal([]byte(env("MAR_COMPLETION_DEFINITIONS")), &definitions) != nil || len(definitions) == 0 {
+			return nil, &startupError{Reason: "ecs_completion_definitions_invalid"}
+		}
+		if json.Unmarshal([]byte(env("MAR_COMPLETION_EXECUTIONS")), &prefixes) != nil || len(prefixes) == 0 {
+			return nil, &startupError{Reason: "ecs_completion_executions_invalid"}
+		}
+		canaryPrefix := env("MAR_COMPLETION_CANARY_EXECUTION")
+		if canaryPrefix != "" {
+			found := false
+			for _, prefix := range prefixes {
+				found = found || prefix == canaryPrefix
+			}
+			if !found {
+				return nil, &startupError{Reason: "ecs_completion_canary_execution_invalid"}
+			}
+		}
+		b := ecscompletion.Broker{Tasks: c.ECS, Store: &artifacts.S3{Client: c.S3}, Cluster: env("MAR_CLUSTER_ARN"), Bucket: env("MAR_BUCKET"), Definitions: definitions, ExecutionPrefixes: prefixes, CanaryPrefix: canaryPrefix}
+		if mode == "ecs-stopped" {
+			return func(ctx context.Context, raw json.RawMessage) error {
+				if err := b.RetainStopped(withInvocation(ctx), raw); err != nil {
+					return messages.InvokeResponse_Error{Type: "ECSStoppedFailed", Message: "trusted ECS STOPPED evidence unavailable"}
+				}
+				return nil
+			}, nil
+		}
+		states, ok := c.SFN.(ecscompletion.States)
+		if !ok {
+			return nil, &startupError{Reason: "ecs_callback_client_unavailable"}
+		}
+		b.States = states
+		return func(ctx context.Context, raw json.RawMessage) (ecscompletion.Result, error) {
+			var req ecscompletion.Request
+			if len(raw) > 4096 || json.Unmarshal(raw, &req) != nil {
+				return ecscompletion.Result{}, messages.InvokeResponse_Error{Type: "ECSCompletionFailed", Message: "trusted ECS completion request invalid"}
+			}
+			result, err := b.Handle(withInvocation(ctx), req)
+			if err != nil {
+				return result, messages.InvokeResponse_Error{Type: "ECSCompletionFailed", Message: err.Error()}
+			}
+			return result, nil
+		}, nil
+	}
 	if mode == "reconcile-launch" {
 		reconciler := launchreconcile.Reconciler{Store: &artifacts.S3{Client: c.S3}, ECR: c.ECR, Identity: env("MAR_RECONCILER_IDENTITY")}
 		return func(ctx context.Context, raw json.RawMessage) (launchreconcile.Result, error) {

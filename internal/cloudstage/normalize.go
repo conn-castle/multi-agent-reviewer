@@ -68,6 +68,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	defer cleanup()
 	phase := telemetry.Start(ctx, "group_extractions")
 	result := stage.ExecuteGrouping(ctx, stage.GroupingRequest{
+		BeforeCommit:           reviewer.TerminateContainerNative,
 		Store:                  store,
 		Now:                    host.Now,
 		Bucket:                 req.Bucket,

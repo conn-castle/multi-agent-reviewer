@@ -19,6 +19,8 @@ import (
 // GroupingRequest is one grouping-only normalization over exactly the
 // configured reviewer branches. It never runs extraction.
 type GroupingRequest struct {
+	// BeforeCommit proves hosted native termination after the AL session completes.
+	BeforeCommit           func() error
 	Store                  artifacts.Store
 	Now                    func() time.Time
 	Bucket                 string
@@ -326,6 +328,11 @@ func fidelityWarnings(req GroupingRequest, piped normalize.PipelineResult, extra
 // commitNormalization uploads the call log, warnings and published review,
 // then the manifest last. Advisory warnings never change the outcome.
 func commitNormalization(ctx context.Context, work groupingWork, piped normalize.PipelineResult, warnings *manifests.FidelityWarnings, runErr error) NormalizationResult {
+	if work.BeforeCommit != nil {
+		if err := work.BeforeCommit(); err != nil {
+			return NormalizationResult{AttemptID: work.NormalizationAttemptID, Err: err}
+		}
+	}
 	uploadCtx, cancel := commitContext(ctx)
 	defer cancel()
 	if piped.Final != nil {

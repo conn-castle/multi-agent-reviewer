@@ -636,3 +636,14 @@ func validCommit(value string) bool {
 	}
 	return true
 }
+
+// VerifyArtifacts validates the same exact immutable inputs as finalization,
+// without opening a database or creating a publisher. Trusted ECS completion
+// uses this boundary rather than a second grouping verifier.
+func VerifyArtifacts(ctx context.Context, req Request, store artifacts.Store) error {
+	if err := ValidateRequest(req); err != nil {
+		return err
+	}
+	_, err := verify(ctx, req, store)
+	return err
+}

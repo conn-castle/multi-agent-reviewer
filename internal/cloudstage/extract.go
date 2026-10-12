@@ -86,6 +86,9 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 }
 
 func commitExtract(ctx context.Context, host Host, store artifacts.Store, req ExtractRequest, work stage.ExtractionWork, started time.Time, result normalize.PipelineResult, runErr error) (Outcome, error) {
+	if err := reviewer.TerminateContainerNative(); err != nil {
+		return Outcome{Status: StatusFinalizerFailed}, err
+	}
 	phase := telemetry.Start(ctx, "commit_extraction")
 	committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: store, Now: host.Now, Work: work, Started: started, Result: result, RunErr: runErr})
 	var commitErr error

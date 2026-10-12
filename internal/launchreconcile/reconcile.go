@@ -157,7 +157,7 @@ func PrestartPullRequest(errorName, rawCause string, expected PullTaskIdentity) 
 		return nil, false
 	}
 	var task taskCause
-	if json.Unmarshal([]byte(rawCause), &task) != nil || task.StopCode != "TaskFailedToStart" || !task.StartedAt.IsZero() || task.TaskARN == "" || task.CreatedAt.IsZero() || task.StoppedAt.IsZero() || task.ClusterARN != expected.ClusterARN || task.TaskDefinitionARN != expected.TaskDefinitionARN || len(task.Containers) != 1 || !strings.Contains(task.StoppedReason, "CannotPullContainerError") {
+	if json.Unmarshal([]byte(artifacts.ScreenTaskCause(rawCause)), &task) != nil || task.StopCode != "TaskFailedToStart" || !task.StartedAt.IsZero() || task.TaskARN == "" || task.CreatedAt.IsZero() || task.StoppedAt.IsZero() || task.ClusterARN != expected.ClusterARN || task.TaskDefinitionARN != expected.TaskDefinitionARN || len(task.Containers) != 1 || !strings.Contains(task.StoppedReason, "CannotPullContainerError") {
 		return nil, false
 	}
 	container := task.Containers[0]
@@ -840,7 +840,7 @@ func authoritativeCause(e Event) (taskCause, []manifests.ProviderLaunchFailure, 
 	if len(e.Cause) == 0 || len(e.Cause) > maxCauseBytes {
 		return taskCause{}, nil, failure(phase, "malformed_cause", "terminal task cause is empty or oversized", nil)
 	}
-	raw := []byte(e.Cause)
+	raw := []byte(artifacts.ScreenTaskCause(e.Cause))
 	if e.Error != "States.TaskFailed" {
 		if failures, ok, err := parseECSFailures(raw); err != nil {
 			return taskCause{}, nil, failure(phase, "malformed_failures", "terminal task cause Failures are malformed", nil)

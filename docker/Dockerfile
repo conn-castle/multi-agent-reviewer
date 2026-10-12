@@ -41,6 +41,7 @@ ADD --checksum=sha256:17d5edf3b7377f5927cb2fcaf962c412065824db167b6a4ed1d9afadb6
     --chmod=0555 \
     https://github.com/conn-castle/agent-layer/releases/download/v0.24.3/al-linux-amd64 \
     /usr/local/bin/al
+RUN install -m 0444 /dev/null /opt/mar/native-container
 COPY schemas /opt/mar/schemas
 WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]

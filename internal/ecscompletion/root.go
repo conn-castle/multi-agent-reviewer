@@ -1,0 +1,99 @@
+package ecscompletion
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+)
+
+// Root holds the capability only in root memory. It is never an environment
+// assignment, log field, command argument, or retained completion artifact.
+type Root struct{ capability, broker string }
+
+// Begin is called before native work. The hard exit bounds root even if a
+// cancelled SDK or deferred cleanup hangs after early completion. It shares
+// PR1's original deadline transport and the original SFN stage entry bound.
+func Begin(ctx context.Context) (context.Context, func(), *Root, error) {
+	token, broker := os.Getenv(TokenEnv), os.Getenv(BrokerEnv)
+	_ = os.Unsetenv(TokenEnv)
+	if token == "" && broker == "" {
+		return ctx, func() {}, nil, nil
+	}
+	if token == "" || broker == "" || os.Geteuid() != 0 {
+		return ctx, func() {}, nil, errors.New("trusted ECS completion configuration is invalid")
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, os.Getenv(DeadlineEnv))
+	if err != nil || !time.Now().Before(deadline) {
+		return ctx, func() {}, nil, errors.New("trusted ECS completion deadline expired or invalid")
+	}
+	deadlineCause := context.DeadlineExceeded
+	if v := os.Getenv("MAR_EXECUTION_DEADLINE"); v != "" {
+		original, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil || !time.Now().Before(original) {
+			return ctx, func() {}, nil, errors.New("original review execution deadline expired or invalid")
+		}
+		if !original.After(deadline) {
+			deadline = original
+			deadlineCause = cloudstage.ErrExecutionDeadline
+		}
+	}
+	if deadline.After(time.Now().Add(time.Hour)) {
+		return ctx, func() {}, nil, errors.New("trusted ECS completion deadline exceeds original hour")
+	}
+	// The callback cap must retain the original hour's cause when it binds;
+	// a shorter native/stage deadline keeps its own ordinary failure cause.
+	bounded, cancel := context.WithDeadlineCause(ctx, deadline, deadlineCause)
+	timer := time.AfterFunc(time.Until(deadline), func() { os.Exit(1) })
+	return bounded, func() { timer.Stop(); cancel() }, &Root{capability: capability(token), broker: broker}, nil
+}
+
+func (r *Root) Complete(ctx context.Context, mode string, raw []byte) error {
+	if r == nil {
+		return nil
+	}
+	work, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := reviewer.VerifyContainerNativeTerminated(); err != nil {
+		return errors.New("native termination proof failed before ECS completion")
+	}
+	arn, err := telemetry.TaskARN(work)
+	if err != nil || arn == "" {
+		return errors.New("canonical task identity unavailable before ECS completion")
+	}
+	cfg, err := config.LoadDefaultConfig(work)
+	if err != nil {
+		return errors.New("trusted ECS completion client unavailable")
+	}
+	store, _, err := artifacts.LoadDefault(work)
+	if err != nil {
+		return errors.New("trusted ECS completion result store unavailable")
+	}
+	sum, err := cloudstage.CompletionResult(work, mode, raw, store)
+	if err != nil {
+		return errors.New("exact committed result unavailable before ECS completion")
+	}
+	payload, err := json.Marshal(Request{TaskARN: arn, Capability: r.capability, NativeTerminated: true, ResultSHA256: sum})
+	if err != nil {
+		return errors.New("trusted ECS completion request invalid")
+	}
+	defer clear(payload)
+	out, err := lambda.NewFromConfig(cfg).Invoke(work, &lambda.InvokeInput{FunctionName: aws.String(r.broker), Payload: payload}, func(o *lambda.Options) { o.RetryMaxAttempts = 1 })
+	if err != nil || out == nil || out.FunctionError != nil || out.StatusCode != 200 {
+		return errors.New("trusted ECS completion delivery failed; awaiting native sync failure path")
+	}
+	var got Result
+	if json.Unmarshal(out.Payload, &got) != nil || got.TaskARN != arn || got.Stage != mode || got.ResultSHA256 != sum {
+		return errors.New("trusted ECS completion acknowledgement invalid")
+	}
+	return nil
+}
