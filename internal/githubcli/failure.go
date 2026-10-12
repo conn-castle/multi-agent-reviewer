@@ -230,3 +230,24 @@ func requestFailure(operation, path string, err error, resp response) *RequestEr
 	}
 	return e
 }
+
+// TransientHTTPFailure admits bounded reporting-helper retries for transport
+// failures and server errors. Timeouts, permission and deterministic failures
+// are terminal; a caller must separately establish operation replay safety.
+func TransientHTTPFailure(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var request *RequestError
+	if !errors.As(err, &request) {
+		return false
+	}
+	switch request.Transport {
+	case "dns", "connection_reset", "connection_refused":
+		return true
+	case "http":
+		return request.Diagnostic.Status == 500 || request.Diagnostic.Status == 502 || request.Diagnostic.Status == 503 || request.Diagnostic.Status == 504
+	default:
+		return false
+	}
+}

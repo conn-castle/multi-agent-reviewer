@@ -162,6 +162,7 @@ func writeGHToken(token string) error {
 // errStageDeadline identifies expiry of the stage's own bound, as distinct
 // from orchestration stopping the task (signal cancellation).
 var errStageDeadline = errors.New("stage deadline exceeded")
+var errLocalExecutionCeiling = errors.New("local review execution ceiling exceeded")
 
 func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeoutCause(ctx, limit, errStageDeadline)
@@ -176,6 +177,10 @@ func logEndedDeadline(ctx context.Context, stage string, attrs ...any) {
 	ended := "task_canceled"
 	if errors.Is(context.Cause(ctx), errStageDeadline) {
 		ended = "stage_deadline"
+	} else if errors.Is(context.Cause(ctx), ErrExecutionDeadline) {
+		ended = "execution_deadline"
+	} else if errors.Is(context.Cause(ctx), errLocalExecutionCeiling) {
+		ended = "local_execution_ceiling"
 	}
 	slog.ErrorContext(ctx, "stage_deadline_ended_work", append([]any{"stage", stage, "deadline", ended}, attrs...)...)
 }
@@ -186,4 +191,57 @@ func loadNormalizationSchemas() (normalize.OperationSchemas, error) {
 		return normalize.OperationSchemas{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "normalized review schema is missing")
 	}
 	return schemas, nil
+}
+
+// ExecutionDeadlineFailure is the Lambda error retained by SFN history when
+// the original execution's hour is exhausted (including a redrive).
+const ExecutionDeadlineFailure = "ExecutionDeadline.timed_out"
+
+// ExecutionContext consumes host-only metadata, derived by SFN from the
+// original Execution.StartTime. It is deliberately absent for local stages,
+// native login, and asynchronous terminal reporting.
+func ExecutionContext(ctx context.Context, value string) (context.Context, context.CancelFunc, error) {
+	if value == "" {
+		return ctx, func() {}, nil
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline is invalid"}
+	}
+	// Forward skew is a validation allowance, never additional work time.
+	if deadline.After(time.Now().Add(time.Hour + 5*time.Second)) {
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline exceeds one hour plus the five-second clock skew allowance; verify the execution timestamp and clock synchronization"}
+	}
+	// The timestamp comes from the orchestration clock. Keep the original
+	// absolute bound and a local one-hour ceiling; clock skew can only shorten
+	// work, never reject a valid timestamp or grant more time.
+	local, cancelLocal := context.WithTimeoutCause(ctx, time.Hour, errLocalExecutionCeiling)
+	bounded, cancelExecution := WithExecutionDeadline(local, deadline)
+	cancel := func() { cancelExecution(); cancelLocal() }
+	if !time.Now().Before(deadline) {
+		cancel()
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Message: "original review execution hour exhausted", Cause: context.DeadlineExceeded}
+	}
+	return bounded, cancel, nil
+}
+
+// executionDeadlineKey carries the original execution cap across the host and
+// Lambda stage contexts without confusing it with an individual stage timeout.
+type executionDeadlineKey struct{}
+
+var ErrExecutionDeadline = errors.New("original review execution deadline exceeded")
+
+func WithExecutionDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if prior, ok := ctx.Value(executionDeadlineKey{}).(time.Time); ok && prior.Before(deadline) {
+		deadline = prior
+	}
+	ctx = context.WithValue(ctx, executionDeadlineKey{}, deadline)
+	return context.WithDeadlineCause(ctx, deadline, ErrExecutionDeadline)
+}
+
+// ExecutionBound identifies the original cap without confusing it with an
+// individual native or Lambda stage's timeout.
+func ExecutionBound(ctx context.Context) (time.Time, bool) {
+	deadline, ok := ctx.Value(executionDeadlineKey{}).(time.Time)
+	return deadline, ok
 }

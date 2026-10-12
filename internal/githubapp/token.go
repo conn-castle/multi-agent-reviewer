@@ -23,6 +23,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
 // The mint sentinels are MAR-authored failures, so a stage reports the fixed
@@ -62,7 +63,7 @@ type Config struct {
 	InstallationID int64
 }
 
-// Client has one bounded HTTP dependency and never retries a mint request.
+// Client has one bounded HTTP dependency. Only reporting token mints retry.
 type Client struct {
 	Config Config
 	HTTP   *http.Client
@@ -90,7 +91,13 @@ func (c Client) MintPublication(ctx context.Context, repository, privateKey stri
 // pull-request write permission to reactions on a PR, even though its reaction
 // endpoint and accepted-permissions header call the resource an issue.
 func (c Client) MintReporting(ctx context.Context, repository, privateKey string) (string, error) {
-	return c.mint(ctx, repository, privateKey, map[string]string{"checks": "write", "pull_requests": "write"})
+	var token string
+	err := retry.Do(ctx, "github_reporting_token", func() error {
+		var err error
+		token, err = c.mint(ctx, repository, privateKey, map[string]string{"checks": "write", "pull_requests": "write"})
+		return err
+	}, githubcli.TransientHTTPFailure)
+	return token, err
 }
 
 func (c Client) mint(ctx context.Context, repository, privateKey string, permissions map[string]string) (string, error) {

@@ -954,7 +954,7 @@ test("admission skips finish before Fargate and accepted work carries a verified
   const states = live.States as Record<string, Record<string, any>>;
   const mode = states[String(live.StartAt)];
   expect(mode.Type).toBe("Choice");
-  const admission = states[mode.Default];
+  const admission = states[states[mode.Default].Next];
   expect(admission.Resource).toBe("arn:aws:states:::lambda:invoke");
   expect(admission.Output).toContain("$states.result.Payload.handoff");
   const decision = states[admission.Next];
@@ -970,7 +970,7 @@ test("admission skips finish before Fargate and accepted work carries a verified
       expect(request.Value).toContain(
         '"admission": $exists($states.input.admission)',
       );
-      const report = states[next.Next];
+      const report = states[states[next.Next].Next];
       expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
       expect(states[report.Next].Type).toBe("Map");
     } else {
@@ -992,11 +992,11 @@ test("admission skips finish before Fargate and accepted work carries a verified
   expect(admission.Catch).toEqual([
     {
       ErrorEquals: ["States.ALL"],
-      Next: expect.stringMatching(/ReportPreparationFailure$/),
+      Next: expect.stringMatching(/ReportPreparationFailureBudget$/),
       Output: expect.stringContaining('"stage": "admission"'),
     },
   ]);
-  const report = states[admission.Catch[0].Next];
+  const report = states[states[admission.Catch[0].Next].Next];
   expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
   expect(admission.Catch[0].Output).toContain("$states.errorOutput.Error");
   expect(report.Arguments.Payload.workflow_failure).toBe(
@@ -1094,8 +1094,8 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     },
     ScheduleExpression: Match.absent(),
   });
-  // Terminal events retry delivery for an hour, and each asynchronous
-  // invocation retries twice, so a transient reporting failure is recovered.
+  // Terminal event delivery remains bounded to an hour; the asynchronous
+  // reporter never replays application errors. Safe dependency helpers retry.
   const reportingId = Object.keys(
     template.findResources("AWS::Lambda::Function"),
   ).find((id) => id.startsWith("ReviewStatus"))!;
@@ -1112,7 +1112,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   });
   template.hasResourceProperties("AWS::Lambda::EventInvokeConfig", {
     FunctionName: { Ref: reportingId },
-    MaximumRetryAttempts: 2,
+    MaximumRetryAttempts: 0,
   });
   const policies = JSON.stringify(
     Object.entries(template.findResources("AWS::IAM::Policy")).filter(([id]) =>
@@ -1189,11 +1189,6 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     )!,
   );
   const states = live.States as Record<string, Record<string, unknown>>;
-  const reportErrors = reportContract(["report-errors"], {}) as {
-    artifact_transfer: string;
-    service: string;
-  };
-  const retriedReports: Array<Record<string, unknown>> = [];
   const checkReporting = (all: Record<string, Record<string, unknown>>) => {
     for (const [name, state] of Object.entries(all)) {
       if (state.Resource !== "arn:aws:states:::lambda:invoke") continue;
@@ -1204,29 +1199,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       if (name.endsWith("Admission")) continue;
       if (name.endsWith("ReportExtraction")) {
         expect(state.Output).toContain('"extraction_status"');
-        // Only the reporter's transient artifact-transfer and AWS service
-        // failures are rerun with backoff; deterministic ReportFailed
-        // classes go to the Catch.
-        const retried = (state.Retry as Array<Record<string, unknown>>).filter(
-          (retrier) =>
-            (retrier.ErrorEquals as string[]).some(
-              (error) =>
-                error.startsWith("ReportFailed.") ||
-                error.startsWith("States."),
-            ),
-        );
-        expect(retried).toEqual([
-          expect.objectContaining({
-            ErrorEquals: [reportErrors.artifact_transfer, reportErrors.service],
-            IntervalSeconds: expect.any(Number),
-            BackoffRate: expect.any(Number),
-            MaxAttempts: expect.any(Number),
-          }),
-        ]);
-        expect(retried[0].IntervalSeconds).toBeGreaterThan(0);
-        expect(retried[0].BackoffRate).toBeGreaterThan(1);
-        expect(retried[0].MaxAttempts).toBeGreaterThan(0);
-        retriedReports.push(state);
+        expect(state.Retry).toEqual([lambdaInvocationRetry]);
         expect(state.Catch).toEqual([
           expect.objectContaining({
             ErrorEquals: ["States.ALL"],
@@ -1293,38 +1266,15 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     map.ItemProcessor as { States: Record<string, Record<string, unknown>> }
   ).States;
   checkReporting(branches);
-  // The reporter logs its final in-process attempt at WARN only while a
-  // workflow rerun remains, so retries_remaining counts down to 0 exactly as
-  // the ReportFailed retrier's attempts are used.
-  expect(retriedReports.length).toBeGreaterThan(0);
-  for (const state of retriedReports) {
-    const payload = (state.Arguments as { Payload: Record<string, unknown> })
-      .Payload;
-    const maxAttempts = (
-      state.Retry as Array<{ ErrorEquals: string[]; MaxAttempts: number }>
-    ).find((retrier) =>
-      retrier.ErrorEquals.includes(reportErrors.service),
-    )!.MaxAttempts;
-    for (const [retryCount, remaining] of [
-      [0, maxAttempts],
-      [maxAttempts, 0],
-    ]) {
-      expect(
-        await evaluateField(payload.retries_remaining, {
-          context: { State: { RetryCount: retryCount } },
-        }),
-      ).toBe(remaining);
-    }
-  }
   for (const [name, state] of Object.entries(branches)) {
     if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") continue;
     const next = branches[String(state.Next)];
     if (/Extract(?:Retry\d)?$/.test(name)) {
-      expect(String(state.Next)).toMatch(/ReportExtraction$/);
+      expect(String(state.Next)).toMatch(/ReportExtractionBudget$/);
       continue;
     }
     expect(next.Type).toBe("Pass");
-    expect(branches[String(next.Next)].Resource).toBe(
+    expect(branches[String(branches[String(next.Next)].Next)].Resource).toBe(
       "arn:aws:states:::lambda:invoke",
     );
   }
@@ -1422,7 +1372,7 @@ test("join reports both decisions without changing the handoff or blocking on te
       [gate.Choices[0].Next, "passed"],
       [gate.Default, "blocked"],
     ]) {
-      const report = states[target];
+      const report = states[states[target].Next];
       expect(report.Type).toBe("Task");
       expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
       expect(report.Arguments.Payload.join).toEqual({
@@ -1563,7 +1513,8 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
     // task payloads are rejected by the typed Lambda input, not coerced into
     // missing results. The reference engine is not an AWS task evaluator.
     if (!Array.isArray(results)) continue;
-    const report = states[actual ? gate.Choices[0].Next : gate.Default];
+    const capture = states[actual ? gate.Choices[0].Next : gate.Default];
+    const report = states[capture.Next];
     expect(report.Arguments.Payload.join.decision).toBe(
       passed ? "passed" : "blocked",
     );
@@ -1580,7 +1531,9 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
       const payload = plain(
         await evaluateField(report.Arguments.Payload, {
           input,
-          context: { Execution: { Id: EXECUTION } },
+          context: {
+            Execution: { Id: EXECUTION, StartTime: "2026-10-11T11:00:00.000Z" },
+          },
         }),
       );
       expect(reportContract(["join"], payload)).toEqual({
@@ -1649,19 +1602,22 @@ function plain(value: unknown): unknown {
 async function evaluateField(
   value: unknown,
   states: Record<string, unknown>,
+  variables: Record<string, unknown> = {},
 ): Promise<unknown> {
   if (typeof value === "string") {
     return value.startsWith("{%") && value.endsWith("%}")
-      ? jsonata(value.slice(2, -2)).evaluate({}, { states })
+      ? jsonata(value.slice(2, -2)).evaluate({}, { states, ...variables })
       : value;
   }
   if (Array.isArray(value)) {
-    return Promise.all(value.map((item) => evaluateField(item, states)));
+    return Promise.all(
+      value.map((item) => evaluateField(item, states, variables)),
+    );
   }
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value)) {
-      out[key] = await evaluateField(item, states);
+      out[key] = await evaluateField(item, states, variables);
     }
     return out;
   }
@@ -1717,7 +1673,7 @@ async function runBranch(
   );
   const processor = map.ItemProcessor;
   const context = {
-    Execution: { Id: EXECUTION },
+    Execution: { Id: EXECUTION, StartTime: "2026-10-11T11:00:00.000Z" },
     Map: { Item: { Value: item, Index: 0 } },
     // Retries are modelled as the final outcome, so each call is a first try.
     State: { RetryCount: 0 },
@@ -1736,6 +1692,11 @@ async function runStateGraph(
   respond: (call: BranchCall) => TaskOutcome,
 ): Promise<{ result: any; calls: BranchCall[]; visited: string[] }> {
   const calls: BranchCall[] = [];
+  context.Execution = {
+    StartTime: "2026-10-11T11:00:00.000Z",
+    ...context.Execution,
+  };
+  const variables: Record<string, unknown> = {};
   let name: string = processor.StartAt;
   const visited: string[] = [];
   for (let step = 0; step < 50; step++) {
@@ -1758,6 +1719,10 @@ async function runStateGraph(
         calls,
         visited,
       };
+    context.State = {
+      ...context.State,
+      EnteredTime: "2026-10-11T12:00:00.000Z",
+    };
     const states = { input, context };
     if (state.Type === "Choice") {
       let next: string | undefined = state.Default;
@@ -1776,11 +1741,17 @@ async function runStateGraph(
       continue;
     }
     if (state.Type === "Pass") {
+      Object.assign(
+        variables,
+        await evaluateField(state.Assign ?? {}, states, variables),
+      );
       input = plain(
         await evaluateField(state.Output ?? "{% $states.input %}", states),
       );
     } else if (state.Type === "Task") {
-      const args = plain(await evaluateField(state.Arguments, states));
+      const args = plain(
+        await evaluateField(state.Arguments, states, variables),
+      );
       const kind = kindOf(state, args);
       const index = calls.filter((call) => call.kind === kind).length;
       const call = { state: name, kind, index, args };
@@ -2197,7 +2168,8 @@ test("each branch extracts after its own review and maps every outcome to a type
             : null,
         },
         // A first try, so every ReportFailed rerun remains.
-        retries_remaining: 2,
+        stage_started_at: "2026-10-11T12:00:00.000Z",
+        execution_deadline: "2026-10-11T12:00:00.000Z",
       });
       // Extraction failures never reach the native launch reconciler.
       const afterReview = calls.slice(calls.indexOf(extracts[0]));
@@ -2253,7 +2225,10 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
       let failureCause = "";
       const { result, calls, visited } = await runStateGraph(
         { ...definition, StartAt: start },
-        { Execution: { Id: EXECUTION }, State: { RetryCount: 0 } },
+        {
+          Execution: { Id: EXECUTION, StartTime: "2026-10-11T11:00:00.000Z" },
+          State: { RetryCount: 0 },
+        },
         execution,
         (call) => {
           if (call.kind === "normalize") {
@@ -2711,7 +2686,7 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
         }
       name = next;
     }
-    const report = top[name];
+    const report = top[top[name].Next];
     expect(report.Type).toBe("Task");
     expect(report.Arguments.Payload.fixture_join).toBe(true);
     return top[report.Next];
@@ -2844,7 +2819,7 @@ test("synthesized extraction handoff round-trips the actual Go reporting API", a
       });
       expect(result).toEqual(serializedBranch);
       expect(decoded.execution_arn).toBe(EXECUTION);
-      expect(decoded.retries_remaining).toBe(2);
+      expect(decoded.stage_started_at).toBe("2026-10-11T12:00:00.000Z");
     }
   }
 }, 60000);
@@ -3086,221 +3061,94 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   expect(described).not.toContain("Connection");
 });
 
-// Retried errors that end an attempt only after the task may have run to its
-// deadline, so each retry can spend another full TimeoutSeconds plus backoff.
-// Lambda service, generic, and SDK client exceptions can be raised after the
-// function ran (for example when the invoke response is lost), so they count
-// as full reruns, as do the handlers' own retryable failures.
-const RERUN_ERRORS = [
-  "States.TaskFailed",
-  "ReconciliationTransient",
-  "ReportFailed.artifact_transfer_failed",
-  "ReportFailed.service",
-  "Sandbox.Timedout",
-  "Lambda.ServiceException",
-  "Lambda.AWSLambdaException",
-  "Lambda.SdkClientException",
-];
-// Invocation throttling and RunTask API failures end an attempt before work
-// starts, so each retry adds only its backoff delay. Reporting runs with
-// reserved concurrency one, so throttling backoff on report states is routine.
-const PRE_START_ERRORS = [
-  "Lambda.TooManyRequestsException",
-  "ECS.AmazonECSException",
-  "ECS.ServerException",
-  "AmazonECS.Unknown",
-];
-// A relaunch follows only a review task that failed to start. ECS, not this
-// stack, decides how long that failed launch takes (provisioning plus a failed
-// image pull), so the budget reserves this assumed time for each one.
-const FAILED_LAUNCH_ALLOWANCE_SECONDS = 5 * 60;
+const lambdaInvocationRetry = {
+  ErrorEquals: [
+    "Lambda.TooManyRequestsException",
+    "Lambda.ServiceException",
+    "Lambda.AWSLambdaException",
+    "Lambda.SdkClientException",
+  ],
+  IntervalSeconds: 1,
+  BackoffRate: 2,
+  MaxDelaySeconds: 2,
+  JitterStrategy: "FULL",
+  MaxAttempts: 2,
+};
 
-// Worst-case seconds one Task state can occupy: its deadline, plus the maximum
-// backoff of every retry, plus a full deadline for each retry that can follow
-// work.
-function worstCase(state: any): number {
-  let seconds = state.TimeoutSeconds as number;
-  expect(seconds).toBeGreaterThan(0);
-  for (const retrier of state.Retry ?? []) {
-    const errors = retrier.ErrorEquals as string[];
-    // An unclassified retrier (for example States.ALL) has no bound here.
-    for (const error of errors)
-      expect([...RERUN_ERRORS, ...PRE_START_ERRORS]).toContain(error);
-    const reruns = errors.some((error) => RERUN_ERRORS.includes(error));
-    let interval = retrier.IntervalSeconds ?? 1;
-    for (let retry = 0; retry < (retrier.MaxAttempts ?? 3); retry++) {
-      seconds +=
-        Math.min(interval, retrier.MaxDelaySeconds ?? Infinity) +
-        (reruns ? state.TimeoutSeconds : 0);
-      interval *= retrier.BackoffRate ?? 2;
-    }
-  }
-  return seconds;
-}
-
-test("sequential stage deadlines leave headroom inside the workflow deadline", () => {
-  const machines = boundMachines(synth());
-  for (const [machine, definition] of Object.entries(machines)) {
-    const top = definition.States as Record<string, any>;
-    const map = Object.values(top).find((state) => state.Type === "Map");
-    const branch = map.ItemProcessor.States as Record<string, any>;
-    // Stage bounds this budget is derived from.
-    const ecs: Record<string, number> = {};
-    walkStates(definition, (name, state) => {
-      if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
-      const stage =
-        /(Prepare|Review\d|Extract(?:Retry\d)?|Normalize(?:Retry\d)?|Finalize)$/.exec(
-          name,
-        )![1];
-      const key = stage.startsWith("Review")
-        ? "Review"
-        : stage.startsWith("Extract")
-          ? "Extract"
-          : stage.startsWith("Normalize")
-            ? "Normalize"
-            : stage;
-      ecs[key] = Math.max(ecs[key] ?? 0, state.TimeoutSeconds as number);
-    });
-    expect(ecs).toEqual({
-      Prepare: 15 * 60,
-      Review: 45 * 60,
-      Extract: 45 * 60,
-      Normalize: 45 * 60,
-      Finalize: 5 * 60,
-    });
-    // Every top-level Task on the success path. A failure report is followed
-    // only by its Fail state, replacing (never adding to) the later stages.
-    const path = Object.entries(top)
-      .filter(([name]) => !name.endsWith("ReportRecovery"))
-      .map(([, state]) => state)
-      .filter(
-        (state) => state.Type === "Task" && top[state.Next]?.Type !== "Fail",
-      )
-      .map(worstCase);
-    // One branch: every launch attempt but the last fails to start and is
-    // relaunched, the last runs a full review, and each attempt reconciles.
-    const one = (pattern: RegExp) =>
-      Math.max(
-        ...Object.entries(branch)
-          .filter(([name]) => pattern.test(name))
-          .map(([, state]) => worstCase(state)),
-      );
-    const reviews = Object.keys(branch).filter((name) =>
-      /MachineClaudeReview\d+$/.test(name),
+test("all hosted reviews share a one-hour ceiling and independent parallel stage budgets", async () => {
+  const template = synthCanary();
+  for (const resource of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
+    const definition = JSON.parse(
+      binding(resource.Properties.DefinitionString),
     );
-    const reconciles = Object.entries(branch)
-      .filter(([name]) => /MachineClaudeReconcile\d+$/.test(name))
-      .map(([, state]) => worstCase(state));
-    expect(reviews).toHaveLength(3);
-    expect(reconciles).toHaveLength(3);
-    const failedLaunches = reviews.length - 1;
-    path.push(
-      one(/Review\d+$/),
-      ...reconciles,
-      ...["ReportProvider", "Extract", "ReportExtraction"]
-        .filter((suffix) =>
-          Object.keys(branch).some((name) => name.endsWith(suffix)),
-        )
-        .map((suffix) => one(new RegExp(`${suffix}$`))),
-    );
-    const worstPath = path.reduce((sum, seconds) => sum + seconds, 0);
-    // The roster limit (10 enabled reviewers) is below the Map's concurrency,
-    // so every branch runs in one wave and one branch bounds the Map.
+    if (!JSON.stringify(definition).includes("MachinePrepare")) continue;
+    expect(definition.TimeoutSeconds).toBe(3600);
+    const map = Object.values(definition.States as Record<string, any>).find(
+      (s) => s.Type === "Map",
+    ) as any;
     expect(map.MaxConcurrency).toBe(40);
-    // Hand-computed from the stage bounds above, as deadline plus maximum
-    // backoff plus a full deadline for each rerun:
-    // - Admission: four 65 s attempts plus 14 (2 + 4 + 8).
-    // - Prepare, Normalize and Extract each add 155 s of RunTask backoff
-    //   (5 + 10 + 20 + 40 + 80); Review has no retrier.
-    // - Finalize 300 plus three reruns (15 + 30 + 60 s backoff) plus 155.
-    // - Each progress report and ReportProvider: six 100 s attempts plus 62
-    //   (2 + ... + 32).
-    // - ReportExtraction: seven 100 s attempts plus 90 (2 + 4 + 8 + 16 + 30
-    //   + 30, capped at 30) for Lambda errors, then two more 100 s attempts
-    //   plus 30 (10 + 20) for artifact transfer or AWS service failures,
-    //   which share one retrier and so one rerun budget.
-    // - Three reconciles of four 35 s attempts plus 14 s backoff.
-    // The fixture machine has no admission or progress reports, but retains
-    // the join through one reporting task.
-    const reportExtraction = 7 * 100 + 90 + (2 * 100 + 30);
-    const expected =
-      machine === "live"
-        ? 4 * 65 +
-          14 +
-          (900 + 155) +
-          4 * (6 * 100 + 62) +
-          (2700 + 155) +
-          (4 * 300 + 105 + 155) +
-          2700 +
-          3 * 154 +
-          (6 * 100 + 62) +
-          (2700 + 155) +
-          reportExtraction
-        : 900 +
-          155 +
-          (2700 + 155) +
-          (4 * 300 + 105 + 155) +
-          2700 +
-          3 * 154 +
-          reportExtraction +
-          (6 * 100 + 62) +
-          (2700 + 155);
-    const normalizeLaunches = Object.entries(top).filter(([name]) =>
-      /Normalize(?:Retry[23])?$/.test(name),
-    );
-    const normalizeProbes = Object.entries(top).filter(([name]) =>
-      /NormalizeRetryProbe\d+$/.test(name),
-    );
-    const normalizeWaits = Object.entries(top).filter(([name]) =>
-      /NormalizeRetryWait\d+$/.test(name),
-    );
-    expect(normalizeLaunches).toHaveLength(3);
-    expect(normalizeProbes).toHaveLength(2);
-    expect(normalizeWaits.map(([, state]) => state.Seconds)).toEqual([15, 30]);
-    // Top-level Task enumeration already includes all three launches and both
-    // probes; only explicit Wait states still need adding to the path budget.
-    const normalizeExtraTasks = 2 * (2700 + 155) + 2 * (7 * 100 + 90);
-    expect({ machine, worstPath }).toEqual({
-      machine,
-      worstPath: expected + normalizeExtraTasks,
+    expect(map.TimeoutSeconds).toBeUndefined();
+    // Every branch shares the execution ceiling. Native stage maxima stay
+    // unchanged even though their sequential sum can exceed that ceiling.
+    walkStates(definition, (_name, state) => {
+      if (state.Resource === "arn:aws:states:::ecs:runTask.sync") {
+        expect(JSON.stringify(state.Retry ?? [])).not.toContain(
+          "States.TaskFailed",
+        );
+      }
     });
-    const extractRetryProbes = Object.entries(branch)
-      .filter(([name]) => /ExtractRetryProbe\d+$/.test(name))
-      .map(([, state]) => {
-        // Probes contend for the same serialized reporter as terminal
-        // extraction reports, so they need the same invocation retry policy.
-        expect(state.Retry).toEqual([
-          {
-            ErrorEquals: [
-              "Lambda.TooManyRequestsException",
-              "Lambda.ServiceException",
-              "Lambda.AWSLambdaException",
-              "Lambda.SdkClientException",
-            ],
-            IntervalSeconds: 2,
-            BackoffRate: 2,
-            MaxDelaySeconds: 30,
-            JitterStrategy: "FULL",
-            MaxAttempts: 6,
-          },
-        ]);
-        return worstCase(state);
-      });
-    const extractRetryWaits = Object.entries(branch)
-      .filter(([name]) => /ExtractRetryWait\d+$/.test(name))
-      .map(([, state]) => state.Seconds as number);
-    expect(extractRetryProbes).toHaveLength(2);
-    expect(extractRetryWaits).toEqual([15, 30]);
-    const retryBudget =
-      extractRetryProbes.reduce((sum, seconds) => sum + seconds, 0) +
-      extractRetryWaits.reduce((sum, seconds) => sum + seconds, 0) +
-      2 * one(/Extract$/);
-    expect(
-      worstPath +
-        normalizeWaits.reduce((sum, [, state]) => sum + state.Seconds, 0) +
-        retryBudget +
-        failedLaunches * FAILED_LAUNCH_ALLOWANCE_SECONDS,
-    ).toBeLessThan(definition.TimeoutSeconds);
+    const checkScope = async (states: Record<string, any>) => {
+      for (const [name, task] of Object.entries(states)) {
+        if (task.Resource !== "arn:aws:states:::lambda:invoke") continue;
+        expect(task.Retry).toEqual([lambdaInvocationRetry]);
+        const capture = states[`${name}Budget`];
+        expect(capture.Type).toBe("Pass");
+        expect(capture.Next).toBe(name);
+        const entered = "2026-10-11T12:00:00.000Z";
+        const untrusted = {
+          stage_started_at: "2099-01-01T00:00:00Z",
+          execution_deadline: "2099-01-01T00:00:00Z",
+        };
+        const variables = (await evaluateField(capture.Assign, {
+          input: untrusted,
+          context: { State: { EnteredTime: entered } },
+        })) as Record<string, unknown>;
+        for (const retryCount of [0, 1, 2]) {
+          const payload = (await evaluateField(
+            task.Arguments.Payload,
+            {
+              input: {
+                ...untrusted,
+                launch_failure: { Error: "ECS.ServerException" },
+              },
+              context: {
+                State: {
+                  RetryCount: retryCount,
+                  EnteredTime: "2026-10-11T12:00:20.000Z",
+                },
+                Execution: {
+                  Id: EXECUTION,
+                  StartTime: "2026-10-11T11:00:00.000Z",
+                },
+              },
+            },
+            variables,
+          )) as any;
+          expect(payload.stage_started_at).toBe(entered);
+          expect(payload.execution_deadline).toBe("2026-10-11T12:00:00.000Z");
+          expect(payload.retries_remaining).toBeUndefined();
+        }
+      }
+    };
+    await checkScope(definition.States);
+    await checkScope(map.ItemProcessor.States);
+    const branchTasks = Object.values(
+      map.ItemProcessor.States as Record<string, any>,
+    ).filter((s) => s.Resource === "arn:aws:states:::ecs:runTask.sync");
+    expect(branchTasks.length).toBeGreaterThan(0);
+    for (const task of branchTasks) expect(task.TimeoutSeconds).toBe(2700);
   }
 });
 
@@ -3404,42 +3252,12 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
       expect(payload.expected_image).toBeDefined();
       expect(payload.image_digest).toBeDefined();
       expect(payload.expected_execution_role).toBeDefined();
-      // The handler logs WARN only while the workflow will still retry.
-      const maxAttempts = (state.Retry as Array<{ MaxAttempts: number }>)[0]
-        .MaxAttempts;
-      for (const [retryCount, remaining] of [
-        [0, maxAttempts],
-        [maxAttempts, 0],
-      ]) {
-        expect(
-          await evaluateField(payload.retries_remaining, {
-            context: { State: { RetryCount: retryCount } },
-          }),
-        ).toBe(remaining);
-      }
       expect(state.Output).toContain('"reconciliation"');
       expect(state.Output).toContain("$sift");
       expect(state.Output).not.toMatch(
         /\$merge\(\[\$states\.input,\s*\{\s*"reconciliation"/,
       );
-      // Deterministic classified failures are not re-invoked: States.TaskFailed
-      // would match every handler error type. A function timeout is retried
-      // because the handler's own deadline normally reports it as transient.
-      expect(state.Retry).toEqual([
-        {
-          ErrorEquals: [
-            "ReconciliationTransient",
-            "Sandbox.Timedout",
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-            "Lambda.TooManyRequestsException",
-          ],
-          IntervalSeconds: 2,
-          BackoffRate: 2,
-          MaxAttempts: 3,
-        },
-      ]);
+      expect(state.Retry).toEqual([lambdaInvocationRetry]);
       expect(JSON.stringify(state.Catch)).toContain("$states.errorOutput");
       expect(JSON.stringify(state.Catch)).toContain("reconciliation_failure");
       expect(JSON.stringify(state.Catch)).toContain("$sift");
@@ -3504,7 +3322,7 @@ test("every reconciler is bound to its paired ECS task and actual container imag
           (branch) =>
             branch.Resource === "arn:aws:states:::ecs:runTask.sync" &&
             branch.Catch?.some(
-              (caught: { Next: string }) => caught.Next === name,
+              (caught: { Next: string }) => caught.Next === `${name}Budget`,
             ),
         );
         expect(sources).toHaveLength(1);
@@ -4518,7 +4336,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
   });
   expect(snapshot.functions.reporting.reserved_concurrency).toBe(1);
   expect(snapshot.workflow).toEqual({
-    timeout_seconds: 32400,
+    timeout_seconds: 3600,
     provider_concurrency: 40,
     platform_version: "LATEST",
   });
@@ -4870,7 +4688,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
     const parsed = parseDefinition(def);
     let ecsTasks = 0;
     let mapSelectors = 0;
-    walkStates(parsed, (name, state) => {
+    walkStates(parsed, (_name, state) => {
       if (state.Type === "Map") {
         mapSelectors += 1;
         const selector = JSON.stringify(
@@ -4924,12 +4742,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
           expect(errors).toContain("ECS.ServerException");
           expect(errors).toContain("AmazonECS.Unknown");
         }
-        const isFinalizer = name.includes("Finalize");
-        if (isFinalizer) {
-          expect(errors).toContain("States.TaskFailed");
-        } else {
-          expect(errors).not.toContain("States.TaskFailed");
-        }
+        expect(errors).not.toContain("States.TaskFailed");
         for (const caught of catches) {
           if (
             caught.Output?.includes("launch_failure") ||
@@ -4949,13 +4762,13 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
   }
 });
 
-test("workflow controls fixture mode and leaves deadline headroom", () => {
+test("workflow controls fixture mode and bounds elapsed review time", () => {
   const template = synth();
   for (const def of machineDefinitions(template).filter((def) =>
     def.includes("MachinePrepare"),
   )) {
     const parsed = parseDefinition(def);
-    expect(parsed.TimeoutSeconds).toBe(9 * 60 * 60);
+    expect(parsed.TimeoutSeconds).toBe(60 * 60);
     const fixtureMachine = def.includes("FixtureMachinePrepare");
     walkStates(parsed, (name, state) => {
       if (
@@ -5197,8 +5010,10 @@ test("recovery skips admission and retained native work but schedules every extr
   expect(await evaluateField(mode.Choices[0].Condition, { input: {} })).toBe(
     false,
   );
-  expect(top[mode.Default].Resource).toBe("arn:aws:states:::lambda:invoke");
-  const recoveryReport = top[mode.Choices[0].Next];
+  expect(top[top[mode.Default].Next].Resource).toBe(
+    "arn:aws:states:::lambda:invoke",
+  );
+  const recoveryReport = top[top[mode.Choices[0].Next].Next];
   const map = top[recoveryReport.Next];
   expect(map.Type).toBe("Map");
   const branch = map.ItemProcessor;
@@ -5524,4 +5339,111 @@ test("resume canary injects its usage limit into the original attempt only", asy
     fixture: false,
     skip_github: false,
   });
+});
+
+test("redrive cannot renew original execution bounds or alter immutable ECS requests", async () => {
+  const template = synthCanary();
+  const original = "2026-10-11T10:00:00.000Z";
+  const redrive = "2026-10-11T12:00:00.000Z";
+  const malicious = {
+    execution_deadline: "2099-01-01T00:00:00Z",
+    stage_started_at: redrive,
+  };
+  const context = {
+    Execution: {
+      Id: EXECUTION,
+      StartTime: original,
+      RedriveTime: redrive,
+      RedriveCount: 1,
+    },
+    State: { EnteredTime: redrive, RetryCount: 0 },
+  };
+  for (const resource of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
+    const definition = JSON.parse(
+      binding(resource.Properties.DefinitionString),
+    );
+    const review = JSON.stringify(definition).includes("MachinePrepare");
+    const check = async (states: Record<string, any>) => {
+      for (const [name, task] of Object.entries(states)) {
+        if (task.Resource === "arn:aws:states:::lambda:invoke") {
+          const variables = (await evaluateField(
+            states[`${name}Budget`].Assign,
+            { input: malicious, context },
+          )) as Record<string, unknown>;
+          const payload = (await evaluateField(
+            task.Arguments.Payload,
+            { input: malicious, context },
+            variables,
+          )) as any;
+          expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
+          expect(payload.stage_started_at).toBe(redrive);
+          // Existing task catches handle typed expiry locally: no new Fail.
+          expect(task.Catch[0].ErrorEquals).toContain("States.ALL");
+        }
+        if (task.Resource === "arn:aws:states:::ecs:runTask.sync") {
+          const env =
+            task.Arguments.Overrides.ContainerOverrides[0].Environment;
+          const bound = env.find(
+            (v: any) => v.Name === "MAR_EXECUTION_DEADLINE",
+          );
+          if (!review) {
+            expect(bound).toBeUndefined();
+            continue;
+          }
+          expect(
+            await evaluateField(bound.Value, { input: malicious, context }),
+          ).toBe("2026-10-11T11:00:00.000Z");
+          const request = env.find(
+            (v: any) => v.Name === "MAR_CLOUD_REQUEST",
+          ).Value;
+          expect(request).not.toContain("execution_deadline");
+          if (task.Catch)
+            expect(JSON.stringify(task.Catch)).toContain("States.ALL");
+        }
+        if (task.Type === "Map") await check(task.ItemProcessor.States);
+      }
+    };
+    await check(definition.States);
+  }
+});
+
+test("expired branches retain local catches and do not run extraction or abort siblings", async () => {
+  const item = {
+    provider: "claude",
+    reviewer_id: "claude-medium",
+    provider_attempt_id: "a0000000000000001",
+  };
+  const execution = {
+    run_id: "r0000000000000001",
+    bucket: "mar-artifacts",
+    repository: "acme/widgets",
+    pull_number: 7,
+    normalization_attempt_id: "n0000000000000001",
+    providers: [item],
+  };
+  for (const definition of Object.values(boundMachines(synth()))) {
+    const { result, calls } = await runBranch(
+      definition,
+      execution,
+      item,
+      (call) => {
+        if (call.kind === "review")
+          return {
+            error: {
+              Error: "States.TaskFailed",
+              Cause: "host exited before work",
+            },
+          };
+        if (call.kind === "extract")
+          throw new Error("expired branch started extraction");
+        return { error: { Error: "ExecutionDeadline.timed_out" } };
+      },
+    );
+    expect(result.reconciliation).toBe("unreconciled");
+    expect(result.unreconciled_error).toBe("ExecutionDeadline.timed_out");
+    expect(result.orchestration).toBeUndefined(); // returns the Map item, no uncaught Fail
+    expect(calls.some((c) => c.kind === "extract")).toBe(false);
+  }
 });

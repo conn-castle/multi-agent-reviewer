@@ -71,17 +71,11 @@ interface StageTask {
   timeoutSeconds?: number;
 }
 
-// The workflow deadline must exceed the worst sequential stage path so the
-// reconciliation gate and reporting run before Step Functions ends the
-// execution as TIMED_OUT. That path counts every task deadline, each retry
-// that can rerun work (including Lambda service and client exceptions, which
-// can follow a completed invocation), the maximum backoff of every retrier
-// (reporting runs with reserved concurrency one, so its throttling retries are
-// routine), and an allowance for each failed launch that precedes a relaunch,
-// whose duration ECS rather than this stack decides. The roster limit of 10
-// enabled reviewers keeps every branch in one Map wave.
+// One elapsed wall-clock ceiling covers admission, parallel branches, and
+// publication. Stage maxima need not fit: Standard execution timeout ends the
+// execution, uses existing .sync cancellation, and reports TIMED_OUT.
 const WORKFLOW_RUNTIME = {
-  timeout_seconds: 9 * 60 * 60,
+  timeout_seconds: 60 * 60,
   provider_concurrency: 40,
   platform_version: "LATEST",
 };
@@ -640,7 +634,8 @@ export class ReviewerStack extends cdk.Stack {
       // Serialize only brief status writes, never native reviews. Each invocation
       // reloads canonical state so delayed events cannot overwrite newer status.
       reservedConcurrentExecutions: 1,
-      retryAttempts: 2,
+      // Never replay an application failure, including an ambiguous Check POST.
+      retryAttempts: 0,
       environment: {
         MAR_EXECUTION_PREFIX: `arn:${this.partition}:states:${this.region}:${this.account}:execution:`,
         MAR_BUCKET: bucket.bucketName,
@@ -1107,8 +1102,8 @@ export class ReviewerStack extends cdk.Stack {
         authTasks[provider],
         modelSg,
         20 * 60,
-        false,
         "{% $string($states.input) %}",
+        false,
         false,
       );
       connectionMachines[provider] = new sfn.StateMachine(
@@ -2084,7 +2079,6 @@ function reviewDefinition(
     opts.prepare,
     opts.prepareSg,
     15 * 60,
-    false,
     prepareRequest(),
   );
   const map = new sfn.Map(scope, `${id}Providers`, {
@@ -2111,7 +2105,6 @@ function reviewDefinition(
     opts.finalize,
     opts.finalizerSg,
     5 * 60,
-    true,
     aggregateRequest(injectsOutcomes(opts), opts.fixture),
   );
   const failed = new sfn.Fail(scope, `${id}Failed`, {
@@ -2204,24 +2197,12 @@ function reviewDefinition(
       Resource: "arn:aws:states:::lambda:invoke",
       Arguments: {
         FunctionName: opts.admission.functionArn,
-        Payload: "{% $states.input %}",
+        Payload: `{% $merge([$states.input, {"stage_started_at": $${id}AdmissionStartedAt, "execution_deadline": $fromMillis($toMillis($states.context.Execution.StartTime) + ${WORKFLOW_RUNTIME.timeout_seconds * 1000})}]) %}`,
       },
       Output:
         '{% $merge([$states.input, {"admission_result": $states.result.Payload, "admission": $states.result.Payload.handoff}]) %}',
       TimeoutSeconds: 65,
-      Retry: [
-        {
-          ErrorEquals: [
-            "Lambda.TooManyRequestsException",
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-          ],
-          IntervalSeconds: 2,
-          MaxAttempts: 3,
-          BackoffRate: 2,
-        },
-      ],
+      Retry: [LAMBDA_INVOCATION_RETRY],
     },
   });
   (admit as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -2290,7 +2271,7 @@ function reviewDefinition(
     ),
     reportThen(scope, `${id}ReportRecovery`, opts.reporting, map),
   );
-  mode.otherwise(admit);
+  mode.otherwise(captureLambdaStart(scope, `${id}Admission`, admit));
   if (opts.canaryRepository === undefined) return mode;
   // Operator starts and their recoveries serve only the configured
   // repository; anything else fails before any stage runs.
@@ -2467,33 +2448,47 @@ function branch(
   return reuse.otherwise(reviewChoice);
 }
 
-// The reporter's Lambda error types for its transient failures
-// (cmd/review-status lambdaError): a failed artifact transfer,
-// ReportFailed.<reviewer.ArtifactTransfer>, and an unclassified AWS service
-// failure such as a DescribeExecution throttle,
-// ReportFailed.<reviewstatus.ServiceFailureClass>.
-const REPORT_TRANSFER_FAILED = "ReportFailed.artifact_transfer_failed";
-const REPORT_SERVICE_FAILED = "ReportFailed.service";
-// Workflow reruns of one extraction report after a transient reporter
-// failure; also passed to the reporter as retries_remaining so its final
-// in-process attempt logs WARN while a rerun will follow.
-const REPORT_RETRY_ATTEMPTS = 2;
-
-// Extraction reports and retry probes invoke the same serialized reporter.
-// Keep their Lambda invocation retries aligned; handler failures are separate.
-const REPORTER_INVOCATION_RETRY = {
+// Only Lambda invocation failures retry. A retry may follow executed work,
+// so every attempt also receives the once-captured original stage start.
+const LAMBDA_INVOCATION_RETRY = {
   ErrorEquals: [
     "Lambda.TooManyRequestsException",
     "Lambda.ServiceException",
     "Lambda.AWSLambdaException",
     "Lambda.SdkClientException",
   ],
-  IntervalSeconds: 2,
+  IntervalSeconds: 1,
   BackoffRate: 2,
-  MaxDelaySeconds: 30,
+  MaxDelaySeconds: 2,
   JitterStrategy: "FULL",
-  MaxAttempts: 6,
+  MaxAttempts: 2,
 };
+
+// Assign before invocation rather than on the retried Task: neither a caller's
+// input nor another attempt can reset this stage's budget. Unique variables
+// also keep Map branches independent of parent reporting stages.
+function captureLambdaStart(
+  scope: Construct,
+  id: string,
+  task: sfn.CustomState,
+): sfn.Chain {
+  return sfn.Chain.start(
+    new sfn.Pass(scope, `${id}Budget`, {
+      queryLanguage: sfn.QueryLanguage.JSONATA,
+      assign: { [`${id}StartedAt`]: "{% $states.context.State.EnteredTime %}" },
+    }),
+  ).next(task);
+}
+
+// Redrive resets timeout counters, but has a distinct RedriveTime. Always
+// derive the absolute bound from the original execution context, never input.
+function executionDeadline(): string {
+  return `{% $fromMillis($toMillis($states.context.Execution.StartTime) + ${WORKFLOW_RUNTIME.timeout_seconds * 1000}) %}`;
+}
+
+function lambdaStartedAt(id: string): string {
+  return `{% $${id}StartedAt %}`;
+}
 
 // The extraction task exits 0 for verified success, a committed failed
 // manifest, and a skipped native failure alike, so the trusted reporting reader
@@ -2504,7 +2499,7 @@ function reportExtraction(
   id: string,
   fn: lambda.IFunction,
   next: sfn.IChainable,
-): sfn.CustomState {
+): sfn.Chain {
   const report = new sfn.CustomState(scope, id, {
     stateJson: {
       Type: "Task",
@@ -2513,39 +2508,19 @@ function reportExtraction(
       Arguments: {
         FunctionName: fn.functionArn,
         Payload: {
+          stage_started_at: lambdaStartedAt(id),
+          execution_deadline: executionDeadline(),
           execution_arn: "{% $states.context.Execution.Id %}",
           // Host-owned task failure fields match the reporting API.
           extraction:
             '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id, "task_failure": $exists($states.input.extraction_failure) ? {"error": $states.input.extraction_failure.Error, "cause": $exists($states.input.extraction_failure.Cause) ? $states.input.extraction_failure.Cause : ""} : null} %}',
-          // RetryCount is the state's retry count. The AWS documentation does
-          // not say whether Lambda invocation retries add to it; if they do,
-          // this undercounts the reruns left, so the reporter may log ERROR
-          // before a rerun but never WARN before none.
-          retries_remaining: `{% ${REPORT_RETRY_ATTEMPTS} - $states.context.State.RetryCount %}`,
         },
       },
       // Accept the status only for this branch's identity and native outcome.
       Output:
         '{% $merge([$states.input, {"extraction_status": $states.result.Payload.branch.reviewer_id = $states.input.reviewer_id and $states.result.Payload.branch.provider = $states.input.provider and $states.result.Payload.branch.provider_attempt_id = $states.input.provider_attempt_id and $states.result.Payload.branch.reconciliation = "recorded" ? $states.result.Payload.branch.extraction : "failed"}]) %}',
       TimeoutSeconds: 100,
-      // Jitter spreads branches that finish together and transient service
-      // failures instead of retrying them in lockstep.
-      Retry: [
-        REPORTER_INVOCATION_RETRY,
-        {
-          // The reporter retries a storage or AWS service failure in process
-          // for only a few seconds. A longer S3 outage or Step Functions
-          // throttling gets these spaced reruns before the branch is recorded
-          // with extraction_report_error. Reruns reload canonical state and
-          // recording is idempotent. Other ReportFailed classes are
-          // deterministic and are not retried.
-          ErrorEquals: [REPORT_TRANSFER_FAILED, REPORT_SERVICE_FAILED],
-          IntervalSeconds: 10,
-          BackoffRate: 2,
-          JitterStrategy: "FULL",
-          MaxAttempts: REPORT_RETRY_ATTEMPTS,
-        },
-      ],
+      Retry: [LAMBDA_INVOCATION_RETRY],
     },
   });
   (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -2555,7 +2530,7 @@ function reportExtraction(
       '{% $merge([$states.input, {"extraction_report_error": $states.errorOutput.Error}]) %}',
   });
   report.next(next);
-  return report;
+  return captureLambdaStart(scope, id, report);
 }
 
 // Only a trusted pre-start pull verdict admits another launch. Both model
@@ -2597,7 +2572,6 @@ function guardedPullFlow(
       task,
       opts.modelSg,
       45 * 60,
-      false,
       request,
     );
     if (attempt === 0) first = launch;
@@ -2636,7 +2610,9 @@ function guardedPullFlow(
       wait,
     );
     decision.otherwise(exit);
-    probe.addCatch(exit, { outputs: "{% $states.input %}" });
+    (probe.endStates[0] as sfn.CustomState).addCatch(exit, {
+      outputs: "{% $states.input %}",
+    });
     const retryInput = new sfn.Pass(
       scope,
       `${id}${stage}RetryInput${attempt + 1}`,
@@ -2657,7 +2633,7 @@ function stageRetryProbe(
   opts: MachineOpts,
   stage: "Extract" | "Normalize",
   task: StageTask,
-): sfn.CustomState {
+): sfn.Chain {
   const prefix = stage === "Extract" ? "extraction" : "normalization";
   const taskFailure = {
     error: `{% $states.input.${prefix}_failure.Error %}`,
@@ -2695,6 +2671,8 @@ function stageRetryProbe(
       Arguments: {
         FunctionName: opts.extractionStatus.functionArn,
         Payload: {
+          stage_started_at: lambdaStartedAt(id),
+          execution_deadline: executionDeadline(),
           execution_arn: "{% $states.context.Execution.Id %}",
           ...payload,
         },
@@ -2702,12 +2680,12 @@ function stageRetryProbe(
       Output: `{% $merge([$states.input, {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`,
       TimeoutSeconds: 100,
       // Share the least-privileged serialized host probe and invocation budget.
-      Retry: [REPORTER_INVOCATION_RETRY],
+      Retry: [LAMBDA_INVOCATION_RETRY],
     },
   });
   (probe as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
     sfn.QueryLanguage.JSONATA;
-  return probe;
+  return captureLambdaStart(scope, id, probe);
 }
 
 function providerLaunchFlow(
@@ -2743,7 +2721,6 @@ function providerLaunchFlow(
       task,
       opts.modelSg,
       45 * 60,
-      false,
       reviewRequest(injectsOutcomes(opts)),
       false,
     );
@@ -2787,10 +2764,6 @@ function providerLaunchFlow(
   return first!;
 }
 
-// Retries of one launch-reconciliation invocation; also passed to the handler
-// as retries_remaining so it can choose the log level.
-const RECONCILE_RETRY_ATTEMPTS = 3;
-
 function reconcileLaunch(
   scope: Construct,
   id: string,
@@ -2798,7 +2771,7 @@ function reconcileLaunch(
   task: StageTask,
   attempt: number,
   unreconciledNext: sfn.IChainable,
-): sfn.CustomState {
+): sfn.Chain {
   const reconcile = new sfn.CustomState(scope, id, {
     stateJson: {
       Type: "Task",
@@ -2813,6 +2786,8 @@ function reconcileLaunch(
           reviewer_id:
             "{% $exists($states.input.reviewer_id) ? $states.input.reviewer_id : $states.input.provider %}",
           provider_attempt_id: "{% $states.input.provider_attempt_id %}",
+          stage_started_at: lambdaStartedAt(id),
+          execution_deadline: executionDeadline(),
           execution_arn: "{% $states.context.Execution.Id %}",
           error: "{% $states.input.launch_failure.Error %}",
           cause:
@@ -2826,33 +2801,12 @@ function reconcileLaunch(
           image_digest: task.imageDigest,
           launch_attempt: attempt,
           fixture: opts.fixture,
-          // Lets the handler log a retryable failure at WARN while the
-          // workflow will still retry it, and at ERROR on the final attempt.
-          retries_remaining: `{% ${RECONCILE_RETRY_ATTEMPTS} - $states.context.State.RetryCount %}`,
         },
       },
       Output:
         '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation": $states.result.Payload}]) %}',
       TimeoutSeconds: 35,
-      // Only invocation failures, the handler's retryable storage failure, and
-      // a function timeout, which the handler's own earlier deadline normally
-      // turns into ReconciliationTransient; reruns are idempotent.
-      // Deterministic classified failures end the branch as unreconciled.
-      Retry: [
-        {
-          ErrorEquals: [
-            "ReconciliationTransient",
-            "Sandbox.Timedout",
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-            "Lambda.TooManyRequestsException",
-          ],
-          IntervalSeconds: 2,
-          BackoffRate: 2,
-          MaxAttempts: RECONCILE_RETRY_ATTEMPTS,
-        },
-      ],
+      Retry: [LAMBDA_INVOCATION_RETRY],
     },
   });
   (reconcile as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -2861,7 +2815,7 @@ function reconcileLaunch(
     outputs:
       '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation_failure": $states.errorOutput, "reconciliation": {"status": "unreconciled", "failure": $states.errorOutput}}]) %}',
   });
-  return reconcile;
+  return captureLambdaStart(scope, id, reconcile);
 }
 
 function reportThen(
@@ -2890,6 +2844,8 @@ function reportThen(
       Arguments: {
         FunctionName: fn.functionArn,
         Payload: {
+          stage_started_at: lambdaStartedAt(id),
+          execution_deadline: executionDeadline(),
           execution_arn: "{% $states.context.Execution.Id %}",
           failed,
           workflow_failure:
@@ -2913,19 +2869,7 @@ function reportThen(
       },
       Output: output,
       TimeoutSeconds: 100,
-      Retry: [
-        {
-          ErrorEquals: [
-            "Lambda.TooManyRequestsException",
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-          ],
-          IntervalSeconds: 2,
-          BackoffRate: 2,
-          MaxAttempts: 5,
-        },
-      ],
+      Retry: [LAMBDA_INVOCATION_RETRY],
     },
   });
   (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -2934,7 +2878,7 @@ function reportThen(
   // execution history, but cannot change the underlying review's outcome.
   report.addCatch(next, { outputs: "{% $states.input %}" });
   report.next(next);
-  return report;
+  return captureLambdaStart(scope, id, report);
 }
 
 function ecsTask(
@@ -2945,9 +2889,9 @@ function ecsTask(
   task: StageTask,
   sg: ec2.ISecurityGroup,
   timeoutSeconds: number,
-  retry: boolean,
   request: string = "{% $string($states.input) %}",
   retryTransient = true,
+  reviewExecution = true,
 ): sfn.CustomState {
   task.timeoutSeconds = timeoutSeconds;
   const state: Record<string, unknown> = {
@@ -2976,6 +2920,14 @@ function ecsTask(
                 Name: "MAR_CLOUD_REQUEST",
                 Value: request,
               },
+              ...(reviewExecution
+                ? [
+                    {
+                      Name: "MAR_EXECUTION_DEADLINE",
+                      Value: executionDeadline(),
+                    },
+                  ]
+                : []),
             ],
           },
         ],
@@ -2984,8 +2936,7 @@ function ecsTask(
     TimeoutSeconds: timeoutSeconds,
     Output: "{% $states.input %}",
   };
-  // Pre-start ECS API/capacity transients only. Model stages must not retry
-  // States.TaskFailed; the finalizer may retry deterministic task failure.
+  // Pre-start ECS API/capacity transients only; executed task failures never replay.
   const retries: Array<Record<string, unknown>> = [
     {
       ErrorEquals: [
@@ -2998,14 +2949,6 @@ function ecsTask(
       BackoffRate: 2.0,
     },
   ];
-  if (retry) {
-    retries.push({
-      ErrorEquals: ["States.TaskFailed"],
-      IntervalSeconds: 15,
-      MaxAttempts: 3,
-      BackoffRate: 2.0,
-    });
-  }
   if (retryTransient) state.Retry = retries;
   const custom = new sfn.CustomState(scope, id, { stateJson: state });
   // CustomState does not take queryLanguage, so Catch Output is omitted unless set.

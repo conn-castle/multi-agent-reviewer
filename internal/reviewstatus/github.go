@@ -12,6 +12,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
 const CheckName = "Multi-Agent Review"
@@ -42,7 +43,18 @@ type Output struct {
 	Summary string `json:"summary"`
 }
 
+// Only reads and idempotent Check updates retry. Check/reaction creation is a
+// single POST attempt; later invocations reconcile by exact external ID.
 func (g GitHub) request(ctx context.Context, method, path string, body, result any) error {
+	if method == "GET" || method == "PATCH" {
+		return retry.Do(ctx, "github_reporting_"+method, func() error {
+			return g.requestOnce(ctx, method, path, body, result)
+		}, githubcli.TransientHTTPFailure)
+	}
+	return g.requestOnce(ctx, method, path, body, result)
+}
+
+func (g GitHub) requestOnce(ctx context.Context, method, path string, body, result any) error {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)

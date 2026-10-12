@@ -850,3 +850,110 @@ func TestReleaseInterruptedBeforePreparationStillReportsFailure(t *testing.T) {
 		t.Fatalf("interruption before snapshot: %+v", c)
 	}
 }
+
+func TestWholeExecutionTimeoutPreservesCompletedSiblingAndMissingTail(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview"), entered(2, "ClaudeReview")}
+	progress := h.report(t)
+	if progress.Status != "in_progress" {
+		t.Fatalf("progress=%+v", progress)
+	}
+	h.provider(0, "success")
+	h.extraction(0, nil)
+	h.execution.description.Status = types.ExecutionStatusTimedOut
+	// A whole-execution timeout need not produce TaskTimedOut or a branch
+	// completion. Standard execution status is the terminal authority.
+	terminal := h.report(t)
+	if terminal.Status != "completed" || terminal.Conclusion != "timed_out" || len(h.checks) != 1 {
+		t.Fatalf("terminal=%+v checks=%d", terminal, len(h.checks))
+	}
+	for _, text := range []string{"**codex:** finished successfully", "**claude:** failed to record a completion outcome", "**Normalization:** did not run", "**Publication and history:** did not run", "workflow timed out"} {
+		if !strings.Contains(terminal.Output.Summary, text) {
+			t.Fatalf("missing %q:\n%s", text, terminal.Output.Summary)
+		}
+	}
+}
+
+func TestRedriveDeadlineFailureRemainsTimedOutAndPublicationStillWins(t *testing.T) {
+	for _, status := range []types.ExecutionStatus{types.ExecutionStatusFailed, types.ExecutionStatusSucceeded} {
+		for _, published := range []bool{false, true} {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = status
+			h.execution.description.StartDate = aws.Time(time.Now().Add(-2 * time.Hour))
+			h.execution.description.RedriveDate = aws.Time(time.Now())
+			h.execution.history = []types.HistoryEvent{entered(1, "ReviewMachineReportPrepared"), {Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed, TaskFailedEventDetails: &types.TaskFailedEventDetails{Error: aws.String(cloudstage.ExecutionDeadlineFailure)}}}
+			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
+			check := h.report(t) // asynchronous terminal reporting remains allowed
+			want := "timed_out"
+			if published {
+				want = "success"
+			}
+			if check.Conclusion != want || check.Status != "completed" {
+				t.Fatalf("status=%s published=%t check=%+v", status, published, check)
+			}
+		}
+	}
+}
+
+func TestRedriveECSFailureUsesOriginalHourAndPublicationWins(t *testing.T) {
+	started := time.Now().Add(-2 * time.Hour)
+	for _, afterHour := range []bool{false, true} {
+		for _, published := range []bool{false, true} {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = types.ExecutionStatusFailed
+			h.execution.description.StartDate = aws.Time(started)
+			h.execution.description.RedriveDate = aws.Time(time.Now())
+			failedAt := started.Add(time.Hour - time.Second)
+			if afterHour {
+				failedAt = started.Add(time.Hour + time.Second)
+			}
+			h.execution.history = []types.HistoryEvent{
+				entered(1, "ReviewMachinePrepare"),
+				{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed,
+					Timestamp: aws.Time(failedAt), TaskFailedEventDetails: &types.TaskFailedEventDetails{ResourceType: aws.String("ecs"), Error: aws.String("States.TaskFailed")}},
+			}
+			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
+			check := h.report(t)
+			want := "failure"
+			if afterHour {
+				want = "timed_out"
+			}
+			if published {
+				want = "success"
+			}
+			if check.Conclusion != want {
+				t.Fatalf("after_hour=%t published=%t conclusion=%s want=%s", afterHour, published, check.Conclusion, want)
+			}
+		}
+	}
+}
+
+func TestLateNonECSFailuresDoNotExhaustOriginalHour(t *testing.T) {
+	for _, tc := range []struct{ service, code string }{
+		{"lambda", "ReportFailed.github"},
+		{"lambda", "AdmissionFailed.invalid_request"},
+		{"lambda", "States.TaskFailed"},
+		{"ecs", "ResourceInitializationError"},
+		{"ecs", "ECS.AmazonECSException"},
+		{"", "States.TaskFailed"},
+	} {
+		t.Run(tc.service+"/"+tc.code, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = types.ExecutionStatusFailed
+			h.execution.description.StartDate = aws.Time(time.Now().Add(-2 * time.Hour))
+			h.execution.description.RedriveDate = aws.Time(time.Now())
+			h.execution.history = []types.HistoryEvent{
+				entered(1, "ReviewMachineReportPrepared"),
+				{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed, Timestamp: aws.Time(time.Now()),
+					TaskFailedEventDetails: &types.TaskFailedEventDetails{ResourceType: aws.String(tc.service), Error: aws.String(tc.code)}},
+			}
+			if check := h.report(t); check.Conclusion != "failure" {
+				t.Fatalf("unrelated late error became %s", check.Conclusion)
+			}
+		})
+	}
+}

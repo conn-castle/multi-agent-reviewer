@@ -10,10 +10,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +48,37 @@ func TestReportingTokenHasOnlyReportingPermissions(t *testing.T) {
 				t.Fatalf("extra=%v err=%v", extra, err)
 			}
 		})
+	}
+}
+
+type mintTransportFixture struct {
+	calls    int
+	failures int
+}
+
+func (f *mintTransportFixture) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls++
+	if f.calls <= f.failures {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "synthetic DNS failure", Name: "fixture.invalid"}}
+	}
+	body, _ := json.Marshal(map[string]any{"token": "test", "expires_at": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339),
+		"repository_selection": "selected", "repositories": []map[string]string{{"full_name": "acme/repo"}},
+		"permissions": map[string]string{"checks": "write", "pull_requests": "write"}})
+	return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(string(body))), Header: make(http.Header)}, nil
+}
+
+func TestReportingMintTransportRetriesRecoverAndExhaust(t *testing.T) {
+	key := testKey(t, false)
+	for _, failures := range []int{2, 3} {
+		fixture := &mintTransportFixture{failures: failures}
+		client := Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, HTTP: &http.Client{Transport: fixture}}
+		token, err := client.MintReporting(context.Background(), "repo", key)
+		if fixture.calls != 3 || (err == nil) != (failures == 2) {
+			t.Fatalf("failures=%d calls=%d token=%q error=%v", failures, fixture.calls, token, err)
+		}
+		if failures == 3 && !errors.Is(err, ErrMintTransport) {
+			t.Fatalf("missing mint transport classification: %v", err)
+		}
 	}
 }
 
@@ -324,5 +357,56 @@ func TestAppJWTFailuresAreAuthoredClassSentences(t *testing.T) {
 	jwt, err := AppJWT(1, testKey(t, false), now)
 	if err != nil || strings.Count(jwt, ".") != 2 {
 		t.Fatalf("jwt=%q err=%v", jwt, err)
+	}
+}
+
+func TestReportingMintRetriesAreBoundedAndScoped(t *testing.T) {
+	key := testKey(t, false)
+	for _, tc := range []struct {
+		name                        string
+		status, failures, wantCalls int
+		reporting, success          bool
+	}{
+		{"reporting recovers", 503, 2, 3, true, true},
+		{"reporting exhausted", 502, 3, 3, true, false},
+		{"reporting permission", 403, 1, 1, true, false},
+		{"publication unchanged", 503, 1, 1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if calls <= tc.failures {
+					w.WriteHeader(tc.status)
+					return
+				}
+				w.WriteHeader(201)
+				json.NewEncoder(w).Encode(map[string]any{"token": "test", "expires_at": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339), "repository_selection": "selected", "repositories": []map[string]string{{"full_name": "acme/repo"}}, "permissions": map[string]string{"checks": "write", "pull_requests": "write"}})
+			}))
+			defer server.Close()
+			client := Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, APIURL: server.URL}
+			var err error
+			if tc.reporting {
+				_, err = client.MintReporting(context.Background(), "repo", key)
+			} else {
+				_, err = client.MintPublication(context.Background(), "repo", key)
+			}
+			if (err == nil) != tc.success || calls != tc.wantCalls {
+				t.Fatalf("calls=%d error=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestReportingMintTimeoutIsNotRetried(t *testing.T) {
+	key := testKey(t, false)
+	var calls atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); <-release }))
+	defer server.Close()
+	_, err := (Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, APIURL: server.URL, HTTP: &http.Client{Timeout: 20 * time.Millisecond}}).MintReporting(context.Background(), "repo", key)
+	close(release)
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("calls=%d error=%v", calls.Load(), err)
 	}
 }

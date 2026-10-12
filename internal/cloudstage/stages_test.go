@@ -21,6 +21,95 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
+func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
+	records := captureStageLogs(t)
+	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), errLocalExecutionCeiling)
+	defer cancel()
+	logEndedDeadline(ctx, "review")
+	record := onlyRecord(t, records(), "stage_deadline_ended_work")
+	if record["deadline"] != "local_execution_ceiling" || record["level"] != "ERROR" {
+		t.Fatalf("local safety cap mislabeled: %v", record)
+	}
+}
+
+func TestExecutionDeadlineValidationAllowanceDoesNotExtendWork(t *testing.T) {
+	for _, remaining := range []time.Duration{time.Minute, time.Hour + time.Millisecond, time.Hour + 4900*time.Millisecond, time.Hour + 5*time.Second} {
+		before := time.Now()
+		original := before.Add(remaining)
+		ctx, cancel, err := ExecutionContext(context.Background(), original.Format(time.RFC3339Nano))
+		if err != nil {
+			t.Fatalf("remaining=%s rejected: %v", remaining, err)
+		}
+		end, _ := ctx.Deadline()
+		captured, ok := ExecutionBound(ctx)
+		cancel()
+		if !ok || !captured.Equal(original) || end.After(original) || end.After(time.Now().Add(time.Hour)) {
+			t.Fatalf("remaining=%s original=%s captured=%s effective=%s", remaining, original, captured, end)
+		}
+	}
+}
+
+func TestExecutionDeadlineRejectsInvalidMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		want        reviewer.Classification
+	}{
+		{"beyond skew", time.Now().Add(time.Hour + 6*time.Second).Format(time.RFC3339Nano), reviewer.InvalidRequest},
+		{"minute beyond hour", time.Now().Add(time.Hour + time.Minute).Format(time.RFC3339Nano), reviewer.InvalidRequest},
+		{"two hours", time.Now().Add(2 * time.Hour).Format(time.RFC3339Nano), reviewer.InvalidRequest},
+		{"year 3000", "3000-01-01T00:00:00Z", reviewer.InvalidRequest},
+		{"malformed", "not-a-timestamp", reviewer.InvalidRequest},
+		{"expired", time.Now().Add(-time.Second).Format(time.RFC3339Nano), reviewer.TimedOut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel, err := ExecutionContext(context.Background(), tc.value)
+			cancel()
+			if reviewer.Classify(err) != tc.want {
+				t.Fatalf("classification=%s error=%v", reviewer.Classify(err), err)
+			}
+			if _, ok := ExecutionBound(ctx); ok {
+				t.Fatal("rejected metadata returned an active execution bound")
+			}
+			if tc.name == "beyond skew" || tc.name == "year 3000" {
+				if message := reviewer.FailureMessage(err); !strings.Contains(message, "five-second clock skew allowance") || !strings.Contains(message, "verify") {
+					t.Fatalf("validation failure is not actionable: %s", message)
+				}
+			}
+		})
+	}
+}
+
+func TestExecutionContextRetainsParentBoundAndCause(t *testing.T) {
+	for _, cause := range []error{ErrExecutionDeadline, context.DeadlineExceeded, errLocalExecutionCeiling} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			parentEnd := time.Now().Add(20 * time.Millisecond)
+			parent, cancel := context.WithDeadlineCause(context.Background(), parentEnd, cause)
+			defer cancel()
+			if cause == ErrExecutionDeadline {
+				var stop context.CancelFunc
+				parent, stop = WithExecutionDeadline(parent, parentEnd)
+				defer stop()
+			}
+			original := time.Now().Add(time.Hour)
+			ctx, stop, err := ExecutionContext(parent, original.Format(time.RFC3339Nano))
+			defer stop()
+			captured, ok := ExecutionBound(ctx)
+			want := original
+			if cause == ErrExecutionDeadline {
+				want = parentEnd
+			}
+			end, _ := ctx.Deadline()
+			if err != nil || !ok || !captured.Equal(want) || !end.Equal(parentEnd) {
+				t.Fatalf("original=%s captured=%s end=%s err=%v", original, captured, end, err)
+			}
+			<-ctx.Done()
+			if !errors.Is(context.Cause(ctx), cause) {
+				t.Fatalf("cause=%v want=%v", context.Cause(ctx), cause)
+			}
+		})
+	}
+}
+
 func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	want := errors.New("installation is unavailable")
 	raw := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)

@@ -127,9 +127,9 @@ func invokeLambda(ctx context.Context, r Reconciler, event Event) (Result, error
 func errorType(err error) string { return reflect.TypeOf(err).Elem().Name() }
 
 // A storage call that hangs until the Lambda deadline must end early enough to
-// return the retryable type and retain its failure record, instead of letting
-// the sandbox time out (Sandbox.Timedout is not retried).
-func TestHandleRawRetriesWorkCutOffByTheHandlerDeadline(t *testing.T) {
+// return the terminal transient type and retain its failure record before
+// the sandbox times out.
+func TestHandleRawRecordsWorkCutOffByTheHandlerDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		store   func(*memoryStore, Event) (artifacts.Store, func() string)
@@ -147,8 +147,6 @@ func TestHandleRawRetriesWorkCutOffByTheHandlerDeadline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, event := fixture(t)
 			store, retained := tc.store(memory, event)
-			remaining := 2
-			event.RetriesRemaining = &remaining
 			parent := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-9"})
 			// The Lambda deadline leaves 150ms of work before the reserve.
 			ctx, cancel := context.WithTimeout(parent, deadlineReserve+150*time.Millisecond)
@@ -156,7 +154,7 @@ func TestHandleRawRetriesWorkCutOffByTheHandlerDeadline(t *testing.T) {
 			logs := captureReconcileLogs(t)
 			_, err := invokeLambda(ctx, Reconciler{Store: store, ECR: fakeECR{}}, event)
 			if err == nil || errorType(err) != "ReconciliationTransient" {
-				t.Fatalf("hung storage call was not retryable: %T %v", err, err)
+				t.Fatalf("hung storage call lost its transient classification: %T %v", err, err)
 			}
 			if ctx.Err() != nil {
 				t.Fatal("handler did not return before the Lambda deadline")
@@ -165,8 +163,8 @@ func TestHandleRawRetriesWorkCutOffByTheHandlerDeadline(t *testing.T) {
 				t.Fatalf("transient message lost its classification: %v", err)
 			}
 			record := logs.one(t, "provider_reconciliation_failure")
-			assertFields(t, record, map[string]any{"level": "WARN", "phase": "canonical_run", "code": "run_manifest_read_failed", "retryable": true,
-				"reason": "handler_deadline", "retries_remaining": float64(2), "lambda_request_id": "lambda-request-9"})
+			assertFields(t, record, map[string]any{"level": "ERROR", "phase": "canonical_run", "code": "run_manifest_read_failed", "retryable": true,
+				"reason": "handler_deadline", "lambda_request_id": "lambda-request-9"})
 			service, _ := record["service"].(map[string]any)
 			assertFields(t, service, tc.service)
 			diagnostic := retained()
@@ -178,7 +176,7 @@ func TestHandleRawRetriesWorkCutOffByTheHandlerDeadline(t *testing.T) {
 }
 
 // A deterministic failure that merely happens near the deadline stays
-// deterministic: only a failure caused by the expiry is retried.
+// deterministic: only a failure caused by the expiry is transient.
 func TestHandleRawKeepsDeterministicFailuresNearTheDeadline(t *testing.T) {
 	store, event := fixture(t)
 	event.Error = "States.Timeout"
@@ -191,9 +189,9 @@ func TestHandleRawKeepsDeterministicFailuresNearTheDeadline(t *testing.T) {
 }
 
 // Concurrent invocations for one attempt race on the immutable manifest. An S3
-// 409 conflict, or a failed readback of the winner's object, can succeed on
-// retry and must be retried; only a verified content mismatch is final.
-func TestHandleRawRetriesUnsettledManifestRaces(t *testing.T) {
+// 409 conflict or unreadable winner remains a transient failure; a verified
+// content mismatch is deterministic. Both failures are terminal for the branch.
+func TestHandleRawClassifiesUnsettledManifestRaces(t *testing.T) {
 	for _, tc := range []struct {
 		name, phase, code, serviceCode string
 		setup                          func(*fakeS3, string)
@@ -234,73 +232,46 @@ func TestHandleRawRetriesUnsettledManifestRaces(t *testing.T) {
 			if service, _ := record["service"].(map[string]any); service["code"] != tc.serviceCode {
 				t.Fatalf("service diagnosis lost: %v", record)
 			}
-			// The retry sees the settled race and completes.
-			delete(client.putErr, key)
-			delete(client.getErr, key)
-			delete(client.putRace, key)
-			delete(client.objects, key)
-			if result, err := invokeLambda(context.Background(), r, event); err != nil || result.Status != "recorded" {
-				t.Fatalf("retry did not complete: %+v %v", result, err)
-			}
 		})
 	}
 }
 
-// A retryable failure the workflow will retry again is WARN; the final (or
-// unknown) attempt and every deterministic failure stay ERROR.
-func TestHandleRawFailureLevelFollowsRemainingRetries(t *testing.T) {
+// All handler failures are terminal for the branch and remain ERROR.
+func TestHandleRawFailuresRemainErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		err       error
-		remaining *int
-		level     string
+		name string
+		err  error
 	}{
-		{name: "retryable with retries left", err: testAPIError{code: "SlowDown", status: 503}, remaining: ptr(1), level: "WARN"},
-		{name: "retryable on the final attempt", err: testAPIError{code: "SlowDown", status: 503}, remaining: ptr(0), level: "ERROR"},
-		{name: "retryable with unknown retries", err: testAPIError{code: "SlowDown", status: 503}, level: "ERROR"},
-		{name: "deterministic with retries left", err: testAPIError{code: "AccessDenied", status: 403}, remaining: ptr(3), level: "ERROR"},
+		{name: "transient", err: testAPIError{code: "SlowDown", status: 503}},
+		{name: "deterministic", err: testAPIError{code: "AccessDenied", status: 403}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, event := fixture(t)
 			key, _ := artifacts.AttemptKey(event.RunID, event.Provider, event.ProviderAttemptID, "manifest.json")
 			store.getErr[key] = tc.err
-			event.RetriesRemaining = tc.remaining
 			logs := captureReconcileLogs(t)
 			if _, err := invokeLambda(context.Background(), Reconciler{Store: store, ECR: fakeECR{}}, event); err == nil {
 				t.Fatal("storage failure succeeded")
 			}
-			record := logs.one(t, "provider_reconciliation_failure")
-			assertFields(t, record, map[string]any{"level": tc.level})
-			if got, ok := record["retries_remaining"]; (tc.remaining != nil) != ok || ok && got != float64(*tc.remaining) {
-				t.Fatalf("retries_remaining=%v in %v", got, record)
-			}
+			assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"level": "ERROR"})
 		})
 	}
 }
 
-// The store's own service_failure record follows the same rule: only an S3
-// failure the reconciler would retry, with retries left, is lowered to WARN
-// (and marked expected_failure); a denial with retries left and a retryable
-// failure on the final or unknown attempt stay ERROR.
-func TestServiceFailureLevelFollowsRetryabilityAndRemainingRetries(t *testing.T) {
+// Storage diagnostics also remain ERROR for transient and deterministic loss.
+func TestServiceFailuresRemainErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		err       error
-		remaining *int
-		level     string
-		expected  bool
+		name string
+		err  error
 	}{
-		{name: "retryable with retries left", err: testAPIError{code: "SlowDown", status: 503}, remaining: ptr(2), level: "WARN", expected: true},
-		{name: "retryable on the final attempt", err: testAPIError{code: "SlowDown", status: 503}, remaining: ptr(0), level: "ERROR"},
-		{name: "retryable with unknown retries", err: testAPIError{code: "SlowDown", status: 503}, level: "ERROR"},
-		{name: "denial with retries left", err: testAPIError{code: "AccessDenied", status: 403}, remaining: ptr(3), level: "ERROR"},
+		{name: "transient", err: testAPIError{code: "SlowDown", status: 503}},
+		{name: "denial", err: testAPIError{code: "AccessDenied", status: 403}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, event := fixture(t)
 			client := newFakeS3(memory.objects)
 			key := "runs/" + event.RunID + "/run-manifest.json"
 			client.getErr[key] = tc.err
-			event.RetriesRemaining = tc.remaining
 			logs := captureReconcileLogs(t)
 			if _, err := invokeLambda(context.Background(), Reconciler{Store: &artifacts.S3{Client: client}, ECR: fakeECR{}}, event); err == nil {
 				t.Fatal("storage failure succeeded")
@@ -315,19 +286,17 @@ func TestServiceFailureLevelFollowsRetryabilityAndRemainingRetries(t *testing.T)
 					continue
 				}
 				found++
-				if record["level"] != tc.level || (record["expected_failure"] == true) != tc.expected {
+				if record["level"] != "ERROR" || record["expected_failure"] == true {
 					t.Fatalf("service_failure = %v", record)
 				}
 			}
 			if found == 0 {
 				t.Fatalf("no service_failure record for %s: %s", key, logs.raw())
 			}
-			assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"level": tc.level})
+			assertFields(t, logs.one(t, "provider_reconciliation_failure"), map[string]any{"level": "ERROR"})
 		})
 	}
 }
-
-func ptr(v int) *int { return &v }
 
 func diagnosticIn(t *testing.T, objects map[string][]byte) string {
 	t.Helper()

@@ -44,11 +44,9 @@ import (
 )
 
 const (
-	// reportAttempts is the in-process retry budget of one reporter invocation.
-	reportAttempts = 3
 	// maxStatusRead bounds one reporting artifact read.
 	maxStatusRead = 1 << 20
-	// reportReserve ends the reporter's work this long before the Lambda
+	// reportReserve ends the reporter's work this long before the original stage
 	// deadline, so a slow attempt still leaves time to log the final failure
 	// and return the typed Lambda error instead of the sandbox timing out.
 	reportReserve = 5 * time.Second
@@ -129,7 +127,15 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 	if mode == "reconcile-launch" {
 		reconciler := launchreconcile.Reconciler{Store: &artifacts.S3{Client: c.S3}, ECR: c.ECR, Identity: env("MAR_RECONCILER_IDENTITY")}
 		return func(ctx context.Context, raw json.RawMessage) (launchreconcile.Result, error) {
+			ctx, raw, cancel, err := rawStageContext(ctx, raw, 30*time.Second)
+			if err != nil {
+				return launchreconcile.Result{}, stageOperationError(err, "ReconciliationFailed")
+			}
+			defer cancel()
 			result, err := reconciler.HandleRaw(ctx, raw)
+			if invocationExecutionTimeout(ctx, err) {
+				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
+			}
 			if err == nil {
 				return result, nil
 			}
@@ -146,7 +152,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			Evidence: &artifacts.S3{Client: c.S3}, SFN: c.SFN,
 			ExecutionPrefix: env("MAR_EXECUTION_PREFIX"), Bucket: env("MAR_BUCKET"),
 		}
-		retrying := retryingReporter{report: reporter.ReportResult, backoff: reportBackoff}
+		handler := reportHandler{report: reporter.ReportResult}
 		return func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
 			// This function has no GitHub credentials or Check permissions. Refuse
 			// mixed events before reading any execution or artifact state.
@@ -154,7 +160,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 				slog.ErrorContext(withInvocation(ctx), "review_extraction_request_rejected", "handler_mode", "extraction", "classification", string(reviewer.InvalidRequest), "reason", "mixed_or_missing_extraction")
 				return reviewstatus.Result{}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "extraction handler accepts only an extraction report or normalization retry probe"}
 			}
-			return retrying.handle(ctx, event)
+			return handler.handle(ctx, event)
 		}, nil
 	}
 	appID, err := strconv.ParseInt(env("MAR_GITHUB_APP_ID"), 10, 64)
@@ -194,7 +200,15 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			},
 		}
 		return func(ctx context.Context, raw json.RawMessage) (cloudstage.AdmissionResult, error) {
+			ctx, raw, cancel, err := rawStageContext(ctx, raw, 60*time.Second)
+			if err != nil {
+				return cloudstage.AdmissionResult{}, stageOperationError(err, "AdmissionFailed")
+			}
+			defer cancel()
 			result, err := cloudstage.Admit(withInvocation(ctx), raw, host)
+			if invocationExecutionTimeout(ctx, err) {
+				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
+			}
 			if err == nil {
 				return result, nil
 			}
@@ -274,13 +288,9 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			return reporter.ReportResult(ctx, event)
 		}
 	}
-	retrying := retryingReporter{report: report, backoff: reportBackoff}
-	return retrying.handle, nil
+	handler := reportHandler{report: report}
+	return handler.handle, nil
 }
-
-// reportBackoff is the production delay before retry attempt+1: linear, so
-// the reportAttempts-1 retries wait 1 s then 2 s.
-func reportBackoff(attempt int) time.Duration { return time.Duration(attempt) * time.Second }
 
 // withInvocation attaches the Lambda request ID so records logged by shared
 // code (service_failure) join this invocation.
@@ -321,138 +331,156 @@ func statusReader(objects objectClient, bucket string) func(context.Context, str
 	}
 }
 
-// retryingReporter retries one reporting invocation in-process with linear
-// backoff, only for a transient failure and only while the work deadline
-// leaves room for another attempt. Each failed attempt is logged; the final
-// one at ERROR, unless the workflow will rerun the report (see
-// workflowRetries).
-type retryingReporter struct {
-	report  func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
-	backoff func(attempt int) time.Duration
+// reportHandler runs reporting once. Dependency retries belong to replay-safe
+// operations; repeating the report can repeat an ambiguous GitHub POST.
+type reportHandler struct {
+	report func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
 }
 
-// handle returns a final failure as a Lambda error whose type is the stable
-// ReportFailed.<classification> name (the Step Functions error name) and
-// whose message is only the MAR-authored failure text, never SDK text.
-func (r retryingReporter) handle(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
+func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
 	ctx = withInvocation(ctx)
 	if arn := reportedExecution(event); arn != "" {
 		ctx = logctx.With(ctx, "execution_arn", arn)
 	}
-	work, cancel := workContext(ctx)
-	defer cancel()
-	var err error
-	var result reviewstatus.Result
-	for attempt := 1; ; attempt++ {
-		attemptCtx := work
-		if attempt < reportAttempts || workflowRetries(event, nil) {
-			// A transient failure of this attempt is retried in process, and
-			// a failure the workflow reruns is retried by Step Functions, so
-			// the report's storage failures are expected; otherwise the final
-			// attempt keeps them at their own level. An attempt that ends
-			// deterministically, or too close to the deadline without a
-			// workflow rerun, is not retried, and its final
-			// review_status_update_failed record is ERROR.
-			inProcess := attempt < reportAttempts
-			attemptCtx = reviewstatus.WithRetriedAttempt(work, func(err error) bool {
-				return inProcess && transientReport(err) || workflowRetries(event, err)
-			})
-		}
-		started := time.Now()
-		result, err = r.report(attemptCtx, event)
-		if err == nil {
-			return result, nil
-		}
-		wait := r.backoff(attempt)
-		skipped := retrySkipped(work, attempt, err, time.Since(started)+wait)
-		logUpdateFailure(ctx, event, result, attempt, skipped == "", "report_failed", skipped, err)
-		if skipped != "" {
-			return result, lambdaError(err)
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-work.Done():
-			timer.Stop()
-			err = &reviewer.Error{Classification: reviewer.TimedOut, Phase: "report", Message: "GitHub reporting deadline exceeded during retry backoff", Cause: errors.Join(work.Err(), err)}
-			logUpdateFailure(ctx, event, result, attempt, false, "deadline_exceeded", "", err)
-			return result, lambdaError(err)
-		case <-timer.C:
-		}
+	stage, cancel, err := stageContext(ctx, event.StageStartedAt, 90*time.Second, event.ExecutionDeadline)
+	if err != nil {
+		logUpdateFailure(ctx, event, reviewstatus.Result{}, err)
+		return reviewstatus.Result{}, err
 	}
+	defer cancel()
+	work, cancelWork := workContext(stage)
+	defer cancelWork()
+	if work.Err() != nil {
+		err := reportContextFailure(stage, context.Cause(work))
+		logUpdateFailure(ctx, event, reviewstatus.Result{}, err)
+		return reviewstatus.Result{}, invocationError(stage, err)
+	}
+	result, err := r.report(work, event)
+	if err != nil {
+		primary := reviewstatus.PrimaryFailure(err)
+		if errors.Is(primary, context.DeadlineExceeded) || errors.Is(primary, context.Canceled) || errors.Is(primary, cloudstage.ErrExecutionDeadline) {
+			err = reportContextFailure(stage, err)
+		}
+		logUpdateFailure(ctx, event, result, err)
+	}
+	return result, invocationError(stage, err)
 }
 
-// workContext bounds the reporter's work to reportReserve before the Lambda
+// A Lambda's existing reserve can end work just before the original hour.
+// Name that bound explicitly, so a caught proactive timeout stays truthful.
+func invocationExecutionTimeout(ctx context.Context, err error) bool {
+	original, ok := cloudstage.ExecutionBound(ctx)
+	bounded, hasDeadline := ctx.Deadline()
+	primary := reviewstatus.PrimaryFailure(err)
+	// Only a failure carrying this context's cause proves attribution. Reading
+	// ctx.Err after cleanup could relabel an earlier dependency timeout.
+	return ok && hasDeadline && original.Equal(bounded) &&
+		errors.Is(primary, cloudstage.ErrExecutionDeadline)
+}
+
+func invocationError(ctx context.Context, err error) error {
+	if invocationExecutionTimeout(ctx, err) {
+		return messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
+	}
+	return lambdaError(err)
+}
+
+func reportContextFailure(ctx context.Context, err error) error {
+	class, phase, message := reviewer.TimedOut, "report", "GitHub reporting deadline exceeded"
+	if invocationExecutionTimeout(ctx, err) {
+		phase, message = "execution_deadline", "original review execution hour exhausted"
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && errors.Is(err, context.Canceled) {
+		class, message = reviewer.Cancelled, "GitHub reporting cancelled"
+	}
+	return &reviewer.Error{Classification: class, Phase: phase, Message: message, Cause: reviewstatus.PrimaryFailure(err)}
+}
+
+// stageContext caps retries at the original host-captured budget and at this
+// invocation's deadline. SFN overwrites metadata from workflow input before
+// invoking. Non-workflow terminal events use the current invocation budget.
+func stageContext(ctx context.Context, started string, budget time.Duration, executionDeadline string) (context.Context, context.CancelFunc, error) {
+	execution, cancelExecution, err := cloudstage.ExecutionContext(ctx, executionDeadline)
+	if err != nil {
+		if reviewer.Classify(err) == reviewer.TimedOut {
+			return ctx, func() {}, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: reviewer.FailureMessage(err)}
+		}
+		return ctx, func() {}, lambdaError(err)
+	}
+	ctx = execution
+	now := time.Now()
+	deadline := now.Add(budget)
+	if started != "" {
+		entered, err := time.Parse(time.RFC3339Nano, started)
+		if err != nil {
+			cancelExecution()
+			return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.invalid_request", Message: "Lambda stage start timestamp is invalid"}
+		}
+		// A remote clock ahead of this invocation cannot grant extra time.
+		// Retries still retain an earlier captured stage deadline.
+		if captured := entered.Add(budget); captured.Before(deadline) {
+			deadline = captured
+		}
+	}
+	bounded, cancelStage := context.WithDeadline(ctx, deadline)
+	cancel := func() { cancelStage(); cancelExecution() }
+	if bounded.Err() != nil {
+		cancel()
+		if errors.Is(bounded.Err(), context.Canceled) {
+			return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.cancelled", Message: "Lambda stage invocation cancelled"}
+		}
+		return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.timed_out", Message: "original Lambda stage budget exhausted"}
+	}
+	return bounded, cancel, nil
+}
+
+// Only reporter-specific metadata failures need renaming. Shared stage and
+// execution timeout names retain their orchestration meaning.
+func stageOperationError(err error, operation string) error {
+	var invocation messages.InvokeResponse_Error
+	if errors.As(err, &invocation) && strings.HasPrefix(invocation.Type, "ReportFailed.") {
+		invocation.Type = operation + strings.TrimPrefix(invocation.Type, "ReportFailed")
+		return invocation
+	}
+	return err
+}
+
+// Remove orchestration-only metadata before strict admission/reconciliation
+// decoding. Invalid JSON still reaches the existing operation-specific parser.
+func rawStageContext(ctx context.Context, raw json.RawMessage, budget time.Duration) (context.Context, json.RawMessage, context.CancelFunc, error) {
+	var fields map[string]json.RawMessage
+	var started, executionDeadline string
+	if json.Unmarshal(raw, &fields) == nil {
+		if value, ok := fields["execution_deadline"]; ok {
+			if json.Unmarshal(value, &executionDeadline) != nil || executionDeadline == "" {
+				return ctx, raw, func() {}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "original execution deadline is invalid"}
+			}
+			delete(fields, "execution_deadline")
+		}
+		if value, ok := fields["stage_started_at"]; ok {
+			if json.Unmarshal(value, &started) != nil || started == "" {
+				return ctx, raw, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.invalid_request", Message: "Lambda stage start timestamp is invalid"}
+			}
+			delete(fields, "stage_started_at")
+		}
+		if started != "" || executionDeadline != "" {
+			raw, _ = json.Marshal(fields)
+		}
+	}
+	bounded, cancel, err := stageContext(ctx, started, budget, executionDeadline)
+	return bounded, raw, cancel, err
+}
+
+// workContext bounds the reporter's work to reportReserve before the stage
 // deadline. Without a deadline (direct callers) it only adds cancellation.
 func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if deadline, ok := ctx.Deadline(); ok {
+		if original, ok := cloudstage.ExecutionBound(ctx); ok && original.Equal(deadline) {
+			return context.WithDeadlineCause(ctx, deadline.Add(-reportReserve), cloudstage.ErrExecutionDeadline)
+		}
 		return context.WithDeadline(ctx, deadline.Add(-reportReserve))
 	}
 	return context.WithCancel(ctx)
-}
-
-// retrySkipped is why a failed attempt is not retried, or "" to retry it:
-// attempts_exhausted after the last attempt, not_transient for a failure a
-// retry cannot fix, and deadline_reserve when the work context has ended or
-// its deadline leaves less than next (the failed attempt's duration plus its
-// backoff).
-func retrySkipped(work context.Context, attempt int, err error, next time.Duration) string {
-	switch {
-	case attempt >= reportAttempts:
-		return "attempts_exhausted"
-	case !transientReport(err):
-		return "not_transient"
-	case work.Err() != nil:
-		return "deadline_reserve"
-	}
-	if deadline, ok := work.Deadline(); ok && time.Until(deadline) < next {
-		return "deadline_reserve"
-	}
-	return ""
-}
-
-// transientReport reports whether a failed report can succeed on a retry,
-// judged by its primary failure: an artifact transfer failure, an AWS
-// service failure, or a GitHub request that failed in transport or with a
-// 5xx. An invalid request or invalid evidence (including a run without a
-// matching admission) and an unclassified failure end the same way again.
-func transientReport(err error) bool {
-	primary := reviewstatus.PrimaryFailure(err)
-	var classified *reviewer.Error
-	if errors.As(primary, &classified) {
-		return classified.Classification == reviewer.ArtifactTransfer
-	}
-	if _, ok := artifacts.ServiceDetails(primary); ok {
-		return true
-	}
-	var request *githubcli.RequestError
-	if errors.As(primary, &request) {
-		switch request.Transport {
-		case "timeout", "dns", "connection_reset", "connection_refused":
-			return true
-		case "http":
-			status := request.Diagnostic.Status
-			return status == 500 || status == 502 || status == 503 || status == 504
-		}
-		return false
-	}
-	return errors.Is(primary, githubapp.ErrMintTransport)
-}
-
-// workflowRetries reports whether Step Functions will rerun the report after
-// this invocation returns err: the request says retries remain
-// (retries_remaining above 0) and err's Lambda error type is one the
-// extraction-report state's Retry matches (ReportFailed.artifact_transfer_failed
-// or ReportFailed.service; infrastructure/lib/stack.ts reportExtraction). A
-// nil err asks only whether retries remain.
-func workflowRetries(event reviewstatus.Event, err error) bool {
-	if event.RetriesRemaining == nil || *event.RetriesRemaining <= 0 {
-		return false
-	}
-	if err == nil {
-		return true
-	}
-	classification, _ := reportClassification(err)
-	return classification == string(reviewer.ArtifactTransfer) || classification == reviewstatus.ServiceFailureClass
 }
 
 // reportedExecution is the event's execution ARN when it has the shape of
@@ -474,6 +502,18 @@ func reportedExecution(event reviewstatus.Event) string {
 // "unclassified".
 func reportClassification(err error) (classification, phase string) {
 	primary := reviewstatus.PrimaryFailure(err)
+	var invocation messages.InvokeResponse_Error
+	if errors.As(primary, &invocation) {
+		if invocation.Type == cloudstage.ExecutionDeadlineFailure {
+			return string(reviewer.TimedOut), "execution_deadline"
+		}
+		if strings.HasPrefix(invocation.Type, "StageBudget.") {
+			return strings.TrimPrefix(invocation.Type, "StageBudget."), "stage_budget"
+		}
+		if strings.HasPrefix(invocation.Type, "ReportFailed.") {
+			return strings.TrimPrefix(invocation.Type, "ReportFailed."), "report"
+		}
+	}
 	var classified *reviewer.Error
 	if errors.As(primary, &classified) {
 		return string(classified.Classification), classified.Phase
@@ -503,25 +543,14 @@ func lambdaError(err error) error {
 // maxSecondaryFailures bounds the other failures one record lists.
 const maxSecondaryFailures = 8
 
-// logUpdateFailure records one failed attempt. classification, failure and
-// service describe the primary failure; secondary_failures lists the
-// MAR-authored messages of the other failures the same attempt had.
-// retrySkipped names why a failed attempt is not retried in process. The
-// record is WARN while the attempt is retried in process or the workflow will
-// rerun the report (workflow_will_retry), and ERROR otherwise.
-func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result reviewstatus.Result, attempt int, retry bool, reason, retrySkipped string, err error) {
+// logUpdateFailure records the final invocation failure at ERROR. Application
+// failures are never replayed by the workflow.
+func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result reviewstatus.Result, err error) {
 	classification, phase := reportClassification(err)
 	primary := reviewstatus.PrimaryFailure(err)
-	rerun := !retry && workflowRetries(event, err)
 	attrs := []any{"run_id", result.RunID, "execution_arn", event.ExecutionARN, "event_execution_arn", event.Detail.ExecutionARN,
-		"attempt", attempt, "max_attempts", reportAttempts, "will_retry", retry, "workflow_will_retry", rerun, "reason", reason,
+		"attempt", 1, "max_attempts", 1, "will_retry", false, "workflow_will_retry", false, "reason", "report_failed",
 		"classification", classification, "phase", phase, "failure", reviewer.FailureMessage(primary), "error_type", fmt.Sprintf("%T", primary)}
-	if event.RetriesRemaining != nil {
-		attrs = append(attrs, "retries_remaining", *event.RetriesRemaining)
-	}
-	if retrySkipped != "" {
-		attrs = append(attrs, "retry_skipped", retrySkipped)
-	}
 	if others := reviewstatus.Failures(err)[1:]; len(others) > 0 {
 		secondary := make([]string, 0, min(len(others), maxSecondaryFailures))
 		for _, other := range others[:min(len(others), maxSecondaryFailures)] {
@@ -542,9 +571,5 @@ func logUpdateFailure(ctx context.Context, event reviewstatus.Event, result revi
 			"github_code", githubFailure.Diagnostic.Code, "github_request_id", githubFailure.RequestID,
 			"github_transport", githubFailure.Transport)
 	}
-	level := slog.LevelError
-	if retry || rerun {
-		level = slog.LevelWarn
-	}
-	slog.Log(ctx, level, "review_status_update_failed", attrs...)
+	slog.Log(ctx, slog.LevelError, "review_status_update_failed", attrs...)
 }

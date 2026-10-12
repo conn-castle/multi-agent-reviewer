@@ -192,24 +192,6 @@ func TestControlHistoryLossDoesNotFailCommittedReports(t *testing.T) {
 		}
 		assertLost(t, h, logs, true)
 	})
-	// The loss is tolerated, never retried, so a caller's retry hint does
-	// not lower its storage failure to an expected WARN.
-	t.Run("under a retry hint", func(t *testing.T) {
-		h := newHarness(t)
-		h.prepared()
-		h.r.Evidence = &historyFailStore{h.store}
-		logs := captureLogs(t)
-		ctx := WithRetriedAttempt(context.Background(), func(error) bool { return true })
-		if _, err := h.r.ReportResult(ctx, Event{ExecutionARN: executionARN}); err != nil {
-			t.Fatalf("control history loss failed the report: %v", err)
-		}
-		record := oneRecord(t, logs, "service_failure")
-		if record["level"] != "ERROR" || record["expected_failure"] != nil || !strings.Contains(record["key"].(string), "/status/history/") ||
-			record["run_id"] != runID || record["execution_arn"] != executionARN || record["stage"] != "report" {
-			t.Fatalf("control history service_failure = %v", record)
-		}
-		assertLost(t, h, logs, false)
-	})
 }
 
 type historyFailStore struct{ *evidenceStore }
@@ -387,29 +369,4 @@ func (p *progressTable) TransactWriteItems(context.Context, *dynamodb.TransactWr
 // unavailableProgress is the real review-progress store over a throttled table.
 func unavailableProgress() reviewprogress.Store {
 	return reviewprogress.DynamoStore{API: &progressTable{getErr: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "PRIVATE_SDK_TEXT"}}, Table: "progress"}
-}
-
-// A failed attempt's completion record is WARN only when the caller's retry
-// predicate accepts the failure, since only then does a retry follow.
-func TestRetriedAttemptCompletionLevelFollowsTheCallersRetry(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		retried func(error) bool
-		level   string
-	}{
-		{"retried failure", func(err error) bool { return err != nil }, "WARN"},
-		{"failure the caller will not retry", func(error) bool { return false }, "ERROR"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
-			r := Reporter{ExecutionPrefix: "arn:aws:states:us-east-1:123456789012:execution:review:"}
-			ctx := WithRetriedAttempt(context.Background(), tc.retried)
-			if _, err := r.ReportResult(ctx, Event{ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:other:run"}); err == nil {
-				t.Fatal("report outside the workflow succeeded")
-			}
-			if record := oneRecord(t, logs, "review_report_completed"); record["level"] != tc.level || record["reporting_failed"] != true {
-				t.Fatalf("completion record = %v", record)
-			}
-		})
-	}
 }
