@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -75,10 +74,15 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
 	}
 	phase = telemetry.Start(ctx, "init_fixture_repo")
-	head, err := initFixtureRepo(ctx, filepath.Join(workDir, "git"))
+	runner := githubcli.Run
+	if host.TokenRunner != nil {
+		// Fixtures need no GitHub token, but retain invocation-local Git state.
+		runner = host.TokenRunner("")
+	}
+	head, err := initFixtureRepoWithRunner(ctx, filepath.Join(workDir, "git"), runner)
 	phase(err)
 	if err != nil {
-		return preparationFailed("init_fixture_repo", err)
+		return preparationFailed("init_fixture_repo", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "pack_checkout")
 	err = prepare.PackCheckoutContext(ctx, filepath.Join(workDir, "git"), filepath.Join(workDir, "checkout.tar.gz"))
@@ -353,6 +357,10 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 // initFixtureRepo commits the fixture README. Git output is never copied into
 // the error: failures carry a MAR message naming the git operation.
 func initFixtureRepo(ctx context.Context, dir string) (string, error) {
+	return initFixtureRepoWithRunner(ctx, dir, githubcli.Run)
+}
+
+func initFixtureRepoWithRunner(ctx context.Context, dir string, runner githubcli.Runner) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", failure.Wrap("fixture repository directory could not be created", err)
 	}
@@ -360,9 +368,7 @@ func initFixtureRepo(ctx context.Context, dir string) (string, error) {
 		return "", failure.Wrap("fixture README could not be written", err)
 	}
 	run := func(args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = dir
-		cmd.Env = []string{
+		env := []string{
 			"PATH=" + os.Getenv("PATH"),
 			"GIT_CONFIG_NOSYSTEM=1",
 			"GIT_CONFIG_GLOBAL=/dev/null",
@@ -371,11 +377,8 @@ func initFixtureRepo(ctx context.Context, dir string) (string, error) {
 			"GIT_COMMITTER_NAME=Fixture",
 			"GIT_COMMITTER_EMAIL=fixture@example.test",
 		}
-		out, err := cmd.Output()
+		out, err := runner(ctx, "git", args, githubcli.RunOpts{Dir: dir, Env: env})
 		if err != nil {
-			if ctx.Err() != nil {
-				err = errors.Join(ctx.Err(), err)
-			}
 			return "", failure.Wrap("fixture git "+args[0]+" failed", err)
 		}
 		return string(bytes.TrimSpace(out)), nil

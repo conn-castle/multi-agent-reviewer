@@ -126,7 +126,7 @@ func TestPreparationHandlerReplaysExactSnapshotAndRejectsPartialOrChangedIdentit
 	}
 }
 func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
-	for _, kind := range []string{"stage", "hour", "hour_and_stage", "future_stage", "future_execution", "no_runtime", "cancelled", "stopped", "poller"} {
+	for _, kind := range []string{"stage", "hour", "hour_and_stage", "no_runtime", "cancelled", "stopped", "poller"} {
 		t.Run(kind, func(t *testing.T) {
 			store := &memoryStore{objects: map[string][]byte{}}
 			input := inputFor("abcdefghijklmnop")
@@ -139,12 +139,6 @@ func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
 			}
 			if kind == "hour_and_stage" {
 				input.StageStartedAt = time.Now().Add(-2 * time.Hour)
-			}
-			if kind == "future_stage" {
-				input.StageStartedAt = time.Now().Add(time.Hour)
-			}
-			if kind == "future_execution" {
-				input.ExecutionStartedAt = time.Now().Add(time.Hour)
 			}
 			if kind == "no_runtime" {
 				ctx = context.Background()
@@ -293,17 +287,23 @@ func TestPreparationNestedDeadlineDoesNotExhaustOriginalHour(t *testing.T) {
 }
 
 func TestPreparationActiveDeadlineClassification(t *testing.T) {
-	for _, bound := range []string{"hour", "stage", "runtime"} {
+	for _, bound := range []string{"hour", "stage", "runtime", "hour_future_stage", "stage_future_execution"} {
 		t.Run(bound, func(t *testing.T) {
 			scratch := t.TempDir()
 			store := &memoryStore{objects: map[string][]byte{}}
 			input := inputFor("abcdefghijklmnop")
 			ctx := runtimeContext(t)
 			switch bound {
-			case "hour":
+			case "hour", "hour_future_stage":
 				input.ExecutionStartedAt = time.Now().Add(-time.Hour + 5*time.Second + 200*time.Millisecond)
-			case "stage":
+				if bound == "hour_future_stage" {
+					input.StageStartedAt = time.Now().Add(time.Minute)
+				}
+			case "stage", "stage_future_execution":
 				input.StageStartedAt = time.Now().Add(-900*time.Second + 5*time.Second + 200*time.Millisecond)
+				if bound == "stage_future_execution" {
+					input.ExecutionStartedAt = time.Now().Add(time.Minute)
+				}
 			case "runtime":
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, 5*time.Second+200*time.Millisecond)
@@ -321,12 +321,91 @@ func TestPreparationActiveDeadlineClassification(t *testing.T) {
 				return cloudstage.Host{}
 			})
 			want := "PreparationFailed"
-			if bound == "hour" {
+			if strings.HasPrefix(bound, "hour") {
 				want = cloudstage.ExecutionDeadlineFailure
 			}
 			if typed, ok := err.(messages.InvokeResponse_Error); !ok || typed.Type != want || store.writes != 0 {
 				t.Fatalf("%s cutoff: err=%v writes=%d", bound, err, store.writes)
 			}
 		})
+	}
+}
+
+func TestPreparationRemoteClockSkewKeepsLocalAndCapturedCeilings(t *testing.T) {
+	for _, kind := range []string{"future_stage", "future_execution", "both_future", "captured_stage", "captured_hour", "runtime"} {
+		t.Run(kind, func(t *testing.T) {
+			before := time.Now()
+			input := inputFor("abcdefghijklmnop")
+			input.ExecutionStartedAt = before.Add(time.Minute)
+			input.StageStartedAt = before.Add(time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+			defer cancel()
+			stageEnd := before.Add(900 * time.Second)
+			hourEnd := before.Add(time.Hour)
+			switch kind {
+			case "future_stage":
+				input.ExecutionStartedAt = before.Add(-10 * time.Second)
+				hourEnd = input.ExecutionStartedAt.Add(time.Hour)
+			case "future_execution":
+				input.StageStartedAt = before.Add(-10 * time.Second)
+				stageEnd = input.StageStartedAt.Add(900 * time.Second)
+			case "captured_stage":
+				input.StageStartedAt = before.Add(-890 * time.Second)
+				stageEnd = input.StageStartedAt.Add(900 * time.Second)
+			case "captured_hour":
+				input.ExecutionStartedAt = before.Add(-time.Hour + 10*time.Second)
+				hourEnd = input.ExecutionStartedAt.Add(time.Hour)
+				stageEnd = hourEnd
+			case "runtime":
+				ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				stageEnd, _ = ctx.Deadline()
+			}
+			store := &memoryStore{objects: map[string][]byte{}}
+			checks := 0
+			check := func(ctx context.Context) error {
+				checks++
+				deadline, ok := ctx.Deadline()
+				hour, captured := cloudstage.ExecutionBound(ctx)
+				// Locally clamped bounds are captured inside the handler; permit
+				// only the measured elapsed time, not any remote-clock extension.
+				elapsed := time.Since(before)
+				if !ok || deadline.Before(stageEnd.Add(-5*time.Second)) || deadline.After(stageEnd.Add(-5*time.Second).Add(elapsed)) {
+					t.Fatalf("stage bound=%s expected=%s..%s", deadline, stageEnd.Add(-5*time.Second), stageEnd.Add(-5*time.Second).Add(elapsed))
+				}
+				if !captured || hour.Before(hourEnd) || hour.After(hourEnd.Add(elapsed)) {
+					t.Fatalf("original hour bound=%s expected=%s..%s", hour, hourEnd, hourEnd.Add(elapsed))
+				}
+				return errors.New("stop after observing public handler budgets")
+			}
+			_, err := handlePreparation(ctx, input, "fixture-prepare", t.TempDir(), store, check, func(string) cloudstage.Host {
+				t.Fatal("failed initial check created host")
+				return cloudstage.Host{}
+			})
+			if typed, ok := err.(messages.InvokeResponse_Error); !ok || typed.Type != "PreparationFailed" || checks != 1 || store.writes != 0 {
+				t.Fatalf("clock skew failed before check or changed cause: err=%v checks=%d writes=%d", err, checks, store.writes)
+			}
+		})
+	}
+}
+
+func TestPreparationClockSkewAllowsFixtureAndImmutableReplay(t *testing.T) {
+	store := &memoryStore{objects: map[string][]byte{}}
+	input := inputFor("abcdefghijklmnop")
+	input.ExecutionStartedAt = time.Now().Add(time.Minute)
+	input.StageStartedAt = time.Now().Add(time.Minute)
+	scratch := t.TempDir()
+	check := func(ctx context.Context) error { return ctx.Err() }
+	if out, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, func(root string) cloudstage.Host {
+		return cloudstage.Host{PrepareRoot: root}
+	}); err != nil || out.Classification != "success" {
+		t.Fatalf("skewed fixture: %+v %v", out, err)
+	}
+	writes := store.writes
+	if out, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, func(string) cloudstage.Host {
+		t.Fatal("skewed replay recreated snapshot")
+		return cloudstage.Host{}
+	}); err != nil || out.Classification != "success" || store.writes != writes {
+		t.Fatalf("skewed replay: %+v %v writes=%d want=%d", out, err, store.writes, writes)
 	}
 }

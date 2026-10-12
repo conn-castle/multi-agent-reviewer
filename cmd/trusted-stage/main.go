@@ -101,15 +101,20 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(errors.New("original preparation identity or budget missing"))
 	}
 	now := time.Now()
-	if input.ExecutionStartedAt.After(now) || input.StageStartedAt.After(now) {
-		return failed(errors.New("original preparation start timestamp is invalid"))
-	}
 	hour := input.ExecutionStartedAt.Add(time.Hour)
+	// Remote clock skew cannot reject a valid invocation or extend local work.
+	// Earlier captured bounds still constrain retries and redrives.
+	if localHour := now.Add(time.Hour); localHour.Before(hour) {
+		hour = localHour
+	}
 	// An expired original hour takes priority even if an old stage ended earlier.
 	if !now.Before(hour) {
 		return out, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 	}
 	deadline := input.StageStartedAt.Add(900 * time.Second)
+	if localStage := now.Add(900 * time.Second); localStage.Before(deadline) {
+		deadline = localStage
+	}
 	deadlineCause := context.DeadlineExceeded
 	if !hour.After(deadline) {
 		deadline = hour
