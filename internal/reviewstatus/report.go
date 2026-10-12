@@ -619,7 +619,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 			check.Conclusion = "action_required"
 			check.Output.Title = "Review incomplete — action required"
 		}
-		if execution.Status == types.ExecutionStatusTimedOut || originalExecutionTimedOut(history, aws.ToString(execution.Error)) {
+		if execution.Status == types.ExecutionStatusTimedOut || originalExecutionTimedOut(history, aws.ToString(execution.Error), execution.StartDate) {
 			check.Conclusion = "timed_out"
 			summary.WriteString("\nThe workflow timed out. Ask the operator to inspect the execution.\n")
 		}
@@ -1032,12 +1032,20 @@ func stageName(name string) string {
 
 // A caught deadline failure can end redrive control flow as FAILED/SUCCEEDED.
 // Keep its explicit timeout truthful; publication verification still overrides.
-func originalExecutionTimedOut(history []types.HistoryEvent, terminalError string) bool {
+func originalExecutionTimedOut(history []types.HistoryEvent, terminalError string, started *time.Time) bool {
 	if terminalError == cloudstage.ExecutionDeadlineFailure {
 		return true
 	}
 	for _, event := range history {
 		if failed := event.TaskFailedEventDetails; failed != nil && aws.ToString(failed.Error) == cloudstage.ExecutionDeadlineFailure {
+			return true
+		}
+		// ECS .sync exposes a nonzero host exit as States.TaskFailed. It
+		// cannot transport the host's typed deadline error. Use AWS's task
+		// failure timestamp and original execution start, never reporter time
+		// or RedriveDate, to retain exhaustion of the original hour.
+		if started != nil && event.Type == types.HistoryEventTypeTaskFailed &&
+			event.Timestamp != nil && !event.Timestamp.Before(started.Add(time.Hour)) {
 			return true
 		}
 	}

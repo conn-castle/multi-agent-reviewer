@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -47,6 +48,37 @@ func TestReportingTokenHasOnlyReportingPermissions(t *testing.T) {
 				t.Fatalf("extra=%v err=%v", extra, err)
 			}
 		})
+	}
+}
+
+type mintTransportFixture struct {
+	calls    int
+	failures int
+}
+
+func (f *mintTransportFixture) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls++
+	if f.calls <= f.failures {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "synthetic DNS failure", Name: "fixture.invalid"}}
+	}
+	body, _ := json.Marshal(map[string]any{"token": "test", "expires_at": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339),
+		"repository_selection": "selected", "repositories": []map[string]string{{"full_name": "acme/repo"}},
+		"permissions": map[string]string{"checks": "write", "pull_requests": "write"}})
+	return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(string(body))), Header: make(http.Header)}, nil
+}
+
+func TestReportingMintTransportRetriesRecoverAndExhaust(t *testing.T) {
+	key := testKey(t, false)
+	for _, failures := range []int{2, 3} {
+		fixture := &mintTransportFixture{failures: failures}
+		client := Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, HTTP: &http.Client{Transport: fixture}}
+		token, err := client.MintReporting(context.Background(), "repo", key)
+		if fixture.calls != 3 || (err == nil) != (failures == 2) {
+			t.Fatalf("failures=%d calls=%d token=%q error=%v", failures, fixture.calls, token, err)
+		}
+		if failures == 3 && !errors.Is(err, ErrMintTransport) {
+			t.Fatalf("missing mint transport classification: %v", err)
+		}
 	}
 }
 

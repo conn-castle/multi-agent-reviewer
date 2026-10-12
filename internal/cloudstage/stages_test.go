@@ -21,6 +21,23 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
+func TestExecutionClockSkewCannotExtendOriginalOrLocalHour(t *testing.T) {
+	for _, remaining := range []time.Duration{time.Minute, time.Hour + time.Millisecond} {
+		before := time.Now()
+		original := before.Add(remaining)
+		ctx, cancel, err := ExecutionContext(context.Background(), original.Format(time.RFC3339Nano))
+		if err != nil {
+			t.Fatal(err)
+		}
+		end, _ := ctx.Deadline()
+		captured, ok := ExecutionBound(ctx)
+		cancel()
+		if !ok || !captured.Equal(original) || end.After(original) || end.After(time.Now().Add(time.Hour)) {
+			t.Fatalf("original=%s captured=%s effective=%s", original, captured, end)
+		}
+	}
+}
+
 func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	want := errors.New("installation is unavailable")
 	raw := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)

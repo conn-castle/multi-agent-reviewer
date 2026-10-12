@@ -128,14 +128,14 @@ RUN chmod -R a-w /opt/providers/grok
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.4-R5419.1
+ENV MAR_NATIVE_VERSION=muse-1.4.6-R6000.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:cfc9d068441ff46036ad6bbf30dd794043b25b7efb69648c92c022ccf65f7d19 \
+ADD --checksum=sha256:82a495542965a5b6256f7acdb81693451c28640a419d5528ad8340ea93f36f6f \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.4-R5419.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.6-R6000.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod -R a-w /opt/providers/muse
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer

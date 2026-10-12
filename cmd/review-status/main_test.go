@@ -616,7 +616,6 @@ func TestHandlersRejectExhaustedOrInvalidStageBeforeDependencies(t *testing.T) {
 		for _, tc := range []struct{ started, want string }{
 			{time.Now().Add(-2 * time.Minute).Format(time.RFC3339Nano), "StageBudget.timed_out"},
 			{"invalid", "StageBudget.invalid_request"},
-			{time.Now().Add(time.Hour).Format(time.RFC3339Nano), "StageBudget.invalid_request"},
 		} {
 			started := tc.started
 			h, err := newHandler(mode, env(githubEnv), awsClients{})
@@ -639,6 +638,114 @@ func TestHandlersRejectExhaustedOrInvalidStageBeforeDependencies(t *testing.T) {
 				t.Fatalf("%s %s: error=%s want %s", mode, started, got, tc.want)
 			}
 		}
+	}
+}
+
+func TestReportDependencyTimeoutDoesNotExhaustLiveExecution(t *testing.T) {
+	captureLogs(t)
+	h := reportHandler{report: func(ctx context.Context, _ reviewstatus.Event) (reviewstatus.Result, error) {
+		dependency, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		defer cancel()
+		<-dependency.Done()
+		if ctx.Err() != nil {
+			t.Fatal("work context expired before dependency timeout")
+		}
+		return reviewstatus.Result{}, fmt.Errorf("independent HTTP timeout: %w", dependency.Err())
+	}}
+	_, err := h.handle(context.Background(), reviewstatus.Event{
+		StageStartedAt:    time.Now().Add(-time.Second).Format(time.RFC3339Nano),
+		ExecutionDeadline: time.Now().Add(30 * time.Second).Format(time.RFC3339Nano),
+	})
+	if got := invokeError(t, err).Type; got != "ReportFailed.timed_out" {
+		t.Fatalf("live execution error=%s", got)
+	}
+}
+
+func TestReportExpiredReserveNamesOnlyItsEffectiveBound(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		t.Run(fmt.Sprintf("execution=%t", global), func(t *testing.T) {
+			captureLogs(t)
+			event := reviewstatus.Event{StageStartedAt: time.Now().Add(-time.Second).Format(time.RFC3339Nano)}
+			if global {
+				event.ExecutionDeadline = time.Now().Add(reportReserve + 50*time.Millisecond).Format(time.RFC3339Nano)
+			} else {
+				event.StageStartedAt = time.Now().Add(-90*time.Second + reportReserve + 50*time.Millisecond).Format(time.RFC3339Nano)
+				event.ExecutionDeadline = time.Now().Add(time.Minute).Format(time.RFC3339Nano)
+			}
+			h := reportHandler{report: func(ctx context.Context, _ reviewstatus.Event) (reviewstatus.Result, error) {
+				<-ctx.Done()
+				return reviewstatus.Result{}, ctx.Err()
+			}}
+			_, err := h.handle(context.Background(), event)
+			want := "ReportFailed.timed_out"
+			if global {
+				want = cloudstage.ExecutionDeadlineFailure
+			}
+			if got := invokeError(t, err).Type; got != want {
+				t.Fatalf("error=%s want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestReportEarlyBudgetFailuresAreLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event reviewstatus.Event
+		phase string
+	}{
+		{"stage expired", reviewstatus.Event{StageStartedAt: time.Now().Add(-2 * time.Minute).Format(time.RFC3339Nano)}, "stage_budget"},
+		{"hour expired", reviewstatus.Event{ExecutionDeadline: time.Now().Add(-time.Second).Format(time.RFC3339Nano)}, "execution_deadline"},
+		{"reserve expired", reviewstatus.Event{ExecutionDeadline: time.Now().Add(time.Second).Format(time.RFC3339Nano)}, "report"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			h := reportHandler{report: func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
+				t.Fatal("expired work reached a dependency")
+				return reviewstatus.Result{}, nil
+			}}
+			_, err := h.handle(context.Background(), tc.event)
+			got := records(t, logs, "review_status_update_failed")
+			if err == nil || len(got) != 1 || got[0]["level"] != "ERROR" ||
+				got[0]["classification"] != "timed_out" || got[0]["phase"] != tc.phase {
+				t.Fatalf("error=%v logs=%v", err, got)
+			}
+		})
+	}
+}
+
+func TestRawHandlerMetadataErrorsNameTheirOperation(t *testing.T) {
+	for _, mode := range []string{"admission", "reconcile-launch"} {
+		for _, value := range []string{`17`, `"invalid"`} {
+			h, err := newHandler(mode, env(githubEnv), awsClients{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := json.RawMessage(`{"execution_deadline":` + value + `}`)
+			want := "AdmissionFailed.invalid_request"
+			if mode == "admission" {
+				_, err = h.(func(context.Context, json.RawMessage) (cloudstage.AdmissionResult, error))(context.Background(), raw)
+			} else {
+				want = "ReconciliationFailed.invalid_request"
+				_, err = h.(func(context.Context, json.RawMessage) (launchreconcile.Result, error))(context.Background(), raw)
+			}
+			if got := invokeError(t, err).Type; got != want {
+				t.Fatalf("mode=%s metadata=%s error=%s", mode, value, got)
+			}
+		}
+	}
+}
+
+func TestFutureOrchestrationStageStartCannotExtendBudget(t *testing.T) {
+	before := time.Now()
+	ctx, cancel, err := stageContext(context.Background(), before.Add(time.Millisecond).Format(time.RFC3339Nano), 90*time.Second, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	end, _ := ctx.Deadline()
+	if end.After(time.Now().Add(90*time.Second)) || end.Before(before.Add(90*time.Second)) {
+		t.Fatalf("clock-skew budget=%s", end)
 	}
 }
 

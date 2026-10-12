@@ -129,11 +129,11 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 		return func(ctx context.Context, raw json.RawMessage) (launchreconcile.Result, error) {
 			ctx, raw, cancel, err := rawStageContext(ctx, raw, 30*time.Second)
 			if err != nil {
-				return launchreconcile.Result{}, err
+				return launchreconcile.Result{}, stageOperationError(err, "ReconciliationFailed")
 			}
 			defer cancel()
 			result, err := reconciler.HandleRaw(ctx, raw)
-			if invocationExecutionTimeout(ctx, err) {
+			if invocationExecutionTimeout(ctx, ctx, err) {
 				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 			}
 			if err == nil {
@@ -202,11 +202,11 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 		return func(ctx context.Context, raw json.RawMessage) (cloudstage.AdmissionResult, error) {
 			ctx, raw, cancel, err := rawStageContext(ctx, raw, 60*time.Second)
 			if err != nil {
-				return cloudstage.AdmissionResult{}, err
+				return cloudstage.AdmissionResult{}, stageOperationError(err, "AdmissionFailed")
 			}
 			defer cancel()
 			result, err := cloudstage.Admit(withInvocation(ctx), raw, host)
-			if invocationExecutionTimeout(ctx, err) {
+			if invocationExecutionTimeout(ctx, ctx, err) {
 				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 			}
 			if err == nil {
@@ -344,13 +344,16 @@ func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (re
 	}
 	stage, cancel, err := stageContext(ctx, event.StageStartedAt, 90*time.Second, event.ExecutionDeadline)
 	if err != nil {
+		logUpdateFailure(ctx, event, reviewstatus.Result{}, err)
 		return reviewstatus.Result{}, err
 	}
 	defer cancel()
 	work, cancelWork := workContext(stage)
 	defer cancelWork()
 	if work.Err() != nil {
-		return reviewstatus.Result{}, invocationError(stage, reportContextFailure(work.Err()))
+		err := reportContextFailure(work.Err())
+		logUpdateFailure(ctx, event, reviewstatus.Result{}, err)
+		return reviewstatus.Result{}, invocationError(stage, work, err)
 	}
 	result, err := r.report(work, event)
 	if err != nil {
@@ -359,19 +362,20 @@ func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (re
 		}
 		logUpdateFailure(ctx, event, result, err)
 	}
-	return result, invocationError(stage, err)
+	return result, invocationError(stage, work, err)
 }
 
 // A Lambda's existing reserve can end work just before the original hour.
 // Name that bound explicitly, so a caught proactive timeout stays truthful.
-func invocationExecutionTimeout(ctx context.Context, err error) bool {
+func invocationExecutionTimeout(ctx, work context.Context, err error) bool {
 	original, ok := cloudstage.ExecutionBound(ctx)
 	bounded, hasDeadline := ctx.Deadline()
-	return ok && hasDeadline && original.Equal(bounded) && errors.Is(err, context.DeadlineExceeded)
+	return ok && hasDeadline && original.Equal(bounded) &&
+		errors.Is(work.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
 }
 
-func invocationError(ctx context.Context, err error) error {
-	if invocationExecutionTimeout(ctx, err) {
+func invocationError(ctx, work context.Context, err error) error {
+	if invocationExecutionTimeout(ctx, work, err) {
 		return messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 	}
 	return lambdaError(err)
@@ -401,11 +405,15 @@ func stageContext(ctx context.Context, started string, budget time.Duration, exe
 	deadline := now.Add(budget)
 	if started != "" {
 		entered, err := time.Parse(time.RFC3339Nano, started)
-		if err != nil || entered.After(now) {
+		if err != nil {
 			cancelExecution()
 			return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.invalid_request", Message: "Lambda stage start timestamp is invalid"}
 		}
-		deadline = entered.Add(budget)
+		// A remote clock ahead of this invocation cannot grant extra time.
+		// Retries still retain an earlier captured stage deadline.
+		if captured := entered.Add(budget); captured.Before(deadline) {
+			deadline = captured
+		}
 	}
 	bounded, cancelStage := context.WithDeadline(ctx, deadline)
 	cancel := func() { cancelStage(); cancelExecution() }
@@ -417,6 +425,17 @@ func stageContext(ctx context.Context, started string, budget time.Duration, exe
 		return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.timed_out", Message: "original Lambda stage budget exhausted"}
 	}
 	return bounded, cancel, nil
+}
+
+// Only reporter-specific metadata failures need renaming. Shared stage and
+// execution timeout names retain their orchestration meaning.
+func stageOperationError(err error, operation string) error {
+	var invocation messages.InvokeResponse_Error
+	if errors.As(err, &invocation) && strings.HasPrefix(invocation.Type, "ReportFailed.") {
+		invocation.Type = operation + strings.TrimPrefix(invocation.Type, "ReportFailed")
+		return invocation
+	}
+	return err
 }
 
 // Remove orchestration-only metadata before strict admission/reconciliation
@@ -473,6 +492,18 @@ func reportedExecution(event reviewstatus.Event) string {
 // "unclassified".
 func reportClassification(err error) (classification, phase string) {
 	primary := reviewstatus.PrimaryFailure(err)
+	var invocation messages.InvokeResponse_Error
+	if errors.As(primary, &invocation) {
+		if invocation.Type == cloudstage.ExecutionDeadlineFailure {
+			return string(reviewer.TimedOut), "execution_deadline"
+		}
+		if strings.HasPrefix(invocation.Type, "StageBudget.") {
+			return strings.TrimPrefix(invocation.Type, "StageBudget."), "stage_budget"
+		}
+		if strings.HasPrefix(invocation.Type, "ReportFailed.") {
+			return strings.TrimPrefix(invocation.Type, "ReportFailed."), "report"
+		}
+	}
 	var classified *reviewer.Error
 	if errors.As(primary, &classified) {
 		return string(classified.Classification), classified.Phase

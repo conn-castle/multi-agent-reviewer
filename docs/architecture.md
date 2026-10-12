@@ -178,10 +178,15 @@ Redrive resets AWS timeout counters, so every workflow Lambda and trusted ECS
 host also receives an absolute deadline derived from `Execution.StartTime +
 3600s`, independently of `RedriveTime` and caller input. The host rejects
 expired work before stage effects; Lambda stage budgets remain capped by that
-original deadline. Existing bounded result, evidence and telemetry tails can
+original deadline. Clock differences never extend these bounds: handlers choose
+the earlier captured deadline or local maximum instead of rejecting future
+orchestration timestamps. Existing bounded result, evidence and telemetry tails can
 finish after cancellation, as can asynchronous terminal Check reporting. Caught
 `ExecutionDeadline.timed_out` failures remain timeouts even if redrive control
-flow ends as FAILED or SUCCEEDED; verified publication still takes precedence.
+flow ends as FAILED or SUCCEEDED. ECS task failures at or after the original
+hour also remain timeouts, using AWS history timestamps; an independent
+dependency timeout while the work context is live does not exhaust the hour.
+Verified publication still takes precedence.
 Lambda invocation retries are limited to two service-error retries with
 1/2-second maximum delays and full jitter; all attempts share the original
 stage budget. Application failures and timeouts are not replayed. Reporting

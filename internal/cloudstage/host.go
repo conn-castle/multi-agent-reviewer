@@ -202,10 +202,15 @@ func ExecutionContext(ctx context.Context, value string) (context.Context, conte
 		return ctx, func() {}, nil
 	}
 	deadline, err := time.Parse(time.RFC3339Nano, value)
-	if err != nil || deadline.After(time.Now().Add(time.Hour)) {
+	if err != nil {
 		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline is invalid"}
 	}
-	bounded, cancel := WithExecutionDeadline(ctx, deadline)
+	// The timestamp comes from the orchestration clock. Keep the original
+	// absolute bound and a local one-hour ceiling; clock skew can only shorten
+	// work, never reject a valid timestamp or grant more time.
+	local, cancelLocal := context.WithTimeout(ctx, time.Hour)
+	bounded, cancelExecution := WithExecutionDeadline(local, deadline)
+	cancel := func() { cancelExecution(); cancelLocal() }
 	if !time.Now().Before(deadline) {
 		cancel()
 		return ctx, func() {}, &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Message: "original review execution hour exhausted", Cause: context.DeadlineExceeded}

@@ -11,8 +11,6 @@
 // deployment.Decode; each prints the decoded value. "keys" prints the S3 keys
 // the Go code reads and probes, built with the production path builders, so
 // jest can bind each role's IAM key patterns to the real layout.
-// "report-errors" prints the Lambda error names of the reporter's
-// transient failures.
 package main
 
 import (
@@ -34,7 +32,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
@@ -55,15 +52,8 @@ func main() {
 		err = snapshot(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "keys":
 		err = keys(os.Stdout)
-	case len(os.Args) == 2 && os.Args[1] == "report-errors":
-		// cmd/review-status lambdaError names a failure
-		// ReportFailed.<reviewer classification>.
-		err = json.NewEncoder(os.Stdout).Encode(map[string]string{
-			"artifact_transfer": "ReportFailed." + string(reviewer.ArtifactTransfer),
-			"service":           "ReportFailed." + reviewstatus.ServiceFailureClass,
-		})
 	default:
-		err = fmt.Errorf("usage: reportcontract [provider OUTCOME|join|outputs|deployment|keys|report-errors]")
+		err = fmt.Errorf("usage: reportcontract [provider OUTCOME|join|outputs|deployment|keys]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

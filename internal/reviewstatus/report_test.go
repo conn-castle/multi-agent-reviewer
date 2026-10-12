@@ -896,3 +896,37 @@ func TestRedriveDeadlineFailureRemainsTimedOutAndPublicationStillWins(t *testing
 		}
 	}
 }
+
+func TestRedriveECSFailureUsesOriginalHourAndPublicationWins(t *testing.T) {
+	started := time.Now().Add(-2 * time.Hour)
+	for _, afterHour := range []bool{false, true} {
+		for _, published := range []bool{false, true} {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = types.ExecutionStatusFailed
+			h.execution.description.StartDate = aws.Time(started)
+			h.execution.description.RedriveDate = aws.Time(time.Now())
+			failedAt := started.Add(time.Hour - time.Second)
+			if afterHour {
+				failedAt = started.Add(time.Hour + time.Second)
+			}
+			h.execution.history = []types.HistoryEvent{
+				entered(1, "ReviewMachinePrepare"),
+				{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed,
+					Timestamp: aws.Time(failedAt), TaskFailedEventDetails: &types.TaskFailedEventDetails{Error: aws.String("States.TaskFailed")}},
+			}
+			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
+			check := h.report(t)
+			want := "failure"
+			if afterHour {
+				want = "timed_out"
+			}
+			if published {
+				want = "success"
+			}
+			if check.Conclusion != want {
+				t.Fatalf("after_hour=%t published=%t conclusion=%s want=%s", afterHour, published, check.Conclusion, want)
+			}
+		}
+	}
+}
