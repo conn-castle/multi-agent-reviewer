@@ -829,6 +829,7 @@ export class ReviewerStack extends cdk.Stack {
         code: lambda.DockerImageCode.fromEcr(repository, {
           tagOrDigest: props.imageDigests.trusted,
           entrypoint: ["/opt/mar/trusted-stage"],
+          // Override the image’s ECS command; the Go Lambda entrypoint ignores argv.
           cmd: ["bootstrap"],
         }),
         architecture: lambda.Architecture.X86_64,

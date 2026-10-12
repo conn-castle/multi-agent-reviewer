@@ -4,7 +4,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -85,11 +88,11 @@ func main() {
 func handlePreparation(ctx context.Context, input preparationInput, mode, scratch string, store artifacts.Store, check func(context.Context) error, makeHost func(string) cloudstage.Host) (out cloudstage.Outcome, err error) {
 	failed := func(err error) (cloudstage.Outcome, error) {
 		kind := "PreparationFailed"
-		if errors.Is(context.Cause(ctx), cloudstage.ErrExecutionDeadline) {
+		if errors.Is(err, cloudstage.ErrExecutionDeadline) {
 			kind = cloudstage.ExecutionDeadlineFailure
 		}
 		var capacity *cloudstage.PrepareCapacity
-		if errors.As(err, &capacity) {
+		if ctx.Err() == nil && errors.As(err, &capacity) {
 			kind = "PrepareCapacity"
 		}
 		return out, messages.InvokeResponse_Error{Type: kind, Message: reviewer.FailureMessage(err)}
@@ -101,33 +104,42 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(errors.New("original preparation identity or budget missing"))
 	}
 	now := time.Now()
-	hour := input.ExecutionStartedAt.Add(time.Hour)
-	// Remote clock skew cannot reject a valid invocation or extend local work.
-	// Earlier captured bounds still constrain retries and redrives.
-	if localHour := now.Add(time.Hour); localHour.Before(hour) {
-		hour = localHour
+	if input.ExecutionStartedAt.After(now.Add(cloudstage.ExecutionClockSkewAllowance)) || input.StageStartedAt.After(now.Add(cloudstage.ExecutionClockSkewAllowance)) {
+		return failed(failure.New("original preparation start timestamp exceeds the five-second clock skew allowance; verify the execution/stage timestamps and clock synchronization"))
 	}
+	hour := input.ExecutionStartedAt.Add(time.Hour)
 	// An expired original hour takes priority even if an old stage ended earlier.
 	if !now.Before(hour) {
 		return out, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 	}
+	runtime, ok := ctx.Deadline()
+	if !ok {
+		return failed(errors.New("preparation runtime deadline missing"))
+	}
+	localHour := now.Add(time.Hour)
+	ctx, cancelLocal := context.WithDeadlineCause(ctx, localHour, cloudstage.ErrLocalExecutionCeiling)
+	defer cancelLocal()
+	ctx, cancelExecution := cloudstage.WithExecutionDeadline(ctx, hour)
+	defer cancelExecution()
+	// Keep canonical original-hour identity, including an earlier parent cap.
+	hour, _ = cloudstage.ExecutionBound(ctx)
 	deadline := input.StageStartedAt.Add(900 * time.Second)
 	if localStage := now.Add(900 * time.Second); localStage.Before(deadline) {
 		deadline = localStage
 	}
 	deadlineCause := context.DeadlineExceeded
+	if localHour.Before(deadline) {
+		deadline = localHour
+		deadlineCause = cloudstage.ErrLocalExecutionCeiling
+	}
 	if !hour.After(deadline) {
 		deadline = hour
 		deadlineCause = cloudstage.ErrExecutionDeadline
 	}
-	if runtime, ok := ctx.Deadline(); !ok {
-		return failed(errors.New("preparation runtime deadline missing"))
-	} else if runtime.Before(deadline) {
+	if runtime.Before(deadline) {
 		deadline = runtime
 		deadlineCause = context.DeadlineExceeded
 	}
-	ctx, cancelExecution := cloudstage.WithExecutionDeadline(ctx, hour)
-	defer cancelExecution()
 	// Retain the existing exit reserve, with the actual timer's cause. Nested
 	// service deadlines and poller cancellation cannot impersonate that timer.
 	ctx, cancel := context.WithDeadlineCause(ctx, deadline.Add(-5*time.Second), deadlineCause)
@@ -136,7 +148,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(context.Cause(ctx))
 	}
 	ctx, stop := context.WithCancelCause(ctx)
-	if err := check(ctx); err != nil {
+	if err := preparationCheckError(ctx, check(ctx)); err != nil {
 		stop(err)
 		return failed(err)
 	}
@@ -150,7 +162,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				if err := check(ctx); err != nil {
+				if err := preparationCheckError(ctx, check(ctx)); err != nil {
 					stop(err)
 					return
 				}
@@ -158,14 +170,18 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		}
 	}()
 	defer func() { stop(context.Canceled); <-done }()
-	guarded := checkedStore{Store: store, check: check}
+	request, decodeErr := cloudstage.DecodePrepare([]byte(input.Request))
+	if decodeErr != nil {
+		return failed(decodeErr)
+	}
+	guarded := checkedStore{Store: store, check: check, timingPrefix: artifacts.RunPrefix(request.RunID) + "/preparation/timing/"}
 	host := cloudstage.Host{Store: guarded, CheckAlive: check}
 	replayed, err := cloudstage.ReplayPreparation(ctx, []byte(input.Request), host)
 	if err != nil {
 		return failed(err)
 	}
 	if replayed {
-		if err := check(ctx); err != nil {
+		if err := preparationCheckError(ctx, check(ctx)); err != nil {
 			return failed(err)
 		}
 		return cloudstage.Outcome{Status: cloudstage.StatusRecorded, Classification: "success"}, nil
@@ -180,7 +196,21 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	}
 	defer func() {
 		if cleanup := os.RemoveAll(root); cleanup != nil {
-			err = messages.InvokeResponse_Error{Type: "PreparationFailed", Message: "preparation workspace cleanup failed"}
+			attrs := []any{"run_id", request.RunID, "workspace", root, "error_type", fmt.Sprintf("%T", cleanup)}
+			var pathError *os.PathError
+			if errors.As(cleanup, &pathError) {
+				attrs = append(attrs, "operation", pathError.Op, "cause", pathError.Err)
+			}
+			slog.ErrorContext(context.WithoutCancel(ctx), "preparation_workspace_cleanup_failed", attrs...)
+			if err == nil {
+				err = messages.InvokeResponse_Error{Type: "PreparationFailed", Message: "preparation workspace cleanup failed"}
+			} else {
+				var primary messages.InvokeResponse_Error
+				if errors.As(err, &primary) {
+					primary.Message += "; preparation workspace cleanup failed"
+					err = primary
+				}
+			}
 		}
 	}()
 	host = makeHost(root)
@@ -192,7 +222,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		out, err = cloudstage.FixturePrepare(ctx, []byte(input.Request), host)
 	}
 	if err == nil {
-		err = check(ctx)
+		err = preparationCheckError(ctx, check(ctx))
 	}
 	if err != nil {
 		return failed(err)
@@ -203,11 +233,16 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 type checkedStore struct {
 	artifacts.Store
 	check func(context.Context) error
+	// Only this invocation’s append-only timing records bypass product liveness.
+	timingPrefix string
 }
 
 func (s checkedStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
+	}
+	if s.timingPrefix != "" && strings.HasPrefix(key, s.timingPrefix) {
+		return s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 	}
 	if err := s.check(ctx); err != nil {
 		return err
@@ -238,6 +273,7 @@ func scopedRunner(token, root string, run githubcli.Runner) githubcli.Runner {
 			}
 			env = append(env, pair)
 		}
+		opts.ManageProcessGroup = true
 		opts.Env = append(env, "GH_TOKEN="+token, "HOME="+root, "GH_CONFIG_DIR="+root+"/gh", "XDG_CONFIG_HOME="+root+"/xdg", "XDG_STATE_HOME="+root+"/state", "TMPDIR="+root)
 		return run(ctx, name, args, opts)
 	}
@@ -266,4 +302,14 @@ func cleanWorkspaces(root string) error {
 		}
 	}
 	return nil
+}
+
+// Plain context signals from the supplied check belong to this operation's
+// context. Wrapped dependency timeouts need their own recorded cause; a later
+// cleanup deadline must not give them the original-hour label.
+func preparationCheckError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil && err == ctx.Err() {
+		return errors.Join(err, context.Cause(ctx))
+	}
+	return err
 }

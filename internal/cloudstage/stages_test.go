@@ -40,7 +40,7 @@ func TestExecutionClockSkewCannotExtendOriginalOrLocalHour(t *testing.T) {
 
 func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
 	records := captureStageLogs(t)
-	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), errLocalExecutionCeiling)
+	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), ErrLocalExecutionCeiling)
 	defer cancel()
 	logEndedDeadline(ctx, "review")
 	record := onlyRecord(t, records(), "stage_deadline_ended_work")

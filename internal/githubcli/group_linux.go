@@ -3,20 +3,35 @@
 package githubcli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// Git/gh can start children. CommandContext must stop the entire local group,
-// and successful foreground exits must not leave maintenance work behind.
-func commandGroup(cmd *exec.Cmd) func() error {
+// Keep the leader unreaped until group cleanup completes: its reserved PID
+// cannot become an unrelated group ID. Cancellation and cleanup share the
+// same lifetime lock, and group signalling is disabled before cmd.Wait reaps.
+func runCommand(ctx context.Context, cmd *exec.Cmd, managed bool) error {
+	if !managed {
+		return cmd.Run()
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var mu sync.Mutex
+	signalGroup := true
 	kill := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if !signalGroup {
+			return os.ErrProcessDone
+		}
 		if cmd.Process == nil {
 			return nil
 		}
@@ -26,29 +41,60 @@ func commandGroup(cmd *exec.Cmd) func() error {
 		}
 		return err
 	}
-	cmd.Cancel = kill
-	return func() error {
-		if err := kill(); err != nil {
-			return err
+	var cancellationCause error
+	cmd.Cancel = func() error {
+		err := kill()
+		if err == nil {
+			mu.Lock()
+			cancellationCause = errors.Join(ctx.Err(), context.Cause(ctx))
+			mu.Unlock()
 		}
-		if cmd.Process == nil {
-			return nil
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	var info unix.Siginfo
+	var waitErr error
+	for {
+		waitErr = unix.Waitid(unix.P_PID, cmd.Process.Pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+		if !errors.Is(waitErr, syscall.EINTR) {
+			break
 		}
+	}
+	var cleanup error
+	if waitErr == nil {
+		cleanup = kill()
 		deadline := time.Now().Add(2 * time.Second)
-		for {
+		for cleanup == nil {
 			active, err := activeCommandGroup(cmd.Process.Pid)
 			if err != nil {
-				return err
+				cleanup = err
+				break
 			}
 			if !active {
-				return nil
+				break
 			}
 			if !time.Now().Before(deadline) {
-				return errors.New("trusted command process group did not terminate")
+				cleanup = errors.New("trusted command process group did not terminate")
+				break
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	mu.Lock()
+	signalGroup = false
+	mu.Unlock()
+	runErr := cmd.Wait()
+	mu.Lock()
+	cause := cancellationCause
+	mu.Unlock()
+	// A nonzero ordinary exit remains the primary operation failure even if
+	// later group cleanup crosses the context deadline.
+	if cause != nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() <= 0 {
+		runErr = errors.Join(runErr, cause)
+	}
+	return errors.Join(waitErr, cleanup, runErr)
 }
 func activeCommandGroup(group int) (bool, error) {
 	entries, err := os.ReadDir("/proc")
@@ -56,7 +102,19 @@ func activeCommandGroup(group int) (bool, error) {
 		return false, errors.New("trusted command termination inventory unavailable")
 	}
 	for _, entry := range entries {
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		// Kernel group identity does not require reading unrelated proc files.
+		pg, err := syscall.Getpgid(pid)
+		if errors.Is(err, syscall.ESRCH) {
+			continue
+		}
+		if err != nil {
+			return false, errors.New("trusted command group identity unavailable")
+		}
+		if pg != group {
 			continue
 		}
 		raw, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
@@ -74,11 +132,11 @@ func activeCommandGroup(group int) (bool, error) {
 		if len(fields) < 3 {
 			return false, errors.New("trusted command process state incomplete")
 		}
-		pg, err := strconv.Atoi(fields[2])
+		observedGroup, err := strconv.Atoi(fields[2])
 		if err != nil {
 			return false, errors.New("trusted command process group invalid")
 		}
-		if pg == group && fields[0] != "Z" && fields[0] != "X" {
+		if observedGroup == group && fields[0] != "Z" && fields[0] != "X" {
 			return true, nil
 		}
 	}

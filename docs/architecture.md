@@ -188,7 +188,10 @@ the earlier captured deadline or local maximum instead of rejecting future
 orchestration timestamps. Original execution deadlines allow at most five seconds
 of forward clock skew beyond the local one-hour maximum for validation only;
 larger values fail explicitly. This allowance never extends the original absolute
-deadline or the local one-hour cap. Existing bounded result, evidence and telemetry tails can
+deadline or the local one-hour cap. Trusted preparation applies the same validation
+allowance to execution and stage starts; its five-second exit reserve keeps slight
+forward skew conservative. Retries retain the original captured starts and never
+reset the 900-second stage or original-hour envelopes. Existing bounded result, evidence and telemetry tails can
 finish after cancellation, as can asynchronous terminal Check reporting. Caught
 `ExecutionDeadline.timed_out` failures remain timeouts even if redrive control
 flow ends as FAILED or SUCCEEDED. ECS `States.TaskFailed` events at or after

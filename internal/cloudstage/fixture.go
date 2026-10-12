@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,40 +37,44 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	defer cancel()
 	defer func() {
 		if retErr != nil {
-			logEndedDeadline(ctx, "fixture-prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
+			if ctx.Err() == nil || errors.Is(retErr, context.Cause(ctx)) {
+				logEndedDeadline(ctx, "fixture-prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
+			}
 		}
 	}()
 	host = host.defaults()
 	phase := telemetry.Start(ctx, "decode_request")
 	req, err := DecodePrepare(raw)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("decode_request", err)
 	}
 	phase = telemetry.Start(ctx, "validate_repository")
 	owner, name, err := prepare.ParseRepository(req.Repository)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("validate_repository", err)
 	}
 	phase = telemetry.Start(ctx, "load_artifact_store")
 	store, err := host.loadStore(ctx)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("load_artifact_store", err)
 	}
 	phase = telemetry.Start(ctx, "load_execution_input")
 	err = req.hydrate(ctx, store)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("load_execution_input", err)
 	}
 	phase = telemetry.Start(ctx, "create_workspace")
 	root := host.PrepareRoot
-	if root == "" {
-		root = prepareWorkRoot
-	}
 	workDir, err := createPrepareWorkDir(root)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
@@ -80,12 +86,14 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 		runner = host.TokenRunner("")
 	}
 	head, err := initFixtureRepoWithRunner(ctx, filepath.Join(workDir, "git"), runner)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("init_fixture_repo", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "pack_checkout")
 	err = prepare.PackCheckoutContext(ctx, filepath.Join(workDir, "git"), filepath.Join(workDir, "checkout.tar.gz"))
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("pack_checkout", preparationCapacity(ctx, host, store, req, workDir, err))
@@ -95,12 +103,14 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err != nil {
 		err = failure.Wrap("fixture diff could not be written", err)
 	}
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("write_diff", preparationCapacity(ctx, host, store, req, workDir, err))
 	}
 	phase = telemetry.Start(ctx, "build_manifest")
 	prepared, err := fixturePrepared(req, workDir, owner, name, head, host.Now())
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("build_manifest", preparationCapacity(ctx, host, store, req, workDir, err))
@@ -109,6 +119,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	if err = host.checkAlive(ctx); err == nil {
 		err = stage.UploadRun(ctx, store, req.Bucket, prepared, workDir)
 	}
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return preparationFailed("upload_run", err)
@@ -126,12 +137,14 @@ func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store arti
 	}
 	phase := telemetry.Start(ctx, "download_run_manifest")
 	loaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, req.RunID)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return uncommittedReview(req, host, stage.ClassificationArtifactTransfer, "run manifest could not be verified")
 	}
 	phase = telemetry.Start(ctx, "resolve_settings")
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
+	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
 		return uncommittedReview(req, host, reviewer.LaunchFailed, err.Error())
@@ -377,8 +390,17 @@ func initFixtureRepoWithRunner(ctx context.Context, dir string, runner githubcli
 			"GIT_COMMITTER_NAME=Fixture",
 			"GIT_COMMITTER_EMAIL=fixture@example.test",
 		}
-		out, err := runner(ctx, "git", args, githubcli.RunOpts{Dir: dir, Env: env})
+		out, err := runner(ctx, "git", args, githubcli.RunOpts{Dir: dir, Env: env, ManageProcessGroup: true})
 		if err != nil {
+			if ctx.Err() != nil {
+				// A plain signaled exec failure can omit CommandContext's cause.
+				// Independent permission/application errors survive later cleanup.
+				var native *exec.ExitError
+				interrupted := errors.As(err, &native) && native.ProcessState != nil && native.ProcessState.ExitCode() < 0
+				if err == ctx.Err() || errors.Is(err, context.Cause(ctx)) || interrupted {
+					err = errors.Join(err, ctx.Err(), context.Cause(ctx))
+				}
+			}
 			return "", failure.Wrap("fixture git "+args[0]+" failed", err)
 		}
 		return string(bytes.TrimSpace(out)), nil

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -23,6 +22,9 @@ type RunOpts struct {
 	Dir   string
 	Env   []string
 	Stdin []byte
+	// ManageProcessGroup is for noninteractive preparation commands whose
+	// children must stop before the checkout or invocation can be released.
+	ManageProcessGroup bool
 }
 
 // Run executes a host command with a closed environment and bounded output.
@@ -36,14 +38,14 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 	}
 	stdout := &limitedBuffer{limit: commandOutputLimit}
 	stderr := &limitedBuffer{limit: 1 << 16}
-	var storageCause error
+	var storageCause, probeCleanup error
 	if name == "git" && opts.Dir != "" {
 		// Inspect the live stream, before the caller or Git's next operation can
 		// reclaim partial objects. Text only triggers a real local allocation probe;
 		// it is never itself exhaustion evidence.
 		stderr.observe = func() {
 			if storageCause == nil && (bytes.Contains(stderr.buf.Bytes(), []byte("No space left on device")) || bytes.Contains(stderr.buf.Bytes(), []byte("Disk quota exceeded"))) {
-				storageCause = storageProbe(opts.Dir)
+				storageCause, probeCleanup = storageProbe(opts.Dir)
 				stderr.observe = nil // one bounded probe per command, even on noisy failures
 			}
 		}
@@ -61,11 +63,10 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 	} else {
 		cmd.Stdin = nil
 	}
-	finishGroup := commandGroup(cmd)
 	cmd.WaitDelay = 4 * time.Second
-	runErr := cmd.Run()
-	if err := finishGroup(); err != nil {
-		runErr = errors.Join(runErr, err)
+	runErr := runCommand(ctx, cmd, opts.ManageProcessGroup)
+	if probeCleanup != nil {
+		runErr = errors.Join(runErr, probeCleanup)
 	}
 	if runErr != nil || stdout.overflow {
 		exitCode := -1
@@ -76,7 +77,12 @@ func Run(ctx context.Context, name string, args []string, opts RunOpts) ([]byte,
 		if runErr != nil && storageCause != nil {
 			cause = errors.Join(cause, storageCause)
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		// Managed commands record cancellation at cmd.Cancel, not after group
+		// cleanup. A start rejected with ctx.Err also carries that exact cause.
+		if opts.ManageProcessGroup && ctx.Err() != nil && runErr == ctx.Err() {
+			cause = errors.Join(cause, context.Cause(ctx))
+		}
+		if ctxErr := ctx.Err(); !opts.ManageProcessGroup && ctxErr != nil {
 			if cause == nil {
 				cause = ctxErr
 			} else if !errors.Is(cause, ctxErr) {
@@ -121,23 +127,21 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-func storageProbe(dir string) error {
+// Unlink before allocating: the open inode stays on the same filesystem,
+// but can never enter the checkout/archive or require removal after Git exits.
+func storageProbe(dir string) (cause, cleanup error) {
 	f, err := os.CreateTemp(dir, ".mar-capacity-*")
+	if err != nil {
+		return err, nil
+	}
+	if err = os.Remove(f.Name()); err != nil {
+		return nil, errors.Join(fmt.Errorf("Git capacity probe could not be unlinked: %w", err), f.Close())
+	}
+	err = allocateStorageProbe(f)
 	if err == nil {
-		defer os.Remove(f.Name())
-		defer f.Close()
-		err = allocateStorageProbe(f)
-		if err == nil {
-			err = f.Sync()
-		}
+		err = f.Sync()
 	}
-	if errors.Is(err, syscall.ENOSPC) {
-		return syscall.ENOSPC
-	}
-	if errors.Is(err, syscall.EDQUOT) {
-		return syscall.EDQUOT
-	}
-	return nil
+	return err, f.Close()
 }
 
 // AllowEnv copies the named process environment variables.

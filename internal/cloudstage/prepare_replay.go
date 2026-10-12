@@ -25,7 +25,7 @@ func ReplayPreparation(ctx context.Context, raw []byte, host Host) (bool, error)
 		return false, err
 	}
 	found := false
-	for _, path := range []string{"run-manifest.json", "checkout.tar.gz", "diff.patch"} {
+	for _, path := range preparedRunObjects {
 		key, err := artifacts.RunKey(req.RunID, path)
 		if err != nil {
 			return false, err

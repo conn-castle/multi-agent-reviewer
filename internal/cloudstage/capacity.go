@@ -8,6 +8,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 )
 
+var preparedRunObjects = [...]string{"run-manifest.json", "checkout.tar.gz", "diff.patch"}
+
 // PrepareCapacity is emitted only at local workspace/snapshot boundaries, with
 // trustworthy exhaustion proof and confirmed absence of an immutable run commit.
 type PrepareCapacity struct{}
@@ -18,13 +20,16 @@ func (*PrepareCapacity) Error() string {
 func (*PrepareCapacity) AuthoredFailure() {}
 
 func preparationCapacity(ctx context.Context, h Host, store artifacts.Store, req PrepareRequest, path string, err error) error {
-	if alive := h.checkAlive(ctx); alive != nil {
-		return alive
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
 	if h.CapacityCheck == nil || !h.CapacityCheck(path, err) {
 		return err
 	}
-	for _, relative := range []string{"run-manifest.json", "checkout.tar.gz", "diff.patch"} {
+	if alive := h.checkAlive(ctx); alive != nil {
+		return errors.Join(alive, ctx.Err(), err)
+	}
+	for _, relative := range preparedRunObjects {
 		key, e := artifacts.RunKey(req.RunID, relative)
 		if e != nil {
 			return err
@@ -33,6 +38,11 @@ func preparationCapacity(ctx context.Context, h Host, store artifacts.Store, req
 		if e != nil || !probed || present {
 			return err
 		} // partial upload also forbids fallback
+	}
+	// Object probes can outlive the first liveness check. Preserve cancellation
+	// and the original kernel/operation cause, and never emit fallback after stop.
+	if alive := h.checkAlive(ctx); alive != nil {
+		return errors.Join(alive, ctx.Err(), err)
 	}
 	return &PrepareCapacity{}
 }

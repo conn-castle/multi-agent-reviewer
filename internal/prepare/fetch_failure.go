@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
@@ -28,6 +29,12 @@ var gitHTTPStatus = regexp.MustCompile(`(?i)(?:returned error:|http(?:/\S+)?)[ :
 // text or credentials in errors/logs. Unknown failures are not replayed.
 func classifyFetchFailure(err error) error {
 	e := &fetchFailure{transport: "command_failed", cause: err}
+	// Real local exhaustion is not a connection outage, even when Git also
+	// reports early EOF or the peer hanging up after its writer fails.
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		e.transport = "storage_exhausted"
+		return e
+	}
 	var cmd *CommandError
 	if errors.As(err, &cmd) {
 		s := strings.ToLower(string(cmd.Stderr))

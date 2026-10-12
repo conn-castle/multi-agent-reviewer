@@ -2,8 +2,11 @@
 
 package githubcli
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
 // Trusted Lambda runs on Linux; other supported local hosts retain the
 // existing CommandContext process cancellation behavior.
-func commandGroup(cmd *exec.Cmd) func() error { return func() error { return nil } }
+func runCommand(_ context.Context, cmd *exec.Cmd, _ bool) error { return cmd.Run() }
