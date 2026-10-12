@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,7 +126,7 @@ func TestPreparationHandlerReplaysExactSnapshotAndRejectsPartialOrChangedIdentit
 	}
 }
 func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
-	for _, kind := range []string{"stage", "hour", "future_stage", "future_execution", "cancelled", "stopped", "poller"} {
+	for _, kind := range []string{"stage", "hour", "hour_and_stage", "future_stage", "future_execution", "no_runtime", "cancelled", "stopped", "poller"} {
 		t.Run(kind, func(t *testing.T) {
 			store := &memoryStore{objects: map[string][]byte{}}
 			input := inputFor("abcdefghijklmnop")
@@ -133,14 +134,20 @@ func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
 			if kind == "stage" {
 				input.StageStartedAt = time.Now().Add(-901 * time.Second)
 			}
-			if kind == "hour" {
+			if kind == "hour" || kind == "hour_and_stage" {
 				input.ExecutionStartedAt = time.Now().Add(-time.Hour - time.Second)
+			}
+			if kind == "hour_and_stage" {
+				input.StageStartedAt = time.Now().Add(-2 * time.Hour)
 			}
 			if kind == "future_stage" {
 				input.StageStartedAt = time.Now().Add(time.Hour)
 			}
 			if kind == "future_execution" {
 				input.ExecutionStartedAt = time.Now().Add(time.Hour)
+			}
+			if kind == "no_runtime" {
+				ctx = context.Background()
 			}
 			if kind == "cancelled" {
 				c, cancel := context.WithCancel(ctx)
@@ -168,7 +175,10 @@ func TestExpiredOrStoppedPreparationHasNoEffectsAndPollerJoins(t *testing.T) {
 			if err == nil || store.writes != 0 {
 				t.Fatalf("err=%v writes=%d", err, store.writes)
 			}
-			if kind == "hour" {
+			if kind == "hour" || kind == "hour_and_stage" {
+				if calls != 0 {
+					t.Fatal("expired original hour checked workflow")
+				}
 				if typed, ok := err.(messages.InvokeResponse_Error); !ok || typed.Type != cloudstage.ExecutionDeadlineFailure {
 					t.Fatalf("hour expiry must retain the orchestration timeout type: %v", err)
 				}
@@ -236,5 +246,87 @@ func TestPreparationChecksWorkflowImmediatelyBeforeImmutableWrite(t *testing.T) 
 	n, h := artifacts.HashBytes(raw)
 	if err := s.PutImmutable(ctx, "mar-dev-bucket", "key", bytes.NewReader(raw), n, h, "text/plain"); err == nil || store.writes != 0 {
 		t.Fatal("stopped execution committed")
+	}
+}
+
+func TestPreparationNestedDeadlineDoesNotExhaustOriginalHour(t *testing.T) {
+	for _, phase := range []string{"check", "poller", "mint"} {
+		t.Run(phase, func(t *testing.T) {
+			scratch := t.TempDir()
+			store := &memoryStore{objects: map[string][]byte{}}
+			input := inputFor("abcdefghijklmnop")
+			input.ExecutionStartedAt = time.Now().Add(-time.Hour + 10*time.Second)
+			dependency := func(ctx context.Context) error {
+				short, cancel := context.WithTimeout(ctx, time.Millisecond)
+				defer cancel()
+				<-short.Done()
+				if ctx.Err() != nil {
+					t.Error("handler expired before shorter dependency")
+				}
+				return short.Err()
+			}
+			var checks atomic.Int32
+			check := func(ctx context.Context) error {
+				if phase == "check" || (phase == "poller" && checks.Add(1) > 1) {
+					return dependency(ctx)
+				}
+				return nil
+			}
+			host := func(root string) cloudstage.Host {
+				if phase == "check" {
+					t.Fatal("failed initial check created host")
+				}
+				return cloudstage.Host{PrepareRoot: root, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
+					if phase == "mint" {
+						return "", dependency(ctx)
+					}
+					<-ctx.Done()
+					return "", context.Cause(ctx)
+				}}
+			}
+			_, err := handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, host)
+			if typed, ok := err.(messages.InvokeResponse_Error); !ok || typed.Type != "PreparationFailed" {
+				t.Fatalf("short dependency must remain a preparation failure: %v", err)
+			}
+		})
+	}
+}
+
+func TestPreparationActiveDeadlineClassification(t *testing.T) {
+	for _, bound := range []string{"hour", "stage", "runtime"} {
+		t.Run(bound, func(t *testing.T) {
+			scratch := t.TempDir()
+			store := &memoryStore{objects: map[string][]byte{}}
+			input := inputFor("abcdefghijklmnop")
+			ctx := runtimeContext(t)
+			switch bound {
+			case "hour":
+				input.ExecutionStartedAt = time.Now().Add(-time.Hour + 5*time.Second + 200*time.Millisecond)
+			case "stage":
+				input.StageStartedAt = time.Now().Add(-900*time.Second + 5*time.Second + 200*time.Millisecond)
+			case "runtime":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 5*time.Second+200*time.Millisecond)
+				defer cancel()
+			}
+			check := func(ctx context.Context) error {
+				if ctx.Err() != nil {
+					t.Fatal("handler was not active before cutoff")
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			_, err := handlePreparation(ctx, input, "prepare", scratch, store, check, func(string) cloudstage.Host {
+				t.Fatal("expired check created host")
+				return cloudstage.Host{}
+			})
+			want := "PreparationFailed"
+			if bound == "hour" {
+				want = cloudstage.ExecutionDeadlineFailure
+			}
+			if typed, ok := err.(messages.InvokeResponse_Error); !ok || typed.Type != want || store.writes != 0 {
+				t.Fatalf("%s cutoff: err=%v writes=%d", bound, err, store.writes)
+			}
+		})
 	}
 }

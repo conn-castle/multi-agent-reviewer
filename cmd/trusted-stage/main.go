@@ -83,10 +83,9 @@ func main() {
 // Lambda serializes invocations in one environment. The poller is joined and
 // Git command groups are terminated before the handler returns to that runtime.
 func handlePreparation(ctx context.Context, input preparationInput, mode, scratch string, store artifacts.Store, check func(context.Context) error, makeHost func(string) cloudstage.Host) (out cloudstage.Outcome, err error) {
-	executionLimited := false
 	failed := func(err error) (cloudstage.Outcome, error) {
 		kind := "PreparationFailed"
-		if errors.Is(err, cloudstage.ErrExecutionDeadline) || (executionLimited && errors.Is(err, context.DeadlineExceeded)) {
+		if errors.Is(context.Cause(ctx), cloudstage.ErrExecutionDeadline) {
 			kind = cloudstage.ExecutionDeadlineFailure
 		}
 		var capacity *cloudstage.PrepareCapacity
@@ -106,28 +105,31 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(errors.New("original preparation start timestamp is invalid"))
 	}
 	hour := input.ExecutionStartedAt.Add(time.Hour)
+	// An expired original hour takes priority even if an old stage ended earlier.
+	if !now.Before(hour) {
+		return out, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
+	}
 	deadline := input.StageStartedAt.Add(900 * time.Second)
+	deadlineCause := context.DeadlineExceeded
 	if !hour.After(deadline) {
 		deadline = hour
-		executionLimited = true
+		deadlineCause = cloudstage.ErrExecutionDeadline
 	}
 	if runtime, ok := ctx.Deadline(); !ok {
 		return failed(errors.New("preparation runtime deadline missing"))
 	} else if runtime.Before(deadline) {
 		deadline = runtime
-		executionLimited = false
-	}
-	deadline = deadline.Add(-5 * time.Second)
-	if ctx.Err() != nil {
-		return failed(context.Cause(ctx))
-	}
-	if !time.Now().Before(deadline) {
-		return failed(context.DeadlineExceeded)
+		deadlineCause = context.DeadlineExceeded
 	}
 	ctx, cancelExecution := cloudstage.WithExecutionDeadline(ctx, hour)
 	defer cancelExecution()
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+	// Retain the existing exit reserve, with the actual timer's cause. Nested
+	// service deadlines and poller cancellation cannot impersonate that timer.
+	ctx, cancel := context.WithDeadlineCause(ctx, deadline.Add(-5*time.Second), deadlineCause)
 	defer cancel()
+	if ctx.Err() != nil {
+		return failed(context.Cause(ctx))
+	}
 	ctx, stop := context.WithCancelCause(ctx)
 	if err := check(ctx); err != nil {
 		stop(err)
