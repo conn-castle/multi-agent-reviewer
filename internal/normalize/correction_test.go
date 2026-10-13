@@ -275,7 +275,7 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 		if attempt > 1 {
 			initial = r.calls[spec.Dir][0]
 		}
-		if string(initial.Stdin) == agreedDispatchGuidance+extractionInstruction {
+		if string(initial.Stdin) == extractionInstruction {
 			if attempt == 1 {
 				return "Incomplete extraction.", session
 			}
@@ -350,6 +350,25 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 			t.Fatalf("turns lost: %+v", call)
 		}
 		first, second := call.Turns[0], call.Turns[1]
+		var specs []reviewer.ProcessSpec
+		for dir, handle := range r.sessions {
+			if handle == first.SessionID {
+				specs = r.calls[dir]
+				break
+			}
+		}
+		if len(specs) != 2 {
+			t.Fatalf("call %d lost dispatched prompts", i)
+		}
+		if !strings.HasPrefix(string(specs[0].Stdin), call.Instruction) || strings.Count(string(specs[0].Stdin), agreedDispatchGuidance) != 1 || string(specs[1].Stdin) != second.Feedback {
+			t.Fatalf("call %d retained instructions/feedback differ from dispatched prompts", i)
+		}
+		if call.Operation == string(OpExtract) && (string(specs[0].Stdin) != call.Instruction || call.InstructionVersion != "source-extraction.v9") {
+			t.Fatalf("extraction call %d did not retain its exact versioned prompt", i)
+		}
+		if call.Operation == string(OpGroup) && (call.InstructionVersion != "duplicate-selection.v8" || !strings.HasPrefix(string(specs[0].Stdin), call.Instruction+"\n\nInput file: ")) {
+			t.Fatalf("grouping call %d did not retain its versioned instructions", i)
+		}
 		if sessions[first.SessionID] || first.SessionID != second.SessionID || vendor[first.ProviderSessionID] || first.ProviderSessionID == "" || first.ProviderSessionID != second.ProviderSessionID {
 			t.Fatalf("sessions crossed extraction/grouping boundaries: %+v", call.Turns)
 		}
@@ -357,9 +376,9 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 		if first.Output == "" || second.Feedback == "" {
 			t.Fatal("failed output or feedback absent from host log")
 		}
-		wantFeedback := "Combination is incomplete or invalid:\n"
+		wantFeedback := agreedDispatchGuidance + "Combination is incomplete or invalid:\n"
 		if i < 2 {
-			wantFeedback = "Extraction is incomplete or invalid:\n"
+			wantFeedback = agreedDispatchGuidance + "Extraction is incomplete or invalid:\n"
 		}
 		if !strings.HasPrefix(second.Feedback, wantFeedback) {
 			t.Fatalf("call %d used the wrong correction prompt: %q", i, second.Feedback)
@@ -410,7 +429,7 @@ func TestExtractionCorrectionKeepsAcceptedEntriesInSameSession(t *testing.T) {
 		t.Fatalf("correction evidence incomplete: %+v", turns)
 	}
 	want := "Extraction is incomplete or invalid:\n" + turns[0].Failure + "\n\nContinue using `reviewer findings` in the same session. Accepted entries remain saved. Correct the reported problem and run `reviewer findings finish`."
-	if feedback != agreedDispatchGuidance+want || turns[1].Feedback != want {
+	if feedback != agreedDispatchGuidance+want || turns[1].Feedback != agreedDispatchGuidance+want {
 		t.Fatalf("correction prompt is not the agreed text:\n%q", feedback)
 	}
 	raw, err := os.ReadFile(req.OutputPath)

@@ -80,7 +80,7 @@ func runExtraction(ctx context.Context, opts Options, env Env, runDir string, sc
 			code := exit.Code
 			containerExit = &code
 		}
-		err = deadlineFailure(err)
+		err = deadlineFailure(work.Agent, err)
 	}
 	return stage.CommitExtraction(ctx, stage.ExtractionCommit{
 		Store:             env.Store,
@@ -134,7 +134,7 @@ func runGrouping(ctx context.Context, opts Options, env Env, agg Result, schemas
 
 // deadlineFailure keeps a timeout or cancellation attributable to the
 // normalizer container wait rather than an unclassified pipeline error.
-func deadlineFailure(err error) error {
+func deadlineFailure(agent string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -143,7 +143,7 @@ func deadlineFailure(err error) error {
 		if errors.As(err, &classified) {
 			return err
 		}
-		return reviewerClass(reviewer.Codex, class, "docker-wait", err.Error())
+		return reviewerClass(agent, class, "docker-wait", err.Error())
 	}
 	return err
 }
@@ -165,10 +165,7 @@ type dockerNormalizer struct {
 }
 
 func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
-	agent := req.Agent
-	if agent == "" {
-		agent = reviewer.Codex
-	}
+	agent := req.SelectedAgent()
 	auth := d.auth
 	if d.repoRoot != "" {
 		auth = containerrun.AuthPath(d.repoRoot, agent)

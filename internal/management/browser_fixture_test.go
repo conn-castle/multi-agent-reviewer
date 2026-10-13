@@ -60,6 +60,11 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	session := settings.login(t)
 	write("settings-installation", settings.request("GET", "/settings", nil, session))
 	write("settings-repository", settings.request("GET", "/settings?repository=42", nil, session))
+	stagePage := settings.request("GET", "/settings?repository=42", nil, session)
+	stageSwitch := blockSettingsForm(csrf(t, stagePage), 0, reviewsettings.Defaults())
+	stageSwitch.Del("_normalization_inherit")
+	stageSwitch.Set("_normalization_agent", "claude")
+	writeOutcome("settings-stage-switch-error", settings.request("POST", "/settings", stageSwitch, session), 400)
 	partial := reviewsettings.Empty()
 	model := "future-codex"
 	intensity := "low"
@@ -84,8 +89,14 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	write("settings-list-reset", settings.request("GET", "/settings?repository=42", nil, session))
 	settings.h.Settings = savedStore
 	original := settings.request("GET", "/settings?repository=42", nil, session)
-	form := inheritedRepositoryForm(csrf(t, original), 0, partial.Defaults)
-	form.Del("codex_model_inherit")
+	snapshot, err := partial.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := blockSettingsForm(csrf(t, original), 0, snapshot.Settings)
+	for _, block := range []string{"reviewers", "followups", "_normalization", "_combination"} {
+		form.Del(block + "_inherit")
+	}
 	form.Set("codex_model", customChoice)
 	form.Set("codex_model_custom", "edited-codex")
 	savedStore.err = reviewsettings.ErrConflict

@@ -84,7 +84,6 @@ func (d *dispatchConversation) command(ctx context.Context, args ...string) (dis
 }
 
 func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []byte, number int) (dispatchObservation, error) {
-	prompt = append([]byte("You run in print mode. Finish assigned work and verification using bounded foreground commands before returning. Do not start persistent native Monitor, run_in_background watchers, subagents or background work. Report an explicit blocker if unable to finish.\n\n"), prompt...)
 	promptPath := filepath.Join(d.spec.Dir, fmt.Sprintf("prompt-%03d.txt", number))
 	if err := writeDispatchFile(promptPath, prompt, d.spec); err != nil {
 		return dispatchObservation{}, err
@@ -426,7 +425,7 @@ func prepareDispatchProject(ctx context.Context, spec reviewer.ProcessSpec) erro
 }
 
 func (d *dispatchConversation) selectedAgent() string {
-	return (Request{Agent: d.agent}).agent()
+	return (Request{Agent: d.agent}).SelectedAgent()
 }
 
 func prepareAgentDispatchProject(ctx context.Context, spec reviewer.ProcessSpec, agent string) error {

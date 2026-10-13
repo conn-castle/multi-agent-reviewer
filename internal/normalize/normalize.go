@@ -123,7 +123,8 @@ func NewCodex(cfg reviewer.Config) Normalizer {
 // NewDispatch runs either controlled stage through the selected native agent.
 func NewDispatch(cfg reviewer.Config) Normalizer { return DispatchNormalizer{Config: cfg} }
 
-func (r Request) agent() string {
+// SelectedAgent resolves the historical omitted selection to Codex.
+func (r Request) SelectedAgent() string {
 	if r.Agent == "" {
 		return reviewer.Codex
 	}

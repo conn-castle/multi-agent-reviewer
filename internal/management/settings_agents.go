@@ -17,26 +17,13 @@ func agentSettingsRows(effective, defaults reviewsettings.Settings, override rev
 		{"_combination", "Combination", effective.CombinationSelection(), defaults.CombinationSelection()},
 	} {
 		fields := override.ExplicitAgentSelection(strings.TrimPrefix(stage.id, "_"))
-		// Historical sparse synthesis fields inherited from the shared Codex
-		// selection. Preserve differing effective values when this form moves
-		// them to independent stage inheritance.
-		if override.Synthesis != nil || override.SynthesisFields != nil {
-			if fields.Agent == nil && stage.selected.Agent != stage.defaults.Agent {
-				fields.Agent = &stage.selected.Agent
-			}
-			if fields.Model == nil && stage.selected.Model != stage.defaults.Model {
-				fields.Model = &stage.selected.Model
-			}
-			if fields.Reasoning == nil && stage.selected.Reasoning != stage.defaults.Reasoning {
-				fields.Reasoning = &stage.selected.Reasoning
-			}
-		}
-		rows = append(rows, settingsRow{ID: stage.id, Name: stage.name, Synthesis: true, Provider: stage.selected.Agent, DefaultProvider: stage.defaults.Agent, AgentChoices: reviewsettings.Providers, Model: stage.selected.Model, Reasoning: stage.selected.Reasoning, DefaultModel: stage.defaults.Model, DefaultReasoning: stage.defaults.Reasoning, HasDefault: true, Repository: repository, Fields: map[string]bool{"agent": fields.Agent == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil}})
+
+		rows = append(rows, settingsRow{ID: stage.id, Name: stage.name, Synthesis: true, Provider: stage.selected.Agent, DefaultProvider: stage.defaults.Agent, AgentChoices: reviewsettings.Providers, Model: stage.selected.Model, Reasoning: stage.selected.Reasoning, DefaultModel: stage.defaults.Model, DefaultReasoning: stage.defaults.Reasoning, HasDefault: true, Repository: repository, Inherited: fields.Empty() && override.Synthesis == nil && override.SynthesisFields == nil, Fields: map[string]bool{"agent": fields.Agent == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil}})
 	}
 	return rows
 }
 
-func readAgentSettingsRow(r *http.Request, row *settingsRow, repository bool) reviewsettings.AgentSelectionOverride {
+func readAgentSettingsRow(r *http.Request, row *settingsRow, repository bool, previous reviewsettings.AgentSelection) reviewsettings.AgentSelectionOverride {
 	fields := reviewsettings.AgentSelectionOverride{}
 	read := func(field string) *string {
 		key := row.ID + "_" + field
@@ -80,6 +67,15 @@ func readAgentSettingsRow(r *http.Request, row *settingsRow, repository bool) re
 		if fieldErr, ok := err.(*reviewsettings.SelectionError); ok {
 			row.InvalidField = fieldErr.Field
 		}
+	}
+	// Without JavaScript the displayed old model can be submitted unchanged
+	// after choosing a different agent. Require a new choice only for that
+	// catalog transition; explicit Custom IDs and existing tuples stay valid.
+	if fields.Model != nil && r.PostForm.Get(row.ID+"_model") != customChoice && row.Provider != previous.Agent && row.Model == previous.Model && catalogChoice(reviewerOptionCatalog[previous.Agent].Models, previous.Model) != customChoice && catalogChoice(reviewerOptionCatalog[row.Provider].Models, row.Model) == customChoice {
+		row.Error = "Choose a model for the selected agent, or choose Custom model ID explicitly."
+		row.InvalidField = "model"
+		row.Model = ""
+		*fields.Model = ""
 	}
 	return fields
 }

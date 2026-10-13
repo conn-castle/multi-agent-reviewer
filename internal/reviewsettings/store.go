@@ -93,6 +93,20 @@ func (s DynamoStore) Save(ctx context.Context, d Document, expected int64) error
 	if expected < 0 || d.Revision != expected || expected == int64(^uint64(0)>>1) {
 		return ErrConflict
 	}
+	priorDefaults := d.Defaults
+	if expected > 0 {
+		previous, err := s.Load(ctx)
+		if err != nil {
+			return err
+		}
+		if previous.Revision != expected {
+			return ErrConflict
+		}
+		priorDefaults = previous.Defaults
+	}
+	if err := d.FreezeOverrides(priorDefaults); err != nil {
+		return failure.Wrap(err.Error(), errors.Join(ErrInvalid, err))
+	}
 	d.Revision++
 	if err := d.Validate(); err != nil {
 		// Validation messages are MAR-authored; keep the specific one.

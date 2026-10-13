@@ -67,7 +67,7 @@ func TestIndependentClaudeControlsPersistAndInherit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := snapshot.Settings.Reviewers["claude"]; got.Model != "opus" || got.Reasoning != "high" || got.ReviewIntensity != "low" {
+	if got, _ := snapshot.Settings.FindInstance("claude"); got.Model != "opus" || got.Reasoning != "high" || got.ReviewIntensity != "low" {
 		t.Fatalf("override lost: %+v", got)
 	}
 	inherited, err := loaded.Resolve(43)

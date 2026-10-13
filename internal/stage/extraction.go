@@ -591,10 +591,7 @@ func loadExtraction(ctx context.Context, store artifacts.Store, bucket string, r
 		return invalid(fmt.Errorf("extraction is not linked to the run, provider attempt and source"))
 	}
 	selection := NormalizationSelection(run.Manifest)
-	agent := m.Agent
-	if agent == "" {
-		agent = reviewer.Codex
-	}
+	agent := (normalize.Request{Agent: m.Agent}).SelectedAgent()
 	if m.Model != "" && (agent != selection.Agent || m.Model != selection.Model || m.Reasoning != selection.Reasoning) {
 		return invalid(fmt.Errorf("extraction model differs from frozen run settings"))
 	}

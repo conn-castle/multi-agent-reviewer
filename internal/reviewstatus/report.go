@@ -572,10 +572,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 			m := *norm
 			normSuccess = m.Outcome == "success"
 			if m.Classification == "usage_limit" || m.Classification == "authentication_required" {
-				agent := m.Agent
-				if agent == "" {
-					agent = reviewer.Codex
-				}
+				agent := (normalize.Request{Agent: m.Agent}).SelectedAgent()
 				blockedProviders[agent] = true
 			}
 			add("Normalization", m.Classification)
@@ -668,7 +665,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 	if r.ManagementURL != "" {
 		for _, provider := range reviewsettings.Providers {
 			if blockedProviders[provider] {
-				name := map[string]string{"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity", "grok": "Grok", "muse": "Muse"}[provider]
+				name := normalize.ProviderHeading(provider)
 				fmt.Fprintf(&summary, "\n[Reconnect or switch %s account](%s/connections/%s). Management shows identity from last sign-in, not live quota. You may instead wait for the provider reset.\n", name, strings.TrimSuffix(r.ManagementURL, "/"), provider)
 			}
 		}

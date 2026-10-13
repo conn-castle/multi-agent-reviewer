@@ -108,7 +108,7 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	}
 	seq := len(result.Log) + 1
 	record := CallRecord{
-		Agent:              (Request{Agent: work.Agent}).agent(),
+		Agent:              (Request{Agent: work.Agent}).SelectedAgent(),
 		CallID:             filepath.Base(work.WorkDir) + fmt.Sprintf("-call-%02d", seq),
 		Sequence:           seq,
 		Operation:          string(op),

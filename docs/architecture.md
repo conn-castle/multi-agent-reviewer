@@ -172,8 +172,11 @@ Settings are frozen per admitted run; saving them does not start a review.
 The customer-owned GitHub App supplies repository access and dashboard sign-in.
 Access is by explicit stable GitHub user-ID grants; all added users are
 administrators. Organization membership is not an implicit grant or revocation.
-Installation defaults and per-field repository overrides determine effective
-settings. At most ten reviewer instances may be enabled. Normalization and
+Installation defaults and whole-block repository overrides determine effective
+settings. The reviewer list, normalizer selection, combiner selection, and
+follow-up limit inherit or override independently. A customized block retains
+all its values when installation defaults change. At most ten reviewer instances
+may be enabled. Normalization and
 combination each select an agent, model, and reasoning effort independently of
 the reviewer roster. Their selected agents need credentials even when those
 agents are disabled as reviewers.

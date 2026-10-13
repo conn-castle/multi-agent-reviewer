@@ -205,12 +205,20 @@ publication; setup receipts and the deterministic fixture do not establish that.
 
 ## Configure reviews
 
-**Installation defaults** apply to every repository unless specific fields are
-overridden. The repository view shows effective inherited values and explicit
-overrides. Change only the fields that need different values; use the page's
-inherit/reset controls to remove overrides. Saving one scope does not overwrite
-other scopes. Reload after a concurrent-save conflict rather than overwriting it.
-If GitHub cannot list repositories, installation defaults remain editable.
+**Installation defaults** apply until a repository customizes a complete settings
+block. The reviewer list is one block: membership, order, labels, enabled state,
+models, reasoning, and review intensity are saved together. Normalizer settings
+(agent, model, reasoning), combiner settings (agent, model, reasoning), and the
+follow-up count are separate blocks. Customizing one never customizes another.
+Each block displays its source and one inherit/reset control. Inherited values
+remain visible and read-only until you customize the block. Reset restores the
+entire block to current installation defaults; later default changes then apply.
+A customized block keeps every saved value even if installation models, agents,
+reviewer IDs, or membership change. Saving converts released sparse overrides to
+complete blocks using their effective values against the pre-edit installation
+defaults; reading settings and retained run history does not rewrite them.
+Reload after a concurrent-save conflict rather than overwriting it. If GitHub
+cannot list repositories, installation defaults remain editable.
 
 Reviewer entries have stable identities and independent enable/model/reasoning
 selections. Multiple configurations of one provider are allowed, up to ten enabled

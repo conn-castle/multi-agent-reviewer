@@ -32,13 +32,13 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	store, err := host.loadStore(ctx)
 	storePhase(err)
 	if err != nil {
-		return uncommittedNormalize(reviewer.LaunchFailed, "S3 store could not be opened")
+		return uncommittedNormalize(req.Agent, reviewer.LaunchFailed, "S3 store could not be opened")
 	}
 	hydratePhase := telemetry.Start(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	hydratePhase(err)
 	if err != nil {
-		return uncommittedNormalize(reviewer.InvalidRequest, "stored normalization input could not be verified: "+safeDetail(err))
+		return uncommittedNormalize(req.Agent, reviewer.InvalidRequest, "stored normalization input could not be verified: "+safeDetail(err))
 	}
 	var cancel context.CancelFunc
 	ctx, cancel = withStageTimeout(ctx, normalize.DefaultTimeout)
@@ -46,7 +46,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	prefix, _ := artifacts.NormalizationPrefix(req.RunID, req.NormalizationAttemptID)
 	ctx, trace, err := telemetry.With(ctx, store, req.Bucket, prefix+"/timing")
 	if err != nil {
-		out, failure := uncommittedNormalize(reviewer.LaunchFailed, reviewer.FailureMessage(err))
+		out, failure := uncommittedNormalize(req.Agent, reviewer.LaunchFailed, reviewer.FailureMessage(err))
 		out.DiagnosticsIncomplete = true
 		return out, failure
 	}
@@ -61,7 +61,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	}
 	// Model settings are the run's frozen combination selection; the grouping
 	// stage resolves them from the run manifest before the lazy runtime starts.
-	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "normalization", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex, Operation: string(normalize.OpGroup), RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID})
+	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "normalization", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: (normalize.Request{Agent: req.Agent}).SelectedAgent(), Operation: string(normalize.OpGroup), RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID})
 	if err != nil {
 		return Outcome{Status: StatusFinalizerFailed, Classification: string(reviewer.Classify(err))}, err
 	}
@@ -87,14 +87,21 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		return Outcome{Status: StatusNoop, Classification: string(reviewer.NativeFailed)}, nil
 	}
 	if !stage.ManifestCommittedNormalization(result) {
+		agent := result.Manifest.Agent
+		if agent == "" {
+			// Verification or termination can fail before a manifest is returned.
+			// Keep the scheduled stage identity until a frozen selection is known.
+			agent = req.Agent
+		}
+		agent = (normalize.Request{Agent: agent}).SelectedAgent()
 		out := Outcome{Status: StatusFinalizerFailed, Classification: result.Manifest.Classification}
 		if result.Err != nil {
 			if out.Classification == "" {
 				out.Classification = string(reviewer.Classify(result.Err))
 			}
-			return out, errors.Join(reviewerClass(reviewer.Codex, reviewer.Classification(out.Classification), "launch", stageDiagnostic(result.Err)), result.Err)
+			return out, errors.Join(reviewerClass(agent, reviewer.Classification(out.Classification), "launch", stageDiagnostic(result.Err)), result.Err)
 		}
-		return out, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "manifest", "normalization manifest could not be uploaded")
+		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "normalization manifest could not be uploaded")
 	}
 	out := Outcome{Status: StatusRecorded, Classification: result.Manifest.Classification}
 	return withFailureDetail(out, result.Err), nil
@@ -163,13 +170,13 @@ func stageNormalizer(fixture bool, name string, evidence reviewer.EvidenceConfig
 	if fixture {
 		root, err := os.MkdirTemp("", "mar-fixture-")
 		if err != nil {
-			return nil, "", nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
+			return nil, "", nil, reviewerClass((normalize.Request{Agent: evidence.Provider}).SelectedAgent(), reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
 		}
 		return fixtureNormalizer{evidence: evidence}, filepath.Join(root, name), func() { _ = os.RemoveAll(root) }, nil
 	}
 	dir := filepath.Join(taskWorkRoot, name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, "", nil, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
+		return nil, "", nil, reviewerClass((normalize.Request{Agent: evidence.Provider}).SelectedAgent(), reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
 	}
 	return &hostedNormalizer{evidence: evidence}, dir, func() {}, nil
 }
@@ -182,10 +189,7 @@ type hostedNormalizer struct {
 }
 
 func (h *hostedNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
-	agent := req.Agent
-	if agent == "" {
-		agent = reviewer.Codex
-	}
+	agent := req.SelectedAgent()
 	if scheduled := os.Getenv("MAR_STAGE_AGENT"); scheduled != "" && scheduled != agent {
 		return reviewerClass(agent, reviewer.InvalidRequest, "selection", "stage runtime agent differs from frozen run settings")
 	}
@@ -253,7 +257,7 @@ func callEvidence(e reviewer.EvidenceConfig, req normalize.Request) reviewer.Evi
 	return e
 }
 
-func uncommittedNormalize(class reviewer.Classification, message string) (Outcome, error) {
+func uncommittedNormalize(agent string, class reviewer.Classification, message string) (Outcome, error) {
 	out := Outcome{Status: StatusFinalizerFailed, Classification: string(class)}
-	return out, reviewerClass(reviewer.Codex, class, "launch", message)
+	return out, reviewerClass((normalize.Request{Agent: agent}).SelectedAgent(), class, "launch", message)
 }

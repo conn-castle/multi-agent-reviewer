@@ -623,3 +623,22 @@ func TestClaudeDispatchFailureUsesTerminalDiagnosticsOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestMuseDispatchFailureUsesAttestedTerminalQuotaReason(t *testing.T) {
+	const quota = "API error 429: Subscription quota exhausted. (rate_limit_error)"
+	for _, tc := range []struct {
+		notice string
+		want   reviewer.Classification
+	}{
+		{"muse dispatch did not complete: " + quota, reviewer.UsageLimit},
+		{"muse exited with code 1; last provider error: " + quota, reviewer.UsageLimit},
+		{"muse exited with code 1; last provider error: run ended with Failed: " + quota, reviewer.UsageLimit},
+		{"prompt quoted " + quota, reviewer.NativeFailed},
+		{"muse dispatch did not complete: generic 429", reviewer.NativeFailed},
+		{"muse exited with code 1; last provider error: stream disconnected; quoted " + quota, reviewer.NativeFailed},
+	} {
+		if got := reviewer.Classify(dispatchFailureForAgent(reviewer.Muse, dispatchObservation{State: "failed", Error: tc.notice})); got != tc.want {
+			t.Fatalf("%q classified %s; want %s", tc.notice, got, tc.want)
+		}
+	}
+}

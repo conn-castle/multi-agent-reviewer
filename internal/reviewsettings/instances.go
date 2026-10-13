@@ -2,9 +2,7 @@ package reviewsettings
 
 import (
 	"fmt"
-	"maps"
 	"regexp"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -84,36 +82,13 @@ func (s Settings) FindInstance(id string) (Instance, bool) {
 	return Instance{}, false
 }
 
-// SetReviewerInstances replaces installation membership/order. Historical
-// provider overrides keep only their original explicit rows; omitted rows must
-// continue inheriting. Reject identity removal before mutating the document.
+// SetReviewerInstances edits installation membership/order. Repository blocks
+// are independent; the mutable Save path freezes released sparse overrides
+// against the previously saved defaults before replacing them.
 func (d *Document) SetReviewerInstances(items []Instance) error {
 	if err := ValidateInstances(items); err != nil {
 		return err
 	}
-	defaults := d.Defaults
-	defaults.Instances, defaults.Reviewers = append([]Instance{}, items...), nil
-	for _, id := range slices.Sorted(maps.Keys(d.Repositories)) {
-		override := d.Repositories[id]
-		if override.ReviewerOrder != nil || len(override.ReviewerFields) > 0 {
-			effective := defaults
-			if err := override.applySparse(&effective, defaults); err != nil {
-				return failure.Wrap(fmt.Sprintf("repository %s (ID %s): %s", override.Name, id, err.Error()), err)
-			}
-		}
-		for _, provider := range slices.Sorted(maps.Keys(override.Reviewers)) {
-			matched := false
-			for _, item := range items {
-				if item.ID == provider && item.Provider == provider {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return failure.New(fmt.Sprintf("repository %s (ID %s): override for %s no longer matches an installation reviewer; reset that override or restore the reviewer ID and provider before editing installation defaults", override.Name, id, provider))
-			}
-		}
-	}
-	d.Defaults = defaults
+	d.Defaults.Instances, d.Defaults.Reviewers = append([]Instance{}, items...), nil
 	return nil
 }

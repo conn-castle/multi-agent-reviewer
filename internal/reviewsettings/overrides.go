@@ -2,6 +2,7 @@ package reviewsettings
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -32,6 +33,60 @@ func (o InstanceOverride) Empty() bool {
 }
 func (o Override) Empty() bool {
 	return o.Instances == nil && len(o.Reviewers) == 0 && o.Synthesis == nil && o.AutomaticFollowups == nil && o.ReviewerOrder == nil && len(o.ReviewerFields) == 0 && (o.SynthesisFields == nil || o.SynthesisFields.Empty()) && (o.NormalizationFields == nil || o.NormalizationFields.Empty()) && (o.CombinationFields == nil || o.CombinationFields.Empty())
+}
+
+// ReviewersCustomized includes released sparse and provider-map overrides.
+func (o Override) ReviewersCustomized() bool {
+	return o.Instances != nil || o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || len(o.Reviewers) > 0
+}
+
+// FreezeOverrides converts mutable repository settings to complete independent
+// blocks. priorDefaults must be the installation defaults before this write.
+// Loading and resolving released documents do not perform this migration.
+func (d *Document) FreezeOverrides(priorDefaults Settings) error {
+	prior := *d
+	prior.Defaults = priorDefaults
+	if err := prior.validateStored(); err != nil {
+		return err
+	}
+	converted := make(map[string]Override, len(d.Repositories))
+	for id, o := range d.Repositories {
+		legacyList := o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || len(o.Reviewers) > 0
+		legacyStages := o.Synthesis != nil || o.SynthesisFields != nil
+		partial := func(fields *AgentSelectionOverride) bool {
+			return fields != nil && !fields.Empty() && (fields.Agent == nil || fields.Model == nil || fields.Reasoning == nil)
+		}
+		if legacyList || legacyStages || partial(o.NormalizationFields) || partial(o.CombinationFields) {
+			repositoryID, err := strconv.ParseInt(id, 10, 64)
+			if err != nil {
+				return failure.New("invalid repository identity")
+			}
+			effective, err := prior.resolve(repositoryID)
+			if err != nil {
+				// Already-unresolvable history has no effective values to freeze.
+				// Preserve it intact; Validate/Resolve still report its repair error.
+				converted[id] = o
+				continue
+			}
+			if legacyList {
+				o.Instances = append([]Instance{}, effective.ReviewerInstances()...)
+				o.ReviewerOrder, o.ReviewerFields, o.Reviewers = nil, nil, nil
+			}
+			complete := func(selection AgentSelection) *AgentSelectionOverride {
+				return &AgentSelectionOverride{Agent: &selection.Agent, Model: &selection.Model, Reasoning: &selection.Reasoning}
+			}
+			if legacyStages || partial(o.NormalizationFields) {
+				o.NormalizationFields = complete(effective.NormalizationSelection())
+			}
+			if legacyStages || partial(o.CombinationFields) {
+				o.CombinationFields = complete(effective.CombinationSelection())
+			}
+			o.Synthesis, o.SynthesisFields = nil, nil
+		}
+		converted[id] = o
+	}
+	d.Repositories = converted
+	return nil
 }
 
 func (o SelectionOverride) apply(s *Selection) {

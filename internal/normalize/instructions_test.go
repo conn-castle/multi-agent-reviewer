@@ -25,8 +25,8 @@ func TestInstructionsMatchAgreedPromptsAndVersions(t *testing.T) {
 		op            Operation
 		text, version string
 	}{
-		{OpExtract, agreedExtraction, "source-extraction.v8"},
-		{OpGroup, agreedGrouping, "duplicate-selection.v7"},
+		{OpExtract, agreedDispatchGuidance + agreedExtraction, "source-extraction.v9"},
+		{OpGroup, agreedDispatchGuidance + agreedGrouping, "duplicate-selection.v8"},
 	} {
 		t.Run(string(tc.op), func(t *testing.T) {
 			instruction, version, err := InstructionFor(tc.op)
@@ -46,12 +46,12 @@ func TestCorrectionPromptsSubstituteValidationFailureOnce(t *testing.T) {
 	err := classified(reviewer.InvalidOutput, "extract", "entry 2: body differs from source bytes [4,9) {{validation_failure}}")
 	failure := reviewer.FailureMessage(err)
 	extraction := string(correctionPrompt(OpExtract, err))
-	want := "Extraction is incomplete or invalid:\n" + failure + "\n\nContinue using `reviewer findings` in the same session. Accepted entries remain saved. Correct the reported problem and run `reviewer findings finish`."
+	want := agreedDispatchGuidance + "Extraction is incomplete or invalid:\n" + failure + "\n\nContinue using `reviewer findings` in the same session. Accepted entries remain saved. Correct the reported problem and run `reviewer findings finish`."
 	if extraction != want {
 		t.Fatalf("extraction correction is not the agreed text:\n%q", extraction)
 	}
 	grouping := string(correctionPrompt(OpGroup, err))
-	wantGroup := "Combination is incomplete or invalid:\n" + failure + "\n\nContinue using `reviewer groups` in the same session. Accepted groups and warnings remain saved. Correct the reported problem and run `reviewer groups finish`."
+	wantGroup := agreedDispatchGuidance + "Combination is incomplete or invalid:\n" + failure + "\n\nContinue using `reviewer groups` in the same session. Accepted groups and warnings remain saved. Correct the reported problem and run `reviewer groups finish`."
 	if grouping != wantGroup {
 		t.Fatalf("group correction did not substitute exactly once: %q", grouping)
 	}
@@ -75,7 +75,7 @@ func TestExtractionCallRecordsHashOfHelpTheAgentReads(t *testing.T) {
 	if got := extracted.Log[0].FindingHelpSHA256; got != want {
 		t.Fatalf("extraction call recorded help hash %q, want %q", got, want)
 	}
-	if extracted.Log[0].Instruction != agreedExtraction {
+	if extracted.Log[0].Instruction != agreedDispatchGuidance+agreedExtraction {
 		t.Fatal("extraction call did not retain its instruction bytes")
 	}
 	g := &credentialContractNormalizer{responses: []string{`{"groups":[{"members":["` + extracted.Findings[0].ID + `"],"representative":"` + extracted.Findings[0].ID + `","rationale":"Only finding."}],"warnings":[]}`}}

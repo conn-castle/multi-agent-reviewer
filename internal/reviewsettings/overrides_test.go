@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,7 +15,7 @@ import (
 
 func ptr[T any](value T) *T { return &value }
 
-func TestSparseOverridesPersistIntentAndFollowDefaults(t *testing.T) {
+func TestCustomizedBlocksPersistAllValuesAcrossDefaultsChanges(t *testing.T) {
 	d := Empty()
 	d.Repositories["42"] = Override{Name: "acme/widget", ReviewerFields: map[string]InstanceOverride{
 		"codex":  {Provider: "codex", Enabled: ptr(false), SelectionOverride: SelectionOverride{Model: ptr(d.Defaults.Reviewers["codex"].Model)}},
@@ -61,7 +63,7 @@ func TestSparseOverridesPersistIntentAndFollowDefaults(t *testing.T) {
 	}
 	codex, _ := after.Settings.FindInstance("codex")
 	claude, _ := after.Settings.FindInstance("claude")
-	if codex.Enabled || codex.Model != before.Settings.ReviewerInstances()[0].Model || codex.Reasoning != "medium" || codex.Label != "Changed codex" || claude.ReviewIntensity != "low" || claude.Reasoning != "medium" || len(after.Settings.ReviewerInstances()) != 6 || after.Settings.FollowupLimit() != 0 || after.Settings.Synthesis.Model != before.Settings.Synthesis.Model || after.Settings.Synthesis.Reasoning != "high" {
+	if codex.Enabled || codex.Model != before.Settings.ReviewerInstances()[0].Model || codex.Reasoning != "low" || codex.Label != "codex" || claude.ReviewIntensity != "low" || claude.Reasoning != "high" || len(after.Settings.ReviewerInstances()) != 5 || after.Settings.FollowupLimit() != 0 || after.Settings.NormalizationSelection() != before.Settings.NormalizationSelection() || after.Settings.CombinationSelection() != before.Settings.CombinationSelection() {
 		t.Fatalf("intent or inheritance lost: %+v", after)
 	}
 	if before.Settings.ReviewerInstances()[0].Reasoning != "low" || len(before.Settings.ReviewerInstances()) != 5 {
@@ -92,7 +94,7 @@ func TestSparseOverridesPersistIntentAndFollowDefaults(t *testing.T) {
 	}
 }
 
-func TestSparseListStructureDoesNotFreezeFields(t *testing.T) {
+func TestLegacySparseListFreezesCompleteSettingsOnSave(t *testing.T) {
 	d := Empty()
 	order := []string{"claude", "codex", "extra"}
 	d.Repositories["42"] = Override{Name: "acme/widget", ReviewerOrder: &order, ReviewerFields: map[string]InstanceOverride{
@@ -114,7 +116,7 @@ func TestSparseListStructureDoesNotFreezeFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Settings.Instances) != 3 || s.Settings.Instances[0].Model != "opus" || s.Settings.Instances[0].Label != "Focused Claude" || s.Settings.Instances[2].Reasoning != "high" {
+	if len(s.Settings.Instances) != 3 || s.Settings.Instances[0].Model != "sonnet" || s.Settings.Instances[0].Label != "Focused Claude" || s.Settings.Instances[2].Reasoning != "high" {
 		t.Fatal(s)
 	}
 	empty := []string{}
@@ -156,8 +158,8 @@ func TestSparseResolutionRejectsMissingIdentityProviderConflictAndInvalidLists(t
 	d := Empty()
 	d.Repositories["42"] = Override{Name: "acme/widget", ReviewerFields: map[string]InstanceOverride{"codex": {Provider: "codex", Enabled: ptr(false)}}}
 	rows := d.Defaults.ReviewerInstances()[1:]
-	if err := d.SetReviewerInstances(rows); err == nil {
-		t.Fatal("orphaning edit accepted")
+	if err := d.SetReviewerInstances(rows); err != nil {
+		t.Fatal(err)
 	}
 	// Validate must also catch a stored document whose defaults were changed
 	// outside the membership setter.
@@ -196,7 +198,7 @@ func TestHistoricalOverrideFormatsRemainExplicitAndReadable(t *testing.T) {
 			t.Fatal("legacy explicit model inherited")
 		}
 		grok, _ := s.Settings.FindInstance("grok")
-		if (id == 43 && grok.Model != "future-grok") || (id == 42 && grok.Model == "future-grok") {
+		if grok.Model == "future-grok" {
 			t.Fatal("historical formats lost original field intent", s)
 		}
 	}
@@ -232,5 +234,61 @@ func TestSparseRosterAndStorageLimitsRemainEnforced(t *testing.T) {
 	}
 	if err := d.Validate(); !errors.Is(err, ErrTooLarge) {
 		t.Fatal("sparse format bypassed size limit", err)
+	}
+}
+
+// Seed the released sparse representation directly: Load must remain read-only,
+// while a defaults write freezes its previously effective repository blocks.
+func TestDefaultsWriteFreezesReleasedSparseBlocksAgainstPreviousDefaults(t *testing.T) {
+	d := Empty()
+	d.Revision = 7
+	d.Repositories["42"] = Override{Name: "acme/widget", ReviewerOrder: ptr([]string{"claude", "codex"}), ReviewerFields: map[string]InstanceOverride{
+		"claude": {Provider: "claude", SelectionOverride: SelectionOverride{Model: ptr("private-model")}},
+	}, NormalizationFields: &AgentSelectionOverride{Agent: ptr("grok"), Model: ptr("private-stage")}, CombinationFields: &AgentSelectionOverride{Reasoning: ptr("xhigh")}}
+	d.Repositories["43"] = Override{Name: "acme/other", AutomaticFollowups: ptr(0)}
+	before, err := d.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, _ := json.Marshal(before)
+	raw, _ := json.Marshal(d)
+	db := &database{item: map[string]types.AttributeValue{"data": &types.AttributeValueMemberS{Value: string(raw)}, "revision": &types.AttributeValueMemberN{Value: "7"}}}
+	store := DynamoStore{API: db, Table: "settings"}
+	loaded, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db.item["data"].(*types.AttributeValueMemberS).Value != string(raw) || loaded.Repositories["42"].Instances != nil {
+		t.Fatal("read rewrote legacy settings")
+	}
+	loaded.Defaults.Instances, loaded.Defaults.Reviewers = []Instance{}, nil
+	loaded.Defaults.Normalization = &AgentSelection{Agent: "claude", Selection: Selection{Model: "new-normalizer", Reasoning: "high"}}
+	loaded.Defaults.Combination = &AgentSelection{Agent: "muse", Selection: Selection{Model: "new-combiner", Reasoning: "high"}}
+	loaded.Defaults.AutomaticFollowups = ptr(4)
+	if err := store.Save(context.Background(), loaded, 7); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := saved.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before.Settings.ReviewerInstances(), after.Settings.ReviewerInstances()) || before.Settings.NormalizationSelection() != after.Settings.NormalizationSelection() || before.Settings.CombinationSelection() != after.Settings.CombinationSelection() || after.Settings.FollowupLimit() != 4 {
+		t.Fatal("custom blocks changed or inherited block froze", after)
+	}
+	o := saved.Repositories["42"]
+	if o.Instances == nil || o.ReviewerOrder != nil || o.ReviewerFields != nil || o.NormalizationFields.Agent == nil || o.NormalizationFields.Model == nil || o.NormalizationFields.Reasoning == nil || o.CombinationFields.Agent == nil || o.CombinationFields.Model == nil || o.CombinationFields.Reasoning == nil {
+		t.Fatal("saved blocks are incomplete", o)
+	}
+	inherited, err := saved.Resolve(43)
+	if err != nil || len(inherited.Settings.ReviewerInstances()) != 0 || inherited.Settings.NormalizationSelection() != saved.Defaults.NormalizationSelection() || inherited.Settings.CombinationSelection() != saved.Defaults.CombinationSelection() || inherited.Settings.FollowupLimit() != 0 {
+		t.Fatal("migration customized unrelated blocks", inherited, err)
+	}
+	unchanged, _ := json.Marshal(before)
+	if !bytes.Equal(history, unchanged) {
+		t.Fatal("frozen run snapshot changed")
 	}
 }

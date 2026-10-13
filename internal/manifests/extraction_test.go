@@ -33,10 +33,12 @@ func TestExtractionManifestRequiresCompleteVerifiedLinkage(t *testing.T) {
 	if _, err := DecodeExtractionAttempt(encode(validExtraction())); err != nil {
 		t.Fatalf("valid success rejected: %v", err)
 	}
-	retained := validExtraction()
-	retained.Instruction.Version = normalize.LegacyExtractionInstructionVersion
-	if _, err := DecodeExtractionAttempt(encode(retained)); err != nil {
-		t.Fatalf("retained v6 instruction rejected: %v", err)
+	for _, version := range []string{"source-extraction.v6", "source-extraction.v7", "source-extraction.v8"} {
+		retained := validExtraction()
+		retained.Instruction.Version = version
+		if _, err := DecodeExtractionAttempt(encode(retained)); err != nil {
+			t.Fatalf("retained %s instruction rejected: %v", version, err)
+		}
 	}
 	for _, tc := range []struct {
 		name string
@@ -182,7 +184,7 @@ func TestNormalizationV7LinksExtractionsOfSuccessfulSources(t *testing.T) {
 	if _, err := DecodeNormalizationAttempt(raw); err != nil {
 		t.Fatalf("valid v7 rejected: %v", err)
 	}
-	for _, version := range []string{"duplicate-selection.v4", "duplicate-selection.v5", "duplicate-selection.v6"} {
+	for _, version := range []string{"duplicate-selection.v4", "duplicate-selection.v5", "duplicate-selection.v6", "duplicate-selection.v7"} {
 		retained := m
 		instruction := *m.Instruction
 		instruction.Version = version

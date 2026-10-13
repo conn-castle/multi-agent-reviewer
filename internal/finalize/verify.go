@@ -329,6 +329,13 @@ func linkNormalization(req Request, run prepare.Manifest, providers []manifests.
 	if req.NormalizationAttempt == nil || req.NormalizationAttempt.Path != wantPath {
 		return fail("verify", "normalization attempt path does not match the attempt identity")
 	}
+	if norm.SchemaVersion == manifests.NormalizationAttemptSchema && run.Settings != nil {
+		selection := run.Settings.Settings.CombinationSelection()
+		agent := (normalize.Request{Agent: norm.Agent}).SelectedAgent()
+		if agent != selection.Agent || norm.Model != selection.Model || norm.Reasoning != selection.Reasoning {
+			return fail("verify", "normalization model does not match the combination selection")
+		}
+	}
 	if norm.Input == nil {
 		if norm.Outcome == "success" {
 			return fail("verify", "successful normalization attempt is missing input identity")
@@ -436,10 +443,7 @@ func verifyExtractions(ctx context.Context, store artifacts.Store, req Request, 
 			selection := run.Settings.Settings.NormalizationSelection()
 			model, reasoning, agent = selection.Model, selection.Reasoning, selection.Agent
 		}
-		extractionAgent := m.Agent
-		if extractionAgent == "" {
-			extractionAgent = reviewer.Codex
-		}
+		extractionAgent := (normalize.Request{Agent: m.Agent}).SelectedAgent()
 		if extractionAgent != agent || m.Model != model || m.Reasoning != reasoning {
 			return nil, fail("verify", "extraction model does not match the normalization selection")
 		}

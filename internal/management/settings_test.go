@@ -141,14 +141,14 @@ func TestAntigravityFixedEffortRejectsConflictsAndHidesTheControl(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-				got := snapshot.Settings.Reviewers["antigravity"]
+				got, _ := snapshot.Settings.FindInstance("antigravity")
 				if got.Model != tc.wantModel || got.Reasoning != tc.wantEffort {
 					t.Fatalf("stored %+v", got)
 				}
 				if repo != "" && store.doc.Defaults.Reviewers["antigravity"].Model != "gemini-3.8-flash-low" {
 					t.Fatal("override changed defaults")
 				}
-				if snapshot.Settings.Reviewers["codex"] != reviewsettings.Defaults().Reviewers["codex"] {
+				if codex, _ := snapshot.Settings.FindInstance("codex"); codex.Reviewer != reviewsettings.Defaults().Reviewers["codex"] {
 					t.Fatal("unrelated provider changed")
 				}
 				page = f.request("GET", "/settings?repository="+repo, nil, cookie)
@@ -289,7 +289,9 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Settings.Reviewers["claude"].Model != "repo-model" || !snapshot.Settings.Reviewers["claude"].Enabled || snapshot.Settings.Reviewers["codex"].Model != "new-default" || snapshot.Settings.Synthesis.Model != "separate-final-model" {
+	claude, _ := snapshot.Settings.FindInstance("claude")
+	codex, _ := snapshot.Settings.FindInstance("codex")
+	if claude.Model != "repo-model" || !claude.Enabled || codex.Model != reviewsettings.Defaults().Reviewers["codex"].Model || snapshot.Settings.NormalizationSelection().Model != "separate-final-model" {
 		t.Fatal(snapshot)
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -393,7 +395,8 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 		t.Fatal(got.Code, got.Body.String())
 	}
 	snap, _ := store.doc.Resolve(42)
-	if snap.Settings.Reviewers["claude"].Enabled || snap.Settings.Reviewers["claude"].Model != "custom-claude" || snap.Settings.Synthesis.Model != "custom-synthesis" {
+	claude, _ := snap.Settings.FindInstance("claude")
+	if claude.Enabled || claude.Model != "custom-claude" || snap.Settings.NormalizationSelection().Model != "custom-synthesis" {
 		t.Fatal(snap)
 	}
 	if got := f.request("POST", "/settings", form, cookie); got.Code != 409 || store.saves != 1 {
@@ -410,8 +413,7 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 		t.Fatal("CSRF bypass", got.Code)
 	}
 	form.Set("csrf", csrf(t, page))
-	form.Set("claude_inherit", "on")
-	form.Set("synthesis_inherit", "on")
+	form = blockSettingsForm(csrf(t, page), 1, store.doc.Defaults)
 	if got := f.request("POST", "/settings", form, cookie); got.Code != 303 {
 		t.Fatal(got.Code, got.Body.String())
 	}

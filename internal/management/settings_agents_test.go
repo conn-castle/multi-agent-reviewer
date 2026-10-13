@@ -3,12 +3,156 @@ package management
 import (
 	"context"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
+
+func TestStageProviderSwitchRequiresExplicitCatalogModelChoiceThroughHTTP(t *testing.T) {
+	for _, scope := range []string{"installation", "repository"} {
+		for _, stage := range []string{"_normalization", "_combination"} {
+			for _, tc := range []struct {
+				name, previousAgent, previousModel, nextAgent, choice, custom string
+				want                                                          int
+			}{
+				{"carried catalog model", "codex", "gpt-5.6-luna", "claude", "gpt-5.6-luna", "", 400},
+				{"new catalog choice", "codex", "gpt-5.6-luna", "claude", "sonnet", "", 303},
+				{"deliberate custom catalog ID", "codex", "gpt-5.6-luna", "claude", customChoice, "gpt-5.6-luna", 303},
+				{"saved custom ID", "codex", "private-model", "claude", "private-model", "", 303},
+				{"custom ID with catalog family name", "codex", "gpt-private", "claude", "gpt-private", "", 303},
+				{"saved ID in new catalog", "codex", "sonnet", "claude", "sonnet", "", 303},
+				{"unchanged saved tuple", "claude", "gpt-5.6-luna", "claude", "gpt-5.6-luna", "", 303},
+				{"previous repository provider", "claude", "opus", "codex", "opus", "", 400},
+			} {
+				t.Run(scope+"/"+stage+"/"+tc.name, func(t *testing.T) {
+					f := newFixture(t)
+					store := &settingsMemory{doc: reviewsettings.Empty()}
+					previous := reviewsettings.AgentSelection{Agent: tc.previousAgent, Selection: reviewsettings.Selection{Model: tc.previousModel, Reasoning: "low"}}
+					if scope == "installation" {
+						if stage == "_normalization" {
+							store.doc.Defaults.Normalization = &previous
+						} else {
+							store.doc.Defaults.Combination = &previous
+						}
+					} else {
+						fields := &reviewsettings.AgentSelectionOverride{Agent: &previous.Agent, Model: &previous.Model, Reasoning: &previous.Reasoning}
+						override := reviewsettings.Override{Name: "acme/widget"}
+						if stage == "_normalization" {
+							override.NormalizationFields = fields
+						} else {
+							override.CombinationFields = fields
+						}
+						store.doc.Repositories["42"] = override
+					}
+					f.h.Settings = store
+					f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+						return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
+					}
+					cookie := f.login(t)
+					path := "/settings"
+					id := int64(42)
+					if scope == "repository" {
+						path += "?repository=42"
+					}
+					before, err := store.doc.Resolve(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					page := f.request("GET", path, nil, cookie)
+					if !hasSelectedOption(page.Body.String(), stage+"_model", tc.previousModel) {
+						t.Fatal("initial render changed the saved model")
+					}
+					form := blockSettingsForm(csrf(t, page), 0, before.Settings)
+					if scope == "installation" {
+						form.Del("repository")
+						for _, block := range []string{"reviewers", "followups", "_normalization", "_combination"} {
+							form.Del(block + "_inherit")
+						}
+					}
+					form.Del(stage + "_inherit")
+					form.Set(stage+"_agent", tc.nextAgent)
+					form.Set(stage+"_model", tc.choice)
+					form.Set(stage+"_model_custom", tc.custom)
+					response := f.request("POST", "/settings", form, cookie)
+					if response.Code != tc.want {
+						t.Fatalf("response=%d want=%d: %s", response.Code, tc.want, response.Body.String())
+					}
+					after, err := store.doc.Resolve(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.want == 400 {
+						if store.doc.Revision != 0 || !reflect.DeepEqual(before.Settings, after.Settings) {
+							t.Fatal("rejected provider switch changed saved settings")
+						}
+						if !hasSelectedOption(response.Body.String(), stage+"_model", "") || !hasSelectedOption(response.Body.String(), stage+"_agent", tc.nextAgent) || !strings.Contains(response.Body.String(), "Choose a model for the selected agent") {
+							t.Fatal("rejected switch did not retain agent and require a fresh model choice")
+						}
+						return
+					}
+					wantModel := tc.choice
+					if wantModel == customChoice {
+						wantModel = tc.custom
+					}
+					selected, sibling, oldSibling := after.Settings.NormalizationSelection(), after.Settings.CombinationSelection(), before.Settings.CombinationSelection()
+					if stage == "_combination" {
+						selected, sibling, oldSibling = after.Settings.CombinationSelection(), after.Settings.NormalizationSelection(), before.Settings.NormalizationSelection()
+					}
+					if selected.Agent != tc.nextAgent || selected.Model != wantModel || selected.Reasoning != "low" || sibling != oldSibling || !reflect.DeepEqual(after.Settings.ReviewerInstances(), before.Settings.ReviewerInstances()) || after.Settings.FollowupLimit() != before.Settings.FollowupLimit() {
+						t.Fatalf("selection or sibling blocks changed unexpectedly: %+v", after.Settings)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestOverrideRemovalWithIndependentStageSettings(t *testing.T) {
+	for _, accessible := range []bool{true, false} {
+		t.Run(map[bool]string{true: "accessible", false: "inaccessible"}[accessible], func(t *testing.T) {
+			f := newFixture(t)
+			doc := reviewsettings.Empty()
+			doc.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+			model := "repository-model"
+			doc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", CombinationFields: &reviewsettings.AgentSelectionOverride{Model: &model}}
+			store := &settingsMemory{doc: doc}
+			f.h.Settings = store
+			f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+				status := InstallationStatus{}
+				if accessible {
+					status.Repositories = []Repository{{ID: 42, Name: "acme/widget"}}
+				}
+				return status, nil
+			}
+			cookie := f.login(t)
+			path := "/settings"
+			if accessible {
+				path += "?repository=42"
+			}
+			page := f.request("GET", path, nil, cookie)
+			form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}}
+			if accessible {
+				form.Set("repository", "42")
+				form.Set("remove_all", "on")
+			} else {
+				form.Set("remove_inaccessible", "42")
+			}
+			response := f.request("POST", "/settings", form, cookie)
+			if response.Code != 303 {
+				t.Fatalf("removal rejected: %d %s", response.Code, response.Body.String())
+			}
+			if _, exists := store.doc.Repositories["42"]; exists || store.doc.Revision != 1 {
+				t.Fatalf("override was not removed: %+v", store.doc)
+			}
+			if store.doc.Defaults.NormalizationSelection().Agent != "claude" {
+				t.Fatal("removal changed installation stage defaults")
+			}
+		})
+	}
+}
 
 func TestAntigravityStageHTTPRejectsIgnoredEffortAndDerivesVariantTier(t *testing.T) {
 	for _, tc := range []struct {
@@ -151,7 +295,7 @@ func TestLegacySparseStageOverrideSurvivesIndependentUISave(t *testing.T) {
 	cookie := f.login(t)
 	page := f.request("GET", "/settings?repository=42", nil, cookie)
 	for _, id := range []string{"_normalization", "_combination"} {
-		control := regexp.MustCompile(`<input[^>]*name="` + id + `_model_inherit"[^>]*>`).FindString(page.Body.String())
+		control := regexp.MustCompile(`<input[^>]*name="` + id + `_inherit"[^>]*>`).FindString(page.Body.String())
 		if control == "" || strings.Contains(control, "checked") || !hasSelectedOption(page.Body.String(), id+"_model", doc.Defaults.Synthesis.Model) {
 			t.Fatal("legacy model not shown as an explicit preserved selection")
 		}

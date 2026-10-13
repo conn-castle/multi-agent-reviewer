@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,6 +25,40 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
+
+func TestRunExtractionDeadlineNamesFrozenAgent(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Codex, reviewer.Claude)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "codexattempt0001"}
+	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0600)
+	}, func(context.Context, containerrun.NormalizeJob) ([]int, error) {
+		return nil, context.DeadlineExceeded
+	})
+	env.Prepare = func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+		prepared, err := writePrepared(t, req)
+		if err != nil {
+			return prepared, err
+		}
+		settings := reviewsettings.Defaults()
+		settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+		prepared.Manifest.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: prepared.Manifest.Repository.ID, Settings: settings}
+		prepared.ManifestBytes, err = json.Marshal(prepared.Manifest)
+		prepared.ManifestSize, prepared.ManifestSHA256 = artifacts.HashBytes(prepared.ManifestBytes)
+		return prepared, err
+	}
+	result, err := Run(context.Background(), Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex}}, env)
+	if result.RunDir != "" {
+		t.Cleanup(func() { _ = os.RemoveAll(result.RunDir) })
+	}
+	if err != nil || len(result.Attempts) != 1 {
+		t.Fatalf("run did not retain the failed extraction: %+v %v", result, err)
+	}
+	var failure *reviewer.Error
+	if !errors.As(result.Attempts[0].Extraction.Err, &failure) || failure.Provider != reviewer.Claude || failure.Classification != reviewer.TimedOut {
+		t.Fatalf("deadline lost the frozen stage agent: %v", result.Attempts[0].Extraction.Err)
+	}
+}
 
 func TestDockerNormalizerRejectsInvalidAttemptIdentity(t *testing.T) {
 	d := &dockerNormalizer{

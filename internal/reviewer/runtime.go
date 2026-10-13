@@ -115,6 +115,13 @@ func ClassifyNativeFailure(provider, phase string, result ProcessResult, runErr 
 // ClassifyTerminalDiagnostic recognizes only a native failure's terminal
 // diagnostic, not ordinary agent prose. Messages returned here are MAR-authored.
 func ClassifyTerminalDiagnostic(provider string, notice []byte) (Classification, string, bool) {
+	// Agent Layer extracts the reason from Muse's terminal failure event, so
+	// that attested reason has neither the stderr prefix nor the stream envelope.
+	if provider == Muse {
+		if message, limited := museUsageLimitMessage(string(notice)); limited {
+			return UsageLimit, message, true
+		}
+	}
 	return classifyProcessFailure(provider, ProcessResult{Stderr: notice})
 }
 

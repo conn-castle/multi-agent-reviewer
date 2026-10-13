@@ -99,7 +99,8 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 		return rejected("session", "cannot lock group state")
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	doc := GroupDocument{Version: GroupingToolVersion, InputSHA256: sha256Hex(input), Grouping: Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}}
+	inputSHA256 := sha256Hex(input)
+	doc := GroupDocument{Version: GroupingToolVersion, InputSHA256: inputSHA256, Grouping: Grouping{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}}
 	if _, err := os.Lstat(statePath); err == nil {
 		raw, err := readBoundedFile(statePath, OutputLimitBytes, "group state")
 		if err != nil {
@@ -113,7 +114,7 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 		if err := strictGroupJSON(raw, &doc); err != nil {
 			return rejected("state", "saved group state is invalid and was not changed: %s", err)
 		}
-		if err := validateGroupDocument(ids, sha256Hex(input), doc, false); err != nil {
+		if err := validateGroupDocument(ids, inputSHA256, doc, false); err != nil {
 			return rejected("state", "saved group state is invalid and was not changed: %s", reviewer.FailureMessage(err))
 		}
 	} else if !os.IsNotExist(err) {
@@ -174,7 +175,7 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 		}
 	}
 	doc.Complete = args[0] == "finish"
-	if err := validateGroupDocument(ids, sha256Hex(input), doc, false); err != nil {
+	if err := validateGroupDocument(ids, inputSHA256, doc, false); err != nil {
 		return rejected("group", "%s; run reviewer groups list and remove a conflicting group with reviewer groups remove --id FINDING_ID before adding its replacement", reviewer.FailureMessage(err))
 	}
 	body, err := json.Marshal(doc)

@@ -1,8 +1,10 @@
 package reviewsettings
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -88,30 +90,31 @@ func TestReviewerInstancesRejectAmbiguityAndUnsupportedSettings(t *testing.T) {
 	}
 }
 
-func TestSetReviewerInstancesValidatesSparseReferencesBeforeMutation(t *testing.T) {
+func TestSavedReviewerBlocksSurviveInstallationIdentityChanges(t *testing.T) {
 	for _, kind := range []string{"inherited", "custom-partial", "custom-complete", "provider-change"} {
 		t.Run(kind, func(t *testing.T) {
 			d := Empty()
 			items := d.Defaults.ReviewerInstances()
 			codex := items[0]
-			enabled := false
-			fields := InstanceOverride{Provider: "codex", Enabled: &enabled}
+			fields := InstanceOverride{Provider: "codex", Enabled: ptr(false)}
 			o := Override{Name: "acme/widget", ReviewerFields: map[string]InstanceOverride{"codex": fields}}
 			if kind == "custom-partial" || kind == "custom-complete" {
-				order := []string{"codex"}
-				o.ReviewerOrder = &order
+				o.ReviewerOrder = ptr([]string{"codex"})
 			}
 			if kind == "custom-complete" {
-				fields.Label = &codex.Label
-				fields.Model = &codex.Model
-				fields.Reasoning = &codex.Reasoning
+				fields.Label, fields.Model, fields.Reasoning = &codex.Label, &codex.Model, &codex.Reasoning
 				o.ReviewerFields["codex"] = fields
 			}
 			d.Repositories["42"] = o
-			if err := d.Validate(); err != nil {
+			before, err := d.Resolve(42)
+			if err != nil {
 				t.Fatal(err)
 			}
-			before, err := json.Marshal(d)
+			store := DynamoStore{API: &database{}, Table: "settings"}
+			if err := store.Save(context.Background(), d, 0); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := store.Load(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -120,23 +123,22 @@ func TestSetReviewerInstancesValidatesSparseReferencesBeforeMutation(t *testing.
 				updated = append([]Instance{}, items...)
 				updated[0].Provider = "grok"
 			}
-			err = d.SetReviewerInstances(updated)
-			if kind == "custom-complete" {
-				if err != nil {
-					t.Fatal("complete local reviewer should survive removal from defaults", err)
-				}
-				s, err := d.Resolve(42)
-				if err != nil || len(s.Settings.Instances) != 1 || s.Settings.Instances[0].Model != codex.Model {
-					t.Fatal("complete local reviewer lost", s, err)
-				}
-				return
+			if err := loaded.SetReviewerInstances(updated); err != nil {
+				t.Fatal(err)
 			}
-			if err == nil || !strings.Contains(err.Error(), "acme/widget") || !strings.Contains(err.Error(), "codex") {
-				t.Fatal("invalid identity change accepted", err)
+			if err := store.Save(context.Background(), loaded, loaded.Revision); err != nil {
+				t.Fatal(err)
 			}
-			after, err := json.Marshal(d)
-			if err != nil || string(before) != string(after) {
-				t.Fatal("rejected update mutated the settings document", err)
+			loaded, err = store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := loaded.Resolve(42)
+			if err != nil || !reflect.DeepEqual(before.Settings.ReviewerInstances(), after.Settings.ReviewerInstances()) {
+				t.Fatal("custom reviewer block changed", after, err)
+			}
+			if !reflect.DeepEqual(loaded.Defaults.ReviewerInstances(), updated) {
+				t.Fatal("installation edit did not apply")
 			}
 		})
 	}

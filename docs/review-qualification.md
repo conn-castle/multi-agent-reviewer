@@ -232,13 +232,14 @@ that directory instead. The script does not log or import credentials.
 
 Container and end-to-end qualification take an administrator settings
 `Snapshot` JSON file: `revision`, `repository_id`, and `settings` containing
-complete effective reviewer-instance selections and the independent synthesis
-selection, subject to the per-gate [known limitations](#known-gate-limitations).
+complete effective reviewer-instance, normalizer, and combiner selections,
+subject to the per-gate [known limitations](#known-gate-limitations).
 The file contains configuration, not credentials.
-Repository sparse overrides belong only in the live settings document. Generate
+Repository overrides belong only in the live settings document. Generate
 qualification input through canonical `Document.Resolve`: snapshots contain the
-complete effective reviewer selections, synthesis and follow-up limit, without
-`reviewer_fields`, `reviewer_order` or `synthesis_fields`. Historical snapshots
+complete effective reviewer and stage selections and the follow-up limit, without
+`reviewer_fields`, `reviewer_order`, `synthesis_fields`, `normalization_fields`, or
+`combination_fields`. Historical snapshots
 remain readable. Focused settings regressions run with
 `go test -race ./internal/reviewsettings ./internal/management` and
 `npm test --prefix browser-tests`; the browser fixture uses local rendered pages

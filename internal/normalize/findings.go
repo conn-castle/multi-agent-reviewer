@@ -24,12 +24,12 @@ const OpGroup Operation = "group"
 const (
 	ExtractionSchemaVersion              = "source-extraction.v5"
 	legacyExtractionSchemaVersion        = "source-extraction.v4"
-	ExtractionInstructionVersion         = "source-extraction.v8"
-	PreviousExtractionInstructionVersion = "source-extraction.v7"
+	ExtractionInstructionVersion         = "source-extraction.v9"
+	PreviousExtractionInstructionVersion = "source-extraction.v8"
 	LegacyExtractionInstructionVersion   = "source-extraction.v6"
 	GroupingSchemaVersion                = "duplicate-selection.v2"
-	GroupingInstructionVersion           = "duplicate-selection.v7"
-	PreviousGroupingInstructionVersion   = "duplicate-selection.v6"
+	GroupingInstructionVersion           = "duplicate-selection.v8"
+	PreviousGroupingInstructionVersion   = "duplicate-selection.v7"
 	LegacyGroupingInstructionVersion     = "duplicate-selection.v5"
 )
 
@@ -529,7 +529,7 @@ func findingReviewerName(f SourceFinding) string {
 	if f.ReviewerDisplay != "" {
 		return f.ReviewerDisplay
 	}
-	return providerHeading(f.Provider) + " · " + f.Model
+	return ProviderHeading(f.Provider) + " · " + f.Model
 }
 
 func findingReviewerKey(f SourceFinding) string {

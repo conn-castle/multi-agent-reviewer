@@ -756,8 +756,9 @@ func TestLoadExtractionBindsRetainedDocumentToInstructionVersion(t *testing.T) {
 		valid                       bool
 	}{
 		{"retained v6/v4", normalize.LegacyExtractionInstructionVersion, "source-extraction.v4", true},
-		{"retained v7/v5", normalize.PreviousExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
-		{"current v8/v5", normalize.ExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
+		{"retained v7/v5", "source-extraction.v7", normalize.ExtractionSchemaVersion, true},
+		{"retained v8/v5", normalize.PreviousExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
+		{"current v9/v5", normalize.ExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
 		{"current instruction with legacy document", normalize.ExtractionInstructionVersion, "source-extraction.v4", false},
 		{"legacy instruction with current document", normalize.LegacyExtractionInstructionVersion, normalize.ExtractionSchemaVersion, false},
 	} {

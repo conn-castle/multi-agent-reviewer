@@ -186,6 +186,37 @@ func TestFinalizeRejectsMismatchedExtractionLinkage(t *testing.T) {
 	})
 }
 
+func TestFinalizeChecksFrozenCombinationSelection(t *testing.T) {
+	for _, change := range []string{"none", "agent", "omitted agent", "model", "reasoning"} {
+		t.Run(change, func(t *testing.T) {
+			fx := newFixture(t)
+			settings := reviewsettings.Defaults()
+			settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+			fx.run.Settings = &reviewsettings.Snapshot{RepositoryID: fx.run.Repository.ID, Revision: 1, Settings: settings}
+			fx.norm.Agent, fx.norm.Model, fx.norm.Reasoning = reviewer.Claude, "sonnet", "high"
+			switch change {
+			case "agent":
+				fx.norm.Agent = reviewer.Grok
+			case "omitted agent":
+				fx.norm.Agent = ""
+			case "model":
+				fx.norm.Model = "other-model"
+			case "reasoning":
+				fx.norm.Reasoning = "low"
+			}
+			fx.putAll()
+			if change != "none" {
+				requireRejected(t, fx, "does not match the combination selection")
+				return
+			}
+			_, pub, _, err := runFixture(fx)
+			if err != nil || pub.Creates != 1 {
+				t.Fatalf("independent combination selection rejected: %v creates=%d", err, pub.Creates)
+			}
+		})
+	}
+}
+
 func TestFinalizeVerifiesEveryMandatoryExtractionArtifact(t *testing.T) {
 	for _, tc := range []struct {
 		name, object, want string

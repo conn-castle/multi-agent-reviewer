@@ -14,7 +14,7 @@
       </div>
       <small id="scope-switch-help" class="muted" hidden>Choosing a different scope opens its saved settings.</small>
     </form>{{end}}
-    <p class="muted">{{if .Settings.Repository.ID}}Changes here affect <strong>{{.Settings.Repository.Name}}</strong> only. Each setting inherits until you explicitly override it. Reviewer membership and order can be customized separately.{{else}}Set the starting configuration for every repository. Explicit repository overrides stay unchanged; inherited settings follow these defaults.{{end}}</p>
+    <p class="muted">{{if .Settings.Repository.ID}}Changes here affect <strong>{{.Settings.Repository.Name}}</strong> only. Each block inherits as a whole until you customize it. The entire reviewer list, normalizer settings, combiner settings, and follow-up count are independent blocks.{{else}}Set the starting configuration for every repository. Explicit repository overrides stay unchanged; inherited settings follow these defaults.{{end}}</p>
     {{if .Settings.RepositoryError}}<p class="settings-notice warning" role="status">{{.Settings.RepositoryError}}{{if .Settings.RepositorySettingsURL}} <a href="{{.Settings.RepositorySettingsURL}}" target="_blank" rel="noopener noreferrer">Open GitHub settings</a>{{end}}</p>{{end}}
     {{if .Settings.ListTruncated}}<p class="settings-notice warning" role="status">The GitHub App can access more repositories than this page lists ({{.Settings.MaxListedRepositories}}). Repositories beyond the list, and stored overrides for repositories the App can no longer access, cannot be edited or removed here; limit the App to fewer repositories in its GitHub installation settings to manage them.</p>{{else if .Settings.ListIncomplete}}<p class="settings-notice warning" role="status">The GitHub repository list is incomplete. Reload this page to retry. Repository overrides that are not listed yet cannot be edited or removed until the full list loads.</p>{{end}}
   </section>
@@ -49,7 +49,7 @@
   <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if and .Settings.Error .Settings.EditsSubmitted}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="revision" value="{{.Settings.Revision}}">
-    <input type="hidden" name="reviewer_list_version" value="{{if .Settings.LegacyStageForm}}2{{else}}3{{end}}">
+    <input type="hidden" name="reviewer_list_version" value="{{if .Settings.LegacyStageForm}}2{{else}}4{{end}}">
     <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
     <!-- The first submit control is the browser's Enter-key action. -->
     <button type="submit" hidden>Save settings</button>
@@ -65,7 +65,7 @@
       <p class="muted">After the allowance is used, MAR posts a skipped Check explaining that no review ran. Increasing this limit permits more follow-ups on later automatic triggers; push a new commit to trigger one. GitHub Re-run does not start a review.</p>
     </section>
     <div class="settings-section-heading"><h2>Reviewers</h2><span id="reviewer-summary" class="badge" role="status" data-max="{{.Settings.MaxEnabledReviewers}}">{{.Settings.EnabledCount}} of {{.Settings.MaxEnabledReviewers}} enabled</span></div>
-    {{if .Settings.Repository.ID}}<div class="list-inheritance" data-inherited="{{.Settings.ReviewersInherited}}"><span class="badge" id="reviewer-list-source">{{if .Settings.ReviewersInherited}}Inherited from installation{{else}}Repository override{{end}}</span><label class="checkbox-label"><input type="checkbox" id="reviewers_inherit" name="reviewers_inherit" {{if .Settings.ReviewersInherited}}checked{{end}}> Use the installation reviewer list</label><p class="muted">This controls membership and order only. Field overrides do not customize the list. Adding, duplicating, removing or moving a reviewer customizes the list.</p><button type="submit" class="secondary" formnovalidate name="reset_list" value="on" id="reset-reviewer-list">Reset reviewer list to installation</button></div>{{end}}
+    {{if .Settings.Repository.ID}}<div class="list-inheritance" data-inherited="{{.Settings.ReviewersInherited}}"><span class="badge" id="reviewer-list-source">{{if .Settings.ReviewersInherited}}Inherited from installation{{else}}Repository override{{end}}</span><label class="checkbox-label"><input type="checkbox" id="reviewers_inherit" name="reviewers_inherit" {{if .Settings.ReviewersInherited}}checked{{end}}> Use the installation reviewer list</label><p class="muted">Membership, order, and every reviewer’s settings inherit together. Customizing this list saves every value; later installation changes do not change it. Reset restores the entire installation list and all reviewer settings.</p><button type="submit" class="secondary" formnovalidate name="reset_list" value="on" id="reset-reviewer-list">Reset reviewer list to installation</button></div>{{end}}
     <div class="actions" id="reviewer-add-controls"><label for="new-reviewer-provider">Add reviewer</label><select id="new-reviewer-provider">{{range .Settings.ProviderDefaults}}<option value="{{.Provider}}" data-model="{{.Model}}" data-reasoning="{{.Reasoning}}">{{.Provider}}</option>{{end}}</select><button type="button" id="add-reviewer">Add reviewer</button></div>
     <p class="muted">Enabled reviewers work independently. Connect each enabled provider and the agents selected for normalization and combination. At most {{.Settings.MaxEnabledReviewers}} reviewers can be enabled per repository; settings with more are not saved.</p>
     <div id="reviews-paused" class="settings-notice warning" role="status" {{if .Settings.EnabledCount}}hidden{{end}}>No reviewers are enabled. {{if .Settings.Repository.ID}}Saving prevents new reviews for this repository.{{else}}Saving prevents new reviews where all reviewer rows inherit these defaults. Repository overrides may still enable reviewers.{{end}} Reviews already running are not canceled.</div>
@@ -88,18 +88,28 @@
     <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading" {{if not .Synthesis}}data-reviewer-id="{{.ID}}" data-provider="{{.Provider}}"{{else}}id="{{.ID}}-section" data-stage-id="{{.ID}}" data-provider="{{.Provider}}"{{end}}>
       <div class="reviewer-heading"><h3 id="{{.ID}}_heading">{{.Name}}</h3></div>
       {{if and (eq .Provider "claude") (not .Synthesis)}}<p class="muted">Claude defaults to high reasoning effort and medium review intensity. Reasoning effort controls model reasoning; review intensity controls the native /review level. These controls are independent. Previously saved reasoning selections are preserved.</p>{{end}}
-      <fieldset id="{{.ID}}_fields" {{if .Error}}aria-describedby="{{.ID}}_error"{{end}}>
+      {{if and .Repository .Synthesis}}{{template "block-inheritance" .}}{{end}}
+      {{if and .Repository .Inherited}}<noscript>
+        <p class="muted">To customize this block without JavaScript, clear its installation checkbox and save once. Its displayed values will become editable.</p>
+        {{if .Synthesis}}<input type="hidden" name="{{.ID}}_agent" value="{{.Provider}}">{{else}}
+        <input type="hidden" name="reviewer_order" value="{{.ID}}"><input type="hidden" name="{{.ID}}_provider" value="{{.Provider}}">
+        <input type="hidden" name="{{.ID}}_label" value="{{.Label}}">{{if .Enabled}}<input type="hidden" name="{{.ID}}_enabled" value="on">{{end}}
+        {{if eq .Provider "claude"}}<input type="hidden" name="{{.ID}}_review_intensity" value="{{.ReviewIntensity}}">{{end}}{{end}}
+        <input type="hidden" name="{{.ID}}_model" value="{{.Model}}"><input type="hidden" name="{{.ID}}_reasoning" value="{{.Reasoning}}">
+      </noscript>{{end}}
+      <fieldset id="{{.ID}}_fields" {{if and .Repository .Inherited}}disabled{{end}} {{if .Error}}aria-describedby="{{.ID}}_error"{{end}}>
         <legend class="sr-only">{{.Name}} configuration</legend>
-        {{if not .Synthesis}}<input type="hidden" name="reviewer_order" value="{{.ID}}"><input type="hidden" name="{{.ID}}_provider" value="{{.Provider}}">{{template "field-inheritance" (.Field "label")}}<fieldset id="{{.ID}}_label_fields"><label for="{{.ID}}_label">Label</label><input id="{{.ID}}_label" name="{{.ID}}_label" value="{{.Label}}" data-default="{{.DefaultLabel}}" data-reviewer-label required></fieldset><p class="muted">Reviewer ID: <code>{{.ID}}</code>. Each entry runs independently, even with identical settings.</p>{{end}}
-        {{if not .Synthesis}}{{template "field-inheritance" (.Field "enabled")}}<fieldset id="{{.ID}}_enabled_fields"><label class="checkbox-label enabled-control"><input type="checkbox" name="{{.ID}}_enabled" data-reviewer-enabled data-default="{{.DefaultEnabled}}" {{if .Enabled}}checked{{end}}> Reviewer enabled</label></fieldset>{{end}}
+        {{if not .Synthesis}}<input type="hidden" name="reviewer_order" value="{{.ID}}"><input type="hidden" name="{{.ID}}_provider" value="{{.Provider}}"><fieldset id="{{.ID}}_label_fields"><label for="{{.ID}}_label">Label</label><input id="{{.ID}}_label" name="{{.ID}}_label" value="{{.Label}}" data-default="{{.DefaultLabel}}" data-reviewer-label required></fieldset><p class="muted">Reviewer ID: <code>{{.ID}}</code>. Each entry runs independently, even with identical settings.</p>{{end}}
+        {{if not .Synthesis}}<fieldset id="{{.ID}}_enabled_fields"><label class="checkbox-label enabled-control"><input type="checkbox" name="{{.ID}}_enabled" data-reviewer-enabled data-default="{{.DefaultEnabled}}" {{if .Enabled}}checked{{end}}> Reviewer enabled</label></fieldset>{{end}}
         {{if and .Synthesis .AgentChoices}}
-        {{$stage := .}}{{template "field-inheritance" (.Field "agent")}}<fieldset id="{{.ID}}_agent_fields"><label for="{{.ID}}_agent">Agent</label><select id="{{.ID}}_agent" name="{{.ID}}_agent" data-stage-agent data-default="{{.DefaultProvider}}" required {{if eq .InvalidField "agent"}}aria-invalid="true" aria-describedby="{{.ID}}_error"{{end}}>{{range .AgentChoices}}<option value="{{.}}" {{if eq . $stage.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></fieldset>
+        {{$stage := .}}<fieldset id="{{.ID}}_agent_fields"><label for="{{.ID}}_agent">Agent</label><select id="{{.ID}}_agent" name="{{.ID}}_agent" data-stage-agent data-default="{{.DefaultProvider}}" required {{if eq .InvalidField "agent"}}aria-invalid="true" aria-describedby="{{.ID}}_error"{{end}}>{{range .AgentChoices}}<option value="{{.}}" {{if eq . $stage.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></fieldset>
         {{end}}
         <div class="model-fields">
           {{$row := .}}
           <div>
-            {{template "field-inheritance" (.Field "model")}}<fieldset id="{{.ID}}_model_fields"><label for="{{.ID}}_model">{{if eq .Provider "antigravity"}}Model variant{{else}}Model{{end}}</label>
+            <fieldset id="{{.ID}}_model_fields"><label for="{{.ID}}_model">{{if eq .Provider "antigravity"}}Model variant{{else}}Model{{end}}</label>
             <select id="{{.ID}}_model" name="{{.ID}}_model" data-choice="model" data-default="{{.DefaultModelChoice}}" required {{if eq .InvalidField "model"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
+              {{if .Synthesis}}<option value="" {{if eq .ModelChoice ""}}selected{{end}}>Choose a model…</option>{{end}}
               {{range .ModelChoices}}<option value="{{.}}" {{if eq . $row.ModelChoice}}selected{{end}}>{{.}}</option>{{end}}
               <option value="__custom__" {{if eq .ModelChoice "__custom__"}}selected{{end}}>Custom model ID…</option>
             </select>
@@ -108,7 +118,7 @@
             {{if eq .Provider "antigravity"}}<small class="input-help">{{if .Synthesis}}Choose a model variant ending in -low, -medium, or -high; its tier determines reasoning effort.{{else}}Gemini model variants determine reasoning effort automatically.{{end}}</small>{{end}}</fieldset>
           </div>
           <div id="{{.ID}}_effort_field"{{if .EffortFixed}} hidden{{end}}>
-            {{template "field-inheritance" (.Field "reasoning")}}<fieldset id="{{.ID}}_reasoning_fields"><label for="{{.ID}}_reasoning">Reasoning effort</label>
+            <fieldset id="{{.ID}}_reasoning_fields"><label for="{{.ID}}_reasoning">Reasoning effort</label>
             <select id="{{.ID}}_reasoning" name="{{.ID}}_reasoning" data-choice="reasoning" data-default="{{.DefaultEffortChoice}}"{{if .EffortFixed}} disabled{{end}} required {{if eq .InvalidField "reasoning"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
               {{range .EffortChoices}}<option value="{{.}}" {{if eq . $row.EffortChoice}}selected{{end}}>{{.}}</option>{{end}}
               <option value="__custom__" {{if eq .EffortChoice "__custom__"}}selected{{end}}>Custom effort…</option>
@@ -117,7 +127,7 @@
             <input id="{{.ID}}_reasoning_custom" name="{{.ID}}_reasoning_custom" class="custom-choice" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" spellcheck="false" autocomplete="off"{{if .EffortFixed}} disabled{{end}} {{if eq .EffortChoice "__custom__"}}required{{end}}></fieldset>
           </div>
           {{if and (eq .Provider "claude") (not .Synthesis)}}<div>
-            {{template "field-inheritance" (.Field "review_intensity")}}<fieldset id="{{.ID}}_review_intensity_fields"><label for="{{.ID}}_review_intensity">Review intensity</label>
+            <fieldset id="{{.ID}}_review_intensity_fields"><label for="{{.ID}}_review_intensity">Review intensity</label>
             <select id="{{.ID}}_review_intensity" name="{{.ID}}_review_intensity" data-default="{{.DefaultReviewIntensity}}" required {{if eq .InvalidField "review_intensity"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
               <option value="low" {{if eq .ReviewIntensity "low"}}selected{{end}}>low</option>
               <option value="medium" {{if eq .ReviewIntensity "medium"}}selected{{end}}>medium</option>
@@ -131,9 +141,11 @@
       {{if .Error}}<p class="field-error" id="{{.ID}}_error">{{.Error}}</p>{{end}}
     </section>
 {{end}}
-{{define "field-inheritance"}}
-{{if .Repository}}<div class="field-inheritance" data-inherited="{{.Inherited}}">
-<span class="badge" id="{{.ID}}_source">{{if and .Available .Inherited}}Inherited from installation{{else}}Repository override{{end}}</span>
-{{if .Available}}<label class="checkbox-label inheritance-control"><input type="checkbox" name="{{.ID}}_inherit" data-inherit="{{.ID}}_fields" data-source="{{.ID}}_source" {{if .Inherited}}checked{{end}}> Use installation {{.Name}} (uncheck to override)</label><button class="secondary" type="submit" formnovalidate name="reset_field" value="{{.ID}}" data-reset="{{.ID}}_inherit">Reset {{.Name}} to installation</button>{{else}}<small class="input-help">Repository-only reviewer: explicit selection required.</small>{{end}}
-</div>{{end}}
+{{define "block-inheritance"}}
+<div class="field-inheritance" data-inherited="{{.Inherited}}">
+<span class="badge" id="{{.ID}}_source">{{if .Inherited}}Inherited from installation{{else}}Repository override{{end}}</span>
+<label class="checkbox-label inheritance-control"><input type="checkbox" name="{{.ID}}_inherit" data-inherit="{{.ID}}_fields" data-source="{{.ID}}_source" {{if .Inherited}}checked{{end}}> Use installation {{.Name}} settings</label>
+<p class="muted">Agent, model, and reasoning inherit together. A repository override saves all three values and keeps them when installation defaults change.</p>
+<button class="secondary" type="submit" formnovalidate name="reset_field" value="{{.ID}}" data-reset="{{.ID}}_inherit">Reset {{.Name}} settings to installation</button>
+</div>
 {{end}}
