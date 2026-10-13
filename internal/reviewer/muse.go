@@ -194,7 +194,7 @@ func museUsageLimitMessage(notice string) (string, bool) {
 	if match == nil {
 		return "", false
 	}
-	message := "subscription quota was exhausted"
+	message := "Muse subscription quota was exhausted"
 	if reset := match[1]; museResetTime.MatchString(reset) {
 		if parsed, err := time.Parse(time.RFC3339, reset); err == nil {
 			message += "; vendor reports usage window resets at " + parsed.UTC().Format(time.RFC3339)

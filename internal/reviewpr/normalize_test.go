@@ -155,7 +155,11 @@ func TestRunRequiresFrozenStageAuthBeforeUploadsOrNativeWork(t *testing.T) {
 			}
 			result, err := Run(context.Background(), Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}}, env)
 			var failure *reviewer.Error
-			if !errors.As(err, &failure) || failure.Provider != missing || failure.Classification != reviewer.AuthenticationRequired || !result.Failed || result.Completed || result.Reason != "normalizer_auth_missing" {
+			wantReason := "normalizer_auth_missing"
+			if missing == reviewer.Codex {
+				wantReason = "codex_auth_missing"
+			}
+			if !errors.As(err, &failure) || failure.Provider != missing || failure.Classification != reviewer.AuthenticationRequired || !result.Failed || result.Completed || result.Reason != wantReason {
 				t.Fatalf("missing frozen stage auth lost its diagnosis: result=%+v err=%v", result, err)
 			}
 			if len(env.Store.(*memoryStore).objects) != 0 {

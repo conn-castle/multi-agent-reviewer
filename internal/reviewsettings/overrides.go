@@ -44,6 +44,15 @@ func (o Override) needsFreeze() bool {
 	return o.Instances == nil && o.ReviewersCustomized() || !o.ExplicitSynthesis().Empty() || o.NormalizationFields.partial() || o.CombinationFields.partial()
 }
 
+func (d Document) needsFreeze() bool {
+	for _, override := range d.Repositories {
+		if override.needsFreeze() {
+			return true
+		}
+	}
+	return false
+}
+
 // FreezeOverrides converts mutable repository settings to complete independent
 // blocks. priorDefaults must be the installation defaults before this write.
 // Loading and resolving released documents do not perform this migration.
@@ -55,9 +64,9 @@ func (d *Document) FreezeOverrides(priorDefaults Settings) error {
 	}
 	converted := make(map[string]Override, len(d.Repositories))
 	for id, o := range d.Repositories {
-		legacyList := o.Instances == nil && o.ReviewersCustomized()
-		legacyStages := !o.ExplicitSynthesis().Empty()
-		if legacyList || legacyStages || o.NormalizationFields.partial() || o.CombinationFields.partial() {
+		if o.needsFreeze() {
+			legacyList := o.Instances == nil && o.ReviewersCustomized()
+			legacyStages := !o.ExplicitSynthesis().Empty()
 			repositoryID, err := strconv.ParseInt(id, 10, 64)
 			if err != nil {
 				return failure.New("invalid repository identity")

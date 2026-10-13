@@ -1,11 +1,46 @@
 package reviewer
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestMuseQuotaDiagnosticsAgreeAcrossPublicPaths(t *testing.T) {
+	for _, tc := range []struct{ notice, message string }{
+		{"API error 429: Subscription quota exhausted. (rate_limit_error)", "Muse subscription quota was exhausted"},
+		{"API error 429: Subscription quota exhausted. Your usage window resets at 2026-10-14T00:00:00Z. (rate_limit_error)", "Muse subscription quota was exhausted; vendor reports usage window resets at 2026-10-14T00:00:00Z"},
+	} {
+		class, message, recognized := ClassifyTerminalDiagnostic(Muse, []byte(tc.notice+"\r\n"))
+		if !recognized || class != UsageLimit || message != tc.message {
+			t.Fatalf("dispatch quota diagnostic differs: %s %q", class, message)
+		}
+		assertFailure := func(err error) {
+			t.Helper()
+			var failed *Error
+			if !errors.As(err, &failed) || failed.Provider != Muse || failed.Classification != UsageLimit || failed.Message != tc.message {
+				t.Fatalf("native quota diagnostic differs: %v", err)
+			}
+		}
+		assertFailure(ClassifyNativeFailure(Muse, "exec", ProcessResult{ExitCode: 1, Stderr: []byte("run ended with Failed: " + tc.notice + "\r\n")}, nil))
+		terminal, err := json.Marshal(map[string]any{"schema_version": 1, "payload_type": "run.terminal.failed", "payload": map[string]any{
+			"run_stream": map[string]string{"id": "main"}, "terminal": "failed", "reason": tc.notice,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, root := testRequest(t)
+		runner := &captureRunner{stdout: []byte(museEvent("run.lifecycle.started", "main", "", "") + string(terminal) + "\n")}
+		adapter := testAdapter(t, Muse, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime"), Runner: runner})
+		assertFailure(adapter.Review(context.Background(), req))
+		if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+			t.Fatal("quota-failed native review retained publishable output", err)
+		}
+	}
+}
 
 func TestMuseExpiredLoginReturnsReconnectGuidance(t *testing.T) {
 	for _, diagnostic := range []string{

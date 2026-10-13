@@ -70,7 +70,6 @@ func runExtraction(ctx context.Context, opts Options, env Env, runDir string, sc
 			store: env.Store, bucket: opts.Bucket, run: env.RunNormalize, runID: id.RunID,
 			evidence:         manifests.ExtractionPath(id.ReviewerKey(), id.NormalizationAttemptID, "evidence"),
 			name:             "extract-" + id.ReviewerKey(),
-			auth:             containerrun.AuthPath(opts.RepoRoot, work.Agent),
 			repoRoot:         opts.RepoRoot,
 			reviewedProvider: id.Provider, reviewerID: id.ReviewerKey(), attemptID: id.ProviderAttemptID,
 		}
@@ -122,7 +121,6 @@ func runGrouping(ctx context.Context, opts Options, env Env, agg Result, schemas
 			store: env.Store, bucket: opts.Bucket, run: env.RunNormalize, runID: agg.RunID,
 			evidence: "normalization/" + attemptID + "/evidence",
 			name:     "group",
-			auth:     containerrun.AuthPath(opts.RepoRoot, stage.CombinationSelection(agg.Prepared.Manifest).Agent),
 			repoRoot: opts.RepoRoot,
 		},
 		WorkDir: filepath.Join(agg.RunDir, "normalization", attemptID),
@@ -165,7 +163,6 @@ type dockerNormalizer struct {
 	runID                                   string
 	evidence                                string
 	name                                    string
-	auth                                    string
 	repoRoot                                string
 	call                                    atomic.Int64
 	reviewedProvider, reviewerID, attemptID string
@@ -173,10 +170,6 @@ type dockerNormalizer struct {
 
 func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
 	agent := req.SelectedAgent()
-	auth := d.auth
-	if d.repoRoot != "" {
-		auth = containerrun.AuthPath(d.repoRoot, agent)
-	}
 	call := d.call.Add(1)
 	key, err := artifacts.RunKey(d.runID, fmt.Sprintf("%s/call-%02d", d.evidence, call))
 	if err != nil {
@@ -186,7 +179,7 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 		Provider:   agent,
 		Name:       containerrun.ContainerName(d.name, d.runID, fmt.Sprintf("c%02d", call)),
 		Image:      containerrun.ImageName(agent),
-		Auth:       auth,
+		Auth:       containerrun.AuthPath(d.repoRoot, agent),
 		InputDir:   filepath.Dir(req.InputPath),
 		SchemaDir:  filepath.Dir(req.SchemaPath),
 		OutputDir:  filepath.Dir(req.OutputPath),

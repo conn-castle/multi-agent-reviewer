@@ -1,6 +1,7 @@
 package hosted
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -384,6 +385,47 @@ func TestStartLiveUsesLiveMachineWithoutProductOutcomes(t *testing.T) {
 		if item.ProductOutcome != "" {
 			t.Fatalf("live input contained product_outcome: %+v", item)
 		}
+	}
+}
+
+func TestHostedStartRetainsIndependentStageSelections(t *testing.T) {
+	ctx := context.Background()
+	settings := reviewsettings.Defaults()
+	settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Muse, Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+	snapshot := reviewsettings.Snapshot{Revision: 7, RepositoryID: 42, Settings: settings}
+	api := &fakeSFN{}
+	clients := liveStartClients(api)
+	started, err := Start(ctx, StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}, Settings: &snapshot}, clients,
+		Outputs{DeploymentParameter: deployment.Parameter, SettingsTable: "settings", StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"})
+	if err != nil || api.started != 1 || api.machine != "arn:live" || started.Fixture {
+		t.Fatalf("hosted start failed: %+v %v", started, err)
+	}
+	var wire ExecutionInput
+	if err := json.Unmarshal([]byte(api.input), &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.StageAgents == nil || wire.StageAgents.Normalization != reviewer.Claude || wire.StageAgents.Combination != reviewer.Muse || wire.Settings != nil || wire.StoredInput == nil || len(wire.Providers) != 1 || wire.Providers[0].Provider != reviewer.Grok || wire.Providers[0].ProductOutcome != "" {
+		t.Fatalf("hosted scheduling lost independent live selections: %+v", wire)
+	}
+	// A later caller edit cannot change the settings already retained for this run.
+	snapshot.Settings.Normalization.Model = "edited-later"
+	snapshot.Settings.Combination.Agent = reviewer.Grok
+	key, err := artifacts.RunKey(started.RunID, "execution-input.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	if err := clients.Store.GetVerified(ctx, started.Bucket, key, &body, wire.StoredInput.SizeBytes, wire.StoredInput.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	var retained ExecutionInput
+	if err := json.Unmarshal(body.Bytes(), &retained); err != nil || retained.Settings == nil {
+		t.Fatal("hosted settings snapshot missing", err)
+	}
+	n, c := retained.Settings.Settings.NormalizationSelection(), retained.Settings.Settings.CombinationSelection()
+	if retained.Settings.Revision != 7 || n.Agent != reviewer.Claude || n.Model != "haiku" || n.Reasoning != "medium" || c.Agent != reviewer.Muse || c.Model != "muse-spark-1.3" || c.Reasoning != "high" {
+		t.Fatalf("retained stage settings changed: %+v %+v", n, c)
 	}
 }
 

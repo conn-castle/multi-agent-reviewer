@@ -120,7 +120,7 @@ func ClassifyTerminalDiagnostic(provider string, notice []byte) (Classification,
 	if provider == Muse {
 		reason := strings.TrimPrefix(strings.TrimRight(string(notice), "\r\n"), "run ended with Failed: ")
 		if message, limited := museUsageLimitMessage(reason); limited {
-			return UsageLimit, "Muse " + message, true
+			return UsageLimit, message, true
 		}
 	}
 	return classifyProcessFailure(provider, ProcessResult{Stderr: notice})

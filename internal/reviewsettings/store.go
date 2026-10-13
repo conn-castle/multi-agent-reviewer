@@ -95,10 +95,9 @@ func (s DynamoStore) Save(ctx context.Context, d Document, expected int64) error
 	if expected < 0 || d.Revision != expected || expected == int64(^uint64(0)>>1) {
 		return ErrConflict
 	}
-	for _, override := range d.Repositories {
-		if !override.needsFreeze() {
-			continue
-		}
+	if d.needsFreeze() {
+		// Revision zero creates an initial document; Load has no stored
+		// overrides then. Only persisted revisions have pre-edit defaults.
 		priorDefaults := d.Defaults
 		if expected > 0 {
 			previous, err := s.Load(ctx)
@@ -113,7 +112,6 @@ func (s DynamoStore) Save(ctx context.Context, d Document, expected int64) error
 		if err := d.FreezeOverrides(priorDefaults); err != nil {
 			return failure.Wrap(err.Error(), errors.Join(ErrInvalid, err))
 		}
-		break
 	}
 	d.Revision++
 	if err := d.Validate(); err != nil {

@@ -228,6 +228,10 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	// after preparation. Check them before uploads, builds or native calls.
 	if err := requireStageAuth(opts.RepoRoot, prepared.Manifest); err != nil {
 		agg.Failed, agg.Reason = true, "normalizer_auth_missing"
+		var stageFailure *reviewer.Error
+		if errors.As(err, &stageFailure) && stageFailure.Provider == reviewer.Codex {
+			agg.Reason = "codex_auth_missing"
+		}
 		return agg, err
 	}
 	if err := stage.UploadRun(ctx, env.Store, opts.Bucket, prepared, runDir); err != nil {
