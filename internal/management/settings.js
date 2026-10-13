@@ -15,6 +15,7 @@ if (!form) {
   document.querySelector(".settings-notice.error")?.focus();
   return;
 }
+const catalog = Object.fromEntries([...document.querySelectorAll("[data-options-provider]")].map(block => [block.dataset.optionsProvider, Object.fromEntries([...block.querySelectorAll("select")].map(select => [select.dataset.optionsKind, [...select.options].map(option => option.value)]))]));
 const fieldsValue = (fields) => [...fields.querySelectorAll("input[name],select[name]")].map(input => input.type === "checkbox" ? input.checked : input.value);
 // Inactive custom inputs stay in place for inheritance restore-by-index, but
 // they are not submitted, so they must not keep the page dirty.
@@ -41,11 +42,27 @@ const syncCustomChoices = () => {
   }
 };
 
+const syncStageAgents = () => {
+  for (const row of form.querySelectorAll("[data-stage-id]")) {
+    const agent = row.querySelector("[data-stage-agent]");
+    if (!agent || agent.value === row.dataset.provider) continue;
+    row.dataset.provider = agent.value;
+    const id = row.dataset.stageId;
+    for (const kind of ["model", "reasoning"]) {
+      const choice = document.getElementById(`${id}_${kind}`);
+      const value = selectedValue(id, kind);
+      const values = catalog[agent.value]?.[kind] || [];
+      choice.replaceChildren(...values.map(value => new Option(value, value)), new Option(kind === "model" ? "Custom model ID…" : "Custom effort…", "__custom__"));
+      choice.value = values.includes(value) ? value : "__custom__";
+      document.getElementById(`${id}_${kind}_custom`).value = value;
+    }
+  }
+};
 const syncAntigravityVariant = () => {
   for (const row of form.querySelectorAll('[data-provider="antigravity"]')) {
-    const id = row.dataset.reviewerId;
+    const id = row.dataset.reviewerId || row.dataset.stageId;
     const model = selectedValue(id, "model");
-    const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(/^gemini-.+-(low|medium|high)$/);
+    const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(row.dataset.stageId ? /-(low|medium|high)$/ : /^gemini-.+-(low|medium|high)$/);
     const effort = document.getElementById(`${id}_reasoning`);
     const field = document.getElementById(`${id}_effort_field`);
     const fixed = match ? match[1].toLowerCase() : "";
@@ -82,6 +99,7 @@ for (const checkbox of form.querySelectorAll("[data-inherit]")) {
     fields.disabled = checkbox.checked;
     source.textContent = checkbox.checked ? "Inherited from installation" : "Repository override";
  checkbox.closest(".field-inheritance")?.setAttribute("data-inherited", String(checkbox.checked));
+    syncStageAgents();
     syncCustomChoices();
     syncAntigravityVariant();
     syncCustomChoices();
@@ -98,6 +116,7 @@ const saveLabel = saveButton.textContent;
 let submitting = false;
 const changed = () => form.dataset.unsaved === "true" || JSON.stringify(submissionValue(form)) !== initial;
 const updateSummary = () => {
+  syncStageAgents();
   syncCustomChoices();
   syncAntigravityVariant();
   syncCustomChoices();
@@ -183,7 +202,7 @@ updateSummary();
 document.querySelector(".settings-notice.error")?.focus();
 
 const defaults = Object.fromEntries([...document.querySelectorAll("#new-reviewer-provider option")].map(option => [option.value,[option.dataset.model,option.dataset.reasoning]]));
-const catalog = Object.fromEntries([...document.querySelectorAll("[data-options-provider]")].map(block => [block.dataset.optionsProvider, Object.fromEntries([...block.querySelectorAll("select")].map(select => [select.dataset.optionsKind, [...select.options].map(option => option.value)]))]));
+
 function addReviewer(provider, values) {
  customizeList();
   const id = "reviewer-" + crypto.randomUUID();

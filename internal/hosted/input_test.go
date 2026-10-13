@@ -28,6 +28,10 @@ func TestEncodeExecutionReusesExistingInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	first.RunID = "abcdefghijklmnop"
+	settings := reviewsettings.Defaults()
+	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
+	first.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: 42, Settings: settings}
 	raw1, err := EncodeExecution(context.Background(), first, store)
 	if err != nil {
 		t.Fatal(err)
@@ -44,6 +48,9 @@ func TestEncodeExecutionReusesExistingInput(t *testing.T) {
 	var got ExecutionInput
 	if err := json.Unmarshal(raw2, &got); err != nil || got.StoredInput == nil || got.Settings != nil {
 		t.Fatalf("compact payload=%+v err=%v", got, err)
+	}
+	if got.StageAgents == nil || got.StageAgents.Normalization != "claude" || got.StageAgents.Combination != "codex" {
+		t.Fatal("compact execution lost independent agent routing")
 	}
 	if bytes.Contains(raw2, []byte(`"path"`)) {
 		t.Fatal("fixed-name input repeats its path")

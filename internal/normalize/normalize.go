@@ -101,6 +101,7 @@ type InlineComment struct {
 // Request is the provider-neutral single-call normalizer operation contract.
 type Request struct {
 	Evidence   *reviewer.EvidenceReference
+	Agent      string
 	InputPath  string
 	SchemaPath string
 	OutputPath string
@@ -114,9 +115,19 @@ type Normalizer interface {
 	Normalize(context.Context, Request) error
 }
 
-// NewCodex returns the Milestone 1 Codex normalizer adapter.
+// NewCodex preserves the historical constructor; absent agent selections use Codex.
 func NewCodex(cfg reviewer.Config) Normalizer {
-	return CodexNormalizer{Config: cfg}
+	return NewDispatch(cfg)
+}
+
+// NewDispatch runs either controlled stage through the selected native agent.
+func NewDispatch(cfg reviewer.Config) Normalizer { return DispatchNormalizer{Config: cfg} }
+
+func (r Request) agent() string {
+	if r.Agent == "" {
+		return reviewer.Codex
+	}
+	return r.Agent
 }
 
 // InstructionFor returns the static instruction bytes for one operation.

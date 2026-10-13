@@ -68,11 +68,11 @@ func testAntigravitySecretNativeChild(t *testing.T, cred *syscall.Credential) {
 set -eu
 test "$(id -u)" = '%d'
 test "$(id -g)" = '%d'
-test "$JETSKI_APP_DATA_DIR" -ef "$HOME/.gemini/%s"
+test "$JETSKI_APP_DATA_DIR" -ef "$HOME/.gemini/antigravity-cli"
 test "$(cat "$JETSKI_APP_DATA_DIR/antigravity-oauth-token")" = 'synthetic-token'
 printf 'refreshed-synthetic-token' > "$JETSKI_APP_DATA_DIR/antigravity-oauth-token"
 printf '%%s' '%s'
-`, uid, gid, profileRel, recoveryStream(recoveryConversation, "SUCCESS", "Native child read and refreshed the selected profile.\n", ""))
+`, uid, gid, recoveryStream(recoveryConversation, "SUCCESS", "Native child read and refreshed the selected profile.\n", ""))
 			binary := filepath.Join(root, "agy-fixture")
 			if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
 				t.Fatal(err)

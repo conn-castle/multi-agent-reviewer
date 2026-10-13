@@ -239,9 +239,9 @@ test('repository fields have explicit intent, independent reset and visible inhe
   await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
   await expect(codex.locator('#codex_model')).toBeDisabled();
   await codex.locator('[name=codex_model_inherit]').uncheck();
-  await page.locator('[name=synthesis_reasoning_inherit]').uncheck();
-  await page.locator('#synthesis_reasoning').selectOption('high');
-  await expect(page.locator('[name=synthesis_model_inherit]')).toBeChecked();
+  await page.locator('[name=_combination_reasoning_inherit]').uncheck();
+  await page.locator('#_combination_reasoning').selectOption('high');
+  await expect(page.locator('[name=_combination_model_inherit]')).toBeChecked();
   const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
   await page.getByRole('button',{name:'Save repository settings',exact:true}).click();
   const body=new URLSearchParams((await submitted).postData());
@@ -250,8 +250,8 @@ test('repository fields have explicit intent, independent reset and visible inhe
   expect(body.get('codex_model')).toBe('gpt-5.6-luna');
   expect(body.get('codex_reasoning_inherit')).toBe('on');
   expect(body.get('codex_reasoning')).toBeNull();
-  expect(body.get('synthesis_model_inherit')).toBe('on');
-  expect(body.get('synthesis_reasoning')).toBe('high');
+  expect(body.get('_combination_model_inherit')).toBe('on');
+  expect(body.get('_combination_reasoning')).toBe('high');
   expect(errors).toEqual([]);
 });
 
@@ -613,7 +613,7 @@ test('repository controls submit explicit reset and removal without JavaScript',
     await page.getByRole('button',{name:'Reset model to installation',exact:true}).first().click();
     const body=new URLSearchParams((await reset).postData());
     expect(body.get('reset_field')).toBe('codex_model');
-    expect(body.get('reviewer_list_version')).toBe('2');
+    expect(body.get('reviewer_list_version')).toBe('3');
     expect(body.get('reviewers_inherit')).toBe('on');
     const remove=page.waitForRequest(request=>request.method()==='POST');
     await page.getByRole('button',{name:'Remove all repository overrides',exact:true}).click();
@@ -803,3 +803,48 @@ for (const dirty of [false, true]) {
     expect(dialogs).toEqual(['confirm']);
   });
 }
+
+test('normalization agent choices and submitted settings stay independent of combination', async ({ page }) => {
+  const errors=[];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(`${baseURL}/settings`);
+  const combinationModel=await page.locator('#_combination_model').inputValue();
+  const reviewerIntensity=await page.locator('#claude_review_intensity').inputValue();
+  await page.locator('#_normalization_agent').selectOption('claude');
+  await expect(page.locator('#_normalization_model').getByRole('option', {name:'sonnet',exact:true})).toHaveCount(1);
+  await page.locator('#_normalization_model').selectOption('__custom__');
+  await page.locator('#_normalization_model_custom').fill('claude-haiku-5-5');
+  await page.locator('#_normalization_reasoning').selectOption('medium');
+  await expect(page.locator('#_combination_agent')).toHaveValue('codex');
+  await expect(page.locator('#_combination_model')).toHaveValue(combinationModel);
+  await expect(page.locator('#claude_review_intensity')).toHaveValue(reviewerIntensity);
+  await expect(page.locator('#_normalization_review_intensity')).toHaveCount(0);
+  const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
+  await page.getByRole('button',{name:'Save installation defaults',exact:true}).click();
+  const body=new URLSearchParams((await submitted).postData());
+  expect(body.get('_normalization_agent')).toBe('claude');
+  expect(body.get('_normalization_model_custom')).toBe('claude-haiku-5-5');
+  expect(body.get('_normalization_reasoning')).toBe('medium');
+  expect(body.get('_combination_agent')).toBe('codex');
+  expect(body.get('_combination_model')).toBe(combinationModel);
+  expect(body.get('reviewer_list_version')).toBe('3');
+  expect(errors).toEqual([]);
+});
+
+
+test('Antigravity stage variants determine effort without changing the combination agent', async ({ page }) => {
+  await page.goto(`${baseURL}/settings`);
+  await page.locator('#_normalization_agent').selectOption('antigravity');
+  await page.locator('#_normalization_model').selectOption('__custom__');
+  await page.locator('#_normalization_model_custom').fill('claude-opus-5-5-high');
+  await expect(page.locator('#_normalization_effort_field')).toBeHidden();
+  await expect(page.locator('#_normalization_reasoning')).toBeDisabled();
+  await expect(page.locator('#_combination_agent')).toHaveValue('codex');
+  const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
+  await page.getByRole('button',{name:'Save installation defaults',exact:true}).click();
+  const body=new URLSearchParams((await submitted).postData());
+  expect(body.get('_normalization_agent')).toBe('antigravity');
+  expect(body.get('_normalization_model_custom')).toBe('claude-opus-5-5-high');
+  expect(body.has('_normalization_reasoning')).toBe(false);
+  expect(body.get('_combination_agent')).toBe('codex');
+});

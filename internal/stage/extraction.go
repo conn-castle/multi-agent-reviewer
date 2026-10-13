@@ -17,6 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 // ExtractionIdentity names one per-source extraction. Every field comes from
@@ -49,6 +50,7 @@ func (id ExtractionIdentity) path(name string) string {
 type ExtractionWork struct {
 	Identity  ExtractionIdentity
 	Bucket    string
+	Agent     string
 	Model     string
 	Reasoning string
 	Input     *manifests.ExtractionInput
@@ -62,6 +64,22 @@ func SynthesisSelection(run prepare.Manifest) (string, string) {
 	}
 	selection := containerrun.Defaults[reviewer.Codex]
 	return selection.Model, selection.Reasoning
+}
+
+func NormalizationSelection(run prepare.Manifest) reviewsettings.AgentSelection {
+	if run.Settings != nil {
+		return run.Settings.Settings.NormalizationSelection()
+	}
+	model, reasoning := SynthesisSelection(run)
+	return reviewsettings.AgentSelection{Agent: reviewer.Codex, Selection: reviewsettings.Selection{Model: model, Reasoning: reasoning}}
+}
+
+func CombinationSelection(run prepare.Manifest) reviewsettings.AgentSelection {
+	if run.Settings != nil {
+		return run.Settings.Settings.CombinationSelection()
+	}
+	model, reasoning := SynthesisSelection(run)
+	return reviewsettings.AgentSelection{Agent: reviewer.Codex, Selection: reviewsettings.Selection{Model: model, Reasoning: reasoning}}
 }
 
 func extractionFailure(class reviewer.Classification, phase, message string) error {
@@ -83,7 +101,8 @@ func PrepareExtraction(ctx context.Context, store artifacts.Store, bucket string
 	if err := selectedReviewer(run.Manifest, id.Provider, id.ReviewerKey()); err != nil {
 		return work, err
 	}
-	work.Model, work.Reasoning = SynthesisSelection(run.Manifest)
+	selection := NormalizationSelection(run.Manifest)
+	work.Agent, work.Model, work.Reasoning = selection.Agent, selection.Model, selection.Reasoning
 	loaded, err := LoadProviderAttempts(ctx, store, bucket, id.RunID, []ProviderAttemptIdentity{{ReviewerID: id.ReviewerID, Provider: id.Provider, AttemptID: id.ProviderAttemptID}})
 	if err != nil {
 		// A missing provider manifest or native source is named; any other
@@ -301,6 +320,7 @@ func newExtractionManifest(work ExtractionWork, started time.Time) manifests.Ext
 		StartedAt:              started.UTC().Format(time.RFC3339),
 	}
 	if work.Model != "" && work.Reasoning != "" {
+		m.Agent = work.Agent
 		m.Model, m.Reasoning = work.Model, work.Reasoning
 	}
 	return m
@@ -570,7 +590,12 @@ func loadExtraction(ctx context.Context, store artifacts.Store, bucket string, r
 	if m.Input != nil && *m.Input != want {
 		return invalid(fmt.Errorf("extraction is not linked to the run, provider attempt and source"))
 	}
-	if model, reasoning := SynthesisSelection(run.Manifest); m.Model != "" && (m.Model != model || m.Reasoning != reasoning) {
+	selection := NormalizationSelection(run.Manifest)
+	agent := m.Agent
+	if agent == "" {
+		agent = reviewer.Codex
+	}
+	if m.Model != "" && (agent != selection.Agent || m.Model != selection.Model || m.Reasoning != selection.Reasoning) {
 		return invalid(fmt.Errorf("extraction model differs from frozen run settings"))
 	}
 	if m.RecordedBy == "orchestration" {

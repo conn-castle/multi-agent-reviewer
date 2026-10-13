@@ -40,18 +40,22 @@ type Settings struct {
 	AutomaticFollowups *int                `json:"automatic_followups,omitempty"`
 	Reviewers          map[string]Reviewer `json:"reviewers,omitempty"`
 	Synthesis          Selection           `json:"synthesis"`
+	Normalization      *AgentSelection     `json:"normalization,omitempty"`
+	Combination        *AgentSelection     `json:"combination,omitempty"`
 }
 
 // Override retains historical complete overrides and optional sparse exceptions.
 type Override struct {
-	ReviewerOrder      *[]string                   `json:"reviewer_order,omitempty"`
-	ReviewerFields     map[string]InstanceOverride `json:"reviewer_fields,omitempty"`
-	SynthesisFields    *SelectionOverride          `json:"synthesis_fields,omitempty"`
-	Instances          []Instance                  `json:"reviewer_instances"`
-	AutomaticFollowups *int                        `json:"automatic_followups,omitempty"`
-	Name               string                      `json:"name"`
-	Reviewers          map[string]Reviewer         `json:"reviewers,omitempty"`
-	Synthesis          *Selection                  `json:"synthesis,omitempty"`
+	ReviewerOrder       *[]string                   `json:"reviewer_order,omitempty"`
+	ReviewerFields      map[string]InstanceOverride `json:"reviewer_fields,omitempty"`
+	SynthesisFields     *SelectionOverride          `json:"synthesis_fields,omitempty"`
+	NormalizationFields *AgentSelectionOverride     `json:"normalization_fields,omitempty"`
+	CombinationFields   *AgentSelectionOverride     `json:"combination_fields,omitempty"`
+	Instances           []Instance                  `json:"reviewer_instances"`
+	AutomaticFollowups  *int                        `json:"automatic_followups,omitempty"`
+	Name                string                      `json:"name"`
+	Reviewers           map[string]Reviewer         `json:"reviewers,omitempty"`
+	Synthesis           *Selection                  `json:"synthesis,omitempty"`
 }
 
 type Document struct {
@@ -156,6 +160,9 @@ func Known(provider string) bool {
 }
 
 func (s Settings) Validate() error {
+	if err := s.validateAgentSelections(); err != nil {
+		return err
+	}
 	if err := validateFollowups(s.AutomaticFollowups); err != nil {
 		return err
 	}
@@ -266,7 +273,7 @@ func (d Document) Validate() error {
 		repositoryID, _ := strconv.ParseInt(id, 10, 64)
 		settings, err := d.resolve(repositoryID)
 		if err != nil {
-			if o := d.Repositories[id]; o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || o.SynthesisFields != nil {
+			if o := d.Repositories[id]; o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || o.SynthesisFields != nil || o.NormalizationFields != nil || o.CombinationFields != nil {
 				return failure.Wrap("repository "+o.Name+" (ID "+id+"): "+err.Error(), err)
 			}
 			// A repository override that no longer matches the defaults is
@@ -416,6 +423,9 @@ func (d Document) resolve(repositoryID int64) (Settings, error) {
 		s.Synthesis = *o.Synthesis
 	}
 	if err := o.applySparse(&s, d.Defaults); err != nil {
+		return Settings{}, err
+	}
+	if err := o.applyAgentSelections(&s, d.Defaults); err != nil {
 		return Settings{}, err
 	}
 	return s, nil

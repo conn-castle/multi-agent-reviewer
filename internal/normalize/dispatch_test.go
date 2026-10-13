@@ -27,11 +27,11 @@ func TestDispatchProjectPreservesExpiredContext(t *testing.T) {
 func TestDispatchMalformedLaunchRecoversNewInvocation(t *testing.T) {
 	for _, failedCommand := range []string{"start", "continue"} {
 		t.Run(failedCommand, func(t *testing.T) {
-			r := &correctingRunner{t: t, respond: func(attempt int, _ reviewer.ProcessSpec, handle string) (string, string) {
+			r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
 				if attempt == 1 && failedCommand == "continue" {
 					return invalidSelection, handle
 				}
-				return validSelection, handle
+				return submitGroupingFixture(t, spec, validSelection), handle
 			}}
 			cfg, req := correctionFixture(t, nil)
 			var recovered string
@@ -77,11 +77,11 @@ func TestDispatchContinuationMustResumeRecordedSession(t *testing.T) {
 		{"missing vendor session", 2, func(r map[string]any) { delete(r, "provider_session_id") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &correctingRunner{t: t, respond: func(attempt int, _ reviewer.ProcessSpec, handle string) (string, string) {
+			r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
 				if attempt == 1 {
 					return invalidSelection, handle
 				}
-				return validSelection, handle
+				return submitGroupingFixture(t, spec, validSelection), handle
 			}, record: func(attempt int, record map[string]any) {
 				if attempt == tc.attempt {
 					tc.change(record)
@@ -101,11 +101,11 @@ func TestDispatchContinuationMustResumeRecordedSession(t *testing.T) {
 		})
 	}
 	t.Run("matching record", func(t *testing.T) {
-		r := &correctingRunner{t: t, respond: func(attempt int, _ reviewer.ProcessSpec, handle string) (string, string) {
+		r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
 			if attempt == 1 {
 				return invalidSelection, handle
 			}
-			return validSelection, handle
+			return submitGroupingFixture(t, spec, validSelection), handle
 		}}
 		cfg, req := correctionFixture(t, r)
 		if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
@@ -129,7 +129,9 @@ func TestDispatchContinuationMustResumeRecordedSession(t *testing.T) {
 func TestDispatchTransportFailureDoesNotAskModelToCorrect(t *testing.T) {
 	for _, failure := range []string{"missing", "path"} {
 		t.Run(failure, func(t *testing.T) {
-			r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) { return validSelection, handle }}
+			r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+				return submitGroupingFixture(t, spec, validSelection), handle
+			}}
 			cfg, req := correctionFixture(t, nil)
 			cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
 				if spec.Args[1] == "continue" {
@@ -156,7 +158,9 @@ func TestDispatchTransportFailureDoesNotAskModelToCorrect(t *testing.T) {
 }
 
 func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) {
-	r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) { return validSelection, handle }}
+	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		return submitGroupingFixture(t, spec, validSelection), handle
+	}}
 	cfg, req := correctionFixture(t, nil)
 	var launched, cancelled string
 	cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
@@ -190,7 +194,9 @@ func TestDispatchRecoveryInspectionFailureStillCancelsExactWorker(t *testing.T) 
 func TestDispatchCompletedWaitPreservesStopProofWhenCallerCancels(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) { return validSelection, handle }}
+	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		return submitGroupingFixture(t, spec, validSelection), handle
+	}}
 	cfg, req := correctionFixture(t, nil)
 	cfg.Runner = normalizeRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
 		if spec.Args[1] == "inspect" || spec.Args[1] == "cancel" {
@@ -599,5 +605,21 @@ func TestDispatchPromptDoesNotFollowExistingSymlink(t *testing.T) {
 	body, _ := os.ReadFile(target)
 	if string(body) != "original" {
 		t.Fatal("overwrote symlink target")
+	}
+}
+
+func TestClaudeDispatchFailureUsesTerminalDiagnosticsOnly(t *testing.T) {
+	for _, tc := range []struct {
+		notice string
+		want   reviewer.Classification
+	}{
+		{"claude dispatch did not complete: You've hit your session limit", reviewer.UsageLimit},
+		{"claude exited with code 1; last provider error: authentication required", reviewer.AuthenticationRequired},
+		{"prompt quoted You've hit your session limit; last provider error: stream disconnected", reviewer.NativeFailed},
+		{"prompt quoted authentication required", reviewer.NativeFailed},
+	} {
+		if got := reviewer.Classify(dispatchFailureForAgent(reviewer.Claude, dispatchObservation{State: "failed", Error: tc.notice})); got != tc.want {
+			t.Fatalf("%q classified %s; want %s", tc.notice, got, tc.want)
+		}
 	}
 }

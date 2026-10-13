@@ -15,6 +15,20 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
+func TestClaudeNormalizerSetupTokenMountIsPrivateAndProviderScoped(t *testing.T) {
+	args := strings.Join(NormalizeArgs(NormalizeJob{Provider: reviewer.Claude, Auth: "/legacy-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
+	if !strings.Contains(args, "/private/setup-token:/claude-setup-token:ro") || !strings.Contains(args, "MAR_CLAUDE_SETUP_TOKEN_FILE=/claude-setup-token") || !strings.Contains(args, "REVIEWER_AUTH_SOURCE=/runtime") || !strings.Contains(args, "--agent\nclaude") {
+		t.Fatal("controlled stage missing its private Claude token handoff")
+	}
+	if strings.Contains(args, "/legacy-auth") || strings.Contains(args, "CLAUDE_CODE_OAUTH_TOKEN=") {
+		t.Fatal("credentials exposed in container arguments")
+	}
+	other := strings.Join(NormalizeArgs(NormalizeJob{Provider: reviewer.Grok, Auth: "/grok-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
+	if strings.Contains(other, "setup-token") {
+		t.Fatal("another agent received Claude credentials")
+	}
+}
+
 func TestClaudeSetupTokenMountKeepsLegacyCredentialsOutOfContainer(t *testing.T) {
 	args := strings.Join(RunArgs(Job{Provider: reviewer.Claude, Auth: "/legacy-auth", ClaudeSetupTokenFile: "/private/setup-token"}), "\n")
 	if !strings.Contains(args, "/private/setup-token:/claude-setup-token:ro") || !strings.Contains(args, "MAR_CLAUDE_SETUP_TOKEN_FILE=/claude-setup-token") {
@@ -145,7 +159,7 @@ func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
 	rawArgs := NormalizeArgs(NormalizeJob{
 		Provider:   reviewer.Grok,
 		Name:       "mar-norm-abcdefghijklmnop-grok",
-		Image:      ImageName(reviewer.Codex),
+		Image:      ImageName(reviewer.Grok),
 		Auth:       "/tmp/codex-auth",
 		InputDir:   "/tmp/norm-input",
 		SchemaDir:  "/tmp/norm-schema",
@@ -155,6 +169,9 @@ func TestNormalizeArgsOmitsCheckoutAndProductCredentials(t *testing.T) {
 		Reasoning:  "low",
 	})
 	args := strings.Join(rawArgs, "\n")
+	if !strings.Contains(args, "--agent\ngrok") {
+		t.Fatal("selected native agent was not passed to the container CLI")
+	}
 	if !strings.Contains(args, "/tmp/norm-input:/input:ro") {
 		t.Fatalf("missing input mount: %s", args)
 	}

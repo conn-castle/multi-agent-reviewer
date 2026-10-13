@@ -159,6 +159,7 @@ func TestFinalizeRejectsMismatchedExtractionLinkage(t *testing.T) {
 			fx.extraction.ExecutionEvidence.Path = manifests.ExtractionPath(reviewer.Codex, "othernormattempt", "evidence/call-1/index.json")
 		}},
 		{"model selection", "extraction model does not match", func(fx *fixture) { fx.extraction.Reasoning = "high" }},
+		{"agent selection", "extraction model does not match", func(fx *fixture) { fx.extraction.Agent = reviewer.Claude }},
 		{"failed extraction", "links an unsuccessful extraction", func(fx *fixture) {
 			fx.extraction.Outcome, fx.extraction.Classification, fx.extraction.ExtractionOutput = "failed", string(reviewer.InvalidOutput), nil
 		}},

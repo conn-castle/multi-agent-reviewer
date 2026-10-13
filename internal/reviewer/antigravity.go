@@ -54,7 +54,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		}
 	}()
 	runtime := inv.projectedRuntime
-	appData, err := projectAntigravityHome(runtime)
+	appData, err := projectAntigravityHome(runtime, r.Credential)
 	if err != nil {
 		return inv.finish(err)
 	}
@@ -103,14 +103,23 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 	return inv.finish(r.publishAntigravity(req, r.runAntigravity(ctx, spec, 2, first.session, capture, &overall)))
 }
 
-// projectAntigravityHome links the native CLI's $HOME/.gemini state to the
-// workspace auth dir and returns its app-data directory. Native CLI reads
-// $HOME/.gemini/{antigravity-cli,config}; the workspace auth dir uses that
-// same layout under .agy. In containers, 1.1.25 uses file-backed
-// antigravity-oauth-token instead of Secret Service.
-func projectAntigravityHome(runtime projectedRuntime) (string, error) {
+// projectAntigravityHome exposes either shared credential layout at the native
+// $HOME/.gemini/antigravity-cli path without creating another durable profile.
+func projectAntigravityHome(runtime projectedRuntime, cred *syscall.Credential) (string, error) {
 	geminiHome := filepath.Join(runtime.Home, ".gemini")
 	_ = os.RemoveAll(geminiHome)
+	if antigravityProfileRel(runtime.Auth) == "" {
+		if err := os.Mkdir(geminiHome, credentialDirMode); err != nil {
+			return "", classified(Antigravity, "runtime", LaunchFailed, "could not create Antigravity home state")
+		}
+		if err := applyCredential(geminiHome, cred); err != nil {
+			return "", classified(Antigravity, "runtime", LaunchFailed, "could not hand off Antigravity home state")
+		}
+		if err := os.Symlink(runtime.Auth, filepath.Join(geminiHome, "antigravity-cli")); err != nil {
+			return "", classified(Antigravity, "runtime", LaunchFailed, "could not project Antigravity home state")
+		}
+		return runtime.Auth, nil
+	}
 	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
 		return "", classified(Antigravity, "runtime", LaunchFailed, "could not project Antigravity home state")
 	}

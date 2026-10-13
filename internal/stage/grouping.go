@@ -19,6 +19,7 @@ import (
 // GroupingRequest is one grouping-only normalization over exactly the
 // configured reviewer branches. It never runs extraction.
 type GroupingRequest struct {
+	Agent string
 	// BeforeCommit proves hosted native termination after the AL session completes.
 	BeforeCommit           func() error
 	Store                  artifacts.Store
@@ -77,15 +78,20 @@ func ExecuteGrouping(ctx context.Context, req GroupingRequest) NormalizationResu
 		result.Err = reviewer.WithSecondary(aggregateFailure(ClassificationArtifactTransfer, "s3-download", "run manifest could not be verified"), err)
 		return result
 	}
-	model, reasoning := SynthesisSelection(run.Manifest)
+	selection := CombinationSelection(run.Manifest)
+	model, reasoning := selection.Model, selection.Reasoning
 	work := groupingWork{GroupingRequest: req, started: now()}
 	work.manifest = NormalizationManifest{
+		Agent:                  selection.Agent,
 		SchemaVersion:          normalizationManifestSchema,
 		RunID:                  req.RunID,
 		NormalizationAttemptID: req.NormalizationAttemptID,
 		Model:                  model,
 		Reasoning:              reasoning,
 		StartedAt:              work.started.Format(time.RFC3339),
+	}
+	if req.Agent != "" && req.Agent != selection.Agent {
+		return commitNormalization(ctx, work, normalize.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "selection", "scheduled combination agent differs from frozen run settings"))
 	}
 	for _, p := range loaded {
 		if err := selectedReviewer(run.Manifest, p.Provider, p.Manifest.ReviewerKey()); err != nil {
@@ -145,6 +151,7 @@ func ExecuteGrouping(ctx context.Context, req GroupingRequest) NormalizationResu
 		return commitNormalization(ctx, work, normalize.PipelineResult{}, nil, err)
 	}
 	piped, runErr := normalize.RunGrouping(ctx, req.Normalizer, normalize.PipelineWork{
+		Agent: selection.Agent,
 		Model: model, Reasoning: reasoning, Diff: diff, WorkDir: req.WorkDir, Schemas: req.Schemas,
 		RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID,
 	}, sources, findings)

@@ -429,7 +429,18 @@ func verifyExtractions(ctx context.Context, store artifacts.Store, req Request, 
 		if item.NativeOutput == nil || !sameObject(m.Input.Source, manifests.ObjectIdentity(*item.NativeOutput)) {
 			return nil, fail("verify", "extraction attempt is not linked to the native review")
 		}
-		if m.Model != norm.Model || m.Reasoning != norm.Reasoning {
+		// Runs without a snapshot predate independent stage settings and used
+		// the aggregate's shared Codex selection for every extraction.
+		model, reasoning, agent := norm.Model, norm.Reasoning, reviewer.Codex
+		if run.Settings != nil {
+			selection := run.Settings.Settings.NormalizationSelection()
+			model, reasoning, agent = selection.Model, selection.Reasoning, selection.Agent
+		}
+		extractionAgent := m.Agent
+		if extractionAgent == "" {
+			extractionAgent = reviewer.Codex
+		}
+		if extractionAgent != agent || m.Model != model || m.Reasoning != reasoning {
 			return nil, fail("verify", "extraction model does not match the normalization selection")
 		}
 		key := m.ReviewerKey()

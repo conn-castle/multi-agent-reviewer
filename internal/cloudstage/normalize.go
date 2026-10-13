@@ -59,7 +59,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	for _, item := range req.Providers {
 		selected = append(selected, stage.ProviderAttemptIdentity{Provider: item.Provider, AttemptID: item.ProviderAttemptID, ReviewerID: item.ReviewerID})
 	}
-	// Model settings are the run's frozen synthesis selection; the grouping
+	// Model settings are the run's frozen combination selection; the grouping
 	// stage resolves them from the run manifest before the lazy runtime starts.
 	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "normalization", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex, Operation: string(normalize.OpGroup), RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID})
 	if err != nil {
@@ -68,6 +68,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	defer cleanup()
 	phase := telemetry.Start(ctx, "group_extractions")
 	result := stage.ExecuteGrouping(ctx, stage.GroupingRequest{
+		Agent:                  req.Agent,
 		BeforeCommit:           reviewer.TerminateContainerNative,
 		Store:                  store,
 		Now:                    host.Now,
@@ -181,18 +182,29 @@ type hostedNormalizer struct {
 }
 
 func (h *hostedNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+	agent := req.Agent
+	if agent == "" {
+		agent = reviewer.Codex
+	}
+	if scheduled := os.Getenv("MAR_STAGE_AGENT"); scheduled != "" && scheduled != agent {
+		return reviewerClass(agent, reviewer.InvalidRequest, "selection", "stage runtime agent differs from frozen run settings")
+	}
 	if h.cfg == nil {
 		if err := PrepareNativeRuntime(); err != nil {
 			return err
 		}
-		cfg, err := StageReviewerConfig(reviewer.Codex)
+		cfg, err := StageReviewerConfig(agent)
 		if err != nil {
 			return err
 		}
+		h.evidence.Provider = agent
 		if err := cfg.ConfigureEvidence(h.evidence); err != nil {
 			return err
 		}
 		h.cfg = &cfg
+	}
+	if h.evidence.Provider != agent {
+		return reviewerClass(agent, reviewer.InvalidRequest, "runtime", "stage changed its selected agent within one invocation")
 	}
 	inputDir := filepath.Dir(req.InputPath)
 	schemaDir := filepath.Dir(req.SchemaPath)
@@ -221,7 +233,7 @@ func (h *hostedNormalizer) Normalize(ctx context.Context, req normalize.Request)
 		e := callEvidence(*cfg.Evidence, req)
 		cfg.Evidence = &e
 	}
-	return normalize.NewCodex(cfg).Normalize(ctx, req)
+	return normalize.NewDispatch(cfg).Normalize(ctx, req)
 }
 
 // callID names one model call from its task work directory and sequence,
@@ -232,7 +244,7 @@ func callID(req normalize.Request) string {
 }
 
 // callEvidence scopes task evidence to one call and binds the call's model
-// settings, which come from the run's frozen synthesis selection.
+// settings, which come from the run's frozen combination selection.
 func callEvidence(e reviewer.EvidenceConfig, req normalize.Request) reviewer.EvidenceConfig {
 	e.Prefix += "/" + callID(req)
 	e.Operation = string(req.Operation)

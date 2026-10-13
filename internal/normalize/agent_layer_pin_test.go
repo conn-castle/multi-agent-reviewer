@@ -11,10 +11,8 @@ import (
 func TestAgentLayerPinMatchesInstallers(t *testing.T) {
 	root := repoRoot(t)
 	dockerfile := readRepoFile(t, filepath.Join(root, "docker", "Dockerfile"))
-	pinned := strings.TrimSpace(readRepoFile(t, filepath.Join(root, ".agent-layer", "al.version")))
-	if pinned != agentLayerVersion {
-		t.Fatalf(".agent-layer/al.version = %q, want %s", pinned, agentLayerVersion)
-	}
+	// The developer's Agent Layer pin is independent of the bundled runtime.
+	// Verify the shipped installers against the runtime's canonical version.
 	url := "https://github.com/conn-castle/agent-layer/releases/download/v" + agentLayerVersion + "/al-linux-amd64"
 	imageSum := matchOne(t, dockerfile, "--checksum=sha256:([0-9a-f]{64}) \\\\\n\\s+--chmod=0555 \\\\\n\\s+"+regexp.QuoteMeta(url), "Dockerfile")
 	workflowPin := regexp.QuoteMeta(url) + " --output \"\\$RUNNER_TEMP/al\"\n\\s+echo \"([0-9a-f]{64})  \\$RUNNER_TEMP/al\""

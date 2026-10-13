@@ -62,6 +62,7 @@ type Started struct {
 }
 
 type ExecutionInput struct {
+	StageAgents            *cloudstage.StageAgents        `json:"stage_agents,omitempty"`
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *cloudstage.RecoveryReference  `json:"recovery,omitempty"`
 	Deployment             *manifests.FixedObjectIdentity `json:"deployment,omitempty"`

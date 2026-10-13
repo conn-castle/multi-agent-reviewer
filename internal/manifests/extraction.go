@@ -50,6 +50,7 @@ const (
 // ExtractionAttempt is the immutable per-source extraction completion marker.
 // It is written last, after every object it references.
 type ExtractionAttempt struct {
+	Agent                  string                      `json:"agent,omitempty"`
 	SchemaVersion          string                      `json:"schema_version"`
 	RunID                  string                      `json:"run_id"`
 	ReviewerID             string                      `json:"reviewer_id,omitempty"`
@@ -145,6 +146,9 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 		if validateLinked(in.Source) != nil || in.Source.Path != ProviderOutputPath(m.Provider, m.ProviderAttemptID) || in.Source.SizeBytes < 1 {
 			return fmt.Errorf("extraction source identity is invalid")
 		}
+	}
+	if m.Agent != "" && !reviewsettings.Known(m.Agent) {
+		return fmt.Errorf("extraction agent is invalid")
 	}
 	if (m.Model == "") != (m.Reasoning == "") || strings.TrimSpace(m.Model) != m.Model || strings.TrimSpace(m.Reasoning) != m.Reasoning {
 		return fmt.Errorf("extraction attempt model is invalid")

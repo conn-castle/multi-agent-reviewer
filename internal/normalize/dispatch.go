@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,12 +17,13 @@ import (
 
 // agentLayerVersion is the only release the offline normalizer may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
-// CI installer, and workspace version file must carry this same release.
-const agentLayerVersion = "0.24.3"
+// CI installer, and generated dispatch project must carry this same release.
+const agentLayerVersion = "1.0.0"
 
 // dispatchConversation uses Agent Layer's released CLI protocol. Agent Layer,
 // not MAR, owns the vendor session identifier and continuation command.
 type dispatchConversation struct {
+	agent      string
 	spec       reviewer.ProcessSpec
 	sequence   *reviewer.ProcessSequence
 	handle     string
@@ -71,7 +73,7 @@ func (d *dispatchConversation) command(ctx context.Context, args ...string) (dis
 		err = classified(reviewer.InvalidOutput, "dispatch", "Agent Layer returned invalid command JSON")
 	}
 	if err != nil {
-		err = reviewer.ClassifyNativeFailure(reviewer.Codex, "dispatch", result, err)
+		err = reviewer.ClassifyNativeFailure(d.selectedAgent(), "dispatch", result, err)
 	}
 	handle := d.handle
 	if handle == "" && sessionUUID.MatchString(observation.Invocation) {
@@ -82,11 +84,16 @@ func (d *dispatchConversation) command(ctx context.Context, args ...string) (dis
 }
 
 func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []byte, number int) (dispatchObservation, error) {
+	prompt = append([]byte("You run in print mode. Finish assigned work and verification using bounded foreground commands before returning. Do not start persistent native Monitor, run_in_background watchers, subagents or background work. Report an explicit blocker if unable to finish.\n\n"), prompt...)
 	promptPath := filepath.Join(d.spec.Dir, fmt.Sprintf("prompt-%03d.txt", number))
 	if err := writeDispatchFile(promptPath, prompt, d.spec); err != nil {
 		return dispatchObservation{}, err
 	}
-	args := []string{"start", "--agent", reviewer.Codex, "--model", req.Model, "--reasoning-effort", req.Reasoning, "--prompt-file", promptPath}
+	args := []string{"start", "--agent", d.selectedAgent(), "--model", req.Model}
+	if d.selectedAgent() != reviewer.Antigravity {
+		args = append(args, "--reasoning-effort", req.Reasoning)
+	}
+	args = append(args, "--prompt-file", promptPath)
 	if d.handle != "" {
 		args = []string{"continue", d.handle, "--prompt-file", promptPath}
 	}
@@ -415,6 +422,14 @@ func (d *dispatchConversation) answer(observation dispatchObservation) (Inspecte
 // Agent Layer's built-in dispatch server remains projected; max_depth=1 blocks
 // nested provider work by the normalizer.
 func prepareDispatchProject(ctx context.Context, spec reviewer.ProcessSpec) error {
+	return prepareAgentDispatchProject(ctx, spec, reviewer.Codex)
+}
+
+func (d *dispatchConversation) selectedAgent() string {
+	return (Request{Agent: d.agent}).agent()
+}
+
+func prepareAgentDispatchProject(ctx context.Context, spec reviewer.ProcessSpec, agent string) error {
 	// Agent Layer's native Codex command requires a Git workspace. Initialize
 	// an empty repository, not a checkout of the reviewed PR. Disable templates
 	// so host/system Git hooks cannot enter the isolated invocation.
@@ -470,7 +485,15 @@ enabled = false
 [warnings]
 noise_mode = "quiet"
 `
-	for name, body := range map[string]string{"config.toml": config, ".env": "", "commands.allow": "", "gitignore.block": "", "version": agentLayerVersion + "\n"} {
+	if agent != reviewer.Codex {
+		config = strings.Replace(config, "[agents.codex]\nenabled = true", "[agents.codex]\nenabled = false", 1)
+		selected := "[agents." + agent + "]\nenabled = true"
+		if agent == reviewer.Claude {
+			selected += "\nlocal_config_dir = false"
+		}
+		config = strings.Replace(config, "[agents."+agent+"]\nenabled = false", selected, 1)
+	}
+	for name, body := range map[string]string{"config.toml": config, ".env": "", "commands.allow": "", "gitignore.block": "/.mcp.json\n", "version": agentLayerVersion + "\n"} {
 		if err := writeDispatchFile(filepath.Join(root, name), []byte(body), spec); err != nil {
 			return err
 		}

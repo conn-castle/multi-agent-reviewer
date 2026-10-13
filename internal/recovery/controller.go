@@ -496,6 +496,7 @@ func (c Controller) input(ctx context.Context, r reviewprogress.Recovery) (cloud
 		return req, nil, failure.New("invalid recovery stored input")
 	}
 	req.StoredInput = &manifests.FixedObjectIdentity{SizeBytes: r.Input.SizeBytes, SHA256: r.Input.SHA256}
+	req.StageAgents = cloudstage.StageAgentsFor(req.Settings)
 	req.Settings = nil
 	req.Deployment = nil
 	if r.Generation > 0 {

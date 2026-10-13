@@ -232,7 +232,7 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		return agg, err
 	}
 
-	if err := env.BuildImages(ctx, opts.RepoRoot, runDir, withNormalizerImage(opts.Providers)); err != nil {
+	if err := env.BuildImages(ctx, opts.RepoRoot, runDir, withNormalizerImages(opts.Providers, prepared.Manifest)); err != nil {
 		agg.Failed = true
 		if ctx.Err() != nil {
 			agg.Reason = "interrupted"

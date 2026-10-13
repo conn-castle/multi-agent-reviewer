@@ -26,6 +26,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/release"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -434,7 +435,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 		}
 	}
 	failures, action := 0, false
-	codexBlocked := false
+	blockedProviders := map[string]bool{}
 	addText := func(label, class, text string) {
 		level := slog.LevelInfo
 		if class != "success" && class != "pending" && class != "running" && class != "not_started" {
@@ -505,8 +506,8 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 		if runRaw != nil {
 			label = normalize.EscapeMarkdown(run.ReviewerDisplay(provider.ReviewerKey()))
 		}
-		if provider.Provider == "codex" && (class == "usage_limit" || class == "authentication_required") {
-			codexBlocked = true
+		if class == "usage_limit" || class == "authentication_required" {
+			blockedProviders[provider.Provider] = true
 		}
 		add(label, class)
 		if detail != "" {
@@ -539,7 +540,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 				text = "ended without a completion record"
 			}
 			if class == "usage_limit" || class == "authentication_required" {
-				codexBlocked = true
+				blockedProviders[stage.NormalizationSelection(run).Agent] = true
 			}
 			addText(label+" extraction", class, text)
 			if m := state.manifest; m != nil {
@@ -571,7 +572,11 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 			m := *norm
 			normSuccess = m.Outcome == "success"
 			if m.Classification == "usage_limit" || m.Classification == "authentication_required" {
-				codexBlocked = true
+				agent := m.Agent
+				if agent == "" {
+					agent = reviewer.Codex
+				}
+				blockedProviders[agent] = true
 			}
 			add("Normalization", m.Classification)
 			if m.Failure != "" {
@@ -660,8 +665,13 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 			summary.WriteString("\nNo combined review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action.\n")
 		}
 	}
-	if codexBlocked && r.ManagementURL != "" {
-		fmt.Fprintf(&summary, "\n[Reconnect or switch Codex account](%s/connections/codex). Management shows identity from last sign-in, not live quota. You may instead wait for the provider reset.\n", strings.TrimSuffix(r.ManagementURL, "/"))
+	if r.ManagementURL != "" {
+		for _, provider := range reviewsettings.Providers {
+			if blockedProviders[provider] {
+				name := map[string]string{"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity", "grok": "Grok", "muse": "Muse"}[provider]
+				fmt.Fprintf(&summary, "\n[Reconnect or switch %s account](%s/connections/%s). Management shows identity from last sign-in, not live quota. You may instead wait for the provider reset.\n", name, strings.TrimSuffix(r.ManagementURL, "/"), provider)
+			}
+		}
 	}
 	summary.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
 	check.Output.Summary = summary.String()

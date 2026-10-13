@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -13,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
@@ -33,15 +36,13 @@ func loadNormalizeSchemas(repoRoot string) (normalize.OperationSchemas, error) {
 	return schemas, nil
 }
 
-func withNormalizerImage(providers []string) []string {
-	for _, provider := range providers {
-		if provider == reviewer.Codex {
-			return append([]string(nil), providers...)
+func withNormalizerImages(providers []string, run prepare.Manifest) []string {
+	out := append([]string(nil), providers...)
+	for _, agent := range []string{stage.NormalizationSelection(run).Agent, stage.CombinationSelection(run).Agent} {
+		if !slices.Contains(out, agent) {
+			out = append(out, agent)
 		}
 	}
-	out := make([]string, len(providers)+1)
-	copy(out, providers)
-	out[len(providers)] = reviewer.Codex
 	return out
 }
 
@@ -62,10 +63,12 @@ func runExtraction(ctx context.Context, opts Options, env Env, runDir string, sc
 			store: env.Store, bucket: opts.Bucket, run: env.RunNormalize, runID: id.RunID,
 			evidence:         manifests.ExtractionPath(id.ReviewerKey(), id.NormalizationAttemptID, "evidence"),
 			name:             "extract-" + id.ReviewerKey(),
-			auth:             containerrun.AuthPath(opts.RepoRoot, reviewer.Codex),
+			auth:             containerrun.AuthPath(opts.RepoRoot, work.Agent),
+			repoRoot:         opts.RepoRoot,
 			reviewedProvider: id.Provider, reviewerID: id.ReviewerKey(), attemptID: id.ProviderAttemptID,
 		}
 		result, err = normalize.RunExtraction(ctx, adapter, normalize.PipelineWork{
+			Agent:     work.Agent,
 			Model:     work.Model,
 			Reasoning: work.Reasoning,
 			WorkDir:   filepath.Join(runDir, "extraction", id.ReviewerKey(), id.NormalizationAttemptID),
@@ -113,6 +116,7 @@ func runGrouping(ctx context.Context, opts Options, env Env, agg Result, schemas
 			evidence: "normalization/" + attemptID + "/evidence",
 			name:     "group",
 			auth:     containerrun.AuthPath(opts.RepoRoot, reviewer.Codex),
+			repoRoot: opts.RepoRoot,
 		},
 		WorkDir: filepath.Join(agg.RunDir, "normalization", attemptID),
 	})
@@ -155,21 +159,30 @@ type dockerNormalizer struct {
 	evidence                                string
 	name                                    string
 	auth                                    string
+	repoRoot                                string
 	call                                    atomic.Int64
 	reviewedProvider, reviewerID, attemptID string
 }
 
 func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request) error {
+	agent := req.Agent
+	if agent == "" {
+		agent = reviewer.Codex
+	}
+	auth := d.auth
+	if d.repoRoot != "" {
+		auth = containerrun.AuthPath(d.repoRoot, agent)
+	}
 	call := d.call.Add(1)
 	key, err := artifacts.RunKey(d.runID, fmt.Sprintf("%s/call-%02d", d.evidence, call))
 	if err != nil {
-		return reviewerClass(reviewer.Codex, reviewer.InvalidRequest, "evidence", "invalid attempt identity")
+		return reviewerClass(agent, reviewer.InvalidRequest, "evidence", "invalid attempt identity")
 	}
 	job := containerrun.NormalizeJob{
-		Provider:   reviewer.Codex,
+		Provider:   agent,
 		Name:       containerrun.ContainerName(d.name, d.runID, fmt.Sprintf("c%02d", call)),
-		Image:      containerrun.ImageName(reviewer.Codex),
-		Auth:       d.auth,
+		Image:      containerrun.ImageName(agent),
+		Auth:       auth,
 		InputDir:   filepath.Dir(req.InputPath),
 		SchemaDir:  filepath.Dir(req.SchemaPath),
 		OutputDir:  filepath.Dir(req.OutputPath),
@@ -180,6 +193,9 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 		Model:      req.Model,
 		Reasoning:  req.Reasoning,
 	}
+	if agent == reviewer.Claude {
+		job.ClaudeSetupTokenFile = os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE")
+	}
 	finishEvidence := stage.MirrorEvidence(ctx, d.store, d.bucket, key, filepath.Join(job.OutputDir, "evidence"))
 	_, err = d.run(ctx, job)
 	containerFailed := err != nil
@@ -189,7 +205,7 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 	}
 	if evidenceErr := finishEvidence(); evidenceErr != nil {
 		// Mirror failures are fixed MAR messages naming the specific cause.
-		attrs := []any{"run_id", d.runID, "provider", reviewer.Codex, "container", job.Name, "detail", evidenceErr.Error()}
+		attrs := []any{"run_id", d.runID, "provider", agent, "container", job.Name, "detail", evidenceErr.Error()}
 		if req.Operation == normalize.OpExtract {
 			attrs = append(attrs, "reviewed_provider", d.reviewedProvider, "reviewer_id", d.reviewerID, "attempt_id", d.attemptID)
 		}
@@ -199,7 +215,7 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 			req.Evidence.Gap = "local evidence mirror failed: " + evidenceErr.Error()
 		}
 		if containerFailed {
-			err = reviewer.WithSecondary(err, reviewerClass(reviewer.Codex, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
+			err = reviewer.WithSecondary(err, reviewerClass(agent, ClassificationArtifactTransfer, "evidence", evidenceErr.Error()))
 		}
 	}
 	if err == nil {
@@ -210,9 +226,9 @@ func (d *dockerNormalizer) Normalize(ctx context.Context, req normalize.Request)
 		return err
 	}
 	if containerFailed {
-		if statusErr := containerrun.ReadStatusFile(job.OutputDir, reviewer.Codex, false); statusErr != nil {
+		if statusErr := containerrun.ReadStatusFile(job.OutputDir, agent, false); statusErr != nil {
 			return reviewer.WithSecondary(statusErr, err)
 		}
 	}
-	return classifyRunFailure(reviewer.Codex, err)
+	return classifyRunFailure(agent, err)
 }

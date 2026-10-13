@@ -434,36 +434,47 @@ export class ReviewerStack extends cdk.Stack {
       ...NATIVE_SOURCE_OBJECTS,
       ...EXTRACTION_OBJECTS,
     ];
-    const extractTask = providerStage(this, "ExtractTask", {
-      cpu: 512,
-      memory: 2048,
-      image: providerImages.codex,
-      command: ["cloud-stage", "extract"],
-      securityGroup: modelSg,
-      bucket,
-      s3ReadPatterns: extractionReads,
-      s3WritePrefix: "runs/*/extraction/",
-      authFs,
-      accessPoint: accessPoints.codex,
-    });
-    extractTask.expectedImage = repository.repositoryUriForDigest(
-      props.imageDigests.codex,
-    );
-    const normalizeTask = providerStage(this, "NormalizeTask", {
-      cpu: 512,
-      memory: 2048,
-      image: providerImages.codex,
-      command: ["cloud-stage", "normalize"],
-      securityGroup: modelSg,
-      bucket,
-      s3ReadPatterns: groupingReads,
-      s3WritePrefix: "runs/*/normalization/",
-      authFs,
-      accessPoint: accessPoints.codex,
-    });
-    normalizeTask.expectedImage = repository.repositoryUriForDigest(
-      props.imageDigests.codex,
-    );
+    const extractTasks: Record<string, StageTask> = {};
+    const normalizeTasks: Record<string, StageTask> = {};
+    for (const agent of [
+      "codex",
+      "claude",
+      "antigravity",
+      "grok",
+      "muse",
+    ] as const) {
+      for (const [stage, reads, writes, targets] of [
+        ["extract", extractionReads, "runs/*/extraction/", extractTasks],
+        ["normalize", groupingReads, "runs/*/normalization/", normalizeTasks],
+      ] as const) {
+        const base = stage === "extract" ? "ExtractTask" : "NormalizeTask";
+        const task = providerStage(
+          this,
+          agent === "codex" ? base : `${capitalize(agent)}${base}`,
+          {
+            cpu: 512,
+            memory: 2048,
+            image: providerImages[agent],
+            command: ["cloud-stage", stage],
+            stageAgent: agent,
+            securityGroup: modelSg,
+            bucket,
+            s3ReadPatterns: reads,
+            s3WritePrefix: writes,
+            authFs,
+            accessPoint: agent === "claude" ? undefined : accessPoints[agent],
+            claudeToken: agent === "claude" ? claudeToken : undefined,
+          },
+        );
+        task.expectedImage = repository.repositoryUriForDigest(
+          props.imageDigests[agent],
+        );
+        task.imageDigest = props.imageDigests[agent];
+        targets[agent] = task;
+      }
+    }
+    const extractTask = extractTasks.codex;
+    const normalizeTask = normalizeTasks.codex;
 
     const fixtureReviewTask = trustedStage(this, "FixtureReviewTask", {
       cpu: 256,
@@ -539,14 +550,17 @@ export class ReviewerStack extends cdk.Stack {
     // manifest and stored input must exist by then and are read without one.
     // Fixture stages get the same grants so fixture runs exercise the same
     // absence path.
-    for (const task of [extractTask, fixtureExtractTask]) {
+    for (const task of [...Object.values(extractTasks), fixtureExtractTask]) {
       grantExactListing(
         bucket,
         task.definition.taskRole,
         NATIVE_SOURCE_OBJECTS,
       );
     }
-    for (const task of [normalizeTask, fixtureNormalizeTask]) {
+    for (const task of [
+      ...Object.values(normalizeTasks),
+      fixtureNormalizeTask,
+    ]) {
       grantExactListing(bucket, task.definition.taskRole, [
         "runs/*/diff.patch",
         ...NATIVE_SOURCE_OBJECTS,
@@ -635,18 +649,52 @@ export class ReviewerStack extends cdk.Stack {
         stage: "review",
         fixture: false,
       })),
-      { task: extractTask, stage: "extract", fixture: false },
-      { task: normalizeTask, stage: "normalize", fixture: false },
+      ...Object.values(extractTasks).map((task) => ({
+        task,
+        stage: "extract",
+        fixture: false,
+      })),
+      ...Object.values(normalizeTasks).map((task) => ({
+        task,
+        stage: "normalize",
+        fixture: false,
+      })),
       { task: fixtureReviewTask, stage: "review", fixture: true },
       { task: fixtureExtractTask, stage: "extract", fixture: true },
       { task: fixtureNormalizeTask, stage: "normalize", fixture: true },
     ];
-    const completionDefinitions = Object.fromEntries(
-      nativeStages.map(({ task, stage, fixture }) => [
-        task.definition.taskDefinitionArn,
-        { stage, fixture, image: task.expectedImage },
-      ]),
+    // Lambda environment variables have a 4 KB total limit. Share repeated
+    // ARN prefixes and image URIs while retaining every exact definition/revision.
+    const completionTargets = [
+      ...new Set(
+        nativeStages.map(({ task }) => {
+          const target = taskImages.get(task.definition);
+          if (!target)
+            throw new Error("native completion task has no image target");
+          return target;
+        }),
+      ),
+    ];
+    const completionImages = completionTargets.map(
+      (target) =>
+        nativeStages.find(
+          ({ task }) => taskImages.get(task.definition) === target,
+        )!.task.expectedImage,
     );
+    const completionDefinitions = {
+      version: 1,
+      prefix: `arn:${cdk.Aws.PARTITION}:ecs:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:task-definition/`,
+      images: completionImages,
+      definitions: nativeStages.map(({ task, stage, fixture }) => ({
+        name: cdk.Fn.select(
+          1,
+          cdk.Fn.split("/", task.definition.taskDefinitionArn),
+        ),
+        stage,
+        image: completionTargets.indexOf(taskImages.get(task.definition)!),
+        ...(fixture ? { fixture: true } : {}),
+      })),
+    };
     const completionFunction = (id: string, mode: string) => {
       const fn = new lambda.DockerImageFunction(this, id, {
         code: reportingCode,
@@ -1003,6 +1051,8 @@ export class ReviewerStack extends cdk.Stack {
       modelSg,
       extract: extractTask,
       normalize: normalizeTask,
+      extractTasks,
+      normalizeTasks,
       finalize: finalizeTask,
       finalizerSg,
       fixture: false,
@@ -1133,32 +1183,42 @@ export class ReviewerStack extends cdk.Stack {
         resources: ["*"],
       }),
     );
-    new events.Rule(this, "ECSStoppedEvidenceRule", {
-      eventPattern: {
-        source: ["aws.ecs"],
-        detailType: ["ECS Task State Change"],
-        detail: {
-          clusterArn: [cluster.clusterArn],
-          taskDefinitionArn: nativeStages.map(({ task }) => ({
-            prefix: this.formatArn({
-              service: "ecs",
-              resource: "task-definition",
-              resourceName: `${task.definition.family}:`,
-              arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+    // Keep each pattern within EventBridge's 2 KB quota. Disjoint family
+    // batches retain the same matching scope without duplicate invocations.
+    for (let offset = 0; offset < nativeStages.length; offset += 9) {
+      new events.Rule(
+        this,
+        `ECSStoppedEvidenceRule${offset === 0 ? "" : offset / 9 + 1}`,
+        {
+          eventPattern: {
+            source: ["aws.ecs"],
+            detailType: ["ECS Task State Change"],
+            detail: {
+              clusterArn: [cluster.clusterArn],
+              taskDefinitionArn: nativeStages
+                .slice(offset, offset + 9)
+                .map(({ task }) => ({
+                  prefix: this.formatArn({
+                    service: "ecs",
+                    resource: "task-definition",
+                    resourceName: `${task.definition.family}:`,
+                    arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+                  }),
+                })),
+              lastStatus: ["STOPPED"],
+              desiredStatus: ["STOPPED"],
+              group: completionPrefixes.map((prefix) => ({ prefix })),
+            },
+          },
+          targets: [
+            new targets.LambdaFunction(stoppedWriter, {
+              retryAttempts: 3,
+              maxEventAge: cdk.Duration.hours(24),
             }),
-          })),
-          lastStatus: ["STOPPED"],
-          desiredStatus: ["STOPPED"],
-          group: completionPrefixes.map((prefix) => ({ prefix })),
+          ],
         },
-      },
-      targets: [
-        new targets.LambdaFunction(stoppedWriter, {
-          retryAttempts: 3,
-          maxEventAge: cdk.Duration.hours(24),
-        }),
-      ],
-    });
+      );
+    }
     // A task entering RUNNING refreshes the Check while its stage is active,
     // rather than leaving the last completion report visible until it ends.
     // Group is the owning execution ARN, set by ecsTask; standalone fixture
@@ -1779,6 +1839,16 @@ export class ReviewerStack extends cdk.Stack {
           prepare: prepareTask,
           extract: extractTask,
           normalize: normalizeTask,
+          ...Object.fromEntries(
+            Object.entries(extractTasks)
+              .filter(([agent]) => agent !== "codex")
+              .map(([agent, task]) => [`extract-${agent}`, task]),
+          ),
+          ...Object.fromEntries(
+            Object.entries(normalizeTasks)
+              .filter(([agent]) => agent !== "codex")
+              .map(([agent, task]) => [`normalize-${agent}`, task]),
+          ),
           finalize: finalizeTask,
           ...reviewTasks,
         }).map(([name, task]) => [
@@ -1819,13 +1889,18 @@ export class ReviewerStack extends cdk.Stack {
       "DeploymentSnapshot",
       {
         parameterName: "/multi-agent-reviewer/hosted/deployment",
+        tier: ssm.ParameterTier.ADVANCED,
         stringValue: JSON.stringify(deployment),
       },
     );
     deploymentParameter.grantRead(webhook);
     deploymentParameter.grantRead(reporting);
     grantReadOnly(bucket, admission.role!, ["deployments/*.json"]);
-    for (const task of [prepareTask, normalizeTask, finalizeTask]) {
+    for (const task of [
+      prepareTask,
+      ...Object.values(normalizeTasks),
+      finalizeTask,
+    ]) {
       grantReadOnly(bucket, task.definition.taskRole, ["deployments/*.json"]);
     }
 
@@ -1924,6 +1999,7 @@ interface TrustedOpts {
 }
 
 interface ProviderOpts {
+  stageAgent?: string;
   cpu: number;
   memory: number;
   image: ecs.ContainerImage;
@@ -2078,6 +2154,9 @@ function providerStage(
   const container = task.addContainer("host", {
     image: opts.image,
     command: opts.command,
+    environment: opts.stageAgent
+      ? { MAR_STAGE_AGENT: opts.stageAgent }
+      : undefined,
     logging: ecs.LogDrivers.awsLogs({
       logGroup,
       streamPrefix: id.toLowerCase(),
@@ -2256,6 +2335,8 @@ interface MachineOpts {
   modelSg: ec2.ISecurityGroup;
   extract: StageTask;
   normalize: StageTask;
+  extractTasks?: Record<string, StageTask>;
+  normalizeTasks?: Record<string, StageTask>;
   finalize: StageTask;
   finalizerSg: ec2.ISecurityGroup;
   fixture: boolean;
@@ -2285,6 +2366,8 @@ function stateMachine(
     opts.normalize.definition,
     opts.finalize.definition,
     ...Object.values(opts.reviewTasks).map((task) => task.definition),
+    ...Object.values(opts.extractTasks ?? {}).map((task) => task.definition),
+    ...Object.values(opts.normalizeTasks ?? {}).map((task) => task.definition),
     ...(opts.fixtureLaunchFailedTask
       ? [opts.fixtureLaunchFailedTask.definition]
       : []),
@@ -2433,13 +2516,14 @@ function reviewDefinition(
   );
   finalize.addCatch(reportFailure, preserve);
   finalize.next(reportComplete);
-  const normalize = guardedPullFlow(
+  const normalize = agentStageFlow(
     scope,
     id,
     opts,
     "Normalize",
     opts.normalize,
-    aggregateRequest(injectsOutcomes(opts), opts.fixture),
+    opts.normalizeTasks,
+    aggregateRequest(injectsOutcomes(opts), opts.fixture, true),
     reportNormalized,
   );
   const reconciliationGate = new sfn.Choice(scope, `${id}ReconciliationGate`, {
@@ -2616,6 +2700,7 @@ function itemSelector(fixture: boolean, canary = false): string {
     "provider_attempt_id": $states.context.Map.Item.Value.provider_attempt_id,
  "reuse_native": $exists($states.context.Map.Item.Value.reuse_native) ? $states.context.Map.Item.Value.reuse_native : false,
     "normalization_attempt_id": $states.input.normalization_attempt_id,
+    "normalizer_agent": ${stageAgentExpression("normalization")},
     "product_outcome": ${productOutcome},
     "fixture": ${fixture}
   } %}`;
@@ -2664,12 +2749,13 @@ function branch(
     opts.extractionStatus,
     result,
   );
-  const firstExtract = guardedPullFlow(
+  const firstExtract = agentStageFlow(
     scope,
     id,
     opts,
     "Extract",
     opts.extract,
+    opts.extractTasks,
     extractRequest(injectsOutcomes(opts)),
     report,
   );
@@ -2841,6 +2927,45 @@ function reportExtraction(
 // Only a trusted pre-start pull verdict admits another launch. Both model
 // stages share the extraction policy: three launches, 15/30-second waits, and
 // removal of the old failure before recovery. Started work is never retried.
+function stageAgentExpression(stage: "normalization" | "combination"): string {
+  return `$exists($states.input.stage_agents.${stage}) ? $states.input.stage_agents.${stage} : ($exists($states.input.settings.settings.${stage}.agent) ? $states.input.settings.settings.${stage}.agent : "codex")`;
+}
+
+function agentStageFlow(
+  scope: Construct,
+  id: string,
+  opts: MachineOpts,
+  stage: "Extract" | "Normalize",
+  legacy: StageTask,
+  tasks: Record<string, StageTask> | undefined,
+  request: string,
+  next: sfn.IChainable,
+): sfn.IChainable {
+  if (!tasks)
+    return guardedPullFlow(scope, id, opts, stage, legacy, request, next);
+  const choice = new sfn.Choice(scope, `${id}${stage}Agent`, {
+    queryLanguage: sfn.QueryLanguage.JSONATA,
+  });
+  const selected =
+    stage === "Extract"
+      ? "$states.input.normalizer_agent"
+      : `(${stageAgentExpression("combination")})`;
+  for (const [agent, task] of Object.entries(tasks)) {
+    const taskId =
+      agent === "codex" ? id : `${id}${stage}Agent${capitalize(agent)}`;
+    choice.when(
+      sfn.Condition.jsonata(`{% ${selected} = '${agent}' %}`),
+      guardedPullFlow(scope, taskId, opts, stage, task, request, next),
+    );
+  }
+  return choice.otherwise(
+    new sfn.Fail(scope, `${id}${stage}AgentInvalid`, {
+      error: "invalid_stage_agent",
+      cause: "The scheduled stage agent is missing or unsupported",
+    }),
+  );
+}
+
 function guardedPullFlow(
   scope: Construct,
   id: string,
@@ -3335,6 +3460,7 @@ function extractRequest(fixture: boolean): string {
     : "";
   return `{% $string({
     "run_id": $states.input.run_id,
+    "agent": $exists($states.input.normalizer_agent) ? $states.input.normalizer_agent : "codex",
  ${injected}
     "bucket": $states.input.bucket,
     "reviewer_id": $states.input.reviewer_id,
@@ -3345,9 +3471,14 @@ function extractRequest(fixture: boolean): string {
   }) %}`;
 }
 
-function aggregateRequest(fixture: boolean, skipGitHub = fixture): string {
+function aggregateRequest(
+  fixture: boolean,
+  skipGitHub = fixture,
+  combination = false,
+): string {
   return `{% $string({
     "run_id": $states.input.run_id,
+    ${combination ? `"agent": ${stageAgentExpression("combination")},` : ""}
     "repository": $states.input.repository,
     "pull_number": $states.input.pull_number,
     "bucket": $states.input.bucket,

@@ -13,8 +13,8 @@ flowchart LR
     G[GitHub webhook or operator start] --> P[Trusted preparation]
     P --> S[Immutable PR snapshot in S3]
     S --> R[Parallel native reviewer instances]
-    R --> E[Codex extraction for each successful review]
-    E --> N[One Codex grouping step]
+    R --> E[Selected-agent normalization for each successful review]
+    E --> N[Selected-agent combination step]
     N --> F[Trusted finalization]
     F --> H[Aurora history]
     F --> V[One GitHub review]
@@ -46,8 +46,8 @@ upload. Invocation replay verifies the immutable snapshot; both paths share the
 original stage budget and identity.
 
 Preparation pins the repository, pull request, base/head commits, review range,
-reviewer identities/selections, and Codex synthesis selection. It writes an
-archive, full postable diff, metadata, and checksums before committing the run
+reviewer identities/selections, and independent normalization/combination
+selections. It writes an archive, full postable diff, metadata, and checksums before committing the run
 manifest. Consumers verify sizes and hashes and use independent materialized
 copies. The native review range can be incremental; placement is checked against
 the full PR diff. Git submodules and unresolved Git LFS pointers are rejected
@@ -69,8 +69,8 @@ material; whether a native mode reads them is provider-owned behavior.
 Model, reasoning, review-intensity, and supported fast selections come from saved
 settings and the native adapter. Transport, permission, isolation, and diagnostic
 flags do not replace the vendor's review behavior. Native adapters invoke their
-CLIs directly. **Normalization uses bundled Agent Layer** to dispatch Codex,
-continue corrections in the same session, and prove termination.
+CLIs directly. **Normalization and combination use bundled Agent Layer** to dispatch their
+selected agents, continue corrections in the same session, and prove termination.
 
 The selected terminal native review body is preserved exactly. Tool output,
 progress, diagnostic logs, resource counters, and available native session traces
@@ -80,7 +80,19 @@ valid review. See the [instruction inventory](agent-instructions.md) and
 
 ## Extraction, grouping, and publication
 
-Codex extraction operates on the original native Markdown and the local finding
+Each stage dispatches through the same Agent Layer adapter and validated local
+tools. Hosted routing uses that agent's existing provider image and credentials;
+no task receives all providers' credentials. Independent stage selections are
+frozen in the admitted run snapshot. Older shared `synthesis` selections resolve
+to Codex for both stages, including historical repository overrides. Compact
+workflow envelopes carry agent-only scheduling hints derived from the immutable
+settings; hydration and stage execution verify them against the canonical data.
+
+The expanded deployment provenance remains one SSM parameter, using the
+Advanced tier's 8 KiB capacity. Configured task identities and resources are
+retained for every supported stage agent.
+
+Normalization operates on the original native Markdown and the local finding
 tool; it does not receive the reviewed checkout. The tool stores exact source
 byte ranges, validates quoted native code, and revalidates comments. Corrections
 preserve accepted entries and stay in the same session. A successful review
@@ -88,12 +100,25 @@ whose extraction is unusable blocks aggregation rather than silently losing its
 findings.
 
 Grouping receives verified findings, original source text, and candidate comments.
-It assigns every finding to a group and selects an existing comment; it does
-not write replacement comments. Trusted code renders the summary, attribution,
-and placement notes. Findings on verified diff lines are inline; others are
+The agent submits each group and advisory warning through `reviewer groups`
+(`add`, `warn`, `remove`, `unwarn`, `list`, `finish`). The tool validates known
+IDs, unique membership and representative selection before saving accepted
+state. `finish` checks complete coverage; any later edit clears completion.
+The host revalidates the completed, input-hash-bound `group-submissions.v1`
+document and converts it to the unchanged `duplicate-selection.v2` rendering
+contract. It selects an existing comment without writing replacement comments.
+Trusted code renders the summary, attribution, and placement notes. Findings on verified diff lines are inline; others are
 general with an explicit placement explanation. Fidelity warnings are retained
 as nonblocking diagnostics. Byte/code checks do not prove the semantic accuracy
 of model-written prose or the correctness of findings.
+
+For MAR-controlled extraction and grouping, final agent chat is retained only
+as diagnostic evidence: application results and completion come from validated
+tool state. Vendor-native raw reviewer prose is the intentional exception.
+Native completion and process shutdown still must succeed independently of tool
+completion. Grouping history keeps the legacy `finding_artifact` field names
+for compatibility; its snapshots contain group documents and use the
+`group-artifact` execution-evidence stream.
 
 Validation currently limits native bodies to 1 MiB, diffs to 8 MiB, publication
 bodies to 65,535 bytes, and inline comments to 100. Oversized output fails
@@ -148,8 +173,10 @@ The customer-owned GitHub App supplies repository access and dashboard sign-in.
 Access is by explicit stable GitHub user-ID grants; all added users are
 administrators. Organization membership is not an implicit grant or revocation.
 Installation defaults and per-field repository overrides determine effective
-settings. At most ten reviewer instances may be enabled; Codex synthesis remains
-required even if its reviewer is disabled.
+settings. At most ten reviewer instances may be enabled. Normalization and
+combination each select an agent, model, and reasoning effort independently of
+the reviewer roster. Their selected agents need credentials even when those
+agents are disabled as reviewers.
 
 Connection receipts record saved native login success and available identity
 metadata, not current entitlement or remaining allowance. Codex, Grok, and Muse

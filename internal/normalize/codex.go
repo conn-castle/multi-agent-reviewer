@@ -11,14 +11,15 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-// CodexNormalizer uses Agent Layer dispatch for the configured Codex normalizer.
-type CodexNormalizer struct {
+// DispatchNormalizer uses one Agent Layer contract for all supported agents.
+type DispatchNormalizer struct {
 	reviewer.Config
 }
 
-func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedErr error) {
+func (n DispatchNormalizer) Normalize(ctx context.Context, req Request) (returnedErr error) {
 	if err := validateNormalizeRequest(req); err != nil {
 		return err
 	}
@@ -28,11 +29,12 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 	if err != nil {
 		return err
 	}
-	binary, err := n.ResolveBinary(reviewer.Codex, "al", "/usr/local/bin/al")
+	agent := req.agent()
+	binary, err := n.ResolveBinary(agent, "al", "/usr/local/bin/al")
 	if err != nil {
 		return err
 	}
-	home, auth, work, checkAuth, err := n.IsolatedInvocationRuntime(reviewer.Codex)
+	home, auth, work, checkAuth, err := n.IsolatedInvocationRuntime(agent)
 	if err != nil {
 		return err
 	}
@@ -45,25 +47,34 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 	if err != nil {
 		return err
 	}
-	statePath := filepath.Join(work, "findings.json")
+	stateName, artifactStream := "findings.json", "finding-artifact"
+	if req.Operation == OpGroup {
+		stateName, artifactStream = "groups.json", "group-artifact"
+	}
+	statePath := filepath.Join(work, stateName)
+	nativeEnv, err := n.DispatchEnvironment(agent, home, auth, work)
+	if err != nil {
+		return err
+	}
 	spec := reviewer.ProcessSpec{Path: binary, Dir: work, Credential: n.Credential,
-		ExtraEnv: []reviewer.EnvAssignment{
-			{Name: "HOME", Value: home}, {Name: "CODEX_HOME", Value: auth},
-			{Name: "CODEX_DISABLE_AUTO_UPDATE", Value: "1"},
+		ExtraEnv: append(nativeEnv, []reviewer.EnvAssignment{
 			{Name: "AL_VERSION", Value: agentLayerVersion}, {Name: "AL_NO_NETWORK", Value: "1"},
-		}}
+		}...)}
 	if req.Operation == OpExtract {
 		// The prompt names this variable; the source stays an absolute file
 		// path and its bytes never enter the prompt.
 		spec.ExtraEnv = append(spec.ExtraEnv, reviewer.EnvAssignment{Name: "MAR_FINDINGS_SOURCE", Value: req.InputPath},
 			reviewer.EnvAssignment{Name: "MAR_FINDINGS_STATE", Value: statePath})
+	} else {
+		spec.ExtraEnv = append(spec.ExtraEnv, reviewer.EnvAssignment{Name: "MAR_GROUPS_INPUT", Value: req.InputPath},
+			reviewer.EnvAssignment{Name: "MAR_GROUPS_STATE", Value: statePath})
 	}
-	if err := prepareDispatchProject(ctx, spec); err != nil {
+	if err := prepareAgentDispatchProject(ctx, spec, agent); err != nil {
 		return err
 	}
 	sequence := n.Config.NewProcessSequence(ctx)
 	defer func() { returnedErr = sequence.Finish(returnedErr) }()
-	dispatch := &dispatchConversation{spec: spec, sequence: sequence}
+	dispatch := &dispatchConversation{spec: spec, sequence: sequence, agent: agent}
 	defer func() { returnedErr = reviewer.WithSecondary(returnedErr, dispatch.close()) }()
 	var turns []TurnRecord
 	var validationErr error
@@ -88,7 +99,7 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 		turn.SessionID, turn.InvocationID, turn.ProviderSessionID = dispatch.handle, dispatch.invocation, dispatch.turnProviderSession
 		runErr = reviewer.WithSecondary(runErr, evidenceErr)
 		if runErr == nil && observation.State != "completed" {
-			runErr = dispatchFailure(observation)
+			runErr = dispatchFailureForAgent(agent, observation)
 		}
 		var raw InspectedRaw
 		var readErr error
@@ -103,20 +114,23 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 			if reviewer.Classify(readErr) == reviewer.CredentialDetected {
 				turn.OutputSHA256 = raw.SHA256
 				_ = os.Remove(observation.ResultPath)
-				if req.Operation == OpExtract {
-					_ = os.Remove(statePath)
-				}
+				_ = os.Remove(statePath)
 			}
 		}
-		if req.Operation == OpExtract && runErr == nil && (readErr == nil || reviewer.Classify(readErr) == reviewer.InvalidOutput) {
+		// Preserve group state as forensic evidence even when native work failed.
+		// A saved artifact never changes that failure into success.
+		if (runErr == nil || req.Operation == OpGroup) && (readErr == nil || reviewer.Classify(readErr) == reviewer.InvalidOutput) {
 			zero(raw.Body)
 			raw, readErr = InspectRawFile(statePath)
+			if req.Operation == OpGroup && reviewer.Classify(readErr) == reviewer.InvalidOutput {
+				readErr = classified(reviewer.InvalidOutput, "group", "group state is missing or unreadable; use reviewer groups tools and finish")
+			}
 			if readErr == nil {
 				readErr = n.Config.CheckOutput(raw.Body)
 			}
 			if readErr == nil {
 				turn.Artifact, turn.ArtifactSHA256 = string(raw.Body), raw.SHA256
-				sequence.Snapshot("finding-artifact", raw.Body)
+				sequence.Snapshot(artifactStream, raw.Body)
 			}
 			if reviewer.Classify(readErr) == reviewer.CredentialDetected {
 				turn.ArtifactSHA256 = raw.SHA256
@@ -145,6 +159,20 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 			return reviewer.WithSecondary(err, historyErr)
 		}
 		if err == nil {
+			if req.Operation == OpGroup {
+				// The validated tool document is the sole application result.
+				// Strip tool bookkeeping for the unchanged host rendering contract.
+				var doc GroupDocument
+				if decodeErr := strictGroupJSON(raw.Body, &doc); decodeErr != nil {
+					zero(raw.Body)
+					return classified(reviewer.InvalidOutput, "group", "completed group state could not be read")
+				}
+				zero(raw.Body)
+				raw.Body, err = json.Marshal(doc.Grouping)
+				if err != nil {
+					return err
+				}
+			}
 			return saveRawOutput(req.OutputPath, raw.Body)
 		}
 		zero(raw.Body)
@@ -158,9 +186,18 @@ func (n CodexNormalizer) Normalize(ctx context.Context, req Request) (returnedEr
 // Only the Codex terminal reason that Agent Layer reports can classify a
 // quota; the same sentence quoted anywhere else is not that reason.
 func dispatchFailure(observation dispatchObservation) error {
+	return dispatchFailureForAgent(reviewer.Codex, observation)
+}
+
+func dispatchFailureForAgent(agent string, observation dispatchObservation) error {
 	if observation.State == "failed" {
-		if message, limited := reviewer.CodexUsageLimitMessage(codexTerminalReason(observation.Error)); limited {
-			return classified(reviewer.UsageLimit, "dispatch", "Codex "+message)
+		reason := dispatchTerminalReason(agent, observation.Error)
+		if agent == reviewer.Codex {
+			if message, limited := reviewer.CodexUsageLimitMessage(reason); limited {
+				return classified(reviewer.UsageLimit, "dispatch", "Codex "+message)
+			}
+		} else if class, message, recognized := reviewer.ClassifyTerminalDiagnostic(agent, []byte(reason)); recognized {
+			return classified(class, "dispatch", message)
 		}
 	}
 	return classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")
@@ -170,7 +207,11 @@ func dispatchFailure(observation dispatchObservation) error {
 // error: a turn.failed reason follows the "did not complete" prefix, and the
 // last provider error follows the final marker appended to an exit failure.
 func codexTerminalReason(text string) string {
-	if reason, ok := strings.CutPrefix(text, "codex dispatch did not complete: "); ok {
+	return dispatchTerminalReason(reviewer.Codex, text)
+}
+
+func dispatchTerminalReason(agent, text string) string {
+	if reason, ok := strings.CutPrefix(text, agent+" dispatch did not complete: "); ok {
 		return reason
 	}
 	const marker = "; last provider error: "
@@ -248,6 +289,9 @@ func saveRawOutput(dest string, body []byte) error {
 }
 
 func validateNormalizeRequest(req Request) error {
+	if !reviewsettings.Known(req.agent()) {
+		return classified(reviewer.InvalidRequest, "request", "normalizer agent is unsupported")
+	}
 	switch {
 	case req.InputPath == "":
 		return classified(reviewer.InvalidRequest, "request", "input path is required")
@@ -265,6 +309,12 @@ func validateNormalizeRequest(req Request) error {
 		return classified(reviewer.InvalidRequest, "request", "model is required")
 	case req.Reasoning == "":
 		return classified(reviewer.InvalidRequest, "request", "reasoning is required")
+	}
+	if req.agent() == reviewer.Antigravity {
+		selection := reviewsettings.AgentSelection{Agent: req.agent(), Selection: reviewsettings.Selection{Model: req.Model, Reasoning: req.Reasoning}}
+		if err := selection.Validate(); err != nil {
+			return classified(reviewer.InvalidRequest, "request", err.Error())
+		}
 	}
 	if _, _, err := InstructionFor(req.Operation); err != nil {
 		return err

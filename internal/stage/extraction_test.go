@@ -277,7 +277,7 @@ func extract(t *testing.T, store artifacts.Store, id ProviderAttemptIdentity, a 
 	work, err := PrepareExtraction(context.Background(), store, testBucket, identity)
 	var piped normalize.PipelineResult
 	if err == nil {
-		piped, err = normalize.RunExtraction(context.Background(), a, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
+		piped, err = normalize.RunExtraction(context.Background(), a, normalize.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
 	}
 	return CommitExtraction(context.Background(), ExtractionCommit{Store: store, Now: fixedNow, Work: work, Started: started, Result: piped, RunErr: err})
 }
@@ -933,5 +933,62 @@ func TestCredentialBearingSourceCommitsCredentialDetected(t *testing.T) {
 	}
 	if _, err := manifests.DecodeExtractionAttempt(store.objects[store.key(r.ManifestPath)]); err != nil {
 		t.Fatalf("committed manifest is invalid: %v", err)
+	}
+}
+
+// The stage boundary must deliver the frozen tuple for each operation, even
+// when the raw reviewer, normalizer and combiner are different providers.
+type selectedStageAgent struct {
+	t     *testing.T
+	want  map[normalize.Operation]reviewsettings.AgentSelection
+	calls map[normalize.Operation]int
+}
+
+func (a selectedStageAgent) Normalize(ctx context.Context, req normalize.Request) error {
+	a.t.Helper()
+	want := a.want[req.Operation]
+	if req.Agent != want.Agent || req.Model != want.Model || req.Reasoning != want.Reasoning {
+		a.t.Fatalf("%s got %s/%s/%s; want %+v", req.Operation, req.Agent, req.Model, req.Reasoning, want)
+	}
+	a.calls[req.Operation]++
+	fixture := reviewAgent
+	if req.Operation == normalize.OpExtract {
+		fixture.evidence = manifests.ExtractionPath(reviewer.Grok, testNorm, "evidence/call-01/index.json")
+	}
+	return fixture.Normalize(ctx, req)
+}
+func TestIndependentStageSelectionsReachNativeBoundaryAndRetainedHistory(t *testing.T) {
+	store := newMemStore()
+	settings := reviewsettings.Defaults()
+	n := reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	c := reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
+	settings.Normalization, settings.Combination = &n, &c
+	ids := seedRunWithSettings(t, store, &reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: settings}, nativeFixture{reviewer.Grok, codexReview})
+	a := selectedStageAgent{t: t, want: map[normalize.Operation]reviewsettings.AgentSelection{normalize.OpExtract: n, normalize.OpGroup: c}, calls: map[normalize.Operation]int{}}
+	work, err := PrepareExtraction(context.Background(), store, testBucket, ExtractionIdentity{RunID: testRun, Provider: ids[0].Provider, ProviderAttemptID: ids[0].AttemptID, NormalizationAttemptID: testNorm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	piped, runErr := normalize.RunExtraction(context.Background(), a, normalize.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir()}, work.Source)
+	ext := CommitExtraction(context.Background(), ExtractionCommit{Store: store, Now: fixedNow, Work: work, Started: fixedNow(), Result: piped, RunErr: runErr})
+	if ext.Status != manifests.ExtractionRecorded || ext.Manifest.Agent != n.Agent || ext.Manifest.Model != n.Model || ext.Manifest.Reasoning != n.Reasoning || ext.Manifest.Provider != reviewer.Grok {
+		t.Fatalf("extraction history: %+v %v", ext.Manifest, ext.Err)
+	}
+	root, _ := filepath.Abs(filepath.Join("..", "..", "schemas"))
+	schemas, err := normalize.LoadOperationSchemas(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := GroupingRequest{Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, NormalizationAttemptID: testNorm, Providers: ids, Schemas: schemas, Normalizer: a, WorkDir: t.TempDir(), Agent: c.Agent}
+	wrong := req
+	wrong.Agent, wrong.NormalizationAttemptID = "muse", "norm000000000002"
+	rejected := ExecuteGrouping(context.Background(), wrong)
+	if rejected.Manifest.Outcome != "failed" || rejected.Manifest.Classification != string(reviewer.InvalidRequest) || a.calls[normalize.OpGroup] != 0 {
+		t.Fatalf("routing mismatch reached native work: %+v %v", rejected.Manifest, rejected.Err)
+	}
+	grouped := ExecuteGrouping(context.Background(), req)
+	m := loadNormalization(t, store, grouped)
+	if m.Outcome != "success" || m.Agent != c.Agent || m.Model != c.Model || m.Reasoning != c.Reasoning || a.calls[normalize.OpExtract] != 1 || a.calls[normalize.OpGroup] != 1 {
+		t.Fatalf("combination history: %+v calls=%v error=%v", m, a.calls, grouped.Err)
 	}
 }

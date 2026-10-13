@@ -13,6 +13,8 @@ import (
 
 func correctionHistoryPath(output string) string { return output + ".turns.json" }
 
+// Artifact fields retain their legacy finding_artifact JSON names for history
+// compatibility; for grouping they hold the complete group-tool document.
 // TurnRecord binds validation and correction to the exact native session.
 // SessionID is the Agent Layer conversation handle used for continuation;
 // ProviderSessionID is the vendor session Agent Layer recorded for the turn.
@@ -55,20 +57,17 @@ func operationValidator(req Request) (func([]byte) error, error) {
 			return err
 		}, nil
 	case OpGroup:
-		// Decode only task identifiers. This also accepts retained inputs with
-		// the old SourceFinding metadata; hashes remain host-owned guards.
-		var v groupingInput
-		// Zero findings never reach the model; grouping input must name them.
-		if json.Unmarshal(input, &v) != nil || len(v.Findings) == 0 {
-			return nil, classified(reviewer.InvalidRequest, "group", "grouping input requires findings")
+		ids, err := groupInputIDs(input)
+		if err != nil {
+			return nil, err
 		}
-		ids := make([]string, len(v.Findings))
-		for i, f := range v.Findings {
-			ids[i] = f.ID
-		}
+		inputSHA256 := sha256Hex(input)
 		return func(raw []byte) error {
-			_, err := decodeGroupingIDs(ids, raw)
-			return err
+			var doc GroupDocument
+			if err := strictGroupJSON(raw, &doc); err != nil {
+				return classified(reviewer.InvalidOutput, "group", "group state is invalid; use reviewer groups tools")
+			}
+			return validateGroupDocument(ids, inputSHA256, doc, true)
 		}, nil
 	}
 	return nil, classified(reviewer.InvalidRequest, "request", "normalization operation is invalid")

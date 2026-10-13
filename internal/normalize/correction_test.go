@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -151,10 +152,10 @@ func TestCodexCorrectsInExactSession(t *testing.T) {
 		if attempt == 1 {
 			return invalidSelection, session
 		}
-		if !strings.Contains(string(spec.Stdin), "grouping omitted a source finding") {
+		if !strings.Contains(string(spec.Stdin), "reviewer groups") {
 			t.Error("feedback did not identify the omitted finding")
 		}
-		return validSelection, session
+		return submitGroupingFixture(t, spec, validSelection), session
 	}}
 	cfg, req := correctionFixture(t, r)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -196,7 +197,7 @@ func TestCodexCorrectionRejectsUnboundSessions(t *testing.T) {
 				if tc.change && attempt == 1 {
 					return invalidSelection, session
 				}
-				return validSelection, tc.session
+				return submitGroupingFixture(t, spec, validSelection), tc.session
 			}}
 			cfg, req := correctionFixture(t, r)
 			err := NewCodex(cfg).Normalize(context.Background(), req)
@@ -274,7 +275,7 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 		if attempt > 1 {
 			initial = r.calls[spec.Dir][0]
 		}
-		if string(initial.Stdin) == extractionInstruction {
+		if string(initial.Stdin) == agreedDispatchGuidance+extractionInstruction {
 			if attempt == 1 {
 				return "Incomplete extraction.", session
 			}
@@ -311,6 +312,9 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 			}
 		}
 		body, _ := json.Marshal(g)
+		if attempt > 1 {
+			submitGroupingFixture(t, spec, string(body))
+		}
 		return string(body), session
 	}
 	cfg, _ := correctionFixture(t, r)
@@ -353,7 +357,7 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 		if first.Output == "" || second.Feedback == "" {
 			t.Fatal("failed output or feedback absent from host log")
 		}
-		wantFeedback := "The previous response failed deterministic validation:\n"
+		wantFeedback := "Combination is incomplete or invalid:\n"
 		if i < 2 {
 			wantFeedback = "Extraction is incomplete or invalid:\n"
 		}
@@ -406,7 +410,7 @@ func TestExtractionCorrectionKeepsAcceptedEntriesInSameSession(t *testing.T) {
 		t.Fatalf("correction evidence incomplete: %+v", turns)
 	}
 	want := "Extraction is incomplete or invalid:\n" + turns[0].Failure + "\n\nContinue using `reviewer findings` in the same session. Accepted entries remain saved. Correct the reported problem and run `reviewer findings finish`."
-	if feedback != want || turns[1].Feedback != want {
+	if feedback != agreedDispatchGuidance+want || turns[1].Feedback != want {
 		t.Fatalf("correction prompt is not the agreed text:\n%q", feedback)
 	}
 	raw, err := os.ReadFile(req.OutputPath)
@@ -631,6 +635,11 @@ func TestCodexCorrectionOriginalDeadlineExpiresDuringResume(t *testing.T) {
 
 func TestCodexCorrectionRetainsNativeEvidenceAcrossProcesses(t *testing.T) {
 	cfg, req := correctionFixture(t, nil)
+	build := exec.Command("go", "build", "-o", filepath.Join(filepath.Dir(req.OutputPath), "reviewer"), "./cmd/reviewer")
+	build.Dir = repoRoot(t)
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
 	// Agent Layer canonicalizes the project root; MAR must compare result paths
 	// against the same canonical path even with a symlinked runtime parent.
 	actualRuntime := cfg.Runtime + "-actual"
@@ -650,7 +659,9 @@ done
 prompt=$(cat)
 if [ "$resume" = true ]; then
   test -f "$CODEX_HOME/session-marker" || exit 3
-  case "$prompt" in *'grouping omitted a source finding'*) ;; *) exit 4 ;; esac
+  case "$prompt" in *'reviewer groups'*) ;; *) exit 4 ;; esac
+  printf '%s\n' '{"members":["codex-entry-1"],"representative":"codex-entry-1","rationale":"Only finding."}' | reviewer groups add >&2
+  reviewer groups finish >&2
   body='` + validSelection + `'
 else
   printf 'session retained\n' > "$CODEX_HOME/session-marker"
@@ -669,7 +680,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 	}
 	dir := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
 	ref := &reviewer.EvidenceReference{}
-	cfg.Evidence = &reviewer.EvidenceConfig{Directory: dir, Prefix: "native", Provider: reviewer.Codex, Operation: "extract", Result: ref}
+	cfg.Evidence = &reviewer.EvidenceConfig{Directory: dir, Prefix: "native", Provider: reviewer.Codex, Operation: "group", Result: ref}
 	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
 		logFixtureDispatchFailures(t, cfg.Runtime)
 		t.Fatal(err)
@@ -699,7 +710,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 		}
 		streams[chunk.Invocation][chunk.Stream] += string(body)
 	}
-	if !strings.Contains(streams[2]["dispatch-result.md"], invalidSelection) || !strings.Contains(streams[4]["dispatch-result.md"], validSelection) || !strings.Contains(streams[3]["dispatch-prompt"], "grouping omitted a source finding") || !strings.Contains(streams[3]["invocation"], "continue") {
+	if !strings.Contains(streams[2]["dispatch-result.md"], invalidSelection) || !strings.Contains(streams[4]["dispatch-result.md"], validSelection) || !strings.Contains(streams[3]["dispatch-prompt"], "reviewer groups") || !strings.Contains(streams[3]["invocation"], "continue") {
 		t.Fatalf("native transcripts incomplete: %+v", streams)
 	}
 	// Agent Layer's own records bind both turns to one handle and to the
@@ -725,7 +736,7 @@ func TestCodexCorrectionMalformedJSONAndCredentialFailure(t *testing.T) {
 				if attempt == 1 {
 					return tc.body, session
 				}
-				return validSelection, session
+				return submitGroupingFixture(t, spec, validSelection), session
 			}}
 			cfg, req := correctionFixture(t, r)
 			cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
@@ -787,4 +798,30 @@ func TestExtractionDiscardsCredentialBearingFindingArtifact(t *testing.T) {
 	if len(turns) != 1 || turns[0].Artifact != "" || turns[0].ArtifactSHA256 == "" {
 		t.Fatalf("unsafe or missing rejection evidence: %+v", turns)
 	}
+}
+
+// submitGroupingFixture models an agent's successful tool calls, independently
+// of the diagnostic chat returned by the native-process fixture.
+func submitGroupingFixture(t *testing.T, spec reviewer.ProcessSpec, body string) string {
+	t.Helper()
+	var grouping Grouping
+	if err := json.Unmarshal([]byte(body), &grouping); err != nil {
+		t.Fatal(err)
+	}
+	run := func(input any, args ...string) {
+		t.Helper()
+		payload, _ := json.Marshal(input)
+		var out bytes.Buffer
+		if code := RunGroupTool(args, bytes.NewReader(payload), &out, io.Discard, func(k string) string { return envValue(spec.ExtraEnv, k) }); code != 0 {
+			t.Fatalf("groups %v: %s", args, out.String())
+		}
+	}
+	for _, group := range grouping.Groups {
+		run(group, "add")
+	}
+	for _, warning := range grouping.Warnings {
+		run(warning, "warn")
+	}
+	run(nil, "finish")
+	return body
 }

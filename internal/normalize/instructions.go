@@ -23,6 +23,9 @@ var toolCorrectionInstructionFile string
 //go:embed instructions/findings-help.txt
 var findingToolHelp string
 
+//go:embed instructions/groups-help.txt
+var groupToolHelp string
+
 // A file-ending newline is editorial, not an added prompt byte. Help is
 // printed verbatim by the CLI, so it keeps its bytes.
 var extractionInstruction = strings.TrimSuffix(extractionInstructionFile, "\n")

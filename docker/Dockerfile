@@ -30,16 +30,16 @@ CMD ["bootstrap"]
 FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git \
+ && apt-get install -y --no-install-recommends ca-certificates git python3 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 65532 review \
  && useradd --uid 65532 --gid 65532 --home-dir /runtime/home --shell /usr/sbin/nologin review \
  && install -d -m 0755 /opt/providers /runtime /checkout /input /output /work /opt/mar \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
-ADD --checksum=sha256:17d5edf3b7377f5927cb2fcaf962c412065824db167b6a4ed1d9afadb69ff8be \
+ADD --checksum=sha256:7fd643334cdc890b9a3c9384c3c7a8a5c4fef2d45b6853c849c4f7da5bcad044 \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v0.24.3/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v1.0.0/al-linux-amd64 \
     /usr/local/bin/al
 RUN install -m 0444 /dev/null /opt/mar/native-container
 COPY schemas /opt/mar/schemas
@@ -65,9 +65,6 @@ RUN set -eux; \
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS codex
-RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 \
- && rm -rf /var/lib/apt/lists/*
 ENV MAR_NATIVE_VERSION=codex-0.162.1
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
@@ -99,11 +96,11 @@ RUN chmod -R a-w /opt/providers/claude
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.3.3-5524738307653632
+ENV MAR_NATIVE_VERSION=antigravity-1.3.4-5524158944247808
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:8ee3ca32574c431285efbf4d4732f7f8d53e959370bc4a61646e4fa496f7f2b6 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.3-5524738307653632/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:db5e81e8dee72d282cb1fb5fcd98dc5a43680730d71e3d637a67c874ec077ad3 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.4-5524158944247808/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -115,30 +112,27 @@ RUN set -eux; \
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS grok
-# Bundled native review skills use Python 3 for host setup and cleanup.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 \
- && rm -rf /var/lib/apt/lists/*
-ENV MAR_NATIVE_VERSION=grok-1.0.50
+# Python 3 is supplied by runtime-deps for native skills and stage tools.
+ENV MAR_NATIVE_VERSION=grok-1.0.52
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:c80de0155706ff2d995623887b102f2d0abd2c62b2643dea3a0cebaf7dd724d5 \
+ADD --checksum=sha256:1668414b047e1050a96d25fe17dfc3efe63190fbf66d8cc1c3de8633caf50d11 \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.50-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.52-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod -R a-w /opt/providers/grok
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.6-R6000.1
+ENV MAR_NATIVE_VERSION=muse-1.4.7-R6101.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:82a495542965a5b6256f7acdb81693451c28640a419d5528ad8340ea93f36f6f \
+ADD --checksum=sha256:36e3dac91f56c15572b95be55d70ee9fd9685cd9ab49f747bab4746c8d7c2518 \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.6-R6000.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.7-R6101.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod -R a-w /opt/providers/muse
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer

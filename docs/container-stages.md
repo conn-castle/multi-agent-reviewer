@@ -9,13 +9,12 @@ S3 objects; containers need no shared checkout or output volume.
 ## Runtime requirements
 
 Build `trusted` for preparation/finalization and the corresponding provider
-target for reviews; extraction and grouping use the `codex` target. All targets
-come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
+target for reviews; extraction and grouping each use their selected agent's
+provider target. All targets come from `docker/Dockerfile`. The trusted image contains GitHub CLI, not a model.
 
-The Codex image supplies Python 3 for extraction/grouping JSON processing and
-exact UTF-8 byte slicing; native Codex reviews use this image and also have access
-to Python. Normalization instructions and `reviewer findings
---help` name this supported helper and show a byte-preserving submission.
+The common runtime parent supplies Python 3 for extraction/grouping JSON
+processing and exact UTF-8 byte slicing in every provider image. Normalization
+instructions and `reviewer findings --help` name this supported helper and show a byte-preserving submission.
 Other helpers such as jq, Node, Ruby and file are not part of this runtime
 contract.
 
@@ -45,7 +44,7 @@ its SHA256 digest, update the `ADD --checksum=sha256:...` directive in
 Fixture finalize does not receive GitHub App credentials. The parent does
 not pass these credentials to the native child.
 
-All reviewers and the Codex normalizer use native YOLO permissions, with no
+All reviewers and selected normalization/combination agents use native YOLO permissions, with no
 interactive approval or command-specific allowlist. The outer container, not
 the agent's approval UI, enforces isolation. Provider auth remains accessible
 to its own native child; trusted orchestration credentials are not forwarded
@@ -112,11 +111,14 @@ requests, not on fixture review or `fixture-prepare`. Unknown fields remain
 rejected. Use the same run ID, bucket, and selected attempts across stages.
 Downstream requests may carry `repository` and `pull_number`, but these do not
 override verified S3 identity. Hosted native models and reasoning use the settings
-snapshot in the verified run manifest; synthesis has its own Codex selection.
+snapshot in the verified run manifest. Normalization and combination have
+independent agent/model/reasoning selections; absent stage fields preserve the
+older shared Codex selection.
 Legacy runs without a snapshot and credential-free fixtures use the documented
-low-cost development defaults. The extract request carries identities only; the
-source, model, and paths come from verified S3 artifacts. `normalize` only
-groups committed extractions and never extracts. Fixture extraction and grouping
+low-cost development defaults. The extract request carries identities and an optional
+scheduled-agent hint; the source, selected agent/model/reasoning, and paths come from verified S3
+artifacts. A routing or runtime agent mismatch fails before native work.
+`normalize` only groups committed extractions and never extracts. Fixture extraction and grouping
 replace only the model: they drive the real `reviewer findings` tool, extraction
 commit, grouping validation, and host renderer deterministically.
 

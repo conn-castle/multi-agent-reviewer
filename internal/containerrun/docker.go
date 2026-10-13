@@ -40,19 +40,20 @@ type Job struct {
 
 // NormalizeJob is one isolated normalizer container invocation.
 type NormalizeJob struct {
-	Provider   string
-	Name       string
-	Image      string
-	Auth       string
-	InputDir   string
-	SchemaDir  string
-	OutputDir  string
-	OutputFile string
-	InputFile  string
-	SchemaFile string
-	Operation  string
-	Model      string
-	Reasoning  string
+	ClaudeSetupTokenFile string
+	Provider             string
+	Name                 string
+	Image                string
+	Auth                 string
+	InputDir             string
+	SchemaDir            string
+	OutputDir            string
+	OutputFile           string
+	InputFile            string
+	SchemaFile           string
+	Operation            string
+	Model                string
+	Reasoning            string
 }
 
 const (
@@ -161,9 +162,8 @@ func dockerExitText(err error) string {
 // Run starts and waits for one provider container.
 func Run(ctx context.Context, job Job) ([]int, error) {
 	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
-		info, err := os.Lstat(job.ClaudeSetupTokenFile)
-		if err != nil || !filepath.IsAbs(job.ClaudeSetupTokenFile) || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || strings.ContainsAny(job.ClaudeSetupTokenFile, ":\n\r") {
-			return nil, reviewerClass(reviewer.AuthenticationRequired, job.Provider, "auth-source", "Claude setup-token file must be a private regular file")
+		if err := validateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
+			return nil, err
 		}
 		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job))
 	}
@@ -177,12 +177,26 @@ func Run(ctx context.Context, job Job) ([]int, error) {
 
 // RunNormalize starts and waits for one normalizer container.
 func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
+	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
+		if err := validateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
+			return nil, err
+		}
+		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", NormalizeArgs(job))
+	}
 	shared, err := sharedJobAuth(job.Provider, job.Auth)
 	if err != nil {
 		return nil, err
 	}
 	job.Auth = shared
 	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", NormalizeArgs(job))
+}
+
+func validateClaudeSetupTokenFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil || !filepath.IsAbs(path) || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || strings.ContainsAny(path, ":\n\r") {
+		return reviewerClass(reviewer.AuthenticationRequired, reviewer.Claude, "auth-source", "Claude setup-token file must be a private regular file")
+	}
+	return nil
 }
 
 // sharedJobAuth imports credentials once into a dedicated product store. Never
@@ -655,12 +669,19 @@ func NormalizeArgs(job NormalizeJob) []string {
 	if outputFile == "" {
 		outputFile = "normalized-output"
 	}
-	args := append(hardenedRunPrefix(job.Name),
-		"-v", job.Auth+":/auth",
+	args := hardenedRunPrefix(job.Name)
+	auth := "/auth"
+	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
+		auth = "/runtime"
+		args = append(args, "-v", job.ClaudeSetupTokenFile+":/claude-setup-token:ro", "-e", "MAR_CLAUDE_SETUP_TOKEN_FILE=/claude-setup-token")
+	} else {
+		args = append(args, "-v", job.Auth+":/auth")
+	}
+	args = append(args,
 		"-v", job.InputDir+":/input:ro",
 		"-v", job.SchemaDir+":/schema:ro",
 		"-v", job.OutputDir+":/output",
-		"-e", "REVIEWER_AUTH_SOURCE=/auth",
+		"-e", "REVIEWER_AUTH_SOURCE="+auth,
 		"-e", "REVIEWER_RUNTIME=/runtime",
 		"-e", "HOME=/runtime/home",
 		"--workdir", "/tmp",
@@ -674,6 +695,9 @@ func NormalizeArgs(job NormalizeJob) []string {
 	)
 	if job.Operation != "" {
 		args = append(args, "--operation", job.Operation)
+	}
+	if job.Provider != "" && job.Provider != reviewer.Codex {
+		args = append(args, "--agent", job.Provider)
 	}
 	return args
 }

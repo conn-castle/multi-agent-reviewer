@@ -166,7 +166,8 @@ configures management only: using it before App connection can block
 ## Connect reviewer accounts
 
 The dashboard lists Codex, Claude, Antigravity, Grok, and Muse. Connect enabled
-reviewers **plus Codex**, which combines findings even if its reviewer is disabled.
+reviewers and the agents selected for normalization and combination, even when
+those agents are disabled as reviewers.
 Choose **Connect** and wait for the private task to display its approval link.
 
 - **Codex, Grok, Muse:** approve the displayed device link/code and return to MAR.
@@ -193,7 +194,7 @@ are not reused. Do not run CLI and browser login simultaneously for one provider
 
 Muse is opt-in: after connecting it, add a Muse entry in **Review settings**.
 Connecting an account does not change the saved roster. Setup checks installation
-defaults and authorized repositories' effective overrides, including Codex synthesis.
+defaults and authorized repositories' effective overrides, including the agents selected for normalization and combination.
 A partial/unavailable GitHub repository list is not proof a repository lacks access.
 Use **Manage repositories** in GitHub, then reload when access cannot be checked.
 
@@ -219,8 +220,16 @@ prove account/model entitlement. Claude review intensity is separate from
 reasoning effort. Fixed Antigravity model variants determine their reasoning
 suffix. Grok's fast option is separate from low/medium reasoning.
 
-The Codex synthesis selection controls extraction/grouping. Disabling its reviewer
-does not disable synthesis. Disabling all reviewer entries stops new reviews.
+**Normalize the findings** and **Combine the findings** each have independent
+agent, model, and reasoning controls, at installation and repository scope.
+Connect both selected agents; disabling an agent as a reviewer does not disable
+its normalization or combination role. Existing shared selections keep using
+Codex for both stages until changed. Antigravity controlled stages require model
+variants ending in `-low`, `-medium`, or `-high`, with matching reasoning; Agent
+Layer selects the tier through the model ID rather than a separate effort flag.
+Other Antigravity stage selections are rejected explicitly. Raw Antigravity
+reviewers retain their separate native effort support. Disabling all reviewer
+entries stops new reviews.
 Changing settings does not start a run or redo the current commit. New setting
 formats can make older releases unable to read retained snapshots; do not roll
 back or rewrite immutable history without a schema-compatible plan.

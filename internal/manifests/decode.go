@@ -372,6 +372,9 @@ func normalizationOutputSchemaVersion(schema string) string {
 }
 
 func validateNormalizationAttempt(m NormalizationAttempt) error {
+	if m.Agent != "" && !reviewsettings.Known(m.Agent) {
+		return fmt.Errorf("combination agent is invalid")
+	}
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
 		return fmt.Errorf("unsafe normalization failure detail")
 	}
@@ -428,9 +431,12 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 		}
 	}
 	instructionVersion := normalizationInstructionVersion(m.SchemaVersion)
-	// The helper-runtime prompt update preserves the grouping contract.
-	if current && m.Instruction != nil && m.Instruction.Version == normalize.PreviousGroupingInstructionVersion {
-		instructionVersion = normalize.PreviousGroupingInstructionVersion
+	// Historical grouping prompts retain the same host publication contract.
+	if current && m.Instruction != nil {
+		switch m.Instruction.Version {
+		case normalize.PreviousGroupingInstructionVersion, normalize.LegacyGroupingInstructionVersion, "duplicate-selection.v4":
+			instructionVersion = m.Instruction.Version
+		}
 	}
 	if err := validateVersioned(m.Instruction, "instruction", instructionVersion); err != nil {
 		return err

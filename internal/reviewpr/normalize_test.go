@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/normalize"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
@@ -123,6 +125,47 @@ func TestRunBuildsCodexImageForNormalizer(t *testing.T) {
 	}
 	if len(built) != 2 || built[0] != reviewer.Grok || built[1] != reviewer.Codex {
 		t.Fatalf("built=%v", built)
+	}
+}
+
+func TestRunBuildsAndUsesFrozenStageAgentImages(t *testing.T) {
+	root := t.TempDir()
+	setupRepo(t, root, reviewer.Grok, reviewer.Claude, reviewer.Muse)
+	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "grokattempt00000"}
+	var built []string
+	seen := map[string]string{}
+	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0600)
+	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+		seen[job.Operation] = job.Provider
+		if job.Image != containerrun.ImageName(job.Provider) || job.Auth != containerrun.AuthPath(root, job.Provider) || !slices.Contains(built, job.Provider) {
+			t.Errorf("stage ran without its configured image/auth: %+v; built=%v", job, built)
+		}
+		return writeApprovedNormalized(ctx, job)
+	})
+	env.Prepare = func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+		prepared, err := writePrepared(t, req)
+		if err != nil {
+			return prepared, err
+		}
+		settings := reviewsettings.Defaults()
+		settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+		settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Muse, Selection: reviewsettings.Selection{Model: "fixture-model", Reasoning: "high"}}
+		prepared.Manifest.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: prepared.Manifest.Repository.ID, Settings: settings}
+		prepared.ManifestBytes, err = json.Marshal(prepared.Manifest)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.ManifestSize, prepared.ManifestSHA256 = artifacts.HashBytes(prepared.ManifestBytes)
+		return prepared, nil
+	}
+	env.BuildImages = func(_ context.Context, _, _ string, providers []string) error {
+		built = append([]string(nil), providers...)
+		return nil
+	}
+	result, err := Run(context.Background(), Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}}, env)
+	if err != nil || result.Failed || !slices.Equal(built, []string{reviewer.Grok, reviewer.Claude, reviewer.Muse}) || seen[string(normalize.OpExtract)] != reviewer.Claude || seen[string(normalize.OpGroup)] != reviewer.Muse {
+		t.Fatalf("configured stages did not complete with their own images: built=%v stages=%v result=%+v err=%v", built, seen, result, err)
 	}
 }
 

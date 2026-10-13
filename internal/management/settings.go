@@ -47,6 +47,8 @@ type settingsRow struct {
 	DefaultLabel                            string
 	Fields                                  map[string]bool
 	Provider, Label                         string
+	DefaultProvider                         string
+	AgentChoices                            []string
 	ID, Name                                string
 	Inherited, Enabled, Synthesis           bool
 	Model, Reasoning                        string
@@ -71,6 +73,7 @@ type settingsView struct {
 	ProviderDefaults            []reviewsettings.Instance
 	ProviderChoices             []providerChoiceSet
 	ReviewersInherited          bool
+	LegacyStageForm             bool
 	Followups, DefaultFollowups string
 	FollowupsInherited          bool
 	Revision                    int64
@@ -106,7 +109,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			}
 		}
 		version := r.PostForm.Get("reviewer_list_version")
-		if version != "" && version != "1" && version != "2" {
+		if version != "" && version != "1" && version != "2" && version != "3" {
 			reject(ctx, w, 409, "settings_form_outdated", "The settings form format changed. Reload settings before saving.")
 			return
 		}
@@ -279,8 +282,17 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		fields := override.ExplicitFields(p)
 		v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: hasDefault, DefaultLabel: defaults.Label, Fields: map[string]bool{"label": fields.Label == nil, "enabled": fields.Enabled == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil, "review_intensity": fields.ReviewIntensity == nil}, ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && !overridden && override.Instances == nil, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
 	}
-	synthesisFields := override.ExplicitSynthesis()
-	v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: true, Fields: map[string]bool{"model": synthesisFields.Model == nil, "reasoning": synthesisFields.Reasoning == nil}, ID: "synthesis", Name: "Final review · Codex", Synthesis: true, Inherited: v.Repository.ID > 0 && override.Synthesis == nil, Model: effective.Synthesis.Model, Reasoning: effective.Synthesis.Reasoning, DefaultModel: doc.Defaults.Synthesis.Model, DefaultReasoning: doc.Defaults.Synthesis.Reasoning})
+	v.LegacyStageForm = r.Method == "POST" && r.PostForm.Get("reviewer_list_version") != "3"
+	if v.LegacyStageForm {
+		if doc.Defaults.Normalization != nil || doc.Defaults.Combination != nil || override.NormalizationFields != nil || override.CombinationFields != nil {
+			reject(ctx, w, 409, "settings_form_outdated", "Normalization and combination now have separate settings. Reload settings before saving.", "repository_id", v.Repository.ID)
+			return
+		}
+		synthesisFields := override.ExplicitSynthesis()
+		v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: true, Provider: "codex", Fields: map[string]bool{"model": synthesisFields.Model == nil, "reasoning": synthesisFields.Reasoning == nil}, ID: "synthesis", Name: "Final review · Codex", Synthesis: true, Inherited: v.Repository.ID > 0 && override.Synthesis == nil, Model: effective.Synthesis.Model, Reasoning: effective.Synthesis.Reasoning, DefaultModel: doc.Defaults.Synthesis.Model, DefaultReasoning: doc.Defaults.Synthesis.Reasoning})
+	} else {
+		v.Rows = append(v.Rows, agentSettingsRows(effective, doc.Defaults, override, v.Repository.ID > 0)...)
+	}
 	for _, item := range doc.Defaults.ReviewerInstances() {
 		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0, HasDefault: true, Fields: map[string]bool{"label": true, "enabled": true, "model": true, "reasoning": true, "review_intensity": true}})
 	}
@@ -347,8 +359,8 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		} else {
 			v.EditsSubmitted = true
 			updated := reviewsettings.Override{Name: v.Repository.Name, Reviewers: map[string]reviewsettings.Reviewer{}}
-			sparseForm := r.PostForm.Get("reviewer_list_version") == "2" && v.Repository.ID > 0
-			listForm := r.PostForm.Get("reviewer_list_version") == "1" || r.PostForm.Get("reviewer_list_version") == "2"
+			sparseForm := (r.PostForm.Get("reviewer_list_version") == "2" || r.PostForm.Get("reviewer_list_version") == "3") && v.Repository.ID > 0
+			listForm := r.PostForm.Get("reviewer_list_version") == "1" || r.PostForm.Get("reviewer_list_version") == "2" || r.PostForm.Get("reviewer_list_version") == "3"
 			if sparseForm {
 				updated = parseSparseSettings(r, doc, &v)
 			} else {
@@ -358,13 +370,18 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				}
 				v.ReviewersInherited = v.Repository.ID > 0 && r.PostForm.Get("reviewers_inherit") == "on"
 				if listForm && !v.ReviewersInherited {
-					synthesis := v.Rows[len(v.Rows)-1]
+					synthesis := []settingsRow{}
+					for _, row := range v.Rows {
+						if row.Synthesis {
+							synthesis = append(synthesis, row)
+						}
+					}
 					v.Rows = nil
 					for _, rowID := range r.PostForm["reviewer_order"] {
 						provider := r.PostForm.Get(rowID + "_provider")
 						v.Rows = append(v.Rows, settingsRow{ID: rowID, Provider: provider, Label: strings.TrimSpace(r.PostForm.Get(rowID + "_label")), Name: providerNames[provider]})
 					}
-					v.Rows = append(v.Rows, synthesis)
+					v.Rows = append(v.Rows, synthesis...)
 				}
 				instances := []reviewsettings.Instance{}
 				v.FollowupsInherited = v.Repository.ID > 0 && r.PostForm.Get("followups_inherit") == "on"
@@ -387,6 +404,20 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				}
 				for i := range v.Rows {
 					row := &v.Rows[i]
+					if row.Synthesis && !v.LegacyStageForm {
+						readAgentSettingsRow(r, row, v.Repository.ID > 0)
+						if row.Error != "" {
+							v.Error = "Settings were not saved. Check the highlighted rows below."
+							v.HasFieldErrors = true
+						}
+						selection := reviewsettings.AgentSelection{Agent: row.Provider, Selection: reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}}
+						if row.ID == "_normalization" {
+							doc.Defaults.Normalization = &selection
+						} else {
+							doc.Defaults.Combination = &selection
+						}
+						continue
+					}
 					row.Inherited = v.Repository.ID > 0 && r.PostForm.Get(row.ID+"_inherit") == "on"
 					if listForm && !row.Synthesis {
 						row.Inherited = v.ReviewersInherited
@@ -559,12 +590,15 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		fixedEffort := ""
 		if row.Provider == "antigravity" {
 			fixedEffort = reviewsettings.AntigravityModelEffort(row.Model)
+			if row.Synthesis {
+				fixedEffort = (reviewsettings.AgentSelection{Agent: row.Provider, Selection: reviewsettings.Selection{Model: row.Model}}).FixedEffort()
+			}
 		}
 		// Hide the control only when the stored effort already matches. A
 		// conflict stays visible so saving cannot replace it unnoticed.
 		row.EffortFixed = fixedEffort != "" && row.Reasoning == fixedEffort && row.InvalidField != "reasoning"
 		provider := row.Provider
-		if row.Synthesis {
+		if row.Synthesis && row.ID == "synthesis" {
 			provider = "codex"
 		}
 		choices := reviewerOptionCatalog[provider]

@@ -15,6 +15,8 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 7, NormalizationAttemptID: "normalattempt001"}
 	settings := reviewsettings.Defaults()
 	settings.Reviewers = nil
+	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
 	for i := 0; i < 40; i++ {
 		id := fmt.Sprintf("opus-%02d", i)
 		settings.Instances = append(settings.Instances, reviewsettings.Instance{ID: id, Label: "Identical comparison reviewer", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
@@ -45,6 +47,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	compact.Settings = nil
 	compact.Providers = nil
 	compact.StoredInput = ref
+	compact.StageAgents = StageAgentsFor(input.Settings)
 	compact.Admission = &manifests.FixedObjectIdentity{SizeBytes: 1, SHA256: sum}
 	raw, _ := json.Marshal(compact)
 	decoded, err := DecodePrepare(raw)
@@ -74,6 +77,14 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	final := FinalizeRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: 7, NormalizationAttemptID: input.NormalizationAttemptID, StoredInput: ref}
 	if err = final.hydrate(context.Background(), store); err != nil || len(final.Providers) != 40 {
 		t.Fatal("finalization lost inputs", err)
+	}
+	wrongRoute := compact
+	wrongRoute.StageAgents = &StageAgents{Normalization: "codex", Combination: "claude"}
+	if err = wrongRoute.hydrate(context.Background(), store); err == nil {
+		t.Fatal("accepted routing that differs from frozen stage selections")
+	}
+	if decoded.Settings.Settings.NormalizationSelection() != *settings.Normalization || decoded.Settings.Settings.CombinationSelection() != *settings.Combination {
+		t.Fatal("hydration changed independent model or reasoning selections")
 	}
 	compact.PullNumber = 8
 	if err = compact.hydrate(context.Background(), store); err == nil {

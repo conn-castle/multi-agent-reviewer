@@ -298,6 +298,21 @@ func TestWorkspaceReadinessRequiresEnabledProvidersAndSynthesis(t *testing.T) {
 				d.Defaults.Reviewers[p] = r
 			}
 		}, connected: []string{"codex", "grok"}, ready: true},
+		{name: "independent Claude stages need no Codex connection", configure: func(d *reviewsettings.Document) {
+			disableAll(d)
+			r := d.Defaults.Reviewers["grok"]
+			r.Enabled = true
+			d.Defaults.Reviewers["grok"] = r
+			d.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+			d.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "high"}}
+		}, connected: []string{"claude", "grok"}, ready: true},
+		{name: "missing independent normalizer connection blocks readiness", configure: func(d *reviewsettings.Document) {
+			d.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse", Reasoning: "high"}}
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
+		{name: "repository stage override requires its own connection", configure: func(d *reviewsettings.Document) {
+			agent, model, reasoning := "muse", "muse", "high"
+			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", CombinationFields: &reviewsettings.AgentSelectionOverride{Agent: &agent, Model: &model, Reasoning: &reasoning}}
+		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
 		{name: "Codex required with reviewer disabled", configure: func(d *reviewsettings.Document) {
 			for p, r := range d.Defaults.Reviewers {
 				r.Enabled = p == "grok"

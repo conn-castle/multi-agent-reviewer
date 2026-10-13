@@ -49,7 +49,7 @@
   <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if and .Settings.Error .Settings.EditsSubmitted}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="revision" value="{{.Settings.Revision}}">
-    <input type="hidden" name="reviewer_list_version" value="2">
+    <input type="hidden" name="reviewer_list_version" value="{{if .Settings.LegacyStageForm}}2{{else}}3{{end}}">
     <input type="hidden" name="repository" value="{{if .Settings.Repository.ID}}{{.Settings.Repository.ID}}{{end}}">
     <!-- The first submit control is the browser's Enter-key action. -->
     <button type="submit" hidden>Save settings</button>
@@ -67,10 +67,10 @@
     <div class="settings-section-heading"><h2>Reviewers</h2><span id="reviewer-summary" class="badge" role="status" data-max="{{.Settings.MaxEnabledReviewers}}">{{.Settings.EnabledCount}} of {{.Settings.MaxEnabledReviewers}} enabled</span></div>
     {{if .Settings.Repository.ID}}<div class="list-inheritance" data-inherited="{{.Settings.ReviewersInherited}}"><span class="badge" id="reviewer-list-source">{{if .Settings.ReviewersInherited}}Inherited from installation{{else}}Repository override{{end}}</span><label class="checkbox-label"><input type="checkbox" id="reviewers_inherit" name="reviewers_inherit" {{if .Settings.ReviewersInherited}}checked{{end}}> Use the installation reviewer list</label><p class="muted">This controls membership and order only. Field overrides do not customize the list. Adding, duplicating, removing or moving a reviewer customizes the list.</p><button type="submit" class="secondary" formnovalidate name="reset_list" value="on" id="reset-reviewer-list">Reset reviewer list to installation</button></div>{{end}}
     <div class="actions" id="reviewer-add-controls"><label for="new-reviewer-provider">Add reviewer</label><select id="new-reviewer-provider">{{range .Settings.ProviderDefaults}}<option value="{{.Provider}}" data-model="{{.Model}}" data-reasoning="{{.Reasoning}}">{{.Provider}}</option>{{end}}</select><button type="button" id="add-reviewer">Add reviewer</button></div>
-    <p class="muted">Enabled reviewers work independently. Connect each enabled provider, plus Codex to combine their findings. At most {{.Settings.MaxEnabledReviewers}} reviewers can be enabled per repository; settings with more are not saved.</p>
+    <p class="muted">Enabled reviewers work independently. Connect each enabled provider and the agents selected for normalization and combination. At most {{.Settings.MaxEnabledReviewers}} reviewers can be enabled per repository; settings with more are not saved.</p>
     <div id="reviews-paused" class="settings-notice warning" role="status" {{if .Settings.EnabledCount}}hidden{{end}}>No reviewers are enabled. {{if .Settings.Repository.ID}}Saving prevents new reviews for this repository.{{else}}Saving prevents new reviews where all reviewer rows inherit these defaults. Repository overrides may still enable reviewers.{{end}} Reviews already running are not canceled.</div>
     {{range .Settings.Rows}}
-    {{if .Synthesis}}<div class="settings-section-heading synthesis-heading"><h2>Combine the findings</h2><span class="badge">Uses Codex</span></div><p class="muted">Normalizes native findings, selects the best original comment for duplicates, and publishes an advisory COMMENT review. Humans own the merge decision. Original wording and reviewer attribution are preserved. This model choice is independent of the Codex reviewer above.</p>{{end}}
+    {{if .Synthesis}}<div class="settings-section-heading synthesis-heading"><h2>{{if eq .ID "_normalization"}}Normalize the findings{{else}}Combine the findings{{end}}</h2></div><p class="muted">{{if eq .ID "_normalization"}}Converts each native review into individual comments while preserving source meaning and quoted code.{{else if eq .ID "_combination"}}Groups duplicate findings and selects an existing comment that preserves their concerns and requests. Publishes an advisory COMMENT review; humans own the merge decision.{{else}}Normalizes native findings and combines duplicate comments.{{end}} These settings are independent of the reviewers above.</p>{{end}}
     {{template "settings-row" .}}
     {{end}}
     <details class="settings-help"><summary>About models and reasoning</summary><p>Suggested choices were captured from Agent Layer dispatch options. Choose Custom for another native model ID or effort. Gemini variants determine their own effort. Saving checks format and known variant constraints; availability and account access are checked when a review runs.</p><p>Models can differ in quality, speed, and subscription usage. No model call is made when you save settings.</p></details>
@@ -85,13 +85,16 @@
 {{end}}
 
 {{define "settings-row"}}
-    <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading" {{if not .Synthesis}}data-reviewer-id="{{.ID}}" data-provider="{{.Provider}}"{{else}}id="synthesis-section"{{end}}>
+    <section class="card settings-reviewer {{if .Error}}invalid{{end}}" aria-labelledby="{{.ID}}_heading" {{if not .Synthesis}}data-reviewer-id="{{.ID}}" data-provider="{{.Provider}}"{{else}}id="{{.ID}}-section" data-stage-id="{{.ID}}" data-provider="{{.Provider}}"{{end}}>
       <div class="reviewer-heading"><h3 id="{{.ID}}_heading">{{.Name}}</h3></div>
-      {{if eq .Provider "claude"}}<p class="muted">Claude defaults to high reasoning effort and medium review intensity. Reasoning effort controls model reasoning; review intensity controls the native /review level. These controls are independent. Previously saved reasoning selections are preserved.</p>{{end}}
+      {{if and (eq .Provider "claude") (not .Synthesis)}}<p class="muted">Claude defaults to high reasoning effort and medium review intensity. Reasoning effort controls model reasoning; review intensity controls the native /review level. These controls are independent. Previously saved reasoning selections are preserved.</p>{{end}}
       <fieldset id="{{.ID}}_fields" {{if .Error}}aria-describedby="{{.ID}}_error"{{end}}>
         <legend class="sr-only">{{.Name}} configuration</legend>
         {{if not .Synthesis}}<input type="hidden" name="reviewer_order" value="{{.ID}}"><input type="hidden" name="{{.ID}}_provider" value="{{.Provider}}">{{template "field-inheritance" (.Field "label")}}<fieldset id="{{.ID}}_label_fields"><label for="{{.ID}}_label">Label</label><input id="{{.ID}}_label" name="{{.ID}}_label" value="{{.Label}}" data-default="{{.DefaultLabel}}" data-reviewer-label required></fieldset><p class="muted">Reviewer ID: <code>{{.ID}}</code>. Each entry runs independently, even with identical settings.</p>{{end}}
         {{if not .Synthesis}}{{template "field-inheritance" (.Field "enabled")}}<fieldset id="{{.ID}}_enabled_fields"><label class="checkbox-label enabled-control"><input type="checkbox" name="{{.ID}}_enabled" data-reviewer-enabled data-default="{{.DefaultEnabled}}" {{if .Enabled}}checked{{end}}> Reviewer enabled</label></fieldset>{{end}}
+        {{if and .Synthesis .AgentChoices}}
+        {{$stage := .}}{{template "field-inheritance" (.Field "agent")}}<fieldset id="{{.ID}}_agent_fields"><label for="{{.ID}}_agent">Agent</label><select id="{{.ID}}_agent" name="{{.ID}}_agent" data-stage-agent data-default="{{.DefaultProvider}}" required {{if eq .InvalidField "agent"}}aria-invalid="true" aria-describedby="{{.ID}}_error"{{end}}>{{range .AgentChoices}}<option value="{{.}}" {{if eq . $stage.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></fieldset>
+        {{end}}
         <div class="model-fields">
           {{$row := .}}
           <div>
@@ -102,7 +105,7 @@
             </select>
             <label for="{{.ID}}_model_custom" class="custom-choice">Custom model ID (when Custom selected)</label>
             <input id="{{.ID}}_model_custom" name="{{.ID}}_model_custom" class="custom-choice" value="{{.Model}}" data-default="{{.DefaultModel}}" maxlength="140" spellcheck="false" autocomplete="off" {{if eq .ModelChoice "__custom__"}}required{{end}}>
-            {{if eq .Provider "antigravity"}}<small class="input-help">Gemini model variants determine reasoning effort automatically.</small>{{end}}</fieldset>
+            {{if eq .Provider "antigravity"}}<small class="input-help">{{if .Synthesis}}Choose a model variant ending in -low, -medium, or -high; its tier determines reasoning effort.{{else}}Gemini model variants determine reasoning effort automatically.{{end}}</small>{{end}}</fieldset>
           </div>
           <div id="{{.ID}}_effort_field"{{if .EffortFixed}} hidden{{end}}>
             {{template "field-inheritance" (.Field "reasoning")}}<fieldset id="{{.ID}}_reasoning_fields"><label for="{{.ID}}_reasoning">Reasoning effort</label>
@@ -113,7 +116,7 @@
             <label for="{{.ID}}_reasoning_custom" class="custom-choice">Custom effort (when Custom selected)</label>
             <input id="{{.ID}}_reasoning_custom" name="{{.ID}}_reasoning_custom" class="custom-choice" value="{{.Reasoning}}" data-default="{{.DefaultReasoning}}" maxlength="32" spellcheck="false" autocomplete="off"{{if .EffortFixed}} disabled{{end}} {{if eq .EffortChoice "__custom__"}}required{{end}}></fieldset>
           </div>
-          {{if eq .Provider "claude"}}<div>
+          {{if and (eq .Provider "claude") (not .Synthesis)}}<div>
             {{template "field-inheritance" (.Field "review_intensity")}}<fieldset id="{{.ID}}_review_intensity_fields"><label for="{{.ID}}_review_intensity">Review intensity</label>
             <select id="{{.ID}}_review_intensity" name="{{.ID}}_review_intensity" data-default="{{.DefaultReviewIntensity}}" required {{if eq .InvalidField "review_intensity"}}aria-describedby="{{.ID}}_error" aria-invalid="true"{{end}}>
               <option value="low" {{if eq .ReviewIntensity "low"}}selected{{end}}>low</option>

@@ -1,4 +1,4 @@
-The previous response failed deterministic validation:
+Combination is incomplete or invalid:
 {{validation_failure}}
 
-Correct the response using the original input and instructions already in this session. Return the complete corrected JSON object matching the same output schema. Preserve all source findings; do not omit evidence to bypass validation.
+Continue using `reviewer groups` in the same session. Accepted groups and warnings remain saved. Correct the reported problem and run `reviewer groups finish`.

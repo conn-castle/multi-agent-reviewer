@@ -17,7 +17,9 @@ import (
 func TestCodexNormalizerSupplementaryCaptureDoesNotReplaceOutcome(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "validated success", true: "native failure"}[fail], func(t *testing.T) {
-			r := &correctingRunner{t: t, respond: func(_ int, _ reviewer.ProcessSpec, handle string) (string, string) { return validSelection, handle }}
+			r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+				return submitGroupingFixture(t, spec, validSelection), handle
+			}}
 			cfg, req := correctionFixture(t, nil)
 			dir := filepath.Join(t.TempDir(), "evidence")
 			ref := &reviewer.EvidenceReference{}
@@ -82,11 +84,11 @@ func TestCodexNormalizerSupplementaryCaptureDoesNotReplaceOutcome(t *testing.T) 
 }
 
 func TestCodexNormalizerElevenCorrectionsRetainCompleteEvidence(t *testing.T) {
-	r := &correctingRunner{t: t, respond: func(attempt int, _ reviewer.ProcessSpec, handle string) (string, string) {
+	r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
 		if attempt <= 10 {
 			return invalidSelection, handle
 		}
-		return validSelection, handle
+		return submitGroupingFixture(t, spec, validSelection), handle
 	}}
 	cfg, req := correctionFixture(t, r)
 	dir := filepath.Join(t.TempDir(), "evidence")

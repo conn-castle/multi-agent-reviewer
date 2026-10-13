@@ -31,7 +31,7 @@ func (o InstanceOverride) Empty() bool {
 	return o.Label == nil && o.Enabled == nil && o.SelectionOverride.Empty()
 }
 func (o Override) Empty() bool {
-	return o.Instances == nil && len(o.Reviewers) == 0 && o.Synthesis == nil && o.AutomaticFollowups == nil && o.ReviewerOrder == nil && len(o.ReviewerFields) == 0 && (o.SynthesisFields == nil || o.SynthesisFields.Empty())
+	return o.Instances == nil && len(o.Reviewers) == 0 && o.Synthesis == nil && o.AutomaticFollowups == nil && o.ReviewerOrder == nil && len(o.ReviewerFields) == 0 && (o.SynthesisFields == nil || o.SynthesisFields.Empty()) && (o.NormalizationFields == nil || o.NormalizationFields.Empty()) && (o.CombinationFields == nil || o.CombinationFields.Empty())
 }
 
 func (o SelectionOverride) apply(s *Selection) {
@@ -67,6 +67,13 @@ func (o SelectionOverride) validate(provider string) error {
 }
 
 func (o Override) validateSparse() error {
+	for _, fields := range []*AgentSelectionOverride{o.NormalizationFields, o.CombinationFields} {
+		if fields != nil {
+			if err := fields.validate(); err != nil {
+				return err
+			}
+		}
+	}
 	if (o.ReviewerOrder != nil || len(o.ReviewerFields) > 0) && (o.Instances != nil || len(o.Reviewers) > 0) {
 		return failure.New("choose sparse reviewer overrides or a historical reviewer format")
 	}

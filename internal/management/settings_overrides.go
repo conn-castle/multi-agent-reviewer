@@ -25,7 +25,7 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 	if reset != "" && reset != "followups" {
 		valid := false
 		for _, row := range v.Rows {
-			for _, field := range []string{"label", "enabled", "model", "reasoning", "review_intensity"} {
+			for _, field := range []string{"label", "enabled", "agent", "model", "reasoning", "review_intensity"} {
 				if reset == row.ID+"_"+field {
 					valid = true
 				}
@@ -203,7 +203,25 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 	for _, id := range order {
 		addRow(id, false)
 	}
-	addRow("synthesis", true)
+	if v.LegacyStageForm {
+		addRow("synthesis", true)
+	} else {
+		for _, row := range agentSettingsRows(doc.Defaults, doc.Defaults, reviewsettings.Override{}, true) {
+			fields := readAgentSettingsRow(r, &row, true)
+			if row.Error != "" {
+				v.Error = "Settings were not saved. Check the highlighted rows below."
+				v.HasFieldErrors = true
+			}
+			if !fields.Empty() {
+				if row.ID == "_normalization" {
+					o.NormalizationFields = &fields
+				} else {
+					o.CombinationFields = &fields
+				}
+			}
+			v.Rows = append(v.Rows, row)
+		}
+	}
 	v.FollowupsInherited = inherit("followups")
 	if v.FollowupsInherited {
 		v.Followups = v.DefaultFollowups

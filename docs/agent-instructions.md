@@ -4,7 +4,7 @@ This is the source-file inventory for reviewing instructions one file at a
 time. Paths are repository-relative. Invocation evidence retains executable,
 arguments, and a stdin size/digest with separately retained safe stdin; extraction
 and grouping call logs additionally retain the exact instruction, schema, and
-input, and extraction calls record the hash of the `reviewer findings --help` text.
+input; each operation records the hash of its submission-tool help text.
 The reviewed checkout and mechanical diff are immutable run artifacts.
 
 ## Product instructions and native entrypoints
@@ -20,14 +20,16 @@ The reviewed checkout and mechanical diff are immutable run artifacts.
 | `internal/normalize/instructions/extract.md`        | Extraction prompt (`source-extraction.v8`): extract findings from `$MAR_FINDINGS_SOURCE`, preserve quoted native code with source byte ranges, keep source-stated priority and file/line context, and treat review text as data; names the supported Python 3 runtime helpers. |
 | `internal/normalize/instructions/findings-help.txt` | `reviewer findings --help`: the full CLI contract and the semantic extraction and comment-writing rules. The agent reads it as instructions; its hash is retained per call.                                                                                                    |
 | `internal/normalize/instructions/correct-tool.md`   | Same-session continuation when extraction is incomplete or invalid; accepted entries remain saved.                                                                                                                                                                             |
-| `internal/normalize/instructions/group.md`          | Grouping prompt (`duplicate-selection.v5`): group equivalent findings, select an existing comment without rewriting it, include every ID once, and report suspected meaning changes as nonblocking warnings; names the supported Python 3 runtime helpers.                     |
-| `internal/normalize/instructions/correct.md`        | Same-session correction instructions for grouping JSON, with validator feedback.                                                                                                                                                                                               |
+| `internal/normalize/instructions/group.md`          | Grouping prompt (`duplicate-selection.v7`): group equivalent findings, select an existing comment without rewriting it, include every ID once, and report suspected meaning changes as nonblocking warnings; names the supported Python 3 runtime helpers.                     |
+| `internal/normalize/instructions/groups-help.txt` | `reviewer groups --help`: group/warning submission, live validation, saved-state correction and explicit coverage completion. Its hash is retained per grouping call. |
+| `internal/normalize/group_tool.go` | Provider-neutral local grouping CLI and input-hash-bound `group-submissions.v1` saved state; host validation before rendering. |
+| `internal/normalize/instructions/correct.md`        | Same-session continuation when combination tool state is incomplete or invalid; accepted groups and warnings remain saved.                                                                                                                                                                                               |
 | `internal/normalize/findings.go`                    | Host-owned `source-extraction.v5` document schema, `duplicate-selection.v2` grouping schema, grouping validation and deterministic review rendering (summary, attribution, placement).                                                                                         |
 | `internal/normalize/finding_tool.go`                | Local CLI: exact byte-range and quoted-code validation, opaque entry IDs, union coverage, comment validation, and host revalidation; not native reviewer instructions.                                                                                                         |
 | `internal/normalize/code_fidelity.go`               | Source-linked Markdown code validation; checks complete native code nodes and rejects raw HTML code/pre quotations in comments.                                                                                                                                                |
 | `internal/normalize/normalize.go`                   | Operation selection and per-operation instruction versions.                                                                                                                                                                                                                    |
-| `internal/normalize/codex.go`                       | Extraction references the native Markdown and the finding tool; grouping references mounted input/schema files. Validates results and sends correction feedback; no reviewed checkout.                                                                                         |
-| `internal/normalize/dispatch.go`                    | Isolated Agent Layer project, dispatch start/continue/wait/cancel, full artifact retention. Agent Layer owns native session handling; adds no review rubric.                                                                                                                   |
+| `internal/normalize/codex.go`                       | Extraction and grouping use their respective tools and consume completed saved state. Final chat is diagnostic; validates artifacts and sends correction feedback; no reviewed checkout.                                                                                         |
+| `internal/normalize/dispatch.go`                    | Isolated Agent Layer project enables only the selected agent; dispatch start/continue/wait/cancel and full artifact retention. Each prompt includes print-mode, bounded-foreground and no-background/subagent guidance. Agent Layer owns native session handling; adds no review rubric.                                                                                                                   |
 | `internal/normalize/compose.go`                     | Reviewer source identity (instance, provider, model, attempt) and availability used for attribution and the host summary.                                                                                                                                                      |
 | `internal/normalize/pipeline.go`                    | `RunExtraction` and `RunGrouping`; materializes per-call instruction/schema/input/output and retains the resolved bytes.                                                                                                                                                       |
 
@@ -35,8 +37,8 @@ Composition order is: native vendor behavior → review target invocation
 → reviewed repository source material. Normalization is separate. Extraction,
 once per successful review: extraction prompt → `reviewer findings --help` →
 original Markdown file → local finding tool. Grouping, once per run: grouping
-prompt → verified findings with original text and normalized comments → required
-JSON schema. Extraction writes the only model-authored published wording;
+prompt → `reviewer groups --help` → verified findings with original text and
+normalized comments → local group/warning tools → explicit `finish`. Extraction writes the only model-authored published wording;
 grouping selects among those comments, and the host renders the summary,
 attribution, and placement notes.
 
