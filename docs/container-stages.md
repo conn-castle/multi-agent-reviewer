@@ -54,9 +54,12 @@ reviewer adapters invoke their tools directly; extraction/grouping require the
 checksum-pinned Agent Layer executable bundled in the images. Do not run the native
 `review`/`normalize` entrypoints directly on an unsandboxed development host.
 
-Hosted Codex, Antigravity, Grok, and Muse review/auth tasks and Codex
-extraction/grouping mount provider credentials at `/var/lib/mar/auth`. Hosted
-Claude uses SSM, not EFS. Auth uses provider-specific private candidate or shared
+Hosted Codex, Antigravity, Grok, and Muse review/auth tasks mount provider
+credentials from EFS at `/var/lib/mar/auth`. Extraction and grouping use the same
+mount when their selected agent is one of these providers. Hosted Claude review,
+extraction, and grouping tasks receive the subscription setup token from SSM
+through `CLAUDE_CODE_OAUTH_TOKEN` and do not mount EFS. Auth uses provider-specific
+private candidate or shared
 credential layouts and publishes credentials after native login succeeds. The root-owned parent permits traversal by the native child.
 `CODEX_HOME`, `GROK_HOME`, and `JETSKI_APP_DATA_DIR` remain private: credential
 links (or Grok's separate `GROK_AUTH_PATH`) point at shared files without sharing
