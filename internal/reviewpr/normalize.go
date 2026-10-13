@@ -20,10 +20,17 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
-func requireCodexAuth(repoRoot string) error {
-	auth := containerrun.AuthPath(repoRoot, reviewer.Codex)
-	if !reviewer.HasRequiredCredentials(reviewer.Codex, auth) {
-		return reviewerClass(reviewer.Codex, reviewer.AuthenticationRequired, "auth-source", "normalizer subscription auth source is absent")
+func requireStageAuth(repoRoot string, run prepare.Manifest) error {
+	for _, agent := range withNormalizerImages(nil, run) {
+		if tokenFile := os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE"); agent == reviewer.Claude && tokenFile != "" {
+			if err := containerrun.ValidateClaudeSetupTokenFile(tokenFile); err != nil {
+				return err
+			}
+			continue
+		}
+		if !reviewer.HasRequiredCredentials(agent, containerrun.AuthPath(repoRoot, agent)) {
+			return reviewerClass(agent, reviewer.AuthenticationRequired, "auth-source", "normalizer subscription auth source is absent")
+		}
 	}
 	return nil
 }
@@ -115,7 +122,7 @@ func runGrouping(ctx context.Context, opts Options, env Env, agg Result, schemas
 			store: env.Store, bucket: opts.Bucket, run: env.RunNormalize, runID: agg.RunID,
 			evidence: "normalization/" + attemptID + "/evidence",
 			name:     "group",
-			auth:     containerrun.AuthPath(opts.RepoRoot, reviewer.Codex),
+			auth:     containerrun.AuthPath(opts.RepoRoot, stage.CombinationSelection(agg.Prepared.Manifest).Agent),
 			repoRoot: opts.RepoRoot,
 		},
 		WorkDir: filepath.Join(agg.RunDir, "normalization", attemptID),

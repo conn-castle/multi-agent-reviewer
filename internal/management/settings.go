@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net/http"
 	"sort"
 	"strconv"
@@ -131,11 +130,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		unavailable(ctx, w, "settings_load", err)
 		return
 	}
-	priorDefaults := doc.Defaults
-	priorDefaults.Reviewers = maps.Clone(doc.Defaults.Reviewers)
-	if doc.Defaults.Instances != nil {
-		priorDefaults.Instances = append([]reviewsettings.Instance{}, doc.Defaults.Instances...)
-	}
+	savedDefaults := doc.Defaults
 	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
 	for _, provider := range reviewsettings.Providers {
 		choices := reviewerOptionCatalog[provider]
@@ -334,11 +329,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 				status, rejection, rejectionErr = 409, "settings_revision_conflict", reviewsettings.ErrConflict
 			} else {
 				delete(doc.Repositories, removeID)
-				if freezeErr := doc.FreezeOverrides(priorDefaults); freezeErr != nil {
-					err = errors.Join(reviewsettings.ErrInvalid, freezeErr)
-				} else {
-					err = h.Settings.Save(ctx, doc, revision)
-				}
+				err = h.Settings.Save(ctx, doc, revision)
 				if errors.Is(err, reviewsettings.ErrConflict) {
 					v.Error = err.Error()
 					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
@@ -539,7 +530,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					row := &v.Rows[i]
 					row.Inherited = v.ReviewersInherited
 					if row.Synthesis {
-						row.Inherited = updated.ExplicitAgentSelection(strings.TrimPrefix(row.ID, "_")).Empty() && updated.Synthesis == nil && updated.SynthesisFields == nil
+						row.Inherited = updated.ExplicitAgentSelection(strings.TrimPrefix(row.ID, "_")).Empty() && updated.ExplicitSynthesis().Empty()
 					}
 				}
 			}
@@ -555,11 +546,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 						doc.Repositories[id] = updated
 					}
 				}
-				if freezeErr := doc.FreezeOverrides(priorDefaults); freezeErr != nil {
-					err = errors.Join(reviewsettings.ErrInvalid, freezeErr)
-				} else {
-					err = h.Settings.Save(ctx, doc, revision)
-				}
+				err = h.Settings.Save(ctx, doc, revision)
 				if errors.Is(err, reviewsettings.ErrConflict) {
 					v.Error = err.Error()
 					status, rejection, rejectionErr = 409, "settings_revision_conflict", err
@@ -621,7 +608,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 			if !row.Inherited {
 				explicit.Synthesis = &draft.Synthesis
 			}
-			stages := agentSettingsRows(draft, doc.Defaults, explicit, v.Repository.ID > 0)
+			stages := agentSettingsRows(draft, savedDefaults, explicit, v.Repository.ID > 0)
 			for i := range stages {
 				stages[i].Error, stages[i].InvalidField = row.Error, row.InvalidField
 			}

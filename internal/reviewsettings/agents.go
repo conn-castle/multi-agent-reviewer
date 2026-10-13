@@ -88,6 +88,10 @@ func (o AgentSelectionOverride) Empty() bool {
 	return o.Agent == nil && o.Model == nil && o.Reasoning == nil
 }
 
+func (o *AgentSelectionOverride) partial() bool {
+	return o != nil && !o.Empty() && (o.Agent == nil || o.Model == nil || o.Reasoning == nil)
+}
+
 func (o AgentSelectionOverride) validate() error {
 	if o.Agent != nil && !Known(*o.Agent) {
 		return failure.New("stage override names an unknown agent")
@@ -131,7 +135,7 @@ func (o Override) applyAgentSelections(s *Settings, defaults Settings) error {
 	normalization, combination := defaults.NormalizationSelection(), defaults.CombinationSelection()
 	// A stored shared override belonged to Codex. Preserve that existing intent
 	// even if the installation later selects a different stage agent.
-	if o.Synthesis != nil || o.SynthesisFields != nil {
+	if !o.ExplicitSynthesis().Empty() {
 		normalization = legacyAgentSelection(s.Synthesis)
 		combination = normalization
 	}

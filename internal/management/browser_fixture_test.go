@@ -60,6 +60,23 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	session := settings.login(t)
 	write("settings-installation", settings.request("GET", "/settings", nil, session))
 	write("settings-repository", settings.request("GET", "/settings?repository=42", nil, session))
+	emptyStages := reviewsettings.Empty()
+	emptyStages.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+	emptyStages.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+	emptyStages.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", SynthesisFields: &reviewsettings.SelectionOverride{}}
+	settings.h.Settings = &settingsMemory{doc: emptyStages}
+	write("settings-empty-synthesis", settings.request("GET", "/settings?repository=42", nil, session))
+	settings.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
+	legacyPage := settings.request("GET", "/settings", nil, session)
+	legacyDraft := blockSettingsForm(csrf(t, legacyPage), 0, reviewsettings.Defaults())
+	legacyDraft.Set("reviewer_list_version", "2")
+	legacyDraft.Del("repository")
+	for _, block := range []string{"reviewers", "followups", "_normalization", "_combination"} {
+		legacyDraft.Del(block + "_inherit")
+	}
+	legacyDraft.Set("synthesis_model", "bad model")
+	legacyDraft.Set("synthesis_reasoning", "high")
+	writeOutcome("settings-legacy-installation-error", settings.request("POST", "/settings", legacyDraft, session), 400)
 	stagePage := settings.request("GET", "/settings?repository=42", nil, session)
 	stageSwitch := blockSettingsForm(csrf(t, stagePage), 0, reviewsettings.Defaults())
 	stageSwitch.Del("_normalization_inherit")

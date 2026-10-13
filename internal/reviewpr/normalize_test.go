@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -116,23 +117,51 @@ func TestDockerNormalizerNamesEvidenceMirrorCause(t *testing.T) {
 	}
 }
 
-func TestRunRequiresCodexAuthWhenCodexIsNotSelected(t *testing.T) {
-	root := t.TempDir()
-	makeAuth(t, root, reviewer.Grok)
-	result, err := Run(context.Background(), Options{
-		RepoRoot: root, Repository: "acme/widget", PullNumber: 3,
-		Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok},
-	}, Env{
-		Store:      newMemoryStore(),
-		Region:     "us-east-1",
-		GitHubAuth: func(context.Context) error { return nil },
-		Printer:    func(string) {},
-	})
-	if err == nil || result.RunDir != "" {
-		t.Fatalf("missing Codex auth created a run dir err=%v dir=%q", err, result.RunDir)
-	}
-	if reviewer.Classify(err) != reviewer.AuthenticationRequired {
-		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
+func TestRunRequiresFrozenStageAuthBeforeUploadsOrNativeWork(t *testing.T) {
+	t.Setenv("MAR_CLAUDE_SETUP_TOKEN_FILE", "")
+	for _, missing := range []string{reviewer.Codex, reviewer.Claude, reviewer.Muse} {
+		t.Run(missing, func(t *testing.T) {
+			root := t.TempDir()
+			setupRepo(t, root, reviewer.Grok, reviewer.Claude, reviewer.Muse)
+			if err := os.RemoveAll(containerrun.AuthPath(root, missing)); err != nil {
+				t.Fatal(err)
+			}
+			ids := []string{"abcdefghijklmnop", "aggregatenorm000", "grokattempt00000"}
+			env := successEnv(t, root, ids, func(context.Context, containerrun.Job) ([]int, error) {
+				t.Fatal("reviewer ran before stage credentials were checked")
+				return nil, nil
+			}, func(context.Context, containerrun.NormalizeJob) ([]int, error) {
+				t.Fatal("normalizer ran without credentials")
+				return nil, nil
+			})
+			env.BuildImages = func(context.Context, string, string, []string) error {
+				t.Fatal("images built before stage credentials were checked")
+				return nil
+			}
+			env.Prepare = func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+				prepared, err := writePrepared(t, req)
+				if err != nil {
+					return prepared, err
+				}
+				if missing != reviewer.Codex {
+					settings := reviewsettings.Defaults()
+					settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+					settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Muse, Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+					prepared.Manifest.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: prepared.Manifest.Repository.ID, Settings: settings}
+					prepared.ManifestBytes, err = json.Marshal(prepared.Manifest)
+					prepared.ManifestSize, prepared.ManifestSHA256 = artifacts.HashBytes(prepared.ManifestBytes)
+				}
+				return prepared, err
+			}
+			result, err := Run(context.Background(), Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}}, env)
+			var failure *reviewer.Error
+			if !errors.As(err, &failure) || failure.Provider != missing || failure.Classification != reviewer.AuthenticationRequired || !result.Failed || result.Completed || result.Reason != "normalizer_auth_missing" {
+				t.Fatalf("missing frozen stage auth lost its diagnosis: result=%+v err=%v", result, err)
+			}
+			if len(env.Store.(*memoryStore).objects) != 0 {
+				t.Fatal("stage auth failure uploaded run artifacts")
+			}
+		})
 	}
 }
 
@@ -164,43 +193,74 @@ func TestRunBuildsCodexImageForNormalizer(t *testing.T) {
 }
 
 func TestRunBuildsAndUsesFrozenStageAgentImages(t *testing.T) {
-	root := t.TempDir()
-	setupRepo(t, root, reviewer.Grok, reviewer.Claude, reviewer.Muse)
-	ids := []string{"abcdefghijklmnop", "aggregatenorm000", "grokattempt00000"}
-	var built []string
-	seen := map[string]string{}
-	env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
-		return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0600)
-	}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
-		seen[job.Operation] = job.Provider
-		if job.Image != containerrun.ImageName(job.Provider) || job.Auth != containerrun.AuthPath(root, job.Provider) || !slices.Contains(built, job.Provider) {
-			t.Errorf("stage ran without its configured image/auth: %+v; built=%v", job, built)
-		}
-		return writeApprovedNormalized(ctx, job)
-	})
-	env.Prepare = func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
-		prepared, err := writePrepared(t, req)
-		if err != nil {
-			return prepared, err
-		}
-		settings := reviewsettings.Defaults()
-		settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-		settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Muse, Selection: reviewsettings.Selection{Model: "fixture-model", Reasoning: "high"}}
-		prepared.Manifest.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: prepared.Manifest.Repository.ID, Settings: settings}
-		prepared.ManifestBytes, err = json.Marshal(prepared.Manifest)
-		if err != nil {
-			return prepared, err
-		}
-		prepared.ManifestSize, prepared.ManifestSHA256 = artifacts.HashBytes(prepared.ManifestBytes)
-		return prepared, nil
-	}
-	env.BuildImages = func(_ context.Context, _, _ string, providers []string) error {
-		built = append([]string(nil), providers...)
-		return nil
-	}
-	result, err := Run(context.Background(), Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}}, env)
-	if err != nil || result.Failed || !slices.Equal(built, []string{reviewer.Grok, reviewer.Claude, reviewer.Muse}) || seen[string(normalize.OpExtract)] != reviewer.Claude || seen[string(normalize.OpGroup)] != reviewer.Muse {
-		t.Fatalf("configured stages did not complete with their own images: built=%v stages=%v result=%+v err=%v", built, seen, result, err)
+	for _, tc := range []struct {
+		combination string
+		setupToken  bool
+	}{{reviewer.Muse, false}, {reviewer.Claude, false}, {reviewer.Claude, true}} {
+		t.Run(tc.combination+"/setup-token="+strconv.FormatBool(tc.setupToken), func(t *testing.T) {
+			root := t.TempDir()
+			setupRepo(t, root, reviewer.Grok, reviewer.Claude, reviewer.Muse)
+			if err := os.RemoveAll(containerrun.AuthPath(root, reviewer.Codex)); err != nil {
+				t.Fatal(err)
+			}
+			tokenFile := ""
+			if tc.setupToken {
+				tokenFile = filepath.Join(root, "claude-setup-token")
+				if err := os.WriteFile(tokenFile, []byte("synthetic-token"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(containerrun.AuthPath(root, reviewer.Claude)); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("MAR_CLAUDE_SETUP_TOKEN_FILE", tokenFile)
+			} else {
+				t.Setenv("MAR_CLAUDE_SETUP_TOKEN_FILE", "")
+			}
+			wantBuilt := []string{reviewer.Grok, reviewer.Claude}
+			if tc.combination != reviewer.Claude {
+				wantBuilt = append(wantBuilt, tc.combination)
+			}
+			ids := []string{"abcdefghijklmnop", "aggregatenorm000", "grokattempt00000"}
+			var built []string
+			seen := map[string]string{}
+			env := successEnv(t, root, ids, func(_ context.Context, job containerrun.Job) ([]int, error) {
+				return nil, os.WriteFile(filepath.Join(job.OutputDir, "native-output"), []byte("useful review\n"), 0600)
+			}, func(ctx context.Context, job containerrun.NormalizeJob) ([]int, error) {
+				seen[job.Operation] = job.Provider
+				if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != tokenFile {
+					t.Errorf("Claude stage lost setup-token source: %+v", job)
+				}
+				if job.Image != containerrun.ImageName(job.Provider) || job.Auth != containerrun.AuthPath(root, job.Provider) || !slices.Contains(built, job.Provider) {
+					t.Errorf("stage ran without its configured image/auth: %+v; built=%v", job, built)
+				}
+				return writeApprovedNormalized(ctx, job)
+			})
+			env.Prepare = func(_ context.Context, req prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+				prepared, err := writePrepared(t, req)
+				if err != nil {
+					return prepared, err
+				}
+				settings := reviewsettings.Defaults()
+				settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+				settings.Combination = &reviewsettings.AgentSelection{Agent: tc.combination, Selection: reviewsettings.Selection{Model: "fixture-model", Reasoning: "high"}}
+				prepared.Manifest.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: prepared.Manifest.Repository.ID, Settings: settings}
+				prepared.ManifestBytes, err = json.Marshal(prepared.Manifest)
+				if err != nil {
+					return prepared, err
+				}
+				prepared.ManifestSize, prepared.ManifestSHA256 = artifacts.HashBytes(prepared.ManifestBytes)
+				return prepared, nil
+			}
+			env.BuildImages = func(_ context.Context, _, _ string, providers []string) error {
+				built = append([]string(nil), providers...)
+				return nil
+			}
+			result, err := Run(context.Background(), Options{RepoRoot: root, Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}}, env)
+			if err != nil || result.Failed || !slices.Equal(built, wantBuilt) || seen[string(normalize.OpExtract)] != reviewer.Claude || seen[string(normalize.OpGroup)] != tc.combination {
+				t.Fatalf("configured stages did not complete with their own images: built=%v stages=%v result=%+v err=%v", built, seen, result, err)
+			}
+
+		})
 	}
 }
 

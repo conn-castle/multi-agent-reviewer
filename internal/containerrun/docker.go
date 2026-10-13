@@ -162,7 +162,7 @@ func dockerExitText(err error) string {
 // Run starts and waits for one provider container.
 func Run(ctx context.Context, job Job) ([]int, error) {
 	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
-		if err := validateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
+		if err := ValidateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
 			return nil, err
 		}
 		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "provider container could not start", RunArgs(job))
@@ -178,7 +178,7 @@ func Run(ctx context.Context, job Job) ([]int, error) {
 // RunNormalize starts and waits for one normalizer container.
 func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
 	if job.Provider == reviewer.Claude && job.ClaudeSetupTokenFile != "" {
-		if err := validateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
+		if err := ValidateClaudeSetupTokenFile(job.ClaudeSetupTokenFile); err != nil {
 			return nil, err
 		}
 		return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", NormalizeArgs(job))
@@ -191,7 +191,9 @@ func RunNormalize(ctx context.Context, job NormalizeJob) ([]int, error) {
 	return runNamedContainer(ctx, job.Name, job.Provider, job.OutputDir, "normalizer container could not start", NormalizeArgs(job))
 }
 
-func validateClaudeSetupTokenFile(path string) error {
+// ValidateClaudeSetupTokenFile checks the credential-file boundary before a
+// local review or container launch; it never reads or exposes the token.
+func ValidateClaudeSetupTokenFile(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil || !filepath.IsAbs(path) || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || strings.ContainsAny(path, ":\n\r") {
 		return reviewerClass(reviewer.AuthenticationRequired, reviewer.Claude, "auth-source", "Claude setup-token file must be a private regular file")

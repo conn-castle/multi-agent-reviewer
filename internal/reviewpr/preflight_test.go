@@ -9,7 +9,6 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -67,13 +66,6 @@ func TestRunPreflightFailuresNameTheirCauseBeforeAnyRunState(t *testing.T) {
 					t.Fatalf("detail=%+v err=%v", detail, err)
 				}
 			},
-		},
-		"codex auth missing": {
-			root: func(t *testing.T, root string) {
-				_ = os.RemoveAll(containerrun.AuthPath(root, reviewer.Codex))
-			},
-			detail: "codex auth-source: authentication_required: normalizer subscription auth source is absent",
-			reason: "codex_auth_missing",
 		},
 		"schemas missing": {
 			root:   func(t *testing.T, root string) { _ = os.RemoveAll(filepath.Join(root, "schemas")) },

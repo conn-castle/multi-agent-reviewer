@@ -157,9 +157,6 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 	if err := env.Store.HeadBucket(ctx, opts.Bucket); err != nil {
 		return Result{Reason: "bucket_unavailable"}, err
 	}
-	if err := requireCodexAuth(opts.RepoRoot); err != nil {
-		return Result{Reason: "codex_auth_missing"}, err
-	}
 	schemas, err := loadNormalizeSchemas(opts.RepoRoot)
 	if err != nil {
 		return Result{Reason: "schemas_unavailable"}, err
@@ -227,6 +224,12 @@ func Run(ctx context.Context, opts Options, env Env) (Result, error) {
 		return agg, err
 	}
 	agg.Prepared = prepared
+	// Stage credentials depend on the frozen run selection, available only
+	// after preparation. Check them before uploads, builds or native calls.
+	if err := requireStageAuth(opts.RepoRoot, prepared.Manifest); err != nil {
+		agg.Failed, agg.Reason = true, "normalizer_auth_missing"
+		return agg, err
+	}
 	if err := stage.UploadRun(ctx, env.Store, opts.Bucket, prepared, runDir); err != nil {
 		agg.Failed, agg.Reason = true, "upload_failed"
 		return agg, err

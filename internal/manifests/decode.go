@@ -434,7 +434,7 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 	// Historical grouping prompts retain the same host publication contract.
 	if current && m.Instruction != nil {
 		switch m.Instruction.Version {
-		case normalize.PreviousGroupingInstructionVersion, "duplicate-selection.v6", normalize.LegacyGroupingInstructionVersion, "duplicate-selection.v4":
+		case normalize.PreviousGroupingInstructionVersion, normalize.GroupingInstructionVersionV6, normalize.LegacyGroupingInstructionVersion, normalize.GroupingInstructionVersionV4:
 			instructionVersion = m.Instruction.Version
 		}
 	}

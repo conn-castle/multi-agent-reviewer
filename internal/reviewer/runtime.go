@@ -118,8 +118,9 @@ func ClassifyTerminalDiagnostic(provider string, notice []byte) (Classification,
 	// Agent Layer extracts the reason from Muse's terminal failure event, so
 	// that attested reason has neither the stderr prefix nor the stream envelope.
 	if provider == Muse {
-		if message, limited := museUsageLimitMessage(string(notice)); limited {
-			return UsageLimit, message, true
+		reason := strings.TrimPrefix(strings.TrimRight(string(notice), "\r\n"), "run ended with Failed: ")
+		if message, limited := museUsageLimitMessage(reason); limited {
+			return UsageLimit, "Muse " + message, true
 		}
 	}
 	return classifyProcessFailure(provider, ProcessResult{Stderr: notice})

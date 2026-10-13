@@ -231,6 +231,9 @@ func (s *settingsMemory) Save(_ context.Context, d reviewsettings.Document, revi
 	if revision != s.doc.Revision {
 		return reviewsettings.ErrConflict
 	}
+	if err := d.FreezeOverrides(s.doc.Defaults); err != nil {
+		return errors.Join(reviewsettings.ErrInvalid, err)
+	}
 	d.Revision++
 	s.doc = d
 	s.saves++

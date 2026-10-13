@@ -217,6 +217,38 @@ func TestFinalizeChecksFrozenCombinationSelection(t *testing.T) {
 	}
 }
 
+func TestFinalizeRecordsFailedCombinationBeforeInputOnlyWithVerifiedSelection(t *testing.T) {
+	for _, change := range []string{"historical Codex", "matching Claude", "omitted Claude agent", "mismatched model"} {
+		t.Run(change, func(t *testing.T) {
+			fx := newFixture(t)
+			settings := reviewsettings.Defaults()
+			if change != "historical Codex" {
+				settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+				fx.norm.Agent, fx.norm.Model, fx.norm.Reasoning = reviewer.Claude, "sonnet", "high"
+			}
+			fx.run.Settings = &reviewsettings.Snapshot{RepositoryID: fx.run.Repository.ID, Revision: 1, Settings: settings}
+			fx.putAll()
+			fx.norm.Outcome, fx.norm.Classification = "failed", string(reviewer.InvalidRequest)
+			fx.norm.Input, fx.norm.NormalizedOutput, fx.norm.CallLog, fx.norm.Instruction, fx.norm.OutputSchema, fx.norm.Warnings = nil, nil, nil, nil, nil, nil
+			switch change {
+			case "historical Codex", "omitted Claude agent":
+				fx.norm.Agent = ""
+			case "mismatched model":
+				fx.norm.Model = "other-model"
+			}
+			fx.putJSON(manifests.NormalizationAttemptPath(fx.normID), fx.norm)
+			if change == "omitted Claude agent" || change == "mismatched model" {
+				requireRejected(t, fx, "does not match the combination selection")
+				return
+			}
+			result, pub, db, err := runFixture(fx)
+			if err != nil || result.Outcome != "failed" || pub.Creates != 0 || len(db.Runs) != 1 {
+				t.Fatalf("valid early failure was not recorded: result=%+v creates=%d history=%d err=%v", result, pub.Creates, len(db.Runs), err)
+			}
+		})
+	}
+}
+
 func TestFinalizeVerifiesEveryMandatoryExtractionArtifact(t *testing.T) {
 	for _, tc := range []struct {
 		name, object, want string

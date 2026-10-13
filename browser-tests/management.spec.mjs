@@ -22,7 +22,7 @@ test.beforeAll(async () => {
   if (generated.error || generated.status !== 0) {
     throw new Error(`management page fixture generation failed: ${generated.error?.message ?? generated.stderr}`);
   }
-  pages = Object.fromEntries(['license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-stage-switch-error', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
+  pages = Object.fromEntries(['license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-empty-synthesis', 'settings-legacy-installation-error', 'settings-stage-switch-error', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
     .map(name => [name, readFileSync(join(fixtures, `${name}.html`), 'utf8')]));
   headers = Object.fromEntries(Object.keys(pages).map(name => [name, JSON.parse(readFileSync(join(fixtures, `${name}.headers.json`), 'utf8'))]));
   const assets = {
@@ -49,7 +49,7 @@ test.beforeAll(async () => {
       response.end();
       return;
     }
-    const status = key === 'license-start' ? 303 : key === 'settings-stage-switch-error' ? 400 : key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') || key.endsWith('-unconfirmed') ? 503 : 200;
+    const status = key === 'license-start' ? 303 : ['settings-stage-switch-error', 'settings-legacy-installation-error'].includes(key) ? 400 : key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') || key.endsWith('-unconfirmed') ? 503 : 200;
     response.writeHead(status, { ...headers[key], 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(pages[key]);
   });
@@ -1089,6 +1089,52 @@ for (const javaScriptEnabled of [true, false]) {
     }
   });
 }
+
+test('empty legacy synthesis fields show inherited independent stage blocks and restore saved defaults', async ({ page }) => {
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-empty-synthesis`);
+  for (const block of ['reviewers', 'followups', '_normalization', '_combination']) await expect(page.locator(`[name=${block}_inherit]`)).toBeChecked();
+  await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+  await expect(page.locator('#_normalization_agent')).toHaveValue('claude');
+  await expect(page.locator('#_normalization_model')).toHaveValue('sonnet');
+  await expect(page.locator('#_normalization_model')).toBeDisabled();
+  await expect(page.locator('#_normalization_source')).toHaveText('Inherited from installation');
+  await expect(page.locator('#_combination_agent')).toHaveValue('muse');
+  await expect(page.locator('#_combination_model')).toHaveValue('muse-spark-1.3');
+  await expect(page.locator('#_combination_source')).toHaveText('Inherited from installation');
+  await page.locator('[name=_normalization_inherit]').uncheck();
+  await page.locator('#_normalization_agent').selectOption('codex');
+  await expect(page.locator('#_normalization_model')).toHaveValue('');
+  await page.locator('#_normalization_model').selectOption('gpt-6.1-sol');
+  await page.getByRole('button', { name: 'Reset Normalization settings to installation', exact: true }).click();
+  await expect(page.locator('#_normalization_agent')).toHaveValue('claude');
+  await expect(page.locator('#_normalization_model')).toHaveValue('sonnet');
+  await expect(page.locator('#_normalization_reasoning')).toHaveValue('high');
+  await expect(page.locator('#_combination_model')).toHaveValue('muse-spark-1.3');
+  await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+});
+
+test('rejected legacy installation draft retains edits with saved stage-default metadata and can submit a repair', async ({ page }) => {
+  await page.goto(`${baseURL}/settings?fixture=settings-legacy-installation-error`);
+  await expect(page.locator('[name=reviewer_list_version]')).toHaveValue('4');
+  for (const stage of ['_normalization', '_combination']) {
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('bad model');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('high');
+    await expect(page.locator(`#${stage}_model`)).toHaveAttribute('data-default', 'gpt-5.6-luna');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveAttribute('data-default', 'low');
+    await page.locator(`#${stage}_model`).selectOption('gpt-6.1-sol');
+  }
+  await expect(page.locator('#codex_model')).toHaveValue('gpt-5.6-luna');
+  const submitted = page.waitForRequest(request => request.method() === 'POST');
+  await page.getByRole('button', { name: 'Save installation defaults', exact: true }).click();
+  const body = new URLSearchParams((await submitted).postData());
+  for (const stage of ['_normalization', '_combination']) {
+    expect(body.get(`${stage}_model`)).toBe('gpt-6.1-sol');
+    expect(body.get(`${stage}_reasoning`)).toBe('high');
+  }
+  expect(body.has('synthesis_model')).toBe(false);
+  expect(body.get('codex_model')).toBe('gpt-5.6-luna');
+});
 
 test('no-JavaScript customization submits the entire displayed inherited blocks',async({browser})=>{
  const context=await browser.newContext({javaScriptEnabled:false});

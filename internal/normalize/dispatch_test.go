@@ -631,14 +631,21 @@ func TestMuseDispatchFailureUsesAttestedTerminalQuotaReason(t *testing.T) {
 		want   reviewer.Classification
 	}{
 		{"muse dispatch did not complete: " + quota, reviewer.UsageLimit},
+		{"muse dispatch did not complete: " + quota + "\n", reviewer.UsageLimit},
+		{"muse exited with code 1; last provider error: " + quota + "\r\n", reviewer.UsageLimit},
 		{"muse exited with code 1; last provider error: " + quota, reviewer.UsageLimit},
 		{"muse exited with code 1; last provider error: run ended with Failed: " + quota, reviewer.UsageLimit},
 		{"prompt quoted " + quota, reviewer.NativeFailed},
 		{"muse dispatch did not complete: generic 429", reviewer.NativeFailed},
 		{"muse exited with code 1; last provider error: stream disconnected; quoted " + quota, reviewer.NativeFailed},
+		{"muse dispatch did not complete: " + quota + "\nquoted prose", reviewer.NativeFailed},
 	} {
-		if got := reviewer.Classify(dispatchFailureForAgent(reviewer.Muse, dispatchObservation{State: "failed", Error: tc.notice})); got != tc.want {
+		err := dispatchFailureForAgent(reviewer.Muse, dispatchObservation{State: "failed", Error: tc.notice})
+		if got := reviewer.Classify(err); got != tc.want {
 			t.Fatalf("%q classified %s; want %s", tc.notice, got, tc.want)
+		}
+		if tc.want == reviewer.UsageLimit && !strings.Contains(reviewer.FailureMessage(err), "Muse subscription quota was exhausted") {
+			t.Fatalf("terminal quota diagnostic did not identify Muse: %v", err)
 		}
 	}
 }

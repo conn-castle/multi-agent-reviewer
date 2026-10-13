@@ -40,6 +40,10 @@ func (o Override) ReviewersCustomized() bool {
 	return o.Instances != nil || o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || len(o.Reviewers) > 0
 }
 
+func (o Override) needsFreeze() bool {
+	return o.Instances == nil && o.ReviewersCustomized() || !o.ExplicitSynthesis().Empty() || o.NormalizationFields.partial() || o.CombinationFields.partial()
+}
+
 // FreezeOverrides converts mutable repository settings to complete independent
 // blocks. priorDefaults must be the installation defaults before this write.
 // Loading and resolving released documents do not perform this migration.
@@ -51,12 +55,9 @@ func (d *Document) FreezeOverrides(priorDefaults Settings) error {
 	}
 	converted := make(map[string]Override, len(d.Repositories))
 	for id, o := range d.Repositories {
-		legacyList := o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || len(o.Reviewers) > 0
-		legacyStages := o.Synthesis != nil || o.SynthesisFields != nil
-		partial := func(fields *AgentSelectionOverride) bool {
-			return fields != nil && !fields.Empty() && (fields.Agent == nil || fields.Model == nil || fields.Reasoning == nil)
-		}
-		if legacyList || legacyStages || partial(o.NormalizationFields) || partial(o.CombinationFields) {
+		legacyList := o.Instances == nil && o.ReviewersCustomized()
+		legacyStages := !o.ExplicitSynthesis().Empty()
+		if legacyList || legacyStages || o.NormalizationFields.partial() || o.CombinationFields.partial() {
 			repositoryID, err := strconv.ParseInt(id, 10, 64)
 			if err != nil {
 				return failure.New("invalid repository identity")
@@ -75,10 +76,10 @@ func (d *Document) FreezeOverrides(priorDefaults Settings) error {
 			complete := func(selection AgentSelection) *AgentSelectionOverride {
 				return &AgentSelectionOverride{Agent: &selection.Agent, Model: &selection.Model, Reasoning: &selection.Reasoning}
 			}
-			if legacyStages || partial(o.NormalizationFields) {
+			if legacyStages || o.NormalizationFields.partial() {
 				o.NormalizationFields = complete(effective.NormalizationSelection())
 			}
-			if legacyStages || partial(o.CombinationFields) {
+			if legacyStages || o.CombinationFields.partial() {
 				o.CombinationFields = complete(effective.CombinationSelection())
 			}
 			o.Synthesis, o.SynthesisFields = nil, nil

@@ -201,6 +201,30 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 	}
 }
 
+func TestModernSettingsSaveNeedsOnlyConditionalWrite(t *testing.T) {
+	ctx := context.Background()
+	db := &database{}
+	store := DynamoStore{API: db, Table: "settings"}
+	if err := store.Save(ctx, Empty(), 0); err != nil {
+		t.Fatal(err)
+	}
+	d, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := 0
+	d.Repositories["42"] = Override{Name: "acme/widget", AutomaticFollowups: &limit}
+	// A current complete document can save even if subsequent reads are down;
+	// revision safety remains the conditional write's responsibility.
+	db.fail = true
+	if err := store.Save(ctx, d, 1); err != nil {
+		t.Fatal("modern write depended on another read", err)
+	}
+	if err := store.Save(ctx, d, 1); !errors.Is(err, ErrConflict) {
+		t.Fatal("write-only stale update lost its revision guard", err)
+	}
+}
+
 // Callers log these errors as the specific cause, so every message must be
 // MAR-authored and the SDK cause must stay classifiable but out of the text.
 func TestFailuresAreAuthoredAndKeepCauses(t *testing.T) {

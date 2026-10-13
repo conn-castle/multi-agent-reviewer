@@ -26,11 +26,14 @@ const (
 	legacyExtractionSchemaVersion        = "source-extraction.v4"
 	ExtractionInstructionVersion         = "source-extraction.v9"
 	PreviousExtractionInstructionVersion = "source-extraction.v8"
+	ExtractionInstructionVersionV7       = "source-extraction.v7"
 	LegacyExtractionInstructionVersion   = "source-extraction.v6"
 	GroupingSchemaVersion                = "duplicate-selection.v2"
 	GroupingInstructionVersion           = "duplicate-selection.v8"
 	PreviousGroupingInstructionVersion   = "duplicate-selection.v7"
+	GroupingInstructionVersionV6         = "duplicate-selection.v6"
 	LegacyGroupingInstructionVersion     = "duplicate-selection.v5"
+	GroupingInstructionVersionV4         = "duplicate-selection.v4"
 )
 
 const extractionSchema = `{"type":"object","additionalProperties":false,"required":["version","source_sha256","next_id","complete","selections"],"properties":{"version":{"const":"source-extraction.v5"},"source_sha256":{"type":"string"},"next_id":{"type":"integer","minimum":1},"complete":{"const":true},"selections":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","start_index","end_index"],"properties":{"id":{"type":"string"},"kind":{"enum":["finding","context"]},"start_index":{"type":"integer","minimum":0},"end_index":{"type":"integer","minimum":1},"comment":{"type":"string"},"reason":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer","minimum":1},"side":{"enum":["LEFT","RIGHT"]},"quote":{"type":"string"},"code_sources":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["start_index","end_index"],"properties":{"start_index":{"type":"integer","minimum":0},"end_index":{"type":"integer","minimum":1}}}}}}}}`

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -1026,5 +1027,76 @@ func TestLegacyHTTPFailedDraftRendersCurrentIndependentBlockControls(t *testing.
 	snapshot, err := store.doc.Resolve(42)
 	if err != nil || snapshot.Settings.NormalizationSelection().Model != "retained-model" || snapshot.Settings.CombinationSelection() != store.doc.Defaults.CombinationSelection() || store.doc.Repositories["42"].ReviewersCustomized() {
 		t.Fatal("draft retry/reset crossed block boundaries", snapshot, err)
+	}
+}
+
+func TestEmptySynthesisFieldsRenderInheritedStageBlocksAndSurviveOtherRepositorySave(t *testing.T) {
+	f := newFixture(t)
+	d := reviewsettings.Empty()
+	d.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+	d.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", SynthesisFields: &reviewsettings.SelectionOverride{}}
+	store := &settingsMemory{doc: d}
+	f.h.Settings = store
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}, {ID: 43, Name: "acme/other"}}}, nil
+	}
+	cookie := f.login(t)
+	page := f.request("GET", "/settings?repository=42", nil, cookie)
+	for _, stage := range []string{"_normalization", "_combination"} {
+		control := regexp.MustCompile(`<input[^>]*name="` + stage + `_inherit"[^>]*>`).FindString(page.Body.String())
+		if !strings.Contains(control, "checked") || !strings.Contains(page.Body.String(), `id="`+stage+`_source">Inherited from installation`) {
+			t.Fatal("empty shared override appears customized", page.Body.String())
+		}
+	}
+	form := blockSettingsForm(csrf(t, page), 0, d.Defaults)
+	form.Set("repository", "43")
+	form.Del("followups_inherit")
+	form.Set("automatic_followups", "0")
+	if response := f.request("POST", "/settings", form, cookie); response.Code != 303 {
+		t.Fatal("unrelated settings save failed", response.Code, response.Body.String())
+	}
+	if override := store.doc.Repositories["42"]; override.NormalizationFields != nil || override.CombinationFields != nil {
+		t.Fatal("unrelated save froze the empty shared override", override)
+	}
+}
+
+func TestLegacyInstallationFailedDraftUsesSavedStageDefaults(t *testing.T) {
+	for _, invalid := range []bool{false, true} {
+		t.Run(strconv.FormatBool(invalid), func(t *testing.T) {
+			f := newFixture(t)
+			store := &settingsMemory{doc: reviewsettings.Empty()}
+			f.h.Settings = store
+			cookie := f.login(t)
+			page := f.request("GET", "/settings", nil, cookie)
+			form := blockSettingsForm(csrf(t, page), 0, store.doc.Defaults)
+			form.Set("reviewer_list_version", "2")
+			form.Del("repository")
+			for _, key := range []string{"reviewers_inherit", "followups_inherit", "_normalization_inherit", "_combination_inherit"} {
+				form.Del(key)
+			}
+			model := "retained-draft"
+			want := 503
+			if invalid {
+				model, want = "bad model", 400
+			} else {
+				store.err = errors.New("storage offline")
+			}
+			form.Set("synthesis_model", model)
+			form.Set("synthesis_reasoning", "high")
+			response := f.request("POST", "/settings", form, cookie)
+			if response.Code != want {
+				t.Fatal("unexpected failed draft response", response.Code, response.Body.String())
+			}
+			for _, stage := range []string{"_normalization", "_combination"} {
+				selectTag := regexp.MustCompile(`<select[^>]*id="` + stage + `_model"[^>]*>`).FindString(response.Body.String())
+				if !strings.Contains(selectTag, `data-default="gpt-5.6-luna"`) || !strings.Contains(response.Body.String(), `name="`+stage+`_model_custom" class="custom-choice" value="`+model+`" data-default="gpt-5.6-luna"`) {
+					t.Fatal("draft replaced saved stage-default metadata", response.Body.String())
+				}
+			}
+			if store.doc.Revision != 0 || store.doc.Defaults.Synthesis.Model != "gpt-5.6-luna" {
+				t.Fatal("failed draft changed saved defaults")
+			}
+		})
 	}
 }

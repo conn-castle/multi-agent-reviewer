@@ -265,8 +265,12 @@ func TestDefaultsWriteFreezesReleasedSparseBlocksAgainstPreviousDefaults(t *test
 	loaded.Defaults.Normalization = &AgentSelection{Agent: "claude", Selection: Selection{Model: "new-normalizer", Reasoning: "high"}}
 	loaded.Defaults.Combination = &AgentSelection{Agent: "muse", Selection: Selection{Model: "new-combiner", Reasoning: "high"}}
 	loaded.Defaults.AutomaticFollowups = ptr(4)
+	reads := db.reads
 	if err := store.Save(context.Background(), loaded, 7); err != nil {
 		t.Fatal(err)
+	}
+	if db.reads != reads+1 {
+		t.Fatal("legacy migration must read the saved defaults exactly once")
 	}
 	saved, err := store.Load(context.Background())
 	if err != nil {
@@ -290,5 +294,61 @@ func TestDefaultsWriteFreezesReleasedSparseBlocksAgainstPreviousDefaults(t *test
 	unchanged, _ := json.Marshal(before)
 	if !bytes.Equal(history, unchanged) {
 		t.Fatal("frozen run snapshot changed")
+	}
+}
+
+func TestEmptySynthesisFieldsKeepInheritanceThroughUnrelatedAndDefaultsWrites(t *testing.T) {
+	for _, migrateSibling := range []bool{false, true} {
+		t.Run(strconv.FormatBool(migrateSibling), func(t *testing.T) {
+			d := Empty()
+			d.Revision = 7
+			d.Defaults.Normalization = &AgentSelection{Agent: "claude", Selection: Selection{Model: "sonnet", Reasoning: "high"}}
+			d.Defaults.Combination = &AgentSelection{Agent: "muse", Selection: Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+			d.Repositories["42"] = Override{Name: "acme/widget", SynthesisFields: &SelectionOverride{}, AutomaticFollowups: ptr(0)}
+			other := Override{Name: "acme/other"}
+			if migrateSibling {
+				other.ReviewerFields = map[string]InstanceOverride{"codex": {Provider: "codex", SelectionOverride: SelectionOverride{Model: ptr("private-model")}}}
+			}
+			d.Repositories["43"] = other
+			raw, _ := json.Marshal(d)
+			db := &database{item: map[string]types.AttributeValue{"data": &types.AttributeValueMemberS{Value: string(raw)}, "revision": &types.AttributeValueMemberN{Value: "7"}}}
+			store := DynamoStore{API: db, Table: "settings"}
+			loaded, err := store.Load(context.Background())
+			if err != nil || db.item["data"].(*types.AttributeValueMemberS).Value != string(raw) {
+				t.Fatal("read changed the released document", err)
+			}
+			before, err := loaded.Resolve(42)
+			if err != nil || before.Settings.NormalizationSelection() != d.Defaults.NormalizationSelection() || before.Settings.CombinationSelection() != d.Defaults.CombinationSelection() {
+				t.Fatal("empty shared fields replaced inherited stage agents", before, err)
+			}
+			other.AutomaticFollowups = ptr(2)
+			loaded.Repositories["43"] = other
+			if err := store.Save(context.Background(), loaded, 7); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err = store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o := loaded.Repositories["42"]; o.NormalizationFields != nil || o.CombinationFields != nil {
+				t.Fatal("unrelated save froze empty stage overrides", o)
+			}
+			loaded.Defaults.Normalization = &AgentSelection{Agent: "grok", Selection: Selection{Model: "grok-4.7", Reasoning: "low"}}
+			loaded.Defaults.Combination = &AgentSelection{Agent: "claude", Selection: Selection{Model: "opus", Reasoning: "max"}}
+			if err := store.Save(context.Background(), loaded, 8); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := saved.Resolve(42)
+			if err != nil || after.Settings.NormalizationSelection() != loaded.Defaults.NormalizationSelection() || after.Settings.CombinationSelection() != loaded.Defaults.CombinationSelection() || after.Settings.FollowupLimit() != 0 {
+				t.Fatal("empty override stopped following defaults or changed its sibling block", after, err)
+			}
+			if before.Settings.NormalizationSelection() != d.Defaults.NormalizationSelection() || before.Settings.CombinationSelection() != d.Defaults.CombinationSelection() {
+				t.Fatal("prior snapshot was rewritten")
+			}
+		})
 	}
 }
