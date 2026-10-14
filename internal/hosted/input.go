@@ -195,6 +195,7 @@ func validateRoster(input ExecutionInput) error {
 
 func compactExecution(input ExecutionInput, ident manifests.FixedObjectIdentity) ([]byte, error) {
 	input.StoredInput = &ident
+	input.StageAgents = cloudstage.StageAgentsFor(input.Settings)
 	input.Settings = nil
 	input.Deployment = nil
 	return workflowPayload(input)

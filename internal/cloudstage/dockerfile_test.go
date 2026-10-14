@@ -15,7 +15,7 @@ import (
 func TestNormalizationRuntimeHelpers(t *testing.T) {
 	image := os.Getenv("MAR_NORMALIZATION_IMAGE")
 	if image == "" {
-		t.Skip("MAR_NORMALIZATION_IMAGE must name a built candidate Codex image")
+		t.Skip("MAR_NORMALIZATION_IMAGE must name a built candidate provider image")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -58,7 +58,7 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 	if image == "" {
 		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
 	}
-	helper, err := filepath.Abs("testdata/grok-1.0.50/host.py")
+	helper, err := filepath.Abs("testdata/grok-1.0.52/host.py")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,9 +71,9 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 		"--entrypoint", "python3", image, "-")
 	cmd.Stdin = strings.NewReader(`import errno, json, os, pathlib, re, stat, subprocess
 assert os.getuid() == 65532
-assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.50', 'Recapture the vendor helper when upgrading Grok'
+assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.52', 'Recapture the vendor helper when upgrading Grok'
 version = subprocess.check_output(['grok', '--version'], text=True).strip()
-assert re.search(r'\b1\.0\.50\b', version), version
+assert re.search(r'\b1\.0\.52\b', version), version
 assert not os.environ.get('USER') and not os.environ.get('USERNAME')
 try:
     pathlib.Path('/opt/mar/root-write-probe').write_text('must fail')
@@ -157,7 +157,7 @@ func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
 	}
 	runtime := text[runtimeIdx:aliasIdx]
 	if !strings.Contains(runtime, "COPY schemas /opt/mar/schemas") {
-		t.Fatal("runtime-deps does not copy schemas; the Codex normalizer image would lack /opt/mar/schemas")
+		t.Fatal("runtime-deps does not copy schemas; provider normalizer images would lack /opt/mar/schemas")
 	}
 	if strings.Contains(text[trustedIdx:codexIdx], "COPY schemas /opt/mar/schemas") {
 		t.Fatal("trusted image redundantly copies schemas already present in runtime-deps")

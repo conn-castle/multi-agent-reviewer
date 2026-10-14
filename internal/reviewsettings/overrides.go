@@ -2,6 +2,7 @@ package reviewsettings
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -31,7 +32,71 @@ func (o InstanceOverride) Empty() bool {
 	return o.Label == nil && o.Enabled == nil && o.SelectionOverride.Empty()
 }
 func (o Override) Empty() bool {
-	return o.Instances == nil && len(o.Reviewers) == 0 && o.Synthesis == nil && o.AutomaticFollowups == nil && o.ReviewerOrder == nil && len(o.ReviewerFields) == 0 && (o.SynthesisFields == nil || o.SynthesisFields.Empty())
+	return o.Instances == nil && len(o.Reviewers) == 0 && o.Synthesis == nil && o.AutomaticFollowups == nil && o.ReviewerOrder == nil && len(o.ReviewerFields) == 0 && (o.SynthesisFields == nil || o.SynthesisFields.Empty()) && (o.NormalizationFields == nil || o.NormalizationFields.Empty()) && (o.CombinationFields == nil || o.CombinationFields.Empty())
+}
+
+// ReviewersCustomized includes released sparse and provider-map overrides.
+func (o Override) ReviewersCustomized() bool {
+	return o.Instances != nil || o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || len(o.Reviewers) > 0
+}
+
+func (o Override) needsFreeze() bool {
+	return o.Instances == nil && o.ReviewersCustomized() || !o.ExplicitSynthesis().Empty() || o.NormalizationFields.partial() || o.CombinationFields.partial()
+}
+
+func (d Document) needsFreeze() bool {
+	for _, override := range d.Repositories {
+		if override.needsFreeze() {
+			return true
+		}
+	}
+	return false
+}
+
+// FreezeOverrides converts mutable repository settings to complete independent
+// blocks. priorDefaults must be the installation defaults before this write.
+// Loading and resolving released documents do not perform this migration.
+func (d *Document) FreezeOverrides(priorDefaults Settings) error {
+	prior := *d
+	prior.Defaults = priorDefaults
+	if err := prior.validateStored(); err != nil {
+		return err
+	}
+	converted := make(map[string]Override, len(d.Repositories))
+	for id, o := range d.Repositories {
+		if o.needsFreeze() {
+			legacyList := o.Instances == nil && o.ReviewersCustomized()
+			legacyStages := !o.ExplicitSynthesis().Empty()
+			repositoryID, err := strconv.ParseInt(id, 10, 64)
+			if err != nil {
+				return failure.New("invalid repository identity")
+			}
+			effective, err := prior.resolve(repositoryID)
+			if err != nil {
+				// Already-unresolvable history has no effective values to freeze.
+				// Preserve it intact; Validate/Resolve still report its repair error.
+				converted[id] = o
+				continue
+			}
+			if legacyList {
+				o.Instances = append([]Instance{}, effective.ReviewerInstances()...)
+				o.ReviewerOrder, o.ReviewerFields, o.Reviewers = nil, nil, nil
+			}
+			complete := func(selection AgentSelection) *AgentSelectionOverride {
+				return &AgentSelectionOverride{Agent: &selection.Agent, Model: &selection.Model, Reasoning: &selection.Reasoning}
+			}
+			if legacyStages || o.NormalizationFields.partial() {
+				o.NormalizationFields = complete(effective.NormalizationSelection())
+			}
+			if legacyStages || o.CombinationFields.partial() {
+				o.CombinationFields = complete(effective.CombinationSelection())
+			}
+			o.Synthesis, o.SynthesisFields = nil, nil
+		}
+		converted[id] = o
+	}
+	d.Repositories = converted
+	return nil
 }
 
 func (o SelectionOverride) apply(s *Selection) {
@@ -67,6 +132,13 @@ func (o SelectionOverride) validate(provider string) error {
 }
 
 func (o Override) validateSparse() error {
+	for _, fields := range []*AgentSelectionOverride{o.NormalizationFields, o.CombinationFields} {
+		if fields != nil {
+			if err := fields.validate(); err != nil {
+				return err
+			}
+		}
+	}
 	if (o.ReviewerOrder != nil || len(o.ReviewerFields) > 0) && (o.Instances != nil || len(o.Reviewers) > 0) {
 		return failure.New("choose sparse reviewer overrides or a historical reviewer format")
 	}

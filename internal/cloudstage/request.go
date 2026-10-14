@@ -42,6 +42,7 @@ type ProviderWork struct {
 }
 
 type PrepareRequest struct {
+	StageAgents            *StageAgents                   `json:"stage_agents,omitempty"`
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
 	Deployment             *manifests.FixedObjectIdentity `json:"deployment,omitempty"`
@@ -72,6 +73,7 @@ type ReviewRequest struct {
 // ExtractRequest identifies one branch's extraction. It carries identities
 // only: the source, model and reasoning come from committed run artifacts.
 type ExtractRequest struct {
+	Agent                  string `json:"agent,omitempty"`
 	ProductOutcome         string `json:"product_outcome,omitempty"`
 	RunID                  string `json:"run_id"`
 	Bucket                 string `json:"bucket"`
@@ -83,6 +85,7 @@ type ExtractRequest struct {
 }
 
 type NormalizeRequest struct {
+	Agent                  string                         `json:"agent,omitempty"`
 	StoredInputPath        string                         `json:"stored_input_path,omitempty"`
 	Recovery               *RecoveryReference             `json:"recovery,omitempty"`
 	StoredInput            *manifests.FixedObjectIdentity `json:"stored_input,omitempty"`
@@ -288,6 +291,11 @@ func DecodeAuth(raw []byte) (AuthRequest, error) {
 }
 
 func validatePrepare(req PrepareRequest) error {
+	if req.StageAgents != nil {
+		if err := req.StageAgents.Validate(); err != nil {
+			return err
+		}
+	}
 	if req.Deployment != nil {
 		if _, err := deployment.Key(*req.Deployment); err != nil {
 			return err

@@ -56,6 +56,7 @@
         }
       }
     },
+    "agent": {"type": "string", "enum": ["codex", "claude", "antigravity", "grok", "muse"]},
     "model": {
       "type": "string",
       "minLength": 1
@@ -352,7 +353,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "enum": ["duplicate-selection.v4", "duplicate-selection.v5"]
+          "enum": ["duplicate-selection.v4", "duplicate-selection.v5", "duplicate-selection.v6", "duplicate-selection.v7", "duplicate-selection.v8"]
         }
       }
     },

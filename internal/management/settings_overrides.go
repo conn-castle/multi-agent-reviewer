@@ -2,19 +2,59 @@ package management
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-type inheritanceField struct {
-	ID, Name                         string
-	Repository, Available, Inherited bool
-}
-
-func (row settingsRow) Field(name string) inheritanceField {
-	return inheritanceField{ID: row.ID + "_" + name, Name: strings.ReplaceAll(name, "_", " "), Repository: row.Repository, Available: row.HasDefault, Inherited: row.Fields[name]}
+// The current form expresses whole blocks. Reuse the released row parser for
+// input validation, but never expose or accept its per-field inheritance in v4.
+func parseBlockSettings(r *http.Request, doc reviewsettings.Document, v *settingsView) reviewsettings.Override {
+	values := make(url.Values, len(r.PostForm))
+	allowed := map[string]bool{"reviewers_inherit": true, "followups_inherit": true, "_normalization_inherit": true, "_combination_inherit": true}
+	for key, entries := range r.PostForm {
+		if strings.HasSuffix(key, "_inherit") && !allowed[key] {
+			v.Error = "Individual fields no longer inherit independently. Reload settings and choose a complete block."
+		}
+		values[key] = append([]string(nil), entries...)
+	}
+	reset := values.Get("reset_field")
+	if reset != "" && reset != "followups" {
+		if reset != "_normalization" && reset != "_combination" {
+			v.Error = "Invalid settings block reset. Reload settings before retrying."
+		} else {
+			values.Set(reset+"_inherit", "on")
+			values.Del("reset_field")
+		}
+	}
+	inheritList := values.Get("reviewers_inherit") == "on" || values.Get("reset_list") == "on"
+	for _, item := range doc.Defaults.ReviewerInstances() {
+		if inheritList {
+			for _, field := range []string{"label", "enabled", "model", "reasoning", "review_intensity"} {
+				values.Set(item.ID+"_"+field+"_inherit", "on")
+			}
+		}
+	}
+	for _, id := range []string{"_normalization", "_combination"} {
+		if values.Get(id+"_inherit") == "on" {
+			for _, field := range []string{"agent", "model", "reasoning"} {
+				values.Set(id+"_"+field+"_inherit", "on")
+			}
+		}
+	}
+	copyRequest := *r
+	copyRequest.PostForm = values
+	o := parseSparseSettings(&copyRequest, doc, v)
+	for i := range v.Rows {
+		row := &v.Rows[i]
+		row.Inherited = inheritList
+		if row.Synthesis {
+			row.Inherited = values.Get(row.ID+"_inherit") == "on"
+		}
+	}
+	return o
 }
 
 // parseSparseSettings records form intent. Disabled inherited controls are never
@@ -25,7 +65,7 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 	if reset != "" && reset != "followups" {
 		valid := false
 		for _, row := range v.Rows {
-			for _, field := range []string{"label", "enabled", "model", "reasoning", "review_intensity"} {
+			for _, field := range []string{"label", "enabled", "agent", "model", "reasoning", "review_intensity"} {
 				if reset == row.ID+"_"+field {
 					valid = true
 				}
@@ -60,8 +100,12 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 		o.ReviewerOrder = &order
 	}
 	originalProviders := map[string]string{}
+	previousStages := map[string]reviewsettings.AgentSelection{}
 	for _, row := range v.Rows {
 		originalProviders[row.ID] = row.Provider
+		if row.Synthesis {
+			previousStages[row.ID] = reviewsettings.AgentSelection{Agent: row.Provider, Selection: reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}}
+		}
 	}
 	v.Rows = nil
 	addRow := func(id string, synthesis bool) {
@@ -93,7 +137,7 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 		missingRow := !synthesis && exists && !r.PostForm.Has(id+"_provider") && v.ReviewersInherited
 		storedFields := reviewsettings.InstanceOverride{}
 		if missingRow {
-			// Reset changes membership/order only. A missing matching row keeps
+			// Released v2/v3 forms reset membership/order only. A missing row keeps
 			// its stored field intent; a different provider is a local identity.
 			storedFields = doc.Repositories[strconv.FormatInt(v.Repository.ID, 10)].ExplicitFields(id)
 			if storedFields.Provider != defaults.Provider {
@@ -203,7 +247,25 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 	for _, id := range order {
 		addRow(id, false)
 	}
-	addRow("synthesis", true)
+	if v.LegacyStageForm {
+		addRow("synthesis", true)
+	} else {
+		for _, row := range agentSettingsRows(doc.Defaults, doc.Defaults, reviewsettings.Override{}, true) {
+			fields := readAgentSettingsRow(r, &row, true, previousStages[row.ID])
+			if row.Error != "" {
+				v.Error = "Settings were not saved. Check the highlighted rows below."
+				v.HasFieldErrors = true
+			}
+			if !fields.Empty() {
+				if row.ID == "_normalization" {
+					o.NormalizationFields = &fields
+				} else {
+					o.CombinationFields = &fields
+				}
+			}
+			v.Rows = append(v.Rows, row)
+		}
+	}
 	v.FollowupsInherited = inherit("followups")
 	if v.FollowupsInherited {
 		v.Followups = v.DefaultFollowups

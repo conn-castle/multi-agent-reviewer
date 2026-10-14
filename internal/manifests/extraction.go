@@ -50,6 +50,7 @@ const (
 // ExtractionAttempt is the immutable per-source extraction completion marker.
 // It is written last, after every object it references.
 type ExtractionAttempt struct {
+	Agent                  string                      `json:"agent,omitempty"`
 	SchemaVersion          string                      `json:"schema_version"`
 	RunID                  string                      `json:"run_id"`
 	ReviewerID             string                      `json:"reviewer_id,omitempty"`
@@ -146,6 +147,9 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 			return fmt.Errorf("extraction source identity is invalid")
 		}
 	}
+	if m.Agent != "" && !reviewsettings.Known(m.Agent) {
+		return fmt.Errorf("extraction agent is invalid")
+	}
 	if (m.Model == "") != (m.Reasoning == "") || strings.TrimSpace(m.Model) != m.Model || strings.TrimSpace(m.Reasoning) != m.Reasoning {
 		return fmt.Errorf("extraction attempt model is invalid")
 	}
@@ -167,7 +171,7 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 	}
 	if m.Instruction != nil {
 		version := m.Instruction.Version
-		if m.Instruction.Path != ExtractionInstructionName || (version != normalize.ExtractionInstructionVersion && version != normalize.PreviousExtractionInstructionVersion && version != normalize.LegacyExtractionInstructionVersion) || m.Instruction.SizeBytes < 1 || !artifacts.ValidSHA256(m.Instruction.SHA256) {
+		if m.Instruction.Path != ExtractionInstructionName || (version != normalize.ExtractionInstructionVersion && version != normalize.PreviousExtractionInstructionVersion && version != normalize.ExtractionInstructionVersionV7 && version != normalize.LegacyExtractionInstructionVersion) || m.Instruction.SizeBytes < 1 || !artifacts.ValidSHA256(m.Instruction.SHA256) {
 			return fmt.Errorf("extraction instruction identity is invalid")
 		}
 	}

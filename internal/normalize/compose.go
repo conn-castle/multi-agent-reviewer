@@ -50,7 +50,7 @@ func (s ProviderSource) ReviewerKey() string {
 	return s.Provider
 }
 func (s ProviderSource) DisplayName() string {
-	name := providerHeading(s.Provider) + " · " + s.Model
+	name := ProviderHeading(s.Provider) + " · " + s.Model
 	label := strings.TrimSpace(s.Label)
 	if label == "" {
 		label = s.ReviewerID
@@ -155,7 +155,8 @@ func validateSources(providers []ProviderSource) error {
 	return nil
 }
 
-func providerHeading(provider string) string {
+// ProviderHeading returns the canonical product display name for a provider.
+func ProviderHeading(provider string) string {
 	switch provider {
 	case reviewer.Codex:
 		return "Codex"

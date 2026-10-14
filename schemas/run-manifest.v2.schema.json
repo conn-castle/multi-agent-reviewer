@@ -55,6 +55,8 @@
             "reviewer_instances": {"type":["array","null"],"items":{"$ref":"#/$defs/instance"}},
             "automatic_followups": {"type": "integer", "minimum": 0},
             "synthesis": {"$ref": "#/$defs/selection"},
+            "normalization": {"$ref": "#/$defs/agentSelection"},
+            "combination": {"$ref": "#/$defs/agentSelection"},
             "reviewers": {
               "type": "object", "additionalProperties": false,
               "required": ["codex", "claude", "antigravity", "grok"],
@@ -153,6 +155,7 @@
     },
     "model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
     "reasoning": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
+    "agentSelection": {"type": "object", "additionalProperties": false, "required": ["agent", "model", "reasoning"], "properties": {"agent": {"type": "string", "enum": ["codex", "claude", "antigravity", "grok", "muse"]}, "model": {"$ref": "#/$defs/model"}, "reasoning": {"$ref": "#/$defs/reasoning"}}},
     "selection": {
       "type": "object", "additionalProperties": false,
       "required": ["model", "reasoning"],

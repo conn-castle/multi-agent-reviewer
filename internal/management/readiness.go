@@ -123,8 +123,8 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 }
 
 // The workspace covers installation defaults and the effective reviewer lists
-// of the authorized repositories. Disabled instances do not require a sign-in,
-// but Codex is always needed to extract and combine findings.
+// of the authorized repositories and the selected agents for both controlled
+// stages. Disabled reviewer instances do not require a sign-in.
 func (h Handler) readinessProviders(ctx context.Context, installation InstallationStatus) (map[string]bool, string, error) {
 	if h.Settings == nil {
 		return nil, "", fail("settings_unconfigured", "review settings are not configured", nil)
@@ -136,7 +136,12 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 	if err := doc.Defaults.Validate(); err != nil {
 		return nil, "", err
 	}
-	required := map[string]bool{reviewer.Codex: true}
+	required := map[string]bool{}
+	requireStages := func(settings reviewsettings.Settings) {
+		required[settings.NormalizationSelection().Agent] = true
+		required[settings.CombinationSelection().Agent] = true
+	}
+	requireStages(doc.Defaults)
 	defaultProviders := doc.Defaults.Enabled()
 	for _, provider := range defaultProviders {
 		required[provider] = true
@@ -213,6 +218,7 @@ func (h Handler) readinessProviders(ctx context.Context, installation Installati
 				continue
 			}
 		}
+		requireStages(settings)
 		enabled := settings.Enabled()
 		hasReviewer = hasReviewer || (listed[repository.ID] && len(enabled) > 0)
 		for _, provider := range enabled {

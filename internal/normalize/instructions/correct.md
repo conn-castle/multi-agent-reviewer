@@ -1,4 +1,6 @@
-The previous response failed deterministic validation:
+You run in print mode. Finish assigned work and verification using bounded foreground commands before returning. Do not start persistent native Monitor, run_in_background watchers, subagents or background work. Report an explicit blocker if unable to finish.
+
+Combination is incomplete or invalid:
 {{validation_failure}}
 
-Correct the response using the original input and instructions already in this session. Return the complete corrected JSON object matching the same output schema. Preserve all source findings; do not omit evidence to bypass validation.
+Continue using `reviewer groups` in the same session. Accepted groups and warnings remain saved. Correct the reported problem and run `reviewer groups finish`.

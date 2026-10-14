@@ -67,7 +67,7 @@ func TestIndependentClaudeControlsPersistAndInherit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := snapshot.Settings.Reviewers["claude"]; got.Model != "opus" || got.Reasoning != "high" || got.ReviewIntensity != "low" {
+	if got, _ := snapshot.Settings.FindInstance("claude"); got.Model != "opus" || got.Reasoning != "high" || got.ReviewIntensity != "low" {
 		t.Fatalf("override lost: %+v", got)
 	}
 	inherited, err := loaded.Resolve(43)
@@ -198,6 +198,30 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 	db.fail = true
 	if _, err = store.Load(ctx); err == nil {
 		t.Fatal("outage fell back to defaults")
+	}
+}
+
+func TestModernSettingsSaveNeedsOnlyConditionalWrite(t *testing.T) {
+	ctx := context.Background()
+	db := &database{}
+	store := DynamoStore{API: db, Table: "settings"}
+	if err := store.Save(ctx, Empty(), 0); err != nil {
+		t.Fatal(err)
+	}
+	d, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := 0
+	d.Repositories["42"] = Override{Name: "acme/widget", AutomaticFollowups: &limit}
+	// A current complete document can save even if subsequent reads are down;
+	// revision safety remains the conditional write's responsibility.
+	db.fail = true
+	if err := store.Save(ctx, d, 1); err != nil {
+		t.Fatal("modern write depended on another read", err)
+	}
+	if err := store.Save(ctx, d, 1); !errors.Is(err, ErrConflict) {
+		t.Fatal("write-only stale update lost its revision guard", err)
 	}
 }
 

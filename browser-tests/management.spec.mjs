@@ -22,7 +22,7 @@ test.beforeAll(async () => {
   if (generated.error || generated.status !== 0) {
     throw new Error(`management page fixture generation failed: ${generated.error?.message ?? generated.stderr}`);
   }
-  pages = Object.fromEntries(['license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
+  pages = Object.fromEntries(['license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-empty-synthesis', 'settings-legacy-installation-error', 'settings-stage-switch-error', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
     .map(name => [name, readFileSync(join(fixtures, `${name}.html`), 'utf8')]));
   headers = Object.fromEntries(Object.keys(pages).map(name => [name, JSON.parse(readFileSync(join(fixtures, `${name}.headers.json`), 'utf8'))]));
   const assets = {
@@ -49,7 +49,7 @@ test.beforeAll(async () => {
       response.end();
       return;
     }
-    const status = key === 'license-start' ? 303 : key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') || key.endsWith('-unconfirmed') ? 503 : 200;
+    const status = key === 'license-start' ? 303 : ['settings-stage-switch-error', 'settings-legacy-installation-error'].includes(key) ? 400 : key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') || key.endsWith('-unconfirmed') ? 503 : 200;
     response.writeHead(status, { ...headers[key], 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(pages[key]);
   });
@@ -135,7 +135,6 @@ test('repository settings preserve edits and ask before discarding them', async 
   await expect(inherit).toBeChecked();
   await expect(page.locator('#reviewer-add-controls')).toBeVisible();
   await expect(page.locator('[data-reviewer-id=codex]')).toBeVisible();
-  await page.locator('[name=codex_label_inherit]').uncheck();
   await inherit.uncheck();
   await expect(page.locator('#reviewer-add-controls')).toBeVisible();
   await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
@@ -221,61 +220,69 @@ test('custom model and effort remain editable without JavaScript', async ({ brow
 });
 
 
-test('repository fields have explicit intent, independent reset and visible inherited cards', async ({ page }) => {
-  const errors=[];
-  page.on('pageerror',error=>errors.push(error.message));
+test('repository blocks have complete intent, independent reset and visible inherited cards', async ({ page }) => {
+  const errors=[]; page.on('pageerror',error=>errors.push(error.message));
   await page.goto(`${baseURL}/settings?repository=42`);
-  const codex=page.locator('[data-reviewer-id=codex]');
-  await expect(codex).toBeVisible();
-  await expect(codex.locator('#codex_model_source')).toHaveText('Inherited from installation');
-  await expect(codex.locator('#codex_model')).toBeDisabled();
-  await codex.locator('[name=codex_model_inherit]').uncheck();
-  await expect(codex.locator('#codex_model_source')).toHaveText('Repository override');
-  await expect(codex.locator('#codex_model')).toBeEnabled();
-  await expect(page.locator('#reviewers_inherit')).toBeChecked();
+  await expect(page.locator('#reviewer-list-source')).toHaveText('Inherited from installation');
+  await expect(page.locator('#codex_model')).toBeDisabled();
+  await expect(page.locator('[name$="_inherit"]')).toHaveCount(4);
+  await page.locator('#reviewers_inherit').uncheck();
+  await expect(page.locator('#reviewer-list-source')).toHaveText('Repository override');
+  await expect(page.locator('#codex_model')).toBeEnabled();
+  await expect(page.locator('#claude_review_intensity')).toBeEnabled();
+  await expect(page.locator('[name=_normalization_inherit]')).toBeChecked();
   await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
-  // Same value still carries explicit intent; reset returns to pristine state.
-  await codex.getByRole('button',{name:'Reset model to installation',exact:true}).click();
+  await page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click();
   await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
-  await expect(codex.locator('#codex_model')).toBeDisabled();
-  await codex.locator('[name=codex_model_inherit]').uncheck();
-  await page.locator('[name=synthesis_reasoning_inherit]').uncheck();
-  await page.locator('#synthesis_reasoning').selectOption('high');
-  await expect(page.locator('[name=synthesis_model_inherit]')).toBeChecked();
+  await expect(page.locator('#codex_model')).toBeDisabled();
+  await page.locator('#reviewers_inherit').uncheck();
+  await page.locator('[name=_combination_inherit]').uncheck();
+  await page.locator('#_combination_reasoning').selectOption('high');
+  await expect(page.locator('#_combination_agent')).toBeEnabled();
+  await expect(page.locator('#_combination_model')).toBeEnabled();
+  await expect(page.locator('#_normalization_agent')).toBeDisabled();
+  await expect(page.locator('[name=followups_inherit]')).toBeChecked();
   const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
   await page.getByRole('button',{name:'Save repository settings',exact:true}).click();
   const body=new URLSearchParams((await submitted).postData());
-  expect(body.get('reviewers_inherit')).toBe('on');
-  expect(body.get('codex_model_inherit')).toBeNull();
+  expect(body.get('reviewer_list_version')).toBe('4');
+  expect(body.has('reviewers_inherit')).toBe(false);
   expect(body.get('codex_model')).toBe('gpt-5.6-luna');
-  expect(body.get('codex_reasoning_inherit')).toBe('on');
-  expect(body.get('codex_reasoning')).toBeNull();
-  expect(body.get('synthesis_model_inherit')).toBe('on');
-  expect(body.get('synthesis_reasoning')).toBe('high');
+  expect(body.get('codex_reasoning')).toBe('low');
+  expect(body.get('codex_label')).toBe('codex');
+  expect(body.get('claude_review_intensity')).toBe('medium');
+  expect(body.get('_combination_agent')).toBe('codex');
+  expect(body.get('_combination_model')).toBe('gpt-5.6-luna');
+  expect(body.get('_combination_reasoning')).toBe('high');
+  expect(body.get('_normalization_inherit')).toBe('on');
+  expect(body.has('_normalization_model')).toBe(false);
+  expect([...body.keys()].filter(key=>key.endsWith('_inherit'))).toEqual(['followups_inherit','_normalization_inherit']);
   expect(errors).toEqual([]);
 });
 
-test('list operations customize structure while reset preserves matching field overrides', async ({ page }) => {
-  const errors=[];page.on('pageerror',error=>errors.push(error.message));
+test('list operations save complete settings and reset all membership and fields', async ({ page }) => {
+  const errors=[]; page.on('pageerror',error=>errors.push(error.message));
   await page.goto(`${baseURL}/settings?repository=42`);
   const rows=page.locator('#review-settings-form [data-reviewer-id]');
   const count=await rows.count();
-  await page.locator('[name=codex_label_inherit]').uncheck();
+  await page.locator('#reviewers_inherit').uncheck();
   await page.locator('#codex_label').fill('Explicit primary label');
   await page.getByRole('button',{name:'Add reviewer',exact:true}).click();
   await expect(page.locator('#reviewers_inherit')).not.toBeChecked();
   await expect(rows).toHaveCount(count+1);
-  await expect(rows.last().getByText('Repository override',{exact:true})).toHaveCount(4);
+  await expect(rows.last().getByLabel('Model', {exact:true})).toBeEnabled();
   await page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click();
   await expect(rows).toHaveCount(count);
   await expect(page.locator('#reviewers_inherit')).toBeChecked();
-  await expect(page.locator('#codex_label')).toHaveValue('Explicit primary label');
-  await expect(page.locator('[name=codex_model_inherit]')).toBeChecked();
+  await expect(page.locator('#codex_label')).toHaveValue('codex');
+  await expect(page.locator('#codex_model')).toBeDisabled();
   await rows.first().getByRole('button',{name:'Remove',exact:true}).click();
   await expect(rows).toHaveCount(count-1);
   await page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click();
   await expect(rows).toHaveCount(count);
   await expect(page.locator('#codex_model')).toBeDisabled();
+  await expect(page.locator('[name=_normalization_inherit]')).toBeChecked();
+  await expect(page.locator('[name=_combination_inherit]')).toBeChecked();
   expect(errors).toEqual([]);
 });
 
@@ -507,75 +514,69 @@ test('recovery can submit again when a cached page is restored', async ({ page, 
 });
 
 for (const action of ['reset button', 'inherit checkbox']) {
-  test(`list ${action} restores removed rows with initially loaded overrides`, async ({ page }) => {
-    const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
+  test(`list ${action} restores all installation values and preserves unsaved custom toggle`, async ({ page }) => {
+    const errors=[]; page.on('pageerror', error=>errors.push(error.message));
     await page.goto(`${baseURL}/settings?repository=42&fixture=settings-list-reset`);
-    const rows = page.locator('#review-settings-form [data-reviewer-id]');
-    const count = await rows.count();
-    const reasoning = await page.locator('#codex_reasoning').inputValue();
+    const rows=page.locator('#review-settings-form [data-reviewer-id]');
     await page.locator('#claude_review_intensity').selectOption('high');
-    await page.locator('#codex_label').fill('Removed unsaved edit');
-    await page.getByRole('button', { name: 'Add reviewer', exact: true }).click();
-    await rows.first().getByRole('button', { name: 'Remove', exact: true }).click();
-    const reset = async () => action === 'reset button'
-      ? page.getByRole('button', { name: 'Reset reviewer list to installation', exact: true }).click()
-      : page.getByLabel('Use the installation reviewer list', { exact: true }).check();
+    await page.locator('#codex_label').fill('Unsaved custom label');
+    await page.getByRole('button',{name:'Add reviewer',exact:true}).click();
+    const customCount=await rows.count();
+    const reset=async()=> action==='reset button'
+      ? page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click()
+      : page.locator('#reviewers_inherit').check();
     await reset();
-    await expect(rows).toHaveCount(count);
-    await expect(page.locator('#codex_label')).toHaveValue('Stored Codex label');
+    await expect(rows).toHaveCount(5);
+    await expect(page.locator('#codex_label')).toHaveValue('codex');
+    await expect(page.locator('#codex_model')).toHaveValue('gpt-5.6-luna');
+    await expect(page.locator('#codex_reasoning')).toHaveValue('low');
+    await expect(page.locator('[name=codex_enabled]')).toBeChecked();
+    await expect(page.locator('#claude_review_intensity')).toHaveValue('medium');
+    await expect(page.locator('#codex_model')).toBeDisabled();
+    await page.locator('#reviewers_inherit').uncheck();
+    await expect(rows).toHaveCount(customCount);
+    await expect(page.locator('#codex_label')).toHaveValue('Unsaved custom label');
     await expect(page.locator('#codex_model')).toHaveValue('future-codex');
-    await expect(page.locator('#codex_reasoning')).toHaveValue(reasoning);
-    await expect(page.locator('[name=codex_enabled]')).not.toBeChecked();
-    for (const field of ['label', 'enabled', 'model', 'reasoning']) {
-      await expect(page.locator(`[name=codex_${field}_inherit]`)).not.toBeChecked();
-    }
     await expect(page.locator('#claude_review_intensity')).toHaveValue('high');
-    // Repeated resets use an independent copy of the loaded intent.
-    await page.locator('#codex_label').fill('Another removed edit');
-    await rows.first().getByRole('button', { name: 'Remove', exact: true }).click();
+    await rows.first().getByRole('button',{name:'Remove',exact:true}).click();
     await reset();
-    await expect(page.locator('#codex_label')).toHaveValue('Stored Codex label');
-    // Restored inheritance listeners still work.
-    await rows.first().getByRole('button', { name: 'Reset label to installation', exact: true }).click();
-    await expect(page.locator('[name=codex_label_inherit]')).toBeChecked();
-    await page.locator('[name=codex_label_inherit]').uncheck();
-    await expect(page.locator('#codex_label')).toHaveValue('Stored Codex label');
-    await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
-    const submitted = page.waitForRequest(request => request.method() === 'POST');
-    await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
-    const body = new URLSearchParams((await submitted).postData());
+    await expect(rows).toHaveCount(5);
+    await expect(page.locator('#codex_label')).toHaveValue('codex');
+    await page.route('**/settings',route=>route.fulfill({status:200,contentType:'text/html',body:pages['settings-repository']}));
+    const submitted=page.waitForRequest(request=>request.method()==='POST');
+    await page.getByRole('button',{name:'Save repository settings',exact:true}).click();
+    const body=new URLSearchParams((await submitted).postData());
     expect(body.get('reviewers_inherit')).toBe('on');
-    expect(body.get('codex_label')).toBe('Stored Codex label');
-    expect(body.get('codex_model')).toBe('future-codex');
-    expect(body.get('codex_reasoning')).toBe(reasoning);
-    expect(body.has('codex_enabled')).toBe(false);
-    expect(body.has('codex_enabled_inherit')).toBe(false);
-    expect(body.get('claude_review_intensity')).toBe('high');
-    expect(body.getAll('reviewer_order')).toEqual(['codex', 'claude', 'antigravity', 'grok', 'muse']);
+    expect(body.has('codex_model')).toBe(false);
+    expect(body.has('claude_review_intensity')).toBe(false);
+    expect(body.getAll('reviewer_order')).toEqual([]);
+    expect(body.get('_normalization_inherit')).toBe('on');
+    expect(body.get('_combination_inherit')).toBe('on');
     expect(errors).toEqual([]);
   });
 }
 
-test('saved partial settings and failed saves retain field provenance and custom choices', async ({ page }) => {
+test('released sparse settings and failed saves retain complete block provenance and custom choices', async ({ page }) => {
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
   await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
-  await expect(page.locator('#reviewers_inherit')).toBeChecked();
+  await expect(page.locator('#reviewers_inherit')).not.toBeChecked();
   await expect(page.locator('#codex_model')).toHaveValue('future-codex');
-  await expect(page.locator('[name=codex_model_inherit]')).not.toBeChecked();
-  await expect(page.locator('[name=codex_reasoning_inherit]')).toBeChecked();
-  await expect(page.locator('[name=claude_model_inherit]')).toBeChecked();
-  await expect(page.locator('[name=claude_review_intensity_inherit]')).not.toBeChecked();
-  await page.getByRole('button',{name:'Reset review intensity to installation',exact:true}).click();
+  await expect(page.locator('#codex_reasoning')).toBeEnabled();
+  await expect(page.locator('#claude_model')).toBeEnabled();
+  await expect(page.locator('#reviewer-list-source')).toHaveText('Repository override');
+  await expect(page.locator('[name=_normalization_inherit]')).not.toBeChecked();
+  await expect(page.locator('[name=_combination_inherit]')).not.toBeChecked();
+  await expect(page.locator('#_normalization_model')).toHaveValue('future-synthesis');
+  await page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click();
   await expect(page.locator('#claude_review_intensity')).toHaveValue('medium');
-  await expect(page.locator('#codex_model')).toHaveValue('future-codex');
+  await expect(page.locator('#codex_model')).toHaveValue('gpt-5.6-luna');
   for (const fixture of ['settings-conflict','settings-save-error']) {
     page.once('dialog',dialog=>dialog.accept());
     await page.goto(`${baseURL}/settings?repository=42&fixture=${fixture}`);
     await expect(page.locator('.settings-notice.error')).toBeVisible();
     await expect(page.locator('#codex_model')).toHaveValue('edited-codex');
     await expect(page.locator('#codex_model')).toBeEnabled();
-    await expect(page.locator('#codex_reasoning')).toBeDisabled();
+    await expect(page.locator('#codex_reasoning')).toBeEnabled();
     await expect(page.getByRole('button',{name:'Save repository settings',exact:true})).toBeEnabled();
   }
   const remove=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
@@ -587,17 +588,18 @@ test('saved partial settings and failed saves retain field provenance and custom
   expect(errors).toEqual([]);
 });
 
-test('repository Antigravity effort derives from model and Claude fields inherit independently', async ({ page }) => {
+test('repository reviewer block enables Claude controls and derives Antigravity effort together', async ({ page }) => {
   await page.goto(`${baseURL}/settings?repository=42`);
-  await page.locator('[name=antigravity_model_inherit]').uncheck();
+  await page.locator('#reviewers_inherit').uncheck();
   await page.locator('#antigravity_model').selectOption('gemini-3.8-flash-high');
   await expect(page.locator('#antigravity_reasoning')).toHaveValue('high');
   await expect(page.locator('#antigravity_effort_field')).toBeHidden();
-  await page.locator('[name=claude_review_intensity_inherit]').uncheck();
   await page.locator('#claude_review_intensity').selectOption('low');
   await expect(page.locator('#claude_reasoning')).toHaveValue('high');
-  await expect(page.locator('#claude_reasoning')).toBeDisabled();
-  await expect(page.locator('#reviewers_inherit')).toBeChecked();
+  await expect(page.locator('#claude_reasoning')).toBeEnabled();
+  await expect(page.locator('#reviewers_inherit')).not.toBeChecked();
+  await expect(page.locator('[name=_normalization_inherit]')).toBeChecked();
+  await expect(page.locator('[name=_combination_inherit]')).toBeChecked();
 });
 
 test('repository controls submit explicit reset and removal without JavaScript', async ({ browser }) => {
@@ -610,11 +612,11 @@ test('repository controls submit explicit reset and removal without JavaScript',
     await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
     await expect(page.locator('[data-reviewer-id=codex]')).toBeVisible();
     const reset=page.waitForRequest(request=>request.method()==='POST');
-    await page.getByRole('button',{name:'Reset model to installation',exact:true}).first().click();
+    await page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click();
     const body=new URLSearchParams((await reset).postData());
-    expect(body.get('reset_field')).toBe('codex_model');
-    expect(body.get('reviewer_list_version')).toBe('2');
-    expect(body.get('reviewers_inherit')).toBe('on');
+    expect(body.get('reset_list')).toBe('on');
+    expect(body.get('reviewer_list_version')).toBe('4');
+    expect(body.has('reviewers_inherit')).toBe(false);
     const remove=page.waitForRequest(request=>request.method()==='POST');
     await page.getByRole('button',{name:'Remove all repository overrides',exact:true}).click();
     expect(new URLSearchParams((await remove).postData()).get('remove_all')).toBe('on');
@@ -640,10 +642,10 @@ for (const [scope, fixture] of [['inherited', 'settings-repository'], ['partial'
     } else {
       await reset.click();
       await expect(save).toBeDisabled();
-      await page.locator('[name=codex_label_inherit]').uncheck();
+      await page.locator('#reviewers_inherit').uncheck();
       await page.locator('#codex_label').fill('Explicit repository label');
       await expect(save).toBeEnabled();
-      await page.getByRole('button', { name: 'Reset label to installation', exact: true }).first().click();
+      await page.getByRole('button', { name: 'Reset reviewer list to installation', exact: true }).click();
       await expect(save).toBeDisabled();
       await expect(reset).toBeEnabled();
     }
@@ -754,10 +756,10 @@ test('no-JavaScript resets reach the server even when a form field is invalid', 
     for (const [name, resetKey, resetValue] of [
       ['Reset follow-ups to installation', 'reset_field', 'followups'],
       ['Reset reviewer list to installation', 'reset_list', 'on'],
-      ['Reset model to installation', 'reset_field', 'codex_model'],
+      ['Reset Normalization settings to installation', 'reset_field', '_normalization'],
     ]) {
       await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
-      if (resetValue === 'codex_model') {
+      if (resetValue === '_normalization') {
         await page.locator('#codex_model').selectOption('__custom__');
         await page.locator('#codex_model_custom').fill('');
       } else {
@@ -803,3 +805,353 @@ for (const dirty of [false, true]) {
     expect(dialogs).toEqual(['confirm']);
   });
 }
+
+test('normalization agent choices and submitted settings stay independent of combination', async ({ page }) => {
+  const errors=[];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(`${baseURL}/settings`);
+  const combinationModel=await page.locator('#_combination_model').inputValue();
+  const reviewerIntensity=await page.locator('#claude_review_intensity').inputValue();
+  await page.locator('#_normalization_agent').selectOption('claude');
+  await expect(page.locator('#_normalization_model').getByRole('option', {name:'sonnet',exact:true})).toHaveCount(1);
+  await page.locator('#_normalization_model').selectOption('__custom__');
+  await page.locator('#_normalization_model_custom').fill('claude-haiku-5-5');
+  await page.locator('#_normalization_reasoning').selectOption('medium');
+  await expect(page.locator('#_combination_agent')).toHaveValue('codex');
+  await expect(page.locator('#_combination_model')).toHaveValue(combinationModel);
+  await expect(page.locator('#claude_review_intensity')).toHaveValue(reviewerIntensity);
+  await expect(page.locator('#_normalization_review_intensity')).toHaveCount(0);
+  const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
+  await page.getByRole('button',{name:'Save installation defaults',exact:true}).click();
+  const body=new URLSearchParams((await submitted).postData());
+  expect(body.get('_normalization_agent')).toBe('claude');
+  expect(body.get('_normalization_model_custom')).toBe('claude-haiku-5-5');
+  expect(body.get('_normalization_reasoning')).toBe('medium');
+  expect(body.get('_combination_agent')).toBe('codex');
+  expect(body.get('_combination_model')).toBe(combinationModel);
+  expect(body.get('reviewer_list_version')).toBe('4');
+  expect(errors).toEqual([]);
+});
+
+
+test('Antigravity stage variants determine effort without changing the combination agent', async ({ page }) => {
+  await page.goto(`${baseURL}/settings`);
+  await page.locator('#_normalization_agent').selectOption('antigravity');
+  await page.locator('#_normalization_model').selectOption('__custom__');
+  await page.locator('#_normalization_model_custom').fill('claude-opus-5-5-high');
+  await expect(page.locator('#_normalization_effort_field')).toBeHidden();
+  await expect(page.locator('#_normalization_reasoning')).toBeDisabled();
+  await expect(page.locator('#_combination_agent')).toHaveValue('codex');
+  const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
+  await page.getByRole('button',{name:'Save installation defaults',exact:true}).click();
+  const body=new URLSearchParams((await submitted).postData());
+  expect(body.get('_normalization_agent')).toBe('antigravity');
+  expect(body.get('_normalization_model_custom')).toBe('claude-opus-5-5-high');
+  expect(body.has('_normalization_reasoning')).toBe(false);
+  expect(body.get('_combination_agent')).toBe('codex');
+});
+
+for (const scope of ['installation', 'repository']) {
+  for (const stage of ['_normalization', '_combination']) {
+    for (const provider of ['claude', 'codex', 'grok', 'muse']) {
+      test(`${scope} ${stage} reasoning is editable and submitted after switching from Antigravity to ${provider}`, async ({ page }) => {
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        await page.goto(`${baseURL}/settings${scope === 'repository' ? '?repository=42' : ''}`);
+        if (scope === 'repository') {
+          await page.locator(`[name=${stage}_inherit]`).uncheck();
+        }
+        const otherStage = stage === '_normalization' ? '_combination' : '_normalization';
+        const otherAgent = await page.locator(`#${otherStage}_agent`).inputValue();
+        const otherModel = await page.locator(`#${otherStage}_model`).inputValue();
+        await page.locator(`#${stage}_agent`).selectOption('antigravity');
+        await page.locator(`#${stage}_model`).selectOption('__custom__');
+        await page.locator(`#${stage}_model_custom`).fill('gemini-custom-high');
+        await expect(page.locator(`#${stage}_effort_field`)).toBeHidden();
+        await expect(page.locator(`#${stage}_reasoning`)).toBeDisabled();
+
+        await page.locator(`#${stage}_agent`).selectOption(provider);
+        await expect(page.locator(`#${stage}_effort_field`)).toBeVisible();
+        await expect(page.locator(`#${stage}_reasoning`)).toBeEnabled();
+        await page.locator(`#${stage}_model`).selectOption({ claude: 'sonnet', codex: 'gpt-5.6-luna', grok: 'grok-4.7', muse: 'muse-spark-1.3' }[provider]);
+        await page.locator(`#${stage}_reasoning`).selectOption('high');
+        await page.locator(`#${stage}_reasoning`).selectOption('__custom__');
+        await expect(page.locator(`#${stage}_reasoning_custom`)).toBeVisible();
+        await expect(page.locator(`#${stage}_reasoning_custom`)).toBeEnabled();
+        await page.locator(`#${stage}_reasoning_custom`).fill('high');
+        await expect(page.locator(`#${otherStage}_agent`)).toHaveValue(otherAgent);
+        await expect(page.locator(`#${otherStage}_model`)).toHaveValue(otherModel);
+
+        const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
+        await page.getByRole('button', { name: scope === 'repository' ? 'Save repository settings' : 'Save installation defaults', exact: true }).click();
+        const body = new URLSearchParams((await submitted).postData());
+        expect(body.get(`${stage}_agent`)).toBe(provider);
+        expect(body.get(`${stage}_reasoning`)).toBe('__custom__');
+        expect(body.get(`${stage}_reasoning_custom`)).toBe('high');
+        expect(errors).toEqual([]);
+      });
+    }
+  }
+}
+
+for (const stage of ['_normalization', '_combination']) {
+  test(`${stage} whole-block reset restores installation tuple and preserves unsaved custom toggle`, async ({page})=>{
+    const errors=[]; page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(`${baseURL}/settings?repository=42`);
+    const other=stage==='_normalization'?'_combination':'_normalization';
+    const control=page.locator(`[name=${stage}_inherit]`);
+    await control.uncheck();
+    await page.locator(`#${stage}_agent`).selectOption('claude');
+    await page.locator(`#${stage}_model`).selectOption('__custom__');
+    await page.locator(`#${stage}_model_custom`).fill('private-claude-model');
+    await page.locator(`#${stage}_reasoning`).selectOption('max');
+    await control.check();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('codex');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('gpt-5.6-luna');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('low');
+    await expect(page.locator(`#${stage}_agent`)).toBeDisabled();
+    await control.uncheck();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('private-claude-model');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('max');
+    await page.getByRole('button',{name:`Reset ${stage==='_normalization'?'Normalization':'Combination'} settings to installation`,exact:true}).click();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('codex');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('gpt-5.6-luna');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('low');
+    await expect(page.locator(`[name=${other}_inherit]`)).toBeChecked();
+    await expect(page.locator('#reviewers_inherit')).toBeChecked();
+    await expect(page.locator('[name=followups_inherit]')).toBeChecked();
+    await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+    expect(errors).toEqual([]);
+  });
+}
+
+for (const scope of ['installation', 'repository']) {
+  for (const stage of ['_normalization', '_combination']) {
+    for (const newChoice of ['sonnet', '__custom__']) {
+      test(`${scope} ${stage} catalog provider switch requires an explicit model choice: ${newChoice}`, async ({ page }) => {
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        await page.goto(`${baseURL}/settings${scope === 'repository' ? '?repository=42' : ''}`);
+        if (scope === 'repository') await page.locator(`[name=${stage}_inherit]`).uncheck();
+        const other = stage === '_normalization' ? '_combination' : '_normalization';
+        const model = page.locator(`#${stage}_model`);
+        await expect(model).toHaveValue('gpt-5.6-luna');
+        await page.locator(`#${stage}_agent`).selectOption('claude');
+        await expect(model).toHaveValue('');
+        await expect(model.locator('option:checked')).toHaveText('Choose a model…');
+        await expect(page.locator(`#${stage}_model_custom`)).toBeHidden();
+        await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('');
+        const save = page.getByRole('button', { name: scope === 'repository' ? 'Save repository settings' : 'Save installation defaults', exact: true });
+        const posts = [];
+        page.on('request', request => { if (request.method() === 'POST') posts.push(request); });
+        await save.click();
+        await expect(model).toBeFocused();
+        expect(posts).toHaveLength(0);
+        // An unrelated field edit must not reinterpret the pending choice.
+        await page.locator(`#${stage}_reasoning`).selectOption('high');
+        await expect(model).toHaveValue('');
+        await expect(page.locator(`#${other}_agent`)).toHaveValue('codex');
+        await expect(page.locator(`#${other}_model`)).toHaveValue('gpt-5.6-luna');
+        if (scope === 'repository') {
+          for (const block of [other, 'reviewers', 'followups']) await expect(page.locator(`[name=${block}_inherit]`)).toBeChecked();
+        }
+        await model.selectOption(newChoice);
+        if (newChoice === '__custom__') {
+          await expect(page.locator(`#${stage}_model_custom`)).toBeVisible();
+          await page.locator(`#${stage}_model_custom`).fill('gpt-5.6-luna');
+        }
+        const submitted = page.waitForRequest(request => request.method() === 'POST');
+        await save.click();
+        const body = new URLSearchParams((await submitted).postData());
+        expect(body.get(`${stage}_agent`)).toBe('claude');
+        expect(body.get(`${stage}_model`)).toBe(newChoice);
+        if (newChoice === '__custom__') expect(body.get(`${stage}_model_custom`)).toBe('gpt-5.6-luna');
+        expect(body.get(`${stage}_reasoning`)).toBe('high');
+        if (scope === 'repository') {
+          for (const block of [other, 'reviewers', 'followups']) expect(body.get(`${block}_inherit`)).toBe('on');
+          expect(body.has(`${other}_model`)).toBe(false);
+        } else expect(body.get(`${other}_model`)).toBe('gpt-5.6-luna');
+        expect(errors).toEqual([]);
+      });
+    }
+  }
+}
+
+for (const stage of ['_normalization', '_combination']) {
+  test(`${stage} explicit custom catalog ID stays custom across provider changes and full restoration`, async ({ page }) => {
+    await page.goto(`${baseURL}/settings?repository=42`);
+    const inherit = page.locator(`[name=${stage}_inherit]`);
+    await inherit.uncheck();
+    await page.locator(`#${stage}_model`).selectOption('__custom__');
+    await page.locator(`#${stage}_model_custom`).fill('gpt-5.6-luna');
+    await page.locator(`#${stage}_agent`).selectOption('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('gpt-5.6-luna');
+    await inherit.check();
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('gpt-5.6-luna');
+    await inherit.uncheck();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('gpt-5.6-luna');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('low');
+  });
+
+  test(`${stage} saved custom ID is preserved on render, provider switch and complete-block reset`, async ({ page }) => {
+    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+    const other = stage === '_normalization' ? '_combination' : '_normalization';
+    await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('future-synthesis');
+    await page.locator(`#${stage}_agent`).selectOption('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('future-synthesis');
+    await expect(page.locator(`#${other}_model`)).toHaveValue('future-synthesis');
+    await page.locator(`[name=${stage}_inherit]`).check();
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('gpt-5.6-luna');
+    await page.locator(`[name=${stage}_inherit]`).uncheck();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('future-synthesis');
+    await page.locator(`#${stage}_agent`).selectOption('codex');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('future-synthesis');
+    await page.locator(`[name=${stage}_inherit]`).check();
+    await page.locator(`[name=${stage}_inherit]`).uncheck();
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('future-synthesis');
+    await expect(page.locator(`#${other}_agent`)).toHaveValue('codex');
+    await expect(page.locator(`#${other}_model`)).toHaveValue('future-synthesis');
+  });
+
+  test(`${stage} saved noncatalog select and shared catalog ID survive complete-block restoration`, async ({ page }) => {
+    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+    const inherit = page.locator(`[name=${stage}_inherit]`);
+    // Saved custom IDs render as retained select options, rather than Custom.
+    await inherit.check();
+    await inherit.uncheck();
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('future-synthesis');
+    await page.locator(`#${stage}_agent`).selectOption('claude');
+    await page.locator(`#${stage}_model`).selectOption('claude-sonnet-4-6');
+    await page.locator(`#${stage}_agent`).selectOption('antigravity');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('claude-sonnet-4-6');
+    await expect(page.locator(`#${stage}_model_custom`)).toBeHidden();
+    await inherit.check();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('codex');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('gpt-5.6-luna');
+    await inherit.uncheck();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('antigravity');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('claude-sonnet-4-6');
+    await page.locator(`#${stage}_agent`).selectOption('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('claude-sonnet-4-6');
+  });
+
+  test(`${stage} pending model choice survives toggling whole-block inheritance`, async ({ page }) => {
+    await page.goto(`${baseURL}/settings?repository=42`);
+    const inherit = page.locator(`[name=${stage}_inherit]`);
+    await inherit.uncheck();
+    await page.locator(`#${stage}_agent`).selectOption('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('');
+    await inherit.check();
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('gpt-5.6-luna');
+    await inherit.uncheck();
+    await expect(page.locator(`#${stage}_agent`)).toHaveValue('claude');
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('');
+  });
+}
+
+for (const javaScriptEnabled of [true, false]) {
+  test(`HTTP rejected catalog provider switch requires a new choice on the rendered page (JavaScript=${javaScriptEnabled})`, async ({ browser }) => {
+    const context = await browser.newContext({ javaScriptEnabled });
+    try {
+      const page = await context.newPage();
+      await page.goto(`${baseURL}/settings?repository=42&fixture=settings-stage-switch-error`);
+      await expect(page.locator('#_normalization_agent')).toHaveValue('claude');
+      await expect(page.locator('#_normalization_model')).toHaveValue('');
+      await expect(page.locator('#_normalization_error')).toContainText('Choose a model for the selected agent');
+      await expect(page.locator('#_combination_model')).toHaveValue('gpt-5.6-luna');
+      for (const block of ['_combination', 'reviewers', 'followups']) await expect(page.locator(`[name=${block}_inherit]`)).toBeChecked();
+      const posts = [];
+      page.on('request', request => { if (request.method() === 'POST') posts.push(request); });
+      await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
+      await expect(page.locator('#_normalization_model')).toBeFocused();
+      expect(posts).toHaveLength(0);
+      await page.locator('#_normalization_model').selectOption('__custom__');
+      await page.locator('#_normalization_model_custom').fill('gpt-5.6-luna');
+      const submitted = page.waitForRequest(request => request.method() === 'POST');
+      await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
+      const body = new URLSearchParams((await submitted).postData());
+      expect(body.get('_normalization_agent')).toBe('claude');
+      expect(body.get('_normalization_model')).toBe('__custom__');
+      expect(body.get('_normalization_model_custom')).toBe('gpt-5.6-luna');
+      expect(body.get('_combination_inherit')).toBe('on');
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test('empty legacy synthesis fields show inherited independent stage blocks and restore saved defaults', async ({ page }) => {
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-empty-synthesis`);
+  for (const block of ['reviewers', 'followups', '_normalization', '_combination']) await expect(page.locator(`[name=${block}_inherit]`)).toBeChecked();
+  await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+  await expect(page.locator('#_normalization_agent')).toHaveValue('claude');
+  await expect(page.locator('#_normalization_model')).toHaveValue('sonnet');
+  await expect(page.locator('#_normalization_model')).toBeDisabled();
+  await expect(page.locator('#_normalization_source')).toHaveText('Inherited from installation');
+  await expect(page.locator('#_combination_agent')).toHaveValue('muse');
+  await expect(page.locator('#_combination_model')).toHaveValue('muse-spark-1.3');
+  await expect(page.locator('#_combination_source')).toHaveText('Inherited from installation');
+  await page.locator('[name=_normalization_inherit]').uncheck();
+  await page.locator('#_normalization_agent').selectOption('codex');
+  await expect(page.locator('#_normalization_model')).toHaveValue('');
+  await page.locator('#_normalization_model').selectOption('gpt-6.1-sol');
+  await page.getByRole('button', { name: 'Reset Normalization settings to installation', exact: true }).click();
+  await expect(page.locator('#_normalization_agent')).toHaveValue('claude');
+  await expect(page.locator('#_normalization_model')).toHaveValue('sonnet');
+  await expect(page.locator('#_normalization_reasoning')).toHaveValue('high');
+  await expect(page.locator('#_combination_model')).toHaveValue('muse-spark-1.3');
+  await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+});
+
+test('rejected legacy installation draft retains edits with saved stage-default metadata and can submit a repair', async ({ page }) => {
+  await page.goto(`${baseURL}/settings?fixture=settings-legacy-installation-error`);
+  await expect(page.locator('[name=reviewer_list_version]')).toHaveValue('4');
+  for (const stage of ['_normalization', '_combination']) {
+    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
+    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('bad model');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('high');
+    await expect(page.locator(`#${stage}_model`)).toHaveAttribute('data-default', 'gpt-5.6-luna');
+    await expect(page.locator(`#${stage}_reasoning`)).toHaveAttribute('data-default', 'low');
+    await page.locator(`#${stage}_model`).selectOption('gpt-6.1-sol');
+  }
+  await expect(page.locator('#codex_model')).toHaveValue('gpt-5.6-luna');
+  const submitted = page.waitForRequest(request => request.method() === 'POST');
+  await page.getByRole('button', { name: 'Save installation defaults', exact: true }).click();
+  const body = new URLSearchParams((await submitted).postData());
+  for (const stage of ['_normalization', '_combination']) {
+    expect(body.get(`${stage}_model`)).toBe('gpt-6.1-sol');
+    expect(body.get(`${stage}_reasoning`)).toBe('high');
+  }
+  expect(body.has('synthesis_model')).toBe(false);
+  expect(body.get('codex_model')).toBe('gpt-5.6-luna');
+});
+
+test('no-JavaScript customization submits the entire displayed inherited blocks',async({browser})=>{
+ const context=await browser.newContext({javaScriptEnabled:false});
+ try {
+  const page=await context.newPage(); await page.goto(`${baseURL}/settings?repository=42`);
+  await expect(page.locator('#codex_model')).toBeDisabled();
+  await expect(page.locator('#_normalization_agent')).toBeDisabled();
+  await page.locator('#reviewers_inherit').uncheck();
+  await page.locator('[name=_normalization_inherit]').uncheck();
+  const submitted=page.waitForRequest(request=>request.method()==='POST');
+  await page.getByRole('button',{name:'Save repository settings',exact:true}).click();
+  const body=new URLSearchParams((await submitted).postData());
+  expect(body.getAll('reviewer_order')).toEqual(['codex','claude','antigravity','grok','muse']);
+  expect(body.get('codex_model')).toBe('gpt-5.6-luna'); expect(body.get('codex_reasoning')).toBe('low');
+  expect(body.get('claude_review_intensity')).toBe('medium');
+  expect(body.get('_normalization_agent')).toBe('codex'); expect(body.get('_normalization_model')).toBe('gpt-5.6-luna'); expect(body.get('_normalization_reasoning')).toBe('low');
+  expect(body.get('_combination_inherit')).toBe('on'); expect(body.get('followups_inherit')).toBe('on');
+  for(const key of ['codex_model','codex_reasoning','_normalization_agent','_normalization_model','_normalization_reasoning']) expect(body.getAll(key)).toHaveLength(1);
+ } finally {await context.close();}
+});

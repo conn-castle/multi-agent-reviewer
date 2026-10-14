@@ -127,9 +127,9 @@ func logStartupFailure(mode string, err error) {
 // reporter modes need the GitHub App identity.
 func newHandler(mode string, env func(string) string, c awsClients) (any, error) {
 	if mode == "ecs-completion" || mode == "ecs-stopped" {
-		var definitions map[string]ecscompletion.Definition
 		var prefixes []string
-		if json.Unmarshal([]byte(env("MAR_COMPLETION_DEFINITIONS")), &definitions) != nil || len(definitions) == 0 {
+		definitions, err := ecscompletion.DecodeDefinitions([]byte(env("MAR_COMPLETION_DEFINITIONS")))
+		if err != nil {
 			return nil, &startupError{Reason: "ecs_completion_definitions_invalid"}
 		}
 		if json.Unmarshal([]byte(env("MAR_COMPLETION_EXECUTIONS")), &prefixes) != nil || len(prefixes) == 0 {

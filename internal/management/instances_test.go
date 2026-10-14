@@ -206,38 +206,40 @@ func TestRosterRefusalDuringRemovalUsesRemovalGuidance(t *testing.T) {
 	}
 }
 
-func TestChangingDefaultListPreservesLegacyRepositoryCustomization(t *testing.T) {
+func TestChangingDefaultListPreservesSavedRepositoryBlock(t *testing.T) {
 	d := reviewsettings.Empty()
 	custom := d.Defaults.Reviewers["claude"]
 	custom.Model = "opus"
 	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": custom}}
-	items := d.Defaults.ReviewerInstances()
-	items[0].Model = "future-codex"
-	if err := d.SetReviewerInstances(items); err != nil {
+	store := reviewsettings.DynamoStore{API: &settingsTable{}, Table: "settings"}
+	if err := store.Save(context.Background(), d, 0); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := d.Resolve(42)
+	loaded, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loaded.SetReviewerInstances([]reviewsettings.Instance{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(context.Background(), loaded, loaded.Revision); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := loaded.Resolve(42)
 	if err != nil {
 		t.Fatal(err)
 	}
 	claude, _ := snapshot.Settings.FindInstance("claude")
 	codex, _ := snapshot.Settings.FindInstance("codex")
-	if claude.Model != "opus" || codex.Model != "future-codex" || d.Repositories["42"].Instances != nil {
-		t.Fatal("legacy override froze an inherited row", snapshot)
+	if claude.Model != "opus" || codex.Model != d.Defaults.Reviewers["codex"].Model || len(snapshot.Settings.ReviewerInstances()) != 5 {
+		t.Fatal("installation removal changed custom list", snapshot)
 	}
-	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err == nil || !strings.Contains(err.Error(), "acme/widget") || !strings.Contains(err.Error(), "claude") {
-		t.Fatal("legacy override identity removed without a specific refusal", err)
-	}
-	snapshot, err = d.Resolve(42)
-	if err != nil || len(snapshot.Settings.ReviewerInstances()) != 5 {
-		t.Fatal("refused edit changed defaults", err)
-	}
-	delete(d.Repositories, "42")
-	if err := d.SetReviewerInstances([]reviewsettings.Instance{}); err != nil {
-		t.Fatal(err)
-	}
-	inherited, err := d.Resolve(43)
+	inherited, err := loaded.Resolve(43)
 	if err != nil || len(inherited.Settings.ReviewerInstances()) != 0 {
-		t.Fatal("reset did not allow removing installation list", err)
+		t.Fatal("other repository did not inherit", inherited, err)
 	}
 }

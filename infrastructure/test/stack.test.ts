@@ -29,6 +29,16 @@ const releaseImages = {
     IMAGE_TARGETS.map((target) => [target, `sha256:${"a".repeat(64)}`]),
   ) as Record<ImageTarget, string>,
 };
+const completionTestImages = {
+  ...releaseImages,
+  imageRepositoryName: "marassets-images2d38c313-9bbqcxrwvtjx",
+  imageDigests: Object.fromEntries(
+    IMAGE_TARGETS.map((target, index) => [
+      target,
+      `sha256:${(index + 1).toString(16).repeat(64)}`,
+    ]),
+  ) as Record<ImageTarget, string>,
+};
 
 let defaultTemplateJson: ReturnType<Template["toJSON"]> | undefined;
 
@@ -47,6 +57,16 @@ function synth(): Template {
     defaultTemplateJson = Template.fromStack(stack).toJSON();
   }
   return Template.fromJSON(structuredClone(defaultTemplateJson));
+}
+
+function codexStageTask(states: Record<string, any>, name: string): any {
+  const state = states[name];
+  if (state.Type !== "Choice") return state;
+  const route = state.Choices.find((item: any) =>
+    item.Condition.endsWith("= 'codex' %}"),
+  );
+  if (!route) throw new Error(`No Codex stage route in ${name}`);
+  return states[route.Next];
 }
 
 test("webhook operational logs remain available for 30 days", () => {
@@ -544,6 +564,75 @@ function binding(value: unknown): string {
   return encodeURIComponent(JSON.stringify(value));
 }
 
+test("completion broker environments fit Lambda's 4 KB configuration limit", () => {
+  const template = synthCanary(
+    "acme/canary",
+    completionTestImages,
+    "MultiAgentReviewer",
+  ).toJSON();
+  const resources = template.Resources;
+  const resolveValue = (value: any): any => {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(resolveValue);
+    if (value.Ref) {
+      const name = value.Ref;
+      const constants: Record<string, string> = {
+        "AWS::Partition": "aws",
+        "AWS::Region": "us-east-1",
+        "AWS::AccountId": "123456789012",
+        "AWS::URLSuffix": "amazonaws.com",
+        ArtifactsBucket: "a".repeat(63),
+        ImageRepositoryName: "marassets-images2d38c313-9bbqcxrwvtjx",
+      };
+      if (constants[name]) return constants[name];
+      if (resources[name]?.Type === "AWS::ECS::TaskDefinition") {
+        return `arn:aws:ecs:us-east-1:123456789012:task-definition/${resources[name].Properties.Family}:9999`;
+      }
+      return template.Parameters?.[name]?.Default ?? "resource";
+    }
+    if (value["Fn::Join"])
+      return value["Fn::Join"][1].map(resolveValue).join(value["Fn::Join"][0]);
+    if (value["Fn::Split"])
+      return resolveValue(value["Fn::Split"][1]).split(value["Fn::Split"][0]);
+    if (value["Fn::Select"])
+      return resolveValue(value["Fn::Select"][1])[value["Fn::Select"][0]];
+    if (value["Fn::GetAtt"]) {
+      const [name, attribute] = value["Fn::GetAtt"];
+      if (resources[name]?.Type === "AWS::ECS::Cluster" && attribute === "Arn")
+        return `arn:aws:ecs:us-east-1:123456789012:cluster/${"c".repeat(64)}`;
+      throw new Error(`Unresolved environment binding ${name}.${attribute}`);
+    }
+    throw new Error(`Unresolved environment binding ${JSON.stringify(value)}`);
+  };
+  for (const [name, resource] of Object.entries(resources) as [string, any][]) {
+    if (
+      !/^(ECSCompletion|ECSStoppedEvidence)/.test(name) ||
+      resource.Type !== "AWS::Lambda::Function"
+    )
+      continue;
+    const variables = Object.fromEntries(
+      Object.entries(resource.Properties.Environment.Variables).map(
+        ([key, value]) => [key, String(resolveValue(value))],
+      ),
+    );
+    const bytes = Object.entries(variables).reduce(
+      (sum, [key, value]) =>
+        sum + Buffer.byteLength(key) + Buffer.byteLength(value),
+      0,
+    );
+    expect(bytes).toBeLessThanOrEqual(4096);
+    const config = JSON.parse(variables.MAR_COMPLETION_DEFINITIONS);
+    expect(config.definitions).toHaveLength(18);
+    expect(new Set(config.images).size).toBe(6);
+    for (const definition of config.definitions) {
+      expect(config.prefix + definition.name).toMatch(
+        /^arn:aws:ecs:us-east-1:123456789012:task-definition\/[A-Za-z0-9_-]+:9999$/,
+      );
+      expect(config.images[definition.image]).toContain("@sha256:");
+    }
+  }
+});
+
 function machineDefinitions(template: Template): string[] {
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
   return Object.values(machines).map((resource) =>
@@ -643,7 +732,10 @@ function statementsForRole(
   template: Template,
   roleId: string,
 ): Array<Record<string, unknown>> {
-  const policies = template.findResources("AWS::IAM::Policy");
+  const policies = {
+    ...template.findResources("AWS::IAM::Policy"),
+    ...template.findResources("AWS::IAM::ManagedPolicy"),
+  };
   const statements: Array<Record<string, unknown>> = [];
   for (const resource of Object.values(policies)) {
     const properties = resource.Properties as {
@@ -1349,7 +1441,7 @@ test("extraction reports use independent capacity without Check authority", () =
       const uses = parts.flatMap((part: unknown, index: number) =>
         JSON.stringify(part).includes(extractionId) ? [index] : [],
       );
-      expect(uses).toHaveLength(5);
+      expect(uses).toHaveLength(name.startsWith("ReviewMachine") ? 21 : 5);
       for (const index of uses) {
         expect(parts[index - 1]).toMatch(
           /ReportExtraction|ExtractRetryProbe|NormalizeRetryProbe/,
@@ -1393,7 +1485,7 @@ test("join reports both decisions without changing the handoff or blocking on te
       expect(report.Catch[0].Next).toBe(report.Next);
       expect(report.Catch[0].Output).toBe("{% $states.input %}");
       if (decision === "passed")
-        expect(states[report.Next].Resource).toBe(
+        expect(codexStageTask(states, report.Next).Resource).toBe(
           "arn:aws:states:::ecs:runTask.sync",
         );
       else
@@ -1549,12 +1641,13 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
       contracted++;
     }
     if (passed) {
-      expect(states[report.Next].Resource).toBe(
+      expect(codexStageTask(states, report.Next).Resource).toBe(
         "arn:aws:states:::ecs:runTask.sync",
       );
-      const request = states[
-        report.Next
-      ].Arguments.Overrides.ContainerOverrides[0].Environment.find(
+      const request = codexStageTask(
+        states,
+        report.Next,
+      ).Arguments.Overrides.ContainerOverrides[0].Environment.find(
         (item: any) => item.Name === "MAR_CLOUD_REQUEST",
       ).Value;
       for (const stored of [true, false]) {
@@ -1564,6 +1657,7 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
         };
         expect(JSON.parse(await evaluate(request, control))).toEqual({
           run_id: input.run_id,
+          agent: "codex",
           repository: input.repository,
           pull_number: 7,
           bucket: input.bucket,
@@ -2151,6 +2245,7 @@ test("each branch extracts after its own review and maps every outcome to a type
         continue;
       }
       expect(cloudRequest(extracts[0].args)).toEqual({
+        agent: "codex",
         run_id: "r0000000000000001",
         bucket: "mar-artifacts",
         ...identity,
@@ -2335,6 +2430,7 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
       // Recovered input carries no stale failure into the next task or status;
       // all launched native aggregate inputs remain the original exact input.
       const expectedRequest = {
+        agent: "codex",
         run_id: execution.run_id,
         bucket: execution.bucket,
         repository: execution.repository,
@@ -2842,7 +2938,9 @@ test("siblings finish independently and the join admits failed extraction to gro
     const extracts = Object.entries(branchStates).filter(([name]) =>
       name.endsWith("Extract"),
     );
-    expect(extracts).toHaveLength(1);
+    expect(extracts).toHaveLength(
+      Object.keys(top).some((name) => name.endsWith("Admission")) ? 5 : 1,
+    );
     for (const [name, state] of Object.entries(top)) {
       if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") continue;
       expect(name).not.toMatch(/Extract$/);
@@ -3024,7 +3122,11 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   );
   for (const prefix of ["ExtractTask", "FixtureExtractTask"]) {
     expect(container(prefix).Secrets).toBeUndefined();
-    expect(container(prefix).Environment).toBeUndefined();
+    expect(container(prefix).Environment).toEqual(
+      prefix === "ExtractTask"
+        ? [{ Name: "MAR_STAGE_AGENT", Value: "codex" }]
+        : undefined,
+    );
   }
   expect(JSON.stringify(volumes("FixtureExtractTask"))).not.toContain(
     "EFSVolumeConfiguration",
@@ -3666,9 +3768,12 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
       ],
     ],
     [/^(Fixture)?FinalizeTask/, [finalizeProbes]],
-    [/^(Fixture)?ExtractTask/, [extractionProbes, extractionOwn]],
     [
-      /^(Fixture)?NormalizeTask/,
+      /^(Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask/,
+      [extractionProbes, extractionOwn],
+    ],
+    [
+      /^(Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask/,
       [groupingProbes, ["runs/*/normalization/*/manifest.json"]],
     ],
     [/^FixtureReviewTask/, [[...native].sort()]],
@@ -3697,7 +3802,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     const isPrepare = id.startsWith("PrepareTask");
     const isFinalize = id.startsWith("FinalizeTask");
     const isFixtureFinalize = id.startsWith("FixtureFinalizeTask");
-    const isClaude = id.startsWith("ClaudeReviewTask");
+    const isClaude = /^Claude(?:Review|Extract|Normalize)Task/.test(id);
     expect(secretNames.includes("MAR_GITHUB_APP_PRIVATE_KEY")).toBe(
       isPrepare || isFinalize,
     );
@@ -4004,6 +4109,10 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       reads: ["run_manifest", "checkout"],
       probes: [],
     };
+  for (const agent of ["Claude", "Antigravity", "Grok", "Muse"]) {
+    roles[`${agent}ExtractTask`] = structuredClone(roles.ExtractTask);
+    roles[`${agent}NormalizeTask`] = structuredClone(roles.NormalizeTask);
+  }
   const roleIds: Record<string, string> = {};
   for (const [id, task] of Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
@@ -4348,6 +4457,12 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
     MuseAuthTask: "AuthFsMuse",
     ExtractTask: "AuthFsCodex",
     NormalizeTask: "AuthFsCodex",
+    AntigravityExtractTask: "AuthFsAntigravity",
+    AntigravityNormalizeTask: "AuthFsAntigravity",
+    GrokExtractTask: "AuthFsGrok",
+    GrokNormalizeTask: "AuthFsGrok",
+    MuseExtractTask: "AuthFsMuse",
+    MuseNormalizeTask: "AuthFsMuse",
   });
 });
 
@@ -4418,10 +4533,18 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     "claude",
     "codex",
     "extract",
+    "extract-antigravity",
+    "extract-claude",
+    "extract-grok",
+    "extract-muse",
     "finalize",
     "grok",
     "muse",
     "normalize",
+    "normalize-antigravity",
+    "normalize-claude",
+    "normalize-grok",
+    "normalize-muse",
     "prepare",
   ]);
   expect(snapshot.tasks.extract).toMatchObject({
@@ -4452,10 +4575,11 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     platform_version: "LATEST",
   });
   // Conservative expansion of every unresolved token to 150 characters keeps
-  // the current deployment inside Standard SSM's 4 KiB document limit.
+  // the current deployment inside the explicitly selected Advanced 8 KiB limit.
   expect(
     Buffer.byteLength(value.replaceAll("TOKEN", "x".repeat(150))),
-  ).toBeLessThan(4096);
+  ).toBeLessThan(8192);
+  expect(parameter.Properties.Tier).toBe("Advanced");
   for (const forbidden of [
     "environment",
     "secret",
@@ -4916,7 +5040,12 @@ test("workflow controls fixture mode and bounds elapsed review time", () => {
         expect(state.TimeoutSeconds).toContain("900000");
         expect(state.TimeoutSeconds).toContain("PrepareStartedAt");
       } else if (name.includes("Normalize") || name.includes("Finalize")) {
-        expect(request).not.toContain("$states.input.settings");
+        if (name.includes("Normalize")) {
+          expect(request).toContain(
+            "$states.input.settings.settings.combination.agent",
+          );
+          expect(request).not.toContain('"settings":');
+        } else expect(request).not.toContain("$states.input.settings");
         expect(request).toContain(`"fixture": ${fixtureMachine}`);
         expect(request).toContain(`"skip_github": ${fixtureMachine}`);
         expect(request).not.toContain("$states.input.fixture");
@@ -5137,8 +5266,20 @@ test("recovery skips admission and retained native work but schedules every extr
     expect(reuse).toBe(reuse_native);
     const next = branch.States[reuse ? choice.Choices[0].Next : choice.Default];
     if (reuse) {
-      expect(next.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
-      expect(JSON.stringify(next.Arguments)).toContain("ExtractTask");
+      expect(
+        codexStageTask(
+          branch.States,
+          reuse ? choice.Choices[0].Next : choice.Default,
+        ).Resource,
+      ).toBe("arn:aws:states:::ecs:runTask.sync");
+      expect(
+        JSON.stringify(
+          codexStageTask(
+            branch.States,
+            reuse ? choice.Choices[0].Next : choice.Default,
+          ).Arguments,
+        ),
+      ).toContain("ExtractTask");
     } else {
       expect(next.Type).toBe("Choice");
       expect(next.Choices).toHaveLength(5);
@@ -5204,9 +5345,13 @@ test("paid resume authorization has no public URL and keeps OAuth out of webhook
   }
 });
 
-function synthCanary(repository = "acme/canary"): Template {
-  const stack = new ReviewerStack(shippedApp(), "Test", {
-    ...releaseImages,
+function synthCanary(
+  repository = "acme/canary",
+  images = releaseImages,
+  stackName = "Test",
+): Template {
+  const stack = new ReviewerStack(shippedApp(), stackName, {
+    ...images,
     env: { account: "333344445555", region: "us-east-1" },
     githubAppId: 4697897,
     githubInstallationId: 156094796,
@@ -5756,7 +5901,11 @@ test("finalization retains the trusted ECS sync path and IPv4 network", () => {
 });
 
 test("native normal fixture and canary stages retain sync with root-only completion identity", () => {
-  const template = synthCanary();
+  const template = synthCanary(
+    "acme/canary",
+    completionTestImages,
+    "MultiAgentReviewer",
+  );
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
   const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
   const broker = Object.entries(
@@ -5765,12 +5914,15 @@ test("native normal fixture and canary stages retain sync with root-only complet
   expect(broker[1].Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
     "ecs-completion",
   );
-  const pins = JSON.parse(
+  const pinConfig = JSON.parse(
     binding(
       broker[1].Properties.Environment.Variables.MAR_COMPLETION_DEFINITIONS,
     ),
   );
-  expect(Object.keys(pins)).toHaveLength(10);
+  expect(pinConfig.version).toBe(1);
+  expect(pinConfig.definitions).toHaveLength(18);
+  expect(pinConfig.images).toHaveLength(6);
+  expect(new Set(pinConfig.images).size).toBe(6);
   let callbacks = 0;
   for (const [machineID, machine] of Object.entries(machines)) {
     if (!/^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)/.test(machineID))
@@ -5807,8 +5959,12 @@ test("native normal fixture and canary stages retain sync with root-only complet
       expect(
         env.find((e: any) => e.Name === "MAR_ECS_COMPLETION_DEADLINE").Value,
       ).toContain("Execution.StartTime");
-      expect(pins[args.TaskDefinition].stage).toBe(host.Command[1]);
-      expect(pins[args.TaskDefinition].image).toBe(binding(host.Image));
+      const pin = pinConfig.definitions.find((entry: any) =>
+        entry.name.includes(taskID),
+      );
+      expect(pin).toBeDefined();
+      expect(pin.stage).toBe(host.Command[1]);
+      expect(pinConfig.images[pin.image]).toBe(binding(host.Image));
       expect(host.Environment ?? []).not.toEqual(
         expect.arrayContaining([
           expect.objectContaining({ Name: "MAR_ECS_COMPLETION_TOKEN" }),
@@ -5886,14 +6042,17 @@ test("completion namespaces match CloudFormation unnamed state machines across a
     expect([grants[0].Resource].flat().map(binding).sort()).toEqual(
       expected.map((prefix) => `${prefix}*:*`),
     );
-    const rule = Object.entries(
+    const rules = Object.entries(
       template.findResources("AWS::Events::Rule"),
-    ).find(([id]) => id.startsWith("ECSStoppedEvidenceRule"))![1];
-    expect(
-      rule.Properties.EventPattern.detail.group
-        .map((group: { prefix: unknown }) => binding(group.prefix))
-        .sort(),
-    ).toEqual(expected);
+    ).filter(([id]) => id.startsWith("ECSStoppedEvidenceRule"));
+    expect(rules).toHaveLength(2);
+    for (const [, rule] of rules) {
+      expect(
+        rule.Properties.EventPattern.detail.group
+          .map((group: { prefix: unknown }) => binding(group.prefix))
+          .sort(),
+      ).toEqual(expected);
+    }
   }
 });
 
@@ -5938,22 +6097,24 @@ test("native roles can invoke only the broker and cannot write retained stop pro
   expect(writer[1].Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
     "ecs-stopped",
   );
-  const rule = Object.entries(resources).find(
+  const rules = Object.entries(resources).filter(
     ([id, r]) =>
       id.startsWith("ECSStoppedEvidenceRule") && r.Type === "AWS::Events::Rule",
-  )![1];
-  expect(rule.Properties.EventPattern.detail.lastStatus).toEqual(["STOPPED"]);
-  expect(rule.Properties.EventPattern.detail.group).toHaveLength(3);
-  expect(rule.Properties.EventPattern.detail.taskDefinitionArn).toHaveLength(
-    10,
   );
-  const stopFamilies = JSON.stringify(
-    rule.Properties.EventPattern.detail.taskDefinitionArn,
-  );
+  expect(rules).toHaveLength(2);
+  const families: unknown[] = [];
+  for (const [, rule] of rules) {
+    expect(rule.Properties.EventPattern.detail.lastStatus).toEqual(["STOPPED"]);
+    expect(rule.Properties.EventPattern.detail.group).toHaveLength(3);
+    families.push(...rule.Properties.EventPattern.detail.taskDefinitionArn);
+    expect(JSON.stringify(rule.Properties.Targets)).toContain(writer[0]);
+  }
+  expect(families).toHaveLength(18);
+  expect(new Set(families.map(binding)).size).toBe(18);
+  const stopFamilies = JSON.stringify(families);
   expect(stopFamilies).not.toContain("PrepareTask");
   expect(stopFamilies).not.toContain("FinalizeTask");
   expect(stopFamilies).not.toContain("FixtureLaunchFailedTask");
-  expect(JSON.stringify(rule.Properties.Targets)).toContain(writer[0]);
   const writerRole = writer[1].Properties.Role["Fn::GetAtt"][0];
   const writerStatements = policies
     .filter((p) => JSON.stringify(p.Properties.Roles).includes(writerRole))
@@ -5988,4 +6149,189 @@ test("native completion uses the original run hour when a late stage has less ti
     });
     expect(await evaluator.evaluate({})).toBe("2026-10-11T01:00:00.000Z");
   }
+});
+
+test("independent stage agents route inline and compact frozen selections to their own native tasks", async () => {
+  const definition = boundMachines(synth()).live;
+  const top = definition.States as Record<string, any>;
+  const map = Object.values(top).find(
+    (state: any) => state.Type === "Map",
+  ) as any;
+  const branch = map.ItemProcessor.States as Record<string, any>;
+  const extraction = Object.values(branch).find(
+    (state: any) =>
+      state.Type === "Choice" && state.Default.endsWith("ExtractAgentInvalid"),
+  ) as any;
+  const combination = Object.values(top).find(
+    (state: any) =>
+      state.Type === "Choice" &&
+      state.Default.endsWith("NormalizeAgentInvalid"),
+  ) as any;
+  const chosen = async (
+    choice: any,
+    states: Record<string, any>,
+    input: any,
+  ) => {
+    for (const route of choice.Choices) {
+      if (await evaluateField(route.Condition, { input }))
+        return states[route.Next];
+    }
+    return states[choice.Default];
+  };
+  for (const normalizer of ["codex", "claude", "antigravity", "grok", "muse"]) {
+    for (const combiner of ["codex", "claude", "antigravity", "grok", "muse"]) {
+      for (const compact of [false, true]) {
+        const execution = {
+          run_id: "r0000000000000001",
+          bucket: "mar-artifacts",
+          normalization_attempt_id: "n0000000000000001",
+          ...(compact
+            ? {
+                stage_agents: {
+                  normalization: normalizer,
+                  combination: combiner,
+                },
+              }
+            : {
+                settings: {
+                  settings: {
+                    normalization: {
+                      agent: normalizer,
+                      model: "normalizer",
+                      reasoning: "medium",
+                    },
+                    combination: {
+                      agent: combiner,
+                      model: "combiner",
+                      reasoning: "high",
+                    },
+                  },
+                },
+              }),
+        };
+        const input = await evaluateField(map.ItemSelector, {
+          input: execution,
+          context: {
+            Map: {
+              Item: {
+                Value: {
+                  provider: "grok",
+                  reviewer_id: "grok-review",
+                  provider_attempt_id: "a0000000000000001",
+                },
+              },
+            },
+          },
+        });
+        const extract = await chosen(extraction, branch, input);
+        const combine = await chosen(combination, top, execution);
+        expect(extract.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+        expect(combine.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+        const expected =
+          normalizer === "codex"
+            ? "ExtractTask"
+            : `${normalizer[0].toUpperCase()}${normalizer.slice(1)}ExtractTask`;
+        expect(JSON.stringify(extract.Arguments.TaskDefinition)).toContain(
+          expected,
+        );
+        const expectedCombiner =
+          combiner === "codex"
+            ? "NormalizeTask"
+            : `${combiner[0].toUpperCase()}${combiner.slice(1)}NormalizeTask`;
+        expect(
+          decodeURIComponent(String(combine.Arguments.TaskDefinition)),
+        ).toContain(expectedCombiner);
+        expect(
+          (
+            cloudRequest(
+              await evaluateField(combine.Arguments, { input: execution }),
+            ) as { agent: string }
+          ).agent,
+        ).toBe(combiner);
+        const payload = cloudRequest(
+          await evaluateField(extract.Arguments, { input }),
+        ) as { agent: string; provider: string };
+        expect(payload.agent).toBe(normalizer);
+        expect(payload.provider).toBe("grok");
+      }
+    }
+  }
+  expect(
+    (await chosen(extraction, branch, { normalizer_agent: "unsupported" }))
+      .Error,
+  ).toBe("invalid_stage_agent");
+  expect(
+    (
+      await chosen(combination, top, {
+        stage_agents: { combination: "unsupported" },
+      })
+    ).Error,
+  ).toBe("invalid_stage_agent");
+});
+
+test("native stop patterns retain every family once within EventBridge's 2 KB quota", () => {
+  const template = synthCanary(
+    "acme/canary",
+    completionTestImages,
+    "MultiAgentReviewer",
+  ).toJSON();
+  const resources = template.Resources;
+  const resolvePattern = (value: any): any => {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(resolvePattern);
+    if (value.Ref) {
+      const constants: Record<string, string> = {
+        "AWS::Partition": "aws",
+        "AWS::Region": "us-east-1",
+        "AWS::AccountId": "333344445555",
+      };
+      if (constants[value.Ref]) return constants[value.Ref];
+      throw new Error(`Unresolved pattern Ref ${value.Ref}`);
+    }
+    if (value["Fn::Join"])
+      return value["Fn::Join"][1]
+        .map(resolvePattern)
+        .join(value["Fn::Join"][0]);
+    if (value["Fn::GetAtt"]) {
+      const [name, attribute] = value["Fn::GetAtt"];
+      if (resources[name]?.Type === "AWS::ECS::Cluster" && attribute === "Arn")
+        return `arn:aws:ecs:us-east-1:333344445555:cluster/${"c".repeat(64)}`;
+      throw new Error(`Unresolved pattern attribute ${name}.${attribute}`);
+    }
+    return Object.fromEntries(
+      Object.entries(value).map(([key, node]) => [key, resolvePattern(node)]),
+    );
+  };
+  const rules = Object.entries(resources).filter(
+    ([id, r]: [string, any]) =>
+      id.startsWith("ECSStoppedEvidenceRule") && r.Type === "AWS::Events::Rule",
+  ) as [string, any][];
+  expect(rules).toHaveLength(2);
+  const actual: string[] = [];
+  for (const [, rule] of rules) {
+    const pattern = resolvePattern(rule.Properties.EventPattern);
+    expect(Buffer.byteLength(JSON.stringify(pattern))).toBeLessThanOrEqual(
+      2048,
+    );
+    expect(pattern.detail.desiredStatus).toEqual(["STOPPED"]);
+    expect(pattern.detail.lastStatus).toEqual(["STOPPED"]);
+    expect(pattern.detail.group).toHaveLength(3);
+    actual.push(
+      ...pattern.detail.taskDefinitionArn.map(
+        (entry: { prefix: string }) => entry.prefix,
+      ),
+    );
+  }
+  const expected = Object.entries(resources)
+    .filter(
+      ([id, r]: [string, any]) =>
+        r.Type === "AWS::ECS::TaskDefinition" &&
+        /ReviewTask|ExtractTask|NormalizeTask/.test(id),
+    )
+    .map(
+      ([, r]: [string, any]) =>
+        `arn:aws:ecs:us-east-1:333344445555:task-definition/${r.Properties.Family}:`,
+    );
+  expect(actual.sort()).toEqual(expected.sort());
+  expect(new Set(actual).size).toBe(expected.length);
 });

@@ -24,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
@@ -481,6 +482,49 @@ func TestOperationalOutcomes(t *testing.T) {
 // PR 31: the shared Codex subscription limit failed the Codex review and every
 // extraction, so nothing published. The Check must ask for operator action and
 // name the limited normalizer instead of a generic provider-process failure.
+func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
+	for _, operation := range []string{"extraction", "combination"} {
+		t.Run(operation, func(t *testing.T) {
+			h := newHarness(t)
+			h.r.ManagementURL = "https://management.example.test"
+			h.prepared()
+			var run prepare.Manifest
+			if err := json.Unmarshal(h.objects["run-manifest.json"], &run); err != nil {
+				t.Fatal(err)
+			}
+			settings := reviewsettings.Defaults()
+			settings.Normalization = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+			settings.Combination = &reviewsettings.AgentSelection{Agent: reviewer.Grok, Selection: reviewsettings.Selection{Model: "grok-4.6", Reasoning: "low"}}
+			run.Settings = &reviewsettings.Snapshot{Revision: 1, RepositoryID: run.Repository.ID, Settings: settings}
+			h.put("run-manifest.json", run)
+			for i := range h.input.Providers {
+				h.provider(i, "success")
+				var err error
+				if operation == "extraction" {
+					err = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture subscription limit"}
+				}
+				h.extraction(i, err)
+			}
+			want := reviewer.Claude
+			if operation == "combination" {
+				h.normalized("authentication_required")
+				var m manifests.NormalizationAttempt
+				if err := json.Unmarshal(h.objects[manifests.NormalizationAttemptPath(normID)], &m); err != nil {
+					t.Fatal(err)
+				}
+				m.Agent = reviewer.Grok
+				h.put(manifests.NormalizationAttemptPath(normID), m)
+				want = reviewer.Grok
+			}
+			h.execution.description.Status = types.ExecutionStatusSucceeded
+			check := h.report(t)
+			if check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, "/connections/"+want+")") || strings.Contains(check.Output.Summary, "/connections/codex") {
+				t.Fatalf("wrong stage account guidance: %+v", check)
+			}
+		})
+	}
+}
+
 func TestCodexUsageLimitDuringExtractionRequiresAction(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()

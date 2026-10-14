@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -67,7 +66,7 @@ func TestGroupingCompletePR38ContextAndHostPlacement(t *testing.T) {
 		}
 		// The controlled response verifies advisory handling, not live judgment.
 		out, _ := json.Marshal(Grouping{Groups: groups, Warnings: []FidelityWarning{{FindingID: findings[0].ID, Reason: "Controlled advisory warning."}}})
-		return string(out), session
+		return submitGroupingFixture(t, spec, string(out)), session
 	}}
 	cfg, _ := correctionFixture(t, runner)
 	result, err := RunGrouping(context.Background(), NewCodex(cfg), work, []ProviderSource{source, unavailable}, findings)
@@ -165,17 +164,16 @@ func TestGroupingInputGuardsBeforeModelCall(t *testing.T) {
 	}
 }
 
-func TestCodexGroupingCorrectionMinimalAndRetainedInputs(t *testing.T) {
+func TestCodexGroupingToolRejectsUnknownWarningWithRetainedInputs(t *testing.T) {
 	for _, input := range []string{groupFixtureFinding, legacyGroupFixtureFinding} {
 		t.Run(fmt.Sprintf("legacy=%v", input == legacyGroupFixtureFinding), func(t *testing.T) {
 			r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
-				if attempt == 1 {
-					return `{"groups":[{"members":["codex-entry-1"],"representative":"codex-entry-1","rationale":"Only finding."}],"warnings":[{"finding_id":"invented","reason":"Unsupported warning."}]}`, session
+				var rejected bytes.Buffer
+				code := RunGroupTool([]string{"warn"}, strings.NewReader(`{"finding_id":"invented","reason":"Unsupported warning."}`), &rejected, &rejected, func(k string) string { return envValue(spec.ExtraEnv, k) })
+				if code != 1 || !strings.Contains(rejected.String(), "unknown finding") || strings.Contains(rejected.String(), "source_sha256") {
+					t.Fatalf("live warning rejection: %s", rejected.String())
 				}
-				if !strings.Contains(string(spec.Stdin), "unknown finding") || strings.Contains(string(spec.Stdin), "source_sha256") {
-					t.Error("correction did not use task identifiers")
-				}
-				return validSelection, session
+				return submitGroupingFixture(t, spec, validSelection), session
 			}}
 			cfg, req := correctionFixture(t, r)
 			if err := os.WriteFile(req.InputPath, []byte(`{"findings":[`+input+`]}`), 0600); err != nil {
@@ -185,8 +183,8 @@ func TestCodexGroupingCorrectionMinimalAndRetainedInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			turns := readTurns(t, req.OutputPath)
-			if len(turns) != 2 || !reflect.DeepEqual([]string{turns[0].SessionID, turns[0].ProviderSessionID}, []string{turns[1].SessionID, turns[1].ProviderSessionID}) {
-				t.Fatal("correction did not preserve session and validation")
+			if len(turns) != 1 || turns[0].Artifact == "" {
+				t.Fatal("live correction did not finish in the same turn")
 			}
 		})
 	}

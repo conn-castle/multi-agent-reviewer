@@ -89,6 +89,8 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 		{ID: "second", Label: "Second", Provider: "codex", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-sol", Reasoning: "medium"}}},
 	}
 	settings.Reviewers = nil
+	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
+	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
 	document := reviewsettings.Document{Revision: 8, Defaults: settings, Repositories: map[string]reviewsettings.Override{}}
 	data, err := json.Marshal(document)
 	if err != nil {
@@ -168,7 +170,10 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 			if err := store.GetVerified(ctx, bucket, "runs/"+input.RunID+"/execution-input.json", &saved, input.StoredInput.SizeBytes, input.StoredInput.SHA256); err != nil {
 				t.Fatal(err)
 			}
-			if err := json.Unmarshal(saved.Bytes(), &input); err != nil {
+			// Decode into fresh canonical state: absent scheduling hints must not
+			// survive from the compact envelope and alter the admission digest.
+			input, err = DecodeExecutionInput(saved.Bytes())
+			if err != nil {
 				t.Fatal(err)
 			}
 			input.StoredInput = nil
@@ -177,6 +182,9 @@ func TestWebhookAdmissionSequence(t *testing.T) {
 			}
 			if input.Settings == nil || input.Settings.Revision != document.Revision || input.Settings.RepositoryID != 42 || !reflect.DeepEqual(input.Settings.Settings.Instances, document.Defaults.Instances) || input.Settings.Settings.Synthesis != document.Defaults.Synthesis {
 				t.Fatalf("execution input did not freeze configured reviewers/models/revision: %+v", input.Settings)
+			}
+			if input.Settings.Settings.NormalizationSelection() != *settings.Normalization || input.Settings.Settings.CombinationSelection() != *settings.Combination {
+				t.Fatal("admitted input lost independent stage selections")
 			}
 			if len(input.Providers) != 2 {
 				t.Fatalf("configured two same-provider reviewer instances became %d", len(input.Providers))

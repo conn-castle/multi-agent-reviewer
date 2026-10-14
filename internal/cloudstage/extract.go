@@ -70,16 +70,19 @@ func Extract(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)
 	}
-	if req.Fixture && req.ProductOutcome == "extraction_usage_limit" {
-		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, reviewerClass(reviewer.Codex, reviewer.UsageLimit, "extract", "fixture subscription usage limit"))
+	if req.Agent != "" && req.Agent != work.Agent {
+		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, reviewerClass(work.Agent, reviewer.InvalidRequest, "selection", "scheduled normalization agent differs from frozen run settings"))
 	}
-	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "extraction", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex, Model: work.Model, Reasoning: work.Reasoning, Operation: string(normalize.OpExtract), RunID: req.RunID, ReviewerID: id.ReviewerKey(), AttemptID: req.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID})
+	if req.Fixture && req.ProductOutcome == "extraction_usage_limit" {
+		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, reviewerClass(work.Agent, reviewer.UsageLimit, "extract", "fixture subscription usage limit"))
+	}
+	n, workDir, cleanup, err := stageNormalizer(req.Fixture, "extraction", reviewer.EvidenceConfig{Store: store, Bucket: req.Bucket, Prefix: prefix + "/evidence", Provider: work.Agent, Model: work.Model, Reasoning: work.Reasoning, Operation: string(normalize.OpExtract), RunID: req.RunID, ReviewerID: id.ReviewerKey(), AttemptID: req.ProviderAttemptID, NormalizationAttemptID: req.NormalizationAttemptID})
 	if err != nil {
 		return commitExtract(ctx, host, store, req, work, started, normalize.PipelineResult{}, err)
 	}
 	defer cleanup()
 	phase = telemetry.Start(ctx, "extract_source")
-	result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID}, work.Source)
+	result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Agent: work.Agent, Model: work.Model, Reasoning: work.Reasoning, WorkDir: workDir, RunID: req.RunID, NormalizationAttemptID: req.NormalizationAttemptID}, work.Source)
 	phase(runErr)
 	logEndedDeadline(ctx, "extract", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, "attempt_id", req.ProviderAttemptID, "normalization_attempt_id", req.NormalizationAttemptID)
 	return commitExtract(ctx, host, store, req, work, started, result, runErr)
@@ -118,7 +121,11 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 		if committed.Err != nil {
 			return out, committed.Err
 		}
-		return out, reviewerClass(reviewer.Codex, stage.ClassificationArtifactTransfer, "manifest", "extraction manifest could not be uploaded")
+		agent := work.Agent
+		if agent == "" {
+			agent = req.Agent
+		}
+		return out, reviewerClass((normalize.Request{Agent: agent}).SelectedAgent(), stage.ClassificationArtifactTransfer, "manifest", "extraction manifest could not be uploaded")
 	}
 	out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: manifest.Classification}
 	return withFailureDetail(out, committed.Err), nil
@@ -126,5 +133,5 @@ func commitExtract(ctx context.Context, host Host, store artifacts.Store, req Ex
 
 func uncommittedExtract(req ExtractRequest, class reviewer.Classification, message string) (Outcome, error) {
 	out := Outcome{Status: StatusFinalizerFailed, Provider: req.Provider, Classification: string(class)}
-	return out, reviewerClass(reviewer.Codex, class, "launch", message)
+	return out, reviewerClass((normalize.Request{Agent: req.Agent}).SelectedAgent(), class, "launch", message)
 }

@@ -87,6 +87,7 @@ type DiscardedObject struct {
 
 // NormalizationAttempt is the run-scoped normalization-attempt completion marker.
 type NormalizationAttempt struct {
+	Agent                     string              `json:"agent,omitempty"`
 	Failure                   string              `json:"failure,omitempty"`
 	SchemaVersion             string              `json:"schema_version"`
 	RunID                     string              `json:"run_id"`

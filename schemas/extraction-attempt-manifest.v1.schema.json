@@ -66,6 +66,7 @@
         }
       }
     },
+    "agent": {"type": "string", "enum": ["codex", "claude", "antigravity", "grok", "muse"]},
     "model": {
       "type": "string",
       "minLength": 1
@@ -153,7 +154,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "enum": ["source-extraction.v6", "source-extraction.v7", "source-extraction.v8"]
+          "enum": ["source-extraction.v6", "source-extraction.v7", "source-extraction.v8", "source-extraction.v9"]
         }
       }
     },

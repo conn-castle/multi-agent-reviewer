@@ -15,6 +15,7 @@ if (!form) {
   document.querySelector(".settings-notice.error")?.focus();
   return;
 }
+const catalog = Object.fromEntries([...document.querySelectorAll("[data-options-provider]")].map(block => [block.dataset.optionsProvider, Object.fromEntries([...block.querySelectorAll("select")].map(select => [select.dataset.optionsKind, [...select.options].map(option => option.value)]))]));
 const fieldsValue = (fields) => [...fields.querySelectorAll("input[name],select[name]")].map(input => input.type === "checkbox" ? input.checked : input.value);
 // Inactive custom inputs stay in place for inheritance restore-by-index, but
 // they are not submitted, so they must not keep the page dirty.
@@ -41,14 +42,35 @@ const syncCustomChoices = () => {
   }
 };
 
+const syncStageAgents = () => {
+  for (const row of form.querySelectorAll("[data-stage-id]")) {
+    const agent = row.querySelector("[data-stage-agent]");
+    if (!agent || agent.value === row.dataset.provider) continue;
+    const previousProvider = row.dataset.provider;
+    row.dataset.provider = agent.value;
+    const id = row.dataset.stageId;
+    for (const kind of ["model", "reasoning"]) {
+      const choice = document.getElementById(`${id}_${kind}`);
+      const value = selectedValue(id, kind);
+      const explicitCustom = kind === "model" && choice.value === "__custom__";
+      const previousCatalogModel = kind === "model" && !explicitCustom && catalog[previousProvider]?.model.includes(value);
+      const values = catalog[agent.value]?.[kind] || [];
+      choice.replaceChildren(...values.map(value => new Option(value, value)), new Option(kind === "model" ? "Custom model ID…" : "Custom effort…", "__custom__"));
+      if (kind === "model") choice.prepend(new Option("Choose a model…", ""));
+      const needsModel = kind === "model" && (!value || (previousCatalogModel && !values.includes(value)));
+      choice.value = needsModel ? "" : explicitCustom ? "__custom__" : values.includes(value) ? value : "__custom__";
+      document.getElementById(`${id}_${kind}_custom`).value = needsModel ? "" : value;
+    }
+  }
+};
 const syncAntigravityVariant = () => {
-  for (const row of form.querySelectorAll('[data-provider="antigravity"]')) {
-    const id = row.dataset.reviewerId;
+  for (const row of form.querySelectorAll('[data-provider]')) {
+    const id = row.dataset.reviewerId || row.dataset.stageId;
     const model = selectedValue(id, "model");
-    const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(/^gemini-.+-(low|medium|high)$/);
+    const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(row.dataset.stageId ? /-(low|medium|high)$/ : /^gemini-.+-(low|medium|high)$/);
     const effort = document.getElementById(`${id}_reasoning`);
     const field = document.getElementById(`${id}_effort_field`);
-    const fixed = match ? match[1].toLowerCase() : "";
+    const fixed = row.dataset.provider === "antigravity" && match ? match[1].toLowerCase() : "";
     field.hidden = !!fixed;
     if (fixed) effort.value = fixed;
     for (const input of field.querySelectorAll("input,select")) input.disabled = !!fixed;
@@ -67,21 +89,34 @@ for (const checkbox of form.querySelectorAll("[data-inherit]")) {
   const source = document.getElementById(checkbox.dataset.source);
   let custom = fieldsValue(fields);
   const update = () => {
+    const inputs = [...fields.querySelectorAll("input,select")];
+    const restore = values => {
+      const agent = fields.querySelector("[data-stage-agent]");
+      if (agent) {
+        agent.value = values[inputs.indexOf(agent)];
+        syncStageAgents();
+      }
+      inputs.forEach((input, index) => {
+        if (input.type === "checkbox") input.checked = values[index];
+        else {
+          // Restore saved choices exactly, including IDs outside the catalog.
+          if (input.matches("select[data-choice]") && ![...input.options].some(option => option.value === values[index])) {
+            input.add(new Option(values[index], values[index]));
+          }
+          input.value = values[index];
+        }
+      });
+    };
     if (checkbox.checked) {
       custom = fieldsValue(fields);
-      for (const input of fields.querySelectorAll("input,select")) {
-        if (input.type === "checkbox") input.checked = input.dataset.default === "true";
-        else input.value = input.dataset.default;
-      }
+      restore(inputs.map(input => input.type === "checkbox" ? input.dataset.default === "true" : input.dataset.default));
     } else {
-      [...fields.querySelectorAll("input,select")].forEach((input, index) => {
-        if (input.type === "checkbox") input.checked = custom[index];
-        else input.value = custom[index];
-      });
+      restore(custom);
     }
     fields.disabled = checkbox.checked;
     source.textContent = checkbox.checked ? "Inherited from installation" : "Repository override";
  checkbox.closest(".field-inheritance")?.setAttribute("data-inherited", String(checkbox.checked));
+    syncStageAgents();
     syncCustomChoices();
     syncAntigravityVariant();
     syncCustomChoices();
@@ -98,6 +133,7 @@ const saveLabel = saveButton.textContent;
 let submitting = false;
 const changed = () => form.dataset.unsaved === "true" || JSON.stringify(submissionValue(form)) !== initial;
 const updateSummary = () => {
+  syncStageAgents();
   syncCustomChoices();
   syncAntigravityVariant();
   syncCustomChoices();
@@ -108,6 +144,7 @@ const updateSummary = () => {
   const listSource = document.getElementById("reviewer-list-source");
   if (listSource) { listSource.textContent = inherited ? "Inherited from installation" : "Repository override"; listSource.closest(".list-inheritance").dataset.inherited=String(inherited); }
   for (const row of form.querySelectorAll('[data-reviewer-id]')) {
+    row.querySelector("fieldset").disabled = !!inherited;
 
     const label = row.querySelector("[data-reviewer-label]");
     label.setCustomValidity([...label.value].length > 100 ? "Use at most 100 characters for the reviewer label." : "");
@@ -129,23 +166,30 @@ form.addEventListener("click", event => {
  if (control && !control.checked) { control.checked=true; control.dispatchEvent(new Event("change", {bubbles:true})); }
 });
 const listControl = document.getElementById("reviewers_inherit");
-// Removed rows no longer submit fields. Restore their loaded intent on list
-// reset, while rows still in the form retain their current edits.
-const loadedRows = new Map([...form.querySelectorAll("[data-reviewer-id]")].map(row => [row.dataset.reviewerId, row.cloneNode(true)]));
+// Switching to inheritance replaces the entire list and every reviewer value.
+// Keep detached custom rows for an unsaved toggle back; saved reset discards them.
+let customRows = [...form.querySelectorAll("[data-reviewer-id]")];
 const restoreList = () => {
- const existing = new Map([...form.querySelectorAll("[data-reviewer-id]")].map(row => [row.dataset.reviewerId,row]));
- const defaults = document.getElementById("installation-reviewer-rows").content.cloneNode(true);
- const rows = [...defaults.querySelectorAll("[data-reviewer-id]")];
- for (const row of existing.values()) row.remove();
- for (const row of rows) {
-   const saved=existing.get(row.dataset.reviewerId) || loadedRows.get(row.dataset.reviewerId)?.cloneNode(true);
-   form.insertBefore(saved?.dataset.provider===row.dataset.provider ? saved : row, form.querySelector(".synthesis-heading"));
- }
- bindInheritance();
- updateSummary();
+  customRows = [...form.querySelectorAll("[data-reviewer-id]")];
+  for (const row of customRows) row.remove();
+  const defaults = document.getElementById("installation-reviewer-rows").content.cloneNode(true);
+  for (const row of [...defaults.querySelectorAll("[data-reviewer-id]")]) {
+    form.insertBefore(row, form.querySelector(".synthesis-heading"));
+  }
+  updateSummary();
 };
-listControl?.addEventListener("change", () => { if (listControl.checked) restoreList(); });
-document.getElementById("reset-reviewer-list")?.addEventListener("click", event => { event.preventDefault(); listControl.checked=true; restoreList(); });
+listControl?.addEventListener("change", () => {
+  if (listControl.checked) restoreList();
+  else {
+    for (const row of form.querySelectorAll("[data-reviewer-id]")) row.remove();
+    for (const row of customRows) form.insertBefore(row, form.querySelector(".synthesis-heading"));
+    updateSummary();
+  }
+});
+document.getElementById("reset-reviewer-list")?.addEventListener("click", event => {
+  event.preventDefault();
+  if (!listControl.checked) { listControl.checked = true; listControl.dispatchEvent(new Event("change", {bubbles:true})); }
+});
 const customizeList = () => { if (listControl) listControl.checked=false; };
 form.addEventListener("input", updateSummary);
 form.addEventListener("change", updateSummary);
@@ -183,7 +227,7 @@ updateSummary();
 document.querySelector(".settings-notice.error")?.focus();
 
 const defaults = Object.fromEntries([...document.querySelectorAll("#new-reviewer-provider option")].map(option => [option.value,[option.dataset.model,option.dataset.reasoning]]));
-const catalog = Object.fromEntries([...document.querySelectorAll("[data-options-provider]")].map(block => [block.dataset.optionsProvider, Object.fromEntries([...block.querySelectorAll("select")].map(select => [select.dataset.optionsKind, [...select.options].map(option => option.value)]))]));
+
 function addReviewer(provider, values) {
  customizeList();
   const id = "reviewer-" + crypto.randomUUID();
@@ -208,7 +252,6 @@ function addReviewer(provider, values) {
     if (name === "label") element.dataset.reviewerLabel = "";
     if (type === "checkbox") { element.value = "on"; element.checked = !!value; element.dataset.reviewerEnabled = ""; }
     if (type !== "hidden") {
-      if (listControl) { block.className="field-inheritance"; block.dataset.inherited="false"; const source=document.createElement("span"); source.className="badge"; source.textContent="Repository override"; block.append(source); }
       const label = document.createElement("label"); label.htmlFor = element.id; label.textContent = title; block.append(label);
       if (type !== "checkbox") element.required = true;
     }
@@ -221,7 +264,6 @@ function addReviewer(provider, values) {
   const choice = (kind, title, value, options, customAllowed = true) => {
     const block = document.createElement("div");
     if (kind === "reasoning") block.id = `${id}_effort_field`;
-    if (listControl) { block.className="field-inheritance"; block.dataset.inherited="false"; const source=document.createElement("span"); source.className="badge"; source.textContent="Repository override"; block.append(source); }
     const label = document.createElement("label"); label.htmlFor = `${id}_${kind}`; label.textContent = title; block.append(label);
     const select = document.createElement("select");
     select.name = select.id = `${id}_${kind}`;

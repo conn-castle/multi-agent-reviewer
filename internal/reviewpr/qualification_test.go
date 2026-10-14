@@ -127,14 +127,14 @@ func TestNativeEndToEndQualification(t *testing.T) {
 			t.Errorf("%s did not use configured selection", a.Provider)
 		}
 		ext := a.Extraction.Manifest
-		if a.ExtractionStatus != manifests.ExtractionRecorded || ext.Model != snapshot.Settings.Synthesis.Model || ext.Reasoning != snapshot.Settings.Synthesis.Reasoning {
+		if a.ExtractionStatus != manifests.ExtractionRecorded || ext.Agent != snapshot.Settings.NormalizationSelection().Agent || ext.Model != snapshot.Settings.NormalizationSelection().Model || ext.Reasoning != snapshot.Settings.NormalizationSelection().Reasoning {
 			t.Errorf("%s extraction=%s did not record the configured normalizer selection: %v", a.Provider, a.ExtractionStatus, a.Extraction.Err)
 		}
 	}
 	if result.Normalization == nil || result.Normalization.Manifest.Outcome != "success" {
 		t.Fatal("normalization incomplete")
 	}
-	if result.Normalization.Manifest.Model != snapshot.Settings.Synthesis.Model || result.Normalization.Manifest.Reasoning != snapshot.Settings.Synthesis.Reasoning {
+	if result.Normalization.Manifest.Agent != snapshot.Settings.CombinationSelection().Agent || result.Normalization.Manifest.Model != snapshot.Settings.CombinationSelection().Model || result.Normalization.Manifest.Reasoning != snapshot.Settings.CombinationSelection().Reasoning {
 		t.Fatal("normalizer did not use configured selection")
 	}
 	if result.Finalization == nil || result.Finalization.Publication == nil || result.Finalization.Rendered == nil {

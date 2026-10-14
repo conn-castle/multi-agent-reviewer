@@ -17,6 +17,7 @@ import (
 // NormalizationAttemptID are MAR-validated identities that correlate its
 // operational records; they may be empty outside a workflow run.
 type PipelineWork struct {
+	Agent                  string
 	Model                  string
 	Reasoning              string
 	Diff                   []byte
@@ -41,6 +42,7 @@ func (w PipelineWork) correlation() []any {
 
 // CallRecord is one retained model call in attempt history.
 type CallRecord struct {
+	Agent              string                      `json:"agent,omitempty"`
 	ReviewerID         string                      `json:"reviewer_id,omitempty"`
 	Provider           string                      `json:"provider,omitempty"`
 	Attempt            string                      `json:"attempt,omitempty"`
@@ -56,6 +58,7 @@ type CallRecord struct {
 	Operation          string                      `json:"operation"`
 	InstructionVersion string                      `json:"instruction_version"`
 	Instruction        string                      `json:"instruction,omitempty"`
+	GroupingHelpSHA256 string                      `json:"groups_help_sha256,omitempty"`
 	FindingHelpSHA256  string                      `json:"findings_help_sha256,omitempty"`
 	SchemaVersion      string                      `json:"schema_version,omitempty"`
 	Schema             string                      `json:"schema,omitempty"`
@@ -105,6 +108,7 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	}
 	seq := len(result.Log) + 1
 	record := CallRecord{
+		Agent:              (Request{Agent: work.Agent}).SelectedAgent(),
 		CallID:             filepath.Base(work.WorkDir) + fmt.Sprintf("-call-%02d", seq),
 		Sequence:           seq,
 		Operation:          string(op),
@@ -117,6 +121,8 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	if op == OpExtract {
 		// The agent reads CLI help as instructions; bind its exact bytes too.
 		record.FindingHelpSHA256 = sha256Hex([]byte(findingToolHelp))
+	} else {
+		record.GroupingHelpSHA256 = sha256Hex([]byte(groupToolHelp))
 	}
 	record.Input = string(input)
 	if err := reserveCall(result, record); err != nil {
@@ -142,6 +148,7 @@ func callModel(ctx context.Context, n Normalizer, work PipelineWork, op Operatio
 	record.Started = started.UTC()
 	evidence := &reviewer.EvidenceReference{}
 	runErr := n.Normalize(ctx, Request{
+		Agent:      work.Agent,
 		Evidence:   evidence,
 		InputPath:  inputPath,
 		SchemaPath: schemaPath,

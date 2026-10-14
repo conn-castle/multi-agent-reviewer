@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -45,7 +46,31 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 	if err != nil {
 		return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "isolated invocation runtime could not be created")
 	}
-	return c.InvocationRuntime(provider)
+	inv, err := openInvocation(provider, c)
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	if provider == Antigravity {
+		// Agent Layer passes --gemini_dir=<work>/.agy. Native agy reads
+		// credentials from its antigravity-cli child even when the app-data
+		// environment names another directory. Move the existing projection,
+		// including its shared credential links and post-run checks, there.
+		destination := filepath.Join(inv.Work, ".agy")
+		if antigravityProfileRel(inv.Auth) == "" {
+			if err := os.Mkdir(destination, credentialDirMode); err != nil {
+				return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "Antigravity dispatch home could not be created")
+			}
+			if err := applyCredential(destination, c.Credential); err != nil {
+				return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "Antigravity dispatch home could not be handed off")
+			}
+			destination = filepath.Join(destination, "antigravity-cli")
+		}
+		if err := os.Rename(inv.Auth, destination); err != nil {
+			return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "Antigravity shared credentials could not be projected into its dispatch home")
+		}
+		inv.Auth = destination
+	}
+	return inv.Home, inv.Auth, inv.Work, inv.checkAuth, nil
 }
 
 // LoginRuntime prepares native login and returns its completion function. Codex
@@ -85,6 +110,20 @@ func gitSafeEnv(checkout string) []EnvAssignment {
 // ClassifyNativeFailure maps a native process result onto a secret-safe error.
 func ClassifyNativeFailure(provider, phase string, result ProcessResult, runErr error) error {
 	return classifyNativeFailure(provider, phase, result, runErr)
+}
+
+// ClassifyTerminalDiagnostic recognizes only a native failure's terminal
+// diagnostic, not ordinary agent prose. Messages returned here are MAR-authored.
+func ClassifyTerminalDiagnostic(provider string, notice []byte) (Classification, string, bool) {
+	// Agent Layer extracts the reason from Muse's terminal failure event, so
+	// that attested reason has neither the stderr prefix nor the stream envelope.
+	if provider == Muse {
+		reason := strings.TrimPrefix(strings.TrimRight(string(notice), "\r\n"), "run ended with Failed: ")
+		if message, limited := museUsageLimitMessage(reason); limited {
+			return UsageLimit, message, true
+		}
+	}
+	return classifyProcessFailure(provider, ProcessResult{Stderr: notice})
 }
 
 func classifyNativeFailure(provider, phase string, result ProcessResult, runErr error) error {

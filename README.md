@@ -10,8 +10,8 @@ subscriptions. Your connected AI providers process the code they review.
 
 1. MAR prepares an immutable snapshot of the pull request.
 2. Your selected reviewers examine the same changes independently, in parallel.
-3. Codex extracts their findings; MAR groups overlapping findings and retains
-   source attribution.
+3. Your selected normalization agent extracts their findings; your selected
+   combination agent groups overlapping findings and retains source attribution.
 4. One combined review and a **Multi-Agent Review** progress Check appear in GitHub.
 
 MAR uses Codex and Claude's built-in review modes. For Antigravity, Grok, and
@@ -26,11 +26,14 @@ The current release uses a packaged `mar` installer and a browser dashboard:
 
 1. [Download and install MAR](docs/installation.md) in your AWS account.
 2. Approve the customer-owned GitHub App and choose its repositories.
-3. Sign in to the dashboard and connect your reviewer accounts.
+3. Sign in to the dashboard and connect the accounts selected for your reviewers
+   and normalization and combination stages.
 4. Open or update a pull request and follow its **Multi-Agent Review** Check.
 
-Supported reviewers are Codex, Claude, Antigravity, Grok, and opt-in Muse. Codex
-is also required for extraction and grouping, even when it is not a reviewer.
+Supported reviewers are Codex, Claude, Antigravity, Grok, and opt-in Muse.
+Normalization and combination each have their own agent, model, and reasoning
+settings in the dashboard and default to Codex. Connect those stage agents as
+well as your reviewers; Codex is required when selected for either role.
 The dashboard supports multiple configurations of a provider and up to ten
 enabled reviewer instances. Connecting an account does not add it to the roster.
 

@@ -60,6 +60,28 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	session := settings.login(t)
 	write("settings-installation", settings.request("GET", "/settings", nil, session))
 	write("settings-repository", settings.request("GET", "/settings?repository=42", nil, session))
+	emptyStages := reviewsettings.Empty()
+	emptyStages.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
+	emptyStages.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
+	emptyStages.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", SynthesisFields: &reviewsettings.SelectionOverride{}}
+	settings.h.Settings = &settingsMemory{doc: emptyStages}
+	write("settings-empty-synthesis", settings.request("GET", "/settings?repository=42", nil, session))
+	settings.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
+	legacyPage := settings.request("GET", "/settings", nil, session)
+	legacyDraft := blockSettingsForm(csrf(t, legacyPage), 0, reviewsettings.Defaults())
+	legacyDraft.Set("reviewer_list_version", "2")
+	legacyDraft.Del("repository")
+	for _, block := range []string{"reviewers", "followups", "_normalization", "_combination"} {
+		legacyDraft.Del(block + "_inherit")
+	}
+	legacyDraft.Set("synthesis_model", "bad model")
+	legacyDraft.Set("synthesis_reasoning", "high")
+	writeOutcome("settings-legacy-installation-error", settings.request("POST", "/settings", legacyDraft, session), 400)
+	stagePage := settings.request("GET", "/settings?repository=42", nil, session)
+	stageSwitch := blockSettingsForm(csrf(t, stagePage), 0, reviewsettings.Defaults())
+	stageSwitch.Del("_normalization_inherit")
+	stageSwitch.Set("_normalization_agent", "claude")
+	writeOutcome("settings-stage-switch-error", settings.request("POST", "/settings", stageSwitch, session), 400)
 	partial := reviewsettings.Empty()
 	model := "future-codex"
 	intensity := "low"
@@ -84,8 +106,14 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	write("settings-list-reset", settings.request("GET", "/settings?repository=42", nil, session))
 	settings.h.Settings = savedStore
 	original := settings.request("GET", "/settings?repository=42", nil, session)
-	form := inheritedRepositoryForm(csrf(t, original), 0, partial.Defaults)
-	form.Del("codex_model_inherit")
+	snapshot, err := partial.Resolve(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := blockSettingsForm(csrf(t, original), 0, snapshot.Settings)
+	for _, block := range []string{"reviewers", "followups", "_normalization", "_combination"} {
+		form.Del(block + "_inherit")
+	}
 	form.Set("codex_model", customChoice)
 	form.Set("codex_model_custom", "edited-codex")
 	savedStore.err = reviewsettings.ErrConflict

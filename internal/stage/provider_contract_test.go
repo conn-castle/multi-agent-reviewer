@@ -307,7 +307,7 @@ func TestAntigravityDeclaredAPIErrorReachesProviderManifest(t *testing.T) {
 func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 	const notice = "API error 429 [request_id=private-request-id]: Subscription quota exhausted. Your usage window resets at 2026-10-05T00:00:00Z. (rate_limit_error)"
 	const diagnostic = "run ended with Failed: " + notice
-	const quota = "subscription quota was exhausted"
+	const quota = "Muse subscription quota was exhausted"
 	const reset = "; vendor reports usage window resets at 2026-10-05T00:00:00Z"
 	const started = `{"schema_version":1,"payload_type":"run.lifecycle.started","stream":{"kind":"session","id":"owned-session"},"payload":{"run_stream":{"id":"owned-run"}}}` + "\n"
 	terminal := func(run, session, kind, reason, text string) string {

@@ -24,12 +24,18 @@ const OpGroup Operation = "group"
 const (
 	ExtractionSchemaVersion              = "source-extraction.v5"
 	legacyExtractionSchemaVersion        = "source-extraction.v4"
-	ExtractionInstructionVersion         = "source-extraction.v8"
-	PreviousExtractionInstructionVersion = "source-extraction.v7"
+	ExtractionInstructionVersion         = "source-extraction.v9"
+	PreviousExtractionInstructionVersion = "source-extraction.v8"
+	ExtractionInstructionVersionV7       = "source-extraction.v7"
 	LegacyExtractionInstructionVersion   = "source-extraction.v6"
 	GroupingSchemaVersion                = "duplicate-selection.v2"
-	GroupingInstructionVersion           = "duplicate-selection.v5"
-	PreviousGroupingInstructionVersion   = "duplicate-selection.v4"
+	GroupingInstructionVersion           = "duplicate-selection.v8"
+	PreviousGroupingInstructionVersion   = "duplicate-selection.v7"
+	// Retained grouping identities are decoded from manifests; new calls use
+	// GroupingInstructionVersion and do not dispatch historical prompts.
+	GroupingInstructionVersionV6     = "duplicate-selection.v6"
+	LegacyGroupingInstructionVersion = "duplicate-selection.v5"
+	GroupingInstructionVersionV4     = "duplicate-selection.v4"
 )
 
 const extractionSchema = `{"type":"object","additionalProperties":false,"required":["version","source_sha256","next_id","complete","selections"],"properties":{"version":{"const":"source-extraction.v5"},"source_sha256":{"type":"string"},"next_id":{"type":"integer","minimum":1},"complete":{"const":true},"selections":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","kind","start_index","end_index"],"properties":{"id":{"type":"string"},"kind":{"enum":["finding","context"]},"start_index":{"type":"integer","minimum":0},"end_index":{"type":"integer","minimum":1},"comment":{"type":"string"},"reason":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer","minimum":1},"side":{"enum":["LEFT","RIGHT"]},"quote":{"type":"string"},"code_sources":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["start_index","end_index"],"properties":{"start_index":{"type":"integer","minimum":0},"end_index":{"type":"integer","minimum":1}}}}}}}}`
@@ -103,6 +109,10 @@ func decodeGroupingIDs(ids []string, raw []byte) (Grouping, error) {
 }
 
 func validateGroups(ids []string, grouping Grouping) error {
+	return validateGroupsPartial(ids, grouping, true)
+}
+
+func validateGroupsPartial(ids []string, grouping Grouping, requireCoverage bool) error {
 	known := map[string]bool{}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -118,21 +128,21 @@ func validateGroups(ids []string, grouping Grouping) error {
 		}
 		for _, id := range g.Members {
 			if !known[id] || seen[id] {
-				return classified(reviewer.InvalidOutput, "group", "unknown or repeated finding in grouping")
+				return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("unknown or repeated finding %q in grouping", id))
 			}
 			seen[id] = true
 			found = found || id == g.Representative
 		}
 		if !found {
-			return classified(reviewer.InvalidOutput, "group", "representative is not a member of its group")
+			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("representative %q is not a member of its group", g.Representative))
 		}
 	}
-	if len(seen) != len(known) {
+	if requireCoverage && len(seen) != len(known) {
 		return classified(reviewer.InvalidOutput, "group", "grouping omitted a source finding")
 	}
 	for _, w := range grouping.Warnings {
 		if !known[w.FindingID] {
-			return classified(reviewer.InvalidOutput, "group", "warning refers to unknown finding")
+			return classified(reviewer.InvalidOutput, "group", fmt.Sprintf("warning refers to unknown finding %q", w.FindingID))
 		}
 		if strings.TrimSpace(w.Reason) == "" {
 			return classified(reviewer.InvalidOutput, "group", "warning requires a reason")
@@ -524,7 +534,7 @@ func findingReviewerName(f SourceFinding) string {
 	if f.ReviewerDisplay != "" {
 		return f.ReviewerDisplay
 	}
-	return providerHeading(f.Provider) + " · " + f.Model
+	return ProviderHeading(f.Provider) + " · " + f.Model
 }
 
 func findingReviewerKey(f SourceFinding) string {

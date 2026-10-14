@@ -35,9 +35,9 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "findings" {
+	if len(os.Args) < 2 || (os.Args[1] != "findings" && os.Args[1] != "groups") {
 		// Structured diagnostics go to stderr; stdout stays reserved for
-		// machine or human output. The findings tool's stderr is read by the
+		// machine or human output. The submission tools' stderr is read by the
 		// model and stays plain.
 		slog.SetDefault(logctx.NewJSONLogger(os.Stderr))
 	}
@@ -47,6 +47,8 @@ func main() {
 	switch os.Args[1] {
 	case "findings":
 		os.Exit(normalize.RunFindingTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
+	case "groups":
+		os.Exit(normalize.RunGroupTool(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 	case "demo-native":
 		os.Exit(runDemo(os.Args[2:]))
 	case "review-pr":
@@ -82,6 +84,7 @@ func usage(w io.Writer) {
   reviewer review --provider --checkout --base --head --output --model --reasoning
   reviewer normalize --input --schema --output --model --reasoning --operation
   reviewer findings add|list|remove|finish
+  reviewer groups add|warn|remove|unwarn|list|finish
   reviewer cloud-stage prepare|review|extract|normalize|finalize|auth|fixture-prepare
   reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>] [--resume-canary]
   reviewer hosted-auth --provider <provider>
@@ -471,6 +474,7 @@ func reviewFailed(statusPath, provider string, err error) int {
 
 func runNormalize(args []string) int {
 	fs := flag.NewFlagSet("normalize", flag.ContinueOnError)
+	agent := fs.String("agent", reviewer.Codex, "native agent for the controlled stage")
 	inputPath := fs.String("input", "", "absolute composed model-input path")
 	schemaPath := fs.String("schema", "", "absolute output schema path")
 	output := fs.String("output", "", "exclusive normalized output path")
@@ -490,6 +494,7 @@ func runNormalize(args []string) int {
 	}
 
 	req := normalize.Request{
+		Agent:      *agent,
 		InputPath:  *inputPath,
 		SchemaPath: *schemaPath,
 		OutputPath: *output,
@@ -499,9 +504,15 @@ func runNormalize(args []string) int {
 	}
 	statusPath := statusPathFor(*output)
 	cfg := reviewer.Config{}
-	err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: reviewer.Codex, Model: *model, Reasoning: *reasoning, Operation: *operation})
+	var err error
+	if *agent == reviewer.Claude && os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE") != "" {
+		cfg.ClaudeOAuthToken, err = reviewer.LoadClaudeSetupToken(os.Getenv("MAR_CLAUDE_SETUP_TOKEN_FILE"))
+	}
 	if err == nil {
-		err = normalize.NewCodex(cfg).Normalize(ctx, req)
+		err = cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(*output), "evidence"), Prefix: "native", Provider: *agent, Model: *model, Reasoning: *reasoning, Operation: *operation})
+	}
+	if err == nil {
+		err = normalize.NewDispatch(cfg).Normalize(ctx, req)
 	}
 	writeStatus(statusPath, "normalize", err)
 	if err != nil {

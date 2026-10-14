@@ -42,7 +42,7 @@ func TestCodexExtractionPromptNamesOnlyTheSourcePath(t *testing.T) {
 	if !strings.Contains(args, "dispatch\nstart\n--agent\ncodex\n--model\ngpt-5.6-luna\n--reasoning-effort\nlow") || strings.Contains(args, "--output-schema") {
 		t.Fatalf("not the configured Agent Layer start: %s", args)
 	}
-	want := agreedExtraction
+	want := agreedDispatchGuidance + agreedExtraction
 	if string(runner.spec.Stdin) != want {
 		t.Fatalf("extraction prompt is not the agreed text: %q", runner.spec.Stdin)
 	}
