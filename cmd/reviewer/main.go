@@ -559,7 +559,7 @@ func writeStatus(path, phase string, err error) {
 	}
 	if writeErr := os.WriteFile(path, append(data, '\n'), 0o600); writeErr != nil {
 		slog.Error("reviewer_status_unwritten", "reason", "write_failed", "phase", phase, "classification", string(status.Classification),
-			"detail", "reviewer status could not be written; check output-directory permissions and capacity", "error_types", errorTypes(writeErr))
+			"detail", "reviewer status could not be written; check output-directory permissions and capacity", "error_types", artifacts.CauseTypes(writeErr))
 	}
 }
 
@@ -1054,7 +1054,7 @@ func stepFunctionsName(value string) string {
 // them, the allowlisted AWS metadata of a service failure (the same keys as
 // mar_command_failed), and the error type chain.
 func failureAttrs(err error) []any {
-	attrs := []any{"detail", reviewer.FailureMessage(err), "error_types", errorTypes(err)}
+	attrs := []any{"detail", reviewer.FailureMessage(err), "error_types", artifacts.CauseTypes(err)}
 	var classified *reviewer.Error
 	var finalizeErr *finalize.Error
 	switch {
@@ -1071,25 +1071,4 @@ func failureAttrs(err error) []any {
 		attrs = append(attrs, "deadline_exceeded", true)
 	}
 	return attrs
-}
-
-// errorTypes lists at most eight %T names from err's wrap tree.
-func errorTypes(err error) []string {
-	var types []string
-	queue := []error{err}
-	for len(queue) > 0 && len(types) < 8 {
-		current := queue[0]
-		queue = queue[1:]
-		if current == nil {
-			continue
-		}
-		types = append(types, fmt.Sprintf("%T", current))
-		switch wrapped := current.(type) {
-		case interface{ Unwrap() []error }:
-			queue = append(queue, wrapped.Unwrap()...)
-		case interface{ Unwrap() error }:
-			queue = append(queue, wrapped.Unwrap())
-		}
-	}
-	return types
 }

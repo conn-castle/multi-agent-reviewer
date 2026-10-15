@@ -90,16 +90,33 @@ func taskMetadataClient() *http.Client {
 }
 
 func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endpoint string) error {
-	readCtx, stopRead := context.WithTimeout(ctx, 3*time.Second)
+	// No upload can start inside the host's completion reserve, so the metadata
+	// read must not spend that reserve either.
+	readDeadline := time.Now().Add(3 * time.Second)
+	host, bounded := ctx.Value(diagnosticDeadlineKey{}).(time.Time)
+	if bounded {
+		if !time.Now().Before(host) {
+			return failure.Wrap("task timing metadata could not be retained: stage started inside the host completion reserve", errDiagnosticBudgetExhausted)
+		}
+		if host.Before(readDeadline) {
+			readDeadline = host
+		}
+	}
+	const reserveBegan = "task timing metadata could not be retained: host completion reserve began during startup"
+	readCtx, stopRead := context.WithDeadline(ctx, readDeadline)
 	body, err := readTaskTiming(readCtx, client, endpoint)
 	stopRead()
 	if err != nil {
+		if bounded && ctx.Err() == nil && !time.Now().Before(host) && errors.Is(err, context.DeadlineExceeded) {
+			// The reserve, not the metadata endpoint or the stage, ended the read.
+			return failure.Wrap(reserveBegan, errDiagnosticBudgetExhausted)
+		}
 		// readTaskTiming authors the specific reason at its root.
 		return err
 	}
 	if err := t.putTiming(ctx, t.prefix+"/task.json", body); err != nil {
 		if errors.Is(err, errDiagnosticBudgetExhausted) {
-			return failure.Wrap("task timing metadata could not be retained: stage started inside the host completion reserve", err)
+			return failure.Wrap(reserveBegan, err)
 		}
 		return failure.Wrap("task timing metadata could not be retained", err)
 	}

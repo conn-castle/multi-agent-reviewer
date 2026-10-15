@@ -665,3 +665,21 @@ func TestServiceFailureRetainsJoinedCauseTypesWithoutText(t *testing.T) {
 		t.Fatalf("cause lost or text leaked: %v", err)
 	}
 }
+
+// CauseTypes is the shared stage/reviewer log projection: depth first through
+// wrappers and joins, dynamic types only, at most eight entries.
+func TestCauseTypesWalksDepthFirstAndStopsAtEight(t *testing.T) {
+	leaf := errors.New("PRIVATE_LEAF")
+	tree := fmt.Errorf("outer: %w", errors.Join(fmt.Errorf("left: %w", leaf), context.Canceled))
+	want := []string{"*fmt.wrapError", "*errors.joinError", "*fmt.wrapError", "*errors.errorString", "*errors.errorString"}
+	if got := CauseTypes(tree); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("CauseTypes=%v want %v", got, want)
+	}
+	deep := error(leaf)
+	for range 12 {
+		deep = fmt.Errorf("wrap: %w", deep)
+	}
+	if got := CauseTypes(deep); len(got) != 8 || CauseTypes(nil) != nil {
+		t.Fatalf("limit not applied: %v", got)
+	}
+}

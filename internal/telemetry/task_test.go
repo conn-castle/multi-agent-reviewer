@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,7 +129,9 @@ func TestTimingInitializationFailuresAreAuthored(t *testing.T) {
 		}
 	})
 	t.Run("started inside completion reserve", func(t *testing.T) {
+		var requests atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
 			w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`))
 		}))
 		defer server.Close()
@@ -137,8 +140,24 @@ func TestTimingInitializationFailuresAreAuthored(t *testing.T) {
 		ctx := WithDiagnosticDeadline(context.Background(), time.Now().Add(-time.Second))
 		err := trace.captureTaskTiming(ctx, server.Client(), server.URL)
 		want := "task timing metadata could not be retained: stage started inside the host completion reserve"
-		if err == nil || err.Error() != want || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err=%v", err)
+		if err == nil || err.Error() != want || !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || requests.Load() != 0 {
+			t.Fatalf("metadata read spent the host reserve: requests=%d err=%v", requests.Load(), err)
+		}
+	})
+	t.Run("metadata read stops at completion reserve", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		defer server.Close()
+		trace := Trace{store: &failingPutStore{}, bucket: "bucket", prefix: "run/timing"}
+		reserve := time.Now().Add(200 * time.Millisecond)
+		err := trace.captureTaskTiming(WithDiagnosticDeadline(context.Background(), reserve), server.Client(), server.URL)
+		want := "task timing metadata could not be retained: host completion reserve began during startup"
+		if err == nil || err.Error() != want || !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || time.Now().After(reserve.Add(500*time.Millisecond)) {
+			t.Fatalf("metadata read ran %s into the host reserve: %v", time.Since(reserve), err)
 		}
 	})
 }

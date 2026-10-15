@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -66,6 +68,47 @@ func TestPrepareNamesTheBoundThatEndedWork(t *testing.T) {
 	record := onlyRecord(t, records(), "stage_deadline_ended_work")
 	if record["level"] != "ERROR" || record["stage"] != "prepare" || record["deadline"] != "task_canceled" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != "acquire_github_credentials" {
 		t.Fatalf("deadline record=%v", record)
+	}
+}
+
+// cancellingTimingStore ends the stage while a started-event timing write is
+// in flight, so that secondary timing failure carries the stage's cause.
+type cancellingTimingStore struct {
+	*memStore
+	cancel func()
+}
+
+func (s *cancellingTimingStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(key, "/preparation/timing/") && bytes.Contains(data, []byte(`"name":"acquire_github_credentials","phase":"started"`)) {
+		s.cancel()
+		return io.ErrUnexpectedEOF
+	}
+	return s.memStore.PutImmutable(ctx, bucket, key, bytes.NewReader(data), size, sum, contentType)
+}
+
+func TestPrepareTimingSecondaryDoesNotClaimDeadlineEndedWork(t *testing.T) {
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	records := captureStageLogs(t)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	stageEnded := errors.New("stage ended")
+	store := &cancellingTimingStore{memStore: &memStore{objects: map[string][]byte{}}, cancel: func() { cancel(stageEnded) }}
+	refused := failure.New("installation token was refused")
+	_, err := Prepare(ctx, []byte(storedPrepareRequest), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) {
+		return "", refused
+	}})
+	if !errors.Is(err, refused) || !errors.Is(err, stageEnded) {
+		t.Fatalf("primary or timing secondary missing: %v", err)
+	}
+	for _, r := range records() {
+		if r["msg"] == "stage_deadline_ended_work" {
+			t.Fatalf("a timing secondary attributed a non-deadline failure to the deadline: %v", r)
+		}
 	}
 }
 

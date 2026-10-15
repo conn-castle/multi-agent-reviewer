@@ -95,21 +95,24 @@ func TestExpiredDiagnosticBudgetSkipsCompletionUpload(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	if err = trace.Finish(); !errors.Is(err, context.DeadlineExceeded) || store.completed != 0 {
+	// The reserve is not the stage's deadline: callers must not relabel it as one.
+	if err = trace.Finish(); !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || store.completed != 0 {
 		t.Fatalf("expired runtime still attempted storage: writes=%d err=%v", store.completed, err)
 	}
-	if !strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) || !strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`) {
+	if !strings.Contains(logs.String(), `"msg":"stage_timing_storage_failed"`) || !strings.Contains(logs.String(), `"reason":"diagnostic_budget_exhausted"`) || !strings.Contains(logs.String(), `"error_type":"telemetry.diagnosticBudgetExhausted"`) {
 		t.Fatalf("exhausted host budget was not named: %s", logs.String())
 	}
 }
 
-// stalledCompletionStore stalls only the operation's completion upload.
-type stalledCompletionStore struct {
+// retriedCompletionStore fails the operation's first completion write as an
+// unconfirmed transient failure, then records the retry's upload deadline.
+type retriedCompletionStore struct {
 	testStore
 	attempts int
+	retry    time.Time
 }
 
-func (s *stalledCompletionStore) PutImmutable(ctx context.Context, _, _ string, body io.Reader, _ int64, _, _ string) error {
+func (s *retriedCompletionStore) PutImmutable(ctx context.Context, _, _ string, body io.Reader, _ int64, _, _ string) error {
 	var event Event
 	if err := json.NewDecoder(body).Decode(&event); err != nil {
 		return err
@@ -118,30 +121,38 @@ func (s *stalledCompletionStore) PutImmutable(ctx context.Context, _, _ string, 
 		return nil
 	}
 	s.attempts++
-	<-ctx.Done()
-	return ctx.Err()
+	if s.attempts == 1 {
+		return io.ErrUnexpectedEOF
+	}
+	s.retry, _ = ctx.Deadline()
+	return nil
 }
 
-// The stalled write never landed, so every attempt deadline is retryable.
-func (*stalledCompletionStore) ExactObjectExists(context.Context, string, string) (bool, error) {
+// The first write never landed, so recovery retries it.
+func (*retriedCompletionStore) ExactObjectExists(context.Context, string, string) (bool, error) {
 	return false, nil
 }
 
 // A host without a diagnostic deadline (for example an ECS stage without a
 // completion callback) keeps the five-second post-deadline margin instead of
-// spending the full 20-second completion budget past its stage deadline.
+// spending the full 20-second completion budget past its stage deadline. The
+// retry starts after the stage deadline, so its upload bound is exactly that
+// shared cap rather than its own five-second attempt timeout.
 func TestLiveCompletionTailEndsWithinCancelledTailOfStageDeadline(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	stage, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	stageDeadline, _ := stage.Deadline()
-	store := &stalledCompletionStore{}
-	ctx, _, err := With(stage, store, "mar-test", "runs/abcdefghijklmnop/timing")
+	store := &retriedCompletionStore{}
+	ctx, trace, err := With(stage, store, "mar-test", "runs/abcdefghijklmnop/timing")
 	if err != nil {
 		t.Fatal(err)
 	}
 	Start(ctx, "read_artifact")(nil)
-	if returned := time.Now(); store.attempts == 0 || returned.After(stageDeadline.Add(5*time.Second+500*time.Millisecond)) {
-		t.Fatalf("completion upload ran %s past the stage deadline after %d attempts", returned.Sub(stageDeadline), store.attempts)
+	if want := stageDeadline.Add(5 * time.Second); store.attempts != 2 || !store.retry.Equal(want) {
+		t.Fatalf("retry upload deadline=%s after %d attempts, want shared cap %s", store.retry, store.attempts, want)
+	}
+	if err := trace.Finish(); err != nil {
+		t.Fatalf("recovered completion was reported as lost: %v", err)
 	}
 }

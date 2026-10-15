@@ -39,15 +39,9 @@ func finishStageTrace(out *Outcome, runErr *error, trace *telemetry.Trace) {
 	if !errors.As(*runErr, &classified) {
 		*runErr = &reviewer.Error{Classification: reviewer.Classify(*runErr), Reason: stageFailureReason(*out, *runErr), Phase: phaseOr(out.Phase, "execution"), Message: out.Message, Cause: *runErr}
 	}
-	*runErr = reviewer.WithSecondary(*runErr, timingFailure{traceErr})
+	*runErr = reviewer.WithSecondary(*runErr, traceErr)
 	out.Status = StatusFinalizerFailed
 }
-
-// timingFailure marks the timing-evidence failure finishStageTrace joins after
-// a stage's primary error, so describeStage can describe the primary alone.
-type timingFailure struct{ error }
-
-func (f timingFailure) Unwrap() error { return f.error }
 
 // A safe fallback survives S3 diagnostic failure. Never serialize an arbitrary
 // error chain, request, environment, native stream or response body here.
@@ -61,16 +55,9 @@ func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
 	if out.Status == StatusFinalizerFailed && stage != "finalize" {
 		out.Status = stage + "_failed"
 	}
-	// A secondary timing deadline or storage failure must not relabel the
-	// primary stage error. Every other joined cause stays part of the primary.
-	primary := *runErr
-	if joined, ok := primary.(interface{ Unwrap() []error }); ok {
-		if parts := joined.Unwrap(); len(parts) == 2 {
-			if _, timing := parts[1].(timingFailure); timing {
-				primary = parts[0]
-			}
-		}
-	}
+	// A secondary timing, evidence or cleanup failure must not relabel the
+	// primary stage error. Ordinary joined causes stay part of the primary.
+	primary := reviewer.PrimaryFailure(*runErr)
 	previous := *out
 	*out = withFailureDetail(*out, *runErr)
 	if previous.DiagnosticsIncomplete {

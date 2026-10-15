@@ -248,7 +248,7 @@ func (t *Trace) putTiming(ctx context.Context, key string, body []byte) error {
 	if host, ok := ctx.Value(diagnosticDeadlineKey{}).(time.Time); ok && host.Before(deadline) {
 		if !time.Now().Before(host) {
 			// The host's mandatory completion work owns the remaining time.
-			return errors.Join(errDiagnosticBudgetExhausted, context.DeadlineExceeded)
+			return errDiagnosticBudgetExhausted
 		}
 		deadline = host
 	}
@@ -261,7 +261,15 @@ func (t *Trace) putTiming(ctx context.Context, key string, body []byte) error {
 // cancelledTail bounds timing uploads after the stage's work has ended.
 const cancelledTail = 5 * time.Second
 
-var errDiagnosticBudgetExhausted = errors.New("host diagnostic budget exhausted before timing upload")
+// diagnosticBudgetExhausted means the host's completion reserve had begun, so
+// no timing upload was attempted. It is not the work or stage deadline.
+type diagnosticBudgetExhausted struct{}
+
+func (diagnosticBudgetExhausted) Error() string {
+	return "host diagnostic budget exhausted before timing upload"
+}
+
+var errDiagnosticBudgetExhausted error = diagnosticBudgetExhausted{}
 
 func (t *Trace) stageDeadline() (time.Time, bool) {
 	if t.ctx == nil {

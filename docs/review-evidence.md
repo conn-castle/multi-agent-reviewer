@@ -143,7 +143,9 @@ access or different bytes fail explicitly; ownership/claim writes do not use
 this replay policy. Startup task metadata remains mandatory, so a stage that
 starts inside its host's completion reserve fails durable-timing initialization
 with "stage started inside the host completion reserve" rather than spending
-that reserve. Exhausted event storage failures retain the existing
+that reserve; the metadata read also stops when the reserve begins, failing
+with "host completion reserve began during startup". An exhausted diagnostic
+budget is its own failure, not the stage or work deadline. Exhausted event storage failures retain the existing
 `diagnostics_incomplete` contract.
 
 ## Operational logs

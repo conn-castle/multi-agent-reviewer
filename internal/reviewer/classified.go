@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -145,7 +146,83 @@ func WithSecondary(primary, secondary error) error {
 	if !errors.As(primary, &typed) {
 		primary = &Error{Classification: Classify(primary), Phase: "execution", Message: "primary execution failed", Cause: primary}
 	}
-	return errors.Join(primary, secondary)
+	return &secondaryError{primary: primary, secondary: secondary}
+}
+
+// secondaryError is WithSecondary's join. Its text and Unwrap order match
+// errors.Join, so errors.Is/As still reach both failures; PrimaryFailure can
+// tell which one is the primary.
+type secondaryError struct{ primary, secondary error }
+
+func (e *secondaryError) Error() string   { return errors.Join(e.primary, e.secondary).Error() }
+func (e *secondaryError) Unwrap() []error { return []error{e.primary, e.secondary} }
+
+// PrimaryFailure views err without every secondary that WithSecondary joined,
+// anywhere in its tree, so errors.Is/As describe the primary failure alone:
+// a later timing, evidence or cleanup deadline must not relabel it. Ordinary
+// joins and wrappers keep all their causes. err itself is unchanged.
+func PrimaryFailure(err error) error {
+	primary, _ := withoutSecondaries(err)
+	return primary
+}
+
+func withoutSecondaries(err error) (error, bool) {
+	switch e := err.(type) {
+	case nil:
+		return nil, false
+	case *secondaryError:
+		primary, _ := withoutSecondaries(e.primary)
+		return primary, true
+	case interface{ Unwrap() []error }:
+		children := e.Unwrap()
+		kept := make([]error, len(children))
+		changed := false
+		for i, child := range children {
+			var childChanged bool
+			kept[i], childChanged = withoutSecondaries(child)
+			changed = changed || childChanged
+		}
+		if !changed {
+			return err, false
+		}
+		return primaryView{node: err, causes: kept}, true
+	case interface{ Unwrap() error }:
+		cause, changed := withoutSecondaries(e.Unwrap())
+		if !changed {
+			return err, false
+		}
+		return primaryView{node: err, causes: []error{cause}}, true
+	}
+	return err, false
+}
+
+// primaryView keeps a wrapper's own identity and text while exposing only the
+// causes that remain after removing secondaries.
+type primaryView struct {
+	node   error
+	causes []error
+}
+
+func (v primaryView) Error() string   { return v.node.Error() }
+func (v primaryView) Unwrap() []error { return v.causes }
+
+func (v primaryView) Is(target error) bool {
+	if is, ok := v.node.(interface{ Is(error) bool }); ok && is.Is(target) {
+		return true
+	}
+	return target != nil && reflect.TypeOf(target).Comparable() && v.node == target
+}
+
+func (v primaryView) As(target any) bool {
+	if as, ok := v.node.(interface{ As(any) bool }); ok && as.As(target) {
+		return true
+	}
+	value := reflect.ValueOf(target)
+	if value.Kind() != reflect.Pointer || value.IsNil() || !reflect.TypeOf(v.node).AssignableTo(value.Type().Elem()) {
+		return false
+	}
+	value.Elem().Set(reflect.ValueOf(v.node))
+	return true
 }
 
 func (e *Error) Error() string {

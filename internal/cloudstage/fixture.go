@@ -37,7 +37,7 @@ func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome
 	defer cancel()
 	defer func() {
 		if retErr != nil {
-			if ctx.Err() == nil || errors.Is(retErr, context.Cause(ctx)) {
+			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
 				logEndedDeadline(ctx, "fixture-prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
 			}
 		}

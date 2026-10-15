@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/smithy-go"
 
@@ -321,6 +322,68 @@ func TestSecondaryTimingFailureDoesNotRelabelPrimary(t *testing.T) {
 			}
 			if request, _ := record["service_request_id"].(string); request != tc.request {
 				t.Fatalf("service metadata = %q, want primary %q: %v", request, tc.request, record)
+			}
+		})
+	}
+}
+
+// Any secondary that WithSecondary declares, not only timing, is excluded from
+// the primary's labels, however the join is wrapped or combined later.
+func TestDeclaredSecondaryDoesNotRelabelPrimary(t *testing.T) {
+	typed := func() error {
+		return &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
+	}
+	evidence := func() error {
+		return artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/evidence", deniedRequest("evidence-request"))
+	}
+	for name, runErr := range map[string]error{
+		"deadline secondary":       reviewer.WithSecondary(typed(), context.DeadlineExceeded),
+		"cancellation secondary":   reviewer.WithSecondary(typed(), context.Canceled),
+		"wrapped evidence failure": fmt.Errorf("commit: %w", reviewer.WithSecondary(typed(), evidence())),
+		"inside an ordinary join":  errors.Join(typed(), reviewer.WithSecondary(errors.New("unauthored"), context.DeadlineExceeded), errors.New("other")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			records := captureStageLogs(t)
+			out := Outcome{Status: StatusFinalizerFailed}
+			describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			record := onlyRecord(t, records(), "stage_failure")
+			if record["reason"] != "output_failed" || record["deadline_exceeded"] != false || record["cancelled"] != false || record["service_request_id"] != nil {
+				t.Fatalf("declared secondary relabeled primary: %v", record)
+			}
+		})
+	}
+}
+
+// The documented exhausted-budget contract through the stage boundary: no
+// upload, diagnostics_incomplete, and no deadline label on the stage.
+func TestExhaustedTimingBudgetLeavesStageLabelsIntact(t *testing.T) {
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
+	for _, committed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "failed stage", true: "committed stage"}[committed], func(t *testing.T) {
+			store := &memStore{objects: map[string][]byte{}}
+			ctx := telemetry.WithDiagnosticDeadline(context.Background(), time.Now().Add(-time.Second))
+			_, trace, err := telemetry.With(ctx, store, "bucket", "runs/abcdefghijklmnop/extract/timing")
+			if err != nil {
+				t.Fatal(err)
+			}
+			records := captureStageLogs(t)
+			var runErr error
+			out := Outcome{Status: StatusRecorded, Classification: "success"}
+			if !committed {
+				runErr = &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
+				out = Outcome{Status: StatusFinalizerFailed}
+			}
+			finishStageTrace(&out, &runErr, trace)
+			describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			if !out.DiagnosticsIncomplete || len(store.objects) != 0 || (runErr == nil) != committed {
+				t.Fatalf("outcome=%+v err=%v uploads=%d", out, runErr, len(store.objects))
+			}
+			if committed {
+				return
+			}
+			record := onlyRecord(t, records(), "stage_failure")
+			if record["reason"] != "output_failed" || record["deadline_exceeded"] != false || record["diagnostics_incomplete"] != true {
+				t.Fatalf("exhausted timing budget relabeled the stage: %v", record)
 			}
 		})
 	}

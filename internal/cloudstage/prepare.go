@@ -42,7 +42,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	defer cancel()
 	defer func() {
 		if retErr != nil {
-			if ctx.Err() == nil || errors.Is(retErr, context.Cause(ctx)) {
+			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
 				logEndedDeadline(ctx, "prepare", "run_id", stageRunID(raw), "phase", outcome.Phase)
 			}
 		}
