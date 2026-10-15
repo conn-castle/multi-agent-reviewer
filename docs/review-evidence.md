@@ -126,16 +126,25 @@ Timing uploads use immutable conditional writes with verified recovery: at most
 three attempts, five seconds per PUT or reconciliation, and a shared 20-second
 budget including backoff, listing and readback. Started-event and startup uploads
 inherit the stage's earlier deadline/cancellation. Completion events have a
-bounded 20-second diagnostic tail; events recorded after cancellation retain the
-existing five-second tail. Host-provided diagnostic deadlines preserve mandatory
+bounded 20-second diagnostic tail that ends no more than five seconds after the
+stage's work deadline; events recorded after cancellation retain the existing
+five-second tail. Host-provided diagnostic deadlines preserve mandatory
 post-stage work: preparation's final liveness check, the ECS completion callback
 and process-exit time. Reporting leaves one second before its hard stage deadline
-to return the typed result. These caps apply to all timing uploads, without
-shortening native work deadlines. A normal upload still makes one PUT. Recovery probes the exact
+to return the typed result. These caps apply to all timing uploads, including
+both tails, without shortening native work deadlines. Work that runs into the
+host's diagnostic deadline (for example an ECS stage that reaches its
+completion bound) therefore retains its final events only in `stage_timing`
+logs: no upload is attempted, `stage_timing_storage_failed` has
+`reason=diagnostic_budget_exhausted`, and the stage reports
+`diagnostics_incomplete`. A normal upload still makes one PUT. Recovery probes the exact
 key and verifies size and SHA-256 before accepting an ambiguous upload. Denied
 access or different bytes fail explicitly; ownership/claim writes do not use
-this replay policy. Startup task metadata remains mandatory, and exhausted event
-storage failures retain the existing `diagnostics_incomplete` contract.
+this replay policy. Startup task metadata remains mandatory, so a stage that
+starts inside its host's completion reserve fails durable-timing initialization
+with "stage started inside the host completion reserve" rather than spending
+that reserve. Exhausted event storage failures retain the existing
+`diagnostics_incomplete` contract.
 
 ## Operational logs
 

@@ -214,19 +214,26 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	}
 	// Completion is diagnostic work after the operation has returned. Keep its
 	// separate bounded tail even when the caller's deadline expires mid-upload;
-	// never detach a live operation's started event or its retries.
+	// never detach a live operation's started event or its retries. A live
+	// completion never outlasts the stage deadline by more than the cancelled
+	// tail, so hosts without a diagnostic deadline keep their exit margin.
 	if ctx.Err() != nil || event.Phase == "completed" {
-		limit := 20 * time.Second
+		end := time.Now().Add(20 * time.Second)
 		if ctx.Err() != nil {
-			limit = 5 * time.Second
+			end = time.Now().Add(cancelledTail)
+		} else if stage, ok := t.stageDeadline(); ok && stage.Add(cancelledTail).Before(end) {
+			end = stage.Add(cancelledTail)
 		}
-		tailCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		tailCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 		defer cancel()
 		ctx = tailCtx
 	}
 	if err := t.putTiming(ctx, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body); err != nil {
 		t.err = failure.Wrap("stage timing evidence could not be retained", err)
 		attrs := []any{"run_id", t.runID, "stage", t.stage, "prefix", t.prefix, "sequence", t.seq, "error_type", fmt.Sprintf("%T", err)}
+		if errors.Is(err, errDiagnosticBudgetExhausted) {
+			attrs = append(attrs, "reason", "diagnostic_budget_exhausted")
+		}
 		if detail, ok := artifacts.ServiceMessage(err); ok {
 			attrs = append(attrs, "service_failure", detail)
 		}
@@ -239,12 +246,28 @@ func (t *Trace) record(ctx context.Context, event Event) {
 func (t *Trace) putTiming(ctx context.Context, key string, body []byte) error {
 	deadline := time.Now().Add(20 * time.Second)
 	if host, ok := ctx.Value(diagnosticDeadlineKey{}).(time.Time); ok && host.Before(deadline) {
+		if !time.Now().Before(host) {
+			// The host's mandatory completion work owns the remaining time.
+			return errors.Join(errDiagnosticBudgetExhausted, context.DeadlineExceeded)
+		}
 		deadline = host
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	size, sum := artifacts.HashBytes(body)
 	return artifacts.PutVerifiedWithAttemptTimeout(ctx, t.store, t.bucket, key, bytes.NewReader(body), size, sum, "application/json", 5*time.Second)
+}
+
+// cancelledTail bounds timing uploads after the stage's work has ended.
+const cancelledTail = 5 * time.Second
+
+var errDiagnosticBudgetExhausted = errors.New("host diagnostic budget exhausted before timing upload")
+
+func (t *Trace) stageDeadline() (time.Time, bool) {
+	if t.ctx == nil {
+		return time.Time{}, false
+	}
+	return t.ctx.Deadline()
 }
 
 func safeIdentifier(s string) bool {

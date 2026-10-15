@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/smithy-go"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -257,16 +260,68 @@ func TestTimingLossKeepsAuthoredPrimaryMessageAndStagePhase(t *testing.T) {
 	}
 }
 
-func TestSecondaryTimingDeadlineDoesNotRelabelTypedPrimary(t *testing.T) {
-	for _, secondary := range []error{context.DeadlineExceeded, context.Canceled} {
-		records := captureStageLogs(t)
-		primary := error(&reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"})
-		out := Outcome{Status: StatusFinalizerFailed, Classification: string(reviewer.LaunchFailed), DiagnosticsIncomplete: true}
-		primary = reviewer.WithSecondary(primary, secondary)
-		describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
-		record := onlyRecord(t, records(), "stage_failure")
-		if record["reason"] != "launch_failed" || record["deadline_exceeded"] != false || record["cancelled"] != false || record["phase"] != "output" || record["message"] != "private output directory could not be created" {
-			t.Fatalf("secondary failure relabeled primary: %v", record)
-		}
+// deniedRequest is a permanent S3 denial with a distinguishing request ID.
+type deniedRequest string
+
+func (e deniedRequest) Error() string                 { return "redacted" }
+func (e deniedRequest) ErrorCode() string             { return "AccessDenied" }
+func (e deniedRequest) ErrorMessage() string          { return "redacted" }
+func (e deniedRequest) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
+func (e deniedRequest) HTTPStatusCode() int           { return 403 }
+func (e deniedRequest) ServiceRequestID() string      { return string(e) }
+
+// timingStoreError is a permanent timing write failure that matches target.
+type timingStoreError struct{ target error }
+
+func (e timingStoreError) Error() string        { return "timing write ended" }
+func (e timingStoreError) Is(target error) bool { return target == e.target }
+
+func TestSecondaryTimingFailureDoesNotRelabelPrimary(t *testing.T) {
+	storage := func(operation, request string) error {
+		return artifacts.ServiceFailure(context.Background(), "S3", operation, "runs/abcdefghijklmnop/key", deniedRequest(request))
+	}
+	for _, tc := range []struct {
+		name     string
+		primary  func() error
+		timing   error
+		reason   string
+		deadline bool
+		request  string
+	}{
+		{name: "typed primary with timing deadline", primary: func() error {
+			return &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
+		}, timing: timingStoreError{context.DeadlineExceeded}, reason: "output_failed"},
+		{name: "typed primary with timing cancellation", primary: func() error {
+			return &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
+		}, timing: timingStoreError{context.Canceled}, reason: "output_failed"},
+		{name: "joined primary keeps its storage cause", primary: func() error {
+			// normalize joins a cause-free classification with the raw failure.
+			return errors.Join(&reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "launch", Message: "provider completion manifest is missing"}, storage("GetObject", "primary-request"))
+		}, timing: storage("PutObject", "timing-request"), reason: "launch_failed", request: "primary-request"},
+		{name: "untyped deadline around classified cause", primary: func() error {
+			return fmt.Errorf("stage ended: %w", errors.Join(context.DeadlineExceeded, &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution", Message: "native work timed out"}))
+		}, timing: storage("PutObject", "timing-request"), reason: "stage_deadline", deadline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, trace, err := telemetry.With(context.Background(), &failStore{err: tc.timing}, "bucket", "runs/abcdefghijklmnop/extract/timing")
+			if err != nil {
+				t.Fatal(err)
+			}
+			records := captureStageLogs(t)
+			runErr := tc.primary()
+			out := Outcome{Status: StatusFinalizerFailed}
+			finishStageTrace(&out, &runErr, trace)
+			describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
+			if !errors.Is(runErr, tc.timing) || !out.DiagnosticsIncomplete {
+				t.Fatalf("timing failure was not retained as secondary: %+v %v", out, runErr)
+			}
+			record := onlyRecord(t, records(), "stage_failure")
+			if record["reason"] != tc.reason || record["deadline_exceeded"] != tc.deadline || record["cancelled"] != false {
+				t.Fatalf("timing failure relabeled primary: %v", record)
+			}
+			if request, _ := record["service_request_id"].(string); request != tc.request {
+				t.Fatalf("service metadata = %q, want primary %q: %v", request, tc.request, record)
+			}
+		})
 	}
 }

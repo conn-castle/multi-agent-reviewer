@@ -98,6 +98,9 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 		return err
 	}
 	if err := t.putTiming(ctx, t.prefix+"/task.json", body); err != nil {
+		if errors.Is(err, errDiagnosticBudgetExhausted) {
+			return failure.Wrap("task timing metadata could not be retained: stage started inside the host completion reserve", err)
+		}
 		return failure.Wrap("task timing metadata could not be retained", err)
 	}
 	return nil

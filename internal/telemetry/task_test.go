@@ -127,6 +127,20 @@ func TestTimingInitializationFailuresAreAuthored(t *testing.T) {
 			t.Fatalf("lost S3 service metadata: %+v", d)
 		}
 	})
+	t.Run("started inside completion reserve", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`))
+		}))
+		defer server.Close()
+		store := &failingPutStore{}
+		trace := Trace{store: store, bucket: "bucket", prefix: "run/timing"}
+		ctx := WithDiagnosticDeadline(context.Background(), time.Now().Add(-time.Second))
+		err := trace.captureTaskTiming(ctx, server.Client(), server.URL)
+		want := "task timing metadata could not be retained: stage started inside the host completion reserve"
+		if err == nil || err.Error() != want || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err=%v", err)
+		}
+	})
 }
 
 type canceledTimingStore struct {

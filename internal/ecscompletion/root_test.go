@@ -3,12 +3,13 @@ package ecscompletion
 import (
 	"context"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"io"
 	"os"
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func TestRootRequiresTokenAndRemovesItFromEnvironment(t *testing.T) {

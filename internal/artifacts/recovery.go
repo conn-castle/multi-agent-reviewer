@@ -83,10 +83,20 @@ func putVerified(ctx context.Context, store Store, bucket, key string, body io.R
 		if err == nil {
 			return nil
 		}
+		recoverable := errors.Is(err, ErrAlreadyExists) || transientStorageFailure(err)
 		if ctx.Err() != nil {
+			// The caller's budget, not the service, ended a recoverable upload.
+			// Keep the service diagnosis while deadline classification still works.
+			if recoverable && !errors.Is(err, ctx.Err()) {
+				cause := context.Cause(ctx)
+				if cause == ctx.Err() {
+					cause = nil
+				}
+				err = errors.Join(err, ctx.Err(), cause)
+			}
 			return err
 		}
-		if !errors.Is(err, ErrAlreadyExists) && !transientStorageFailure(err) {
+		if !recoverable {
 			return err
 		}
 		return boundedUploadOperation(ctx, attemptTimeout, func(ctx context.Context) error {

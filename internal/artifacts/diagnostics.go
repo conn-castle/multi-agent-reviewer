@@ -158,7 +158,7 @@ func newServiceFailure(service, operation, key string, err error) *storageError 
 			transport = "timeout"
 		}
 	}
-	causes := causeTypes(err)
+	causes := CauseTypes(err)
 	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
 	return &storageError{message: message, cause: err, causes: causes, diagnostic: ServiceDiagnostic{
 		Service: service, Operation: operation, Code: code, HTTPStatus: status,
@@ -166,9 +166,10 @@ func newServiceFailure(service, operation, key string, err error) *storageError 
 	}}
 }
 
-// Bounded depth-first traversal includes joined deadline/diagnostic causes.
-// Retain only dynamic types; external error text is never safe to log.
-func causeTypes(err error) []string {
+// CauseTypes names at most eight dynamic types in err's chain, depth first and
+// including joined causes, never their text, so unauthored failures stay
+// diagnosable without logging external error text.
+func CauseTypes(err error) []string {
 	var types []string
 	var walk func(error)
 	walk = func(err error) {
