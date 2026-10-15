@@ -1,0 +1,217 @@
+package management
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+)
+
+type CatalogExecutions interface {
+	StartExecution(context.Context, *sfn.StartExecutionInput, ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
+}
+type ModelCatalog struct {
+	Store       modelcatalog.Store
+	Connections *Connections
+	Executions  CatalogExecutions
+	Machine     string
+	Images      func(context.Context) (map[string]string, error)
+	Now         func() time.Time
+}
+type catalogView struct {
+	Provider   string   `json:"provider"`
+	Models     []string `json:"models"`
+	Efforts    []string `json:"efforts"`
+	Updated    int64    `json:"updated"`
+	Refreshing bool     `json:"refreshing"`
+	Message    string   `json:"message"`
+	Failed     bool     `json:"failed"`
+}
+
+func (c *ModelCatalog) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, trigger bool) (catalogView, error) {
+	view := catalogView{Provider: p}
+	now := c.now()
+	cached, err := c.Store.Load(ctx, p)
+	if err != nil && !errors.Is(err, modelcatalog.ErrMissing) {
+		return view, err
+	}
+	view = catalogStatus(p, cached, now)
+	if !trigger {
+		if view.Refreshing && cached.Pending.Image != image {
+			view.Refreshing = false
+			view.Failed = true
+			view.Message = "Model refresh needs to be restarted. Use Refresh models."
+		}
+		return view, nil
+	}
+	connection := c.Connections.forProvider(p)
+	if connection == nil {
+		return view, errors.New("model catalog provider workflow is unavailable")
+	}
+	record, err := connection.current(ctx)
+	if err != nil {
+		return view, err
+	}
+	if record.Connection == nil {
+		view.Message = "Connect this provider to refresh its models."
+		return view, nil
+	}
+	connected, err := connection.catalogConnected(ctx, record)
+	if err != nil {
+		return view, err
+	}
+	if !connected {
+		view.Message = "Connect this provider to refresh its models."
+		return view, nil
+	}
+	raw := record.stored
+	if raw == "" {
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			return view, err
+		}
+		raw = string(encoded)
+	}
+	binding := modelcatalog.ConnectionHash(raw)
+	if cached.Pending != nil && !cached.Active(now) {
+		if err := c.Store.Complete(ctx, *cached.Pending, nil, "refresh_expired", now); err != nil && !errors.Is(err, modelcatalog.ErrConflict) {
+			return view, err
+		}
+		cached, err = c.Store.Load(ctx, p)
+		if err != nil {
+			return view, err
+		}
+	}
+	if force || cached.NeedsRefresh(image, binding, now) {
+		// A failed attempt is visible until a manual retry or the next daily run;
+		// settings-page polling must not continuously retry a failed provider.
+		recentFailure := cached.Error != "" && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
+		if !force && recentFailure {
+			return catalogStatus(p, cached, now), nil
+		}
+		token := make([]byte, 16)
+		if _, err := rand.Read(token); err != nil {
+			return view, err
+		}
+		job := modelcatalog.Job{Provider: p, ID: hex.EncodeToString(token), Image: image, Connection: binding, Started: now.Unix(), Expires: now.Add(modelcatalog.RefreshWindow).Unix()}
+		claimed, _, err := c.Store.Begin(ctx, job, raw)
+		if errors.Is(err, modelcatalog.ErrConflict) {
+			// Join a matching winner even if its request died before launch.
+			// StartExecution's exact name/input makes that launch idempotent.
+			claimed, err = c.Store.Load(ctx, p)
+			if err == nil && (!claimed.Active(now) || claimed.Pending.Image != image || claimed.Pending.Connection != binding) {
+				return c.provider(ctx, p, image, false, false)
+			}
+		}
+		if err != nil {
+			return view, err
+		}
+		job = *claimed.Pending
+		input, err := json.Marshal(job)
+		if err != nil {
+			return view, err
+		}
+		_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(job.ID), Input: aws.String(string(input))})
+		var exists *sfntypes.ExecutionAlreadyExists
+		if err != nil && !errors.As(err, &exists) {
+			// A transport error can follow a successful start. Retrying the exact
+			// execution name/input safely joins that same launch; never mint a new job.
+			return view, fail("model_catalog_launch_failed", "Model refresh could not be confirmed. Retry safely to confirm the same refresh.", err)
+		}
+		cached = claimed
+	}
+	view = catalogStatus(p, cached, now)
+	if view.Refreshing && (cached.Pending.Image != image || cached.Pending.Connection != binding) {
+		view.Refreshing = false
+		view.Failed = true
+		view.Message = "Model refresh needs to be restarted. Use Refresh models."
+	}
+
+	return view, nil
+}
+
+// Catalog status polling reads the cache only; it never cleans up connection
+// handoffs or queries historical login workflows.
+func catalogStatus(provider string, cached modelcatalog.Catalog, now time.Time) catalogView {
+	view := catalogView{Provider: provider, Models: cached.Choices.Models, Efforts: cached.Choices.Efforts, Updated: cached.Updated, Refreshing: cached.Active(now)}
+	switch {
+	case view.Refreshing:
+		view.Message = "Refreshing model choices…"
+	case cached.Error != "" || cached.Pending != nil:
+		view.Failed = true
+		view.Message = "Model refresh failed or expired. Previous choices are retained; retry refresh or check the provider connection."
+	case cached.Updated == 0:
+		view.Message = "Using packaged choices; models have not been refreshed yet."
+	default:
+		view.Message = "Model choices are refreshed automatically each day."
+	}
+	return view
+}
+
+func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalogView, error) {
+	images, err := c.Images(ctx)
+	if err != nil {
+		var views []catalogView
+		for _, p := range reviewsettings.Providers {
+			cached, readErr := c.Store.Load(ctx, p)
+			if readErr != nil && !errors.Is(readErr, modelcatalog.ErrMissing) {
+				err = errors.Join(err, readErr)
+			}
+			views = append(views, catalogView{Provider: p, Models: cached.Choices.Models, Efforts: cached.Choices.Efforts, Updated: cached.Updated, Failed: true, Message: "Deployment model metadata could not be read. Previous choices are retained; retry shortly."})
+		}
+		return views, err
+	}
+	var views []catalogView
+	var failures []error
+	for _, p := range reviewsettings.Providers {
+		view, err := c.provider(ctx, p, images[p], force, trigger)
+		if err != nil {
+			slog.ErrorContext(ctx, "model_catalog_request_failed", "provider", p, "reason", "catalog_unavailable", "error_types", []string{fmt.Sprintf("%T", err)})
+			view.Provider = p
+			view.Failed = true
+			view.Message = "Model choices could not be read or refreshed. Retry shortly."
+			failures = append(failures, err)
+		}
+		views = append(views, view)
+	}
+	return views, errors.Join(failures...)
+}
+func (h Handler) modelChoices(w http.ResponseWriter, r *http.Request) {
+	if h.Catalog == nil {
+		reject(r.Context(), w, 503, "model_catalog_unconfigured", "Automatic model choices are unavailable in this deployment.")
+		return
+	}
+	if (r.Method != "GET" && r.Method != "POST") || (r.Method == "POST" && r.URL.Path != "/settings/models/refresh") {
+		reject(r.Context(), w, 405, "method_not_allowed", "Method not allowed.")
+		return
+	}
+	views, err := h.Catalog.Views(r.Context(), r.Method == "POST", r.Method == "POST")
+	status := 200
+	if err != nil {
+		status = 503
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(struct {
+		Providers []catalogView `json:"providers"`
+	}{views}); err != nil {
+		slog.ErrorContext(r.Context(), "model_catalog_response_failed", "reason", "response_write_failed")
+	}
+}

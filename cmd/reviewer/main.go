@@ -85,7 +85,7 @@ func usage(w io.Writer) {
   reviewer normalize --input --schema --output --model --reasoning --operation
   reviewer findings add|list|remove|finish
   reviewer groups add|warn|remove|unwarn|list|finish
-  reviewer cloud-stage prepare|review|extract|normalize|finalize|auth|fixture-prepare
+  reviewer cloud-stage prepare|review|extract|normalize|finalize|auth|catalog|fixture-prepare
   reviewer hosted-start --repo <owner/name> --pr <number> [--providers <provider,...>] [--bucket <bucket>] [--resume-canary]
   reviewer hosted-auth --provider <provider>
   reviewer hosted-fixture [--providers <provider,...>] [--expect-unreconciled-failure] [--launch-failed-provider <provider>] [--usage-limit]
@@ -623,6 +623,8 @@ func runCloudStage(args []string) int {
 		out, err = cloudstage.Finalize(ctx, raw, cloudstage.Host{})
 	case "auth":
 		out, err = cloudstage.Authenticate(ctx, raw, cloudstage.Host{})
+	case "catalog":
+		out, err = cloudstage.RefreshCatalog(ctx, raw, cloudstage.Host{})
 	case "fixture-prepare":
 		out, err = cloudstage.FixturePrepare(ctx, raw, cloudstage.Host{})
 	default:

@@ -443,3 +443,16 @@ test('website database integration receives the disposable endpoint and its fail
   assert.equal(report.failure.reason,'step_failed');
   assert.ok(!report.steps.some(step=>step.name==='management-browser'),'must stop after the failed integration boundary');
 });
+
+test('build input evidence captures repeated provider schema copies once and retains Dockerfile identity',()=>{
+  const repo=buildInputsFixture();
+  writeFileSync(join(repo,'schemas/example.json'),'schema input');
+  const before=captureBuildInputs(repo);
+  writeFileSync(join(repo,'docker/Dockerfile'),readFileSync(join(repo,'docker/Dockerfile'),'utf8')+'\nCOPY schemas /opt/mar/schemas\n');
+  const after=captureBuildInputs(repo);
+  assert.deepEqual(after.records,before.records);
+  assert.notEqual(after.inputs_sha256,before.inputs_sha256);
+  assert.notDeepEqual(after.controls,before.controls);
+  writeFileSync(join(repo,'docker/Dockerfile'),readFileSync(join(repo,'docker/Dockerfile'),'utf8')+'\nCOPY schemas /different-path\n');
+  assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_copy_roots'});
+});

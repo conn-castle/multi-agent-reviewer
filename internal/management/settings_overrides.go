@@ -251,7 +251,7 @@ func parseSparseSettings(r *http.Request, doc reviewsettings.Document, v *settin
 		addRow("synthesis", true)
 	} else {
 		for _, row := range agentSettingsRows(doc.Defaults, doc.Defaults, reviewsettings.Override{}, true) {
-			fields := readAgentSettingsRow(r, &row, true, previousStages[row.ID])
+			fields := readAgentSettingsRow(r, &row, true, previousStages[row.ID], v.options)
 			if row.Error != "" {
 				v.Error = "Settings were not saved. Check the highlighted rows below."
 				v.HasFieldErrors = true

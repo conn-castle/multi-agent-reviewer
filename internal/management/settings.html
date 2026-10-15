@@ -45,6 +45,12 @@
     <p class="muted">Return every setting, including reviewer membership and order, to installation inheritance.</p>
   </form>{{end}}
   {{if not .Settings.ResolutionFailed}}
+  {{if .Settings.Catalog}}<section class="card" id="model-catalog-panel" aria-labelledby="model-catalog-heading" data-csrf="{{.CSRF}}">
+    <div class="reviewer-heading"><h2 id="model-catalog-heading">Available models</h2><button type="button" class="secondary" id="refresh-models">Refresh models</button></div>
+    <p class="muted">Connected providers refresh daily and after a reconnect or CLI upgrade. Refreshing queries model metadata and preserves your selections.</p>
+    <p id="model-catalog-notice" role="status" aria-live="polite"></p>
+    {{range .Settings.Catalog}}<p data-catalog-provider="{{.Provider}}" data-refreshing="{{.Refreshing}}"><strong>{{.Provider}}</strong>: <span data-catalog-message>{{.Message}}</span> <small data-catalog-updated data-timestamp="{{.Updated}}"></small></p>{{end}}
+  </section>{{end}}
   <div id="reviewer-option-catalog" hidden>{{range .Settings.ProviderChoices}}<div data-options-provider="{{.Provider}}"><select data-options-kind="model">{{range .Models}}<option value="{{.}}">{{.}}</option>{{end}}</select><select data-options-kind="reasoning">{{range .Efforts}}<option value="{{.}}">{{.}}</option>{{end}}</select></div>{{end}}</div>
   <form method="post" action="/settings" id="review-settings-form" data-repository="{{.Settings.Repository.ID}}" data-unsaved="{{if and .Settings.Error .Settings.EditsSubmitted}}true{{else}}false{{end}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -73,7 +79,7 @@
     {{if .Synthesis}}<div class="settings-section-heading synthesis-heading"><h2>{{if eq .ID "_normalization"}}Normalize the findings{{else}}Combine the findings{{end}}</h2></div><p class="muted">{{if eq .ID "_normalization"}}Converts each native review into individual comments while preserving source meaning and quoted code.{{else if eq .ID "_combination"}}Groups duplicate findings and selects an existing comment that preserves their concerns and requests. Publishes an advisory COMMENT review; humans own the merge decision.{{else}}Normalizes native findings and combines duplicate comments.{{end}} These settings are independent of the reviewers above.</p>{{end}}
     {{template "settings-row" .}}
     {{end}}
-    <details class="settings-help"><summary>About models and reasoning</summary><p>Suggested choices were captured from Agent Layer dispatch options. Choose Custom for another native model ID or effort. Gemini variants determine their own effort. Saving checks format and known variant constraints; availability and account access are checked when a review runs.</p><p>Models can differ in quality, speed, and subscription usage. No model call is made when you save settings.</p></details>
+    <details class="settings-help"><summary>About models and reasoning</summary><p>Suggested choices come from Agent Layer dispatch options; packaged choices are used until the first successful refresh. Choose Custom for another native model ID or effort. Gemini variants determine their own effort. Saving checks format and known variant constraints; availability and account access are checked when a review runs.</p><p>Models can differ in quality, speed, and subscription usage. No model call is made when you save settings.</p></details>
     <div class="settings-save-bar" data-dirty="{{if and .Settings.Error .Settings.EditsSubmitted}}true{{else}}false{{end}}">
       <div><strong id="settings-dirty" role="status">{{if and .Settings.Error .Settings.EditsSubmitted}}Not saved{{else}}No unsaved changes{{end}}</strong><small>Applies to new reviews only</small></div>
       <div class="actions"><a href="/settings{{if .Settings.Repository.ID}}?repository={{.Settings.Repository.ID}}{{end}}" id="settings-discard">Discard changes</a><button type="submit">Save {{if .Settings.Repository.ID}}repository settings{{else}}installation defaults{{end}}</button></div>

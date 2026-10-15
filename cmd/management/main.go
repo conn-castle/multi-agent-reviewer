@@ -15,10 +15,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -35,6 +38,15 @@ func (e *startupError) Unwrap() error { return e.cause }
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	slog.SetLogLoggerLevel(slog.LevelError)
+	if os.Getenv("MAR_HANDLER_MODE") == "model-catalog-result" {
+		cfg, err := config.LoadDefaultConfig(context.Background())
+		if err != nil {
+			logStartupFailure(slog.Default(), err)
+			os.Exit(1)
+		}
+		lambda.Start(management.CatalogFailure(modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}))
+		return
+	}
 	if os.Getenv("MAR_HANDLER_MODE") == "authorize-review" {
 		cfg, err := config.LoadDefaultConfig(context.Background())
 		if err != nil {
@@ -58,7 +70,7 @@ func main() {
 		logStartupFailure(slog.Default(), err)
 		os.Exit(1)
 	}
-	lambda.Start(management.FunctionURL(h))
+	lambda.Start(management.Invocation(h))
 }
 
 func load(ctx context.Context) (management.Handler, error) {
@@ -88,6 +100,12 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
+	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {
+		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: sfn.NewFromConfig(cfg), Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {
+			snapshot, err := hosted.LoadDeployment(ctx, p, deployment.Parameter)
+			return snapshot.Images, err
+		}}
+	}
 	h.Licensing = &management.LicenseConnection{Store: store, Parameters: p, Client: licensing.NewClient()}
 	return h, nil
 }

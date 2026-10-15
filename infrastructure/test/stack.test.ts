@@ -525,7 +525,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(11);
+  expect(functions).toHaveLength(12);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -759,7 +759,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero with descriptor-only S3 access and live workflow start", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 11);
+  template.resourceCountIs("AWS::Lambda::Function", 12);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -936,9 +936,14 @@ test("management is limited to sign-in, repository checks and provider connectio
     .filter((s) => actionsOf(s).includes("states:StartExecution"))
     .flatMap((s) => [s.Resource].flat());
   expect(start.map((resource) => JSON.stringify(resource)).sort()).toEqual(
-    ["Antigravity", "Claude", "Codex", "Grok", "Muse"].map((provider) =>
-      expect.stringContaining(`"${provider}Connection`),
-    ),
+    [
+      "AntigravityConnection",
+      "ClaudeConnection",
+      "CodexConnection",
+      "GrokConnection",
+      "ModelCatalogMachine",
+      "MuseConnection",
+    ].map((name) => expect.stringContaining(`"${name}`)),
   );
   expect(text).toContain("auth-handoff/ui-codex/*/checkpoint");
   expect(text).not.toContain("iam:PassRole");
@@ -3802,7 +3807,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     const isPrepare = id.startsWith("PrepareTask");
     const isFinalize = id.startsWith("FinalizeTask");
     const isFixtureFinalize = id.startsWith("FixtureFinalizeTask");
-    const isClaude = /^Claude(?:Review|Extract|Normalize)Task/.test(id);
+    const isClaude = /^Claude(?:Review|Extract|Normalize|Catalog)Task/.test(id);
     expect(secretNames.includes("MAR_GITHUB_APP_PRIVATE_KEY")).toBe(
       isPrepare || isFinalize,
     );
@@ -4309,6 +4314,7 @@ test("log groups keep their documented retention", () => {
     [/^ExtractionStatus/, 7, "Retain"],
     [/^ReviewAuthorizer/, 7, "Retain"],
     [/^Management/, 7, "Retain"],
+    [/^ModelCatalogResult/, 7, "Retain"],
     [/^ReviewAdmission/, 14, "Retain"],
     [/^(Fixture)?PrepareLambda/, 14, "Retain"],
     [/^LaunchReconciliation/, 14, "Retain"],
@@ -4317,7 +4323,7 @@ test("log groups keep their documented retention", () => {
     [/Task/, 14, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 12);
+  expect(groups).toHaveLength(tasks.length + 13);
   for (const [id, resource] of groups) {
     const rule = retention.find(([pattern]) => pattern.test(id));
     expect({
@@ -4447,6 +4453,10 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
   // Exactly the non-Claude review and auth tasks mount their own provider's
   // directory; extraction and grouping use the Codex normalizer credentials.
   expect(mounted).toEqual({
+    CodexCatalogTask: "AuthFsCodex",
+    AntigravityCatalogTask: "AuthFsAntigravity",
+    GrokCatalogTask: "AuthFsGrok",
+    MuseCatalogTask: "AuthFsMuse",
     CodexReviewTask: "AuthFsCodex",
     AntigravityReviewTask: "AuthFsAntigravity",
     GrokReviewTask: "AuthFsGrok",
@@ -4494,7 +4504,7 @@ test("provider auth mounts one provider-specific shared EFS directory", () => {
 
 test("Step Functions Standard Map has bounded concurrency 40 and no copied provider branches", () => {
   const template = synth();
-  template.resourceCountIs("AWS::StepFunctions::StateMachine", 7);
+  template.resourceCountIs("AWS::StepFunctions::StateMachine", 8);
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
   for (const resource of Object.values(machines)) {
     expect(resource.Properties.StateMachineType).toBe("STANDARD");
@@ -5218,6 +5228,7 @@ test("release interruption can inventory every workflow and the dedicated cluste
   expect(Object.keys(workflows).sort()).toEqual(
     [
       "ReviewMachine",
+      "ModelCatalogMachine",
       "FixtureMachine",
       "CodexConnection",
       "ClaudeConnection",
@@ -5623,6 +5634,7 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
     const definition = JSON.parse(
       binding(resource.Properties.DefinitionString),
     );
+    if (definition.StartAt === "ChooseProvider") continue; // Catalog uses its immutable claim expiry, tested separately.
     const review = JSON.stringify(definition).includes("MachinePrepare");
     const check = async (states: Record<string, any>) => {
       for (const [name, task] of Object.entries(states)) {
@@ -6334,4 +6346,83 @@ test("native stop patterns retain every family once within EventBridge's 2 KB qu
     );
   expect(actual.sort()).toEqual(expected.sort());
   expect(new Set(actual).size).toBe(expected.length);
+});
+
+test("model catalogs discover metadata with isolated provider authority and fixed claim deadlines", async () => {
+  const template = synth();
+  const tasks = Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  ).filter(([id]) => /CatalogTask[0-9A-F]{8}$/.test(id));
+  expect(tasks).toHaveLength(5);
+  for (const [id, task] of tasks) {
+    const host = task.Properties.ContainerDefinitions[0];
+    expect(host.Command).toEqual(["cloud-stage", "catalog"]);
+    expect(host.Environment).toContainEqual(
+      expect.objectContaining({ Name: "MAR_CATALOG_IMAGE_DIGEST" }),
+    );
+    const provider = host.Environment.find(
+      (env: any) => env.Name === "MAR_STAGE_AGENT",
+    ).Value;
+    const statements = statementsForRole(template, taskRoleId(task));
+    expect(objectPatterns(statements, "s3:GetObject")).toEqual([]);
+    expect(objectPatterns(statements, "s3:PutObject")).toEqual([]);
+    const writes = statements.filter((statement) =>
+      actionsOf(statement).includes("dynamodb:PutItem"),
+    );
+    expect(writes).toHaveLength(1);
+    expect(writes[0].Condition).toEqual({
+      "ForAllValues:StringEquals": {
+        "dynamodb:LeadingKeys": [`model-catalog:${provider}`],
+      },
+    });
+    const checks = statements.filter((statement) =>
+      actionsOf(statement).includes("dynamodb:ConditionCheckItem"),
+    );
+    expect(checks).toHaveLength(1);
+    expect(checks[0].Condition).toEqual({
+      "ForAllValues:StringEquals": {
+        "dynamodb:LeadingKeys": [`connection:${provider}`],
+      },
+    });
+    expect(id.startsWith("Claude")).toBe(provider === "claude");
+  }
+  const resource = Object.entries(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  ).find(([id]) => id.startsWith("ModelCatalogMachine"))![1];
+  const definition = JSON.parse(binding(resource.Properties.DefinitionString));
+  expect(definition.States.ChooseProvider.Choices).toHaveLength(5);
+  for (const state of Object.values(definition.States) as any[]) {
+    if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") continue;
+    expect(state.TimeoutSeconds).toBe(600);
+    expect(state.Catch).toEqual([
+      {
+        ErrorEquals: ["States.ALL"],
+        Output: "{% $states.input %}",
+        Next: "RecordFailure",
+      },
+    ]);
+    const env = state.Arguments.Overrides.ContainerOverrides[0].Environment;
+    const bound = env.find((v: any) => v.Name === "MAR_EXECUTION_DEADLINE");
+    expect(
+      await evaluateField(bound.Value, {
+        input: { expires: 1800000600 },
+        context: { Execution: { RedriveTime: "2099-01-01T00:00:00Z" } },
+      }),
+    ).toBe("2027-01-15T08:10:00.000Z");
+    expect(env.some((v: any) => v.Name === "MAR_ECS_COMPLETION_TOKEN")).toBe(
+      false,
+    );
+  }
+  template.hasResourceProperties("AWS::Scheduler::Schedule", {
+    ScheduleExpression: "rate(1 day)",
+    Target: Match.objectLike({ Input: '{"operation":"catalog_refresh"}' }),
+  });
+  template.hasResourceProperties("AWS::Events::Rule", {
+    EventPattern: Match.objectLike({
+      source: ["aws.cloudformation"],
+      detail: Match.objectLike({
+        "status-details": { status: ["CREATE_COMPLETE", "UPDATE_COMPLETE"] },
+      }),
+    }),
+  });
 });

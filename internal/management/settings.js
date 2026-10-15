@@ -313,6 +313,77 @@ form.addEventListener("click", event => {
   updateSummary();
 });
 
+// Refresh only catalog options: saved values, custom drafts, inheritance and
+// unsaved edits remain in place. No form state is submitted by this operation.
+const catalogPanel = document.getElementById("model-catalog-panel");
+if (catalogPanel) {
+  const button = document.getElementById("refresh-models");
+  const notice = document.getElementById("model-catalog-notice");
+  let timer, busy = false;
+  const showUpdated = element => {
+    const timestamp = Number(element.dataset.timestamp);
+    element.textContent = timestamp ? `Updated ${new Date(timestamp * 1000).toLocaleString()}` : "Packaged choices";
+  };
+  catalogPanel.querySelectorAll("[data-catalog-updated]").forEach(showUpdated);
+  const applyCatalog = providers => {
+    for (const provider of providers) {
+      const status = [...catalogPanel.querySelectorAll("[data-catalog-provider]")].find(row => row.dataset.catalogProvider === provider.provider);
+      if (!status) continue;
+      status.dataset.refreshing = String(provider.refreshing);
+      status.querySelector("[data-catalog-message]").textContent = provider.message;
+      const updated = status.querySelector("[data-catalog-updated]");
+      updated.dataset.timestamp = provider.updated;
+      showUpdated(updated);
+      if (!provider.updated || !Array.isArray(provider.models) || !Array.isArray(provider.efforts)) continue;
+      catalog[provider.provider] = { model: provider.models, reasoning: provider.efforts };
+      const roots = [form, document.getElementById("installation-reviewer-rows")?.content].filter(Boolean);
+      // Custom cards can be detached while installation inheritance is active.
+      const rows = new Set([...customRows, ...roots.flatMap(root => [...root.querySelectorAll("[data-provider]")])]);
+      for (const row of rows) {
+        if (row.dataset.provider !== provider.provider) continue;
+        const id = row.dataset.reviewerId || row.dataset.stageId;
+        for (const kind of ["model", "reasoning"]) {
+          const choice = row.querySelector(`[id="${id}_${kind}"]`);
+          if (!choice) continue;
+          const selected = choice.value;
+          const emptyModelOption = kind === "model" && (selected === "" || [...choice.options].some(option => option.value === ""));
+          const values = [...catalog[provider.provider][kind]];
+          // Retain the selected value and installation defaults even when a
+          // provider stops advertising them; Custom drafts stay untouched.
+          for (const value of [selected, choice.dataset.default]) if (value && value !== "__custom__" && !values.includes(value)) values.push(value);
+          choice.replaceChildren(...values.map(value => new Option(value, value)), new Option(kind === "model" ? "Custom model ID…" : "Custom effort…", "__custom__"));
+          if (emptyModelOption) choice.prepend(new Option("Choose a model…", ""));
+          choice.value = selected;
+        }
+      }
+    }
+    schedulePoll();
+  };
+  const refresh = async manual => {
+    if (busy) return;
+    busy = true; button.disabled = true; button.setAttribute("aria-busy", "true");
+    clearTimeout(timer);
+    try {
+      const response = await fetch(manual ? "/settings/models/refresh" : "/settings/models", { method: manual ? "POST" : "GET", credentials: "same-origin", ...(manual ? { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: catalogPanel.dataset.csrf }) } : {}) });
+      const data = await response.json();
+      if (!Array.isArray(data.providers)) throw new Error("invalid catalog response");
+      applyCatalog(data.providers);
+      notice.textContent = response.ok ? "" : "Some model choices could not be refreshed. See each provider above; retry shortly.";
+    } catch {
+      notice.textContent = "Model choices could not be refreshed. Your selections are unchanged; retry shortly.";
+      // Do not leave a progress indicator stranded after a transport failure.
+      schedulePoll();
+    } finally { busy = false; button.disabled = false; button.removeAttribute("aria-busy"); }
+  };
+  function schedulePoll() {
+    clearTimeout(timer);
+    if (!document.hidden && catalogPanel.querySelector('[data-refreshing="true"]')) timer = setTimeout(() => refresh(false), 5000);
+  }
+  button.addEventListener("click", () => refresh(true));
+  document.addEventListener("visibilitychange", schedulePoll);
+  schedulePoll();
+}
+
 document.getElementById("remove-overrides-form")?.addEventListener("submit", event => {
   const message = "Remove all repository overrides and inherit every installation setting?" +
     (changed() ? " Your unsaved changes on this page will also be discarded." : "");

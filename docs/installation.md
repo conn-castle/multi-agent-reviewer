@@ -220,6 +220,16 @@ defaults; reading settings and retained run history does not rewrite them.
 Reload after a concurrent-save conflict rather than overwriting it. If GitHub
 cannot list repositories, installation defaults remain editable.
 
+The **Available models** panel caches choices discovered through Agent Layer's
+native `dispatch options` metadata. Connected providers refresh daily, after a
+reconnect or CLI image change, and when you choose **Refresh models**. Discovery
+runs in that provider's deployed image and does not call a model. Until the first
+successful refresh, the panel labels the bundled choices as packaged. Failures
+are shown without replacing the last successful choices. Refreshing preserves
+saved selections, Custom IDs, and unsaved form edits; it does not save settings.
+The installed CLI's catalog determines which version IDs appear: an alias such
+as `haiku` can be advertised without an explicit version ID.
+
 Reviewer entries have stable identities and independent enable/model/reasoning
 selections. Multiple configurations of one provider are allowed, up to ten enabled
 entries. Removing/reordering a card does not turn it into another reviewer.
@@ -272,13 +282,25 @@ Download the new packaged binary, then run the same scoped `mar install` command
 An older installer never fetches newer application code. Existing provider accounts,
 settings, and history stay in place; do not reconnect merely to update.
 
-1. Pause webhook/operator starts and new provider connection attempts during the
-   maintenance window. The installer inventories/stops owned work but has no atomic
-   admission lock against new starts.
+1. Set **reserved concurrency to 0 on both the Webhook and Management Lambda
+   functions**, record their previous concurrency settings, and pause CLI/operator
+   starts during the maintenance window. Management admits provider connections,
+   settings changes, and scheduled/connect/deployment model catalog refreshes;
+   pausing only the webhook leaves those automatic starts active. The installer
+   inventories/stops owned work but does not establish an atomic admission lock.
+   This procedure requires both functions' reserved concurrency to remain
+   unchanged in the release's ordinary change sets. Inspect those properties
+   before applying the release: an intentional concurrency change or a
+   drift-reconciling update can undo the operator's pause. Such an update needs
+   a maintenance plan that keeps admission disabled throughout; setting the
+   functions to zero only before the update is insufficient.
 2. Apply the new release. A changed application update force-stops ongoing reviews,
-   fixtures, and login tasks, verifies they stopped, then applies validated changes.
+   fixtures, login tasks, and catalog discovery, verifies they stopped, then applies validated changes.
 3. Complete interruption reporting and any exact-release retry before moving to
-   another release; run infrastructure verification and a real PR afterward.
+   another release. Restore both Lambda functions' previous concurrency settings
+   only after the stack is terminal and interruption reporting finishes. Scheduled
+   refresh events can then retry. Run infrastructure verification and a real PR
+   afterward.
 
 Interrupted review Checks say **Release interrupted review** with failure. Saved
 credentials/published reviews are not undone, and interrupted work is not restarted.

@@ -22,7 +22,7 @@ test.beforeAll(async () => {
   if (generated.error || generated.status !== 0) {
     throw new Error(`management page fixture generation failed: ${generated.error?.message ?? generated.stderr}`);
   }
-  pages = Object.fromEntries(['license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-empty-synthesis', 'settings-legacy-installation-error', 'settings-stage-switch-error', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
+  pages = Object.fromEntries(['settings-model-catalog', 'license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-empty-synthesis', 'settings-legacy-installation-error', 'settings-stage-switch-error', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
     .map(name => [name, readFileSync(join(fixtures, `${name}.html`), 'utf8')]));
   headers = Object.fromEntries(Object.keys(pages).map(name => [name, JSON.parse(readFileSync(join(fixtures, `${name}.headers.json`), 'utf8'))]));
   const assets = {
@@ -1154,4 +1154,103 @@ test('no-JavaScript customization submits the entire displayed inherited blocks'
   expect(body.get('_combination_inherit')).toBe('on'); expect(body.get('followups_inherit')).toBe('on');
   for(const key of ['codex_model','codex_reasoning','_normalization_agent','_normalization_model','_normalization_reasoning']) expect(body.getAll(key)).toHaveLength(1);
  } finally {await context.close();}
+});
+
+
+test('model refresh preserves unsaved choices, custom drafts and repository inheritance', async ({ page }) => {
+  let posts = 0;
+  await page.route('**/settings/models/refresh', async route => {
+    posts++;
+    expect(route.request().method()).toBe('POST');
+    expect(new URLSearchParams(route.request().postData()).get('csrf')).toBeTruthy();
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ providers: [{ provider: 'claude', models: ['haiku', 'claude-haiku-5-5'], efforts: ['low', 'medium', 'high'], updated: 1800000100, refreshing: false, message: 'Model choices are refreshed automatically each day.' }] }) });
+  });
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-model-catalog`);
+  await page.locator('#reviewers_inherit').uncheck();
+  const claude = page.locator('[data-reviewer-id][data-provider="claude"]');
+  const model = claude.locator('select[data-choice="model"]');
+  await model.selectOption('__custom__');
+  const custom = claude.locator('input[id$="_model_custom"]');
+  await custom.fill('my-saved-custom-model');
+  await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
+  await page.getByRole('button', { name: 'Refresh models', exact: true }).click();
+  await expect(model.locator('option[value="claude-haiku-5-5"]')).toHaveCount(1);
+  await expect(model).toHaveValue('__custom__');
+  await expect(custom).toHaveValue('my-saved-custom-model');
+  await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
+  await expect(page.locator('#reviewers_inherit')).not.toBeChecked();
+  await expect(page.locator('[name=_combination_inherit]')).toBeChecked();
+  expect(posts).toBe(1);
+});
+
+test('model refresh failure retains options and exposes an actionable retry', async ({ page }) => {
+  await page.route('**/settings/models/refresh', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ providers: [{ provider: 'claude', models: ['haiku', 'sonnet'], efforts: ['low', 'medium', 'high'], updated: 1800000000, refreshing: false, failed: true, message: 'Model refresh failed. Previous choices are retained; retry refresh.' }] }) }));
+  await page.goto(`${baseURL}/settings?fixture=settings-model-catalog`);
+  const before = await page.locator('#review-settings-form').evaluate(form => [...new FormData(form)]);
+  await page.getByRole('button', { name: 'Refresh models', exact: true }).click();
+  await expect(page.locator('#model-catalog-notice')).toContainText('retry shortly');
+  await expect(page.locator('[data-catalog-provider="claude"]')).toContainText('Previous choices are retained');
+  expect(await page.locator('#review-settings-form').evaluate(form => [...new FormData(form)])).toEqual(before);
+  await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
+  await expect(page.getByRole('button', { name: 'Refresh models', exact: true })).toBeEnabled();
+});
+
+test('model refresh updates detached custom reviewer cards before inheritance restoration', async ({ page }) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/settings/models/refresh', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ providers: [
+    { provider: 'codex', models: ['gpt-catalog-new'], efforts: ['catalog-effort'], updated: 1800000100, refreshing: false, message: 'Refreshed' },
+    { provider: 'claude', models: ['claude-catalog-new'], efforts: ['catalog-effort'], updated: 1800000100, refreshing: false, message: 'Refreshed' },
+  ] }) }));
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-model-catalog`);
+  const inherit = page.locator('#reviewers_inherit');
+  await inherit.uncheck();
+  const savedModel = await page.locator('#codex_model').inputValue();
+  const savedEffort = await page.locator('#codex_reasoning').inputValue();
+  await page.locator('#codex_label').fill('Unsaved detached label');
+  await page.locator('#claude_model').selectOption('__custom__');
+  await page.locator('#claude_model_custom').fill('my-detached-model');
+  await page.locator('#claude_reasoning').selectOption('__custom__');
+  await page.locator('#claude_reasoning_custom').fill('my-detached-effort');
+  await inherit.check();
+  await page.getByRole('button', { name: 'Refresh models', exact: true }).click();
+  await expect(page.locator('#codex_model option[value="gpt-catalog-new"]')).toHaveCount(1);
+  await expect(inherit).toBeChecked();
+  await inherit.uncheck();
+  await expect(page.locator('#codex_model option[value="gpt-catalog-new"]')).toHaveCount(1);
+  await expect(page.locator('#codex_reasoning option[value="catalog-effort"]')).toHaveCount(1);
+  await expect(page.locator('#codex_model')).toHaveValue(savedModel);
+  await expect(page.locator('#codex_reasoning')).toHaveValue(savedEffort);
+  await expect(page.locator('#codex_label')).toHaveValue('Unsaved detached label');
+  await expect(page.locator('#claude_model option[value="claude-catalog-new"]')).toHaveCount(1);
+  await expect(page.locator('#claude_reasoning option[value="catalog-effort"]')).toHaveCount(1);
+  await expect(page.locator('#claude_model')).toHaveValue('__custom__');
+  await expect(page.locator('#claude_model_custom')).toHaveValue('my-detached-model');
+  await expect(page.locator('#claude_reasoning')).toHaveValue('__custom__');
+  await expect(page.locator('#claude_reasoning_custom')).toHaveValue('my-detached-effort');
+  await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
+  await expect(page.locator('[name=_combination_inherit]')).toBeChecked();
+  await inherit.check();
+  await expect(page.locator('#codex_model option[value="gpt-catalog-new"]')).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
+
+test('model refresh retains the synthesis model placeholder without adding one to efforts', async ({ page }) => {
+  await page.route('**/settings/models/refresh', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ providers: [
+    { provider: 'codex', models: ['gpt-catalog-new'], efforts: ['low', 'high'], updated: 1800000100, refreshing: false, message: 'Refreshed' },
+  ] }) }));
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-model-catalog`);
+  await page.locator('[name=_normalization_inherit]').uncheck();
+  const model = page.locator('#_normalization_model');
+  const selected = await model.inputValue();
+  await expect(model.locator('option[value=""]')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Refresh models', exact: true }).click();
+  await expect(model.locator('option[value="gpt-catalog-new"]')).toHaveCount(1);
+  await expect(model).toHaveValue(selected);
+  await expect(model.locator('option[value=""]')).toHaveCount(1);
+  await expect(page.locator('#_normalization_reasoning option[value=""]')).toHaveCount(0);
+  await model.selectOption('');
+  await page.locator('[name=_normalization_inherit]').check();
+  await page.locator('[name=_normalization_inherit]').uncheck();
+  await expect(model).toHaveValue('');
+  await expect(model.locator('option:checked')).toHaveText('Choose a model…');
 });

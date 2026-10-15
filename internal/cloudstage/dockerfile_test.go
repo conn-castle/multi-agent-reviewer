@@ -156,11 +156,18 @@ func TestRuntimeBaseCopiesSchemasForNormalizerImage(t *testing.T) {
 		t.Fatalf("dockerfile stage order is unexpected")
 	}
 	runtime := text[runtimeIdx:aliasIdx]
-	if !strings.Contains(runtime, "COPY schemas /opt/mar/schemas") {
-		t.Fatal("runtime-deps does not copy schemas; provider normalizer images would lack /opt/mar/schemas")
-	}
-	if strings.Contains(text[trustedIdx:codexIdx], "COPY schemas /opt/mar/schemas") {
-		t.Fatal("trusted image redundantly copies schemas already present in runtime-deps")
+	// Each runnable target needs schemas, but native installers should remain
+	// independent of schema edits so those edits do not invalidate downloads.
+	for _, target := range []string{"runtime-base", "trusted", "codex", "claude", "antigravity", "grok", "muse"} {
+		header := "FROM runtime-deps AS " + target + "\n"
+		_, stage, ok := strings.Cut(text, header)
+		if !ok {
+			t.Fatalf("runtime target %s is missing", target)
+		}
+		stage, _, _ = strings.Cut(stage, "\nFROM ")
+		if !strings.Contains(stage, "COPY schemas /opt/mar/schemas") {
+			t.Fatalf("runtime target %s lacks normalizer schemas", target)
+		}
 	}
 	if !strings.Contains(runtime, "useradd --uid 65532 --gid 65532") {
 		t.Fatal("runtime-deps does not create the unprivileged native identity")

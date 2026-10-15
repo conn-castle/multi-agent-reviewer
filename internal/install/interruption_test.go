@@ -676,3 +676,20 @@ func TestReleaseUpdateStopsAndReportsResumeCanaryWhenPresent(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseStopsCatalogWorkflowWithoutReportingGitHubReview(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	machine := "arn:aws:states:us-east-1:123456789012:stateMachine:ModelCatalogMachine"
+	f.resources = append(f.resources, cfntypes.StackResourceSummary{LogicalResourceId: aws.String("ModelCatalogMachine1234ABCD"), PhysicalResourceId: aws.String(machine), ResourceType: aws.String("AWS::StepFunctions::StateMachine"), ResourceStatus: cfntypes.ResourceStatusCreateComplete})
+	f.addExecution(machine, "catalog-refresh", sfntypes.ExecutionStatusRunning, "")
+	if err := c.interruptWork(context.Background(), f.stack, "next-release", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	execution := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":catalog-refresh"
+	if f.workflows[execution].Status != sfntypes.ExecutionStatusAborted {
+		t.Fatal("catalog discovery survived maintenance")
+	}
+	if c.stoppedReviews[execution] {
+		t.Fatal("catalog treated as GitHub review")
+	}
+}

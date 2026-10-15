@@ -42,11 +42,11 @@ ADD --checksum=sha256:7fd643334cdc890b9a3c9384c3c7a8a5c4fef2d45b6853c849c4f7da5b
     https://github.com/conn-castle/agent-layer/releases/download/v1.0.0/al-linux-amd64 \
     /usr/local/bin/al
 RUN install -m 0444 /dev/null /opt/mar/native-container
-COPY schemas /opt/mar/schemas
 WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]
 
 FROM runtime-deps AS runtime-base
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS trusted
@@ -62,6 +62,7 @@ RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
     install -m 0555 /tmp/gh_2.102.0_linux_amd64/bin/gh /usr/local/bin/gh; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.102.0_linux_amd64
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS codex
@@ -82,25 +83,27 @@ RUN set -eux; \
     test -x /opt/providers/codex/vendor/bin/codex; \
     rm -rf /tmp/codex /tmp/codex.tgz; \
     chmod -R a-w /opt/providers/codex
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.296
+ENV MAR_NATIVE_VERSION=claude-2.1.300
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:24972e3bc859fab2b46ed4c1e51f7d6130f06d3bd550811a114640de3370d0de \
+ADD --checksum=sha256:674deba0bba9aee479f4503c438b49303b6fdd304b9a471b14977aaec5215453 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.296/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.300/linux-x64/claude \
     /opt/providers/claude/claude
-RUN chmod -R a-w /opt/providers/claude
+RUN chmod a-w /opt/providers/claude
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.3.4-5524158944247808
+ENV MAR_NATIVE_VERSION=antigravity-1.3.5-6164039479459840
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:db5e81e8dee72d282cb1fb5fcd98dc5a43680730d71e3d637a67c874ec077ad3 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.4-5524158944247808/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:007a5a44dbaf1caea464c3d9848c63b2f69945b01a8bf8852c56c477a64374cf \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.5-6164039479459840/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -109,6 +112,7 @@ RUN set -eux; \
     install -m 0555 /tmp/agy/antigravity /opt/providers/antigravity/agy; \
     rm -rf /tmp/agy /tmp/agy.tgz; \
     chmod -R a-w /opt/providers/antigravity
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS grok
@@ -121,18 +125,20 @@ ADD --checksum=sha256:1668414b047e1050a96d25fe17dfc3efe63190fbf66d8cc1c3de8633ca
     --chmod=0555 \
     https://x.ai/cli/grok-1.0.52-linux-x86_64 \
     /opt/providers/grok/grok
-RUN chmod -R a-w /opt/providers/grok
+RUN chmod a-w /opt/providers/grok
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.7-R6101.1
+ENV MAR_NATIVE_VERSION=muse-1.4.8-R6256.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:36e3dac91f56c15572b95be55d70ee9fd9685cd9ab49f747bab4746c8d7c2518 \
+ADD --checksum=sha256:416eaa520e6bf98c7d67f8d2772a2464d41839c1cb7a75d299845400f484fd4b \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.7-R6101.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.8-R6256.1&file=muse-x86-linux \
     /opt/providers/muse/muse
-RUN chmod -R a-w /opt/providers/muse
+RUN chmod a-w /opt/providers/muse
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer

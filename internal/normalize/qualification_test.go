@@ -69,7 +69,13 @@ func testPR24Qualification(t *testing.T, native bool) {
 		t.Fatal(err)
 	}
 	t.Logf("retained qualification evidence: %s", work)
-	build := exec.Command("go", "build", "-o", filepath.Join(work, "reviewer"), "./cmd/reviewer")
+	binary := filepath.Join(work, "reviewer")
+	t.Cleanup(func() {
+		if err := os.Remove(binary); err != nil && !os.IsNotExist(err) {
+			t.Errorf("remove qualification binary: %v", err)
+		}
+	})
+	build := exec.Command("go", "build", "-o", binary, "./cmd/reviewer")
 	build.Dir = root
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v %s", err, output)

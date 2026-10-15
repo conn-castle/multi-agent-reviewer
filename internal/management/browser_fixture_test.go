@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -60,6 +61,13 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	session := settings.login(t)
 	write("settings-installation", settings.request("GET", "/settings", nil, session))
 	write("settings-repository", settings.request("GET", "/settings?repository=42", nil, session))
+	catalogFixture, catalogCloud := connectionFixture(t)
+	catalogFixture.h.Readiness = settings.h.Readiness
+	catalogStore := addCatalog(catalogFixture, catalogCloud)
+	catalogStore.rows["claude"] = modelcatalog.Catalog{Updated: catalogFixture.now.Unix(), Choices: modelcatalog.Choices{Models: []string{"haiku", "sonnet"}, Efforts: []string{"low", "medium", "high"}}}
+	catalogSession := catalogFixture.login(t)
+	write("settings-model-catalog", catalogFixture.request("GET", "/settings?repository=42", nil, catalogSession))
+
 	emptyStages := reviewsettings.Empty()
 	emptyStages.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
 	emptyStages.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
