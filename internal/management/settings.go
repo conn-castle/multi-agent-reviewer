@@ -70,6 +70,8 @@ type providerChoiceSet struct {
 }
 
 type settingsView struct {
+	options                     map[string]reviewerChoices
+	Catalog                     []catalogView
 	ProviderDefaults            []reviewsettings.Instance
 	ProviderChoices             []providerChoiceSet
 	ReviewersInherited          bool
@@ -132,8 +134,25 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	}
 	savedDefaults := doc.Defaults
 	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
+	optionCatalog := reviewerOptionCatalog
+	if h.Catalog != nil {
+		views, catalogErr := h.Catalog.Views(ctx, false, r.Method == "GET")
+		if catalogErr != nil {
+			slog.ErrorContext(ctx, "model_catalog_settings_unavailable", "reason", "catalog_unavailable")
+		}
+		v.Catalog = views
+		optionCatalog = make(map[string]reviewerChoices)
+		for _, view := range views {
+			choices := reviewerOptionCatalog[view.Provider]
+			if view.Updated > 0 {
+				choices = reviewerChoices{Models: view.Models, Efforts: view.Efforts}
+			}
+			optionCatalog[view.Provider] = choices
+		}
+	}
+	v.options = optionCatalog
 	for _, provider := range reviewsettings.Providers {
-		choices := reviewerOptionCatalog[provider]
+		choices := optionCatalog[provider]
 		v.ProviderChoices = append(v.ProviderChoices, providerChoiceSet{Provider: provider, Models: choices.Models, Efforts: choices.Efforts})
 	}
 	id := r.URL.Query().Get("repository")
@@ -410,7 +429,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 					row := &v.Rows[i]
 					if row.Synthesis && !v.LegacyStageForm {
 						previous := reviewsettings.AgentSelection{Agent: row.Provider, Selection: reviewsettings.Selection{Model: row.Model, Reasoning: row.Reasoning}}
-						readAgentSettingsRow(r, row, v.Repository.ID > 0, previous)
+						readAgentSettingsRow(r, row, v.Repository.ID > 0, previous, optionCatalog)
 						if row.Error != "" {
 							v.Error = "Settings were not saved. Check the highlighted rows below."
 							v.HasFieldErrors = true
@@ -639,7 +658,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		if row.Synthesis && row.ID == "synthesis" {
 			provider = "codex"
 		}
-		choices := reviewerOptionCatalog[provider]
+		choices := optionCatalog[provider]
 		selectedModel, selectedEffort := row.Model, row.Reasoning
 		if row.InvalidField == "model" {
 			selectedModel = ""

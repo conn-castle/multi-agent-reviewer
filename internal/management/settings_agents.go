@@ -23,7 +23,10 @@ func agentSettingsRows(effective, defaults reviewsettings.Settings, override rev
 	return rows
 }
 
-func readAgentSettingsRow(r *http.Request, row *settingsRow, repository bool, previous reviewsettings.AgentSelection) reviewsettings.AgentSelectionOverride {
+func readAgentSettingsRow(r *http.Request, row *settingsRow, repository bool, previous reviewsettings.AgentSelection, options map[string]reviewerChoices) reviewsettings.AgentSelectionOverride {
+	if options == nil {
+		options = reviewerOptionCatalog
+	}
 	fields := reviewsettings.AgentSelectionOverride{}
 	read := func(field string) *string {
 		key := row.ID + "_" + field
@@ -71,7 +74,7 @@ func readAgentSettingsRow(r *http.Request, row *settingsRow, repository bool, pr
 	// Without JavaScript the displayed old model can be submitted unchanged
 	// after choosing a different agent. Require a new choice only for that
 	// catalog transition; explicit Custom IDs and existing tuples stay valid.
-	if fields.Model != nil && r.PostForm.Get(row.ID+"_model") != customChoice && row.Provider != previous.Agent && row.Model == previous.Model && catalogChoice(reviewerOptionCatalog[previous.Agent].Models, previous.Model) != customChoice && catalogChoice(reviewerOptionCatalog[row.Provider].Models, row.Model) == customChoice {
+	if fields.Model != nil && r.PostForm.Get(row.ID+"_model") != customChoice && row.Provider != previous.Agent && row.Model == previous.Model && catalogChoice(options[previous.Agent].Models, previous.Model) != customChoice && catalogChoice(options[row.Provider].Models, row.Model) == customChoice {
 		row.Error = "Choose a model for the selected agent, or choose Custom model ID explicitly."
 		row.InvalidField = "model"
 		row.Model = ""

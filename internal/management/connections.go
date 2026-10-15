@@ -151,6 +151,38 @@ func (c *Connections) current(ctx context.Context) (Record, error) {
 	return r, nil
 }
 
+// catalogConnected uses the durable connection receipt before consulting old
+// workflow history, without the interactive connection page's cleanup writes.
+func (c *Connections) catalogConnected(ctx context.Context, record Record) (bool, error) {
+	if record.Connection == nil {
+		return false, nil
+	}
+	attempt := *record.Connection
+	handoff, err := c.handoff(attempt)
+	if err != nil {
+		return false, err
+	}
+	connected, _, err := handoff.Connection(ctx)
+	if err != nil || connected {
+		return connected, err
+	}
+	// Older sign-ins did not publish receipts. Preserve their existing success
+	// check while the workflow remains available; never assume a missing receipt
+	// or execution proves authentication.
+	output, err := c.Executions.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(attempt.arn())})
+	var missing *sfntypes.ExecutionDoesNotExist
+	if errors.As(err, &missing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if output == nil {
+		return false, errors.New("connection execution response is absent")
+	}
+	return output.Status == sfntypes.ExecutionStatusSucceeded, nil
+}
+
 func (c *Connections) status(ctx context.Context, r Record, now time.Time) (v connectionView, resultErr error) {
 	defer func() {
 		v.Provider, v.Name = c.provider(), providerNames[c.provider()]

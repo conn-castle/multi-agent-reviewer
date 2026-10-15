@@ -42,11 +42,11 @@ ADD --checksum=sha256:7fd643334cdc890b9a3c9384c3c7a8a5c4fef2d45b6853c849c4f7da5b
     https://github.com/conn-castle/agent-layer/releases/download/v1.0.0/al-linux-amd64 \
     /usr/local/bin/al
 RUN install -m 0444 /dev/null /opt/mar/native-container
-COPY schemas /opt/mar/schemas
 WORKDIR /checkout
 ENTRYPOINT ["/usr/local/bin/reviewer"]
 
 FROM runtime-deps AS runtime-base
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS trusted
@@ -62,6 +62,7 @@ RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
     install -m 0555 /tmp/gh_2.102.0_linux_amd64/bin/gh /usr/local/bin/gh; \
     rm -rf /tmp/gh.tgz /tmp/gh_2.102.0_linux_amd64
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS codex
@@ -82,17 +83,19 @@ RUN set -eux; \
     test -x /opt/providers/codex/vendor/bin/codex; \
     rm -rf /tmp/codex /tmp/codex.tgz; \
     chmod -R a-w /opt/providers/codex
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.296
+ENV MAR_NATIVE_VERSION=claude-2.1.299
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:24972e3bc859fab2b46ed4c1e51f7d6130f06d3bd550811a114640de3370d0de \
+ADD --checksum=sha256:2d894a4b1bfaaa9aab72aeff7803e3c73bc2510f279a171f6b8f59f72d17d077 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.296/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.299/linux-x64/claude \
     /opt/providers/claude/claude
-RUN chmod -R a-w /opt/providers/claude
+RUN chmod a-w /opt/providers/claude
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
@@ -109,6 +112,7 @@ RUN set -eux; \
     install -m 0555 /tmp/agy/antigravity /opt/providers/antigravity/agy; \
     rm -rf /tmp/agy /tmp/agy.tgz; \
     chmod -R a-w /opt/providers/antigravity
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS grok
@@ -121,7 +125,8 @@ ADD --checksum=sha256:1668414b047e1050a96d25fe17dfc3efe63190fbf66d8cc1c3de8633ca
     --chmod=0555 \
     https://x.ai/cli/grok-1.0.52-linux-x86_64 \
     /opt/providers/grok/grok
-RUN chmod -R a-w /opt/providers/grok
+RUN chmod a-w /opt/providers/grok
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS muse
@@ -134,5 +139,6 @@ ADD --checksum=sha256:36e3dac91f56c15572b95be55d70ee9fd9685cd9ab49f747bab4746c8d
     --chmod=0555 \
     https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.7-R6101.1&file=muse-x86-linux \
     /opt/providers/muse/muse
-RUN chmod -R a-w /opt/providers/muse
+RUN chmod a-w /opt/providers/muse
+COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer

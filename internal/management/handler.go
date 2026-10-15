@@ -28,6 +28,7 @@ const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
+	Catalog     *ModelCatalog
 	Settings    reviewsettings.Store
 	Connections *Connections
 	Licensing   *LicenseConnection
@@ -225,6 +226,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/license":
 		h.licenseConnection(w, r, c, s)
+	case r.URL.Path == "/settings/models" || r.URL.Path == "/settings/models/refresh":
+		h.modelChoices(w, r)
 	case r.URL.Path == "/settings":
 		h.settings(w, r, c, s)
 	case strings.HasPrefix(r.URL.Path, "/connections/") && reviewsettings.Known(strings.TrimPrefix(r.URL.Path, "/connections/")):

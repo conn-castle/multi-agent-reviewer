@@ -206,7 +206,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if existing == nil {
 		fmt.Fprintln(out, "This creates private S3/ECR storage, a VPC, EFS, Aurora, DynamoDB authentication storage, Fargate task definitions, workflows, and Lambda functions. AWS usage/storage charges apply. No GitHub or provider accounts are connected.")
 	} else {
-		fmt.Fprintln(out, "This updates the existing MAR installation using inspected CloudFormation change sets. Existing GitHub configuration and stored credentials are preserved. Resource removal and persistent-resource replacement are refused. Application updates stop ongoing reviews, fixtures, and login tasks. Keep new webhook, CLI, and connection starts paused until installation finishes. AWS usage/storage charges apply.")
+		fmt.Fprintln(out, "This updates the existing MAR installation using inspected CloudFormation change sets. Existing GitHub configuration and stored credentials are preserved. Resource removal and persistent-resource replacement are refused. Application updates stop ongoing reviews, fixtures, and login tasks. Set reserved concurrency to 0 on the Webhook and Management Lambda functions and pause CLI starts until installation and interruption reporting finish; Management also admits automatic model catalog refreshes. AWS usage/storage charges apply.")
 	}
 	if !opts.Yes {
 		fmt.Fprintf(out, "Type %s to install into this account: ", opts.Account)

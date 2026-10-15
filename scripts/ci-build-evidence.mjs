@@ -76,7 +76,10 @@ export function captureBuildInputs(root) {
       }
     }
   }
-  if(JSON.stringify(copies)!==JSON.stringify(['COPY go.mod go.sum ./','COPY cmd ./cmd','COPY internal ./internal','COPY schemas /opt/mar/schemas'])) fail('unsupported_copy_roots');
+  // Runnable provider targets can each copy the same schemas after native
+  // installation. Capture that source once; the Dockerfile hash retains every
+  // copy and its position. All destinations and other inputs remain bounded.
+  if(JSON.stringify(copies.slice(0,3))!==JSON.stringify(['COPY go.mod go.sum ./','COPY cmd ./cmd','COPY internal ./internal']) || copies.length<4 || copies.slice(3).some(line=>line!=='COPY schemas /opt/mar/schemas')) fail('unsupported_copy_roots');
   const records=[];
   let bytes=0;
   function visit(path) {

@@ -87,7 +87,7 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 	}
 	// Logical IDs come from the established CDK construct paths. Never select
 	// resources by account-wide name/prefix searches or by template input alone.
-	expected := map[string]bool{"ReviewMachine": false, "FixtureMachine": false, "ResumeCanaryMachine": false, "CodexConnection": false, "ClaudeConnection": false, "AntigravityConnection": false, "GrokConnection": false, "MuseConnection": false}
+	expected := map[string]bool{"ModelCatalogMachine": false, "ReviewMachine": false, "FixtureMachine": false, "ResumeCanaryMachine": false, "CodexConnection": false, "ClaudeConnection": false, "AntigravityConnection": false, "GrokConnection": false, "MuseConnection": false}
 	seenPhysical := map[string]bool{}
 	seenTokens := map[string]bool{}
 	var token *string
@@ -167,7 +167,7 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 		token = page.NextToken
 	}
 	for name, found := range expected {
-		if !found && name != "MuseConnection" && name != "ResumeCanaryMachine" {
+		if !found && name != "MuseConnection" && name != "ResumeCanaryMachine" && name != "ModelCatalogMachine" {
 			return result, inventoryFailure()
 		}
 	}
@@ -370,7 +370,7 @@ func (c *releaseCloud) interruptWork(ctx context.Context, stack *cfntypes.Stack,
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "Stopping ongoing MAR work for this release. Keep new webhook, CLI, and connection starts paused until installation finishes.")
+	fmt.Fprintln(out, "Stopping ongoing MAR work for this release. Keep Webhook and Management Lambda reserved concurrency at 0 and CLI starts paused until installation and interruption reporting finish; Management also admits automatic model catalog refreshes.")
 	fmt.Fprintln(out, "StopExecution cannot terminate a running Lambda or retract an issued GitHub POST. Preparation Lambda stops cooperatively. Quiet ECS sweeps do not prove Lambda inactivity.")
 	if c.stoppedReviews == nil {
 		c.stoppedReviews = map[string]bool{}

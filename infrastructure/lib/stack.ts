@@ -14,6 +14,7 @@ import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import { Construct } from "constructs";
 
 export const DROPPED_CAPABILITIES = [
@@ -1812,6 +1813,295 @@ export class ReviewerStack extends cdk.Stack {
         ),
       }),
     );
+    // Metadata discovery shares management admission, so release maintenance
+    // requires operators to pause Management as well as Webhook, covering HTTP
+    // and scheduled refresh starts. No inference is performed.
+    const catalogResult = new lambda.DockerImageFunction(
+      this,
+      "ModelCatalogResult",
+      {
+        code: lambda.DockerImageCode.fromEcr(repository, {
+          tagOrDigest: props.imageDigests.management,
+        }),
+        architecture: lambda.Architecture.X86_64,
+        memorySize: 128,
+        timeout: cdk.Duration.seconds(20),
+        environment: {
+          MAR_HANDLER_MODE: "model-catalog-result",
+          MAR_AUTH_TABLE: authTable.tableName,
+        },
+        logGroup: new logs.LogGroup(this, "ModelCatalogResultLogs", {
+          retention: logs.RetentionDays.ONE_WEEK,
+        }),
+      },
+    );
+    (catalogResult.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+      "Code.ImageUri",
+      repository.repositoryUriForDigest(props.imageDigests.management),
+    );
+    const catalogRole = new iam.Role(this, "ModelCatalogRole", {
+      assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
+    });
+    catalogResult.grantInvoke(catalogRole);
+    const catalogStates: Record<string, unknown> = {
+      ChooseProvider: {
+        Type: "Choice",
+        Choices: [],
+        Default: "InvalidProvider",
+      },
+      InvalidProvider: { Type: "Fail", Error: "InvalidCatalogProvider" },
+      RecordFailure: {
+        Type: "Task",
+        Resource: "arn:aws:states:::lambda:invoke",
+        Arguments: {
+          FunctionName: catalogResult.functionArn,
+          Payload: "{% $states.input %}",
+        },
+        Retry: [
+          {
+            ErrorEquals: [
+              "Lambda.ServiceException",
+              "Lambda.AWSLambdaException",
+              "Lambda.SdkClientException",
+              "Lambda.TooManyRequestsException",
+              "States.TaskFailed",
+            ],
+            IntervalSeconds: 2,
+            MaxAttempts: 3,
+            BackoffRate: 2,
+          },
+        ],
+        End: true,
+      },
+    };
+    for (const provider of [
+      "codex",
+      "claude",
+      "antigravity",
+      "grok",
+      "muse",
+    ] as const) {
+      const task = providerStage(this, `${capitalize(provider)}CatalogTask`, {
+        cpu: 512,
+        memory: 2048,
+        image: providerImages[provider],
+        command: ["cloud-stage", "catalog"],
+        stageAgent: provider,
+        securityGroup: modelSg,
+        authFs,
+        accessPoint: provider === "claude" ? undefined : accessPoints[provider],
+        claudeToken: provider === "claude" ? claudeToken : undefined,
+      });
+      task.definition.defaultContainer!.addEnvironment(
+        "MAR_AUTH_TABLE",
+        authTable.tableName,
+      );
+      task.definition.defaultContainer!.addEnvironment(
+        "MAR_CATALOG_IMAGE_DIGEST",
+        props.imageDigests[provider],
+      );
+      task.definition.grantRun(catalogRole);
+      const grantCatalog = (
+        role: iam.IGrantable,
+        actions: string[],
+        keys: string[],
+      ) =>
+        role.grantPrincipal.addToPrincipalPolicy(
+          new iam.PolicyStatement({
+            actions,
+            resources: [authTable.tableArn],
+            conditions: {
+              "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": keys },
+            },
+          }),
+        );
+      grantCatalog(
+        task.definition.taskRole,
+        ["dynamodb:GetItem"],
+        [`model-catalog:${provider}`, `connection:${provider}`],
+      );
+      grantCatalog(
+        task.definition.taskRole,
+        ["dynamodb:PutItem"],
+        [`model-catalog:${provider}`],
+      );
+      grantCatalog(
+        task.definition.taskRole,
+        ["dynamodb:ConditionCheckItem"],
+        [`connection:${provider}`],
+      );
+      grantCatalog(
+        catalogResult,
+        ["dynamodb:GetItem"],
+        [`model-catalog:${provider}`, `connection:${provider}`],
+      );
+      grantCatalog(
+        catalogResult,
+        ["dynamodb:PutItem"],
+        [`model-catalog:${provider}`],
+      );
+      grantCatalog(
+        catalogResult,
+        ["dynamodb:ConditionCheckItem"],
+        [`connection:${provider}`],
+      );
+      const state = `Discover${capitalize(provider)}`;
+      (catalogStates.ChooseProvider as { Choices: unknown[] }).Choices.push({
+        Condition: `{% $states.input.provider = '${provider}' %}`,
+        Next: state,
+      });
+      catalogStates[state] = {
+        Type: "Task",
+        Resource: "arn:aws:states:::ecs:runTask.sync",
+        TimeoutSeconds: 600,
+        Arguments: {
+          Cluster: cluster.clusterArn,
+          TaskDefinition: task.definition.taskDefinitionArn,
+          Group: "{% $states.context.Execution.Id %}",
+          LaunchType: "FARGATE",
+          PlatformVersion: "LATEST",
+          NetworkConfiguration: {
+            AwsvpcConfiguration: {
+              Subnets: vpc.publicSubnets.map((subnet) => subnet.subnetId),
+              SecurityGroups: [modelSg.securityGroupId],
+              AssignPublicIp: "ENABLED",
+            },
+          },
+          Overrides: {
+            ContainerOverrides: [
+              {
+                Name: "host",
+                Environment: [
+                  {
+                    Name: "MAR_CLOUD_REQUEST",
+                    Value: "{% $string($states.input) %}",
+                  },
+                  {
+                    Name: "MAR_EXECUTION_DEADLINE",
+                    Value: "{% $fromMillis($states.input.expires * 1000) %}",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        Catch: [
+          {
+            ErrorEquals: ["States.ALL"],
+            Output: "{% $states.input %}",
+            Next: "RecordFailure",
+          },
+        ],
+        End: true,
+      };
+    }
+    catalogRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["events:PutTargets", "events:PutRule", "events:DescribeRule"],
+        resources: [
+          this.formatArn({
+            service: "events",
+            resource: "rule",
+            resourceName: "StepFunctionsGetEventsForECSTaskRule",
+          }),
+        ],
+      }),
+    );
+    catalogRole.addToPrincipalPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:DescribeTasks", "ecs:StopTask"],
+        resources: ["*"],
+        conditions: { ArnEquals: { "ecs:cluster": cluster.clusterArn } },
+      }),
+    );
+    const catalogMachine = new sfn.StateMachine(this, "ModelCatalogMachine", {
+      role: catalogRole,
+      stateMachineType: sfn.StateMachineType.STANDARD,
+      definitionBody: sfn.DefinitionBody.fromString(
+        cdk.Stack.of(this).toJsonString({
+          QueryLanguage: "JSONata",
+          StartAt: "ChooseProvider",
+          States: catalogStates,
+        }),
+      ),
+      timeout: cdk.Duration.minutes(12),
+    });
+    catalogMachine.grantStartExecution(management);
+    management.addEnvironment(
+      "MAR_CATALOG_MACHINE",
+      catalogMachine.stateMachineArn,
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:ConditionCheckItem"],
+        resources: [authTable.tableArn],
+        conditions: {
+          "ForAllValues:StringLike": {
+            "dynamodb:LeadingKeys": ["connection:*"],
+          },
+        },
+      }),
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter"],
+        resources: [
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: "multi-agent-reviewer/hosted/deployment",
+          }),
+        ],
+      }),
+    );
+    const refreshInput = events.RuleTargetInput.fromObject({
+      operation: "catalog_refresh",
+    });
+    new events.Rule(this, "ModelCatalogConnected", {
+      eventPattern: {
+        source: ["aws.states"],
+        detailType: ["Step Functions Execution Status Change"],
+        detail: {
+          status: ["SUCCEEDED"],
+          stateMachineArn: Object.values(connectionMachines).map(
+            (machine) => machine.stateMachineArn,
+          ),
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(management, { event: refreshInput }),
+      ],
+    });
+    new events.Rule(this, "ModelCatalogDeployed", {
+      eventPattern: {
+        source: ["aws.cloudformation"],
+        detailType: ["CloudFormation Stack Status Change"],
+        detail: {
+          "stack-id": [this.stackId],
+          "status-details": { status: ["CREATE_COMPLETE", "UPDATE_COMPLETE"] },
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(management, { event: refreshInput }),
+      ],
+    });
+    const scheduleRole = new iam.Role(this, "ModelCatalogScheduleRole", {
+      assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com"),
+    });
+    management.grantInvoke(scheduleRole);
+    new scheduler.CfnSchedule(this, "ModelCatalogDaily", {
+      scheduleExpression: "rate(1 day)",
+      flexibleTimeWindow: { mode: "FLEXIBLE", maximumWindowInMinutes: 15 },
+      target: {
+        arn: management.functionArn,
+        roleArn: scheduleRole.roleArn,
+        input: JSON.stringify({ operation: "catalog_refresh" }),
+        retryPolicy: {
+          maximumEventAgeInSeconds: 3600,
+          maximumRetryAttempts: 3,
+        },
+      },
+    });
     const managementURL = management.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
     });
