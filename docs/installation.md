@@ -288,6 +288,12 @@ settings, and history stay in place; do not reconnect merely to update.
    settings changes, and scheduled/connect/deployment model catalog refreshes;
    pausing only the webhook leaves those automatic starts active. The installer
    inventories/stops owned work but does not establish an atomic admission lock.
+   This procedure requires both functions' reserved concurrency to remain
+   unchanged in the release's ordinary change sets. Inspect those properties
+   before applying the release: an intentional concurrency change or a
+   drift-reconciling update can undo the operator's pause. Such an update needs
+   a maintenance plan that keeps admission disabled throughout; setting the
+   functions to zero only before the update is insufficient.
 2. Apply the new release. A changed application update force-stops ongoing reviews,
    fixtures, login tasks, and catalog discovery, verifies they stopped, then applies validated changes.
 3. Complete interruption reporting and any exact-release retry before moving to

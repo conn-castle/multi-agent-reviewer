@@ -94,6 +94,12 @@ func TestModelRefreshAuthorizationDeduplicationAndFailureRetry(t *testing.T) {
 	if w := f.request("GET", "/settings", nil, cookie); w.Code != 200 {
 		t.Fatal(w.Code)
 	}
+	if len(cloud.starts) != start {
+		t.Fatal("settings GET started catalog work")
+	}
+	if _, err := f.h.Catalog.Views(context.Background(), false, true); err != nil {
+		t.Fatal(err)
+	}
 	job := *store.rows["codex"].Pending
 	if len(cloud.starts) != start+1 {
 		t.Fatalf("unconnected providers launched %d tasks", len(cloud.starts)-start)
@@ -119,6 +125,62 @@ func TestModelRefreshAuthorizationDeduplicationAndFailureRetry(t *testing.T) {
 	w := f.request("POST", "/settings/models/refresh", url.Values{"csrf": {token}}, cookie)
 	if w.Code != 200 || store.rows["codex"].Pending.ID == job.ID {
 		t.Fatal("manual retry failed")
+	}
+}
+
+type racingCatalogStore struct{ *catalogMemory }
+
+func (s racingCatalogStore) Begin(ctx context.Context, job modelcatalog.Job, raw string) (modelcatalog.Catalog, bool, error) {
+	// A competing request claimed the same binding and died before launch.
+	job.ID = strings.Repeat("e", 32)
+	if _, _, err := s.catalogMemory.Begin(ctx, job, raw); err != nil {
+		return modelcatalog.Catalog{}, false, err
+	}
+	return modelcatalog.Catalog{}, false, modelcatalog.ErrConflict
+}
+func TestCatalogBeginLoserLaunchesTheMatchingWinningClaim(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	store := addCatalog(f, cloud)
+	f.h.Catalog.Store = racingCatalogStore{store}
+	cookie := f.login(t)
+	token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
+	f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie)
+	h, _ := f.h.Connections.handoff(currentAttempt(t, f))
+	if err := h.PublishConnected(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(cloud.starts)
+	if w := f.request("POST", "/settings/models/refresh", url.Values{"csrf": {token}}, cookie); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if len(cloud.starts) != before+1 {
+		t.Fatal("winning claim stranded")
+	}
+	started := cloud.starts[before]
+	var job modelcatalog.Job
+	if err := json.Unmarshal([]byte(aws.ToString(started.Input)), &job); err != nil {
+		t.Fatal(err)
+	}
+	if job != *store.rows["codex"].Pending || aws.ToString(started.Name) != job.ID {
+		t.Fatal("did not launch exact winning claim", job)
+	}
+}
+func TestCatalogImageReadFailureRetainsEveryProvidersCachedChoices(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	store := addCatalog(f, cloud)
+	for _, provider := range reviewsettings.Providers {
+		store.rows[provider] = modelcatalog.Catalog{Updated: 1, Choices: modelcatalog.Choices{Models: []string{provider + "-cached-model"}, Efforts: []string{"high"}}}
+	}
+	failure := errors.New("snapshot unavailable")
+	f.h.Catalog.Images = func(context.Context) (map[string]string, error) { return nil, failure }
+	views, err := f.h.Catalog.Views(context.Background(), true, true)
+	if !errors.Is(err, failure) || len(views) != 5 || len(cloud.starts) != 0 {
+		t.Fatal(views, err)
+	}
+	for _, view := range views {
+		if !view.Failed || view.Refreshing || len(view.Models) != 1 || view.Models[0] != view.Provider+"-cached-model" {
+			t.Fatal(view)
+		}
 	}
 }
 func TestCatalogStartResponseLossRetriesExactInputAndCachedChoicesSurvive(t *testing.T) {

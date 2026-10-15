@@ -65,10 +65,15 @@ func refreshCatalog(ctx context.Context, job modelcatalog.Job, store catalogStor
 		return Outcome{Stage: "catalog", Status: StatusRecorded, Provider: job.Provider}, nil
 	}
 	connection, err := store.Connection(ctx, job.Provider)
-	if err != nil || modelcatalog.ConnectionHash(connection) != job.Connection {
-		return Outcome{Stage: "catalog", Status: "catalog_failed", Provider: job.Provider}, errors.New("model catalog connection changed before discovery")
+	if err != nil {
+		return Outcome{Stage: "catalog", Status: "catalog_failed", Provider: job.Provider}, err
 	}
-	choices, err := discover(ctx)
+	var choices modelcatalog.Choices
+	if modelcatalog.ConnectionHash(connection) != job.Connection {
+		err = errors.New("model catalog connection changed before discovery")
+	} else {
+		choices, err = discover(ctx)
+	}
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err()
 	}

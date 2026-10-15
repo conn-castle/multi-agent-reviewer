@@ -105,8 +105,93 @@ func TestConcurrentReconnectCannotPublishDiscovery(t *testing.T) {
 		t.Fatalf("reconnect raced through publication: %v", err)
 	}
 	cached, _ := s.Load(ctx, "claude")
-	if cached.Updated != 0 {
-		t.Fatal("untrusted choices published")
+	if cached.Updated != 0 || cached.Pending != nil || cached.Error != "connection_changed" {
+		t.Fatal("reconnect published choices or left the old claim active", cached)
+	}
+}
+
+func TestSupersededConnectionRetiresOnlyItsOwnClaim(t *testing.T) {
+	for _, replacementClaim := range []bool{false, true} {
+		t.Run(map[bool]string{false: "old claim", true: "new claim"}[replacementClaim], func(t *testing.T) {
+			s, d, job := fixture()
+			ctx := context.Background()
+			if _, _, err := s.Begin(ctx, job, d.rows["connection:claude"]); err != nil {
+				t.Fatal(err)
+			}
+			d.rows["connection:claude"] = "reconnected account"
+			if replacementClaim {
+				newJob := job
+				newJob.ID = strings.Repeat("e", 32)
+				newJob.Connection = ConnectionHash(d.rows["connection:claude"])
+				if _, _, err := s.Begin(ctx, newJob, d.rows["connection:claude"]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			choices := Choices{Models: []string{"old-account-model"}, Efforts: []string{"high"}}
+			if err := s.Complete(ctx, job, &choices, "", time.Unix(1100, 0)); !errors.Is(err, ErrConflict) {
+				t.Fatal(err)
+			}
+			cached, err := s.Load(ctx, "claude")
+			if err != nil || cached.Updated != 0 {
+				t.Fatal(cached, err)
+			}
+			if replacementClaim {
+				if cached.Pending == nil || cached.Pending.ID == job.ID {
+					t.Fatal("replacement claim removed", cached)
+				}
+			} else if cached.Pending != nil || cached.Error != "connection_changed" {
+				t.Fatal("superseded claim still active", cached)
+			}
+		})
+	}
+}
+
+type unavailableDatabase struct {
+	database
+	readErr, writeErr error
+}
+
+func (d *unavailableDatabase) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if d.readErr != nil {
+		return nil, d.readErr
+	}
+	return d.database.GetItem(ctx, in, opts...)
+}
+func (d *unavailableDatabase) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if d.writeErr != nil {
+		return nil, d.writeErr
+	}
+	return d.database.TransactWriteItems(ctx, in, opts...)
+}
+func TestCatalogStorageFailuresNeverReportAClaimOrPublication(t *testing.T) {
+	_, db, job := fixture()
+	failure := errors.New("storage unavailable")
+	api := &unavailableDatabase{database: *db, readErr: failure}
+	store := DynamoStore{API: api, Table: "auth"}
+	ctx := context.Background()
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	api.readErr, api.writeErr = nil, failure
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	api.writeErr = nil
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); err != nil {
+		t.Fatal(err)
+	}
+	api.writeErr = failure
+	choices := Choices{Models: []string{"haiku"}, Efforts: []string{"high"}}
+	if err := store.Complete(ctx, job, &choices, "", time.Unix(1100, 0)); !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	cached, err := store.Load(ctx, "claude")
+	if err != nil || cached.Pending == nil || cached.Updated != 0 {
+		t.Fatal(cached, err)
+	}
+	api.rows["model-catalog:claude"] = "corrupt JSON"
+	if _, err := store.Load(ctx, "claude"); err == nil {
+		t.Fatal("corrupt record accepted")
 	}
 }
 func TestRefreshDeduplicatesAndExpiresWithoutAcceptingLateSuccess(t *testing.T) {

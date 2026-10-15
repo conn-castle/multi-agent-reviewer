@@ -99,45 +99,43 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 			return view, err
 		}
 	}
-	if cached.Error != "" {
-		view.Failed = true
-		view.Message = "Model refresh failed. Previous choices are retained; retry refresh or check the provider connection."
-	}
-	if trigger && (force || cached.NeedsRefresh(image, binding, now)) {
+	if force || cached.NeedsRefresh(image, binding, now) {
 		// A failed attempt is visible until a manual retry or the next daily run;
 		// settings-page polling must not continuously retry a failed provider.
 		recentFailure := cached.Error != "" && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
 		if !force && recentFailure {
-			trigger = false
+			return catalogStatus(p, cached, now), nil
 		}
-		if trigger {
-			token := make([]byte, 16)
-			if _, err := rand.Read(token); err != nil {
-				return view, err
-			}
-			job := modelcatalog.Job{Provider: p, ID: hex.EncodeToString(token), Image: image, Connection: binding, Started: now.Unix(), Expires: now.Add(modelcatalog.RefreshWindow).Unix()}
-			claimed, _, err := c.Store.Begin(ctx, job, raw)
-			if errors.Is(err, modelcatalog.ErrConflict) {
+		token := make([]byte, 16)
+		if _, err := rand.Read(token); err != nil {
+			return view, err
+		}
+		job := modelcatalog.Job{Provider: p, ID: hex.EncodeToString(token), Image: image, Connection: binding, Started: now.Unix(), Expires: now.Add(modelcatalog.RefreshWindow).Unix()}
+		claimed, _, err := c.Store.Begin(ctx, job, raw)
+		if errors.Is(err, modelcatalog.ErrConflict) {
+			// Join a matching winner even if its request died before launch.
+			// StartExecution's exact name/input makes that launch idempotent.
+			claimed, err = c.Store.Load(ctx, p)
+			if err == nil && (!claimed.Active(now) || claimed.Pending.Image != image || claimed.Pending.Connection != binding) {
 				return c.provider(ctx, p, image, false, false)
 			}
-			if err != nil {
-				return view, err
-			}
-			job = *claimed.Pending
-			input, err := json.Marshal(job)
-			if err != nil {
-				return view, err
-			}
-			_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(job.ID), Input: aws.String(string(input))})
-			var exists *sfntypes.ExecutionAlreadyExists
-			if err != nil && !errors.As(err, &exists) {
-				// A transport error can follow a successful start. Retrying the exact
-				// execution name/input safely joins that same launch; never mint a new job.
-				return view, fail("model_catalog_launch_failed", "Model refresh could not be confirmed. Retry safely to confirm the same refresh.", err)
-			}
-			cached = claimed
-			view.Failed = false
 		}
+		if err != nil {
+			return view, err
+		}
+		job = *claimed.Pending
+		input, err := json.Marshal(job)
+		if err != nil {
+			return view, err
+		}
+		_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(job.ID), Input: aws.String(string(input))})
+		var exists *sfntypes.ExecutionAlreadyExists
+		if err != nil && !errors.As(err, &exists) {
+			// A transport error can follow a successful start. Retrying the exact
+			// execution name/input safely joins that same launch; never mint a new job.
+			return view, fail("model_catalog_launch_failed", "Model refresh could not be confirmed. Retry safely to confirm the same refresh.", err)
+		}
+		cached = claimed
 	}
 	view = catalogStatus(p, cached, now)
 	if view.Refreshing && (cached.Pending.Image != image || cached.Pending.Connection != binding) {

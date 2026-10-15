@@ -1194,3 +1194,63 @@ test('model refresh failure retains options and exposes an actionable retry', as
   await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
   await expect(page.getByRole('button', { name: 'Refresh models', exact: true })).toBeEnabled();
 });
+
+test('model refresh updates detached custom reviewer cards before inheritance restoration', async ({ page }) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/settings/models/refresh', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ providers: [
+    { provider: 'codex', models: ['gpt-catalog-new'], efforts: ['catalog-effort'], updated: 1800000100, refreshing: false, message: 'Refreshed' },
+    { provider: 'claude', models: ['claude-catalog-new'], efforts: ['catalog-effort'], updated: 1800000100, refreshing: false, message: 'Refreshed' },
+  ] }) }));
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-model-catalog`);
+  const inherit = page.locator('#reviewers_inherit');
+  await inherit.uncheck();
+  const savedModel = await page.locator('#codex_model').inputValue();
+  const savedEffort = await page.locator('#codex_reasoning').inputValue();
+  await page.locator('#codex_label').fill('Unsaved detached label');
+  await page.locator('#claude_model').selectOption('__custom__');
+  await page.locator('#claude_model_custom').fill('my-detached-model');
+  await page.locator('#claude_reasoning').selectOption('__custom__');
+  await page.locator('#claude_reasoning_custom').fill('my-detached-effort');
+  await inherit.check();
+  await page.getByRole('button', { name: 'Refresh models', exact: true }).click();
+  await expect(page.locator('#codex_model option[value="gpt-catalog-new"]')).toHaveCount(1);
+  await expect(inherit).toBeChecked();
+  await inherit.uncheck();
+  await expect(page.locator('#codex_model option[value="gpt-catalog-new"]')).toHaveCount(1);
+  await expect(page.locator('#codex_reasoning option[value="catalog-effort"]')).toHaveCount(1);
+  await expect(page.locator('#codex_model')).toHaveValue(savedModel);
+  await expect(page.locator('#codex_reasoning')).toHaveValue(savedEffort);
+  await expect(page.locator('#codex_label')).toHaveValue('Unsaved detached label');
+  await expect(page.locator('#claude_model option[value="claude-catalog-new"]')).toHaveCount(1);
+  await expect(page.locator('#claude_reasoning option[value="catalog-effort"]')).toHaveCount(1);
+  await expect(page.locator('#claude_model')).toHaveValue('__custom__');
+  await expect(page.locator('#claude_model_custom')).toHaveValue('my-detached-model');
+  await expect(page.locator('#claude_reasoning')).toHaveValue('__custom__');
+  await expect(page.locator('#claude_reasoning_custom')).toHaveValue('my-detached-effort');
+  await expect(page.locator('#settings-dirty')).toHaveText('Unsaved changes');
+  await expect(page.locator('[name=_combination_inherit]')).toBeChecked();
+  await inherit.check();
+  await expect(page.locator('#codex_model option[value="gpt-catalog-new"]')).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
+
+test('model refresh retains the synthesis model placeholder without adding one to efforts', async ({ page }) => {
+  await page.route('**/settings/models/refresh', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ providers: [
+    { provider: 'codex', models: ['gpt-catalog-new'], efforts: ['low', 'high'], updated: 1800000100, refreshing: false, message: 'Refreshed' },
+  ] }) }));
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-model-catalog`);
+  await page.locator('[name=_normalization_inherit]').uncheck();
+  const model = page.locator('#_normalization_model');
+  const selected = await model.inputValue();
+  await expect(model.locator('option[value=""]')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Refresh models', exact: true }).click();
+  await expect(model.locator('option[value="gpt-catalog-new"]')).toHaveCount(1);
+  await expect(model).toHaveValue(selected);
+  await expect(model.locator('option[value=""]')).toHaveCount(1);
+  await expect(page.locator('#_normalization_reasoning option[value=""]')).toHaveCount(0);
+  await model.selectOption('');
+  await page.locator('[name=_normalization_inherit]').check();
+  await page.locator('[name=_normalization_inherit]').uncheck();
+  await expect(model).toHaveValue('');
+  await expect(model.locator('option:checked')).toHaveText('Choose a model…');
+});

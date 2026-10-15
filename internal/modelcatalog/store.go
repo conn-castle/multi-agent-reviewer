@@ -141,32 +141,50 @@ func (s DynamoStore) Complete(ctx context.Context, j Job, choices *Choices, reas
 			return err
 		}
 	}
-	c, raw, err := s.load(ctx, j.Provider)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 2; attempt++ {
+		c, raw, err := s.load(ctx, j.Provider)
+		if err != nil {
+			return err
+		}
+		if c.Pending == nil || *c.Pending != j {
+			return ErrConflict
+		}
+		connection, err := s.Connection(ctx, j.Provider)
+		if err != nil {
+			return err
+		}
+		superseded := ConnectionHash(connection) != j.Connection
+		if superseded {
+			// Retire only the exact old claim, bound to the newly observed connection.
+			// A concurrent replacement claim or reconnect still fails the transaction.
+			choices = nil
+			reason = "connection_changed"
+		}
+		if choices != nil && now.Unix() >= j.Expires {
+			choices = nil
+			reason = "refresh_expired"
+		}
+		c.Pending = nil
+		c.Error = reason
+		if choices != nil {
+			c.Choices = *choices
+			c.Updated = now.Unix()
+			c.Image = j.Image
+			c.Connection = j.Connection
+			c.Error = ""
+		}
+		if err := s.write(ctx, j.Provider, raw, connection, c); err != nil {
+			if errors.Is(err, ErrConflict) && attempt == 0 {
+				// Re-read once to retire an old claim if reconnect won this write.
+				// A replacement claim fails the exact-job check above instead.
+				continue
+			}
+			return err
+		}
+		if superseded {
+			return ErrConflict
+		}
+		return nil
 	}
-	if c.Pending == nil || *c.Pending != j {
-		return ErrConflict
-	}
-	connection, err := s.Connection(ctx, j.Provider)
-	if err != nil {
-		return err
-	}
-	if ConnectionHash(connection) != j.Connection {
-		return ErrConflict
-	}
-	if choices != nil && now.Unix() >= j.Expires {
-		choices = nil
-		reason = "refresh_expired"
-	}
-	c.Pending = nil
-	c.Error = reason
-	if choices != nil {
-		c.Choices = *choices
-		c.Updated = now.Unix()
-		c.Image = j.Image
-		c.Connection = j.Connection
-		c.Error = ""
-	}
-	return s.write(ctx, j.Provider, raw, connection, c)
+	return ErrConflict
 }

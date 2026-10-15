@@ -6370,16 +6370,20 @@ test("model catalogs discover metadata with isolated provider authority and fixe
       actionsOf(statement).includes("dynamodb:PutItem"),
     );
     expect(writes).toHaveLength(1);
-    expect(
-      writes[0].Condition["ForAllValues:StringEquals"]["dynamodb:LeadingKeys"],
-    ).toEqual([`model-catalog:${provider}`]);
+    expect(writes[0].Condition).toEqual({
+      "ForAllValues:StringEquals": {
+        "dynamodb:LeadingKeys": [`model-catalog:${provider}`],
+      },
+    });
     const checks = statements.filter((statement) =>
       actionsOf(statement).includes("dynamodb:ConditionCheckItem"),
     );
     expect(checks).toHaveLength(1);
-    expect(
-      checks[0].Condition["ForAllValues:StringEquals"]["dynamodb:LeadingKeys"],
-    ).toEqual([`connection:${provider}`]);
+    expect(checks[0].Condition).toEqual({
+      "ForAllValues:StringEquals": {
+        "dynamodb:LeadingKeys": [`connection:${provider}`],
+      },
+    });
     expect(id.startsWith("Claude")).toBe(provider === "claude");
   }
   const resource = Object.entries(

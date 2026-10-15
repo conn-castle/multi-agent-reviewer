@@ -136,7 +136,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
 	optionCatalog := reviewerOptionCatalog
 	if h.Catalog != nil {
-		views, catalogErr := h.Catalog.Views(ctx, false, r.Method == "GET")
+		views, catalogErr := h.Catalog.Views(ctx, false, false)
 		if catalogErr != nil {
 			slog.ErrorContext(ctx, "model_catalog_settings_unavailable", "reason", "catalog_unavailable")
 		}

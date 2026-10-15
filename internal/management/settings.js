@@ -337,19 +337,22 @@ if (catalogPanel) {
       if (!provider.updated || !Array.isArray(provider.models) || !Array.isArray(provider.efforts)) continue;
       catalog[provider.provider] = { model: provider.models, reasoning: provider.efforts };
       const roots = [form, document.getElementById("installation-reviewer-rows")?.content].filter(Boolean);
-      for (const root of roots) for (const row of root.querySelectorAll("[data-provider]")) {
+      // Custom cards can be detached while installation inheritance is active.
+      const rows = new Set([...customRows, ...roots.flatMap(root => [...root.querySelectorAll("[data-provider]")])]);
+      for (const row of rows) {
         if (row.dataset.provider !== provider.provider) continue;
         const id = row.dataset.reviewerId || row.dataset.stageId;
         for (const kind of ["model", "reasoning"]) {
           const choice = row.querySelector(`[id="${id}_${kind}"]`);
           if (!choice) continue;
           const selected = choice.value;
+          const emptyModelOption = kind === "model" && (selected === "" || [...choice.options].some(option => option.value === ""));
           const values = [...catalog[provider.provider][kind]];
           // Retain the selected value and installation defaults even when a
           // provider stops advertising them; Custom drafts stay untouched.
           for (const value of [selected, choice.dataset.default]) if (value && value !== "__custom__" && !values.includes(value)) values.push(value);
           choice.replaceChildren(...values.map(value => new Option(value, value)), new Option(kind === "model" ? "Custom model ID…" : "Custom effort…", "__custom__"));
-          if (selected === "") choice.prepend(new Option("Choose a model…", ""));
+          if (emptyModelOption) choice.prepend(new Option("Choose a model…", ""));
           choice.value = selected;
         }
       }

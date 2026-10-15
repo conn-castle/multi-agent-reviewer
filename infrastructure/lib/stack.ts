@@ -1888,7 +1888,7 @@ export class ReviewerStack extends cdk.Stack {
         command: ["cloud-stage", "catalog"],
         stageAgent: provider,
         securityGroup: modelSg,
-        authFs,
+        authFs: provider === "claude" ? undefined : authFs,
         accessPoint: provider === "claude" ? undefined : accessPoints[provider],
         claudeToken: provider === "claude" ? claudeToken : undefined,
       });
@@ -1915,36 +1915,23 @@ export class ReviewerStack extends cdk.Stack {
             },
           }),
         );
-      grantCatalog(
-        task.definition.taskRole,
-        ["dynamodb:GetItem"],
-        [`model-catalog:${provider}`, `connection:${provider}`],
-      );
-      grantCatalog(
-        task.definition.taskRole,
-        ["dynamodb:PutItem"],
-        [`model-catalog:${provider}`],
-      );
-      grantCatalog(
-        task.definition.taskRole,
-        ["dynamodb:ConditionCheckItem"],
-        [`connection:${provider}`],
-      );
-      grantCatalog(
-        catalogResult,
-        ["dynamodb:GetItem"],
-        [`model-catalog:${provider}`, `connection:${provider}`],
-      );
-      grantCatalog(
-        catalogResult,
-        ["dynamodb:PutItem"],
-        [`model-catalog:${provider}`],
-      );
-      grantCatalog(
-        catalogResult,
-        ["dynamodb:ConditionCheckItem"],
-        [`connection:${provider}`],
-      );
+      for (const principal of [task.definition.taskRole, catalogResult]) {
+        grantCatalog(
+          principal,
+          ["dynamodb:GetItem"],
+          [`model-catalog:${provider}`, `connection:${provider}`],
+        );
+        grantCatalog(
+          principal,
+          ["dynamodb:PutItem"],
+          [`model-catalog:${provider}`],
+        );
+        grantCatalog(
+          principal,
+          ["dynamodb:ConditionCheckItem"],
+          [`connection:${provider}`],
+        );
+      }
       const state = `Discover${capitalize(provider)}`;
       (catalogStates.ChooseProvider as { Choices: unknown[] }).Choices.push({
         Condition: `{% $states.input.provider = '${provider}' %}`,
@@ -2040,18 +2027,6 @@ export class ReviewerStack extends cdk.Stack {
             "dynamodb:LeadingKeys": ["connection:*"],
           },
         },
-      }),
-    );
-    management.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["ssm:GetParameter"],
-        resources: [
-          this.formatArn({
-            service: "ssm",
-            resource: "parameter",
-            resourceName: "multi-agent-reviewer/hosted/deployment",
-          }),
-        ],
       }),
     );
     const refreshInput = events.RuleTargetInput.fromObject({
@@ -2185,6 +2160,12 @@ export class ReviewerStack extends cdk.Stack {
     );
     deploymentParameter.grantRead(webhook);
     deploymentParameter.grantRead(reporting);
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter"],
+        resources: [deploymentParameter.parameterArn],
+      }),
+    );
     grantReadOnly(bucket, admission.role!, ["deployments/*.json"]);
     for (const task of [
       prepareTask,

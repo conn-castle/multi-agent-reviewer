@@ -15,6 +15,7 @@ type catalogFixtureStore struct {
 	completions int
 	reason      string
 	result      *modelcatalog.Choices
+	completeErr error
 }
 
 func (s *catalogFixtureStore) Load(context.Context, string) (modelcatalog.Catalog, error) {
@@ -33,10 +34,10 @@ func (s *catalogFixtureStore) Complete(ctx context.Context, _ modelcatalog.Job, 
 	s.completions++
 	s.reason = reason
 	s.result = c
-	return nil
+	return s.completeErr
 }
 func TestCatalogWorkerChecksClaimAndConnectionBeforeCredentials(t *testing.T) {
-	for _, scenario := range []string{"stale claim", "reconnected", "success", "failed discovery", "canceled"} {
+	for _, scenario := range []string{"stale claim", "reconnected", "success", "failed discovery", "canceled", "completion conflict", "completion failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			job := modelcatalog.Job{Provider: "codex", ID: strings.Repeat("a", 32), Image: "sha256:" + strings.Repeat("b", 64), Connection: modelcatalog.ConnectionHash("original"), Started: time.Now().Unix(), Expires: time.Now().Add(modelcatalog.RefreshWindow).Unix()}
 			store := &catalogFixtureStore{current: modelcatalog.Catalog{Pending: &job}, connection: "original"}
@@ -45,6 +46,12 @@ func TestCatalogWorkerChecksClaimAndConnectionBeforeCredentials(t *testing.T) {
 			}
 			if scenario == "reconnected" {
 				store.connection = "replacement"
+			}
+			if scenario == "completion conflict" {
+				store.completeErr = modelcatalog.ErrConflict
+			}
+			if scenario == "completion failed" {
+				store.completeErr = errors.New("storage unavailable")
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -69,7 +76,15 @@ func TestCatalogWorkerChecksClaimAndConnectionBeforeCredentials(t *testing.T) {
 					t.Fatal(calls, store.completions, err)
 				}
 			case "reconnected":
-				if err == nil || calls != 0 || store.completions != 0 {
+				if err == nil || calls != 0 || store.completions != 1 || store.result != nil {
+					t.Fatal(calls, store.completions, err)
+				}
+			case "completion conflict":
+				if err != nil || calls != 1 || store.completions != 1 {
+					t.Fatal(calls, store.completions, err)
+				}
+			case "completion failed":
+				if !errors.Is(err, store.completeErr) || calls != 1 || store.completions != 1 {
 					t.Fatal(calls, store.completions, err)
 				}
 			case "success":

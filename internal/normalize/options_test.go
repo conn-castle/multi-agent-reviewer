@@ -3,6 +3,7 @@ package normalize
 import (
 	"context"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -45,6 +46,42 @@ func TestDiscoverOptionsUsesIsolatedMetadataCommandOnly(t *testing.T) {
 			}
 			if want && result.Models[0] != "gpt-6.1-sol" {
 				t.Fatal("native catalog not preserved")
+			}
+		})
+	}
+}
+
+func TestDiscoverOptionsPreservesEachProvidersModelsAndNativeEfforts(t *testing.T) {
+	for _, agent := range reviewsettings.Providers {
+		t.Run(agent, func(t *testing.T) {
+			body := `{"agents":[{"agent":"` + agent + `","available":true,"model":{"source":"harness","supported":true,"suggestions":["provider-new-model"]},"reasoning_effort":{"suggestions":["native-new-effort"]}}]}`
+			cfg, _ := correctionFixture(t, normalizeRunnerFunc(func(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+				if !reflect.DeepEqual(spec.Args, []string{"dispatch", "options"}) {
+					t.Fatal(spec.Args)
+				}
+				return reviewer.ProcessResult{Stdout: []byte(body)}, nil
+			}))
+			switch agent {
+			case reviewer.Claude:
+				writeFile(t, cfg.AuthSource, ".credentials.json", `{"claudeAiOauth":{}}`)
+			case reviewer.Antigravity:
+				writeFile(t, cfg.AuthSource, "antigravity-oauth-token", `{"token":{}}`)
+			case reviewer.Muse:
+				writeFile(t, cfg.AuthSource, "auth.json", `{"providers":{"meta":{"mechanism":"oauth","access_token":"synthetic-browser-token"}}}`)
+			}
+			choices, err := (DispatchNormalizer{Config: cfg}).DiscoverOptions(context.Background(), agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(choices.Models) != 1 || choices.Models[0] != "provider-new-model" {
+				t.Fatal(choices)
+			}
+			expected := []string{"native-new-effort"}
+			if agent == reviewer.Antigravity {
+				expected = []string{"low", "medium", "high"}
+			}
+			if !reflect.DeepEqual(choices.Efforts, expected) {
+				t.Fatal(choices)
 			}
 		})
 	}
