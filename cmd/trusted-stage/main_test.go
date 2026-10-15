@@ -427,7 +427,7 @@ func (s *permissionTimingTailStore) PutImmutable(ctx context.Context, bucket, ke
 func TestPreparationPermissionBeforeTimingTailRetainsPrimaryFailure(t *testing.T) {
 	store := &permissionTimingTailStore{memoryStore: &memoryStore{objects: map[string][]byte{}}}
 	input := inputFor("abcdefghijklmnop")
-	input.ExecutionDeadline = time.Now().Add(-time.Hour + 6*time.Second).Add(time.Hour).Format(time.RFC3339Nano)
+	input.ExecutionDeadline = time.Now().Add(-time.Hour + 12*time.Second).Add(time.Hour).Format(time.RFC3339Nano)
 	liveAtFailure := false
 	out, err := handlePreparation(runtimeContext(t), input, "prepare", t.TempDir(), store, func(ctx context.Context) error { return ctx.Err() }, func(root string) cloudstage.Host {
 		return cloudstage.Host{PrepareRoot: root, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {

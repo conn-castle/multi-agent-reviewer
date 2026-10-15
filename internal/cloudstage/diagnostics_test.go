@@ -237,3 +237,36 @@ func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestTimingLossKeepsAuthoredPrimaryMessageAndStagePhase(t *testing.T) {
+	records := captureStageLogs(t)
+	_, trace, err := telemetry.With(context.Background(), &failStore{err: errors.New("timing unavailable")}, "bucket", "runs/abcdefghijklmnop/preparation/timing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := failure.New("independent token permission failure")
+	out := Outcome{Status: StatusFinalizerFailed, Phase: "acquire_github_credentials"}
+	finishStageTrace(&out, &primary, trace)
+	describeStage("prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
+	if !out.DiagnosticsIncomplete || out.Phase != "acquire_github_credentials" || out.Message != "independent token permission failure" || !strings.Contains(reviewer.FailureSummary(primary), out.Message) || reviewer.Classify(primary) != reviewer.NativeFailed {
+		t.Fatalf("primary diagnosis lost: %+v %v", out, primary)
+	}
+	record := onlyRecord(t, records(), "stage_failure")
+	if record["phase"] != out.Phase || record["message"] != out.Message {
+		t.Fatalf("primary diagnosis not logged: %v", record)
+	}
+}
+
+func TestSecondaryTimingDeadlineDoesNotRelabelTypedPrimary(t *testing.T) {
+	for _, secondary := range []error{context.DeadlineExceeded, context.Canceled} {
+		records := captureStageLogs(t)
+		primary := error(&reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"})
+		out := Outcome{Status: StatusFinalizerFailed, Classification: string(reviewer.LaunchFailed), DiagnosticsIncomplete: true}
+		primary = reviewer.WithSecondary(primary, secondary)
+		describeStage("extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &primary)
+		record := onlyRecord(t, records(), "stage_failure")
+		if record["reason"] != "launch_failed" || record["deadline_exceeded"] != false || record["cancelled"] != false || record["phase"] != "output" || record["message"] != "private output directory could not be created" {
+			t.Fatalf("secondary failure relabeled primary: %v", record)
+		}
+	}
+}

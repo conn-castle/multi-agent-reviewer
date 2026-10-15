@@ -32,6 +32,14 @@ func finishStageTrace(out *Outcome, runErr *error, trace *telemetry.Trace) {
 	if out.Status == StatusRecorded {
 		out.CommittedStatus = StatusRecorded
 	}
+	// Freeze the stage's specific primary diagnosis before joining a timing
+	// failure. WithSecondary cannot infer a phase or safe message for an untyped
+	// preparation/service error and would otherwise invent a generic one.
+	*out = withFailureDetail(*out, *runErr)
+	var classified *reviewer.Error
+	if !errors.As(*runErr, &classified) {
+		*runErr = &reviewer.Error{Classification: reviewer.Classify(*runErr), Reason: stageFailureReason(*out, *runErr), Phase: phaseOr(out.Phase, "execution"), Message: out.Message, Cause: *runErr}
+	}
 	*runErr = reviewer.WithSecondary(*runErr, traceErr)
 	out.Status = StatusFinalizerFailed
 }
@@ -47,6 +55,13 @@ func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
 	}
 	if out.Status == StatusFinalizerFailed && stage != "finalize" {
 		out.Status = stage + "_failed"
+	}
+	// A secondary diagnostic deadline must not relabel the primary stage error.
+	// WithSecondary keeps the primary classified failure first in the chain.
+	primary := *runErr
+	var classified *reviewer.Error
+	if errors.As(primary, &classified) {
+		primary = classified
 	}
 	previous := *out
 	*out = withFailureDetail(*out, *runErr)
@@ -65,15 +80,15 @@ func describeStage(stage string, raw []byte, out *Outcome, runErr *error) {
 		exitCode = *out.ExitCode
 	}
 	attrs := []any{"run_id", out.RunID, "stage", out.Stage, "status", out.Status, "committed_status", out.CommittedStatus,
-		"reason", stageFailureReason(*out, *runErr), "classification", out.Classification, "provider", out.Provider, "phase", out.Phase, "message", out.Message,
+		"reason", stageFailureReason(*out, primary), "classification", out.Classification, "provider", out.Provider, "phase", out.Phase, "message", out.Message,
 		"exit_code", exitCode, "signal", out.Signal, "diagnostics_incomplete", out.DiagnosticsIncomplete,
 		"publication", out.Publication, "history", out.History, "error_types", errorTypes(*runErr),
-		"deadline_exceeded", errors.Is(*runErr, context.DeadlineExceeded), "cancelled", errors.Is(*runErr, context.Canceled)}
+		"deadline_exceeded", errors.Is(primary, context.DeadlineExceeded), "cancelled", errors.Is(primary, context.Canceled)}
 	var githubFailure *githubcli.RequestError
-	if errors.As(*runErr, &githubFailure) {
+	if errors.As(primary, &githubFailure) {
 		attrs = append(attrs, "github_reason", githubFailure.Diagnostic.Reason, "github_status", githubFailure.Diagnostic.Status, "github_code", githubFailure.Diagnostic.Code)
 	}
-	if service, ok := artifacts.ServiceDetails(*runErr); ok {
+	if service, ok := artifacts.ServiceDetails(primary); ok {
 		attrs = append(attrs, "service", service.Service, "operation", service.Operation, "error_code", service.Code, "http_status", service.HTTPStatus, "service_request_id", service.RequestID, "transport", service.Transport)
 	}
 	for _, id := range [][2]string{{"reviewer_id", identity.ReviewerKey}, {"attempt_id", identity.ProviderAttemptID}, {"normalization_attempt_id", identity.NormalizationAttemptID}} {

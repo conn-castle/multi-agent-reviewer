@@ -1253,13 +1253,16 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/extraction/*/*/evidence/*/index.json",
       "runs/*/normalization/*/manifest.json",
       "runs/*/normalization/*/warnings",
+      "runs/*/status/timing/*",
     ].sort(),
   );
   expect(listPrefixes(reportingStatements)).toEqual([
+    ["runs/*/status/timing/*"],
     reportingReads.filter(
       (p) =>
         ![
           "deployments/*.json",
+          "runs/*/status/timing/*",
           "runs/*/execution-input.json",
           "runs/*/recovery/*/execution-input.json",
           "runs/*/checkout.tar.gz",
@@ -1276,6 +1279,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     "runs/*/extraction/*/*/manifest.json",
     "runs/*/recovery/*",
     "runs/*/status/*",
+    "runs/*/status/timing/*",
   ]);
   for (const forbidden of [
     "normalized-output",
@@ -3068,8 +3072,13 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   // no checkout, diff, execution input, or other stage outputs.
   for (const prefix of ["ExtractTask", "FixtureExtractTask"]) {
     expect(access(prefix)).toEqual({
-      reads: [...native, ...extraction, "runs/*/run-manifest.json"].sort(),
-      writes: ["runs/*/extraction/*"],
+      reads: [
+        ...native,
+        ...extraction,
+        "runs/*/run-manifest.json",
+        "runs/*/extraction/*/*/timing/*",
+      ].sort(),
+      writes: ["runs/*/extraction/*", "runs/*/extraction/*/*/timing/*"],
     });
   }
   // Grouping reads committed extractions and the diff but cannot write them.
@@ -3083,8 +3092,9 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
       ...extraction,
       "runs/*/run-manifest.json",
       "runs/*/normalization/*/*",
+      "runs/*/normalization/*/timing/*",
     ].sort(),
-    writes: ["runs/*/normalization/*"],
+    writes: ["runs/*/normalization/*", "runs/*/normalization/*/timing/*"],
   });
   expect(access("FixtureNormalizeTask")).toEqual({
     reads: [
@@ -3094,8 +3104,9 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
       ...extraction,
       "runs/*/run-manifest.json",
       "runs/*/normalization/*/*",
+      "runs/*/normalization/*/timing/*",
     ].sort(),
-    writes: ["runs/*/normalization/*"],
+    writes: ["runs/*/normalization/*", "runs/*/normalization/*/timing/*"],
   });
   // Native reviewers never see or write normalizer artifacts.
   for (const [id, resource] of tasks) {
@@ -3758,6 +3769,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
           "runs/*/checkout.tar.gz",
           "runs/*/diff.patch",
           "runs/*/preparation.json",
+          "runs/*/preparation/timing/*",
           "runs/*/run-manifest.json",
         ],
       ],
@@ -3772,16 +3784,26 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         ],
       ],
     ],
-    [/^(Fixture)?FinalizeTask/, [finalizeProbes]],
+    [
+      /^(Fixture)?FinalizeTask/,
+      [finalizeProbes, ["runs/*/finalization/timing/*"]],
+    ],
     [
       /^(Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask/,
-      [extractionProbes, extractionOwn],
+      [extractionProbes, extractionOwn, ["runs/*/extraction/*/*/timing/*"]],
     ],
     [
       /^(Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask/,
-      [groupingProbes, ["runs/*/normalization/*/manifest.json"]],
+      [
+        groupingProbes,
+        ["runs/*/normalization/*/manifest.json"],
+        ["runs/*/normalization/*/timing/*"],
+      ],
     ],
-    [/^FixtureReviewTask/, [[...native].sort()]],
+    [
+      /^FixtureReviewTask/,
+      [[...native].sort(), ["runs/*/providers/*/review/*/timing/*"]],
+    ],
     ...["codex", "claude", "antigravity", "grok", "muse"].map(
       (provider): [RegExp, string[][]] => [
         new RegExp(
@@ -3791,6 +3813,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
           native
             .map((p) => p.replace("providers/*/", `providers/${provider}/`))
             .sort(),
+          [`runs/*/providers/${provider}/review/*/timing/*`],
         ],
       ],
     ),
@@ -3836,15 +3859,19 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
           action.startsWith("s3:GetBucket") || action.startsWith("s3:List"),
       );
     // Prepare commits its snapshot through verified writes: it creates, reads
-    // back, and lists as an exact prefix only the keys it writes. Timing is
-    // write-only; no Prepare role can write another stage's objects.
+    // back, and lists as an exact prefix only the keys it writes, including
+    // timing. No Prepare role can write another stage's objects.
     const prepared = [
       "runs/*/checkout.tar.gz",
       "runs/*/diff.patch",
       "runs/*/run-manifest.json",
     ];
     const verified = isPrepare
-      ? [...prepared, "runs/*/preparation.json"].sort()
+      ? [
+          ...prepared,
+          "runs/*/preparation.json",
+          "runs/*/preparation/timing/*",
+        ].sort()
       : id.startsWith("FixturePrepareTask")
         ? prepared
         : undefined;
@@ -3860,10 +3887,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     }).toEqual({ id, bucketLevel: [] });
     if (verified) {
       expect(objectPatterns(statements, "s3:PutObject")).toEqual(
-        [
-          ...verified,
-          ...(isPrepare ? ["runs/*/preparation/timing/*"] : []),
-        ].sort(),
+        [...verified].sort(),
       );
       expect(objectPatterns(statements, "s3:AbortMultipartUpload")).toEqual(
         objectPatterns(statements, "s3:PutObject"),
@@ -3926,7 +3950,9 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
         "runs/*/finalization/timing/*",
       ]);
       expect(objectPatterns(statements, "s3:GetObject")).toEqual(
-        isFinalize ? ["deployments/*.json", "runs/*"] : ["runs/*"],
+        isFinalize
+          ? ["deployments/*.json", "runs/*", "runs/*/finalization/timing/*"]
+          : ["runs/*", "runs/*/finalization/timing/*"],
       );
     }
     if (isFixtureFinalize) {
@@ -4141,6 +4167,39 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       roles[`${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`];
     role.reads.push(...own);
     role.probes.push(...own);
+  }
+  const timingRoles: Array<[RegExp, string]> = [
+    [/^(PrepareTask|PrepareLambda)$/, "preparation_timing"],
+    [
+      /^(?:Fixture|Codex|Claude|Antigravity|Grok|Muse)ReviewTask$/,
+      "provider_timing",
+    ],
+    [
+      /^(?:Fixture|Claude|Antigravity|Grok|Muse)?ExtractTask$/,
+      "extraction_timing",
+    ],
+    [
+      /^(?:Fixture|Claude|Antigravity|Grok|Muse)?NormalizeTask$/,
+      "normalization_timing",
+    ],
+    [/^(?:Fixture)?FinalizeTask$/, "finalization_timing"],
+    [/^(ReviewStatus|ExtractionStatus)$/, "status_timing"],
+  ];
+  for (const [name, role] of Object.entries(roles)) {
+    const timing = timingRoles.find(([pattern]) => pattern.test(name))?.[1];
+    if (!timing) continue;
+    const key = `${name}_timing`;
+    const provider = ["Codex", "Claude", "Antigravity", "Grok", "Muse"].find(
+      (p) => name === `${p}ReviewTask`,
+    );
+    keys[key] = provider
+      ? keys[timing].replace(
+          "providers/codex/",
+          `providers/${provider.toLowerCase()}/`,
+        )
+      : keys[timing];
+    role.reads.push(key);
+    role.probes.push(key);
   }
   for (const [name, want] of Object.entries(roles)) {
     for (const key of [...want.reads, ...want.probes])
@@ -5483,6 +5542,7 @@ test("resume canary grouping can verify retained deployment and recovery inputs"
   }
   expect(objectPatterns(statements, "s3:PutObject")).toEqual([
     "runs/*/normalization/*",
+    "runs/*/normalization/*/timing/*",
   ]);
 });
 

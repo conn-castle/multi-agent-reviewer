@@ -1,16 +1,16 @@
 # Grok native host helper fixture
 
 `host.py` is the complete, unmodified `skills/shared/scripts/host.py` freshly
-captured on 2026-10-13 using the official Grok 1.0.52 binary. Its binary SHA-256
-is `1668414b047e1050a96d25fe17dfc3efe63190fbf66d8cc1c3de8633caf50d11`.
+captured on 2026-10-15 using the official Grok 1.0.60 binary. Its binary SHA-256
+is `10e6af64b24724fc1074c373e906b9ad121110044dddcbd97ad43c3a25f96d5f`.
 
 The native ACP session initialized in an isolated Git workspace and Grok home
-using an existing cached-token session. The supported `_x.ai/bundle/sync` call
-reported `updated=true`, bundle `public-2026-10-09-r1`, and zero distributed
+using an existing cached-token session and the advertised `grok.com` authentication method. The supported `_x.ai/bundle/sync` call
+reported `updated=true`, bundle `public-2026-10-09-r1`, and 412 distributed
 skills. No model prompt or review was sent. The native helper appeared after
 this sync and was copied directly without modification (4139 bytes). Its SHA-256
 is `409a87517f784d75c84d999869b68dbaf4b73d2da465f8626ec48bccf68f1505`;
-the captured bytes are identical to the previous 1.0.50 fixture.
+the captured bytes are identical to the previous 1.0.52 fixture.
 
 The bundle's `manifest.json` SHA-256 is
 `0daeafed079487acf0225301d9976cdcc611b1e3dfcc6fb2a2a9e900a8ef15fa`.

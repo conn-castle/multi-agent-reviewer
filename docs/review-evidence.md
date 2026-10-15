@@ -122,6 +122,21 @@ approval remains a separate human interval. Canonical timing/capture sources are
 [telemetry](../internal/telemetry/), [process diagnostics](../internal/reviewer/process_diagnostics.go),
 and the [collector](../scripts/review-diagnostics.mjs).
 
+Timing uploads use immutable conditional writes with verified recovery: at most
+three attempts, five seconds per PUT or reconciliation, and a shared 20-second
+budget including backoff, listing and readback. Started-event and startup uploads
+inherit the stage's earlier deadline/cancellation. Completion events have a
+bounded 20-second diagnostic tail; events recorded after cancellation retain the
+existing five-second tail. Host-provided diagnostic deadlines preserve mandatory
+post-stage work: preparation's final liveness check, the ECS completion callback
+and process-exit time. Reporting leaves one second before its hard stage deadline
+to return the typed result. These caps apply to all timing uploads, without
+shortening native work deadlines. A normal upload still makes one PUT. Recovery probes the exact
+key and verifies size and SHA-256 before accepting an ambiguous upload. Denied
+access or different bytes fail explicitly; ownership/claim writes do not use
+this replay policy. Startup task metadata remains mandatory, and exhausted event
+storage failures retain the existing `diagnostics_incomplete` contract.
+
 ## Operational logs
 
 Correlate by `run_id`, `execution_arn`, reviewer/attempt ID, task identity, and
@@ -130,6 +145,17 @@ Lambda request ID. Key event families include `stage_failure`, `review_completio
 `provider_reconciliation_failure`, `review_status_update_failed`, and
 `service_failure`. Records use MAR-authored context and allowlisted AWS/GitHub
 service codes, HTTP status, and request IDs, not raw service/native text.
+
+S3 `service_failure` records also include `s3_phases`, `s3_last_phase`, elapsed
+time, requests written, connection reuse, deadline cause, and the verified-upload
+attempt number when present. SDK spans cover credential, authentication scheme,
+endpoint and signing work; HTTP milestones cover connection acquisition, DNS,
+connect, TLS, request write and first response byte. Counts and durations are
+local observations, not AWS server timings. An absent milestone means it was
+not observed (for example DNS/TLS can be skipped on a reused connection).
+These fields never contain request headers, URLs, network addresses, credentials
+or response bodies. `artifact_upload_reconciled` and `operation_recovered` show
+successful recovery; exhausted/permanent failures stay explicit.
 
 Extraction branch reporting is in **ExtractionStatusLogs**; serialized Check
 publication and other reporting are in **ReviewStatusLogs**. Pre-handler invocation

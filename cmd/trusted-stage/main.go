@@ -29,6 +29,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
 
@@ -96,6 +97,8 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(errors.New("preparation runtime deadline missing"))
 	}
 	deadline, cause := stageDeadline(ctx, runtime, input.StageStartedAt, 900*time.Second, 5*time.Second)
+	// Keep the final generation/liveness check's canonical request budget.
+	ctx = telemetry.WithDiagnosticDeadline(ctx, deadline.Add(-trustedworkflow.CheckTimeout))
 	ctx, cancel := context.WithDeadlineCause(ctx, deadline, cause)
 	defer cancel()
 	if ctx.Err() != nil {

@@ -32,8 +32,8 @@ type listClient interface {
 	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 }
 
-// S3 is the production Store. It never retries PutObject, so a precondition
-// failure cannot become an overwrite.
+// S3 is the production Store. PutImmutable makes one conditional request;
+// replay-safe callers can opt into verified recovery with PutVerified.
 type S3 struct {
 	Client Client
 }
@@ -60,7 +60,8 @@ func (s *S3) HeadBucket(ctx context.Context, bucket string) error {
 	if s == nil || s.Client == nil {
 		return failure.New(fmt.Sprintf("S3 bucket %q is not accessible", bucket))
 	}
-	_, err := s.Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)})
+	ctx, observe := observeS3(ctx)
+	_, err := s.Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}, observe)
 	if err != nil {
 		return storageFailure(ctx, "HeadBucket", bucket, err)
 	}
@@ -78,6 +79,7 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 	if err != nil || len(raw) != sha256.Size {
 		return failure.New(fmt.Sprintf("S3 upload of %s failed", key))
 	}
+	ctx, observe := observeS3(ctx)
 	_, err = s.Client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:               aws.String(bucket),
 		Key:                  aws.String(key),
@@ -87,7 +89,7 @@ func (s *S3) PutImmutable(ctx context.Context, bucket, key string, body io.Reade
 		ChecksumSHA256:       aws.String(base64.StdEncoding.EncodeToString(raw)),
 		ServerSideEncryption: types.ServerSideEncryptionAes256,
 		IfNoneMatch:          aws.String("*"),
-	}, func(o *s3.Options) {
+	}, observe, func(o *s3.Options) {
 		o.Retryer = putRetryer
 	})
 	if err != nil {
@@ -112,10 +114,11 @@ func (s *S3) GetVerified(ctx context.Context, bucket, key string, dest io.Writer
 	if s == nil || s.Client == nil {
 		return failure.New(fmt.Sprintf("S3 download of %s failed", key))
 	}
+	ctx, observe := observeS3(ctx)
 	out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
-	})
+	}, observe)
 	if err != nil {
 		return storageFailure(ctx, "GetObject", key, err)
 	}
@@ -147,7 +150,8 @@ func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, m
 	var written int64
 	err := retried(ctx, "s3_read_exact", func(ctx context.Context) error {
 		buf.Reset()
-		out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		ctx, observe := observeS3(ctx)
+		out, err := s.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, observe)
 		if err != nil {
 			return storageFailure(ctx, "GetObject", key, err)
 		}
@@ -194,11 +198,12 @@ func (s *S3) ExactObjectExists(ctx context.Context, bucket, key string) (bool, e
 	if !ok {
 		return false, failure.New(fmt.Sprintf("S3 existence check of %s failed", key))
 	}
+	ctx, observe := observeS3(ctx)
 	out, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(bucket),
 		Prefix:  aws.String(key),
 		MaxKeys: aws.Int32(1),
-	})
+	}, observe)
 	if err != nil {
 		return false, storageFailure(ctx, "ListObjectsV2", key, err)
 	}

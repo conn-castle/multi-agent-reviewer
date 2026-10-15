@@ -128,3 +128,26 @@ func TestTimingInitializationFailuresAreAuthored(t *testing.T) {
 		}
 	})
 }
+
+type canceledTimingStore struct {
+	testStore
+	calls int
+}
+
+func (s *canceledTimingStore) PutImmutable(ctx context.Context, _, _ string, _ io.Reader, _ int64, _, _ string) error {
+	s.calls++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestLiveTimingUploadRespectsCallerDeadline(t *testing.T) {
+	store := &canceledTimingStore{}
+	trace := &Trace{store: store, bucket: "mar-test", prefix: "runs/abcdefghijklmnop/timing", start: time.Now()}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	trace.record(ctx, Event{Name: "before_model"})
+	if !errors.Is(trace.err, context.DeadlineExceeded) || store.calls != 1 || time.Since(start) > time.Second {
+		t.Fatalf("caller deadline extended: calls=%d err=%v", store.calls, trace.err)
+	}
+}

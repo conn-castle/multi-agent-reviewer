@@ -43,6 +43,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 const (
@@ -522,6 +523,9 @@ func rawStageContext(ctx context.Context, raw json.RawMessage, budget time.Durat
 // deadline. Without a deadline (direct callers) it only adds cancellation.
 func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if deadline, ok := ctx.Deadline(); ok {
+		// Reporter completion has no further workflow check, but must return its
+		// typed response before the stage/runtime's hard deadline.
+		ctx = telemetry.WithDiagnosticDeadline(ctx, deadline.Add(-time.Second))
 		if original, ok := cloudstage.ExecutionBound(ctx); ok && original.Equal(deadline) {
 			return context.WithDeadlineCause(ctx, deadline.Add(-reportReserve), cloudstage.ErrExecutionDeadline)
 		}

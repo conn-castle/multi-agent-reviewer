@@ -1,7 +1,6 @@
 package telemetry
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
@@ -99,13 +97,7 @@ func (t *Trace) captureTaskTiming(ctx context.Context, client *http.Client, endp
 		// readTaskTiming authors the specific reason at its root.
 		return err
 	}
-	// Local metadata and the remote S3 write have independent bounded budgets.
-	// Credential discovery/TLS must not spend the metadata request's remainder.
-	writeCtx, stopWrite := context.WithTimeout(ctx, 5*time.Second)
-	defer stopWrite()
-	size, sum := artifacts.HashBytes(body)
-	if err := t.store.PutImmutable(writeCtx, t.bucket, t.prefix+"/task.json", bytes.NewReader(body), size, sum, "application/json"); err != nil {
-		// The S3 cause keeps its allowlisted service metadata.
+	if err := t.putTiming(ctx, t.prefix+"/task.json", body); err != nil {
 		return failure.Wrap("task timing metadata could not be retained", err)
 	}
 	return nil
