@@ -50,6 +50,8 @@ type ProcessSpec struct {
 	// capture is owned and finalized by the Antigravity review when its two
 	// bounded native invocations share one immutable evidence index.
 	capture *evidenceCapture
+	// Codex native review sessions are scoped to this invocation-owned auth root.
+	codexSessions string
 }
 
 // EnvAssignment is an explicit child environment value. Values are never logged.
@@ -137,6 +139,14 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	env, err := childEnv(spec)
 	if err != nil {
 		return ProcessResult{}, classified("", "process", LaunchFailed, "process environment is invalid")
+	}
+
+	if capture != nil && spec.codexSessions != "" {
+		capture.mu.Lock()
+		capture.codex = newCodexReviewCapture()
+		capture.mu.Unlock()
+		stop := capture.followCodexSessions(spec.codexSessions)
+		defer stop()
 	}
 
 	stdin, err := stdinReader(spec.Stdin)

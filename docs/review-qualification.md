@@ -446,3 +446,19 @@ The tests exercise browser device login, key minting, credential publication,
 shared file writes, and a complete headless review using only loopback endpoints
 and synthetic credentials. They qualify transport and storage, not live
 subscription entitlement or provider judgment.
+
+
+### Antigravity offline startup and deadline
+
+Build the pinned `antigravity` image and set `MAR_ANTIGRAVITY_IMAGE` when running
+`node scripts/qualify.mjs local`, or run
+`MAR_ANTIGRAVITY_IMAGE=<candidate-image> go test ./internal/cloudstage -run '^TestAntigravityRuntimeOfflineDeadline$' -count=1 -v`.
+The check executes the actual adapter/native print invocation with synthetic
+flat/nested credentials, a trusted root parent and native UID 65532, a read-only
+image and networking disabled. It verifies bounded host cancellation during
+unreachable-service startup, retained termination evidence, unchanged credentials
+and absence of a successful output. This covers native startup/argument and
+failure boundaries; it does not claim a successful upstream model response or
+live entitlement. The native test refuses a network interface other than loopback. Existing PR and
+release qualification jobs build the Antigravity image and enable this check;
+no new CI job is introduced.

@@ -73,31 +73,32 @@ type EvidenceChunk struct {
 }
 
 type EvidenceIndex struct {
-	Invocations     []EvidenceInvocation `json:"invocations,omitempty"`
-	FirstOutput     *time.Time           `json:"first_output_observed,omitempty"`
-	LastOutput      *time.Time           `json:"last_output_observed,omitempty"`
-	NativeStarted   *time.Time           `json:"native_started,omitempty"`
-	NativeFinished  *time.Time           `json:"native_finished,omitempty"`
-	NativeElapsedMS *int64               `json:"native_elapsed_ms,omitempty"`
-	CaptureFinished time.Time            `json:"capture_finished"`
-	Gaps            []EvidenceGap        `json:"gaps,omitempty"`
-	NativeVersion   string               `json:"native_version,omitempty"`
-	Unavailable     []string             `json:"unavailable"`
-	Outcome         string               `json:"native_outcome"`
-	Version         string               `json:"version"`
-	Provider        string               `json:"provider"`
-	Model           string               `json:"requested_model"`
-	Reasoning       string               `json:"requested_reasoning"`
-	ReviewIntensity string               `json:"requested_review_intensity,omitempty"`
-	Operation       string               `json:"operation"`
-	Started         time.Time            `json:"started"`
-	Finished        time.Time            `json:"finished"`
-	ElapsedMS       int64                `json:"elapsed_ms"`
-	ExitCode        int                  `json:"exit_code"`
-	Signal          string               `json:"signal,omitempty"`
-	Complete        bool                 `json:"complete"`
-	Gap             string               `json:"gap,omitempty"`
-	Chunks          []EvidenceChunk      `json:"chunks"`
+	CodexReviewUsage *CodexReviewUsage    `json:"codex_review_usage,omitempty"`
+	Invocations      []EvidenceInvocation `json:"invocations,omitempty"`
+	FirstOutput      *time.Time           `json:"first_output_observed,omitempty"`
+	LastOutput       *time.Time           `json:"last_output_observed,omitempty"`
+	NativeStarted    *time.Time           `json:"native_started,omitempty"`
+	NativeFinished   *time.Time           `json:"native_finished,omitempty"`
+	NativeElapsedMS  *int64               `json:"native_elapsed_ms,omitempty"`
+	CaptureFinished  time.Time            `json:"capture_finished"`
+	Gaps             []EvidenceGap        `json:"gaps,omitempty"`
+	NativeVersion    string               `json:"native_version,omitempty"`
+	Unavailable      []string             `json:"unavailable"`
+	Outcome          string               `json:"native_outcome"`
+	Version          string               `json:"version"`
+	Provider         string               `json:"provider"`
+	Model            string               `json:"requested_model"`
+	Reasoning        string               `json:"requested_reasoning"`
+	ReviewIntensity  string               `json:"requested_review_intensity,omitempty"`
+	Operation        string               `json:"operation"`
+	Started          time.Time            `json:"started"`
+	Finished         time.Time            `json:"finished"`
+	ElapsedMS        int64                `json:"elapsed_ms"`
+	ExitCode         int                  `json:"exit_code"`
+	Signal           string               `json:"signal,omitempty"`
+	Complete         bool                 `json:"complete"`
+	Gap              string               `json:"gap,omitempty"`
+	Chunks           []EvidenceChunk      `json:"chunks"`
 }
 
 // EvidenceInvocation identifies each process in a related native sequence.
@@ -141,6 +142,7 @@ type evidenceStream struct {
 }
 
 type evidenceCapture struct {
+	codex             *codexReviewCapture
 	diagnosticBytes   int64
 	diagnosticFiles   int
 	diagnosticEntries int
@@ -202,7 +204,7 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 	case Claude:
 		c.index.Unavailable = append(c.index.Unavailable, "native /review may omit tool/delta events and report zero API duration despite nonzero usage; scoped debug log is supplementary")
 	case Codex:
-		c.index.Unavailable = append(c.index.Unavailable, "emitted exec JSONL, stderr diagnostics and final-message output only; hidden reasoning and unemitted internals are unavailable")
+		c.index.Unavailable = append(c.index.Unavailable, "provider internals not emitted by the native CLI are unavailable; review session accounting is available only when scoped rollouts were captured")
 	case Grok:
 		c.index.Unavailable = append(c.index.Unavailable, "only native streaming-json events and scoped debug file exposed by the pinned CLI")
 	case Muse:
@@ -299,6 +301,7 @@ func (s *evidenceStream) flush() {
 		return
 	}
 	raw := s.pending
+	original := raw
 	s.pending = nil
 	defer zero(raw)
 	// Match literal and JSON-escaped newlines in PEM data. Do not retain any
@@ -315,6 +318,9 @@ func (s *evidenceStream) flush() {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
 		if decoder.Decode(&parsed) == nil && s.redactJSONPEM(&parsed, "") {
+			if s.c.codex != nil {
+				preserveCodexProtocolLiterals(s.name, parsed, raw)
+			}
 			raw, _ = json.Marshal(parsed)
 			raw = append(raw, '\n')
 			pemRedacted = true
@@ -328,6 +334,12 @@ func (s *evidenceStream) flush() {
 		raw = append(append([]byte{}, raw[:at[0]]...), []byte("[REDACTED PRIVATE KEY]\n")...)
 	}
 	safe, changed := redactEvidence(raw, s.c.cfg.Secrets)
+	if s.c.codex != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "diagnostic-")) {
+		// This flag carries no raw metadata. Accounting still reads exactly
+		// the credential-screened bytes queued below.
+		sanitized := (changed || pemRedacted) && s.c.codex.metadataSanitized(s.name, original, safe)
+		s.c.codex.observe(s.name, safe, sanitized)
+	}
 	s.safe = append(s.safe, safe...)
 	s.redacted = s.redacted || changed || pemRedacted
 	if len(s.safe) >= evidenceChunkBytes {
@@ -872,6 +884,16 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	c.index.ExitCode = result.ExitCode
 	c.index.Signal = result.Signal
 	c.index.Complete = c.err == nil
+	if c.codex != nil {
+		c.index.CodexReviewUsage = c.codex.report(c.index.Complete, result, runErr)
+		if usage := c.index.CodexReviewUsage; usage.Status != "complete" {
+			level := slog.LevelWarn
+			if usage.Status == "invalid" {
+				level = slog.LevelError
+			}
+			slog.Log(c.ctx, level, "native_review_usage_incomplete", append(c.cfg.correlation(), "provider", Codex, "status", usage.Status, "reasons", usage.Reasons)...)
+		}
+	}
 	c.index.Outcome = string(Classify(runErr))
 	body, _ := json.MarshalIndent(c.index, "", "  ")
 	sum := sha256.Sum256(body)

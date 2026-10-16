@@ -90,6 +90,73 @@ or unknown secret; evidence remains private. Publication independently screens
 findings fail-closed rather than rewriting a secret-bearing finding. There is
 no automatic artifact expiration/deletion policy.
 
+## Codex native reviewer usage
+
+Codex review retains invocation-local parent/review-child rollout files and
+captures their native records as protected `diagnostic-N` chunks. Discovery is
+limited to `sessions/YYYY/MM/DD/rollout-*.jsonl` beneath the fresh invocation
+runtime. The stdout parent thread ID and native session metadata select only
+that parent and its direct review children. Metadata admission reads share the
+diagnostic byte budget. Completed metadata decisions are cached; unfinished
+headers read newly appended bytes within the same bounds. Before admission, a
+completed header verifies its cached prefix against the current file; in-place
+rewrites produce an explicit gap. This one-time bounded verification does not
+charge cached bytes again. Admitted headers are charged once. Unexpected session identities are excluded from raw capture
+and record `unaccounted_session`, preventing complete accounting. Incomplete,
+changed or budget-cut headers produce explicit capture gaps. Credential stores,
+other home files and unrelated sessions are excluded. Raw selected records use the same
+redaction, diagnostic bounds, immutable upload, private access and retention as
+other native evidence; there is no separate expiration policy. Full session
+records can include instructions, tool results and opaque encrypted reasoning
+items; MAR does not decrypt those items.
+
+The terminal execution index optionally includes `codex_review_usage`, derived
+from the credential-screened records queued for that capture. Per-response
+records retain response/thread/turn/root identities, native context model and
+reasoning effort, and token counts. Stateful PEM screening preserves only approved native protocol
+literals in the same retained record before ordinary credential screening. It
+never exempts arbitrary identifiers, model names or free text. Sanitized required
+metadata makes accounting partial/unavailable with `accounting_metadata_redacted`;
+safely linked response counters remain observed, while redacted model/effort
+fields are omitted. A censored response identity is not counted, and cannot
+establish a complete total. The observer reads only the screened retained record.
+Response IDs are deduplicated; contradictory
+records are invalid. Request sums must match native request cumulative counters
+and the final child session counters, with matching parent/root identities and
+completed turns. The request table is bounded to 4,096 entries; exceeding it is
+explicit invalid accounting, while raw diagnostics retain their existing bounds.
+
+- `complete`: `total` and `observed` contain reconciled emitted response usage;
+  every required session and native completion is present and capture has no
+  gaps. A recorded response with explicit zero counters can legitimately yield
+  a zero total. This describes emitted accounting, not provider-side billing.
+- `partial`: `observed` contains validated unique response usage, but native
+  execution/session completion, parent/root metadata, final session counters or
+  evidence capture is incomplete. An older counter preceding later responses
+  is partial even if a completion event follows; a contradictory counter emitted
+  after the observed responses is invalid.
+  `total` is absent. Known failed/interrupted execution remains partial even if emitted
+  request sums reconcile; requests that fail without usage cannot be invented.
+- `unavailable`: no usable request accounting was captured; `total` is absent.
+- `invalid`: malformed/conflicting accounting, identity failures or reconciliation
+  mismatches prevent a trustworthy full total. Reasons and any observed records
+  remain inspectable; `total` is absent.
+
+Accounting status is separate from native review success and capture integrity;
+accounting failures are logged and do not discard a valid native review or alter
+its outcome. `scripts/review-diagnostics.mjs` reports the accounting status and
+safe counters only after checking chunk integrity. It omits raw request details.
+Old indexes without this field are unavailable for reviewer accounting, even if
+outer `turn.completed` reports zero. Codex 0.163.0's review delegate suppresses
+child token-count events and its outer serializer defaults to zeros. Removing
+`--ephemeral` enables the alternate native session source without replacing the
+native `exec review --base` harness, prompts, model/effort, tools or final output.
+
+The historical 54 zero-only review captures have no recoverable child accounting
+in the retained evidence and remain unknown. Extraction and combination usage
+are separate. No prices, subscription charges or dollar estimates are supplied
+by this contract.
+
 ## What timings mean
 
 Use one column per review run and rows for the same stages when comparing runs.

@@ -50,6 +50,9 @@ commands and leave no owned provider work running after completion.
   deduplicate completed request/message IDs. Include corrections and known
   failed requests. Zero/unreported reviewer counters do not establish zero cost;
   unknown full-attempt cost remains unknown, with observed partial usage separate.
+- For native Codex reviews, use the reconciled session accounting and availability
+  contract in [review evidence](review-evidence.md#codex-native-reviewer-usage);
+  outer exec zero counters alone are unavailable. Preserve the original records.
 - Report normalization and combination in separate tables. Include average
   API-equivalent cost and known-cost denominator, mean/median/p90 all-attempt
   time, accepted/usable cohorts, native/tool failures and corrections. Exclude
