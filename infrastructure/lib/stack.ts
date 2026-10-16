@@ -364,10 +364,12 @@ export class ReviewerStack extends cdk.Stack {
       githubKey,
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
-      // Durable phase timing is write-only; the prepared snapshot and the
-      // preparation result are verified writes.
-      s3WritePrefix: "runs/*/preparation/timing/",
-      s3VerifiedWrites: [...PREPARED_RUN_OBJECTS, "runs/*/preparation.json"],
+      // Timing and prepared artifacts reconcile ambiguous conditional writes.
+      s3VerifiedWrites: [
+        ...PREPARED_RUN_OBJECTS,
+        "runs/*/preparation.json",
+        "runs/*/preparation/timing/*",
+      ],
       s3ReadPatterns: ["runs/*/execution-input.json"],
     });
     const fixturePrepareTask = trustedStage(this, "FixturePrepareTask", {
@@ -404,6 +406,7 @@ export class ReviewerStack extends cdk.Stack {
             "runs/*/checkout.tar.gz",
           ],
           s3WritePrefix: `runs/*/providers/${provider}/review/`,
+          s3VerifiedWrites: [`runs/*/providers/${provider}/review/*/timing/*`],
           authFs,
           accessPoint:
             provider === "claude"
@@ -462,6 +465,11 @@ export class ReviewerStack extends cdk.Stack {
             bucket,
             s3ReadPatterns: reads,
             s3WritePrefix: writes,
+            s3VerifiedWrites: [
+              stage === "extract"
+                ? "runs/*/extraction/*/*/timing/*"
+                : "runs/*/normalization/*/timing/*",
+            ],
             authFs,
             accessPoint: agent === "claude" ? undefined : accessPoints[agent],
             claudeToken: agent === "claude" ? claudeToken : undefined,
@@ -486,6 +494,7 @@ export class ReviewerStack extends cdk.Stack {
       bucket,
       s3ReadPatterns: ["runs/*/run-manifest.json", "runs/*/checkout.tar.gz"],
       s3WritePrefix: "runs/*/providers/*/review/",
+      s3VerifiedWrites: ["runs/*/providers/*/review/*/timing/*"],
     });
     const fixtureReviewTasks = Object.fromEntries(
       ["codex", "claude", "antigravity", "grok", "muse"].map((provider) => [
@@ -527,6 +536,7 @@ export class ReviewerStack extends cdk.Stack {
       bucket,
       s3ReadPatterns: extractionReads,
       s3WritePrefix: "runs/*/extraction/",
+      s3VerifiedWrites: ["runs/*/extraction/*/*/timing/*"],
     });
     fixtureExtractTask.expectedImage = repository.repositoryUriForDigest(
       props.imageDigests.trusted,
@@ -542,6 +552,7 @@ export class ReviewerStack extends cdk.Stack {
         (p) => p !== "runs/*/recovery/*/execution-input.json",
       ),
       s3WritePrefix: "runs/*/normalization/",
+      s3VerifiedWrites: ["runs/*/normalization/*/timing/*"],
     });
     fixtureNormalizeTask.expectedImage = repository.repositoryUriForDigest(
       props.imageDigests.trusted,
@@ -580,7 +591,7 @@ export class ReviewerStack extends cdk.Stack {
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
       s3ReadPatterns: ["runs/*"],
-      s3WritePrefix: "runs/*/finalization/timing/",
+      s3VerifiedWrites: ["runs/*/finalization/timing/*"],
       databaseSecret: aurora.secret,
     });
     const fixtureFinalizeTask = trustedStage(this, "FixtureFinalizeTask", {
@@ -591,7 +602,7 @@ export class ReviewerStack extends cdk.Stack {
       securityGroup: finalizerSg,
       bucket,
       s3ReadPatterns: ["runs/*"],
-      s3WritePrefix: "runs/*/finalization/timing/",
+      s3VerifiedWrites: ["runs/*/finalization/timing/*"],
       databaseSecret: aurora.secret,
     });
     for (const task of [finalizeTask, fixtureFinalizeTask]) {
@@ -814,6 +825,7 @@ export class ReviewerStack extends cdk.Stack {
     );
     githubKey.grantRead(reporting);
     grantCreateOnly(bucket, reporting.role!, "runs/*/status/");
+    grantVerifiedWrites(bucket, reporting.role!, ["runs/*/status/timing/*"]);
     // Reporting derives each branch's extraction status from verified
     // artifacts, which revalidates extraction against the native source.
     grantReadOnly(bucket, reporting.role!, [
@@ -867,7 +879,9 @@ export class ReviewerStack extends cdk.Stack {
       ...NATIVE_SOURCE_OBJECTS,
       ...EXTRACTION_OBJECTS,
     ]);
-    grantCreateOnly(bucket, extractionStatus.role!, "runs/*/status/timing/");
+    grantVerifiedWrites(bucket, extractionStatus.role!, [
+      "runs/*/status/timing/*",
+    ]);
     extractionStatus.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
@@ -1019,7 +1033,13 @@ export class ReviewerStack extends cdk.Stack {
         ...PREPARED_RUN_OBJECTS,
         "runs/*/preparation.json",
       ]);
-      grantCreateOnly(bucket, fn.role!, "runs/*/preparation/timing/");
+      if (mode === "prepare") {
+        grantVerifiedWrites(bucket, fn.role!, ["runs/*/preparation/timing/*"]);
+      } else {
+        // Fixture preparation has no durable timing trace. Keep its existing
+        // create-only scope without adding unused readback/list authority.
+        grantCreateOnly(bucket, fn.role!, "runs/*/preparation/timing/");
+      }
       return fn;
     };
     const prepareLambda = prepareFunction("PrepareLambda", "prepare");
@@ -2279,6 +2299,7 @@ interface ProviderOpts {
   bucket?: s3.IBucket;
   s3ReadPatterns?: string[];
   s3WritePrefix?: string;
+  s3VerifiedWrites?: string[];
   authFs?: efs.FileSystem;
   accessPoint?: efs.AccessPoint;
   claudeToken?: ssm.IStringParameter;
@@ -2467,6 +2488,9 @@ function providerStage(
   }
   if (opts.bucket && opts.s3WritePrefix) {
     grantCreateOnly(opts.bucket, task.taskRole, opts.s3WritePrefix);
+  }
+  if (opts.bucket && opts.s3VerifiedWrites) {
+    grantVerifiedWrites(opts.bucket, task.taskRole, opts.s3VerifiedWrites);
   }
   if (opts.authHandoff) {
     task.taskRole.addToPrincipalPolicy(

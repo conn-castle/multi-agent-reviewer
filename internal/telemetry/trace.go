@@ -32,9 +32,8 @@ type Trace struct {
 	runID, stage                    string
 	invocationID                    string
 	provider, reviewerID, attemptID string
-	// ctx holds the values (not the cancellation) of the context With
-	// received, for the completion event Finish records without a caller
-	// context.
+	// ctx retains stage cancellation so Finish uses the short tail after work
+	// ends. record detaches only the bounded diagnostic upload.
 	ctx context.Context
 }
 type Event struct {
@@ -108,7 +107,7 @@ func With(ctx context.Context, store artifacts.Store, bucket, prefix string) (co
 	if err != nil {
 		return ctx, nil, failure.Wrap("timing identity could not be created", err)
 	}
-	t := &Trace{store: store, bucket: bucket, prefix: prefix + "/" + id, start: time.Now(), ctx: context.WithoutCancel(ctx)}
+	t := &Trace{store: store, bucket: bucket, prefix: prefix + "/" + id, start: time.Now(), ctx: ctx}
 	if prior, _ := ctx.Value(key{}).(*Trace); prior != nil {
 		prior.mu.Lock()
 		t.start, t.runID, t.stage = prior.start, prior.runID, prior.stage
@@ -177,10 +176,8 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 	}
 }
 
-// record logs event and retains it. Its records and upload use ctx's values
-// plus the trace's own identity, so a storage failure is correlated even
-// when ctx has none, but not ctx's cancellation: timing evidence of a stage
-// that ran out of time is still retained.
+// record logs even after cancellation, but ordinary uploads respect the stage
+// deadline. Completion events and already-ended work have diagnostic tails.
 func (t *Trace) record(ctx context.Context, event Event) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -209,23 +206,76 @@ func (t *Trace) record(ctx context.Context, event Event) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = logctx.With(context.WithoutCancel(ctx), "run_id", t.runID, "stage", t.stage, "lambda_request_id", t.invocationID,
+	ctx = logctx.With(ctx, "run_id", t.runID, "stage", t.stage, "lambda_request_id", t.invocationID,
 		"provider", t.provider, "reviewer_id", t.reviewerID, "attempt_id", t.attemptID)
-	slog.InfoContext(ctx, "stage_timing", "event", json.RawMessage(body), "prefix", t.prefix)
+	slog.InfoContext(context.WithoutCancel(ctx), "stage_timing", "event", json.RawMessage(body), "prefix", t.prefix)
 	if t.store == nil || t.err != nil {
 		return
 	}
-	size, sum := artifacts.HashBytes(body)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := t.store.PutImmutable(ctx, t.bucket, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), bytes.NewReader(body), size, sum, "application/json"); err != nil {
+	// Completion is diagnostic work after the operation has returned. Keep its
+	// separate bounded tail even when the caller's deadline expires mid-upload;
+	// never detach a live operation's started event or its retries. A live
+	// completion never outlasts the stage deadline by more than the cancelled
+	// tail, so hosts without a diagnostic deadline keep their exit margin.
+	if ctx.Err() != nil || event.Phase == "completed" {
+		end := time.Now().Add(20 * time.Second)
+		if ctx.Err() != nil {
+			end = time.Now().Add(cancelledTail)
+		} else if stage, ok := t.stageDeadline(); ok && stage.Add(cancelledTail).Before(end) {
+			end = stage.Add(cancelledTail)
+		}
+		tailCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
+		defer cancel()
+		ctx = tailCtx
+	}
+	if err := t.putTiming(ctx, fmt.Sprintf("%s/%04d.json", t.prefix, t.seq), body); err != nil {
 		t.err = failure.Wrap("stage timing evidence could not be retained", err)
 		attrs := []any{"run_id", t.runID, "stage", t.stage, "prefix", t.prefix, "sequence", t.seq, "error_type", fmt.Sprintf("%T", err)}
+		if errors.Is(err, errDiagnosticBudgetExhausted) {
+			attrs = append(attrs, "reason", "diagnostic_budget_exhausted")
+		}
 		if detail, ok := artifacts.ServiceMessage(err); ok {
 			attrs = append(attrs, "service_failure", detail)
 		}
-		slog.ErrorContext(ctx, "stage_timing_storage_failed", attrs...)
+		slog.ErrorContext(context.WithoutCancel(ctx), "stage_timing_storage_failed", attrs...)
 	}
+}
+
+// All attempts, readback and backoff share this budget. Each network phase gets
+// a fresh child deadline so an ambiguous timeout can be reconciled safely.
+func (t *Trace) putTiming(ctx context.Context, key string, body []byte) error {
+	deadline := time.Now().Add(20 * time.Second)
+	if host, ok := ctx.Value(diagnosticDeadlineKey{}).(time.Time); ok && host.Before(deadline) {
+		if !time.Now().Before(host) {
+			// The host's mandatory completion work owns the remaining time.
+			return errDiagnosticBudgetExhausted
+		}
+		deadline = host
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	size, sum := artifacts.HashBytes(body)
+	return artifacts.PutVerifiedWithAttemptTimeout(ctx, t.store, t.bucket, key, bytes.NewReader(body), size, sum, "application/json", 5*time.Second)
+}
+
+// cancelledTail bounds timing uploads after the stage's work has ended.
+const cancelledTail = 5 * time.Second
+
+// diagnosticBudgetExhausted means the host's completion reserve had begun, so
+// no timing upload was attempted. It is not the work or stage deadline.
+type diagnosticBudgetExhausted struct{}
+
+func (diagnosticBudgetExhausted) Error() string {
+	return "host diagnostic budget exhausted before timing upload"
+}
+
+var errDiagnosticBudgetExhausted error = diagnosticBudgetExhausted{}
+
+func (t *Trace) stageDeadline() (time.Time, bool) {
+	if t.ctx == nil {
+		return time.Time{}, false
+	}
+	return t.ctx.Deadline()
 }
 
 func safeIdentifier(s string) bool {

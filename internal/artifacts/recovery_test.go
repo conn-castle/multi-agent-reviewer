@@ -179,6 +179,44 @@ func TestCancelledUploadDoesNotWrite(t *testing.T) {
 	}
 }
 
+// expiringPutS3 ends the caller's budget while S3 answers the upload.
+type expiringPutS3 struct {
+	*memoryS3
+	expire func()
+	err    error
+}
+
+func (c *expiringPutS3) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	c.expire()
+	return nil, c.err
+}
+
+func TestUploadEndingWithCallerBudgetKeepsServiceDiagnosis(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      diagnosticAPIError
+		deadline bool
+	}{
+		{"transient failure unrecovered for lack of time", diagnosticAPIError{code: "ServiceUnavailable", status: 503, request: "upload-503"}, true},
+		{"permanent denial is not relabeled", diagnosticAPIError{code: "AccessDenied", status: 403, request: "upload-403"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			marker := errors.New("caller budget")
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			c := &expiringPutS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, expire: func() { cancel(marker) }, err: tc.err}
+			size, sum := HashBytes([]byte("a"))
+			err := PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/preparation.json", strings.NewReader("a"), size, sum, "application/json")
+			if d, ok := ServiceDetails(err); !ok || d.RequestID != tc.err.request || d.HTTPStatus != tc.err.status {
+				t.Fatalf("service diagnosis lost: %+v %v", d, err)
+			}
+			if errors.Is(err, context.Canceled) != tc.deadline || errors.Is(err, marker) != tc.deadline {
+				t.Fatalf("caller budget classification = %v, want %v: %v", errors.Is(err, context.Canceled), tc.deadline, err)
+			}
+		})
+	}
+}
+
 // An ambiguous upload failure under a prefix-conditioned ListBucket grant is
 // resolved by the exact-key probe, so normal recovery never reads the absent
 // object and never logs its 403 as an ERROR service_failure.

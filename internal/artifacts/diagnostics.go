@@ -96,8 +96,7 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 	// AWS transport/retry cancellation replaces a custom context cause with
 	// ctx.Err(). Retain that cause at the failed operation boundary, before
 	// later evidence/timing cleanup can expire an otherwise-live context.
-	var canceled interface{ CanceledError() bool }
-	if errors.As(err, &canceled) && canceled.CanceledError() && ctx.Err() != nil &&
+	if ctx.Err() != nil &&
 		errors.Is(err, ctx.Err()) && context.Cause(ctx) != ctx.Err() {
 		err = errors.Join(err, context.Cause(ctx))
 	}
@@ -109,6 +108,7 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 	}
 	attrs := []any{"service", d.Service, "operation", d.Operation, "key", key,
 		"error_code", d.Code, "http_status", d.HTTPStatus, "service_request_id", d.RequestID, "transport", d.Transport, "cause_types", failure.causes}
+	attrs = append(attrs, transportAttrs(ctx)...)
 	if lowered, ok := expectedLevel(ctx, failure, level); ok {
 		level = lowered
 		attrs = append(attrs, "expected_failure", true)
@@ -158,15 +158,38 @@ func newServiceFailure(service, operation, key string, err error) *storageError 
 			transport = "timeout"
 		}
 	}
-	var causes []string
-	for cause := err; cause != nil && len(causes) < 8; cause = errors.Unwrap(cause) {
-		causes = append(causes, fmt.Sprintf("%T", cause))
-	}
+	causes := CauseTypes(err)
 	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
 	return &storageError{message: message, cause: err, causes: causes, diagnostic: ServiceDiagnostic{
 		Service: service, Operation: operation, Code: code, HTTPStatus: status,
 		RequestID: request, Transport: transport,
 	}}
+}
+
+// CauseTypes names at most eight dynamic types in err's chain, depth first and
+// including joined causes, never their text, so unauthored failures stay
+// diagnosable without logging external error text.
+func CauseTypes(err error) []string {
+	var types []string
+	var walk func(error)
+	walk = func(err error) {
+		for err != nil && len(types) < 8 {
+			types = append(types, fmt.Sprintf("%T", err))
+			switch u := err.(type) {
+			case interface{ Unwrap() []error }:
+				for _, child := range u.Unwrap() {
+					walk(child)
+				}
+				return
+			case interface{ Unwrap() error }:
+				err = u.Unwrap()
+			default:
+				return
+			}
+		}
+	}
+	walk(err)
+	return types
 }
 
 // contextFailure reports a read that ended because ctx expired as a storage

@@ -66,11 +66,11 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS codex
-ENV MAR_NATIVE_VERSION=codex-0.162.1
+ENV MAR_NATIVE_VERSION=codex-0.163.0
 ENV PATH=/opt/providers/codex:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CODEX_DISABLE_AUTO_UPDATE=1
-ADD --checksum=sha256:7417711678b464eee70664126e39e88bb3c84c2928da0e71f14b56e04ff5c09f \
-    https://registry.npmjs.org/@openai/codex/-/codex-0.162.1-linux-x64.tgz \
+ADD --checksum=sha256:30efc97738b975940d78b59a9bea115fa34040b732807d54ec35ae6b7528de94 \
+    https://registry.npmjs.org/@openai/codex/-/codex-0.163.0-linux-x64.tgz \
     /tmp/codex.tgz
 RUN set -eux; \
     mkdir -p /tmp/codex; \
@@ -87,23 +87,23 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.300
+ENV MAR_NATIVE_VERSION=claude-2.1.301
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:674deba0bba9aee479f4503c438b49303b6fdd304b9a471b14977aaec5215453 \
+ADD --checksum=sha256:bc1aad9982c7b59c7d889ff92595d61cf46e0a6eae074cb551d932a989bcd222 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.300/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.301/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod a-w /opt/providers/claude
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.3.5-6164039479459840
+ENV MAR_NATIVE_VERSION=antigravity-1.3.6-5068262057312256
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:007a5a44dbaf1caea464c3d9848c63b2f69945b01a8bf8852c56c477a64374cf \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.5-6164039479459840/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:e88ed835cbc4af504f64dfe20175f5572dc2a425dbfa2fcf55c0358bb444d80c \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.6-5068262057312256/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -117,27 +117,27 @@ COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS grok
 # Python 3 is supplied by runtime-deps for native skills and stage tools.
-ENV MAR_NATIVE_VERSION=grok-1.0.52
+ENV MAR_NATIVE_VERSION=grok-1.0.60
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:1668414b047e1050a96d25fe17dfc3efe63190fbf66d8cc1c3de8633caf50d11 \
+ADD --checksum=sha256:10e6af64b24724fc1074c373e906b9ad121110044dddcbd97ad43c3a25f96d5f \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.52-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.60-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod a-w /opt/providers/grok
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.8-R6256.1
+ENV MAR_NATIVE_VERSION=muse-1.4.9-R6297.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:416eaa520e6bf98c7d67f8d2772a2464d41839c1cb7a75d299845400f484fd4b \
+ADD --checksum=sha256:a228010021276e112aa8422eb56ae82c0375405701950f6529bed4c9fe8abe05 \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.8-R6256.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.9-R6297.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod a-w /opt/providers/muse
 COPY schemas /opt/mar/schemas

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,4 +128,59 @@ func TestTimingInitializationFailuresAreAuthored(t *testing.T) {
 			t.Fatalf("lost S3 service metadata: %+v", d)
 		}
 	})
+	t.Run("started inside completion reserve", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.Write([]byte(`{"TaskARN":"arn:aws:ecs:us-east-1:123456789012:task/cluster/task"}`))
+		}))
+		defer server.Close()
+		store := &failingPutStore{}
+		trace := Trace{store: store, bucket: "bucket", prefix: "run/timing"}
+		ctx := WithDiagnosticDeadline(context.Background(), time.Now().Add(-time.Second))
+		err := trace.captureTaskTiming(ctx, server.Client(), server.URL)
+		want := "task timing metadata could not be retained: stage started inside the host completion reserve"
+		if err == nil || err.Error() != want || !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || requests.Load() != 0 {
+			t.Fatalf("metadata read spent the host reserve: requests=%d err=%v", requests.Load(), err)
+		}
+	})
+	t.Run("metadata read stops at completion reserve", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		defer server.Close()
+		trace := Trace{store: &failingPutStore{}, bucket: "bucket", prefix: "run/timing"}
+		reserve := time.Now().Add(200 * time.Millisecond)
+		err := trace.captureTaskTiming(WithDiagnosticDeadline(context.Background(), reserve), server.Client(), server.URL)
+		want := "task timing metadata could not be retained: host completion reserve began during startup"
+		if err == nil || err.Error() != want || !errors.Is(err, errDiagnosticBudgetExhausted) || errors.Is(err, context.DeadlineExceeded) || time.Now().After(reserve.Add(500*time.Millisecond)) {
+			t.Fatalf("metadata read ran %s into the host reserve: %v", time.Since(reserve), err)
+		}
+	})
+}
+
+type canceledTimingStore struct {
+	testStore
+	calls int
+}
+
+func (s *canceledTimingStore) PutImmutable(ctx context.Context, _, _ string, _ io.Reader, _ int64, _, _ string) error {
+	s.calls++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestLiveTimingUploadRespectsCallerDeadline(t *testing.T) {
+	store := &canceledTimingStore{}
+	trace := &Trace{store: store, bucket: "mar-test", prefix: "runs/abcdefghijklmnop/timing", start: time.Now()}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	trace.record(ctx, Event{Name: "before_model"})
+	if !errors.Is(trace.err, context.DeadlineExceeded) || store.calls != 1 || time.Since(start) > time.Second {
+		t.Fatalf("caller deadline extended: calls=%d err=%v", store.calls, trace.err)
+	}
 }

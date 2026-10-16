@@ -282,3 +282,49 @@ func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
 		})
 	}
 }
+
+// Lose a timing reply after accepting its bytes, then force real verification.
+// Timing recovery must not restart the extraction or duplicate a model call.
+type timingReplyLossStore struct {
+	*memStore
+	timingKey string
+	readbacks int
+}
+
+func (s *timingReplyLossStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
+	if err := s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType); err != nil {
+		return err
+	}
+	if s.timingKey == "" && strings.Contains(key, "/timing/") {
+		s.timingKey = key
+		return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, stageServiceError{code: "ServiceUnavailable", status: 503})
+	}
+	return nil
+}
+func (s *timingReplyLossStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sum string) error {
+	if key == s.timingKey {
+		s.readbacks++
+	}
+	return s.memStore.GetVerified(ctx, bucket, key, dest, size, sum)
+}
+func TestTimingRecoveryDoesNotReplayExtraction(t *testing.T) {
+	useTaskWorkRoot(t)
+	store, providers := fixtureRun(t, "codex")
+	reviewBranch(t, store, providers[0], "success")
+	records := captureStageLogs(t)
+	recovering := &timingReplyLossStore{memStore: store}
+	raw, _ := json.Marshal(extractRequest(providers[0]))
+	out, err := Extract(context.Background(), raw, Host{Store: recovering, Schemas: repoSchemas})
+	if err != nil || out.Status != StatusRecorded || out.DiagnosticsIncomplete || recovering.readbacks != 1 {
+		t.Fatalf("outcome=%+v readbacks=%d err=%v", out, recovering.readbacks, err)
+	}
+	completion := onlyRecord(t, records(), "extraction_completion")
+	if completion["call_count"] != float64(1) || completion["committed"] != true {
+		t.Fatalf("extraction repeated or failed: %v", completion)
+	}
+	for _, record := range records() {
+		if record["level"] == "ERROR" {
+			t.Fatalf("recovered timing reported an error: %v", record)
+		}
+	}
+}

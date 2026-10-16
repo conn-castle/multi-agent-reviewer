@@ -20,6 +20,8 @@ import (
 // assignment, log field, command argument, or retained completion artifact.
 type Root struct{ capability, broker string }
 
+const completionBudget = 15 * time.Second
+
 // Begin is called before native work. The hard exit bounds root even if a
 // cancelled SDK or deferred cleanup hangs after early completion. It shares
 // PR1's original deadline transport and the original SFN stage entry bound.
@@ -53,6 +55,10 @@ func Begin(ctx context.Context) (context.Context, func(), *Root, error) {
 	// The callback cap must retain the original hour's cause when it binds;
 	// a shorter native/stage deadline keeps its own ordinary failure cause.
 	bounded, cancel := context.WithDeadlineCause(ctx, deadline, deadlineCause)
+	// Timing must leave the existing callback budget plus a stdout/exit margin.
+	// Use the effective bound: the parent can be earlier than the hard timer.
+	effective, _ := bounded.Deadline()
+	bounded = telemetry.WithDiagnosticDeadline(bounded, effective.Add(-completionBudget-time.Second))
 	timer := time.AfterFunc(time.Until(deadline), func() { os.Exit(1) })
 	return bounded, func() { timer.Stop(); cancel() }, &Root{capability: capability(token), broker: broker}, nil
 }
@@ -61,7 +67,7 @@ func (r *Root) Complete(ctx context.Context, mode string, raw []byte) error {
 	if r == nil {
 		return nil
 	}
-	work, cancel := context.WithTimeout(ctx, 15*time.Second)
+	work, cancel := context.WithTimeout(ctx, completionBudget)
 	defer cancel()
 	if err := reviewer.VerifyContainerNativeTerminated(); err != nil {
 		return errors.New("native termination proof failed before ECS completion")

@@ -649,3 +649,37 @@ func (m *memoryS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _
 	}
 	return out, nil
 }
+
+func TestServiceFailureRetainsJoinedCauseTypesWithoutText(t *testing.T) {
+	logs := captureLogs(t)
+	marker := errors.New("PRIVATE_DEADLINE_CAUSE")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(marker)
+	err := ServiceFailure(ctx, "S3", "PutObject", "runs/abcdefghijklmnop/timing/task.json", fmt.Errorf("PRIVATE_SDK_TEXT: %w", context.Canceled))
+	record := decodeServiceFailure(t, logs())
+	types, _ := record["cause_types"].([]any)
+	if len(types) != 4 || types[0] != "*errors.joinError" || types[1] != "*fmt.wrapError" || types[2] != "*errors.errorString" || types[3] != "*errors.errorString" {
+		t.Fatalf("cause tree lost: %v", types)
+	}
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, marker) || strings.Contains(logs(), "PRIVATE_") || strings.Contains(err.Error(), "PRIVATE_") {
+		t.Fatalf("cause lost or text leaked: %v", err)
+	}
+}
+
+// CauseTypes is the shared stage/reviewer log projection: depth first through
+// wrappers and joins, dynamic types only, at most eight entries.
+func TestCauseTypesWalksDepthFirstAndStopsAtEight(t *testing.T) {
+	leaf := errors.New("PRIVATE_LEAF")
+	tree := fmt.Errorf("outer: %w", errors.Join(fmt.Errorf("left: %w", leaf), context.Canceled))
+	want := []string{"*fmt.wrapError", "*errors.joinError", "*fmt.wrapError", "*errors.errorString", "*errors.errorString"}
+	if got := CauseTypes(tree); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("CauseTypes=%v want %v", got, want)
+	}
+	deep := error(leaf)
+	for range 12 {
+		deep = fmt.Errorf("wrap: %w", deep)
+	}
+	if got := CauseTypes(deep); len(got) != 8 || CauseTypes(nil) != nil {
+		t.Fatalf("limit not applied: %v", got)
+	}
+}

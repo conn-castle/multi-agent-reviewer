@@ -113,7 +113,7 @@ func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, 
 			attrs = append(attrs, "handoff_sha256", result.Handoff.SHA256, "handoff_bytes", result.Handoff.SizeBytes)
 		}
 		if retErr != nil {
-			attrs = append(attrs, "reason", operation+"_failed", "detail", reviewer.FailureMessage(retErr), "error_type", fmt.Sprintf("%T", retErr), "error_types", errorTypes(retErr),
+			attrs = append(attrs, "reason", operation+"_failed", "detail", reviewer.FailureMessage(retErr), "error_type", fmt.Sprintf("%T", retErr), "error_types", artifacts.CauseTypes(retErr),
 				"deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
 			if stageDeadline {
 				attrs = append(attrs, "deadline", "stage_deadline")

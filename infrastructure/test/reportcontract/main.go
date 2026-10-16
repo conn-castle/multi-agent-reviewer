@@ -229,6 +229,12 @@ func keys(out io.Writer) error {
 		return err
 	}
 	relative := map[string]string{
+		"preparation_timing":         "preparation/timing/" + attempt + "/0001.json",
+		"status_timing":              "status/timing/" + attempt + "/0001.json",
+		"finalization_timing":        "finalization/timing/" + attempt + "/0001.json",
+		"provider_timing":            strings.TrimSuffix(manifests.ProviderAttemptPath(provider, attempt), "manifest.json") + "timing/" + attempt + "/0001.json",
+		"extraction_timing":          manifests.ExtractionPath(reviewerKey, norm, "timing/"+attempt+"/0001.json"),
+		"normalization_timing":       strings.TrimSuffix(manifests.NormalizationAttemptPath(norm), "manifest.json") + "timing/" + attempt + "/0001.json",
 		"run_manifest":               "run-manifest.json",
 		"stored_input":               cloudstage.StoredInputPath,
 		"recovery_input":             cloudstage.RecoveryInputPath(1),

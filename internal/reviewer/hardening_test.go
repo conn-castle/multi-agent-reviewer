@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -27,6 +28,42 @@ func TestPrimaryCauseSurvivesSecondaryCaptureFailure(t *testing.T) {
 	primary := classified(Codex, "review", NativeFailed, "native failure")
 	if Classify(WithSecondary(primary, context.DeadlineExceeded)) != NativeFailed {
 		t.Fatal("diagnostic timeout replaced native cause")
+	}
+}
+
+// A declared secondary stays reachable on the joined error but never describes
+// the primary, however the join is later wrapped or combined.
+func TestPrimaryFailureHidesOnlyDeclaredSecondaries(t *testing.T) {
+	primary := classified(Codex, "review", NativeFailed, "native failure")
+	joined := WithSecondary(primary, context.DeadlineExceeded)
+	if joined.Error() != errors.Join(primary, context.DeadlineExceeded).Error() || !errors.Is(joined, context.DeadlineExceeded) {
+		t.Fatalf("secondary join changed its public text or reachability: %v", joined)
+	}
+	extra := errors.New("independent cause")
+	for name, err := range map[string]error{
+		"direct":           joined,
+		"wrapped":          fmt.Errorf("stage ended: %w", joined),
+		"inside cause":     &Error{Classification: NativeFailed, Phase: "review", Cause: joined},
+		"in ordinary join": errors.Join(extra, joined, errors.New("other")),
+		"nested":           WithSecondary(joined, context.Canceled),
+	} {
+		t.Run(name, func(t *testing.T) {
+			view := PrimaryFailure(err)
+			var typed *Error
+			if errors.Is(view, context.DeadlineExceeded) || errors.Is(view, context.Canceled) || !errors.As(view, &typed) || Classify(view) != NativeFailed {
+				t.Fatalf("primary view = %v (%T)", view, view)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("original error lost its secondary")
+			}
+			if name == "in ordinary join" && !errors.Is(view, extra) {
+				t.Fatal("ordinary joined cause was dropped from the primary")
+			}
+		})
+	}
+	plain := errors.Join(primary, context.DeadlineExceeded)
+	if PrimaryFailure(plain) != plain || PrimaryFailure(nil) != nil {
+		t.Fatal("errors without declared secondaries must be returned unchanged")
 	}
 }
 

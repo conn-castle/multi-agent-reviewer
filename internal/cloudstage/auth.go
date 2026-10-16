@@ -142,7 +142,7 @@ func rejectAuthRequest(ctx context.Context, err error) (Outcome, error) {
 	err = authClass("", reviewer.InvalidRequest, "request", message, err)
 	out := authFailedOutcome("", err)
 	slog.ErrorContext(ctx, "provider_auth_failed", "reason", "invalid_request", "stage", out.Stage, "status", out.Status,
-		"classification", out.Classification, "phase", out.Phase, "message", out.Message, "error_types", errorTypes(err))
+		"classification", out.Classification, "phase", out.Phase, "message", out.Message, "error_types", artifacts.CauseTypes(err))
 	return out, err
 }
 
@@ -186,7 +186,7 @@ func authFailure(provider string, err error) error {
 // authFailureAttrs are the allowlisted AWS metadata and Go error types of a
 // failure. SDK error text and native output are never logged.
 func authFailureAttrs(err error) []any {
-	attrs := []any{"error_types", errorTypes(err)}
+	attrs := []any{"error_types", artifacts.CauseTypes(err)}
 	if detail, ok := artifacts.ServiceDetails(err); ok {
 		attrs = append(attrs, "service", detail.Service, "operation", detail.Operation, "error_code", detail.Code,
 			"service_request_id", detail.RequestID, "http_status", detail.HTTPStatus, "transport", detail.Transport)
