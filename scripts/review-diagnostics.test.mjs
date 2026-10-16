@@ -608,8 +608,17 @@ test('Codex review accounting distinguishes retained known zero from unavailable
   assert.equal(report.captures[0].codex_review_usage.status,'partial');
   assert.equal(report.captures[0].codex_review_usage.observed.input_tokens,10);
   assert.equal(report.captures[0].codex_review_usage.total,undefined);
-  index.codex_review_usage={status:'complete',requests:[],observed:zero,total:zero};save();
-  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Incomplete Codex usage marked complete'));
+  for(const [usage,reason] of [
+    [{status:'unrecognized'},'Invalid Codex usage status'],
+    [{status:'partial',observed:{...zero,cache_write_input_tokens:-1}},'Invalid Codex usage counters'],
+    [{status:'complete',requests:[],observed:zero,total:zero},'Incomplete Codex usage marked complete'],
+    [{status:'partial',observed:zero,total:zero},'Unknown Codex usage has a complete total'],
+  ]) {
+    index.codex_review_usage=usage;save();report=inspectRun(root);
+    assert.equal(report.captures[0].integrity,'verified');
+    assert.equal(report.captures[0].codex_review_usage,undefined);
+    assert.ok(report.gaps.some(g=>g.reason===reason),reason);
+  }
   // Corrupt source evidence never exposes a verified complete usage summary.
   index.codex_review_usage={status:'complete',requests:[{}],observed:zero,total:zero};save();
   writeFileSync(join(dir,name),'corrupt');report=inspectRun(root);

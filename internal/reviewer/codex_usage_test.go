@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,6 +69,7 @@ type usageFixtureRunner struct {
 	tail          string
 	truncate      bool
 	fail          bool
+	retry         bool
 	prepare       func(auth, child string)
 }
 
@@ -88,7 +90,11 @@ func (r usageFixtureRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessR
 	}
 	last := spec.Args[argIndex(spec.Args, "--output-last-message")+1]
 	spec.Path = "/bin/sh"
-	script := `printf '%s\n' '{"type":"thread.started","thread_id":"` + usageParent + `"}' '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}'; printf 'native review unchanged' > "$1"`
+	script := `printf '%s\n' '{"type":"thread.started","thread_id":"` + usageParent + `"}'`
+	if r.retry {
+		script += `; printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5"}'`
+	}
+	script += `; printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}'; printf 'native review unchanged' > "$1"`
 	if r.truncate {
 		script += `; sleep 2; : > "$2"; sleep 2`
 	}
@@ -102,7 +108,7 @@ func (r usageFixtureRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessR
 // Exercise the public native reviewer boundary and its persisted index/chunks.
 // Expected usage comes from the two independent response fixtures, not outer zeros.
 func TestCodexReviewUsageEvidence(t *testing.T) {
-	for _, mode := range []string{"complete", "unexpected sessions", "missing parent", "missing parent roots", "contradictory root", "missing final counter", "stale counter interrupted", "stale counter completed", "stale zero counter", "duplicate", "genuine zero", "missing sessions", "missing counters", "missing context", "conflicting response", "mismatched totals", "foreign request", "incomplete turn", "native error", "truncated record", "truncated file", "redaction", "model changes", "multiple children", "file symlink", "directory symlink", "unreadable session", "oversize record", "contradictory duplicate", "pending later turn", "request limit"} {
+	for _, mode := range []string{"complete", "unexpected sessions", "missing parent", "missing parent roots", "contradictory root", "missing final counter", "stale counter interrupted", "stale counter completed", "stale zero counter", "duplicate", "genuine zero", "missing sessions", "missing counters", "missing context", "conflicting response", "mismatched totals", "foreign request", "incomplete turn", "native error", "truncated record", "truncated file", "redaction", "model changes", "multiple children", "file symlink", "directory symlink", "unreadable session", "oversize record", "contradictory duplicate", "pending later turn", "request limit", "cache writes", "negative cache writes", "cache writes exceed input", "overflow cache writes", "overflow accumulation", "stream retry", "stdout retry"} {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "unreadable session" && os.Geteuid() == 0 {
 				t.Skip("root can read mode-000 files; UID handoff is covered by native container qualification")
@@ -112,6 +118,36 @@ func TestCodexReviewUsageEvidence(t *testing.T) {
 			want := "complete"
 			observed := true
 			switch mode {
+			case "cache writes":
+				child[3]["payload"].(map[string]any)["usage"].(map[string]any)["cache_write_input_tokens"] = int64(10)
+				child[3]["payload"].(map[string]any)["thread_token_usage"].(map[string]any)["cache_write_input_tokens"] = int64(10)
+				child[4]["payload"].(map[string]any)["usage"].(map[string]any)["cache_write_input_tokens"] = int64(5)
+				child[4]["payload"].(map[string]any)["thread_token_usage"].(map[string]any)["cache_write_input_tokens"] = int64(15)
+				child[5]["payload"].(map[string]any)["info"].(map[string]any)["total_token_usage"].(map[string]any)["cache_write_input_tokens"] = int64(15)
+			case "negative cache writes", "cache writes exceed input", "overflow cache writes":
+				value := any(int64(-1))
+				if mode == "cache writes exceed input" {
+					value = int64(61) // 100 input minus 40 cached leaves at most 60.
+				}
+				if mode == "overflow cache writes" {
+					value = json.Number("9223372036854775808")
+				}
+				child[3]["payload"].(map[string]any)["usage"].(map[string]any)["cache_write_input_tokens"] = value
+				want = "invalid"
+			case "overflow accumulation":
+				// Each response fits int64 and has internally valid counters;
+				// their aggregate cannot be represented and must never wrap.
+				large := usageTokens(math.MaxInt64, 0, 0, 0)
+				large["cache_write_input_tokens"] = int64(math.MaxInt64)
+				child[3] = usageRequest("resp_first", large, large)
+				child[4] = usageRequest("resp_second", large, large)
+				child[5]["payload"].(map[string]any)["info"].(map[string]any)["total_token_usage"] = large
+				want, observed = "invalid", false
+			case "stream retry":
+				child = append(child[:6], usageEvent("stream_error"), child[6])
+				want = "partial"
+			case "stdout retry":
+				want = "partial"
 			case "unexpected sessions":
 				want = "partial"
 			case "missing parent":
@@ -202,7 +238,7 @@ func TestCodexReviewUsageEvidence(t *testing.T) {
 			req.Model = "gpt-6.1-sol"
 			req.Reasoning = "medium"
 			dir := filepath.Join(root, "evidence")
-			runner := usageFixtureRunner{t: t, parent: parent, child: child, tail: tail, truncate: mode == "truncated file", fail: mode == "native error"}
+			runner := usageFixtureRunner{t: t, parent: parent, child: child, tail: tail, truncate: mode == "truncated file", fail: mode == "native error", retry: mode == "stdout retry"}
 			if mode == "unexpected sessions" || mode == "multiple children" || mode == "file symlink" || mode == "directory symlink" || mode == "unreadable session" {
 				runner.prepare = func(auth, path string) {
 					switch mode {
@@ -255,6 +291,20 @@ func TestCodexReviewUsageEvidence(t *testing.T) {
 			if u == nil || u.Status != want || (u.Observed != nil) != observed {
 				t.Fatalf("accounting = %+v, want %s observed=%v", u, want, observed)
 			}
+			if mode == "stream retry" || mode == "stdout retry" {
+				output, err := os.ReadFile(req.OutputPath)
+				if err != nil || string(output) != "native review unchanged" || !index.Complete || u.Observed == nil || *u.Observed != (CodexTokenUsage{150, 60, 0, 30, 7, 180}) || !slices.Contains(u.Reasons, "native_request_failure") || !slices.Contains(u.Reasons, "native_review_incomplete") {
+					t.Fatalf("retry changed review output/capture or hid unknown request usage: output=%q err=%v capture=%v usage=%+v", output, err, index.Complete, u)
+				}
+			}
+			if mode == "negative cache writes" || mode == "cache writes exceed input" || mode == "overflow cache writes" {
+				if !slices.Contains(u.Reasons, "invalid_request_usage") || u.Observed == nil || *u.Observed != (CodexTokenUsage{50, 20, 0, 10, 2, 60}) {
+					t.Fatalf("bad cache-write counters accepted or independent response lost: %+v", u)
+				}
+			}
+			if mode == "overflow accumulation" && !slices.Contains(u.Reasons, "usage_overflow") {
+				t.Fatalf("aggregate overflow not diagnosed: %+v", u)
+			}
 			if mode == "stale zero counter" {
 				if u.Observed == nil || *u.Observed != (CodexTokenUsage{100, 40, 0, 20, 5, 120}) || !slices.Contains(u.Reasons, "session_usage_incomplete") {
 					t.Fatalf("stale counter accepted as final or observed usage lost: %+v", u)
@@ -276,6 +326,9 @@ func TestCodexReviewUsageEvidence(t *testing.T) {
 				}
 				if mode == "genuine zero" {
 					expected = CodexTokenUsage{}
+				}
+				if mode == "cache writes" {
+					expected = CodexTokenUsage{150, 60, 15, 30, 7, 180}
 				}
 				if u.Total == nil || *u.Total != expected {
 					t.Fatalf("total = %+v, want %+v", u.Total, expected)

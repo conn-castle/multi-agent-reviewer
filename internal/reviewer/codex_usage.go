@@ -177,7 +177,7 @@ func (c *codexReviewCapture) observe(stream string, raw []byte, sanitized bool) 
 		s.seenMeta = true
 	case "turn_context":
 		var ctx codexContextRecord
-		if json.Unmarshal(record.Payload, &ctx) != nil || !codexThreadID.MatchString(ctx.TurnID) || !codexModelID.MatchString(ctx.Model) || !codexModelID.MatchString(ctx.Effort) {
+		if json.Unmarshal(record.Payload, &ctx) != nil || !validCodexContext(ctx) {
 			if !sanitized {
 				c.problem("invalid_model_context", true)
 				return
@@ -213,7 +213,7 @@ func (c *codexReviewCapture) observe(stream string, raw []byte, sanitized bool) 
 			// valid, safely identified per-response counters below.
 			c.problem("request_cumulative_mismatch", true)
 		}
-		if !codexResponseID.MatchString(r.ResponseID) || r.ThreadID != s.meta.ID || r.SessionID != c.parent || !codexThreadID.MatchString(r.TurnID) || !codexThreadID.MatchString(r.RootTurnID) {
+		if !validCodexResponseIdentity(r, s.meta.ID, c.parent) {
 			c.problem("request_identity_mismatch", !sanitized)
 			if sanitized {
 				s.usageIncomplete = true
@@ -478,6 +478,10 @@ func validCodexContext(p codexContextRecord) bool {
 	return codexThreadID.MatchString(p.TurnID) && codexModelID.MatchString(p.Model) && codexModelID.MatchString(p.Effort)
 }
 
+func validCodexResponseIdentity(r codexResponseRecord, threadID, parentID string) bool {
+	return codexResponseID.MatchString(r.ResponseID) && r.ThreadID == threadID && r.SessionID == parentID && codexThreadID.MatchString(r.TurnID) && codexThreadID.MatchString(r.RootTurnID)
+}
+
 // This flag contains no raw values. Only originally valid protocol metadata
 // changed by screening is treated as unavailable; malformed native data stays
 // invalid. Counters are validated independently by observe, never exempted.
@@ -512,7 +516,7 @@ func (c *codexReviewCapture) metadataSanitized(stream string, original, safe []b
 		return safeErr != nil || a.Type != b.Type || json.Unmarshal(b.Payload, &q) != nil || p != q
 	case "token_usage_record":
 		var p, q codexResponseRecord
-		if json.Unmarshal(a.Payload, &p) != nil || !codexResponseID.MatchString(p.ResponseID) || p.ThreadID != s.meta.ID || p.SessionID != c.parent || !codexThreadID.MatchString(p.TurnID) || !codexThreadID.MatchString(p.RootTurnID) {
+		if json.Unmarshal(a.Payload, &p) != nil || !validCodexResponseIdentity(p, s.meta.ID, c.parent) {
 			return false
 		}
 		return safeErr != nil || a.Type != b.Type || json.Unmarshal(b.Payload, &q) != nil || p.ResponseID != q.ResponseID || p.ThreadID != q.ThreadID || p.SessionID != q.SessionID || p.TurnID != q.TurnID || p.RootTurnID != q.RootTurnID

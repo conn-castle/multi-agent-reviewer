@@ -110,6 +110,14 @@ other native evidence; there is no separate expiration policy. Full session
 records can include instructions, tool results and opaque encrypted reasoning
 items; MAR does not decrypt those items.
 
+The native rollout files themselves remain unredacted in the private invocation
+runtime after the reviewer returns, until that runtime is reset or its task
+scratch storage is disposed of. The auth projection is a fresh mode-0700
+directory; only its credential file links into the shared credential store.
+Session files are not copied into that store. Finishing evidence capture does
+not scrub native scratch files; the screened immutable chunks have the separate
+retention described above.
+
 The terminal execution index optionally includes `codex_review_usage`, derived
 from the credential-screened records queued for that capture. Per-response
 records retain response/thread/turn/root identities, native context model and
@@ -137,6 +145,9 @@ explicit invalid accounting, while raw diagnostics retain their existing bounds.
   after the observed responses is invalid.
   `total` is absent. Known failed/interrupted execution remains partial even if emitted
   request sums reconcile; requests that fail without usage cannot be invented.
+  Recoverable retry/error notices followed by successful completion also leave
+  usage partial: successful-response totals cannot establish usage for failed
+  requests. This does not change the successful native review outcome.
 - `unavailable`: no usable request accounting was captured; `total` is absent.
 - `invalid`: malformed/conflicting accounting, identity failures or reconciliation
   mismatches prevent a trustworthy full total. Reasons and any observed records
