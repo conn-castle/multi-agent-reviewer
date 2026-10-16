@@ -627,6 +627,28 @@ test('Codex review accounting distinguishes retained known zero from unavailable
 });
 
 
+test('complete Codex usage in an incomplete capture is reported as partial without a total',()=>{
+  const {root}=fixture();
+  const dir=join(root,'providers/codex/review/abcdefghijklmnop/evidence/native');
+  mkdirSync(dir,{recursive:true});
+  const body=Buffer.from('{"type":"turn.completed"}\n');
+  const key='000001-stdout';writeFileSync(join(dir,key),body);
+  const counters={input_tokens:10,cached_input_tokens:4,cache_write_input_tokens:1,output_tokens:2,reasoning_output_tokens:1,total_tokens:12};
+  const request={response_id:'resp_complete',thread_id:'22222222-2222-2222-2222-222222222222',turn_id:'33333333-3333-3333-3333-333333333333',root_turn_id:'44444444-4444-4444-4444-444444444444',model:'gpt-6.1-sol',reasoning:'medium',usage:counters};
+  writeFileSync(join(dir,'index.json'),JSON.stringify({
+    version:'execution-evidence.v1',provider:'codex',operation:'review',complete:false,
+    gap:'native diagnostic cumulative byte limit exceeded',
+    chunks:[{key,stream:'stdout',bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}],
+    codex_review_usage:{status:'complete',requests:[request],observed:counters,total:counters},
+  }));
+  const report=inspectRun(root);
+  assert.equal(report.captures[0].integrity,'verified');
+  assert.equal(report.captures[0].codex_review_usage.status,'partial');
+  assert.equal(report.captures[0].codex_review_usage.total,undefined);
+  assert.deepEqual(report.captures[0].codex_review_usage.observed,counters);
+  assert.ok(report.gaps.some(g=>g.reason==='native diagnostic cumulative byte limit exceeded'));
+});
+
 test('invalid Codex summary preserves independent capture gap and details',()=>{
  const {root,dir}=fixture();
  const chunk=Buffer.from('{"type":"thread.started"}\n');

@@ -144,7 +144,7 @@ func TestCodexReviewUsageEvidence(t *testing.T) {
 				child[5]["payload"].(map[string]any)["info"].(map[string]any)["total_token_usage"] = large
 				want, observed = "invalid", false
 			case "stream retry":
-				child = append(child[:6], usageEvent("stream_error"), child[6])
+				child = slices.Insert(child, 6, usageEvent("stream_error"))
 				want = "partial"
 			case "stdout retry":
 				want = "partial"
