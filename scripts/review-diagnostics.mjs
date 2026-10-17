@@ -14,7 +14,7 @@ const safeErrorCode = error => { const value=error?.code ?? error?.name; return 
 // without control characters, otherwise withheld.
 const authoredText = value => typeof value === 'string' && value.length >= 1 && value.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
 const reconciliationFailureSchemas = ['provider-reconciliation-failure.v1', 'provider-reconciliation-failure.v2'];
-const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|muse-trace-\d+|finding-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
+const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|muse-(?:trace|session)-\d+|finding-artifact|group-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
 
 // Separates an absent file, unparseable JSON and an unexpected inspection
 // fault (for example a script bug) without printing the error text.
@@ -32,25 +32,40 @@ const codexUsageErrors = {
 };
 
 // Counter availability is separate from native outcome and capture integrity.
-function codexUsageSummary(index) {
-  const usage=index.codex_review_usage;
+function nativeUsageSummary(index, provider) {
+  const errors=provider==='codex' ? codexUsageErrors : Object.fromEntries(Object.entries(codexUsageErrors).map(([key,value])=>[key,value.replace('Codex','Muse')]));
+  const usage=index[provider+'_review_usage'];
   if(!usage) return {status:'unavailable',reasons:['session_accounting_not_captured']};
-  if(!['complete','partial','unavailable','invalid'].includes(usage.status)) throw Error(codexUsageErrors.invalidStatus);
+  if(!['complete','partial','unavailable','invalid'].includes(usage.status)) throw Error(errors.invalidStatus);
   const counters=value=>{
     if(value==null) return undefined;
     const result={};
     for(const key of ['input_tokens','cached_input_tokens','cache_write_input_tokens','output_tokens','reasoning_output_tokens','total_tokens']) {
-      if(!Number.isSafeInteger(value[key]) || value[key]<0) throw Error(codexUsageErrors.invalidCounters);
+      if(!Number.isSafeInteger(value[key]) || value[key]<0) throw Error(errors.invalidCounters);
       result[key]=value[key];
     }
     return result;
   };
   const observed=counters(usage.observed), total=counters(usage.total);
   const requestCount=usage.request_count ?? usage.requests?.length ?? 0;
-  if(usage.status==='complete' && (!total || !observed || !Number.isSafeInteger(requestCount) || requestCount<=0 || JSON.stringify(total)!==JSON.stringify(observed))) throw Error(codexUsageErrors.incompleteTotal);
-  if(usage.status!=='complete' && total) throw Error(codexUsageErrors.unknownTotal);
+  if(usage.status==='complete' && (!total || !observed || !Number.isSafeInteger(requestCount) || requestCount<=0 || JSON.stringify(total)!==JSON.stringify(observed))) throw Error(errors.incompleteTotal);
+  if(usage.status!=='complete' && total) throw Error(errors.unknownTotal);
+  let models;
+  if(provider==='muse') {
+    models=[];
+    const names=new Set(), sum=Object.fromEntries(Object.keys(observed ?? {}).map(key=>[key,0]));
+    let requests=0;
+    for(const model of usage.models ?? []) {
+      const name=identity(model.model), value=counters(model.observed);
+      if(!name || names.has(name) || !value || !Number.isSafeInteger(model.request_count) || model.request_count<=0) throw Error(errors.invalidCounters);
+      names.add(name); requests+=model.request_count;
+      for(const key of Object.keys(value)) { sum[key]=(sum[key] ?? 0)+value[key]; if(!Number.isSafeInteger(sum[key])) throw Error(errors.invalidCounters); }
+      models.push({model:name,requests:model.request_count,observed:value});
+    }
+    if(!Number.isSafeInteger(requestCount) || requestCount<0 || requests!==requestCount || (observed && JSON.stringify(sum)!==JSON.stringify(observed))) throw Error(errors.invalidCounters);
+  }
   const status=usage.status==='complete' && index.complete!==true ? 'partial' : usage.status;
-  return {status,reasons:(usage.reasons ?? []).map(identity).filter(Boolean),requests:requestCount,observed,total:status==='complete' ? total : undefined};
+  return {status,reasons:(usage.reasons ?? []).map(identity).filter(Boolean),requests:requestCount,observed,total:status==='complete' ? total : undefined,...(models ? {models} : {})};
 }
 
 export function inspectRun(directory) {
@@ -298,7 +313,8 @@ export function inspectRun(directory) {
           }
           capture.integrity='verified';
           if(!capture.complete) report.gaps.push({path,reason:identity(obj.gap) ?? 'capture incomplete',details: (obj.gaps ?? []).map(g=>({reason:identity(g.reason),stream:identity(g.stream),offset:number(g.offset_bytes),invocation:number(g.invocation)}))});
-          if(obj.provider==='codex' && obj.operation==='review') capture.codex_review_usage=codexUsageSummary(obj);
+          if(obj.provider==='codex' && obj.operation==='review') capture.codex_review_usage=nativeUsageSummary(obj,'codex');
+          if(obj.provider==='muse' && obj.operation==='review') capture.muse_review_usage=nativeUsageSummary(obj,'muse');
         } else if(entry.name==='call-log' && Array.isArray(obj)) {
           for(const c of obj) {
             report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),validation_failure:typeof c.validation_failure==='string'});
@@ -309,7 +325,7 @@ export function inspectRun(directory) {
         } else if(entry.name==='task.json') {
           report.tasks.push({path,task:identity(obj.TaskARN),family:identity(obj.Family),revision:identity(obj.Revision),pull_started:timestamp(obj.PullStartedAt),pull_stopped:timestamp(obj.PullStoppedAt),containers:(obj.Containers ?? []).map(c=>({created:timestamp(c.CreatedAt),started:timestamp(c.StartedAt),finished:timestamp(c.FinishedAt),image:identity(c.Image),digest:identity(c.ImageID)}))});
         }
-      } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity',...Object.values(codexUsageErrors)].includes(error.message) ? error.message : inspectionFailure(error)});}
+      } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity',...Object.values(codexUsageErrors),...Object.values(codexUsageErrors).map(value=>value.replace('Codex','Muse'))].includes(error.message) ? error.message : inspectionFailure(error)});}
     }
   }
   visit(root, 0);

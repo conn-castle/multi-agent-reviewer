@@ -52,6 +52,8 @@ type ProcessSpec struct {
 	capture *evidenceCapture
 	// Codex native review sessions are scoped to this invocation-owned auth root.
 	codexSessions string
+	// Muse session logs include model usage omitted from headless stdout.
+	museSessions string
 }
 
 // EnvAssignment is an explicit child environment value. Values are never logged.
@@ -146,6 +148,13 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		capture.codex = newCodexReviewCapture()
 		capture.mu.Unlock()
 		stop := capture.followCodexSessions(spec.codexSessions)
+		defer stop()
+	}
+	if capture != nil && spec.museSessions != "" {
+		capture.mu.Lock()
+		capture.muse = newMuseReviewCapture()
+		capture.mu.Unlock()
+		stop := capture.followMuseSessions(spec.museSessions)
 		defer stop()
 	}
 
