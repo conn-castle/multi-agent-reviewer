@@ -58,7 +58,7 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 	if image == "" {
 		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
 	}
-	helper, err := filepath.Abs("testdata/grok-1.0.60/host.py")
+	helper, err := filepath.Abs("testdata/grok-1.0.62/host.py")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,9 +71,9 @@ func TestGrokRuntimeHelpers(t *testing.T) {
 		"--entrypoint", "python3", image, "-")
 	cmd.Stdin = strings.NewReader(`import errno, json, os, pathlib, re, stat, subprocess
 assert os.getuid() == 65532
-assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.60', 'Recapture the vendor helper when upgrading Grok'
+assert os.environ['MAR_NATIVE_VERSION'] == 'grok-1.0.62', 'Recapture the vendor helper when upgrading Grok'
 version = subprocess.check_output(['grok', '--version'], text=True).strip()
-assert re.search(r'\b1\.0\.60\b', version), version
+assert re.search(r'\b1\.0\.62\b', version), version
 assert not os.environ.get('USER') and not os.environ.get('USERNAME')
 try:
     pathlib.Path('/opt/mar/root-write-probe').write_text('must fail')
@@ -272,4 +272,26 @@ func dockerfilePath(t *testing.T) string {
 func dockerignorePath(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(filepath.Dir(dockerfilePath(t)), "..", ".dockerignore")
+}
+
+func TestAntigravityRuntimeOfflineDeadline(t *testing.T) {
+	image := os.Getenv("MAR_ANTIGRAVITY_IMAGE")
+	if image == "" {
+		t.Skip("MAR_ANTIGRAVITY_IMAGE must name a built candidate image")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	binary := filepath.Join(t.TempDir(), "antigravity-native.test")
+	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
+	build.Dir = filepath.Dir(filepath.Dir(dockerfilePath(t)))
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build native qualification: %v\n%s", err, output)
+	}
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "none", "--read-only", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777", "--env", "MAR_ANTIGRAVITY_NATIVE_TEST=1", "--mount", "type=bind,source="+binary+",target=/opt/mar/antigravity-native.test,readonly", "--entrypoint", "/opt/mar/antigravity-native.test", image, "-test.run", "^TestAntigravityNativeOfflineDeadline$", "-test.v", "-test.timeout", "60s")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Antigravity offline native qualification failed: %v\n%s", err, output)
+	} else {
+		t.Log(strings.TrimSpace(string(output)))
+	}
 }

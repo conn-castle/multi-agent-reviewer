@@ -17,6 +17,7 @@ jobs:
     env:
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
       MAR_GROK_IMAGE: mar-grok-qualification:ci
+      MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:ci
       MAR_MUSE_IMAGE: mar-muse-qualification:ci
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -125,7 +126,7 @@ jobs:
       - name: Record Docker build inputs
         timeout-minutes: 3
         run: timeout -k 30s 60s node scripts/ci-build-evidence.mjs
-      # The pinned build-push action needs explicit REST inputs for all three cache exports.
+      # The pinned build-push action needs explicit REST inputs for all four cache exports.
       - name: Build codex qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -148,6 +149,17 @@ jobs:
           load: true
           cache-from: type=gha,scope=qualification-grok
           cache-to: type=gha,mode=max,scope=qualification-grok,repository=${{ github.repository }},ghtoken=${{ github.token }}
+      - name: Build antigravity qualification image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: antigravity
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.MAR_ANTIGRAVITY_IMAGE }}
+          cache-from: type=gha,scope=qualification-antigravity
+          cache-to: type=gha,mode=max,scope=qualification-antigravity,repository=${{ github.repository }},ghtoken=${{ github.token }}
       # Release preceding targets' unreferenced build layers before another
       # image is loaded into Docker; waiting until all loads can exhaust disk.
       - name: Release preceding qualification build cache
@@ -192,6 +204,11 @@ jobs:
           docker cp "$muse_container:/opt/providers/muse/muse" "$RUNNER_TEMP/muse"
           docker rm "$muse_container"
           export MAR_MUSE_BINARY="$RUNNER_TEMP/muse"
+          # Exercise actual native review/session accounting without provider credentials.
+          codex_container="$(docker create "$MAR_NORMALIZATION_IMAGE")"
+          docker cp "$codex_container:/opt/providers/codex/vendor/bin/codex" "$RUNNER_TEMP/codex"
+          docker rm "$codex_container"
+          export MAR_CODEX_REVIEW_NATIVE_BINARY="$RUNNER_TEMP/codex"
           node scripts/qualify.mjs local
       - name: Record disk usage after qualification
         if: always()

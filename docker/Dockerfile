@@ -87,23 +87,23 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.301
+ENV MAR_NATIVE_VERSION=claude-2.1.302
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:bc1aad9982c7b59c7d889ff92595d61cf46e0a6eae074cb551d932a989bcd222 \
+ADD --checksum=sha256:60d7eb7f12fbb28a52533fe8be5884097403562aa02dc73991a021c7067e29a5 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.301/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.302/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod a-w /opt/providers/claude
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.3.6-5068262057312256
+ENV MAR_NATIVE_VERSION=antigravity-1.4.0-5281842794987520
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:e88ed835cbc4af504f64dfe20175f5572dc2a425dbfa2fcf55c0358bb444d80c \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.3.6-5068262057312256/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:fd96967583c1eed94733c039638fa59b71ddbd823c75ebc8dd0e677463565aad \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.0-5281842794987520/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
@@ -117,27 +117,27 @@ COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS grok
 # Python 3 is supplied by runtime-deps for native skills and stage tools.
-ENV MAR_NATIVE_VERSION=grok-1.0.60
+ENV MAR_NATIVE_VERSION=grok-1.0.62
 ENV PATH=/opt/providers/grok:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GROK_DISABLE_AUTOUPDATER=true \
     GROK_DISABLE_API_KEY_AUTH=true
-ADD --checksum=sha256:10e6af64b24724fc1074c373e906b9ad121110044dddcbd97ad43c3a25f96d5f \
+ADD --checksum=sha256:2a46d9e4d7ebd7a9cff7f95716714b19dad5f21dd2a497822400b1fb128969aa \
     --chmod=0555 \
-    https://x.ai/cli/grok-1.0.60-linux-x86_64 \
+    https://x.ai/cli/grok-1.0.62-linux-x86_64 \
     /opt/providers/grok/grok
 RUN chmod a-w /opt/providers/grok
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS muse
-ENV MAR_NATIVE_VERSION=muse-1.4.9-R6297.1
+ENV MAR_NATIVE_VERSION=muse-1.4.10-R6427.1
 ENV PATH=/opt/providers/muse:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TBH_CREDENTIAL_BACKEND=file \
     TBH_DISABLE_TELEMETRY=1
 # Install the raw binary: the shell launcher auto-updates and is not bundled.
-ADD --checksum=sha256:a228010021276e112aa8422eb56ae82c0375405701950f6529bed4c9fe8abe05 \
+ADD --checksum=sha256:decefc0fb33c48ee43419c3e72ac2dbc781743868611074c7292807f5960dfcf \
     --chmod=0555 \
-    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.9-R6297.1&file=muse-x86-linux \
+    https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.10-R6427.1&file=muse-x86-linux \
     /opt/providers/muse/muse
 RUN chmod a-w /opt/providers/muse
 COPY schemas /opt/mar/schemas

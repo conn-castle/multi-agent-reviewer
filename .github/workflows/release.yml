@@ -60,6 +60,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:release
           MAR_GROK_IMAGE: mar-grok-qualification:release
+          MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:release
           MAR_MUSE_IMAGE: mar-muse-qualification:release
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]] || {
@@ -76,12 +77,18 @@ jobs:
           # cannot publish without service-integration, race and vet evidence.
           docker build --platform linux/amd64 --target codex --tag "$MAR_NORMALIZATION_IMAGE" --file docker/Dockerfile .
           docker build --platform linux/amd64 --target grok --tag "$MAR_GROK_IMAGE" --file docker/Dockerfile .
+          docker build --platform linux/amd64 --target antigravity --tag "$MAR_ANTIGRAVITY_IMAGE" --file docker/Dockerfile .
           # Qualify the raw Muse CLI against loopback model/auth fixtures.
           docker build --platform linux/amd64 --target muse --tag "$MAR_MUSE_IMAGE" --file docker/Dockerfile .
           muse_container="$(docker create "$MAR_MUSE_IMAGE")"
           docker cp "$muse_container:/opt/providers/muse/muse" "$RUNNER_TEMP/muse"
           docker rm "$muse_container"
           export MAR_MUSE_BINARY="$RUNNER_TEMP/muse"
+          # Exercise actual native review/session accounting without provider credentials.
+          codex_container="$(docker create "$MAR_NORMALIZATION_IMAGE")"
+          docker cp "$codex_container:/opt/providers/codex/vendor/bin/codex" "$RUNNER_TEMP/codex"
+          docker rm "$codex_container"
+          export MAR_CODEX_REVIEW_NATIVE_BINARY="$RUNNER_TEMP/codex"
           node scripts/qualify.mjs local
           npm run lint --prefix infrastructure
           npm run build --prefix infrastructure

@@ -221,6 +221,10 @@ func TestCodexPromotesLastMessageFromRuntime(t *testing.T) {
 	if reviewAt < 0 || len(runner.spec.Args) != reviewAt+3 || runner.spec.Args[reviewAt+1] != "--base" || runner.spec.Args[reviewAt+2] != req.BaseCommit {
 		t.Fatalf("codex native review arguments = %v", runner.spec.Args[reviewAt:])
 	}
+	if containsArg(runner.spec.Args, "--ephemeral") {
+		t.Fatal("Codex review disabled required session evidence")
+	}
+
 	body, err := os.ReadFile(req.OutputPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1046,7 +1050,7 @@ func TestGrokTerminalReviewSelection(t *testing.T) {
 }
 
 // Codex runs the configured model and reasoning, ignores user configuration,
-// keeps no session and never self-updates.
+// retains invocation-scoped session evidence and never self-updates.
 func TestCodexCommandContractIncludesSelectionsAndIsolation(t *testing.T) {
 	req, root := testRequest(t)
 	req.Model, req.Reasoning = "provider-model", "xhigh"
@@ -1065,7 +1069,7 @@ func TestCodexCommandContractIncludesSelectionsAndIsolation(t *testing.T) {
 	if !containsAdjacentArgs(runner.spec.Args, "-c", "model_reasoning_effort="+tomlQuoted(req.Reasoning)) {
 		t.Fatalf("reasoning selection missing: %v", runner.spec.Args)
 	}
-	for _, flag := range []string{"--ignore-user-config", "--ephemeral"} {
+	for _, flag := range []string{"--ignore-user-config"} {
 		if !containsArg(runner.spec.Args, flag) {
 			t.Fatalf("missing isolation flag %s: %v", flag, runner.spec.Args)
 		}
