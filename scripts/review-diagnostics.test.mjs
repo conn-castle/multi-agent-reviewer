@@ -120,6 +120,17 @@ test('Muse accounting exposes per-model counters and withholds unknown totals',(
   assert.equal(inspectRun(root).captures[0].muse_review_usage.status,'unavailable');
   save({...index,muse_review_usage:{...usage,models:[{...usage.models[0],request_count:2}]}});
   assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Invalid Muse usage counters'));
+  // Workflow children can route to other models; per-model counters must sum to the run.
+  const half={input_tokens:6,cached_input_tokens:1,cache_write_input_tokens:0,output_tokens:3,reasoning_output_tokens:1,total_tokens:9};
+  const rest={input_tokens:7,cached_input_tokens:2,cache_write_input_tokens:0,output_tokens:4,reasoning_output_tokens:1,total_tokens:11};
+  const split={...usage,request_count:2,models:[{model:'muse-child',request_count:1,observed:rest},{model:'muse-fixture',request_count:1,observed:half}]};
+  save({...index,muse_review_usage:split});
+  report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.deepEqual(report.captures[0].muse_review_usage.models.map(m=>[m.model,m.requests]),[['muse-child',1],['muse-fixture',1]]);
+  assert.deepEqual(report.captures[0].muse_review_usage.total,counters);
+  save({...index,muse_review_usage:{...split,models:[split.models[0],{...split.models[1],observed:{...half,output_tokens:4,total_tokens:10}}]}});
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Invalid Muse usage counters'));
   save({...index,muse_review_usage:{...usage,status:'partial'}});
   assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Unknown Muse usage has a complete total'));
   save({...index,muse_review_usage:{...usage,total:undefined}});

@@ -17,7 +17,7 @@ const museUsageChild = "22345678-1234-1234-1234-123456789abc"
 // Exercise accounting through the native process/evidence boundary, including
 // session discovery, record screening, final drain and persisted index totals.
 func TestMuseUsageEvidence(t *testing.T) {
-	for _, mode := range []string{"complete", "missing child", "missing usage", "missing counter", "unfinished call", "duplicate", "conflict", "overflow", "redacted", "capture gap", "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link"} {
+	for _, mode := range []string{"complete", "missing child", "missing usage", "missing counter", "unfinished call", "duplicate", "conflict", "overflow", "redacted", "capture gap", "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link", "unreconciled"} {
 		t.Run(mode, func(t *testing.T) {
 			home, output := t.TempDir(), t.TempDir()
 			sequence := 0
@@ -29,7 +29,11 @@ func TestMuseUsageEvidence(t *testing.T) {
 			started := record(museUsageSession, museUsageSession, map[string]any{"kind": "started"})
 			created := record(museUsageSession, museUsageSession, map[string]any{"kind": "model_response_created"})
 			reported := mode != "missing usage"
-			attribution := record(museUsageSession, museUsageSession, map[string]any{"kind": "goal_usage_attribution", "record": map[string]any{"usage_family": "provider", "quantity": map[string]any{"reported": reported, "unit": "tokens", "input_tokens": 13, "cached_tokens": 3, "output_tokens": 7, "reasoning_tokens": 2}}})
+			attributed := 13
+			if mode == "unreconciled" {
+				attributed = 14 // Provider attribution disagrees with the call's native usage.
+			}
+			attribution := record(museUsageSession, museUsageSession, map[string]any{"kind": "goal_usage_attribution", "record": map[string]any{"usage_family": "provider", "quantity": map[string]any{"reported": reported, "unit": "tokens", "input_tokens": attributed, "cached_tokens": 3, "output_tokens": 7, "reasoning_tokens": 2}}})
 			usage := map[string]any{"input_tokens": int64(13), "cached_tokens": 3, "cache_read_tokens": 3, "cache_write_tokens": 0, "output_tokens": 7, "reasoning_tokens": 2}
 			if mode == "missing counter" {
 				delete(usage, "output_tokens")
@@ -122,13 +126,19 @@ func TestMuseUsageEvidence(t *testing.T) {
 			switch mode {
 			case "missing child", "capture gap", "missing workflow child", "missing lifecycle child", "redacted child link":
 				want = "partial"
-			case "missing usage", "redacted", "unfinished call":
+			case "missing usage", "redacted", "unfinished call", "unreconciled":
 				want = "unavailable"
 			case "conflict", "overflow", "missing counter", "invalid child link":
 				want = "invalid"
 			}
 			if u.Status != want || (u.Total != nil) != (want == "complete") {
 				t.Fatalf("usage=%+v; want %s", u, want)
+			}
+			// Each degraded mode must withhold the total for its own documented
+			// reason, not merely because some other check also failed.
+			reason := map[string]string{"missing child": "child_session_usage_missing", "missing workflow child": "child_session_usage_missing", "missing lifecycle child": "child_session_usage_missing", "redacted child link": "accounting_redacted", "redacted": "accounting_redacted", "missing usage": "provider_usage_missing", "unfinished call": "session_incomplete", "conflict": "conflicting_record_id", "overflow": "invalid_usage", "missing counter": "invalid_usage", "invalid child link": "invalid_child_identity", "unreconciled": "provider_usage_unreconciled"}[mode]
+			if reason != "" && !containsArg(u.Reasons, reason) || mode == "unreconciled" && (u.Observed != nil || u.RequestCount != 0) {
+				t.Fatalf("usage=%+v; want reason %s", u, reason)
 			}
 			if mode == "capture gap" && (index.Complete || len(index.Gaps) == 0 || !containsArg(u.Reasons, "capture_incomplete")) {
 				t.Fatalf("unsafe discovery did not preserve an explicit capture gap: complete=%v gaps=%v usage=%+v", index.Complete, index.Gaps, u)

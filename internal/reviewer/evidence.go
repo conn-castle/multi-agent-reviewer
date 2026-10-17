@@ -210,7 +210,7 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 	case Grok:
 		c.index.Unavailable = append(c.index.Unavailable, "only native streaming-json events and scoped debug file exposed by the pinned CLI")
 	case Muse:
-		c.index.Unavailable = append(c.index.Unavailable, "emitted headless JSONL, bounded invocation-local session logs and bootstrap trace only; provider-side internal traces unavailable")
+		c.index.Unavailable = append(c.index.Unavailable, "emitted headless JSONL, bounded invocation-local session logs and bootstrap trace only; generated workflow script files, owner journals and provider-side internal traces unavailable")
 	case Antigravity:
 		c.index.Unavailable = append(c.index.Unavailable, "only emitted native events and scoped log file; provider-side internal traces unavailable")
 	}
@@ -885,7 +885,11 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	if c.muse != nil {
 		c.index.MuseReviewUsage = c.muse.report(c.index.Complete, result, runErr)
 		if usage := c.index.MuseReviewUsage; usage.Status != "complete" {
-			slog.WarnContext(c.ctx, "native_review_usage_incomplete", append(c.cfg.correlation(), "provider", Muse, "status", usage.Status, "reasons", usage.Reasons)...)
+			level := slog.LevelWarn
+			if usage.Status == "invalid" {
+				level = slog.LevelError
+			}
+			slog.Log(c.ctx, level, "native_review_usage_incomplete", append(c.cfg.correlation(), "provider", Muse, "status", usage.Status, "reasons", usage.Reasons)...)
 		}
 	}
 	if c.codex != nil {

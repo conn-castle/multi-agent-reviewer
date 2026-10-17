@@ -148,9 +148,11 @@ Session logging is enabled; headless `--json` output alone omits model usage.
 Discovery never follows paths supplied by native output. It uses the existing
 confined descriptors, symlink rejection, shared diagnostic byte/file/entry
 budgets, credential screening, immutable uploads and final drain. Settings,
-credentials, session databases and cached views are excluded. Retained session
-records can contain native instructions and tool text, under the same private
-access and retention policy as other execution evidence.
+credentials, session databases, cached views, owner journals and generated
+workflow script files are excluded; session records can still contain workflow
+tool arguments and child lifecycle events. Retained session records can contain
+native instructions and tool text, under the same private access and retention
+policy as other execution evidence.
 
 The index's `muse_review_usage` records validated observed input, cache-read,
 cache-write, output, reasoning and total tokens, grouped by effective model.
