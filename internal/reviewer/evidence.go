@@ -73,6 +73,7 @@ type EvidenceChunk struct {
 }
 
 type EvidenceIndex struct {
+	MuseReviewUsage  *MuseReviewUsage     `json:"muse_review_usage,omitempty"`
 	CodexReviewUsage *CodexReviewUsage    `json:"codex_review_usage,omitempty"`
 	Invocations      []EvidenceInvocation `json:"invocations,omitempty"`
 	FirstOutput      *time.Time           `json:"first_output_observed,omitempty"`
@@ -143,6 +144,7 @@ type evidenceStream struct {
 
 type evidenceCapture struct {
 	codex             *codexReviewCapture
+	muse              *museReviewCapture
 	diagnosticBytes   int64
 	diagnosticFiles   int
 	diagnosticEntries int
@@ -208,7 +210,7 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 	case Grok:
 		c.index.Unavailable = append(c.index.Unavailable, "only native streaming-json events and scoped debug file exposed by the pinned CLI")
 	case Muse:
-		c.index.Unavailable = append(c.index.Unavailable, "emitted headless JSONL and bounded invocation-local bootstrap trace only; generated workflow scripts, owner journals and provider-side internal traces unavailable")
+		c.index.Unavailable = append(c.index.Unavailable, "emitted headless JSONL, bounded invocation-local session logs and bootstrap trace only; provider-side internal traces unavailable")
 	case Antigravity:
 		c.index.Unavailable = append(c.index.Unavailable, "only emitted native events and scoped log file; provider-side internal traces unavailable")
 	}
@@ -332,6 +334,9 @@ func (s *evidenceStream) flush() {
 	safe, changed := redactEvidence(raw, s.c.cfg.Secrets)
 	if s.c.codex != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "diagnostic-")) {
 		s.c.codex.observe(s.name, safe, changed || pemRedacted)
+	}
+	if s.c.muse != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "muse-session-")) {
+		s.c.muse.observe(s.name, safe, changed || pemRedacted)
 	}
 	s.safe = append(s.safe, safe...)
 	s.redacted = s.redacted || changed || pemRedacted
@@ -877,6 +882,12 @@ func (c *evidenceCapture) finish(result ProcessResult, runErr error) error {
 	c.index.ExitCode = result.ExitCode
 	c.index.Signal = result.Signal
 	c.index.Complete = c.err == nil
+	if c.muse != nil {
+		c.index.MuseReviewUsage = c.muse.report(c.index.Complete, result, runErr)
+		if usage := c.index.MuseReviewUsage; usage.Status != "complete" {
+			slog.WarnContext(c.ctx, "native_review_usage_incomplete", append(c.cfg.correlation(), "provider", Muse, "status", usage.Status, "reasons", usage.Reasons)...)
+		}
+	}
 	if c.codex != nil {
 		c.index.CodexReviewUsage = c.codex.report(c.index.Complete, result, runErr)
 		if usage := c.index.CodexReviewUsage; usage.Status != "complete" {

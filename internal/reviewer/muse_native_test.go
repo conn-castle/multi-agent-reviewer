@@ -19,6 +19,21 @@ import (
 // This exercises the installed native binary against a loopback Meta transport
 // with synthetic browser credentials. No provider account or model is used.
 func TestMuseNativeHeadlessReview(t *testing.T) {
+	for _, mode := range []string{"native reminders", "complete usage", "missing provider usage"} {
+		t.Run(mode, func(t *testing.T) { testMuseNativeHeadlessReview(t, mode) })
+	}
+}
+
+// This fixture-only override isolates the upstream usage contract without
+// changing MAR's native reminder defaults.
+type museAccountingFixtureRunner struct{}
+
+func (museAccountingFixtureRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+	spec.Args = append([]string{spec.Args[0], "--disable-reminders"}, spec.Args[1:]...)
+	return (NativeRunner{}).Run(ctx, spec)
+}
+
+func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	binary := os.Getenv("MAR_MUSE_BINARY")
 	if binary == "" {
 		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
@@ -45,10 +60,14 @@ func TestMuseNativeHeadlessReview(t *testing.T) {
 		}
 		calls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
+		response := map[string]any{"id": "fixture-response", "object": "response", "model": "fixture-model", "status": "completed", "output": []any{}}
+		if mode != "missing provider usage" {
+			response["usage"] = map[string]any{"input_tokens": 13, "input_tokens_details": map[string]int{"cached_tokens": 3}, "output_tokens": 7, "output_tokens_details": map[string]int{"reasoning_tokens": 2}, "total_tokens": 20}
+		}
 		for _, event := range []any{
 			map[string]any{"type": "response.created", "sequence_number": 1, "response": map[string]any{"id": "fixture-response", "object": "response", "model": "fixture-model", "status": "in_progress", "output": []any{}}},
 			map[string]any{"type": "response.output_text.delta", "sequence_number": 2, "output_index": 0, "item_id": "fixture-message", "content_index": 0, "delta": prose},
-			map[string]any{"type": "response.completed", "sequence_number": 3, "response": map[string]any{"id": "fixture-response", "object": "response", "model": "fixture-model", "status": "completed", "output": []any{}, "usage": map[string]int{"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}},
+			map[string]any{"type": "response.completed", "sequence_number": 3, "response": response},
 		} {
 			data, _ := json.Marshal(event)
 			fmt.Fprintf(w, "data: %s\n\n", data)
@@ -69,7 +88,15 @@ func TestMuseNativeHeadlessReview(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	r := MuseReviewer{Config{Binary: binary, AuthSource: durable, Runtime: filepath.Join(root, "runtime")}}
+	evidence := filepath.Join(root, "evidence")
+	cfg := Config{Binary: binary, AuthSource: durable, Runtime: filepath.Join(root, "runtime")}
+	if mode != "native reminders" {
+		cfg.Runner = museAccountingFixtureRunner{}
+	}
+	if err := cfg.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: evidence, Prefix: "native"}); err != nil {
+		t.Fatal(err)
+	}
+	r := MuseReviewer{cfg}
 	if err := r.Review(ctx, req); err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +104,32 @@ func TestMuseNativeHeadlessReview(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(output)) != strings.TrimSpace(prose) || calls.Load() == 0 {
 		t.Fatalf("native review = %q, calls=%d, err=%v", output, calls.Load(), err)
 	}
+	usage := readEvidenceIndex(t, evidence).MuseReviewUsage
+	if usage == nil {
+		t.Fatal("missing usage evidence")
+	}
+	switch mode {
+	case "native reminders":
+		if usage.Status != "partial" || usage.Total != nil || usage.Observed == nil || usage.RequestCount >= int(calls.Load()) || !containsArg(usage.Reasons, "child_session_usage_missing") {
+			t.Fatalf("native usage=%+v; transport calls=%d", usage, calls.Load())
+		}
+	case "complete usage":
+		if usage.Status != "complete" || usage.Total == nil || usage.RequestCount != int(calls.Load()) {
+			t.Fatalf("native usage=%+v; transport calls=%d", usage, calls.Load())
+		}
+	case "missing provider usage":
+		if usage.Status != "unavailable" || usage.Total != nil || usage.Observed != nil {
+			t.Fatalf("missing provider usage was counted: %+v", usage)
+		}
+	}
+	if usage.Observed != nil {
+		n := int64(usage.RequestCount)
+		want := CodexTokenUsage{InputTokens: 13 * n, CachedInputTokens: 3 * n, OutputTokens: 7 * n, ReasoningOutputTokens: 2 * n, TotalTokens: 20 * n}
+		if *usage.Observed != want {
+			t.Fatalf("usage counters=%+v want=%+v", usage.Observed, want)
+		}
+	}
+	t.Logf("mode=%s transport_calls=%d retained_calls=%d status=%s", mode, calls.Load(), usage.RequestCount, usage.Status)
 }
 
 func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
@@ -239,8 +292,11 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 	if binary == "" {
 		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
 	}
-	for _, hung := range []bool{false, true} {
-		t.Run(fmt.Sprintf("hung=%v", hung), func(t *testing.T) {
+	// The reminder-free case reconciles every native workflow call apart from
+	// the pinned skill-reminder log gap; production reminder defaults remain.
+	for _, tc := range []struct{ hung, reminders bool }{{false, true}, {true, true}, {false, false}} {
+		hung := tc.hung
+		t.Run(fmt.Sprintf("hung=%v/reminders=%v", hung, tc.reminders), func(t *testing.T) {
 			var calls, mainCalls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "GET" {
@@ -352,6 +408,9 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 			}
 			dir := filepath.Join(root, "evidence")
 			config := Config{Binary: binary, AuthSource: durable, Runtime: filepath.Join(root, "runtime")}
+			if !tc.reminders {
+				config.Runner = museAccountingFixtureRunner{}
+			}
 			ref := &EvidenceReference{}
 			if err := config.ConfigureEvidence(EvidenceConfig{Provider: Muse, Operation: "review", Directory: dir, Prefix: "native", Result: ref}); err != nil {
 				t.Fatal(err)
@@ -382,6 +441,17 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 				t.Fatalf("native workflow classification=%s want=%s: %v", Classify(err), want, err)
 			}
 			index, trace := traceEvidence(t, dir)
+			usage := index.MuseReviewUsage
+			if usage == nil || usage.RequestCount > int(calls.Load()) || (usage.Total != nil) == tc.reminders {
+				t.Fatalf("workflow usage=%+v transport calls=%d", usage, calls.Load())
+			}
+			if !tc.reminders && (usage.Status != "complete" || usage.RequestCount != int(calls.Load()) || *usage.Total != (CodexTokenUsage{InputTokens: int64(usage.RequestCount), OutputTokens: int64(usage.RequestCount), TotalTokens: 2 * int64(usage.RequestCount)})) {
+				t.Fatalf("reminder-free workflow did not reconcile every call: usage=%+v transport calls=%d", usage, calls.Load())
+			}
+			if !hung && (usage.Observed == nil || usage.RequestCount <= int(mainCalls.Load())) {
+				t.Fatalf("workflow children missing: usage=%+v main_calls=%d", usage, mainCalls.Load())
+			}
+			t.Logf("workflow retained_calls=%d transport_calls=%d usage_status=%s reasons=%v", usage.RequestCount, calls.Load(), usage.Status, usage.Reasons)
 			if !index.Complete || !ref.Complete || !strings.Contains(trace, `event="workflow.child.lifecycle"`) || !strings.Contains(trace, `state="started"`) {
 				t.Fatalf("native child trace missing; complete=%v gap=%q bytes=%d", index.Complete, index.Gap, len(trace))
 			}

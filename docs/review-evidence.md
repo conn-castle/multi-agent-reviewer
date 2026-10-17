@@ -55,13 +55,10 @@ a mounted output directory and the trusted host mirrors accepted chunks to S3;
 cloud credentials never enter that native container. Standalone review/
 normalization commands retain evidence beside their output.
 
-**Known local Muse limitation:** the host mirror's filename allowlist omits
-`muse-trace-N`, although the native collector/index and offline reader support
-those traces. A local terminal index can therefore reference missing mirrored
-Muse chunks. Preserve local originals and treat missing S3 chunks as an integrity
-gap. This is a code defect, not evidence that Muse emitted no trace; hosted and
-standalone capture are distinct paths. The allowlist is in
-[stage/evidence.go](../internal/stage/evidence.go).
+The local host mirror admits Muse `muse-trace-N` and `muse-session-N` chunks,
+as well as extraction `finding-artifact` and grouping `group-artifact` chunks.
+It verifies immutable bytes and screening before upload; the offline reader
+accepts the same surfaces and verifies index references and hashes.
 
 The terminal `index.json` records requested model/effort, pinned CLI version,
 operation/timestamps, exit/signal, native outcome, ordered chunk hashes/sizes,
@@ -142,6 +139,52 @@ while retaining the native `exec review --base` harness, prompts, model/effort,
 tools and final output. Historical zero-only captures cannot recover missing
 child accounting. Extraction and combination usage are separate. These are
 emitted token counters, with no prices, charges or historical estimates.
+
+## Muse native reviewer usage
+
+Muse retains invocation-local `session.jsonl` records from the dated session
+store and its native subagent directories as protected `muse-session-N` chunks.
+Session logging is enabled; headless `--json` output alone omits model usage.
+Discovery never follows paths supplied by native output. It uses the existing
+confined descriptors, symlink rejection, shared diagnostic byte/file/entry
+budgets, credential screening, immutable uploads and final drain. Settings,
+credentials, session databases and cached views are excluded. Retained session
+records can contain native instructions and tool text, under the same private
+access and retention policy as other execution evidence.
+
+The index's `muse_review_usage` records validated observed input, cache-read,
+cache-write, output, reasoning and total tokens, grouped by effective model.
+Meta's input includes cached input and output includes reasoning; neither is
+added twice. Native per-call usage must agree with its explicit provider-reported
+usage attribution. At MAR's native-record boundary, a missing or null usage
+record or counter never becomes a zero; explicit native zeros are retained.
+Muse can default sub-counters, such as cache or reasoning tokens the provider
+omitted, to zero before logging, so a retained zero does not prove that value
+appeared on the provider wire. Stable source record IDs deduplicate mirrored
+events; conflicts and invalid counters are reported. Complete totals also
+require matched call creation/completion, finished runs, a retained session
+for every linked reminder child and every workflow child bound by
+`subagent.control.child_session_bound` or named by a `workflow_child_lifecycle`
+session stream, clean root shutdown and complete capture. Workflow-child usage
+is counted only from the child's own call records, never also from the parent's
+lifecycle usage summaries; redacted linkage withholds the total and invalid
+child identities make accounting invalid. `request_count` counts retained, validated usage records, not unseen
+requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
+`total` absent unless accounting is complete. Accounting warnings do not alter
+the native review's prose or outcome. The offline reader verifies evidence
+before exposing counters and per-model sums. Older indexes remain unavailable.
+
+**Pinned upstream limitation:** Muse 1.4.10-R6427.1 links its skill-reminder
+child without retaining that child's session log. A loopback transport fixture
+observed 13 model calls but only nine usage records; a completed workflow
+fixture retained seven of ten calls. MAR therefore reports
+`child_session_usage_missing` and partial observed counters, withholding a full
+total. Fixtures that disable reminders only for testing reconcile all calls,
+including a completed workflow's five calls across its two child sessions; MAR
+preserves native reminder defaults. No supported CLI logging option was
+found that exposes those omitted calls. Historical PR73 usage cannot be
+recovered from its headless events/bootstrap traces. These counters carry no
+prices or subscription charges.
 
 ## What timings mean
 

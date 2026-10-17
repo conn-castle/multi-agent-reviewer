@@ -20,7 +20,7 @@ test('normalization verifies Agent Layer call captures without inventing a top-l
   const attempt='normalization/ponmlkjihgfedcba', capture=attempt+'/evidence/extract-0-call-01';
   mkdirSync(join(root,capture),{recursive:true});
   const artifact=Buffer.from('private native transcript');
-  const kinds=['dispatch-prompt','dispatch-prompt.txt','dispatch-provider.stdout','dispatch-provider.stderr','dispatch-provider.events','dispatch-result.md','dispatch-worker.log','dispatch-dispatch.json','finding-artifact'];
+  const kinds=['dispatch-prompt','dispatch-prompt.txt','dispatch-provider.stdout','dispatch-provider.stderr','dispatch-provider.events','dispatch-result.md','dispatch-worker.log','dispatch-dispatch.json','finding-artifact','group-artifact'];
   const chunks=kinds.map((stream,i)=>{
     const key=`runs/abcdefghijklmnop/${capture}/${String(i+1).padStart(6,'0')}-${stream}`;
     writeFileSync(join(root,key.slice('runs/abcdefghijklmnop/'.length)),artifact);
@@ -63,10 +63,12 @@ test('invalid normalization call-log identity is rejected before parsing its sib
   assert.deepEqual(gaps,[{path:attempt+'/manifest.json',reason:'normalization call-log reference invalid'}]);
 });
 
-test('dispatch-only partial captures still report a missing terminal index',()=>{
-  const {root,dir}=fixture();
-  writeFileSync(join(dir,'000001-dispatch-provider.events'),'partial');
-  assert.ok(inspectRun(root).gaps.some(g=>g.reason.startsWith('terminal evidence index missing')));
+test('dispatch-only and group-only partial captures still report a missing terminal index',()=>{
+  for(const stream of ['dispatch-provider.events','group-artifact']) {
+    const {root,dir}=fixture();
+    writeFileSync(join(dir,'000001-'+stream),'partial');
+    assert.ok(inspectRun(root).gaps.some(g=>g.reason.startsWith('terminal evidence index missing')));
+  }
 });
 
 test('Muse trace chunks retain index and hash validation without exposing private content',()=>{
@@ -91,6 +93,37 @@ test('Muse trace chunks retain index and hash validation without exposing privat
     writeFileSync(join(dir,'index.json'),JSON.stringify({...index,chunks:[{...index.chunks[0],key:'native/'+invalid}]}));
     assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Invalid evidence chunk identity'));
   }
+});
+
+test('Muse accounting exposes per-model counters and withholds unknown totals',()=>{
+  const {root,dir}=fixture();
+  const body=Buffer.from('private Muse session records'), name='000001-muse-session-1';
+  writeFileSync(join(dir,name),body);
+  const counters={input_tokens:13,cached_input_tokens:3,cache_write_input_tokens:0,output_tokens:7,reasoning_output_tokens:2,total_tokens:20};
+  const usage={status:'complete',request_count:1,observed:counters,total:counters,models:[{model:'muse-fixture',request_count:1,observed:counters}]};
+  const index={version:'execution-evidence.v1',provider:'muse',operation:'review',complete:true,muse_review_usage:usage,chunks:[{stream:'muse-session-1',key:'native/'+name,bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}]};
+  const save=value=>writeFileSync(join(dir,'index.json'),JSON.stringify(value));
+  save(index);
+  let report=inspectRun(root);
+  assert.deepEqual(report.gaps,[]);
+  assert.equal(report.captures[0].muse_review_usage.status,'complete');
+  assert.deepEqual(report.captures[0].muse_review_usage.total,counters);
+  assert.equal(report.captures[0].muse_review_usage.models[0].model,'muse-fixture');
+  assert.ok(!JSON.stringify(report).includes(body.toString()));
+  for(const status of ['partial','unavailable']) {
+    save({...index,muse_review_usage:{...usage,status,total:undefined,reasons:['child_session_usage_missing']}});
+    const accounting=inspectRun(root).captures[0].muse_review_usage;
+    assert.equal(accounting.status,status);
+    assert.equal(accounting.total,undefined);
+  }
+  save({...index,muse_review_usage:undefined});
+  assert.equal(inspectRun(root).captures[0].muse_review_usage.status,'unavailable');
+  save({...index,muse_review_usage:{...usage,models:[{...usage.models[0],request_count:2}]}});
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Invalid Muse usage counters'));
+  save({...index,muse_review_usage:{...usage,status:'partial'}});
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Unknown Muse usage has a complete total'));
+  save({...index,muse_review_usage:{...usage,total:undefined}});
+  assert.ok(inspectRun(root).gaps.some(g=>g.reason==='Incomplete Muse usage marked complete'));
 });
 
 test('retained reconciliation failures surface correlation and missing completion without private text',()=>{
