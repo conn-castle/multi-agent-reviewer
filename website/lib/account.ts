@@ -9,6 +9,7 @@ export type AccountRecord = {
   id: string;
   owner: string;
   revision: number;
+  /** Legacy migration input only; authoritative use lives on each installation. */
   use: AccountUse | null;
   createdAt: string;
 };
@@ -35,7 +36,6 @@ export function accountConflict(): never {
 }
 export type AccountStore = {
   workspace(owner: string): Promise<AccountWorkspace>;
-  changeUse(account: AccountRecord, use: AccountUse): Promise<void>;
   add(account: AccountRecord, profile: GitHubAccount): Promise<void>;
   remove(account: AccountRecord, id: number): Promise<void>;
   limitLookup(owner: string): Promise<void>;

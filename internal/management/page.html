@@ -18,7 +18,9 @@ fieldset{border:0;padding:0;margin:0}fieldset:disabled{opacity:.65}select{font:i
 {{else if not .User.ID}}<section class="card"><h2>Welcome back</h2><p>Sign in with your GitHub account. Only the installation owner and explicitly added administrators can access this workspace.</p><form method="post" action="/auth/login"><button type="submit">Sign in with GitHub</button></form><p class="muted">No separate password. Organization membership alone does not grant access.</p></section>
 {{else}}
 <div class="{{if .Settings}}settings-account{{else}}row{{end}}"><p>Signed in as <strong>@{{.User.Login}}</strong></p><form method="post" action="/auth/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary">Sign out</button></form></div>
-{{if .Settings}}
+{{if .Bootstrap}}
+<section class="card"><h2>Finish installing in AWS</h2><p>Your GitHub identity has been verified against the administrator approved in AWS. Deploy the review infrastructure behind these permanent endpoints, then connect your reviewer accounts.</p>{{if .SetupReady}}<form method="post" action="/setup/complete"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Complete installation</button></form>{{else}}<p role="status">GitHub App installation is still being verified. Finish the GitHub step, then refresh this workspace.</p>{{end}}<p><a href="/setup">View installation progress</a></p></section>
+{{else if .Settings}}
 {{template "review-settings" .}}
 {{else if .License}}
 <section class="card" id="license-status" data-poll="{{.License.Poll}}" aria-live="polite"><h2>{{.License.State}}</h2><p role="status">{{.License.Message}}</p>

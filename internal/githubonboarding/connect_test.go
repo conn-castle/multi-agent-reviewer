@@ -917,12 +917,27 @@ func TestConnectDoesNotWaitOnExpiredAttemptWithoutResult(t *testing.T) {
 	}
 }
 
+func TestConnectExpiredConversionWithoutResultRequiresInspectionBeforeAbandoning(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("v", 43), time.Hour)
+	e.params.values[path(e.state, "conversion")] = strings.Repeat("a", 64)
+	_, err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
+	message := wantReason(t, err, "attempt_result_missing").Message
+	for _, instruction := range []string{"inspect the existing GitHub App", "before abandoning", "conversion", "request last"} {
+		if !strings.Contains(message, instruction) {
+			t.Fatalf("missing safe recovery instruction %q: %s", instruction, message)
+		}
+	}
+	if len(e.params.puts) != 0 || len(e.params.deletes) != 0 {
+		t.Fatal("uncertain conversion was automatically replaced or removed")
+	}
+}
+
 // wantFailedAttemptRecovery asserts a message names the failed attempt and the
 // exact parameters to remove without printing the state, which authorizes the
 // setup link.
 func wantFailedAttemptRecovery(t *testing.T, message, state, slug string) {
 	t.Helper()
-	for _, want := range []string{Prefix + state[:6] + "…", "result, complete, ready, failed, then request last", "rerun this command"} {
+	for _, want := range []string{Prefix + state[:6] + "…", "result, complete, ready, failed, conversion, then request last", "rerun this command"} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("recovery %q lacks %q", message, want)
 		}
@@ -986,6 +1001,34 @@ func TestConnectMarksUndecodableResultFailedAndRefusesRerun(t *testing.T) {
 	_, err = e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	typed = wantReason(t, err, "attempt_failed")
 	wantFailedAttemptRecovery(t, typed.Message, e.state, "")
+}
+
+func TestConnectPrintedRecoveryRemovesConversionAndAllowsNewAttempt(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("r", 43), time.Hour)
+	e.params.values[path(e.state, "result")] = "{"
+	e.params.values[path(e.state, "conversion")] = strings.Repeat("a", 64)
+	_, err := e.connect(context.Background(), e.now, "admin-user")
+	recovery := wantReason(t, err, "result_invalid").Message
+	_, order, ok := strings.Cut(recovery, "in this order: ")
+	if !ok {
+		t.Fatalf("missing recovery instructions: %s", recovery)
+	}
+	order, _, ok = strings.Cut(order, ", delete ")
+	if !ok {
+		t.Fatalf("missing end of deletion instructions: %s", recovery)
+	}
+	// Follow exactly the names the operator was instructed to remove.
+	for _, step := range strings.Split(order, ", ") {
+		name := strings.TrimSuffix(strings.TrimPrefix(step, "then "), " last")
+		_, err := e.params.DeleteParameter(context.Background(), &ssm.DeleteParameterInput{Name: aws.String(path(e.state, name))})
+		if err != nil && !parameterNotFound(err) {
+			t.Fatal(err)
+		}
+	}
+	// Stop at a fresh request write, rather than waiting for another GitHub App.
+	e.params.failPutSuffix = map[string]string{"/request": "AccessDeniedException"}
+	_, err = e.connect(context.Background(), e.now, "admin-user")
+	wantReason(t, err, "request_store_failed")
 }
 
 // canonicalValues stores every canonical credential of a connected App.
@@ -1146,5 +1189,30 @@ func TestConnectVerificationAndStorageFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConnectUsesAttemptAdministratorIDWithoutResolvingHandleAgain(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("n", 43), time.Hour)
+	e.req.AdminID = 77
+	raw, _ := json.Marshal(e.req)
+	e.params.values[path(e.state, "request")] = string(raw)
+	e.storeResult(t)
+	e.installed = true
+	original := e.server.Config.Handler
+	e.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/users/") {
+			t.Error("frozen administrator was resolved again")
+			http.Error(w, "handle now belongs to someone else", 404)
+			return
+		}
+		original.ServeHTTP(w, r)
+	})
+	if _, err := e.connect(context.Background(), e.now, e.req.Admin); err != nil {
+		t.Fatal(err)
+	}
+	config, err := management.LoadConfig(context.Background(), e.params)
+	if err != nil || config.Owner.ID != 77 {
+		t.Fatalf("wrong owner: %+v %v", config.Owner, err)
 	}
 }

@@ -1,0 +1,173 @@
+# Browser installation implementation
+
+The browser-installer candidate is deployed to the website and the existing
+development AWS installation. Hosted private downloads and the guarded update
+are verified; a fresh disposable AWS installation is not yet qualified. Keep
+the existing CLI and working installation until that qualification passes. The approved scope and remaining
+billing/PR-page work are in [the account and installation plan](account-and-installation-plan.md).
+
+## User journey
+
+1. Sign in with the existing MAR website account. Choose commercial/non-commercial
+   use once on the installation form. The declaration and an opaque installation
+   ID are saved atomically in the website DynamoDB table before the AWS handoff;
+   one MAR account can manage both kinds of installation.
+2. Look up and confirm the intended GitHub administrator. The browser adds that
+   numeric ID to the AWS approval; the vendor does not retain this selection.
+3. Approve the `MarBrowserSetup` CloudFormation stack in the intended AWS account
+   and region. Temporary AWS build compute imports the verified release and
+   creates the permanent dashboard and webhook endpoints.
+4. Open **ContinueSetup** in the starter stack's Outputs. Choose a personal App
+   owner or look up an organization by name. GitHub verifies actual authority.
+5. Create/install the customer-owned GitHub App. Credentials return directly to
+   customer AWS. The approved opaque installation identity is retained in customer
+   SecureString storage so linking retrieves its saved declaration. Sign in through that App as the approved numeric administrator
+   and choose **Complete installation**.
+6. Connect providers for enabled reviewers and independently selected normalization
+   and combination agents, configure settings, and connect the MAR account using
+   the existing dashboard flows. Saved defaults/overrides/catalog behavior stays
+   unchanged. Connection checks do not start reviews or prove remaining usage.
+
+The PR page and its **Try a review** destination remain deferred. The installer
+does not add a placeholder review action, billing or licensing admission.
+
+The MAR account’s installation list shows **Retry installation** for a saved
+installation that has not begun linking. Retry reuses its original opaque ID
+and saved declaration and release with a fresh limited download authorization; it does not
+replace customer licensing identity or ask the use question again. The browser
+also retains this retry URL when handing off to AWS. After linking begins,
+continue recovery from the existing AWS dashboard instead.
+
+When recreating a failed starter, retry must use its original GitHub
+administrator. Compare the lookup's numeric account ID with **AdminID** in the
+original MarBrowserSetup stack's Parameters; a renamed GitHub account retains
+its numeric ID. The website does not retain this selection and cannot verify
+that match for the customer. Existing successful starters renew their link
+through the AWS workflow using the approved environment instead.
+
+The initial qualified release metadata is saved with new installation reservations,
+so publishing a newer release cannot silently change a retry's images or checksums.
+The current distribution readiness gate still applies: pausing or disabling
+distribution prevents new grants for both new installations and retries.
+An older reservation can recover its metadata when the durable download history
+identifies exactly one original release matching the available manifest. That
+metadata is saved atomically with its retry grant. Missing/conflicting history
+or an unavailable original manifest fails explicitly instead of guessing a
+release; recover those using their original AWS starter and approved release.
+
+## Distribution interface and data
+
+Private runtime distribution was approved on 2026-10-16. Reuse Clerk; introduce
+no separate identity service or lasting vendor download credential in customer AWS.
+
+| Operation | Request | Response and authority |
+| --- | --- | --- |
+| `POST /api/account/install/administrator` | Signed-in same-origin request, `{login}` | Public numeric GitHub user ID and login; not stored or logged as an account association |
+| `POST /api/account/install` | Signed-in same-origin request, `{use, confirmed: true}` | Installation ID, qualified release identity, public non-secret starter-template URL, worker/bundle checksums and eight-hour limited download bearer |
+| `GET /api/installation-downloads/worker` | Temporary bearer in Authorization header | Five-minute private S3 object-version download URL, checksum and size |
+| `GET /api/installation-downloads/bundle` | Same limited bearer | Pinned private bundle object-version download URL, checksum and size |
+
+The durable download ledger contains **MAR account, release, request time**.
+The expiring authorization stores only a hash of the bearer and immutable
+release metadata. Neither operation accepts AWS account IDs/credentials, the
+administrator selection, org rosters, repository/PR/review data or provider
+credentials. Network IP/timing remain ordinary HTTP metadata. Download requests
+do not prove installation completion or review usage. Existing installation
+linking remains the authority for which installations are connected.
+
+The starter template is public because AWS CloudFormation needs a directly
+fetchable S3 template. It contains infrastructure/build instructions, not runtime
+binaries or authorization. Existing private GitHub/GHCR packages stay private.
+AWS parameters include **temporary** download/setup bearers visible to users who can read the customer stack parameters (CloudFormation ignores NoEcho parameters in prefilled links);
+no AWS/provider credential or lasting MAR installation key is put in the link.
+The limited setup URL authorizes only App owner selection/onboarding; numeric
+GitHub authentication and CSRF are still required for deployment completion.
+Do not put these links/query strings/headers in analytics or application logs.
+
+## AWS execution and recovery
+
+A customer-owned Standard Step Functions workflow runs a fixed CodeBuild project
+for separate bounded bootstrap, GitHub and completion phases; there is no build
+idling between user steps. Named executions and conditional attempt records
+reuse an accepted start after a lost response, and retry an unaccepted start
+without relying on CodeBuild's short idempotency window. A confirmed failed
+execution permits a fresh attempt. The workflow reports the verified bootstrap outcome back to CloudFormation even when a worker never starts. Only its reporter sends the response; a durable customer SSM result makes retries repeat the same outcome. The worker deadline is measured from workflow start and precedes the workflow task timeout, including build provisioning and queue time.
+Bootstrap verifies a private release archive, imports all nine pinned images
+into customer ECR, and caches its checksum-pinned worker and release manifest in
+customer S3. GitHub/completion phases use customer caches, without vendor access
+or expired-download dependence. The workflow's current execution state is read for progress, so stopped or
+timed-out work cannot look indefinitely active based on a stale progress row.
+
+The endpoint-only application template is derived from the canonical full
+template. It retains the same function, URL, role, log, auth-table and Outputs
+resource identities. Completion adds review infrastructure to that same stack.
+The installer keeps existing change-set safety checks. Its narrowly separated
+bootstrap transition verifies the exact deployed resource inventory before
+skipping interruption; a complete installation still requires normal guarded
+release interruption. Initial Lambda concurrency remains 103 slots.
+
+The website grants no vendor AWS role. Recovery before GitHub sign-in requires
+customer AWS authority: use the workflow/build links in the starter Outputs to inspect work. Use **Resume GitHub setup** or **Complete installation** in the dashboard to retry their respective phases; do not use CodeBuild Retry, which retains the previous execution identity.
+If initial stack creation rolls back, its fixed control resources are released
+instead of permanently blocking recreation; correct the underlying quota,
+permission or download failure and recreate the failed starter stack with the
+same release and administrator. Existing application/storage/settings are
+separate and remain preserved. An AWS-authorized bootstrap rebuild may renew the limited setup link;
+it cannot change the frozen administrator, release, selected App or credentials.
+If a successful starter's limited setup link has expired, keep the starter stack.
+Open its **Workflow** output, select **MarBrowserInstaller** in Step Functions,
+and choose **Start execution** with this non-secret input:
+
+```json
+{"env":[{"Name":"MAR_CFN_REQUEST_ID","Value":"setup-link-renewal","Type":"PLAINTEXT"}]}
+```
+
+After it succeeds, reopen the existing stack's **ContinueSetup** output. The
+bootstrap reuses its approved project environment and verified customer cache,
+renews the same limited token's expiration, and retains all App/configuration
+state. This needs customer AWS authority and no new vendor download. Do not
+delete a successful starter or try to create another stack with its fixed names.
+If bootstrap never completed and no cache exists, correct the original failure
+and use the original release/administrator and a fresh download authorization.
+Once GitHub is configured, sign in as the approved owner to confirm/retry
+completion. Do not create another App to bypass an unknown conversion outcome.
+A conversion attempt binds to one manifest code; uncertain conversion state is
+retained for recovery rather than silently creating another App.
+
+## Preparing a deployment candidate
+
+Do not publish or call a fresh installation qualified from local tests alone.
+
+- Run the existing release packaging with candidate digest-pinned images; it
+  now includes the derived bootstrap template in `release.json`.
+- Prepare private material with `go run ./cmd/package-browser-release --release
+  <packaged-release.json> --out <new-directory-under-.agent-layer/tmp>`.
+  The command uses the operator's registry keychain but packages no credentials.
+  It produces the worker, OCI-image bundle and checksums; it uploads nothing.
+- Generate the non-secret starter with `node scripts/browser-starter.mjs
+  <new-starter.json-under-.agent-layer/tmp>`.
+- Deploy `infrastructure/installation-distribution.yaml` in the website account
+  with the existing Amplify compute role. Keep its manifest unqualified initially.
+  Only `bootstrap/*/starter.json` is publicly readable. Runtime object versions
+  under `releases/<version>/` remain private.
+- After authorized upload and object-access/checksum validation, supply a release
+  manifest with version/release_id/template_url, distribution-qualified flag and
+  worker/bundle key, immutable S3 version, SHA-256 and byte count. Set Amplify's
+  non-secret `MAR_INSTALLATION_BUCKET` and `MAR_INSTALLATION_RELEASE_PARAMETER`.
+  A missing/unqualified manifest leaves the real handoff unavailable.
+- Deploy the local candidate to the existing development installation before
+  ship-pr, preserving endpoint/storage/workflow identities and all credentials.
+- In a disposable AWS account/region, capture actual AWS approval and Outputs,
+  new App creation and owner sign-in, URL preservation, insufficient quota,
+  denied permissions, retries, interrupted/lost browser sessions and setup
+  completion. Verify existing installation behavior separately.
+
+Native image import, CloudFormation change sets and hosted Clerk/AWS behavior
+still require that live qualification. Do not weaken required CI/release gates
+or apply the human-only `bypass-cli-upgrade` label.
+
+AWS references for the control path: [optimized CodeBuild workflow integration](https://docs.aws.amazon.com/step-functions/latest/dg/connect-codebuild.html),
+[Standard execution idempotency](https://docs.aws.amazon.com/step-functions/latest/apireference/API_StartExecution.html),
+[CodeBuild managed image source](https://github.com/aws/aws-codebuild-docker-images/blob/master/ubuntu/standard/7.0/Dockerfile).
+
+The AWS handoff follows the [documented quick-create URL and parameter rules](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cfn-console-create-stacks-quick-create-links.html).

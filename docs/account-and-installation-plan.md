@@ -1,13 +1,19 @@
 # Account management and browser installation plan
 
-Status: account workspace and installation linking deployed and qualified,
-2026-10-10. The account-management UI and
-[licensing flow](licensing-api.md) are approved. The user clarified that those
-approvals stand; no repeated API approval is required.
-The account workspace and installation-linking slice are live on the website
-and existing development AWS installation;
-billing, browser installation and review eligibility remain future steps.
+Status: plan reviewed against local `main` at `c25aaef`, including merged PRs
+#63–#70. Account workspace and installation linking were deployed and qualified
+on 2026-10-10. The subsequent browser-installer candidate and per-installation
+use changes were deployed experimentally on 2026-10-16; hosted private downloads
+and the guarded update of the existing development installation were verified.
+The website login, Home and installation-form design is now approved following
+annotation review, alongside the existing [licensing flow](licensing-api.md).
+The approved onboarding, account-loading and error-feedback refinements were
+deployed through Amplify on 2026-10-16. A fresh browser-driven AWS installation
+still requires live qualification. Billing and review eligibility remain future
+steps.
 This plan follows the [approved experience](user-experience.md).
+This review verifies repository state, not current live AWS, Clerk or Stripe
+readiness; recheck those dependencies during the relevant qualification slice.
 
 ## Existing foundation
 
@@ -16,8 +22,15 @@ SSM-backed server credentials, DynamoDB contact rate limits and SES. Its
 `/account` now implements the approved account workspace:
 Clerk-authorized purpose changes, saved public GitHub selections, filtering
 and removal, backed by a dedicated DynamoDB table and conditional account
-revisions. The earlier `/get-started` declaration remains a browser preference;
-it never overwrites an existing account declaration automatically. Installation
+revisions. The local 2026-10-16 revision moves use declarations to individual
+installation records in DynamoDB. `/get-started` redirects to `/install`; the
+installation form asks once and reserves its opaque identity and declaration
+atomically with download authorization. It hands that identity to customer AWS,
+which retains it for linking. Legacy account declarations are copied once onto
+legacy installation records using conditional writes; explicit installation
+choices take precedence. The experimental deployment verified private download
+authorization and an update of the existing development installation; it did
+not qualify a fresh AWS deployment. Installation
 linking now implements the four-call API, explicit browser approval, scoped
 Clerk keys, encrypted temporary delivery, customer SecureString storage,
 Disconnect/Reconnect and account-wide original trial storage. Stripe billing
@@ -34,8 +47,23 @@ it did not exercise customer GitHub OAuth sign-in or a new AWS installation.
 Customer AWS already has the packaged installer, image import and guarded
 update flow, GitHub App manifest onboarding, customer-owned GitHub dashboard
 authentication, provider connections, reviewer settings, durable review
-admission and the Resume action. Reuse those behaviors. There is no customer
-browser-installation bootstrap or license admission gate today.
+admission and the Resume action. Reuse those behaviors. The browser-installation
+candidate adds the bootstrap described in [browser installation](browser-installation.md);
+its experimental distribution is deployed, while fresh installation remains
+unqualified.
+There is no license admission gate today.
+
+Recent merges also provide Lambda preparation with bounded Fargate fallback,
+early ECS completion, independent normalization and combination agent settings,
+automatic provider model catalogs and bounded diagnostic-write recovery. Reuse
+their current runtime, lifecycle and evidence paths rather than recreating them
+for browser installation. Normalization and combination each require their
+selected provider's connection; Codex is the legacy/default choice, not a
+mandatory provider. Catalog refresh runs in customer AWS and must preserve
+saved settings and repository inheritance; discovery is not proof of allowance
+or entitlement. See [architecture](architecture.md),
+[provider setup](installation.md#connect-reviewer-accounts) and
+[stage inputs](container-stages.md).
 
 The GitHub identity fetched before preparation currently contains repository,
 head and base identities but not PR author identity. Adding the numeric author
@@ -53,7 +81,7 @@ database, another web framework or customer-to-vendor review telemetry.
 | Data or authority | Canonical owner |
 | --- | --- |
 | Website login identity | Clerk |
-| Account-wide purpose, selected GitHub IDs, installation association, original trial dates | MAR account records |
+| Per-installation use, selected GitHub IDs/public profiles, installation association, original trial dates; planned limited installed-account display metadata | MAR account records |
 | Invoice/payment status, subscription quantity, billing date, cancellation and scheduled reductions | Stripe |
 | Installation key creation/verification/revocation | Clerk, with MAR's registered installation/key association |
 | AWS permissions, GitHub/provider setup, review artifacts, PR-author identity, admission and Resume history | Customer AWS |
@@ -84,18 +112,19 @@ response. Durable job state makes retries and repeated emails measurable.
 
 ## Delivery order
 
-Complete and verify one working slice at a time. A completed slice is not
-permission to commit, deploy or launch a paid service. Obtain request-specific
-authorization when publication is needed. Preserve the existing working
-installation and CLI until its browser replacement is qualified.
+Complete and verify one working slice at a time. Apply the user's active
+commit/deployment/release authorization; a local qualification result does not
+itself authorize publication or a paid launch. Preserve the existing working
+installation and CLI until its browser replacement is qualified. This plan
+review changes documentation only; it does not implement or deploy the installer.
 
 | Step | Build | Completion evidence |
 | --- | --- | --- |
 | 1. Record approved interface (complete) | Document the agreed four-call licensing flow and data boundary | Existing user approval; routine implementation detail requires qualification, not another approval |
 | 2. Account workspace (deployed and qualified) | Implement the approved sidebar, account-purpose persistence, public GitHub lookup, compact account table/filter and real selected-account storage | Real Clerk authorization, cross-account rejection, keyboard/mobile behavior and public/missing email; no simulated payments or connection status |
 | 3. Installation linking (deployed and qualified) | Implement browser approval, private key claim, save-before-verification, Disconnect/Reconnect and account-wide trial storage | Link an existing development installation; lost-response/expiry/concurrency tests; reconnect retains setup, ledger and trial; sign-out does not disconnect |
-| 4. Browser AWS installation | Resolve initial-owner authorization, then package a customer-hosted installer and deployment role; launch from CloudFormation; authenticated progress, completion and restart | Actual AWS approval/Outputs captures; no vendor AWS access; installation and retry reuse the intended stacks/resources; existing image/capacity checks preserved |
-| 5. Connect accounts | Implement the approved GitHub-owner chooser after authorizing discovery; reuse manifest exchange, GitHub dashboard login and provider sign-in | Real personal/org ownership discovery and GitHub approval; credentials delivered directly to customer AWS; interrupted setup resumes without new Apps or overrides |
+| 4. Browser AWS installation | Establish permanent customer endpoints and the intended administrator through AWS approval; support customer-hosted progress and secure App setup before completing deployment | Actual AWS approval/Outputs captures; no vendor AWS access; wrong-account/first-visitor rejection; retry and completion preserve endpoints, resources and capacity safeguards |
+| 5. Connect accounts | Choose a personal App owner or look up an organization by name in customer AWS; reuse manifest exchange, GitHub dashboard login, independent stage selections, provider sign-in and catalogs | GitHub verifies creation permission; credentials delivered directly to customer AWS; retries preserve App identity, saved choices and inheritance; readiness includes each selected stage provider |
 | 6. PR dashboard | Design/approve the deferred PR page, then implement it; Try a review navigates there | Explicit user actions, real repository/PR scope, visible review status/failures and existing Resume behavior; clicking navigation alone starts nothing |
 | 7. Commercial billing | Implement the approved account UI's purchase, additions/replacements/removals, portal, renewal recovery and purpose switching | Stripe test-mode qualification of amounts, paid capacity, recovery deadlines, cancellations and concurrent/boundary cases below |
 | 8. Review eligibility and operations | Check licensing in customer AWS before new agent work and on Resume; add central outage detection and repeating owner email | Real blocked GitHub Check → purchase/reconnect → explicit Resume with completed work preserved; outage grace and notifications demonstrated |
@@ -106,15 +135,155 @@ bootstrap authorization exists. Build account pages incrementally: an
 unimplemented action must be unavailable with an honest explanation, never a
 button that simulates successful billing or connection.
 
+Distribution decision approved on 2026-10-16: use private installation binaries
+and images, with temporary downloads authorized by the existing Clerk website
+account. Record only the MAR account, release and download-request time; this
+records distribution requests, not successful installs or review usage. Cache
+verified release material in customer AWS before interactive setup so download
+expiry does not interrupt it. Do not introduce another login, permanent vendor
+credential in customer AWS, or repository/review telemetry. A non-secret starter
+CloudFormation template describes the approved AWS resources; it grants no
+binary download access by itself.
+
 Release distribution is a browser-installation prerequisite: current private
 GitHub/GHCR release access requires operator credentials. The new installer
 cannot borrow or embed those credentials. Qualify a versioned, checksum/digest
 verified distribution path suitable for customers before enabling the public
 AWS handoff; publishing those artifacts requires explicit authorization.
+Current release automation deliberately keeps packages private and bundle
+validation accepts digest-pinned GHCR references. Customer-accessible bootstrap
+artifacts and all nine image targets therefore need qualification; changing
+distribution cannot be implemented by silently exposing existing packages,
+embedding an operator token or dropping digest verification. Local development
+can proceed before publication, but public installation remains gated on this.
 
 Commercial pricing copy changes to the approved account-based definition when
 the real account interface is implemented. Licensing does not introduce a new
 review prompt, reviewer tool or vendor-access token into an agent container.
+
+## Approved installation flow and privacy boundary
+
+These decisions were approved on 2026-10-11; they are not outstanding questions.
+
+1. Before AWS approval, confirm the intended initial GitHub administrator's
+   public profile and numeric ID. Include that ID in the AWS-approved parameters;
+   customer AWS records it and preserves it through setup and retries. A later
+   username lookup must not change who owns the installation. Opening the setup
+   link first cannot claim administration. Public profile resolution requires
+   no GitHub authorization; keep this setup selection out of the vendor account
+   ledger and logs rather than introducing another retained GitHub association.
+2. The initial AWS deployment establishes the permanent dashboard and webhook
+   endpoints and the resources needed for GitHub setup. Preserve those endpoint
+   resources when completing deployment; no temporary URL migration or second
+   App registration is part of the journey.
+3. In customer-hosted setup, choose a personal App owner or look up an
+   organization by name and confirm its public profile. GitHub verifies the
+   user's creation/installation permission. An organization lookup is not an
+   authorization check, and the existing user-only lookup needs explicit org
+   support. Do not add vendor organization-membership discovery or require a
+   GitHub connection to the website account.
+4. Create the customer-owned GitHub App with the permanent webhook, manifest,
+   sign-in and installation callback addresses. Its credentials return directly
+   to customer AWS. Sign in through that App and verify the authenticated numeric
+   ID against the recorded administrator before granting dashboard administration
+   or allowing privileged setup controls. No temporary website-login handoff.
+5. Complete the review infrastructure behind those endpoints, connect the
+   selected reviewers and stage providers, and connect the MAR billing account
+   through the existing approved linking flow. Make incomplete requirements
+   visible; reviews remain unavailable until required setup is ready. Try a
+   review still navigates to the separately designed PR page and starts nothing.
+
+Customer AWS owns GitHub authentication, App/provider credentials, repository
+access, PR identity and review execution. Central services own the website
+account, billing and licensing state and explicitly selected licensed GitHub
+profiles/IDs. They receive no organization roster or customer code/PR/review
+activity. Optional GitHub website sign-in remains a Clerk login choice, with no
+organization-read requirement. AI providers still receive the material their
+agents process; customer-hosting is not a claim that code never leaves AWS.
+
+After App installation, customer AWS may report only the installed GitHub
+account's numeric ID, login and type for installation display. This is an
+approved, not-yet-implemented addition to the
+[licensing API boundary](licensing-api.md#what-crosses-the-boundary). Bind it to
+the authenticated MAR installation association; define its bounded request,
+update/retry and reconnect behavior before implementation. Neither an anonymous
+pairing request nor its free-text label proves installed-account identity.
+Keep the App owner distinct from the account on which it is installed; this
+display metadata is not a commercial-use trigger or GitHub access grant.
+
+After building the flow, add a brief **Data ownership and privacy** section to
+the single-page marketing website. Enumerate actual vendor-held account/billing
+data, selected licensed GitHub profiles/IDs, limited installation metadata and
+licensing/trial state; explain what remains in customer AWS and what goes to AI
+providers. Include normal sign-in/contact information and network IP/timing
+metadata so the summary does not imply zero data collection. Match the shipped
+API and Clerk/Stripe boundaries. This is deferred website work, not permission
+to publish claims about unimplemented reporting or billing now.
+
+## Browser-installer implementation and qualification
+
+Implement steps 4–5 together where needed for the approved ordering, retaining
+the three visible stages Install in AWS, Connect accounts and Try a review.
+Use existing code boundaries:
+
+| Area | Reuse | Required adaptation/evidence |
+| --- | --- | --- |
+| Release packaging and install safety | `scripts/package-release.mjs`, `internal/install/`, `infrastructure/lib/release.ts` | Customer-accessible versioned bootstrap/images; verified source/destination digests; account/region/ownership and release checks; no borrowed credentials |
+| Endpoints and phased infrastructure | `infrastructure/lib/stack.ts`, `cmd/management/main.go` | Bootstrap-capable handlers and explicit resource ownership; identical URLs before/after completion and retry; no replacement of existing customer endpoints/storage/workflow identities |
+| GitHub setup and administrator binding | `internal/githubonboarding/`, `internal/management/config.go`, `internal/management/handler.go` | Freeze approved numeric administrator; bounded, one-time App exchange; wrong user/replay/race rejection; final callback addresses; GitHub permission verification |
+| Progress and recovery | Existing installer update/interruption code and customer-owned durable storage | Customer AWS owns deployment progress after the browser closes; idempotent restart joins the intended release/attempt and retains App credentials and completed steps |
+| Reviewer and stage readiness | `internal/management/readiness.go`, `internal/reviewsettings/`, `internal/modelcatalog/` | Enabled reviewers plus selected normalizer/combiner providers; real catalog errors/staleness visible; preserve saved choices, overrides and inheritance |
+
+The current endpoints belong to the full `MultiAgentReviewer` application;
+they are not an independent setup facade. The original management startup required
+the auth table and Codex workflow, and the webhook referenced the full review
+machine/deployment. The local candidate derives an endpoint-only template,
+adds bootstrap runtime behavior and uses separate customer-owned build phases;
+it does not call a long CLI coordinator from an HTTP request. Preserve final resource and
+Function URL identities through the bootstrap-to-complete transition. Demonstrate
+the change with synthesized templates/change sets before real installation;
+do not weaken `internal/install/update.go` safety checks to accommodate removals
+or unproven replacements. Keep existing-installation migration distinct from a
+fresh install and prove the existing development installation remains usable.
+
+Before GitHub sign-in exists, expose only the narrowly scoped App-onboarding
+exchange authorized by the AWS-created attempt, including its bounded owner
+lookup/selection and safe read-only setup status. Enforce attempt binding,
+expiration, replay and conflict checks; a generic Outputs link, guessed URL or
+preview cookie grants no authority to replace configuration, read secrets or
+control deployment. If setup expires or the browser state is lost, recovery
+must rely on AWS authority or the already configured App and cannot reset the
+intended administrator or create a duplicate App. New onboarding requests now carry the frozen numeric administrator and selected
+owner identity; configuration does not re-resolve the administrator handle.
+Older CLI attempts without those fields retain their legacy recovery path.
+
+Retain preflight checks before substantial deployment: current fresh installs
+need 103 available unreserved Lambda concurrency slots, and native reviewer
+capacity must cover the configured parallel workload. Recalculate that budget
+if adding reserved setup functions; retain existing image/platform validation,
+resource ownership and exact-release recovery. Show actionable capacity failures
+and preserve completed work; do not describe an unsubmitted quota increase as
+pending approval or successful installation.
+
+Qualification must exercise the real customer-hosted HTTP/AWS boundaries:
+
+- AWS approval and actual Outputs screens; no vendor AWS role or secret URLs in analytics.
+- Same dashboard/webhook addresses through bootstrap, completion, retries and update; real App callbacks reach customer AWS.
+- Intended administrator succeeds; a first visitor, wrong GitHub user, renamed/reassigned username, replayed attempt and concurrent replacement cannot claim ownership.
+- Personal and organization lookup, not-found/rate-limit/unavailable failures, denied GitHub permission and interrupted manifest/installation callbacks.
+- Lost browser state and ambiguous/lost service responses resume the same release/App/installation without overwriting private settings or duplicating work.
+- CloudFormation failure, quota/image failure and partial assets/application update remain visible with exact-release recovery; setup cannot start a review while incomplete.
+- Existing connection, inheritance and independent stage choices survive; provider/catalog failure is distinct from missing configuration or remaining allowance.
+
+Reuse the guarded update lifecycle when browser updates are implemented: pause
+Webhook and Management admission (including connection and catalog-triggered
+work), confirm owned workflows/tasks stop, report **Release interrupted review**,
+and recover partial/reporting failures with the exact release before restoring
+admission. Progress/recovery must remain usable when ordinary Management
+admission is paused. Catalog work now participates in that lifecycle. Do not
+claim an atomic cross-stack update, general rollback engine or automatic
+restart of interrupted reviews. Browser update UI is not a new design scope
+for this installer slice, but its control path must not preclude these guarantees.
 
 ## Billing implementation and qualification
 
@@ -166,7 +335,8 @@ The failed-renewal deadline is anchored once to the unpaid renewal period, not
 to each retry or webhook receipt. Preserve existing covered access for 14 days;
 an initial purchase or added seat gets no unpaid grace. Successful verified
 payment restores eligibility without resetting trial/history. Cancellation
-and account-purpose changes follow the already approved account-wide behavior.
+is explicit in Billing; installation-purpose changes retain the shared subscription,
+selected accounts and original trial, and never affect another installation.
 
 Required Stripe test-mode cases:
 
@@ -176,7 +346,7 @@ Required Stripe test-mode cases:
 - Concurrent tabs and installation actions; renewal while an upgrade is pending; application crash after payment but before assignment; no unexpected refund/credit.
 - Zero selected accounts, next-cycle quantity, canceled renewal and restored renewal; retained paid time does not depend on table filtering.
 - Failed renewal, repeated retries, exact 14-day expiry and later verified recovery; adding capacity during recovery cannot use unpaid time as a paid grant.
-- Switch to non-commercial and back; no trial reset, hidden renewal restart, invoice erasure or cross-account change.
+- Switch one installation to non-commercial and back; other installations, shared seats/subscription, original trial and invoices remain unchanged. Stale edits and another account’s installation IDs are rejected.
 - Duplicate/out-of-order/missed webhooks; forged events and unauthorized portal/purchase requests fail at the public boundary.
 
 Tax configuration, seller/payment account setup and final source-available
@@ -187,7 +357,7 @@ invent legal terms or claim live billing is ready from test-mode results.
 ## Customer-side admission and recovery
 
 Reuse `internal/cloudstage/admission.go`, preparation and the existing
-`internal/reviewprogress` recovery path. Fetch author identity from GitHub with
+`internal/reviewprogress` and `internal/recovery` paths. Fetch author identity from GitHub with
 the same trusted PR identity query. Do not bill the person pushing a commit or
 pressing Resume instead of the PR author. Verify the genuine Dependabot identity
 locally; labels or a similar username are insufficient.
@@ -198,6 +368,26 @@ website account management or customer dashboard Reconnect. Preserve review
 admission/checkpoint state so resolving a license failure allows the same
 logical review to proceed rather than treating it as an already-reviewed head.
 Do not build a second queue or parallel recovery mechanism.
+
+Current recovery generations skip admission and preparation and enter the
+reviewer/stage workflow directly (`infrastructure/lib/stack.ts`, `RecoveryMode`).
+A licensing check only in admission or preparation would therefore miss Resume.
+Insert a narrowly authorized trusted license-control boundary after a genuine
+prepared run exists and before any agent work, and on every Resume before
+unfinished review, normalization or combination work. Establish the existing
+prepared run/recovery root before returning a recoverable licensing denial:
+today `internal/recovery/controller.go` requires that root. Test blocked Check
+→ purchase/reconnect → Resume on the same logical review, without duplicate-head
+rejection or replaying completed work. Dashboard permission uses the clicking
+sender; licensing uses the frozen PR author, never that sender.
+
+Management currently owns the license SSM access. Shared trusted ECS stages,
+including fallback preparation, and provider tasks explicitly deny reads of
+`/multi-agent-reviewer/license/*` and recursive Parameter Store reads. Give the
+trusted licensing-control path only the required access; preserve those denies
+for agent/task roles instead of widening shared policies. Admission/Lambda
+preparation and the current dashboard review-authorizer are not already license
+checks. Keep keys and the licensing ledger outside agent input and artifacts.
 
 For first trial activation, wait until a genuine prepared review has changes,
 persist its start time, then call trial-start from a trusted control step
@@ -231,10 +421,14 @@ Ask the user one material decision at a time, after preparing a concrete
 proposal. Do not reopen agreed pricing, honor-system purpose, per-GitHub-account
 seats, proration, multiple AWS installations or the approved account layout.
 
-1. **Next work, before browser-installer implementation:** Choose initial owner authorization, including secure return/recovery before the GitHub App exists; no CloudFormation output or preview flag may be assumed to be authentication.
-2. **Before the GitHub owner chooser:** Review how personal/organization discovery is authorized before the customer App exists; preserve credentials going directly to customer AWS.
-3. **Before PR-dashboard work:** Design the PR page's scope, navigation and actions; account-table approval does not approve an undesigned PR page.
-4. **Before public paid launch:** Review final commercial-use terms and configure the dedicated Stripe live account/tax settings.
+Initial administrator authorization, installation ordering, organization lookup
+and the vendor data boundary are settled above. Do not reopen them as setup
+questions. Publication access, safe phased resource ownership and real AWS
+qualification are implementation/external readiness gates, not evidence that
+the browser installer is already built.
+
+1. **Before PR-dashboard work:** Design the PR page's scope, navigation and actions; account-table approval does not approve an undesigned PR page.
+2. **Before public paid launch:** Review final commercial-use terms and configure the dedicated Stripe live account/tax settings.
 
 Also verify provider API-key enablement/quotas in the dedicated Clerk
 development application and prepare isolated Stripe test configuration. Secret
@@ -257,12 +451,37 @@ Fix substantive system/recovery defects; improving agent finding quality is
 not this work's objective. Current upstream bundled CLI qualification and all
 required PR checks still apply. Agents never apply `bypass-cli-upgrade`.
 
+## Implementation handoff
+
+The local candidate implements browser installation and the GitHub/provider setup needed to make
+it usable (steps 4–5), pending review and live qualification. Do not implement Stripe, licensing admission, a new PR
+dashboard or marketing privacy copy in that first slice. Keep the latter work
+in this plan instead of dropping it when the installer is complete.
+
+First inspect release packaging and synthesize the bootstrap-to-complete
+resource transition. Resolve artifact access and prove endpoint preservation
+before enabling the website's real AWS handoff. Then implement durable customer
+setup and numeric administrator binding, adapt GitHub onboarding, reuse stage
+readiness/catalogs, and qualify a disposable new installation plus preservation
+of the existing one. Runtime defaults already exist in
+`internal/reviewsettings/settings.go`; reuse them and saved values without
+silently inventing an onboarding roster or overriding customer choices.
+
+Use the existing guided setup/step-navigation design. Capture actual AWS
+approval/Outputs and review any substantive departure from the approved screens
+before presenting it as ready. Keep a temporary tracker with the exact release,
+phase/resource identities, qualification evidence and remaining work. The plan
+is ready to guide implementation; publication and live-install readiness still
+require the evidence and external prerequisites described above.
+
 ## Verified references
 
 - Clerk [API keys](https://clerk.com/docs/guides/development/machine-auth/api-keys): server-issued scopes/claims, identity binding, feature enablement and usage limits; installed SDK includes the required operations. Its secret-retrieval documentation conflicts, so pairing uses a temporary encrypted creation result rather than depending on retrieval.
 - Stripe [pending updates](https://docs.stripe.com/billing/subscriptions/pending-updates), [prorations](https://docs.stripe.com/billing/subscriptions/prorations), [invoice preview](https://docs.stripe.com/api/invoices/create_preview) and [subscription schedules](https://docs.stripe.com/billing/subscriptions/subscription-schedules): payment-gated upgrades, consistent quotes, future quantities and phase-transition behavior.
 - Stripe [webhooks](https://docs.stripe.com/webhooks) and [idempotent requests](https://docs.stripe.com/api/idempotent_requests): signature verification, duplicate/out-of-order delivery and bounded idempotency retention.
 - AWS [CloudFormation quick-create links](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cfn-console-create-stacks-quick-create-links.html): browser approval with prefilled non-secret parameters; this does not authorize the first owner in the new application.
+- AWS [Lambda function URLs](https://docs.aws.amazon.com/lambda/latest/dg/urls-invocation.html): retain the actual URL resources through installation completion; deleting/replacing them is not an address-preserving migration.
+- GitHub [App manifests](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) and [App webhook configuration](https://docs.github.com/en/rest/apps/webhooks): final callback/webhook addresses can be supplied at creation; later webhook updates use the customer's App identity.
 
 These establish available provider mechanisms. They do not establish that the
 MAR integration, billing races or browser bootstrap have been implemented or

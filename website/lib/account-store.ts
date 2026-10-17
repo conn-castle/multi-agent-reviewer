@@ -8,12 +8,12 @@ import {
   type TransactWriteItem,
 } from "@aws-sdk/client-dynamodb";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   AccountError,
   accountConflict,
   type AccountRecord,
   type AccountStore,
-  type AccountUse,
   type AccountWorkspace,
   type GitHubAccount,
 } from "./account.ts";
@@ -62,6 +62,30 @@ function conditionalFailure(error: unknown) {
     reasons?.some((reason) => reason.Code === "ConditionalCheckFailed"),
   );
 }
+function creationConflict(error: unknown) {
+  if (
+    !(error instanceof Error) ||
+    error.name !== "TransactionCanceledException"
+  )
+    return undefined;
+  const reasons = (
+    error as Error & { CancellationReasons?: { Code?: string }[] }
+  ).CancellationReasons;
+  if (
+    !reasons?.length ||
+    !reasons.every((reason) =>
+      ["None", "TransactionConflict", "ConditionalCheckFailed"].includes(
+        reason.Code ?? "",
+      ),
+    )
+  )
+    return undefined;
+  if (reasons.some((reason) => reason.Code === "TransactionConflict"))
+    return "TransactionConflict";
+  if (reasons.some((reason) => reason.Code === "ConditionalCheckFailed"))
+    return "ConditionalCheckFailed";
+  return undefined;
+}
 
 export class DynamoAccountStore implements AccountStore {
   private readonly client: DynamoDBClient;
@@ -81,7 +105,7 @@ export class DynamoAccountStore implements AccountStore {
       )
     ).Item;
   }
-  private async ownerAccount(owner: string): Promise<AccountRecord> {
+  async ownerAccount(owner: string): Promise<AccountRecord> {
     const mapping = await this.get(`owner/${owner}`, "account");
     if (mapping) {
       const saved = await this.get(`account/${text(mapping, "id")}`, "account");
@@ -98,45 +122,54 @@ export class DynamoAccountStore implements AccountStore {
       use: null,
       createdAt: new Date().toISOString(),
     };
-    try {
-      await this.client.send(
-        new TransactWriteItemsCommand({
-          ClientRequestToken: randomUUID(),
-          TransactItems: [
-            {
-              Put: {
-                TableName: this.table,
-                Item: {
-                  ...key(`owner/${owner}`, "account"),
-                  id: { S: account.id },
-                },
-                ConditionExpression: "attribute_not_exists(pk)",
-              },
+    const create = new TransactWriteItemsCommand({
+      ClientRequestToken: randomUUID(),
+      TransactItems: [
+        {
+          Put: {
+            TableName: this.table,
+            Item: {
+              ...key(`owner/${owner}`, "account"),
+              id: { S: account.id },
             },
-            {
-              Put: {
-                TableName: this.table,
-                Item: {
-                  ...key(`account/${account.id}`, "account"),
-                  id: { S: account.id },
-                  owner: { S: owner },
-                  revision: { N: "0" },
-                  createdAt: { S: account.createdAt },
-                },
-                ConditionExpression: "attribute_not_exists(pk)",
-              },
+            ConditionExpression: "attribute_not_exists(pk)",
+          },
+        },
+        {
+          Put: {
+            TableName: this.table,
+            Item: {
+              ...key(`account/${account.id}`, "account"),
+              id: { S: account.id },
+              owner: { S: owner },
+              revision: { N: "0" },
+              createdAt: { S: account.createdAt },
             },
-          ],
-        }),
-      );
-    } catch (error) {
-      if (!conditionalFailure(error)) throw error;
-      // Concurrent first requests must converge on the winning owner mapping.
-      const winner = await this.get(`owner/${owner}`, "account");
-      if (!winner) throw error;
-      return this.ownerAccount(owner);
+            ConditionExpression: "attribute_not_exists(pk)",
+          },
+        },
+      ],
+    });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.client.send(create);
+        return account;
+      } catch (error) {
+        const reason = creationConflict(error);
+        if (!reason) throw error;
+        // A competing first visit can still be committing. Prefer its saved
+        // account; retry only genuine contention, with the same idempotency token.
+        const winner = await this.get(`owner/${owner}`, "account");
+        if (winner) {
+          const saved = await this.account(text(winner, "id"));
+          if (saved.owner !== owner)
+            throw new Error("The account owner mapping is invalid.");
+          return saved;
+        }
+        if (reason !== "TransactionConflict" || attempt === 3) throw error;
+        await delay(25 * 2 ** attempt * (0.5 + Math.random()));
+      }
     }
-    return account;
   }
   async workspace(owner: string): Promise<AccountWorkspace> {
     // Query pages are consistent individually. The revision guards the entire
@@ -161,7 +194,7 @@ export class DynamoAccountStore implements AccountStore {
         github.push(...(page.Items ?? []).map(profileFrom));
         cursor = page.LastEvaluatedKey;
       } while (cursor);
-      const latest = await this.ownerAccount(owner);
+      const latest = await this.account(account.id);
       if (latest.revision === account.revision) {
         github.sort((a, b) => a.login.localeCompare(b.login));
         return { account, github };
@@ -174,26 +207,20 @@ export class DynamoAccountStore implements AccountStore {
     if (!item) throw new Error("The registered licensing account is missing.");
     return accountFrom(item);
   }
-  private revisionUpdate(
-    account: AccountRecord,
-    use?: AccountUse,
-  ): TransactWriteItem {
+  private revisionUpdate(account: AccountRecord): TransactWriteItem {
     return {
       Update: {
         TableName: this.table,
         Key: key(`account/${account.id}`, "account"),
         ConditionExpression: "#owner = :owner AND revision = :revision",
-        UpdateExpression:
-          "SET revision = revision + :one" + (use ? ", #use = :use" : ""),
+        UpdateExpression: "SET revision = revision + :one",
         ExpressionAttributeNames: {
           "#owner": "owner",
-          ...(use ? { "#use": "use" } : {}),
         },
         ExpressionAttributeValues: {
           ":owner": { S: account.owner },
           ":revision": { N: String(account.revision) },
           ":one": { N: "1" },
-          ...(use ? { ":use": { S: use } } : {}),
         },
       },
     };
@@ -210,9 +237,6 @@ export class DynamoAccountStore implements AccountStore {
       if (conditionalFailure(error)) accountConflict();
       throw error;
     }
-  }
-  async changeUse(account: AccountRecord, use: AccountUse) {
-    await this.mutate([this.revisionUpdate(account, use)]);
   }
   async add(account: AccountRecord, profile: GitHubAccount) {
     await this.mutate([

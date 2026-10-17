@@ -54,14 +54,18 @@ func testBundle() Bundle {
 
 func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 	cases := map[string]func(*Bundle){
-		"missing image":  func(b *Bundle) { delete(b.Images, "grok") },
-		"extra image":    func(b *Bundle) { b.Images["other"] = b.Images["grok"] },
-		"mutable tag":    func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/grok:latest" },
-		"other registry": func(b *Bundle) { b.Images["grok"] = "evil.example/grok@sha256:" + strings.Repeat("a", 64) },
-		"empty template": func(b *Bundle) { b.ApplicationTemplate = json.RawMessage(`{}`) },
-		"unversioned":    func(b *Bundle) { b.Version = "latest" },
+		"missing image":              func(b *Bundle) { delete(b.Images, "grok") },
+		"extra image":                func(b *Bundle) { b.Images["other"] = b.Images["grok"] },
+		"mutable tag":                func(b *Bundle) { b.Images["grok"] = "ghcr.io/example/grok:latest" },
+		"other registry":             func(b *Bundle) { b.Images["grok"] = "evil.example/grok@sha256:" + strings.Repeat("a", 64) },
+		"empty template":             func(b *Bundle) { b.ApplicationTemplate = json.RawMessage(`{}`) },
+		"invalid optional bootstrap": func(b *Bundle) { b.BootstrapTemplate = json.RawMessage(`{}`) },
+		"unversioned":                func(b *Bundle) { b.Version = "latest" },
 		"undeclared digest parameter": func(b *Bundle) {
 			b.ApplicationTemplate = applicationTemplate(slices.DeleteFunc(slices.Clone(releaseParameters), func(name string) bool { return name == "ReviewStatusDigest" }))
+		},
+		"undeclared bootstrap digest parameter": func(b *Bundle) {
+			b.BootstrapTemplate = applicationTemplate(slices.DeleteFunc(slices.Clone(releaseParameters), func(name string) bool { return name == "ReviewStatusDigest" }))
 		},
 	}
 	for label, change := range cases {
@@ -80,6 +84,11 @@ func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 	got, err := DecodeBundle(raw)
 	if err != nil || got.ID() != b.ID() {
 		t.Fatalf("valid release: %v", err)
+	}
+	b.BootstrapTemplate = applicationTemplate(releaseParameters)
+	raw, _ = json.Marshal(b)
+	if _, err := DecodeBundle(raw); err != nil {
+		t.Fatalf("valid browser bootstrap: %v", err)
 	}
 	b.Version = "v0.1.1"
 	if b.ID() == got.ID() {

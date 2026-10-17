@@ -100,6 +100,8 @@ type Options struct {
 	Profile, Region, Account      string
 	ReleaseUsername, ReleaseToken string
 	Yes                           bool
+	ImageDirectory                string
+	bootstrap, browser            bool
 }
 
 func AWSConfig(ctx context.Context, opts Options) (aws.Config, error) {
@@ -140,7 +142,20 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	}
 	fmt.Fprintf(out, "Release %s → AWS account %s, region %s\n", b.Version, opts.Account, opts.Region)
 	cfnClient := cloudformation.NewFromConfig(cfg)
-	cfn := &releaseCloud{updateAPI: cfnClient, resources: cfnClient, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), reporter: lambda.NewFromConfig(cfg)}
+	runtime := &releaseCloud{updateAPI: cfnClient, resources: cfnClient, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), reporter: lambda.NewFromConfig(cfg)}
+	var cfn cloudFormationAPI = runtime
+	if opts.browser {
+		cfn = &bootstrapCloud{releaseCloud: runtime, release: b.ID(), template: b.BootstrapTemplate}
+	}
+	applicationID := b.ID()
+	template := b.ApplicationTemplate
+	if opts.bootstrap {
+		if len(b.BootstrapTemplate) == 0 {
+			return fail("bootstrap_unavailable", "release has no browser bootstrap template", nil)
+		}
+		applicationID += "-bootstrap"
+		template = b.BootstrapTemplate
+	}
 	var assetsStack *cfntypes.Stack
 	// Inspect both names before creating anything. Never adopt existing resources
 	// just because they happen to have the expected names.
@@ -150,10 +165,14 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			return err
 		}
 		if stack != nil {
-			if err = checkStack(stack, b.ID()); err != nil {
+			expectedID := b.ID()
+			if stackName == "MultiAgentReviewer" {
+				expectedID = applicationID
+			}
+			if err = checkStack(stack, expectedID); err != nil {
 				return err
 			}
-			if err = checkPendingUpdate(ctx, cfn, stack, b.ID()); err != nil {
+			if err = checkPendingUpdate(ctx, cfn, stack, expectedID); err != nil {
 				return err
 			}
 		}
@@ -165,17 +184,23 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if err != nil {
 		return err
 	}
+	if opts.browser && !opts.bootstrap && existing != nil && releaseID(existing) != b.ID() && releaseID(existing) != b.ID()+"-bootstrap" {
+		return fail("browser_release_mismatch", "browser completion cannot replace a different installed release; use the guarded update process", nil)
+	}
+	if opts.bootstrap && existing != nil && releaseID(existing) != applicationID {
+		return fail("bootstrap_existing_installation", "browser bootstrap cannot replace an existing installation or another release; use the existing dashboard or guarded update", nil)
+	}
 	if existing != nil {
 		if err = checkAssetBindings(assetsStack, existing); err != nil {
 			return err
 		}
 	}
-	if existing != nil && assetsStack != nil && releaseID(assetsStack) == b.ID() && (releaseID(existing) == b.ID() || updating(existing)) {
-		outputs, waitErr := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, b.ID(), out)
+	if existing != nil && assetsStack != nil && releaseID(assetsStack) == b.ID() && (releaseID(existing) == applicationID || updating(existing)) {
+		outputs, waitErr := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewer")}, applicationID, out)
 		if waitErr != nil {
 			return waitErr
 		}
-		if err = requiredApplicationOutputs(outputs); err != nil {
+		if err = phaseOutputs(outputs, opts.bootstrap); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "This exact release is already installed.")
@@ -195,10 +220,41 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	if err != nil {
 		return err
 	}
+	sourceRepository := ""
+	if opts.browser && !opts.bootstrap {
+		if assetsStack == nil {
+			return fail("image_cache_missing", "browser completion requires its existing asset storage", nil)
+		}
+		for _, output := range assetsStack.Outputs {
+			if aws.ToString(output.OutputKey) == "RepositoryUri" {
+				sourceRepository = aws.ToString(output.OutputValue)
+			}
+		}
+		prefix := fmt.Sprintf("%s.dkr.ecr.%s.amazonaws.com/", opts.Account, opts.Region)
+		if !strings.HasPrefix(sourceRepository, prefix) || sourceRepository == prefix {
+			return fail("ecr_destination_mismatch", "browser image cache does not belong to the approved account/region", nil)
+		}
+		authorization, authErr := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
+		if authErr != nil {
+			return awsFailure(ctx, "ecr_authorization_failed", "authorize cached destination images", "ECR", "GetAuthorizationToken", "registry", authErr)
+		}
+		sourceAuth, err = ecrAuthenticator(authorization)
+		if err != nil {
+			return err
+		}
+	}
 	images := map[string]v1.Image{}
 	for _, target := range Targets {
 		fmt.Fprintln(out, "Checking release image", target)
-		images[target], err = readImage(ctx, b.Images[target], sourceAuth)
+		if opts.ImageDirectory != "" {
+			images[target], err = readCachedImage(opts.ImageDirectory, target, b.Images[target])
+		} else {
+			source := b.Images[target]
+			if sourceRepository != "" {
+				source = sourceRepository + "@" + strings.Split(source, "@")[1]
+			}
+			images[target], err = readImage(ctx, source, sourceAuth)
+		}
 		if err != nil {
 			return prefixed(target, err)
 		}
@@ -246,9 +302,9 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 			return prefixed(target, err)
 		}
 	}
-	key := "releases/" + b.ID() + "/application.json"
+	key := "releases/" + applicationID + "/application.json"
 	store := s3.NewFromConfig(cfg)
-	_, err = store.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(assets["Bucket"]), Key: aws.String(key), ExpectedBucketOwner: aws.String(opts.Account), Body: bytes.NewReader(b.ApplicationTemplate), ContentType: aws.String("application/json")})
+	_, err = store.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(assets["Bucket"]), Key: aws.String(key), ExpectedBucketOwner: aws.String(opts.Account), Body: bytes.NewReader(template), ContentType: aws.String("application/json")})
 	if err != nil {
 		return awsFailure(ctx, "template_upload_failed", "upload deployment template", "S3", "PutObject", key, err)
 	}
@@ -257,11 +313,11 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),
 		Parameters:  parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam},
-	}, b.ID(), out)
+	}, applicationID, out)
 	if err != nil {
 		return err
 	}
-	if err = requiredApplicationOutputs(outputs); err != nil {
+	if err = phaseOutputs(outputs, opts.bootstrap); err != nil {
 		return err
 	}
 	if existing == nil {

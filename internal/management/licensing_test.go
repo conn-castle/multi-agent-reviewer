@@ -438,3 +438,28 @@ func TestLicenseLockReleaseFailurePreservesSuccessfulHTTPOutcomeAndLogsExpiry(t 
 		t.Fatal("cleanup lacks safe actionable ERROR diagnostics")
 	}
 }
+
+func TestBrowserInstallationLicenseIdentityIsDurableAndCannotBeReplaced(t *testing.T) {
+	ctx := context.Background()
+	parameters := &privateLicenseParameters{values: map[string]string{}, loseWrite: true}
+	if err := SeedLicenseIdentity(ctx, parameters, qaAccount); err != nil {
+		t.Fatal(err)
+	}
+	connection := &LicenseConnection{Parameters: parameters}
+	id, err := connection.read(ctx, licensePrefix+"installation")
+	if err != nil || id != qaAccount {
+		t.Fatalf("saved identity = %q, %v", id, err)
+	}
+	if err := SeedLicenseIdentity(ctx, parameters, qaAccount); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedLicenseIdentity(ctx, parameters, qaAttempt); err == nil || !strings.Contains(err.Error(), "/install?installation="+qaAccount) {
+		t.Fatalf("mismatched identity did not direct recovery to the original installation: %v", err)
+	}
+	if err := SeedLicenseIdentity(ctx, parameters, "invalid"); err == nil {
+		t.Fatal("accepted an invalid installation identity")
+	}
+	if parameters.values[licensePrefix+"installation"] != qaAccount {
+		t.Fatal("identity changed")
+	}
+}

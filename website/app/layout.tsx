@@ -16,6 +16,11 @@ const authElements = {
     lineHeight: "1.25",
     letterSpacing: "-0.5px",
   },
+  headerSubtitle: {
+    fontSize: "15px",
+    lineHeight: "1.5",
+    marginTop: "8px",
+  },
   socialButtons: {
     display: "flex",
     flexDirection: "column",

@@ -43,7 +43,7 @@ failures are not automatically retried. No tests send email or prove live delive
 
 ## Account workspace
 
-`/account` implements the approved sidebar, account-purpose confirmation,
+`/account` implements the approved sidebar, installation-specific use management,
 public GitHub profile lookup, saved selections, filtering and confirmed removal.
 Clerk authenticates the owner for every account API call; the client cannot
 select another account ID or supply its own profile details. Numeric GitHub IDs
@@ -64,8 +64,9 @@ Selections do not purchase or grant paid seats. Sign-in, navigation and purpose
 changes never start a trial. The current slice has no Stripe purchases; billing
 actions are unavailable with clear explanations. Installation linking is
 implemented as described below.
-The existing customer AWS dashboard remains separate. Returning to non-commercial
-use retains selections; commercial checkout and cancellation will be implemented
+The existing customer AWS dashboard remains separate. Use is saved on each installation
+record, allowing mixed commercial and non-commercial installations in one MAR account.
+Changing one declaration retains shared seats, subscription and original trial; commercial checkout and cancellation will be implemented
 before this workspace can manage a real paid subscription.
 
 The normal tests qualify the account HTTP boundary. Storage integration tests
@@ -365,7 +366,7 @@ The website is deployed at [multiagentreviewer.com](https://multiagentreviewer.c
 from the `website-preview` branch, in the dedicated production account
 `555566667777`, region `us-east-1`. It shows coming soon by default; open
 [preview](https://multiagentreviewer.com/?preview=1) to see the approved marketing
-pages, sample reviews, use declaration, installation introduction, contact form,
+pages, sample reviews, installation with its use declaration, contact form,
 and Clerk account routes. [Close preview](https://multiagentreviewer.com/?preview=0)
 returns to coming soon.
 
@@ -378,8 +379,10 @@ launch. In this account's SES sandbox, the configured contact recipient must be
 verified. Google public-launch configuration and DNSSEC restoration remain
 separate prerequisites described above.
 
-The installation introduction explicitly states that browser installation is
-not available yet and links to the existing installation guide. No AWS
-resources, reviews, trials, subscriptions, or payments are created by this
-website. Final privacy/legal documents, AWS onboarding, dashboard design, and
-Stripe checkout remain separate work in the agreed sequence.
+Browser installation is implemented through Clerk-authorized private downloads
+and customer-approved AWS infrastructure. The handoff stays unavailable until
+the operator configures a qualified release; see [browser installation](../docs/browser-installation.md)
+for the API boundary, distribution setup, recovery and required live qualification.
+The website receives no customer AWS role or provider/repository credentials.
+Download authorization does not begin a trial. Stripe checkout, licensing
+admission and the PR dashboard remain deferred.

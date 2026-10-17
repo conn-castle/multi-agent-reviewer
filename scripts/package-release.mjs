@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
+import { bootstrapTemplate } from "./browser-bootstrap.mjs";
 
 // The single list of release image targets; release.yml and the package
 // privacy gate read it from here. checkImageParameters ties it to the stack.
@@ -103,6 +104,7 @@ function main(args) {
     application_template: JSON.parse(fs.readFileSync(path.join(assembly, "MultiAgentReviewer.template.json"), "utf8")),
   };
   checkImageParameters(bundle.application_template);
+  bundle.bootstrap_template = bootstrapTemplate(bundle.application_template);
   const source = fs.mkdtempSync(path.join(out, "build-"));
   for (const entry of ["go.mod", "go.sum", "internal", "cmd/mar"]) {
     fs.cpSync(path.join(root, entry), path.join(source, entry), { recursive: true });

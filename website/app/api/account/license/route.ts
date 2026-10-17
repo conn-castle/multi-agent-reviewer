@@ -15,11 +15,9 @@ export async function GET() {
         error: "sign_in_required",
         message: "Sign in to see your account's licensing.",
       });
-    const { account } = await accountStore().workspace(owner);
+    const account = await accountStore().ownerAccount(owner);
     return json(200, {
-      license: account.use
-        ? await (await licensing()).license({ account: account.id })
-        : null,
+      trial: await (await licensing()).accountTrial(account.id),
     });
   });
 }

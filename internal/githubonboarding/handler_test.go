@@ -529,3 +529,94 @@ func TestSetupSendsFailedAttemptToInstallerRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestCallbackKeepsOneManifestCodeAcrossUncertainConversion(t *testing.T) {
+	h, p, g, state, _ := fixture(t)
+	g.err = errors.New("transport failure")
+	first := httptest.NewRecorder()
+	h.ServeHTTP(first, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=original", nil))
+	if first.Code != 502 || g.calls != 1 {
+		t.Fatalf("unexpected first outcome: %d %d", first.Code, g.calls)
+	}
+	other := httptest.NewRecorder()
+	h.ServeHTTP(other, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=different-app", nil))
+	if other.Code != 409 || g.calls != 1 {
+		t.Fatal("a second App conversion replaced an uncertain first conversion")
+	}
+	setup := httptest.NewRecorder()
+	h.ServeHTTP(setup, httptest.NewRequest("GET", "https://management.example/github/setup?state="+state, nil))
+	if setup.Code != 409 || strings.Contains(setup.Body.String(), `name="manifest"`) || !strings.Contains(setup.Body.String(), "original GitHub callback") {
+		t.Fatalf("uncertain conversion offered another App: %d %s", setup.Code, setup.Body.String())
+	}
+	g.err = nil
+	retry := httptest.NewRecorder()
+	h.ServeHTTP(retry, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=original", nil))
+	if retry.Code != 303 || g.calls != 2 || p.values[path(state, "result")] == "" {
+		t.Fatalf("same-code recovery failed: %d %d", retry.Code, g.calls)
+	}
+}
+
+// Model SSM's ciphertext-on-read behavior instead of letting the memory fake
+// silently decrypt every parameter. Non-secret markers must survive a retry.
+type encryptedMarkers struct {
+	*memoryParameters
+	secure map[string]bool
+}
+
+func (p *encryptedMarkers) PutParameter(ctx context.Context, in *ssm.PutParameterInput, opts ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	out, err := p.memoryParameters.PutParameter(ctx, in, opts...)
+	if err == nil {
+		p.secure[aws.ToString(in.Name)] = in.Type == types.ParameterTypeSecureString
+	}
+	return out, err
+}
+func (p *encryptedMarkers) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	out, err := p.memoryParameters.GetParameter(ctx, in, opts...)
+	if err == nil && p.secure[aws.ToString(in.Name)] && !aws.ToBool(in.WithDecryption) {
+		out.Parameter.Value = aws.String("opaque encrypted value")
+	}
+	return out, err
+}
+func TestSameManifestCodeRetriesWithSSMEncryptionSemantics(t *testing.T) {
+	h, p, g, state, _ := fixture(t)
+	h.Parameters = &encryptedMarkers{memoryParameters: p, secure: map[string]bool{}}
+	g.err = errors.New("transient GitHub failure")
+	target := "https://management.example/github/manifest/callback?state=" + state + "&code=original"
+	first := httptest.NewRecorder()
+	h.ServeHTTP(first, httptest.NewRequest("GET", target, nil))
+	if first.Code != 502 {
+		t.Fatal(first.Code)
+	}
+	g.err = nil
+	retry := httptest.NewRecorder()
+	h.ServeHTTP(retry, httptest.NewRequest("GET", target, nil))
+	if retry.Code != 303 {
+		t.Fatalf("legitimate retry rejected after encrypted marker read: %d %s", retry.Code, retry.Body.String())
+	}
+}
+
+func TestRejectedConversionRetainsUncertainClaimAndNamesSafeRecovery(t *testing.T) {
+	h, p, g, state, _ := fixture(t)
+	// A previous accepted conversion may have lost its response. GitHub's
+	// subsequent 404/422 cannot prove that no credentials were ever issued.
+	g.err = errors.New("response lost")
+	first := httptest.NewRecorder()
+	h.ServeHTTP(first, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=original", nil))
+	for _, status := range []int{404, 422} {
+		g.err = &Error{Reason: "github_rejected", Operation: "convert_manifest", HTTPStatus: status, Message: "GitHub rejected the code"}
+		retry := httptest.NewRecorder()
+		h.ServeHTTP(retry, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=original", nil))
+		if retry.Code != 502 || !strings.Contains(retry.Body.String(), "Inspect the existing GitHub App and saved setup in AWS") {
+			t.Fatalf("permanent rejection omitted actionable recovery: %d %s", retry.Code, retry.Body.String())
+		}
+		if p.values[path(state, "conversion")] == "" {
+			t.Fatal("rejection erased an uncertain conversion")
+		}
+		other := httptest.NewRecorder()
+		before := g.calls
+		h.ServeHTTP(other, httptest.NewRequest("GET", "https://management.example/github/manifest/callback?state="+state+"&code=another-app", nil))
+		if other.Code != 409 || g.calls != before {
+			t.Fatal("rejection permitted a second App conversion")
+		}
+	}
+}

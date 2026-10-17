@@ -1,7 +1,4 @@
-import type { Metadata } from "next";
-import UseDeclaration from "../../components/UseDeclaration";
-
-export const metadata: Metadata = { title: "Get started" };
+import { redirect } from "next/navigation";
 
 export default async function GetStarted({
   searchParams,
@@ -9,11 +6,9 @@ export default async function GetStarted({
   searchParams: Promise<{ purpose?: string }>;
 }) {
   const { purpose } = await searchParams;
-  return (
-    <UseDeclaration
-      initialPurpose={
-        purpose === "commercial" || purpose === "noncommercial" ? purpose : ""
-      }
-    />
+  redirect(
+    purpose === "commercial" || purpose === "noncommercial"
+      ? `/install?purpose=${purpose}`
+      : "/install",
   );
 }

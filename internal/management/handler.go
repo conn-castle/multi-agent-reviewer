@@ -28,19 +28,25 @@ const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
-	Catalog     *ModelCatalog
-	Settings    reviewsettings.Store
-	Connections *Connections
-	Licensing   *LicenseConnection
-	Readiness   func(context.Context) (InstallationStatus, error)
-	Store       Store
-	GitHub      GitHub
-	Onboarding  http.Handler
-	Config      func(context.Context) (Config, error)
-	Now         func() time.Time
+	Setup         http.Handler
+	Bootstrap     bool
+	CompleteSetup func(context.Context) error
+	SetupReady    func(context.Context) (bool, error)
+	Catalog       *ModelCatalog
+	Settings      reviewsettings.Store
+	Connections   *Connections
+	Licensing     *LicenseConnection
+	Readiness     func(context.Context) (InstallationStatus, error)
+	Store         Store
+	GitHub        GitHub
+	Onboarding    http.Handler
+	Config        func(context.Context) (Config, error)
+	Now           func() time.Time
 }
 
 type page struct {
+	Bootstrap            bool
+	SetupReady           bool
 	Settings             *settingsView
 	Title, Message, CSRF string
 	User, Owner          User
@@ -149,6 +155,18 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/setup/") && r.URL.Path != "/setup/complete" {
+		if h.Setup != nil {
+			h.Setup.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/setup" && r.Method == "GET" {
+			http.Redirect(w, r, "/", 303)
+			return
+		}
+		reject(ctx, w, 404, "page_not_found", "This page does not exist.")
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/github/") {
 		if h.Onboarding == nil {
 			reject(ctx, w, 404, "page_not_found", "This page does not exist.")
@@ -164,6 +182,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := h.Config(ctx)
 	if errors.Is(err, ErrMissing) {
+		if h.Setup != nil && r.Method == "GET" && r.URL.Path == "/" {
+			http.Redirect(w, r, "/setup", 303)
+			return
+		}
 		// Setup in progress, not a failure: the operator has not run mar
 		// github connect yet.
 		slog.InfoContext(ctx, "management_setup_incomplete", "reason", "config_missing", "response_status", 503)
@@ -223,7 +245,21 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(ctx, w, 403, "csrf_mismatch", "This form has expired. Reload the page and try again.")
 		return
 	}
+	if h.Bootstrap && r.URL.Path != "/" && r.URL.Path != "/auth/logout" && r.URL.Path != "/setup/complete" {
+		reject(ctx, w, 409, "setup_incomplete", "Complete installation before configuring reviews.")
+		return
+	}
 	switch {
+	case r.URL.Path == "/setup/complete" && r.Method == "POST":
+		if h.CompleteSetup == nil || s.User.ID != c.Owner.ID {
+			reject(ctx, w, 403, "setup_owner_required", "Only the AWS-approved installation owner may complete setup.")
+			return
+		}
+		if err := h.CompleteSetup(ctx); err != nil {
+			unavailable(ctx, w, "setup_completion_failed", err)
+			return
+		}
+		render(ctx, w, 202, page{Title: "Completing your AWS installation", Message: "AWS is deploying the review infrastructure behind these permanent endpoints. Closing this page does not stop it. Refresh the workspace to see progress.", BackURL: "/setup"})
 	case r.URL.Path == "/license":
 		h.licenseConnection(w, r, c, s)
 	case r.URL.Path == "/settings/models" || r.URL.Path == "/settings/models/refresh":
@@ -481,7 +517,14 @@ func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record
 		return
 	}
 	sort.Slice(grants, func(i, j int) bool { return grants[i].User.Login < grants[j].User.Login })
-	p := page{Title: "Your workspace", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate, HasConnections: h.Connections != nil}
+	p := page{Title: "Your workspace", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate, Bootstrap: h.Bootstrap, HasConnections: h.Connections != nil}
+	if h.Bootstrap && h.SetupReady != nil {
+		p.SetupReady, err = h.SetupReady(r.Context())
+		if err != nil {
+			unavailable(r.Context(), w, "setup_readiness_failed", err)
+			return
+		}
+	}
 	if h.Connections != nil {
 		h.readiness(r.Context(), &p)
 	}

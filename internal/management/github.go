@@ -173,15 +173,24 @@ func (g GitHub) request(ctx context.Context, method, endpoint, token string, for
 }
 
 func (g GitHub) Lookup(ctx context.Context, name string) (User, error) {
+	return g.LookupAccount(ctx, name, "User")
+}
+
+// LookupAccount resolves only a public profile of the requested type. It does
+// not prove organization membership or authority to create/install an App.
+func (g GitHub) LookupAccount(ctx context.Context, name, kind string) (User, error) {
 	var user User
 	if !ValidUsername(name) {
-		return user, rejectedBy("username_invalid", "enter a GitHub username, not an email or URL")
+		return user, rejectedBy("username_invalid", "enter a GitHub account name, not an email or URL")
+	}
+	if kind != "User" && kind != "Organization" {
+		return user, rejectedBy("account_type_invalid", "choose a personal account or an organization")
 	}
 	if err := g.request(ctx, "GET", g.APIURL+"/users/"+name, "", nil, &user); err != nil {
 		return user, err
 	}
-	if !user.valid() || !strings.EqualFold(name, user.Login) {
-		return User{}, rejectedBy("account_not_user", "GitHub account is not a matching user")
+	if user.ID <= 0 || user.Type != kind || !ValidUsername(user.Login) || !strings.EqualFold(name, user.Login) {
+		return User{}, rejectedBy("account_not_user", "GitHub account does not match the requested profile type")
 	}
 	return user, nil
 }

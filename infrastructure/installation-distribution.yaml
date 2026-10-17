@@ -1,0 +1,77 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private MAR runtime distribution; only the non-secret CloudFormation starter is public.
+Parameters:
+  WebsiteComputeRoleName:
+    Type: String
+    Description: Existing Amplify compute role; no new website or identity system.
+  ReleaseManifest:
+    Type: String
+    Default: '{"qualified":false}'
+    Description: Qualified release metadata with immutable S3 object version IDs and checksums. Keep unqualified until live installation checks pass.
+Resources:
+  Downloads:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+  DownloadPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Downloads
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt Downloads.Arn
+              - !Sub '${Downloads.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: PublicNonSecretStarterOnly
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${Downloads.Arn}/bootstrap/*/starter.json'
+  CurrentRelease:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /multi-agent-reviewer/website/installation-release
+      Type: String
+      Value: !Ref ReleaseManifest
+  WebsiteDownloadAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: MarPrivateInstallationDownloads
+      Roles: [!Ref WebsiteComputeRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/multi-agent-reviewer/website/installation-release'
+          - Effect: Allow
+            Action: s3:GetObjectVersion
+            Resource: !Sub '${Downloads.Arn}/releases/*'
+Outputs:
+  DownloadBucket:
+    Value: !Ref Downloads
+  ReleaseParameter:
+    Value: !Ref CurrentRelease
