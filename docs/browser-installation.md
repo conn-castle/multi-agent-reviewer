@@ -28,6 +28,23 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
    the existing dashboard flows. Saved defaults/overrides/catalog behavior stays
    unchanged. Connection checks do not start reviews or prove remaining usage.
 
+For AWS sign-in, the installation form supports the standard AWS console or
+IAM Identity Center (SSO). SSO asks for the AWS-hosted access portal URL and the
+12-digit target account ID, then opens an AWS console shortcut with the complete
+installation destination. AWS handles authentication and role selection; MAR
+does not specify a role. Portal/account inputs remain in browser state and are
+not sent to the vendor API or saved as account metadata.
+
+Portal validation accepts commercial AWS `*.awsapps.com/start` and regional
+IAM Identity Center portal formats. It requires HTTPS, rejects credentials,
+nonstandard ports, unrelated hosts and unexpected paths, and normalizes the
+portal base while dropping pasted query/fragment navigation. The generated
+shortcut supplies the explicitly entered account and installation destination.
+Custom company redirect domains must use their underlying AWS-hosted portal URL.
+Validation happens before installation reservation/download authorization.
+Browser tests intercept the external handoff; live SSO role selection and
+destination preservation still require qualification with real AWS sign-in.
+
 The PR page and its **Try a review** destination remain deferred. The installer
 does not add a placeholder review action, billing or licensing admission.
 

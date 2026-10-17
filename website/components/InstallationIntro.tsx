@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { readJSONResponse } from "../lib/client-response";
+import { awsSSOConsoleURL, parseAWSSSO } from "../lib/aws-sso";
 
 type Profile = { id: number; login: string };
 type Workspace = {
@@ -83,6 +84,9 @@ export default function InstallationIntro({
     [profile, setProfile] = useState<Profile | null>(null),
     [confirmed, setConfirmed] = useState(false),
     [region, setRegion] = useState("us-east-1"),
+    [awsSignIn, setAWSSignIn] = useState("console"),
+    [ssoPortal, setSSOPortal] = useState(""),
+    [awsAccountId, setAWSAccountId] = useState(""),
     [started, setStarted] = useState(false);
   const busy = pending !== null;
   const returnParameters = new URLSearchParams();
@@ -174,6 +178,9 @@ export default function InstallationIntro({
     setPending("install");
     setInstallError("");
     try {
+      // Validate before reserving an installation or issuing download access.
+      const sso =
+        awsSignIn === "sso" ? parseAWSSSO(ssoPortal, awsAccountId) : null;
       const release = await request("/api/account/install", {
         use: purpose,
         confirmed: true,
@@ -200,7 +207,7 @@ export default function InstallationIntro({
         "",
         `/install?installation=${release.installation_id}`,
       );
-      window.location.assign(target);
+      window.location.assign(sso ? awsSSOConsoleURL(sso, target) : target);
     } catch (error) {
       setInstallError(
         error instanceof Error
@@ -459,6 +466,68 @@ export default function InstallationIntro({
               aria-labelledby="installation-aws-title"
             >
               <h2 id="installation-aws-title">Review your AWS destination</h2>
+              <div className="install-field">
+                <label htmlFor="installation-aws-sign-in">
+                  AWS sign-in method
+                </label>
+                <select
+                  id="installation-aws-sign-in"
+                  value={awsSignIn}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setAWSSignIn(event.target.value);
+                    setInstallError("");
+                  }}
+                >
+                  <option value="console">AWS console</option>
+                  <option value="sso">AWS IAM Identity Center (SSO)</option>
+                </select>
+              </div>
+              {awsSignIn === "sso" && (
+                <>
+                  <div className="install-field" style={{ maxWidth: "none" }}>
+                    <label htmlFor="installation-sso-portal">
+                      AWS SSO portal URL
+                    </label>
+                    <input
+                      id="installation-sso-portal"
+                      type="url"
+                      autoComplete="off"
+                      maxLength={2048}
+                      placeholder="https://your-company.awsapps.com/start"
+                      value={ssoPortal}
+                      disabled={busy}
+                      onChange={(event) => {
+                        setSSOPortal(event.target.value);
+                        setInstallError("");
+                      }}
+                    />
+                  </div>
+                  <div className="install-field">
+                    <label htmlFor="installation-aws-account">
+                      AWS account ID
+                    </label>
+                    <input
+                      id="installation-aws-account"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      placeholder="123456789012"
+                      value={awsAccountId}
+                      disabled={busy}
+                      onChange={(event) => {
+                        setAWSAccountId(event.target.value);
+                        setInstallError("");
+                      }}
+                    />
+                  </div>
+                  <p className="install-aws-note">
+                    Sign in through your AWS portal and choose a role with
+                    installation permissions. AWS then opens this installation
+                    in the account above. Your portal URL and account ID stay in
+                    this browser.
+                  </p>
+                </>
+              )}
               <div className="install-field">
                 <label htmlFor="installation-region">AWS region</label>
                 <select
