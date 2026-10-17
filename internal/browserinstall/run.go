@@ -53,6 +53,20 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if result != nil && owned {
 			reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer cancel()
+			if opts.Phase == "bootstrap" {
+				var current githubonboarding.BrowserProgress
+				readErr := githubonboarding.ReadSetup(reportCtx, p, "progress", &current)
+				if readErr != nil && !errors.Is(readErr, management.ErrMissing) {
+					slog.ErrorContext(reportCtx, "browser_install_status_failed", "reason", "progress_read_failed", "error_type", fmt.Sprintf("%T", readErr), "message", "Saved installation progress could not be checked and was preserved. Inspect SSM access and workflow/build logs before retrying renewal.")
+					return
+				}
+				if readErr == nil && current.Phase != "downloading" && current.Phase != "installing" && current.Phase != "failed" {
+					// Renewal failures must not erase later setup or deployment
+					// progress, including when the original approval was not used.
+					slog.ErrorContext(reportCtx, "browser_install_renewal_failed", "reason", "later_progress_preserved", "saved_phase", current.Phase, "message", "Setup-link renewal failed; existing installation progress was preserved. Inspect the workflow/build logs and retry renewal using the original approval.")
+					return
+				}
+			}
 			message := "Installation stopped. Inspect the workflow and build logs in AWS. Resume GitHub setup or Complete installation from the dashboard; if the initial AWS stack failed, restart installation from the website. Completed configuration is retained."
 			var installationError *install.Error
 			if errors.As(result, &installationError) && installationError.Reason == "lambda_quota_insufficient" {

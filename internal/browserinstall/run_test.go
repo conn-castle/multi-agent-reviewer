@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -67,7 +68,10 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		"/multi-agent-reviewer/setup/progress":         `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`,
 		"/multi-agent-reviewer/license/installation":   installation,
 		"/multi-agent-reviewer/github-app/private-key": "synthetic-retained-credential",
+		"/multi-agent-reviewer/setup/selection":        `{"id":9,"login":"approved-org","type":"Organization"}`,
+		"/multi-agent-reviewer/setup/complete":         `"` + release + `"`,
 	}
+	describeFailure, progressReadFailure := false, false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		target := r.Header.Get("X-Amz-Target")
 		if strings.HasSuffix(target, ".GetParameter") || strings.HasSuffix(target, ".PutParameter") {
@@ -81,6 +85,11 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 			if strings.HasSuffix(target, ".GetParameter") {
+				if progressReadFailure && request.Name == "/multi-agent-reviewer/setup/progress" {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
+					return
+				}
 				value, ok := values[request.Name]
 				if !ok {
 					w.WriteHeader(400)
@@ -105,6 +114,11 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		case "GetCallerIdentity":
 			fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/customer-deployer</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`)
 		case "DescribeStacks":
+			if describeFailure {
+				w.WriteHeader(500)
+				fmt.Fprint(w, `<ErrorResponse><Error><Type>Receiver</Type><Code>InternalFailure</Code><Message>Temporary synthetic failure</Message></Error></ErrorResponse>`)
+				return
+			}
 			fmt.Fprint(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-10-16T00:00:00Z</CreationTime><Outputs><member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://customer.example/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`)
 		default:
 			t.Errorf("renewal unexpectedly required %s", r.Form.Get("Action"))
@@ -117,6 +131,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("AWS_ENDPOINT_URL", server.URL)
 	t.Setenv("MAR_INSTALL_EXECUTION", "")
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
 	start := time.Now()
 	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, AdminLogin: "approved-admin", ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), Callback: Callback{RequestID: "setup-link-renewal"}})
 	if err != nil {
@@ -170,6 +185,93 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	if values["/multi-agent-reviewer/setup/identity"] != identity || values["/multi-agent-reviewer/setup/cache"] != cache || values["/multi-agent-reviewer/license/installation"] != installation || values["/multi-agent-reviewer/github-app/private-key"] != "synthetic-retained-credential" {
 		t.Fatal("renewal replaced surviving approval, identity, cache or credentials")
 	}
+	approved := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, AdminLogin: "approved-admin", ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), Callback: Callback{RequestID: "setup-link-renewal"}}
+	retained := map[string]string{}
+	for key, value := range values {
+		if !strings.HasSuffix(key, "/progress") && !strings.HasSuffix(key, "/attempt") && !strings.Contains(key, "/bootstrap-result/") {
+			retained[key] = value
+		}
+	}
+	var logs bytes.Buffer
+	originalLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(originalLogger) })
+	for _, phase := range []string{"connect_github", "connecting_github", "confirm_installation", "completing", "complete"} {
+		for _, failure := range []string{"seed_mismatch", "describe_unavailable", "progress_unavailable", "progress_invalid"} {
+			t.Run(phase+"/"+failure, func(t *testing.T) {
+				savedProgress := `{"phase":"` + phase + `","message":"Retained later progress","release":"` + release + `"}`
+				if failure == "progress_invalid" {
+					savedProgress = `{unreadable saved progress`
+				}
+				values["/multi-agent-reviewer/setup/progress"] = savedProgress
+				opts := approved
+				describeFailure = failure == "describe_unavailable"
+				progressReadFailure = failure == "progress_unavailable"
+				if failure == "seed_mismatch" || failure == "progress_unavailable" {
+					opts.Installation = "8a9683eb-20a2-4004-8db1-6ce6e098f980"
+				}
+				logs.Reset()
+				err := Run(context.Background(), opts)
+				if err == nil {
+					t.Fatal("failed renewal reported success")
+				}
+				if failure == "seed_mismatch" && !strings.Contains(err.Error(), "install?installation="+installation) {
+					t.Fatalf("original identity recovery missing: %v", err)
+				}
+				if values["/multi-agent-reviewer/setup/progress"] != savedProgress {
+					t.Fatalf("failed renewal overwrote later/unknown progress: %s", values["/multi-agent-reviewer/setup/progress"])
+				}
+				reason := "later_progress_preserved"
+				if failure == "progress_unavailable" || failure == "progress_invalid" {
+					reason = "progress_read_failed"
+				}
+				if !strings.Contains(logs.String(), `"level":"ERROR"`) || !strings.Contains(logs.String(), `"reason":"`+reason+`"`) || !strings.Contains(logs.String(), "Inspect") {
+					t.Fatalf("failure lacked actionable progress-preservation log: %s", logs.String())
+				}
+				for key, value := range retained {
+					if values[key] != value {
+						t.Fatalf("failed renewal changed retained setup: %s", key)
+					}
+				}
+				describeFailure, progressReadFailure = false, false
+				if failure != "progress_invalid" {
+					if err := Run(context.Background(), approved); err != nil {
+						t.Fatal(err)
+					}
+					if values["/multi-agent-reviewer/setup/progress"] != savedProgress {
+						t.Fatal("successful renewal after failure rolled progress back")
+					}
+				}
+			})
+		}
+	}
+	for _, phase := range []string{"missing", "downloading", "installing", "failed"} {
+		t.Run("initial_failure/"+phase, func(t *testing.T) {
+			values = map[string]string{
+				"/multi-agent-reviewer/setup/identity":       identity,
+				"/multi-agent-reviewer/license/installation": installation,
+			}
+			if phase != "missing" {
+				values["/multi-agent-reviewer/setup/progress"] = `{"phase":"` + phase + `","release":"` + release + `"}`
+			}
+			opts := approved
+			opts.Token = "invalid"
+			if err := Run(context.Background(), opts); err == nil {
+				t.Fatal("initial bootstrap failure reported success")
+			}
+			var progress struct{ Phase, Message string }
+			if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
+				t.Fatal(err)
+			}
+			if progress.Phase != "failed" || !strings.Contains(progress.Message, "Installation stopped") {
+				t.Fatalf("true bootstrap failure hidden: %+v", progress)
+			}
+			if values["/multi-agent-reviewer/setup/identity"] != identity || values["/multi-agent-reviewer/license/installation"] != installation {
+				t.Fatal("initial failure changed approved identity")
+			}
+		})
+	}
+
 }
 
 type releaseTransport func(*http.Request) (*http.Response, error)

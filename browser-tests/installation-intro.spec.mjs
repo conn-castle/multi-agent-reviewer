@@ -64,7 +64,7 @@ async function administrator(page) {
     .click();
   await page
     .getByRole("checkbox", {
-      name: "This is the GitHub account that will administer my installation.",
+      name: /This is the GitHub account (that will administer my installation|originally approved for this AWS setup)/,
     })
     .check();
 }
@@ -284,7 +284,26 @@ test("retry reads its saved installation declaration without asking again", asyn
     }),
   ).toBeVisible();
   await expect(page.getByRole("radio")).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", {
+      name: "Confirm your original installation administrator",
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      "AWS rejects a different account to protect existing setup.",
+      { exact: false },
+    ),
+  ).toBeVisible();
   await administrator(page);
+  await expect(
+    page.getByText("GitHub account ID:", { exact: false }),
+  ).toContainText("123");
+  await expect(
+    page.getByRole("checkbox", {
+      name: "This is the GitHub account originally approved for this AWS setup.",
+    }),
+  ).toBeChecked();
   let sent;
   await page.route("**/api/account/install", async (r) => {
     sent = r.request().postDataJSON();

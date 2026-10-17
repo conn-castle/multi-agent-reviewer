@@ -38,6 +38,13 @@ replace customer licensing identity or ask the use question again. The browser
 also retains this retry URL when handing off to AWS. After linking begins,
 continue recovery from the existing AWS dashboard instead.
 
+When recreating a failed starter, retry must use its original GitHub
+administrator. Compare the lookup's numeric account ID with **AdminID** in the
+original MarBrowserSetup stack's Parameters; a renamed GitHub account retains
+its numeric ID. The website does not retain this selection and cannot verify
+that match for the customer. Existing successful starters renew their link
+through the AWS workflow using the approved environment instead.
+
 The initial qualified release metadata is saved with new installation reservations,
 so publishing a newer release cannot silently change a retry's images or checksums.
 The current distribution readiness gate still applies: pausing or disabling

@@ -367,8 +367,18 @@ export default function InstallationIntro({
               aria-labelledby="installation-admin-title"
             >
               <h2 id="installation-admin-title">
-                Choose your installation administrator
+                {installationId
+                  ? "Confirm your original installation administrator"
+                  : "Choose your installation administrator"}
               </h2>
+              {installationId && (
+                <p>
+                  Use the GitHub account originally approved in AWS. Check
+                  AdminID in your MarBrowserSetup stack&apos;s Parameters tab
+                  and compare it with the account ID shown below. AWS rejects a
+                  different account to protect existing setup.
+                </p>
+              )}
               <p>
                 This GitHub account will own the dashboard. You can sign into
                 the MAR website using Google or email; GitHub verifies dashboard
@@ -424,6 +434,11 @@ export default function InstallationIntro({
                       @{profile.login}
                     </a>
                   </p>
+                  {installationId && (
+                    <p>
+                      GitHub account ID: <code>{profile.id}</code>
+                    </p>
+                  )}
                   <label className="confirm">
                     <input
                       type="checkbox"
@@ -431,8 +446,9 @@ export default function InstallationIntro({
                       onChange={(event) => setConfirmed(event.target.checked)}
                     />
                     <span>
-                      This is the GitHub account that will administer my
-                      installation.
+                      {installationId
+                        ? "This is the GitHub account originally approved for this AWS setup."
+                        : "This is the GitHub account that will administer my installation."}
                     </span>
                   </label>
                 </div>
