@@ -147,19 +147,29 @@ func (g GitHub) request(ctx context.Context, method, endpoint, token string, for
 	defer resp.Body.Close()
 	failed := func(e *GitHubError) *GitHubError {
 		e.Status = resp.StatusCode
+		retrySpecified := false
+		// RFC 9110 permits only non-negative integer seconds or an HTTP date.
 		if value := resp.Header.Get("Retry-After"); value != "" {
-			if delay, err := time.ParseDuration(value + "s"); err == nil && delay > 0 {
-				e.RetryAfter = delay
-			} else if when, err := http.ParseTime(value); err == nil && time.Until(when) > 0 {
-				e.RetryAfter = time.Until(when)
+			if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+				e.RetryAfter = time.Duration(seconds) * time.Second
+				retrySpecified = true
+			} else if when, err := http.ParseTime(value); err == nil {
+				e.RetryAfter = max(time.Until(when), 0)
+				retrySpecified = true
 			}
 		}
 		if resp.Header.Get("X-RateLimit-Remaining") == "0" {
 			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+				retrySpecified = true
 				if delay := time.Until(time.Unix(reset, 0)); delay > e.RetryAfter {
 					e.RetryAfter = delay
 				}
 			}
+		}
+		// GitHub requires at least a minute for a secondary rate limit with
+		// no retry timing. A bare 403 can also be a secondary rate limit.
+		if !retrySpecified && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
+			e.RetryAfter = time.Minute
 		}
 		if id := resp.Header.Get("X-GitHub-Request-Id"); id != "" {
 			e.RequestID = safeToken(id)

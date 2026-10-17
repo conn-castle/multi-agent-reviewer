@@ -98,6 +98,12 @@ function fixture() {
 test("installation handoff reports the saved template interface and rejects unknown interfaces", async () => {
   const legacy = fixture();
   assert.equal((await (await legacy.start()).json()).installer_interface, 1);
+  const explicitLegacy = fixture();
+  explicitLegacy.release.installer_interface = 1;
+  assert.equal(
+    (await (await explicitLegacy.start()).json()).installer_interface,
+    1,
+  );
   const current = fixture();
   current.release.installer_interface = 2;
   assert.equal((await (await current.start()).json()).installer_interface, 2);

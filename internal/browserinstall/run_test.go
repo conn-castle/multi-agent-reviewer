@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -22,12 +23,15 @@ import (
 )
 
 func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Truncate(time.Second)
 	for _, tc := range []struct {
 		name, body string
 		status     int
 		accept     bool
 		firstError int
 		headers    http.Header
+		wait       time.Duration
+		retryAt    time.Time
 	}{
 		{name: "renamed personal account", body: `{"id":77,"login":"renamed-admin","type":"User"}`, status: 200, accept: true},
 		{name: "temporary failure recovers", body: `{"id":77,"login":"renamed-admin","type":"User"}`, status: 200, accept: true, firstError: 503},
@@ -37,11 +41,13 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 		{name: "bot", body: `{"id":77,"login":"example-bot","type":"Bot"}`, status: 200},
 		{name: "invalid username", body: `{"id":77,"login":"not/a/user","type":"User"}`, status: 200},
 		{name: "deleted account", body: `{}`, status: 404},
-		{name: "rate limited", body: `{}`, status: 429},
+		{name: "rate limited", body: `{}`, status: 429, wait: time.Minute},
+		{name: "secondary rate limit without headers", body: `{}`, status: 403, wait: time.Minute},
+		{name: "invalid retry header does not become milliseconds", body: `{}`, status: 429, headers: http.Header{"Retry-After": {"1m"}}, wait: time.Minute},
 		{name: "GitHub unavailable", body: `{}`, status: 503},
 		{name: "invalid response", body: `{`, status: 200},
-		{name: "long Retry-After does not retry early", body: `{}`, status: 429, headers: http.Header{"Retry-After": {"120"}}},
-		{name: "rate reset does not retry early", body: `{}`, status: 403, headers: http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {fmt.Sprint(time.Now().Add(time.Hour).Unix())}}},
+		{name: "long Retry-After does not retry early", body: `{}`, status: 429, headers: http.Header{"Retry-After": {"120"}}, wait: 2 * time.Minute},
+		{name: "rate reset does not retry early", body: `{}`, status: 403, headers: http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {fmt.Sprint(reset.Unix())}}, wait: time.Hour, retryAt: reset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writes := map[string]string{}
@@ -84,6 +90,7 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 			t.Setenv("AWS_MAX_ATTEMPTS", "1")
 			t.Setenv("MAR_INSTALL_EXECUTION", "")
 			calls := 0
+			var lookupTimes []time.Time
 			original := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = original })
 			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
@@ -91,8 +98,12 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 					return original.RoundTrip(r)
 				}
 				calls++
-				if r.URL.Path != "/user/77" || r.Header.Get("Authorization") != "" {
-					t.Errorf("expected a public lookup of the approved ID, got %s", r.URL.Path)
+				lookupTimes = append(lookupTimes, time.Now())
+				if r.URL.Path != "/user/77" {
+					t.Errorf("expected a lookup of the approved ID, got %s", r.URL.Path)
+				}
+				if r.Header.Get("Authorization") != "" {
+					t.Error("expected a public lookup without an Authorization header")
 				}
 				status := tc.status
 				if calls == 1 && tc.firstError != 0 {
@@ -100,19 +111,18 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 				}
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: tc.headers}, nil
 			})
-			started := time.Now()
 			err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: strings.Repeat("a", 64), Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", Phase: "bootstrap"})
 			expectedCalls := 1
 			transient := tc.status == 429 || tc.status == 503 || tc.status == 403 || tc.body == "{"
 			if tc.firstError != 0 {
 				expectedCalls = 2
-			} else if transient && len(tc.headers) == 0 {
+			} else if transient && len(tc.headers) == 0 && tc.status != 429 && tc.status != 403 {
 				expectedCalls = 3
 			}
 			if err == nil || calls != expectedCalls {
 				t.Fatalf("expected %d GitHub calls and the bounded fixture failure: calls=%d err=%v", expectedCalls, calls, err)
 			}
-			if tc.firstError == 429 && time.Since(started) < time.Second {
+			if tc.firstError == 429 && lookupTimes[1].Sub(lookupTimes[0]) < time.Second {
 				t.Fatal("retried before the server's Retry-After delay")
 			}
 			if !tc.accept {
@@ -122,6 +132,25 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 				}
 				if len(writes) != 0 || !strings.Contains(err.Error(), message) {
 					t.Fatalf("unverified administrator changed setup: writes=%v err=%v", writes, err)
+				}
+				// A wait beyond the lookup budget tells the customer when a retry is allowed.
+				match := regexp.MustCompile(`retry installation after (\S+) without`).FindStringSubmatch(err.Error())
+				if tc.wait == 0 {
+					if match != nil {
+						t.Fatalf("reported a server wait that was not requested: %v", err)
+					}
+					return
+				}
+				if match == nil {
+					t.Fatalf("long server wait was not reported: %v", err)
+				}
+				expected := tc.retryAt
+				if expected.IsZero() {
+					expected = lookupTimes[len(lookupTimes)-1].Add(tc.wait)
+				}
+				when, parseErr := time.Parse(time.RFC3339, match[1])
+				if parseErr != nil || when.Sub(expected).Abs() > 2*time.Second {
+					t.Fatalf("reported retry time %q does not match the server wait ending at %s: %v", match[1], expected.UTC().Format(time.RFC3339), err)
 				}
 				return
 			}

@@ -186,12 +186,25 @@ export default function InstallationIntro({
         confirmed: true,
         ...(installationId ? { installation_id: installationId } : {}),
       });
+      // Saved installations keep their original template contract on retry.
+      let stackName: string;
+      const legacy: Record<string, string> = {};
+      switch (release.installer_interface ?? 1) {
+        case 1:
+          stackName = "MarBrowserSetup";
+          legacy.param_AdminLogin = profile.login;
+          break;
+        case 2:
+          stackName = "MultiAgentReviewerSetup";
+          break;
+        default:
+          throw new Error(
+            "The installation interface is unsupported. Refresh and retry.",
+          );
+      }
       const parameters = new URLSearchParams({
         templateURL: release.template_url,
-        stackName:
-          release.installer_interface === 2
-            ? "MultiAgentReviewerSetup"
-            : "MarBrowserSetup",
+        stackName,
         param_DownloadToken: release.token,
         param_InstallationID: release.installation_id,
         param_ReleaseID: release.release_id,
@@ -199,17 +212,8 @@ export default function InstallationIntro({
         param_BundleSHA256: release.bundle_sha256,
         param_AdminID: String(profile.id),
         param_SetupToken: secret(),
+        ...legacy,
       });
-      // Saved installations keep their original template contract on retry.
-      if (
-        release.installer_interface === undefined ||
-        release.installer_interface === 1
-      )
-        parameters.set("param_AdminLogin", profile.login);
-      else if (release.installer_interface !== 2)
-        throw new Error(
-          "The installation interface is unsupported. Refresh and retry.",
-        );
       // Account/administrator/AWS selections are added in the browser. The
       // vendor download service receives none of these installation parameters.
       const target = `https://${region}.console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/create/review?${parameters}`;

@@ -367,6 +367,7 @@ func installationAdministrator(ctx context.Context, id int64) (management.User, 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var last error
+	var wait time.Duration
 	for attempt := 0; attempt < 3; attempt++ {
 		user, err := management.NewGitHub().LookupID(ctx, id)
 		if err == nil {
@@ -386,6 +387,7 @@ func installationAdministrator(ctx context.Context, id int64) (management.User, 
 		}
 		deadline, _ := ctx.Deadline()
 		if time.Until(deadline) <= delay {
+			wait = delay
 			break
 		}
 		timer := time.NewTimer(delay)
@@ -393,10 +395,13 @@ func installationAdministrator(ctx context.Context, id int64) (management.User, 
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation shortly without changing the selected administrator: %w", last)
+			return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation later without changing the selected administrator: %w", last)
 		}
 	}
-	return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation shortly without changing the selected administrator: %w", last)
+	if wait > 0 {
+		return management.User{}, fmt.Errorf("GitHub is temporarily unavailable and asked to wait %s; retry installation after %s without changing the selected administrator: %w", wait.Round(time.Second), time.Now().Add(wait).UTC().Format(time.RFC3339), last)
+	}
+	return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation later without changing the selected administrator: %w", last)
 }
 
 func missingStack(err error) bool {
