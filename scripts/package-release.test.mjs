@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import jsonata from "../infrastructure/node_modules/jsonata/jsonata.js";
+import { browserStarter } from "./browser-starter.mjs";
 import { checkImageParameters, targets } from "./package-release.mjs";
 import { checkPackages, main as privacyMain } from "./package-release-privacy.mjs";
 
@@ -229,6 +231,27 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   assert.deepEqual(bundle.images, valid);
   assert.ok(bundle.assets_template.Resources, "assets template");
   assert.doesNotThrow(() => checkImageParameters(bundle.application_template));
+  const bootstrap = bundle.bootstrap_template;
+  assert.ok(bootstrap, "browser bootstrap template");
+  assert.equal(bootstrap.Outputs.InstallPhase.Value, "bootstrap");
+  for (const key of ["ManagementUrl", "WebhookUrl"]) {
+    assert.deepEqual(bootstrap.Outputs[key], bundle.application_template.Outputs[key], "permanent endpoint identity changed");
+    const urlID = bootstrap.Outputs[key].Value["Fn::GetAtt"][0];
+    assert.deepEqual(bootstrap.Resources[urlID], bundle.application_template.Resources[urlID], "Function URL resource was changed");
+    const fnID = bootstrap.Resources[urlID].Properties.TargetFunctionArn["Fn::GetAtt"][0];
+    assert.equal(bootstrap.Resources[fnID].Properties.PackageType, "Image");
+    assert.deepEqual(bootstrap.Resources[fnID].Properties.Code, bundle.application_template.Resources[fnID].Properties.Code);
+  }
+  assert.ok(Object.keys(bootstrap.Resources).length < 25);
+  const management=Object.values(bootstrap.Resources).find(r=>r.Type==="AWS::Lambda::Function"&&r.Properties.Environment.Variables.MAR_AUTH_TABLE);
+  assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_APP_ID,{Ref:"GitHubAppId"},"App-ID updates must affect a live bootstrap resource");
+  assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_INSTALLATION_ID,{Ref:"GitHubInstallationId"});
+  const policies=Object.values(bootstrap.Resources).filter(r=>r.Type==="AWS::IAM::Policy").flatMap(r=>r.Properties.PolicyDocument.Statement);
+  assert.ok(policies.some(s=>s.Action==="states:DescribeExecution"&&s.Resource["Fn::Sub"].endsWith(":execution:MarBrowserInstaller:*")),"Native workflow status must be scoped to the installation workflow");
+
+  assert.ok(Object.entries(bootstrap.Resources).every(([id,r]) => bundle.application_template.Resources[id]?.Type === r.Type), "bootstrap introduces removable resources");
+  assert.equal(Object.values(bootstrap.Resources).some(r=>r.Type.startsWith("AWS::ECS::")||r.Type.startsWith("AWS::RDS::")||r.Type==="AWS::StepFunctions::StateMachine"),false);
+
   const archives = ["linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64"].map(platform => `mar_v1.2.3_${platform}.tar.gz`);
   const sha256 = file => createHash("sha256").update(fs.readFileSync(path.join(result.outDir, file))).digest("hex");
   assert.equal(fs.readFileSync(path.join(result.outDir, "checksums.txt"), "utf8"),
@@ -237,4 +260,31 @@ test("packages four archives, the release bundle, and matching checksums", { tim
     const listing = spawnSync("tar", ["-tzf", path.join(result.outDir, archive)], { encoding: "utf8" });
     assert.equal(listing.stdout, "mar\n", archive);
   }
+});
+
+
+test("starter can deploy native tasks and a first failed install does not reserve its fixed project forever",()=>{
+ const template=browserStarter();
+ for(const key of ["InstallerProject","InstallerRole"])assert.equal(template.Resources[key].DeletionPolicy,"RetainExceptOnCreate");
+ const statements=template.Resources.InstallerRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
+ const actions=new Set(statements.flatMap(s=>s.Action));
+ for(const action of ["ecs:CreateCluster","ecs:RegisterTaskDefinition","ecs:TagResource","ecs:DescribeTaskDefinition","ecs:DeleteCluster","ecs:DeregisterTaskDefinition"])assert.ok(actions.has(action),`installer cannot perform required CloudFormation operation ${action}`);
+ assert.equal(template.Resources.InstallerProject.Properties.ConcurrentBuildLimit,1);
+ assert.ok(template.Resources.InstallerProject.Properties.TimeoutInMinutes<60,"worker must finish before the custom-resource callback expires");
+ for(const key of ["DownloadToken","SetupToken"])assert.notEqual(template.Parameters[key].NoEcho,true,"AWS ignores NoEcho values in quick-create links");
+});
+
+
+test("installer worker deadline includes AWS queue and provisioning time", async () => {
+  const definition=JSON.parse(browserStarter().Resources.InstallWorkflow.Properties.DefinitionString);
+  const task=definition.States.RunBuild;
+  const expression=task.Arguments.EnvironmentVariablesOverride.slice(2,-2);
+  const env=[{Name:"MAR_BROWSER_PHASE",Value:"bootstrap",Type:"PLAINTEXT"}];
+  const result=await jsonata(expression).evaluate({}, {states:{input:{env},context:{Execution:{StartTime:"2026-10-16T12:00:00.000Z"}}}});
+  assert.deepEqual(result[0],env[0]);
+  const deadline=result.find(v=>v.Name==="MAR_INSTALL_DEADLINE");
+  assert.equal(deadline.Value,"2026-10-16T12:46:00.000Z");
+  assert.ok(Date.parse(deadline.Value)<Date.parse("2026-10-16T12:00:00.000Z")+task.TimeoutSeconds*1000);
+  const report=definition.States.ReportResult;
+  assert.ok(task.TimeoutSeconds+report.TimeoutSeconds*(report.Retry[0].MaxAttempts+1)+6<definition.TimeoutSeconds,"callback retries must fit the workflow deadline");
 });

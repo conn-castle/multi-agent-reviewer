@@ -800,9 +800,6 @@ button:disabled {
   border-radius: 50%;
   margin-right: 9px;
 }
-.use-form {
-  margin-top: 29px;
-}
 fieldset {
   margin: 0;
   padding: 0;
@@ -2160,4 +2157,275 @@ footer.site-footer {
   .contact-form-status {
     font-size: 16px;
   }
+}
+
+/* Browser installation follows the existing marketing/setup typography. */
+.setup.installation-setup {
+  max-width: 1140px;
+  padding-top: 30px;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.installation-setup h1 {
+  font-size: 44px;
+  margin-bottom: 16px;
+}
+.installation-setup .lead {
+  font-size: 17px;
+  line-height: 1.55;
+}
+.installation-setup > .back {
+  margin-bottom: 20px;
+}
+.installation-setup .install-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin: 0 0 24px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.installation-setup .install-steps strong {
+  color: var(--coral);
+  font-weight: 600;
+}
+.installation-setup .install-grid {
+  grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
+  gap: clamp(32px, 4vw, 60px);
+  margin-top: 28px;
+}
+.installation-setup .requirements {
+  min-width: 0;
+  border-top: 0;
+  padding-top: 0;
+}
+.installation-setup .install-section {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  margin-top: 20px;
+}
+.installation-setup .install-section h2 {
+  font-size: 20px;
+  line-height: 1.35;
+  margin: 0 0 10px;
+}
+.installation-setup .install-section > p {
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1.5;
+  margin: 0 0 16px;
+}
+.installation-setup form > label,
+.installation-setup .install-field > label {
+  display: block;
+  font-size: 16px;
+  font-weight: 600;
+}
+.installation-setup .install-lookup-row {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+  margin-top: 8px;
+}
+.installation-setup .install-lookup-row input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+}
+.installation-setup .install-lookup-row .button {
+  flex: none;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+  color: var(--ink);
+  padding: 10px 18px;
+}
+.installation-setup .install-lookup-row .button:not(:disabled):hover {
+  border-color: var(--coral);
+  color: var(--coral);
+}
+.installation-setup .install-admin-confirmation {
+  margin-top: 12px;
+  padding: 14px 16px;
+}
+.installation-setup .install-admin-confirmation p {
+  margin: 0 0 12px;
+}
+.installation-setup .install-admin-confirmation .confirm {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.installation-setup .install-admin-confirmation .confirm input {
+  width: 18px;
+  height: 18px;
+  margin: 3px 0 0;
+}
+.installation-setup .install-request-error,
+.installation-setup .install-section > .install-request-error {
+  margin: 10px 0 0;
+  padding: 12px 14px;
+  background: #fff4ef;
+  border: 1px solid #d8b0a2;
+  border-left: 3px solid #a34c3f;
+  border-radius: 6px;
+  color: #74362d;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.installation-setup .install-field {
+  display: grid;
+  gap: 8px;
+  max-width: 280px;
+  margin-bottom: 16px;
+}
+.installation-setup .summary {
+  order: 0;
+  padding: 22px;
+}
+.installation-setup .summary h2 {
+  font-size: 20px;
+}
+.installation-setup .summary h3 {
+  font-size: 18px;
+  margin-bottom: 10px;
+}
+.installation-setup .summary p {
+  font-size: 15px;
+  line-height: 1.55;
+}
+.installation-setup .summary .price {
+  font-size: 26px;
+  margin-bottom: 12px;
+}
+.installation-setup .summary hr {
+  margin: 18px 0;
+}
+.installation-setup .summary .price:empty {
+  display: none;
+}
+.installation-setup #installation-costs {
+  scroll-margin-top: 24px;
+}
+@media (min-width: 1100px) and (min-height: 850px) {
+  .installation-setup .summary {
+    position: sticky;
+    top: 28px;
+  }
+}
+@media (max-width: 1000px) {
+  .installation-setup .install-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 550px) {
+  .setup.installation-setup {
+    padding-top: 24px;
+  }
+  .installation-setup .install-steps {
+    gap: 8px 16px;
+  }
+  .installation-setup .install-lookup-row {
+    flex-direction: column;
+  }
+  .installation-setup h1 {
+    font-size: 36px;
+  }
+}
+.installation-setup .notice > .button {
+  margin-top: 24px;
+}
+
+.installation-setup input:not([type="checkbox"]):not([type="radio"]),
+.installation-setup select {
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #d7d3cb);
+  border-radius: 6px;
+  background: white;
+  color: inherit;
+  font: inherit;
+  max-width: 100%;
+}
+.installation-setup button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.installation-setup .notice[role="alert"] {
+  background: #fff4ef;
+  border: 1px solid #d8b0a2;
+  color: #74362d;
+}
+
+.installation-use {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.installation-use legend {
+  font-size: 20px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.installation-use .confirm {
+  margin: 12px 0 0;
+  padding: 14px 16px;
+  background: #f6f8f1;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 15px;
+  line-height: 1.6;
+}
+.installation-use .confirm input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 3px 0 0;
+}
+.installation-use .choice {
+  margin: 0;
+  padding: 14px 0;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 4px;
+}
+.installation-use .choice input {
+  width: 18px;
+  height: 18px;
+  margin-top: 4px;
+}
+.installation-use .choice strong {
+  font-size: 18px;
+  margin-bottom: 4px;
+}
+.installation-use .choice .detail,
+.installation-use .choice-price {
+  font-size: 15px;
+}
+.installation-setup .quiet-note {
+  font-size: 14px;
+  margin: 12px 0 0;
+}
+.installation-use .choice-content {
+  min-width: 0;
+}
+.installation-use .choice:last-child {
+  border-bottom: 0;
+}
+.installation-use .choice-price {
+  grid-column: 2;
+  margin: 0;
+  padding: 0;
+  white-space: normal;
 }

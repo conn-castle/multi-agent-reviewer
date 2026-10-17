@@ -1,10 +1,15 @@
 # User experience design
 
 Status: Public website approved and deployed through AWS Amplify Hosting;
-source is in [website/](../website/README.md). Browser installation, account
-licensing and the customer dashboard redesign are in design. The website account
-management design was approved on 2026-10-09. Billing and the
-browser installation workflow are not implemented.
+source is in [website/](../website/README.md). Website account management,
+installation linking and original trial storage are implemented and were
+deployed/qualified on 2026-10-10. The browser-installer candidate was deployed
+experimentally on 2026-10-16; private downloads and the guarded update of the
+existing development installation were verified. Website login, Home and
+installation-form design is now approved following annotation review; the
+latest refinements are pending code review/PR. Fresh AWS installation remains
+unqualified. Stripe billing, customer-side licensing admission and the dashboard
+PR page remain future work.
 
 ## Agreed direction
 
@@ -19,7 +24,7 @@ browser installation workflow are not implemented.
   accounts. Non-commercial use is permanently free.
 - No payment card is required for the trial. Commercial purchasing is an
   explicit checkout action; the trial does not automatically charge the user.
-- Ask at the start whether MAR will be used for commercial purposes, with a
+- Ask once during installation whether that installation will be used for commercial purposes, with a
   clear warning that continuing commercial use after the trial requires payment.
 - At trial expiration, pause new commercial reviews until purchase. Let running
   reviews finish, retain access to the dashboard and past results, and restore
@@ -49,16 +54,35 @@ still requires connecting the customer-owned GitHub App during installation.
 Website account and license data are separate from customer repository content
 and provider credentials, which remain in the customer's installation and its
 connected AI providers. The current AWS dashboard signs in through its
-customer-owned GitHub App. This website/billing stack decision does not replace
-that dashboard authentication; its future sign-in experience and the connection
-between billing identity and installation remain to be designed.
+customer-owned GitHub App. Keep that authentication for customer setup and the
+dashboard. The billing-account connection uses the approved, implemented
+browser-linking flow; website login alone grants no customer dashboard access.
+
+The vendor website requires no GitHub connection or organization-membership
+permission for installation or licensing. The customer-owned App performs
+GitHub authentication and repository access in customer AWS. Licensed accounts
+are selected through public profile lookup; no organization roster is uploaded.
+Customer AWS may report only the installed personal/organization account's
+numeric ID, login and type for installation display. That reporting extension
+is approved but not yet implemented; see [the API boundary](licensing-api.md).
+
+After building the installation flow, add a brief **Data ownership and privacy**
+section to the single-page marketing website. Enumerate the limited account,
+billing, selected GitHub-profile, installation and licensing/trial data actually
+received, plus normal sign-in/contact and network metadata. Explain that the
+vendor gains no customer AWS access or customer App/reviewer credentials and
+receives no organization roster, customer source, repository/PR content or
+reviews. AI providers receive the material their agents process. Keep this copy
+brief and consistent with the shipped boundaries; this website work is deferred
+until after the flow is built.
 
 The contact page follows Example Service's experience: name, email, topic, and
 message, with a GitHub issue link for reproducible bugs. The website source
 contains the form and request handler, with SES delivery and shared DynamoDB
-rate limits for the chosen Amplify host. Live delivery still needs deployment
-and verification. Send contact messages to `contact@conncastle.com`. Privacy/legal
-text, live Clerk configuration, and Stripe integration are not complete.
+rate limits for the chosen Amplify host. Send contact messages to
+`contact@conncastle.com`; verify hosted delivery when changing that path. Clerk
+website sign-in has been qualified; final privacy/legal text and Stripe
+integration remain incomplete.
 
 ## First installation journey
 
@@ -76,14 +100,25 @@ receive AWS access. Use a readable default installer stack name,
 Installation progress and pending capacity checks update automatically every
 few seconds without a manual Refresh button. The customer-hosted backend
 reports actual installation state; preserve completed steps and clearly show
-when status cannot be fetched. The first owner’s authorization still needs to
-be designed before implementation.
+when status cannot be fetched.
 
-Choose the GitHub App’s owner from a dropdown of the authorized personal
-account and organizations, rather than a typed organization name. Discovery
-authorization and permissions must be defined before implementation: website
-sign-in alone does not provide that access, and the customer-owned review App
-does not yet exist at this point.
+Approved initial-owner flow (2026-10-11): AWS approval designates the intended
+GitHub administrator and customer AWS records the numeric identity. Establish
+the permanent dashboard/webhook endpoints first, create the customer-owned App
+with those addresses, then sign in through it. The authenticated numeric ID
+must match the designated administrator before granting administration or
+privileged setup. Opening the link first grants neither. Complete the review
+infrastructure behind the same endpoints and connect the selected providers;
+reviews remain unavailable until required setup is ready. No temporary
+website-login handoff, second App registration or manual callback URL editing
+is part of the flow. See [the implementation requirements](account-and-installation-plan.md#browser-installer-implementation-and-qualification).
+
+The owner-selector decision is amended (2026-10-11): choose a personal owner or
+look up an organization by name in customer-hosted setup and confirm its public
+profile. GitHub verifies permission during App creation/installation. This
+replaces the automatic private-organization dropdown, avoiding vendor
+organization-read authorization. App ownership, installation account, dashboard
+administration and paid GitHub-account assignments are separate concepts.
 
 Before approving the implemented AWS handoff, capture the actual AWS
 pre-approval screens with the real installer template and completion/Outputs
@@ -92,9 +127,8 @@ mockups are not evidence of the actual console experience.
 
 | Screen                    | What the user sees                                                                                                                                                                           | Main action                                   | Next destination                                             |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------ |
-| Public home               | Independent PR reviews using existing provider accounts, customer-owned AWS deployment, free non-commercial use, and $5/licensed GitHub account/month commercial use with no minimum after a no-card trial | Get started                                   | Use declaration                                              |
-| Use declaration           | Commercial-use question, the $5/licensed GitHub account/month warning after the trial, or the non-commercial confirmation checkbox                                                                         | Continue                                      | Installation introduction for either plan                    |
-| Installation introduction | What will be installed, required AWS permissions, required GitHub access, provider accounts, and the distinction between AWS charges, MAR licensing, and provider usage                      | Continue to AWS                               | AWS browser installation                                     |
+| Public home               | Independent PR reviews using existing provider accounts, customer-owned AWS deployment, free non-commercial use, and $5/licensed GitHub account/month commercial use with no minimum after a no-card trial | Get started                                   | Browser installation                                              |
+| Browser installation | This installation’s use declaration, what will be installed, required AWS permissions, GitHub administrator, provider accounts, and separate AWS/MAR/provider costs                      | Continue to AWS                               | AWS browser installation                                     |
 | AWS installation          | Account, region, resources, permissions approval, deployment progress, and actionable failures                                                                                               | Approve installation, then Open MAR           | Setup in the customer's installation                         |
 | Connect GitHub            | Choose the GitHub App's personal or organization owner, approve App creation, and select authorized repositories                                                                             | Connect GitHub                                | Dashboard sign-in using the newly created customer-owned App |
 | Connect reviewers         | Select reviewers and connect their accounts; sensible defaults avoid requiring model configuration during setup                                                                              | Continue                                      | Setup summary                                                |
@@ -120,15 +154,22 @@ can continue.
 
 ## Use declaration and plans
 
-Ask at the start: Will you use MAR for commercial purposes?
+Ask once inside browser installation: **How will you use this installation?**
+
+The declaration belongs to the installation, not the MAR login or billing account.
+One account can manage both free non-commercial and commercial installations.
+An installation with any commercial repositories is commercial. Store its explicit
+declaration in DynamoDB before handing off to AWS; browser preferences are not licensing authority.
 
 Explain alongside the choice: Commercial use costs $5/licensed GitHub account/month after
 your 14-day free trial, with no minimum spend. No payment card is required to
 try MAR. AWS costs and provider usage are separate.
 
-The free non-commercial route has an explicit checkbox: I confirm that I will
-use MAR only for non-commercial purposes. Both routes continue to the same
-browser installation. The public website also links to the GitHub source.
+The non-commercial choice has an explicit checkbox: I confirm this installation
+will be used only for non-commercial purposes. Both choices use the same
+browser installation. Do not repeat the declaration during connection approval
+when it is already saved for that installation. A manually installed instance
+without a declaration chooses once when approving its first connection. The public website also links to the GitHub source.
 Eligibility follows the already agreed commercial-purpose declaration on the
 honor system; do not introduce a revenue threshold or a pre-revenue exception.
 Formal license wording must reflect that rule; the checkbox makes it visible.
@@ -194,8 +235,8 @@ and qualification. The 14-day no-card trial and access to the
 dashboard/history are preserved.
 
 There is no middle tier or per-repository charge in the launch offer. The
-approved account-management behavior is defined below. Account purpose, GitHub
-selections, installation linking and trial storage are implemented; Stripe
+approved account-management behavior is defined below. Installation-specific use, GitHub
+selections, installation linking and trial storage are implemented locally; Stripe
 billing and customer-side review eligibility remain future work.
 
 The concrete [account and installation implementation plan](account-and-installation-plan.md)
@@ -209,19 +250,34 @@ of the earlier outline. Hosted qualification of the implemented account and
 linking slice is recorded in the implementation plan; the remaining billing
 and customer-side admission behavior still requires qualification.
 
-## Approved website account management
+## Website account management and onboarding
 
-Approved on 2026-10-09 after review of the account-management prototype. This
-describes the approved website interface. Account settings, Licensed accounts
-and Installations are implemented; Billing and purchase actions remain planned.
+The account-management prototype was approved on 2026-10-09. Subsequent login
+and installation review identified missing first-time guidance and premature
+commercial controls. The website login, Home and browser installation form
+are now approved following annotation review. This approval covers the design;
+fresh AWS installation still needs live qualification. Billing and purchase
+actions remain planned.
 
-Use a persistent application sidebar with Licensed accounts, Billing,
-Installations and Account settings. Keep the marketing website's logo, Inter
+Use a persistent application sidebar with Home, Installations and Account
+settings. Show Licensed accounts and Billing when a commercial installation
+has begun linking, GitHub licensing selections already exist, or commercial
+trial history exists. Preserve historical trial information through use changes.
+Keep the marketing website's logo, Inter
 body font, STIX page headings, warm neutral colors and coral actions. Primary
 text and inputs are 16px; supporting text is at least 14px. Table rows are
 compact, and row actions have visible button borders and usable touch targets.
 On narrow screens, stack table fields without shrinking the text.
 
+- **Home:** Default signed-in destination, including unknown fragments. Explain
+  Install in AWS → Connect accounts → Try a review, with one prominent next action
+  and a secondary path for an existing AWS installation. Use saved installation
+  connection state; a reserved installation ID does not prove deployment and a
+  licensing link does not prove GitHub/provider readiness. Continue those checks
+  in the customer AWS dashboard. Let owners choose which installation to continue
+  when they have several. The PR page remains deferred; do not present a working
+  review launcher before it exists. Server-load installation metadata with the
+  initial account so first render does not depend on browser API refreshes.
 - **Licensed accounts:** Show separate Name, GitHub account, Public email and
   Status columns, a confirmed Remove action, and an Add GitHub account action.
   Filter by displayed name, handle or public email without changing assignment
@@ -238,17 +294,17 @@ On narrow screens, stack table fields without shrinking the text.
   Stripe's payment/invoice management. Cancellation stops future renewal while
   preserving access through the paid period; restoring renewal is explicit.
   A trial never purchases a subscription automatically.
-- **Installations:** List each linked installation and its licensing connection
-  status. Disconnect requires confirmation and revokes only that connection.
+- **Installations:** List each installation, its saved commercial/non-commercial
+  declaration and licensing connection status. Let the owner change only that
+  installation with explicit non-commercial confirmation; stale edits require a
+  refresh. Changing use retains shared seats, paid subscription and original trial.
+  Subscription cancellation remains an explicit Billing action. Disconnect requires confirmation and revokes only that connection.
   Reconnect begins in the affected customer AWS dashboard and repeats automatic
   browser linking; retain billing, GitHub/provider setup and AWS resources.
-- **Account settings:** Show the account-wide use declaration, subscription and
-  connected installations. Switching to non-commercial requires an explicit
-  confirmation that every linked installation will be used non-commercially.
-  It cancels future renewal without refunding paid time or removing outstanding
-  invoices. Returning to commercial preserves the original trial and payment
-  history; it does not silently restart a canceled subscription or reset a
-  trial or payment-recovery deadline.
+- **Account settings:** Show the signed-in account and link to installation-specific
+  use settings. There is no account-wide use declaration. Shared commercial trial
+  and payment history survive use changes, disconnects and reconnects; no change
+  silently restarts a trial, renewal or payment-recovery deadline.
 
 The interface distinguishes trial not started, active trial, expired trial,
 active subscription, canceled renewal, failed-renewal recovery, paused reviews
@@ -373,19 +429,23 @@ implementation exists yet.
 
 - AWS permissions are approved through AWS. The public website does not ask
   users to paste AWS access keys.
-- The initial setup entry must be authorized through the customer's AWS
-  installation. GitHub dashboard sign-in becomes available after the GitHub
-  App exists; the implementation of that initial entry is to be designed later.
+- AWS approval fixes the intended initial administrator. The restricted App
+  setup exchange cannot grant dashboard administration; after App creation,
+  verify the signed-in numeric GitHub ID against the recorded administrator.
 - The GitHub App's credentials go directly to the customer's installation.
   App creation and selecting repositories are part of one Connect GitHub stage.
 - Provider sign-in happens from the customer's dashboard. Show the account
   identity when the provider exposes it, and distinguish unavailable identity
   information from a failed connection.
-- Codex is currently required to combine findings even when it is not selected
-  as a reviewer. Explain this requirement beside the connection action.
-- Reviewer selection and sign-in must not silently change saved model choices
-  or create repository overrides. Exact first-install defaults remain to be
-  designed.
+- Normalization and combination independently select their provider, model and
+  reasoning. Connect the providers required by both stages and enabled reviewers,
+  including applicable repository overrides. Codex is the legacy/default stage
+  provider, not a mandatory connection for every configuration.
+- Reviewer selection, sign-in and automatic catalog refresh must not silently
+  change saved choices, inheritance or repository overrides. Reuse current
+  runtime defaults for the first browser implementation; a different default
+  roster would be a separate product change. Surface catalog failures/staleness
+  without representing discovery as subscription entitlement or remaining usage.
 - Preserve completed setup when the user leaves and returns. An expired
   connection attempt should be restartable without reinstalling MAR.
 - Explain failures at the affected step, with a concrete recovery action.
@@ -398,29 +458,24 @@ implementation exists yet.
 
 ## Agreed implementation sequence
 
-Complete one working step before moving farther through setup:
-
-1. Build and deploy the approved public website, including Clerk GitHub/Google
-   sign-in, navigation, and actual contact delivery.
-2. Design, approve, implement, and verify AWS installation, including permission
-   approval, progress, completion, and recovery.
-3. Repeat that process for connecting GitHub and reviewer accounts in the
-   customer dashboard.
-4. Build the dashboard's PR view and review status/recovery experience.
-5. Connect Stripe to the agreed trial and license behavior after its remaining
-   rules are defined.
-
-Decide the account-to-installation relationship before implementation requires
-it; website sign-in alone never grants repository or AWS access.
+The [account and installation plan](account-and-installation-plan.md#delivery-order)
+is the canonical delivery order. The public website and account/linking slices
+are implemented. Next implement and qualify the approved AWS installation and
+customer GitHub/provider setup together where their ordering requires it.
+Then design the deferred PR page, implement it, and implement billing/admission
+and operational recovery under the already approved commercial rules.
+Website sign-in alone never grants repository, dashboard or customer AWS access.
 
 ## What we define next
 
-1. Define AWS installation approval, deployment progress, completion, and
-   failure recovery beyond the approved website introduction and handoff.
-2. Define the customer dashboard's setup screens, then its PR page and everyday
-   navigation.
-3. Build and assess a clickable UI using example data before implementing the
-   installation and backend changes.
+The guided setup design, administrator policy, endpoint ordering, organization
+lookup, billing identity and licensing rules are already approved. Their
+implementation still needs real AWS approval/Outputs captures, secure setup
+recovery and qualification as specified in the plan. Do not reopen those
+decisions because an earlier prototype or backlog entry predates them.
 
-Update behavior, license activation details and definitions, billing-to-installation identity,
-and recovery of a lost dashboard address remain to be discussed.
+The PR page's scope/navigation/actions still need design approval before its
+implementation. Final commercial-use terms and live Stripe/tax setup remain
+paid-launch prerequisites. A material change to the approved installation
+experience or privacy boundary requires discussion; routine implementation
+details do not create another approval gate.

@@ -1,0 +1,195 @@
+package githubonboarding
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
+	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+)
+
+type BrowserBuilds interface {
+	StartExecution(context.Context, *sfn.StartExecutionInput, ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
+	DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
+}
+
+func buildKey(release string) string { return "installation-build:" + release }
+func workflow(ctx context.Context, p Parameters) (string, error) {
+	var machine string
+	if err := ReadSetup(ctx, p, "workflow", &machine); err != nil {
+		return "", err
+	}
+	a, err := arn.Parse(machine)
+	if err != nil || a.Partition != "aws" || a.Service != "states" || a.Region == "" || len(a.AccountID) != 12 || a.Resource != "stateMachine:MarBrowserInstaller" {
+		return "", fail("setup_workflow_invalid", "Installation workflow identity is invalid", nil)
+	}
+	return machine, nil
+}
+func describeBuild(ctx context.Context, client BrowserBuilds, id string) (*sfn.DescribeExecutionOutput, error) {
+	result, err := client.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(id)})
+	if err != nil {
+		return nil, err
+	}
+	if result == nil || aws.ToString(result.ExecutionArn) != id {
+		return nil, fail("setup_workflow_invalid", "AWS returned an unexpected installation execution", nil)
+	}
+	return result, nil
+}
+
+// A conditional record and a named Standard execution preserve retries across
+// process crashes and uncertain responses. Native workflow identity outlives
+// CodeBuild's short idempotency window; no timer guesses a new build is safe.
+func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, store management.ConnectionStore, release, phase string) error {
+	if len(release) != 64 || (phase != "github" && phase != "complete") {
+		return fail("setup_phase_invalid", "Installation phase is invalid", nil)
+	}
+	machine, err := workflow(ctx, p)
+	if err != nil {
+		return err
+	}
+	key := buildKey(release)
+	current, err := store.Get(ctx, key, phase)
+	missing := errors.Is(err, management.ErrMissing)
+	if err != nil && !missing {
+		return err
+	}
+	if !missing {
+		saved := current.InstallationBuild
+		if saved == nil || saved.Release != release || saved.Phase != phase || len(saved.Request) != 64 || saved.ID != strings.Replace(machine, ":stateMachine:", ":execution:", 1)+":"+phase+"-"+saved.Request {
+			return fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
+		}
+		execution, err := describeBuild(ctx, client, saved.ID)
+		var absent *types.ExecutionDoesNotExist
+		if errors.As(err, &absent) {
+			return submitBuild(ctx, client, machine, current)
+		}
+		if err != nil {
+			return awsFailure(ctx, "setup_workflow_unavailable", "StepFunctions", "DescribeExecution", "installation phase", err, "Installation execution could not be checked (%s)")
+		}
+		switch execution.Status {
+		case types.ExecutionStatusRunning, types.ExecutionStatusSucceeded:
+			return nil
+		case types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
+		default:
+			return fail("setup_workflow_invalid", "AWS returned an unknown installation execution state", nil)
+		}
+	}
+	var random [32]byte
+	if _, err = rand.Read(random[:]); err != nil {
+		return fail("setup_identity_unavailable", "Installation request identity could not be generated", err)
+	}
+	token := hex.EncodeToString(random[:])
+	name := phase + "-" + token
+	next := management.Record{InstallationBuild: &management.InstallationBuild{ID: strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":" + name, Request: token, Release: release, Phase: phase, Requested: time.Now().Unix()}}
+	if missing {
+		err = store.Create(ctx, key, phase, next)
+	} else {
+		err = store.Replace(ctx, key, phase, current, next)
+	}
+	if err != nil {
+		return fail("setup_build_busy", "Another installation start is being recorded. Refresh and retry this same step", err)
+	}
+	return submitBuild(ctx, client, machine, next)
+}
+func submitBuild(ctx context.Context, client BrowserBuilds, machine string, record management.Record) error {
+	saved := record.InstallationBuild
+	input, _ := json.Marshal(map[string]any{"env": []map[string]string{{"Name": "MAR_BROWSER_PHASE", "Value": saved.Phase, "Type": "PLAINTEXT"}, {"Name": "MAR_INSTALL_EXECUTION", "Value": saved.ID, "Type": "PLAINTEXT"}}})
+	response, err := client.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(saved.Phase + "-" + saved.Request), Input: aws.String(string(input))})
+	var exists *types.ExecutionAlreadyExists
+	if errors.As(err, &exists) {
+		execution, readErr := describeBuild(ctx, client, saved.ID)
+		if readErr != nil {
+			return readErr
+		}
+		if execution.Status == types.ExecutionStatusRunning || execution.Status == types.ExecutionStatusSucceeded {
+			return nil
+		}
+		return fail("setup_execution_finished", "The earlier installation execution has finished. Retry this step to inspect its outcome", err)
+	}
+	if err != nil {
+		return awsFailure(ctx, "setup_start_unconfirmed", "StepFunctions", "StartExecution", "installation phase", err, "Installation start was not confirmed (%s); retry this same step to reconcile it")
+	}
+	if response == nil || aws.ToString(response.ExecutionArn) != saved.ID {
+		return fail("setup_start_unconfirmed", "AWS did not confirm the intended installation execution. Retry this same step", nil)
+	}
+	return nil
+}
+
+func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters, store management.ConnectionStore, release string) (string, error) {
+	machine, err := workflow(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	prefix := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":"
+	ids := []string{}
+	seen := map[string]bool{}
+	var id string
+	if err := ReadSetup(ctx, p, "execution", &id); err != nil && !errors.Is(err, management.ErrMissing) {
+		return "", err
+	} else if err == nil {
+		ids = append(ids, id)
+		seen[id] = true
+	}
+	pending := int64(0)
+	for _, phase := range []string{"github", "complete"} {
+		record, err := store.Get(ctx, buildKey(release), phase)
+		if errors.Is(err, management.ErrMissing) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		attempt := record.InstallationBuild
+		if attempt == nil || attempt.Release != release || attempt.Phase != phase {
+			return "", fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
+		}
+		if !seen[attempt.ID] {
+			ids = append(ids, attempt.ID)
+			seen[attempt.ID] = true
+		}
+	}
+	var newest *sfn.DescribeExecutionOutput
+	for _, id := range ids {
+		if !strings.HasPrefix(id, prefix) {
+			return "", fail("setup_workflow_invalid", "Installation execution belongs to another workflow", nil)
+		}
+		execution, err := describeBuild(ctx, client, id)
+		var absent *types.ExecutionDoesNotExist
+		if errors.As(err, &absent) {
+			for _, phase := range []string{"github", "complete"} {
+				r, e := store.Get(ctx, buildKey(release), phase)
+				if e == nil && r.InstallationBuild != nil && r.InstallationBuild.ID == id && r.InstallationBuild.Requested > pending {
+					pending = r.InstallationBuild.Requested
+				}
+			}
+			continue
+		}
+		if err != nil {
+			return "", awsFailure(ctx, "setup_workflow_unavailable", "StepFunctions", "DescribeExecution", "installation phase", err, "Installation execution could not be checked (%s)")
+		}
+		if execution.StartDate == nil {
+			return "", fail("setup_workflow_invalid", "Installation execution has no start time", nil)
+		}
+		if newest == nil || execution.StartDate.After(*newest.StartDate) {
+			newest = execution
+		}
+	}
+	if newest == nil {
+		if pending > 0 {
+			return "START_UNCONFIRMED", nil
+		}
+		return "", nil
+	}
+	if pending > 0 && pending >= newest.StartDate.Unix() {
+		return "START_UNCONFIRMED", nil
+	}
+	return string(newest.Status), nil
+}

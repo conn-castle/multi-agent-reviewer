@@ -153,14 +153,21 @@ func Configure(ctx context.Context, p Parameters, g GitHub, owner, clientID, cli
 // Manifest conversion. Repeating the same completed onboarding is idempotent;
 // it never replaces a different administrator or App.
 func ConfigureGenerated(ctx context.Context, p Parameters, g GitHub, owner, clientID, clientSecret string) (SetupResult, error) {
-	if !ValidUsername(owner) || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
-		return SetupResult{}, fail("config_input_invalid", "valid generated management credentials are required", nil)
-	}
-	origin, err := LoadOrigin(ctx, p)
+	u, err := g.Lookup(ctx, owner)
 	if err != nil {
 		return SetupResult{}, err
 	}
-	u, err := g.Lookup(ctx, owner)
+	return ConfigureGeneratedOwner(ctx, p, u, clientID, clientSecret)
+}
+
+// ConfigureGeneratedOwner binds the AWS-approved numeric identity directly.
+// Login is a display value; resolving it again could transfer ownership after
+// a rename and reassignment. Only trusted AWS setup code may call this method.
+func ConfigureGeneratedOwner(ctx context.Context, p Parameters, u User, clientID, clientSecret string) (SetupResult, error) {
+	if !u.valid() || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
+		return SetupResult{}, fail("config_input_invalid", "valid generated management credentials and approved administrator identity are required", nil)
+	}
+	origin, err := LoadOrigin(ctx, p)
 	if err != nil {
 		return SetupResult{}, err
 	}

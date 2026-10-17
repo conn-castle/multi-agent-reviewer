@@ -353,3 +353,27 @@ func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratedOwnerKeepsApprovedIDAfterUsernameReassignment(t *testing.T) {
+	ctx := context.Background()
+	p := &fakeParameters{}
+	// No GitHub lookup client is passed: a later owner of this handle must
+	// never become the installation's administrator.
+	approved := User{ID: 77, Login: "reassigned-handle", Type: "User"}
+	setup, err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret")
+	if err != nil || setup.Owner.ID != 77 {
+		t.Fatalf("approved administrator not stored: %+v %v", setup, err)
+	}
+	approved.Login = "renamed-owner"
+	if _, err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err != nil {
+		t.Fatalf("rename prevented idempotent recovery: %v", err)
+	}
+	approved.ID = 999
+	if _, err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err == nil {
+		t.Fatal("a different numeric identity replaced the administrator")
+	}
+	config, err := LoadConfig(ctx, p)
+	if err != nil || config.Owner.ID != 77 {
+		t.Fatalf("owner changed: %+v %v", config.Owner, err)
+	}
+}

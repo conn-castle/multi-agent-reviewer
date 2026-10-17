@@ -1762,20 +1762,26 @@ export class ReviewerStack extends cdk.Stack {
         actions: ["ssm:GetParameter"],
         // Callback recovery reads the saved conversion result before retrying
         // GitHub's one-time manifest code, including on the initial setup page.
-        resources: ["request", "result", "complete", "ready", "failed"].map(
-          (name) =>
-            this.formatArn({
-              service: "ssm",
-              resource: "parameter",
-              resourceName: `multi-agent-reviewer/github-app/onboarding/*/${name}`,
-            }),
+        resources: [
+          "request",
+          "result",
+          "complete",
+          "ready",
+          "failed",
+          "conversion",
+        ].map((name) =>
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: `multi-agent-reviewer/github-app/onboarding/*/${name}`,
+          }),
         ),
       }),
     );
     management.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["ssm:PutParameter"],
-        resources: ["result", "complete"].map((name) =>
+        resources: ["result", "complete", "conversion"].map((name) =>
           this.formatArn({
             service: "ssm",
             resource: "parameter",

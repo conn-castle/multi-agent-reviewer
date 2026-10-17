@@ -12,6 +12,8 @@ type Preview = {
 export default function ConnectApproval({ email }: { email: string }) {
   const code = useRef<string | null>(null),
     started = useRef(false);
+  const [use, setUse] = useState(""),
+    [confirmed, setConfirmed] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
@@ -83,7 +85,12 @@ export default function ConnectApproval({ email }: { email: string }) {
       const response = await fetch(`/api/connect/${action}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ link_id: preview.link_id }),
+        body: JSON.stringify({
+          link_id: preview.link_id,
+          ...(action === "approve" && !preview.use
+            ? { use, confirmed: use === "commercial" || confirmed }
+            : {}),
+        }),
         cache: "no-store",
         signal: AbortSignal.timeout(30_000),
       });
@@ -139,7 +146,7 @@ export default function ConnectApproval({ email }: { email: string }) {
                       ? "Free non-commercial use"
                       : preview.use === "commercial"
                         ? "Commercial use · $5 per licensed GitHub account / month after the trial"
-                        : "Choose how you will use MAR before connecting."}
+                        : "Choose how this installation will be used before connecting."}
                   </p>
                 </div>
               </section>
@@ -153,12 +160,45 @@ export default function ConnectApproval({ email }: { email: string }) {
                 Opening this page approves nothing.
               </p>
               {!preview.use && (
-                <p>
-                  <a href="/account#account" target="_blank" rel="noopener">
-                    Choose commercial or non-commercial use
-                  </a>
-                  , then refresh this page.
-                </p>
+                <fieldset>
+                  <legend>How will you use this installation?</legend>
+                  <label className="checkbox">
+                    <input
+                      type="radio"
+                      name="installation-use"
+                      checked={use === "commercial"}
+                      onChange={() => {
+                        setUse("commercial");
+                        setConfirmed(false);
+                      }}
+                    />
+                    Commercial · $5 per licensed GitHub account / month after
+                    the trial
+                  </label>
+                  <label className="checkbox">
+                    <input
+                      type="radio"
+                      name="installation-use"
+                      checked={use === "noncommercial"}
+                      onChange={() => {
+                        setUse("noncommercial");
+                        setConfirmed(false);
+                      }}
+                    />
+                    Non-commercial · Free
+                  </label>
+                  {use === "noncommercial" && (
+                    <label className="checkbox">
+                      <input
+                        type="checkbox"
+                        checked={confirmed}
+                        onChange={(event) => setConfirmed(event.target.checked)}
+                      />
+                      I confirm this installation will be used only for
+                      non-commercial purposes.
+                    </label>
+                  )}
+                </fieldset>
               )}
               {["failed", "expired"].includes(preview.status) && (
                 <p role="status">
@@ -185,7 +225,10 @@ export default function ConnectApproval({ email }: { email: string }) {
                 <button
                   className="primary"
                   disabled={
-                    busy || !preview.use || preview.status !== "pending"
+                    busy ||
+                    (!preview.use &&
+                      (!use || (use === "noncommercial" && !confirmed))) ||
+                    preview.status !== "pending"
                   }
                   onClick={() => void decide("approve")}
                 >

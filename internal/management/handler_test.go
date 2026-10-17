@@ -499,3 +499,68 @@ func TestLoginFlowCreationIsBoundedPerClient(t *testing.T) {
 		t.Fatal("elapsed login bound still blocking")
 	}
 }
+
+func TestPublicOwnerLookupSeparatesOrganizationFromAdministrator(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("Authorization") != "" {
+			t.Error("public lookup sent authorization")
+		}
+		if r.URL.Path != "/users/example-org" {
+			t.Errorf("unexpected lookup path %q", r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(User{ID: 42, Login: "example-org", Type: "Organization"})
+	}))
+	defer server.Close()
+	g := GitHub{HTTP: server.Client(), APIURL: server.URL}
+	if owner, err := g.LookupAccount(context.Background(), "example-org", "Organization"); err != nil || owner.ID != 42 {
+		t.Fatalf("organization lookup: %+v %v", owner, err)
+	}
+	if _, err := g.Lookup(context.Background(), "example-org"); err == nil {
+		t.Fatal("organization accepted as an administrator")
+	}
+	for _, name := range []string{"../example-org", "example-org?x=1", "https://github.com/example-org"} {
+		if _, err := g.LookupAccount(context.Background(), name, "Organization"); err == nil {
+			t.Fatalf("invalid lookup accepted: %q", name)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("invalid inputs reached GitHub: %d calls", calls)
+	}
+}
+
+func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
+	f := newFixture(t)
+	starts := 0
+	f.h.Bootstrap = true
+	ready := false
+	f.h.SetupReady = func(context.Context) (bool, error) { return ready, nil }
+	f.h.CompleteSetup = func(context.Context) error { starts++; return nil }
+	if w := f.request("POST", "/setup/complete", nil); w.Code != 401 {
+		t.Fatalf("anonymous completion: %d", w.Code)
+	}
+	session := f.login(t)
+	notReady := f.request("GET", "/", nil, session)
+	if strings.Contains(notReady.Body.String(), `action="/setup/complete"`) || !strings.Contains(notReady.Body.String(), "still being verified") {
+		t.Fatalf("premature completion action: %s", notReady.Body.String())
+	}
+	ready = true
+	home := f.request("GET", "/", nil, session)
+	if !strings.Contains(home.Body.String(), `action="/setup/complete"`) {
+		t.Fatal("ready installation missing completion action")
+	}
+	token := csrf(t, home)
+	if w := f.request("POST", "/setup/complete", nil, session); w.Code != 403 {
+		t.Fatal("completion without CSRF accepted")
+	}
+	if w := f.request("POST", "/setup/complete", url.Values{"csrf": {token}}, session); w.Code != 202 {
+		t.Fatalf("approved completion failed: %d %s", w.Code, w.Body.String())
+	}
+	if starts != 1 {
+		t.Fatalf("unexpected deployment starts: %d", starts)
+	}
+	if w := f.request("GET", "/settings", nil, session); w.Code != 409 {
+		t.Fatal("incomplete installation exposed review configuration")
+	}
+}

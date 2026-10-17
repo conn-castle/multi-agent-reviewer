@@ -1,132 +1,504 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { readJSONResponse } from "../lib/client-response";
 
-export default function InstallationIntro() {
-  const [purpose, setPurpose] = useState<string | null>(null);
-  const [error, setError] = useState("");
-  const router = useRouter();
+type Profile = { id: number; login: string };
+type Workspace = {
+  account: { revision: number; use: "commercial" | "noncommercial" | null };
+};
+const regions = [
+  "us-east-1",
+  "us-east-2",
+  "us-west-2",
+  "eu-west-1",
+  "eu-central-1",
+  "ap-south-1",
+  "ap-southeast-2",
+];
+async function request(path: string, value?: unknown) {
+  const response = await fetch(path, {
+    method: value === undefined ? "GET" : "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    ...(value === undefined
+      ? {}
+      : {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(value),
+        }),
+  });
+  return readJSONResponse(
+    response,
+    "Installation could not be prepared. Refresh this page and retry.",
+    (value) => {
+      if (path === "/api/account/install")
+        return (
+          typeof value.installation_id === "string" &&
+          /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(
+            value.installation_id,
+          ) &&
+          typeof value.token === "string" &&
+          /^[A-Za-z0-9_-]{43}$/.test(value.token) &&
+          typeof value.template_url === "string" &&
+          /^[a-f0-9]{64}$/.test(value.release_id) &&
+          /^[a-f0-9]{64}$/.test(value.worker_sha256) &&
+          /^[a-f0-9]{64}$/.test(value.bundle_sha256)
+        );
+      if (path === "/api/account/installations")
+        return Array.isArray(value.installations);
+      if (path.endsWith("/administrator"))
+        return (
+          Number.isSafeInteger(value.id) &&
+          value.id > 0 &&
+          typeof value.login === "string"
+        );
+      return value.account && Number.isSafeInteger(value.account.revision);
+    },
+  );
+}
+function secret() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+export default function InstallationIntro({
+  initialPurpose = "",
+  installationId,
+}: {
+  initialPurpose?: string;
+  installationId?: string;
+}) {
+  const [workspace, setWorkspace] = useState<Workspace | null>(null),
+    [signIn, setSignIn] = useState(false),
+    [error, setError] = useState(""),
+    [lookupError, setLookupError] = useState(""),
+    [installError, setInstallError] = useState(""),
+    [pending, setPending] = useState<"lookup" | "install" | null>(null);
+  const [purpose, setPurpose] = useState(initialPurpose),
+    [declared, setDeclared] = useState(false);
+  const [login, setLogin] = useState(""),
+    [profile, setProfile] = useState<Profile | null>(null),
+    [confirmed, setConfirmed] = useState(false),
+    [region, setRegion] = useState("us-east-1"),
+    [started, setStarted] = useState(false);
+  const busy = pending !== null;
+  const returnParameters = new URLSearchParams();
+  if (installationId) returnParameters.set("installation", installationId);
+  else if (["commercial", "noncommercial"].includes(initialPurpose))
+    returnParameters.set("purpose", initialPurpose);
+  const signInReturn =
+    "/install" + (returnParameters.size ? `?${returnParameters}` : "");
   useEffect(() => {
+    let current = true;
+    fetch("/api/account", { credentials: "same-origin", cache: "no-store" })
+      .then(async (response) => {
+        if (response.status === 401) {
+          if (current) setSignIn(true);
+          return;
+        }
+        const value = await response.json();
+        if (
+          !response.ok ||
+          !value.account ||
+          !Number.isSafeInteger(value.account.revision)
+        )
+          throw new Error(
+            "Your MAR account could not be loaded. Refresh to retry.",
+          );
+        if (installationId) {
+          const saved = await request("/api/account/installations");
+          const installation = saved.installations.find(
+            (item: { id: string }) => item.id === installationId,
+          );
+          if (
+            !installation ||
+            installation.status !== "unlinked" ||
+            !["commercial", "noncommercial"].includes(installation.use)
+          )
+            throw new Error(
+              "This installation cannot be restarted here. Open your saved installations to continue from its AWS dashboard.",
+            );
+          if (current) {
+            setPurpose(installation.use);
+            setDeclared(true);
+          }
+        }
+        if (current) setWorkspace(value);
+      })
+      .catch((error) => {
+        if (current) setError(error.message);
+      });
+    return () => {
+      current = false;
+    };
+  }, [installationId]);
+  async function lookup(event: React.FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    setPending("lookup");
+    setLookupError("");
+    setProfile(null);
+    setConfirmed(false);
     try {
-      const saved = sessionStorage.getItem("mar-use");
-      if (saved !== "commercial" && saved !== "noncommercial") {
-        router.replace("/get-started");
-        return;
-      }
-      setPurpose(saved);
-    } catch {
-      setError(
-        "Your browser could not read your selection. Allow storage for this website, then choose your use again.",
+      const value = await request("/api/account/install/administrator", {
+        login: login.trim().replace(/^@/, ""),
+      });
+      if (
+        !Number.isSafeInteger(value.id) ||
+        value.id <= 0 ||
+        typeof value.login !== "string"
+      )
+        throw new Error("GitHub returned an invalid profile.");
+      setProfile(value);
+    } catch (error) {
+      setLookupError(
+        error instanceof Error ? error.message : "GitHub lookup failed.",
       );
+    } finally {
+      setPending(null);
     }
-  }, [router]);
-  if (error)
-    return (
-      <section className="setup">
-        <h1>Choose your use again</h1>
-        <p role="alert">{error}</p>
-        <a href="/get-started">Choose how you use MAR</a>
-      </section>
-    );
-  if (!purpose)
-    return (
-      <section className="setup">
-        <p role="status">Loading your selection…</p>
-      </section>
-    );
-  const commercial = purpose === "commercial";
+  }
+  async function install() {
+    if (
+      busy ||
+      !workspace ||
+      !profile ||
+      !confirmed ||
+      !purpose ||
+      (purpose === "noncommercial" && !declared)
+    )
+      return;
+    setPending("install");
+    setInstallError("");
+    try {
+      const release = await request("/api/account/install", {
+        use: purpose,
+        confirmed: true,
+        ...(installationId ? { installation_id: installationId } : {}),
+      });
+      const parameters = new URLSearchParams({
+        templateURL: release.template_url,
+        stackName: "MarBrowserSetup",
+        param_DownloadToken: release.token,
+        param_InstallationID: release.installation_id,
+        param_ReleaseID: release.release_id,
+        param_WorkerSHA256: release.worker_sha256,
+        param_BundleSHA256: release.bundle_sha256,
+        param_AdminID: String(profile.id),
+        param_AdminLogin: profile.login,
+        param_SetupToken: secret(),
+      });
+      // Account/administrator/AWS selections are added in the browser. The
+      // vendor download service receives none of these installation parameters.
+      const target = `https://${region}.console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/create/review?${parameters}`;
+      setStarted(true);
+      history.replaceState(
+        null,
+        "",
+        `/install?installation=${release.installation_id}`,
+      );
+      window.location.assign(target);
+    } catch (error) {
+      setInstallError(
+        error instanceof Error
+          ? error.message
+          : "Installation could not be started.",
+      );
+    } finally {
+      setPending(null);
+    }
+  }
   return (
-    <section className="setup">
-      <a className="back" href="/get-started">
-        ← Back to use selection
+    <section className="setup installation-setup">
+      <a className="back" href="/">
+        ← Back to home
       </a>
-      <div className="step-label">
-        <span>1</span> Install in AWS
-      </div>
+      <nav className="install-steps" aria-label="Setup steps">
+        <strong>1 · Install in AWS</strong>
+        <span>2 · Connect accounts</span>
+        <span>3 · Try a review</span>
+      </nav>
       <h1>Make a home for your reviewers.</h1>
       <p className="lead">
-        MAR runs in your AWS account. The browser installer will let you confirm
-        where to install it and approve the required permissions.
+        Approve installation in your AWS account. Then connect GitHub and your
+        reviewer subscriptions in your private dashboard.
       </p>
-      <div className="install-grid">
-        <div className="requirements">
-          <h3>Before you begin</h3>
-          <div className="requirement">
-            <strong>An AWS account you can deploy into</strong>
-            <p>
-              You need permission to create the resources and roles MAR uses.
-              You&apos;ll choose the account and region in AWS.
-            </p>
-          </div>
-          <div className="requirement">
-            <strong>Access to your GitHub repositories</strong>
-            <p>
-              After installation, connect GitHub and choose which repositories
-              MAR may access.
-            </p>
-          </div>
-          <div className="requirement">
-            <strong>Your reviewer subscriptions</strong>
-            <p>
-              Connect accounts after installation. Codex is also needed to
-              combine the findings into one review.
-            </p>
-          </div>
+      {error && (
+        <div className="notice" role="alert">
+          {error}
         </div>
-        <aside className="summary" aria-label="Selected plan">
-          <span className="mini-label">Your MAR plan</span>
-          <h3 style={{ marginTop: "12px" }}>
-            {commercial ? "Commercial" : "Non-commercial"}
-          </h3>
-          <div className="price">
-            {commercial ? "$5 / GitHub account / month" : "Free"}
-          </div>
+      )}
+      {signIn ? (
+        <div className="notice">
+          <h2>Sign in to get started</h2>
           <p>
-            {commercial
-              ? "14-day trial. No card required. The clock starts with your first real review."
-              : "Full product, including all supported reviewers. For non-commercial use only."}
+            Use your existing MAR account to authorize a private installation
+            download. We record the account, release and download-request time;
+            this does not start your trial.
           </p>
-          <hr />
-          <strong className="small">AWS costs are separate</strong>
-          <p>
-            Deployment and reviews use billable AWS resources. Keeping an
-            installation also incurs storage costs.
-          </p>
-          <p>
-            Review the resources, permissions, and expected costs before
-            approving installation.
-          </p>
-        </aside>
-      </div>
-      <div className="notice">
-        <strong>Browser installation is coming next.</strong>
-        <p>
-          The website is ready for account sign-in; the AWS installation flow is
-          still being built. No AWS resources have been created, and your trial
-          has not started.
-        </p>
-        <p>
-          For the current command-line installation, see the{" "}
           <a
-            href="https://github.com/conn-castle/multi-agent-reviewer/blob/main/docs/installation.md"
-            target="_blank"
-            rel="noopener noreferrer"
+            className="button"
+            href={`/sign-in?${new URLSearchParams({ redirect_url: signInReturn })}`}
           >
-            installation guide
+            Sign in and continue
           </a>
-          .
-        </p>
-      </div>
-      <div className="actions">
-        <a className="button" href="/account">
-          Sign in to your website account <span aria-hidden="true">→</span>
-        </a>
-      </div>
-      <p className="trust">
-        Approve permissions directly in AWS. MAR&apos;s website does not ask for
-        your AWS access keys.
-      </p>
+        </div>
+      ) : !workspace ? (
+        !error && <p role="status">Loading your account…</p>
+      ) : (
+        <div className="install-grid">
+          <div className="requirements">
+            {installationId ? (
+              <p className="notice">
+                Retrying your saved{" "}
+                {purpose === "commercial" ? "commercial" : "non-commercial"}{" "}
+                installation. Its identity and use declaration are retained.{" "}
+                <a href="/account#installations">Manage installations</a>
+              </p>
+            ) : (
+              <fieldset className="installation-use">
+                <legend>How will you use this installation?</legend>
+                <label className="choice">
+                  <input
+                    type="radio"
+                    name="purpose"
+                    value="noncommercial"
+                    checked={purpose === "noncommercial"}
+                    onChange={() => {
+                      setPurpose("noncommercial");
+                      setDeclared(false);
+                    }}
+                  />
+                  <span className="choice-content">
+                    <strong>Non-commercial use</strong>
+                    <span className="detail">
+                      Only for non-commercial projects.
+                    </span>
+                  </span>
+                  <span className="choice-price">Free</span>
+                </label>
+                <label className="choice">
+                  <input
+                    type="radio"
+                    name="purpose"
+                    value="commercial"
+                    checked={purpose === "commercial"}
+                    onChange={() => {
+                      setPurpose("commercial");
+                      setDeclared(false);
+                    }}
+                  />
+                  <span className="choice-content">
+                    <strong>Commercial use</strong>
+                    <span className="detail">
+                      Includes installations with a mix of commercial and
+                      personal projects.
+                    </span>
+                  </span>
+                  <span className="choice-price">
+                    $5 / GitHub account / month
+                  </span>
+                </label>
+                {purpose === "noncommercial" && (
+                  <label className="confirm">
+                    <input
+                      type="checkbox"
+                      checked={declared}
+                      onChange={(event) => setDeclared(event.target.checked)}
+                    />
+                    <span>
+                      I confirm this installation will be used only for
+                      non-commercial purposes.
+                    </span>
+                  </label>
+                )}
+                {purpose === "commercial" && (
+                  <p className="quiet-note">
+                    14-day trial from your first commercial review, then a paid
+                    license is required. No card required to try MAR. Each
+                    GitHub account is licensed once across your commercial
+                    installations.
+                  </p>
+                )}
+              </fieldset>
+            )}
+            <section
+              className="install-section"
+              aria-labelledby="installation-admin-title"
+            >
+              <h2 id="installation-admin-title">
+                Choose your installation administrator
+              </h2>
+              <p>
+                This GitHub account will own the dashboard. You can sign into
+                the MAR website using Google or email; GitHub verifies dashboard
+                administration separately.
+              </p>
+              <form onSubmit={lookup}>
+                <label htmlFor="installation-admin">GitHub username</label>
+                <div className="install-lookup-row">
+                  <input
+                    id="installation-admin"
+                    disabled={busy}
+                    value={login}
+                    maxLength={39}
+                    autoComplete="off"
+                    aria-invalid={lookupError ? true : undefined}
+                    aria-describedby={
+                      lookupError ? "installation-lookup-error" : undefined
+                    }
+                    required
+                    onChange={(event) => {
+                      setLogin(event.target.value);
+                      setLookupError("");
+                      setProfile(null);
+                      setConfirmed(false);
+                    }}
+                  />
+                  <button
+                    className="button"
+                    disabled={busy || !login.trim()}
+                    aria-busy={pending === "lookup"}
+                  >
+                    {pending === "lookup" ? "Looking up…" : "Look up account"}
+                  </button>
+                </div>
+                {lookupError && (
+                  <p
+                    className="install-request-error"
+                    id="installation-lookup-error"
+                    role="alert"
+                  >
+                    {lookupError}
+                  </p>
+                )}
+              </form>
+              {profile && (
+                <div className="notice install-admin-confirmation">
+                  <p>
+                    <a
+                      href={`https://github.com/${profile.login}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      @{profile.login}
+                    </a>
+                  </p>
+                  <label className="confirm">
+                    <input
+                      type="checkbox"
+                      checked={confirmed}
+                      onChange={(event) => setConfirmed(event.target.checked)}
+                    />
+                    <span>
+                      This is the GitHub account that will administer my
+                      installation.
+                    </span>
+                  </label>
+                </div>
+              )}
+            </section>
+            <section
+              className="install-section"
+              aria-labelledby="installation-aws-title"
+            >
+              <h2 id="installation-aws-title">Review your AWS destination</h2>
+              <div className="install-field">
+                <label htmlFor="installation-region">AWS region</label>
+                <select
+                  id="installation-region"
+                  value={region}
+                  onChange={(event) => setRegion(event.target.value)}
+                >
+                  {regions.map((value) => (
+                    <option key={value}>{value}</option>
+                  ))}
+                </select>
+              </div>
+              <p className="install-aws-note">
+                In AWS, check the signed-in account, review the resources and
+                permissions, and approve the stack. We never request your AWS
+                access keys or a role in your account.
+              </p>
+              <p className="install-aws-note">
+                AWS usage is billed separately.{" "}
+                <a href="#installation-costs">See AWS costs and requirements</a>
+                .
+              </p>
+              <button
+                className="button"
+                disabled={
+                  busy ||
+                  !confirmed ||
+                  !purpose ||
+                  (purpose === "noncommercial" && !declared)
+                }
+                onClick={install}
+              >
+                {pending === "install"
+                  ? "Preparing installation…"
+                  : "Continue to AWS"}
+              </button>
+              {installError && (
+                <p className="install-request-error" role="alert">
+                  {installError}
+                </p>
+              )}
+              {started && (
+                <p role="status">
+                  Continue in AWS. When the initial stack completes, open its
+                  Outputs tab and choose the setup link to connect GitHub.
+                </p>
+              )}
+            </section>
+          </div>
+          <aside className="summary">
+            <span className="mini-label">Your MAR plan</span>
+            <h2>
+              {purpose === "commercial"
+                ? "Commercial"
+                : purpose === "noncommercial"
+                  ? "Non-commercial"
+                  : "Choose installation use"}
+            </h2>
+            <div className="price">
+              {purpose === "commercial"
+                ? "$5 / GitHub account / month"
+                : purpose === "noncommercial"
+                  ? "Free"
+                  : ""}
+            </div>
+            <p>
+              {purpose === "commercial"
+                ? "14-day trial, no card required. Installation does not start the clock."
+                : purpose === "noncommercial"
+                  ? "Full product, for non-commercial use only."
+                  : "One MAR account can manage both commercial and non-commercial installations."}
+            </p>
+            <hr />
+            <h3 id="installation-costs">AWS costs are separate</h3>
+            <p>
+              Installation uses temporary AWS build compute to import verified
+              images and deploy MAR. Reviews and retained storage also incur AWS
+              charges.
+            </p>
+            <p>
+              The region needs at least 103 available unreserved Lambda
+              concurrency slots before deployment. Insufficient capacity stops
+              installation with an actionable error.
+            </p>
+            <h3>Next: Connect accounts</h3>
+            <p>
+              Create your customer-owned GitHub App, choose its repositories,
+              then connect the providers used by your reviewers, normalization
+              and combination agents.
+            </p>
+          </aside>
+        </div>
+      )}
     </section>
   );
 }

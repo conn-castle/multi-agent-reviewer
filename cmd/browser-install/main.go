@@ -1,0 +1,32 @@
+package main
+
+import (
+	"context"
+	"github.com/conn-castle/multi-agent-reviewer/internal/browserinstall"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"log/slog"
+	"os"
+	"strconv"
+	"time"
+)
+
+func main() {
+	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
+	id, _ := strconv.ParseInt(os.Getenv("MAR_INITIAL_ADMIN_ID"), 10, 64)
+	deadline := time.Now().Add(45 * time.Minute)
+	parent, err := time.Parse(time.RFC3339Nano, os.Getenv("MAR_INSTALL_DEADLINE"))
+	if err != nil {
+		slog.Error("browser_install_failed", "reason", "workflow_deadline_invalid")
+		os.Exit(1)
+	}
+	if parent.Before(deadline) {
+		deadline = parent
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	err = browserinstall.Run(ctx, browserinstall.Options{Installation: os.Getenv("MAR_INSTALLATION_ID"), Account: os.Getenv("MAR_EXPECTED_ACCOUNT"), Region: os.Getenv("AWS_REGION"), AdminID: id, AdminLogin: os.Getenv("MAR_INITIAL_ADMIN_LOGIN"), ReleaseID: os.Getenv("MAR_RELEASE_ID"), Token: os.Getenv("MAR_DOWNLOAD_TOKEN"), SetupToken: os.Getenv("MAR_SETUP_TOKEN"), BundleSHA: os.Getenv("MAR_BUNDLE_SHA256"), WorkerSHA: os.Getenv("MAR_WORKER_SHA256"), Phase: os.Getenv("MAR_BROWSER_PHASE"), Callback: browserinstall.Callback{RequestID: os.Getenv("MAR_CFN_REQUEST_ID")}})
+	if err != nil {
+		slog.Error("browser_install_failed", "reason", "installation_failed", "message", err.Error())
+		os.Exit(1)
+	}
+}

@@ -37,8 +37,11 @@ const (
 
 type ConnectOptions struct {
 	Owner, OwnerType, Admin, BundleID string
+	AdminID                           int64
+	OwnerID                           int64
 	Out                               io.Writer
 	Now                               func() time.Time
+	OnRequest                         func(Request) error
 }
 
 type ConnectClients struct {
@@ -73,7 +76,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 			err = withState(err, state)
 		}
 	}()
-	if !validOwner(opts.Owner) || !validOwner(opts.Admin) || (opts.OwnerType != "User" && opts.OwnerType != "Organization") || opts.BundleID == "" {
+	if opts.OwnerID < 0 || opts.AdminID < 0 || !validOwner(opts.Owner) || !validOwner(opts.Admin) || (opts.OwnerType != "User" && opts.OwnerType != "Organization") || opts.BundleID == "" {
 		return fail("invalid_options", "valid GitHub owner, owner type, administrator, and release identity are required", nil)
 	}
 	if clients.SSM == nil || clients.CFN == nil {
@@ -139,8 +142,12 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		if len(existing) > 0 {
 			return credentialsWithoutAttempt(existing)
 		}
-		if _, err = mg.Lookup(ctx, opts.Admin); err != nil {
-			return fail("admin_invalid", "validate initial GitHub administrator: "+err.Error(), err)
+		if opts.AdminID == 0 {
+			admin, lookupErr := mg.Lookup(ctx, opts.Admin)
+			if lookupErr != nil {
+				return fail("admin_invalid", "validate initial GitHub administrator: "+lookupErr.Error(), lookupErr)
+			}
+			opts.AdminID = admin.ID
 		}
 		attempt, err = newRequest(opts, managementURL, webhookURL, now)
 		if err != nil {
@@ -154,6 +161,14 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		action = "created"
 	}
 	state = attempt.State
+	if (opts.AdminID > 0 && attempt.AdminID != opts.AdminID) || (opts.OwnerID > 0 && attempt.OwnerID != opts.OwnerID) {
+		return fail("admin_conflict", "the onboarding attempt belongs to a different approved administrator", nil)
+	}
+	if opts.OnRequest != nil {
+		if err = opts.OnRequest(attempt); err != nil {
+			return err
+		}
+	}
 	// An expired attempt is resumed only because GitHub already returned its
 	// credentials; its setup link no longer works, so none is printed.
 	expired := !attempt.valid(now)
@@ -199,7 +214,16 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if err = putSameOrNew(ctx, clients.SSM, WebhookSecretParameter, WebhookSecretParameter, result.WebhookSecret, ssmtypes.ParameterTypeSecureString); err != nil {
 		return err
 	}
-	if _, err = management.ConfigureGenerated(ctx, clients.SSM, mg, opts.Admin, result.ClientID, result.ClientSecret); err != nil {
+	admin := management.User{ID: attempt.AdminID, Login: attempt.Admin, Type: "User"}
+	if admin.ID == 0 {
+		// Legacy CLI attempts predate frozen identities. New requests always
+		// carry the resolved ID, and browser requests must supply AWS's ID.
+		admin, err = mg.Lookup(ctx, attempt.Admin)
+		if err != nil {
+			return fail("admin_invalid", "validate legacy GitHub administrator: "+err.Error(), err)
+		}
+	}
+	if _, err = management.ConfigureGeneratedOwner(ctx, clients.SSM, admin, result.ClientID, result.ClientSecret); err != nil {
 		return fail("management_config_failed", "configure management sign-in: "+err.Error(), err)
 	}
 	if err = putSameOrNew(ctx, clients.SSM, path(attempt.State, "ready"), "onboarding ready marker", result.Slug, ssmtypes.ParameterTypeString); err != nil {
@@ -262,7 +286,7 @@ const connectedCleanupFailure = "GitHub is connected, but temporary onboarding d
 // message, which receives the sanitized AWS error code.
 func cleanupAttempt(ctx context.Context, p ConnectParameters, state, format string) error {
 	// Delete the request last so any interrupted cleanup remains discoverable.
-	return deleteAttemptParameters(ctx, p, state, []string{"result", "complete", "ready", "failed", "request"}, format)
+	return deleteAttemptParameters(ctx, p, state, []string{"result", "complete", "ready", "failed", "conversion", "request"}, format)
 }
 
 // deleteAttemptParameters deletes the named parameters of one attempt in
@@ -316,7 +340,7 @@ func newRequest(opts ConnectOptions, managementURL, webhookURL string, now time.
 		ownerLabel = ownerLabel[:23]
 	}
 	name := fmt.Sprintf("MAR %s %s", ownerLabel, state[:6])
-	return Request{State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, Admin: opts.Admin, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
+	return Request{State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
 }
 
 // storedAttempt is one onboarding state's parameters as found in SSM.
@@ -324,6 +348,7 @@ type storedAttempt struct {
 	state                 string
 	request               *Request
 	result, ready, failed bool
+	conversion            bool
 	complete              bool
 	slug                  string
 }
@@ -378,6 +403,8 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 				if json.Unmarshal([]byte(value), &result) == nil && slugPattern.MatchString(result.Slug) {
 					a.slug = result.Slug
 				}
+			case "conversion":
+				a.conversion = true
 			case "ready":
 				a.ready = true
 				if a.slug == "" && slugPattern.MatchString(value) {
@@ -403,7 +430,7 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 	var labels, unreadable []string
 	for _, state := range states {
 		a := attempts[state]
-		holdsCredentials := a.result || a.ready
+		holdsCredentials := a.result || a.ready || a.conversion
 		switch {
 		case a.request != nil && (a.request.valid(now) || holdsCredentials):
 			matches = append(matches, a)
@@ -738,7 +765,7 @@ func (a appAPI) waitInstallation(ctx context.Context, request Request) (int64, e
 				return 0, err
 			}
 			for i := range installs {
-				if strings.EqualFold(installs[i].Account.Login, request.Owner) && installs[i].Account.Type == request.OwnerType {
+				if installs[i].Account.Type == request.OwnerType && ((request.OwnerID > 0 && installs[i].Account.ID == request.OwnerID) || (request.OwnerID == 0 && strings.EqualFold(installs[i].Account.Login, request.Owner))) {
 					if match != nil {
 						return 0, fail("installation_ambiguous", "multiple matching GitHub App installations found", nil)
 					}

@@ -73,31 +73,10 @@ test(
       assert.ok(
         states.every(
           (state) =>
-            state.account.use === null && !state.account.trialStartedAt,
+            state.account.use === undefined && !state.account.trialStartedAt,
         ),
       );
-      const choices = await Promise.all([
-        call("/use", { revision: 0, use: "commercial", confirmed: true }),
-        call("/use", { revision: 0, use: "noncommercial", confirmed: true }),
-      ]);
-      assert.deepEqual(
-        choices.map((response) => response.status).sort(),
-        [200, 409],
-      );
       let state = await (await call()).json();
-      if (state.account.use !== "commercial") {
-        assert.equal(
-          (
-            await call("/use", {
-              revision: state.account.revision,
-              use: "commercial",
-              confirmed: true,
-            })
-          ).status,
-          200,
-        );
-        state = await (await call()).json();
-      }
       const additions = await Promise.all([
         call("/github/add", {
           revision: state.account.revision,

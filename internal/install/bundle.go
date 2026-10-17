@@ -28,6 +28,7 @@ type Bundle struct {
 	Images              map[string]string `json:"images"`
 	AssetsTemplate      json.RawMessage   `json:"assets_template"`
 	ApplicationTemplate json.RawMessage   `json:"application_template"`
+	BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
 }
 
 func Embedded() (Bundle, error) {

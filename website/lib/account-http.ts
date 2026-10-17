@@ -7,6 +7,7 @@ import {
 
 export async function publicGitHubAccount(
   login: string,
+  administrator = false,
 ): Promise<GitHubAccount> {
   const response = await fetch(
     `https://api.github.com/users/${encodeURIComponent(login)}`,
@@ -49,7 +50,7 @@ export async function publicGitHubAccount(
     !Number.isSafeInteger(value.id) ||
     value.id <= 0 ||
     typeof value.login !== "string" ||
-    !["User", "Bot"].includes(value.type) ||
+    !(administrator ? ["User"] : ["User", "Bot"]).includes(value.type) ||
     (value.name != null && typeof value.name !== "string") ||
     (value.email != null && typeof value.email !== "string")
   )
@@ -164,6 +165,13 @@ function githubID(value: unknown): number {
   return value as number;
 }
 
+function publicWorkspace(
+  workspace: Awaited<ReturnType<AccountStore["workspace"]>>,
+) {
+  const { use: _legacyUse, ...account } = workspace.account;
+  return { ...workspace, account };
+}
+
 export async function handleAccount(
   request: Request,
   deps: AccountDependencies,
@@ -184,13 +192,9 @@ export async function handleAccount(
         ? "workspace"
         : path.slice("/api/account/".length);
     if (
-      ![
-        "workspace",
-        "use",
-        "github/lookup",
-        "github/add",
-        "github/remove",
-      ].includes(action)
+      !["workspace", "github/lookup", "github/add", "github/remove"].includes(
+        action,
+      )
     )
       throw new AccountError(
         404,
@@ -215,7 +219,8 @@ export async function handleAccount(
     }
     operation = "storage";
     const store = deps.store();
-    if (action === "workspace") return reply(200, await store.workspace(owner));
+    if (action === "workspace")
+      return reply(200, publicWorkspace(await store.workspace(owner)));
     operation = "validate";
     const value = await body(request);
     if (action === "github/lookup") {
@@ -228,11 +233,9 @@ export async function handleAccount(
     }
     fields(
       value,
-      action === "use"
-        ? ["revision", "use", "confirmed"]
-        : action === "github/add"
-          ? ["revision", "login", "id"]
-          : ["revision", "id"],
+      action === "github/add"
+        ? ["revision", "login", "id"]
+        : ["revision", "id"],
     );
     if (!Number.isSafeInteger(value.revision) || (value.revision as number) < 0)
       throw new AccountError(
@@ -243,28 +246,7 @@ export async function handleAccount(
     operation = "storage";
     const current = await store.workspace(owner);
     if (current.account.revision !== value.revision) accountConflict();
-    if (action === "use") {
-      if (
-        !["commercial", "noncommercial"].includes(value.use as string) ||
-        value.confirmed !== true
-      )
-        throw new AccountError(
-          400,
-          "use_confirmation",
-          "Confirm how every linked installation will be used.",
-        );
-      if (current.account.use !== value.use)
-        await store.changeUse(
-          current.account,
-          value.use as "commercial" | "noncommercial",
-        );
-    } else if (action === "github/add") {
-      if (current.account.use !== "commercial")
-        throw new AccountError(
-          409,
-          "commercial_use_required",
-          "Confirm commercial use before selecting paid accounts.",
-        );
+    if (action === "github/add") {
       const login = username(value.login);
       const id = githubID(value.id);
       operation = "lookup_limit";
@@ -285,7 +267,7 @@ export async function handleAccount(
       if (current.github.some((existing) => existing.id === id))
         await store.remove(current.account, id);
     }
-    return reply(200, await store.workspace(owner));
+    return reply(200, publicWorkspace(await store.workspace(owner)));
   } catch (error) {
     if (error instanceof AccountError)
       return reply(error.status, {

@@ -40,7 +40,9 @@ type Request struct {
 	State         string    `json:"state"`
 	Owner         string    `json:"owner"`
 	OwnerType     string    `json:"owner_type"`
+	OwnerID       int64     `json:"owner_id,omitempty"`
 	Admin         string    `json:"admin"`
+	AdminID       int64     `json:"admin_id,omitempty"`
 	AppName       string    `json:"app_name"`
 	ManagementURL string    `json:"management_url"`
 	WebhookURL    string    `json:"webhook_url"`
@@ -143,6 +145,15 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		claim, claimErr := h.marker(r.Context(), state, "conversion")
+		if claimErr != nil {
+			h.reject(w, r, slog.LevelError, 503, route, state, claimErr, unavailable)
+			return
+		}
+		if claim != "" {
+			h.render(r.Context(), w, http.StatusConflict, page{Title: "Continue the existing GitHub App", Message: "App creation was already started. Reload the original GitHub callback tab to retry saving its credentials. Do not create another App; if that tab is unavailable, inspect the existing App and setup state in AWS before recovery."})
+			return
+		}
 		manifest, err := json.Marshal(req.manifest())
 		if err != nil {
 			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, fail("manifest_failed", "App manifest could not be encoded", err), page{Title: "Unable to continue", Message: "The App configuration could not be prepared."})
@@ -175,6 +186,27 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		h.reject(w, r, slog.LevelWarn, http.StatusBadRequest, route, req.State, fail("code_invalid", "GitHub creation code is missing or malformed", nil), page{Title: "Unable to continue", Message: "GitHub did not return a valid creation code."})
 		return
 	}
+	// Bind this attempt to one manifest code before consuming it. A retry of
+	// the same one-time code can recover a transient response; another App's
+	// callback cannot race it and replace the selected conversion.
+	sum := sha256.Sum256([]byte(code))
+	claim := hex.EncodeToString(sum[:])
+	_, claimErr := h.Parameters.PutParameter(r.Context(), &ssm.PutParameterInput{Name: aws.String(path(req.State, "conversion")), Type: types.ParameterTypeString, Value: aws.String(claim), Overwrite: aws.Bool(false)})
+	var claimed *types.ParameterAlreadyExists
+	if errors.As(claimErr, &claimed) {
+		prior, readErr := h.marker(r.Context(), req.State, "conversion")
+		if readErr != nil {
+			h.reject(w, r, slog.LevelError, 503, route, req.State, readErr, recovery)
+			return
+		}
+		if prior != claim {
+			h.reject(w, r, slog.LevelWarn, 409, route, req.State, fail("conversion_conflict", "another manifest conversion already belongs to this setup attempt", nil), page{Title: "Continue the existing GitHub App", Message: "Another App creation is already associated with this setup. Refresh the original callback or recover the existing App from AWS; do not create another App."})
+			return
+		}
+	} else if claimErr != nil {
+		h.reject(w, r, slog.LevelError, 503, route, req.State, awsFailure(r.Context(), "conversion_claim_failed", "SSM", "PutParameter", "conversion claim", claimErr, "GitHub conversion could not be reserved (%s)"), recovery)
+		return
+	}
 	result, err := h.GitHub.Convert(r.Context(), code)
 	if err != nil {
 		converted, markerErr := h.converted(r.Context(), req.State)
@@ -182,7 +214,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 			h.render(r.Context(), w, http.StatusOK, page{Title: "GitHub App created", Message: "Return to the installer to resume setup."})
 			return
 		}
-		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, withReason("conversion_failed", "GitHub App conversion failed", err), page{Title: "Unable to continue", Message: "GitHub App creation could not be completed. Return to the installer and retry."})
+		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, withReason("conversion_failed", "GitHub App conversion failed", err), page{Title: "Unable to continue", Message: "GitHub App creation could not be completed. Reload this callback tab to retry the same App. Do not create another App."})
 		return
 	}
 	if err = validateConvertibleResult(result); err != nil {
@@ -390,7 +422,7 @@ func (r Request) valid(now time.Time) bool {
 }
 
 func (r Request) wellFormed() bool {
-	if !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
+	if r.OwnerID < 0 || r.AdminID < 0 || !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
 		return false
 	}
 	for _, raw := range []string{r.ManagementURL, r.WebhookURL} {
@@ -428,7 +460,7 @@ func (r Request) manifest() map[string]any {
 }
 
 func validateResult(req Request, result Result) error {
-	if validateConvertibleResult(result) != nil || !strings.EqualFold(result.Owner.Login, req.Owner) || result.Owner.Type != req.OwnerType {
+	if validateConvertibleResult(result) != nil || result.Owner.Type != req.OwnerType || (req.OwnerID > 0 && result.Owner.ID != req.OwnerID) || (req.OwnerID == 0 && !strings.EqualFold(result.Owner.Login, req.Owner)) {
 		return errors.New("invalid conversion response")
 	}
 	if !acceptedEvents(result.Events) || (len(result.Permissions) != len(permissions()) && len(result.Permissions) != len(permissions())+1) {

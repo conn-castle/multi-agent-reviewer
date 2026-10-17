@@ -1,0 +1,67 @@
+# This fixed build step downloads a checksum-pinned worker. It uses a private
+# customer cache after bootstrap; only the initial download contacts MAR.
+import boto3
+import hashlib
+import json
+import os
+import sys
+import urllib.request
+from botocore.exceptions import ClientError
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def get_worker():
+    cache = None
+    try:
+        result = boto3.client("ssm").get_parameter(Name="/multi-agent-reviewer/setup/cache", WithDecryption=True)
+        cache = json.loads(result["Parameter"]["Value"])
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "ParameterNotFound":
+            raise
+    expected = os.environ["MAR_WORKER_SHA256"]
+    if cache:
+        if cache["Release"] != os.environ["MAR_RELEASE_ID"] or cache["WorkerSHA"] != expected:
+            raise RuntimeError("cached worker does not match AWS approval")
+        response = boto3.client("s3").get_object(Bucket=cache["Bucket"], Key=cache["WorkerKey"],
+                                                ExpectedBucketOwner=os.environ["MAR_EXPECTED_ACCOUNT"])["Body"]
+    else:
+        request = urllib.request.Request("https://multiagentreviewer.com/api/installation-downloads/worker",
+            headers={"Authorization": "Bearer " + os.environ["MAR_DOWNLOAD_TOKEN"]})
+        opener = urllib.request.build_opener(NoRedirect())
+        with opener.open(request, timeout=30) as result:
+            grant = json.loads(result.read(16384))
+        if grant["sha256"] != expected:
+            raise RuntimeError("worker checksum differs from AWS approval")
+        # Download without forwarding the bearer to the storage origin.
+        from urllib.parse import urlsplit
+        url = urlsplit(grant["url"])
+        if url.scheme != "https" or not url.hostname.endswith(".amazonaws.com") or url.username:
+            raise RuntimeError("invalid worker download origin")
+        response = opener.open(grant["url"], timeout=120)
+    digest = hashlib.sha256()
+    count = 0
+    with response, open("worker", "xb") as output:
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            count += len(chunk)
+            if count > 128 * 1024 * 1024:
+                raise RuntimeError("worker exceeds download limit")
+            digest.update(chunk)
+            output.write(chunk)
+    if digest.hexdigest() != expected:
+        raise RuntimeError("worker checksum verification failed")
+    os.chmod("worker", 0o500)
+
+
+try:
+    get_worker()
+except Exception as error:
+    print(json.dumps({"event": "browser_worker_download_failed", "error_type": type(error).__name__}))
+    sys.exit(1)
+os.execv("./worker", ["./worker"])

@@ -149,10 +149,8 @@ test(
         async () => service,
       );
     const ownerA = (await accounts.workspace("owner-a")).account;
-    await accounts.changeUse(ownerA, "commercial");
     let accountA = (await accounts.workspace("owner-a")).account;
     const ownerB = (await accounts.workspace("owner-b")).account;
-    await accounts.changeUse(ownerB, "commercial");
     const accountB = (await accounts.workspace("owner-b")).account;
     const installation = crypto.randomUUID();
     type Attempt = {
@@ -183,6 +181,7 @@ test(
           attempt.claim_secret,
         ),
       );
+      const preview = await binding.clone().json();
       const cookie = binding.headers.get("set-cookie")!.split(";")[0];
       return {
         cookie,
@@ -191,7 +190,10 @@ test(
             request(
               "/api/connect/approve",
               "POST",
-              { link_id: attempt.link_id },
+              {
+                link_id: attempt.link_id,
+                ...(preview.use ? {} : { use: "commercial", confirmed: true }),
+              },
               undefined,
               { cookie },
             ),
@@ -315,7 +317,7 @@ test(
               request(
                 "/api/connect/approve",
                 "POST",
-                { link_id: second.link_id },
+                { link_id: second.link_id, use: "commercial", confirmed: true },
                 undefined,
                 { cookie },
               ),
@@ -584,7 +586,14 @@ test(
             await call("/api/license", "GET", undefined, firstKey)
           ).json();
           assert.equal(after.trial_started_at, before.trial_started_at);
-          await accounts.changeUse(accountA, "noncommercial");
+          await service.changeUse(
+            accountA,
+            installation,
+            "noncommercial",
+            (await service.installations(accountA)).find(
+              (i) => i.id === installation,
+            )!.revision,
+          );
           accountA = (await accounts.workspace("owner-a")).account;
           assert.deepEqual(
             await (
@@ -596,7 +605,14 @@ test(
               status: "noncommercial",
             },
           );
-          await accounts.changeUse(accountA, "commercial");
+          await service.changeUse(
+            accountA,
+            installation,
+            "commercial",
+            (await service.installations(accountA)).find(
+              (i) => i.id === installation,
+            )!.revision,
+          );
           accountA = (await accounts.workspace("owner-a")).account;
           assert.equal(
             (

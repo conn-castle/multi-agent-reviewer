@@ -21,7 +21,7 @@ inbound connection to customer AWS.
 | --- | --- | --- |
 | `POST /api/installation-links` | Random installation ID; optional display label | Approval URL containing the short-lived code, attempt ID, expiration, polling interval, and a separate private claim secret |
 | `POST /api/installation-links/{link_id}/claim` | The private claim secret in the Authorization header; no body | Pending, denied, expired, or the approved installation key |
-| `GET /api/license` | Installation key in the Authorization header; no body | Account ID, commercial/non-commercial declaration, access state, relevant deadlines, and licensed numeric GitHub account IDs when assignments apply |
+| `GET /api/license` | Installation key in the Authorization header; no body | Account ID, this installation’s commercial/non-commercial declaration, access state, relevant deadlines, and licensed numeric GitHub account IDs when assignments apply |
 | `POST /api/license/trial-start` | Installation key, random idempotency key and first commercial review's start time | The same license response, with the account's original trial dates |
 
 No `/v1` prefix, custom OAuth service, pairing-completion endpoint, or per-PR
@@ -33,6 +33,24 @@ organization rosters, AWS account numbers/credentials, and provider credentials
 are not sent. Eligibility is decided inside customer AWS using the PR author's
 numeric GitHub ID. The public GitHub usernames/profiles selected by a billing
 administrator are separate website data, not a report of PR activity.
+
+Clarified and approved on 2026-10-11: installation and licensing require no
+vendor GitHub connection or organization-membership permission. Optional GitHub
+website sign-in remains a Clerk login choice. App authentication, credentials,
+repository access and organization lookup during setup belong to customer AWS.
+
+One metadata extension is approved but not implemented in the four operations
+above: after GitHub App installation, customer AWS may report the installed
+personal or organization account's numeric ID, login and type (`User` or
+`Organization`) for installation display. This is not an organization roster,
+PR-author report, commercial-use test or vendor GitHub access grant. App
+ownership and installation-account identity are distinct. Bind reporting to
+the existing authenticated MAR installation association, define its bounded
+request/update/retry and reconnect behavior when implementing it, and review
+the exact request contract against this permitted field set. Anonymous linking
+input and the free-text display label do not establish installed-account identity.
+Current installation keys have only `license:read` and `license:trial-start`;
+do not silently reinterpret those scopes as a metadata-write permission.
 
 Network infrastructure necessarily observes request IP addresses and timing.
 Admission and Resume cause license requests, so their timing can reveal when an
@@ -84,8 +102,11 @@ persists `link_id` and `claim_secret` privately and returns only the approval
 URL and safe status to the browser.
 
 Opening the URL or signing in approves nothing. A Clerk-authenticated billing
-administrator sees the installation label, the selected MAR account and its use
-declaration, then explicitly confirms Connect. Approval requires a protected
+administrator sees the installation label, the selected MAR account and the installation’s saved use
+declaration, then explicitly confirms Connect. The account itself has no current
+use declaration. An undeclared manually installed instance chooses its use on
+this approval screen; a declaration already saved during browser installation
+is displayed without another question or checkbox. Approval requires a protected
 POST and is bound to this attempt. Approve and Decline send the `link_id` shown
 in that tab; the server rejects a mismatch with its protected approval cookie
 before changing either attempt. Opening another connection in a separate tab
@@ -175,6 +196,14 @@ on changing an expiring key into a lasting one.
 No lasting key goes into a URL, browser storage, review container, agent prompt,
 or review artifact. The key belongs in customer SSM SecureString with access
 limited to the management and licensing-control paths.
+
+## Persist installation use
+
+Browser launch `POST /api/account/install` takes `{ "use": "commercial" | "noncommercial", "confirmed": true }` under the signed-in owner's same-origin session. An optional `installation_id` retries an existing owner-bound, unlinked installation, keeping its saved declaration and ID; the transaction checks its exact revision and issues a fresh limited grant. Other accounts, changed declarations and installations that have begun linking are rejected. A new launch uses a single DynamoDB transaction to reserve a random installation ID, its owner/account, explicit use and account membership together with the limited download grant and attribution ledger. The launch response supplies `installation_id`; AWS retains this opaque identity in its existing private licensing identity parameter. It is not an AWS account number. Download attribution now also records the opaque installation ID; no AWS/GitHub configuration is collected.
+
+Each installation record is the licensing authority for its declaration. The account's old `use` attribute is read only to migrate existing undeclared installation records with conditional writes; it is excluded from account HTTP responses and cannot be changed through the old account-wide endpoint. New declarations never inherit that legacy value. Missing declarations fail explicitly until selected; they never silently grant free use.
+
+`GET /api/account/installations` includes each installation's `use` and `revision`. Owner-authenticated, same-origin `POST /api/account/installations/use` takes `{ "installation_id": "<opaque UUID>", "revision": 0, "use": "commercial" | "noncommercial", "confirmed": true }`. It checks account/owner membership and exact installation revision under the installation lease, then persists only that installation's declaration. Other installations, seats, subscription and original trial remain unchanged. Reconnect retains the declaration. The account's `/api/account/license` response is `{ "trial": { "status": "trial_not_started" | "trial_active" | "trial_expired", ...dates } }`, a shared trial summary, not an account-wide use declaration.
 
 ## Read licensing
 
@@ -273,7 +302,7 @@ the corrected dates. Reject malformed times or timestamps more than five minutes
 ahead of the server clock. Cap accepted future timestamps at server time when
 storing trial dates; keep the original reported timestamp as the idempotency
 identity so a delayed retry remains the same operation. Make this update atomic.
-Require a current commercial use declaration before accepting a start report;
+Require this installation’s current saved commercial declaration before accepting a start report;
 reject non-commercial requests without writing trial or idempotency records.
 Changing use declarations retains any original commercial trial dates; the
 response always reflects current licensing.
@@ -336,11 +365,14 @@ also requires enabling user API keys and rejecting unregistered user-issued
 keys. The guide says secrets cannot be recovered, while the
 [getSecret reference](https://clerk.com/docs/reference/backend/api-keys/get-secret)
 and installed SDK expose that operation. This contract deliberately does not
-depend on secret retrieval; live key creation/verification/revocation and lost
-responses must still be qualified in the dedicated MAR development instance.
+depend on secret retrieval. Live key creation/verification/revocation, private
+delivery and lost-response recovery were qualified for the deployed linking
+slice on 2026-10-10, as recorded in the implementation plan. Billing, review
+admission and the approved installed-account metadata extension remain separate
+implementation/qualification work.
 
-Verify installed SDK behavior against the configured Clerk application before
-enabling this workflow. Clerk API keys have usage pricing and plan limits;
+Recheck installed SDK behavior and the configured Clerk application when
+changing or deploying a new credential flow. Clerk API keys have usage pricing and plan limits;
 quota/configuration failures must be monitored as licensing-service failures.
 Existing website GitHub/Google sign-in does not prove API keys are enabled.
 

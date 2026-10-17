@@ -1,8 +1,12 @@
 "use client";
 
 import { SignOutButton } from "@clerk/nextjs";
-import Installations from "./Installations";
-import type { License } from "../lib/licensing";
+import Installations, {
+  validInstallations,
+  type Installation,
+} from "./Installations";
+import AccountHome from "./AccountHome";
+import type { AccountTrial } from "../lib/licensing";
 import { readJSONResponse } from "../lib/client-response";
 import {
   useCallback,
@@ -12,22 +16,22 @@ import {
   type FormEvent,
 } from "react";
 import type {
-  AccountUse,
   AccountWorkspace as Workspace,
   GitHubAccount,
 } from "../lib/account";
 
 const views = {
+  home: "Home",
+  installations: "Installations",
   accounts: "Licensed accounts",
   billing: "Billing",
-  installations: "Installations",
   account: "Account settings",
 } as const;
 type View = keyof typeof views;
-type DialogState =
-  | { kind: "add" }
-  | { kind: "remove"; profile: GitHubAccount }
-  | { kind: "use"; use: AccountUse };
+type DialogState = { kind: "add" } | { kind: "remove"; profile: GitHubAccount };
+export type InitialAccountState =
+  | { workspace: Workspace; trial: AccountTrial; installations: Installation[] }
+  | { error: string };
 async function request(path = "", value?: unknown) {
   const response = await fetch(`/api/account${path}`, {
     ...(value === undefined
@@ -45,13 +49,15 @@ async function request(path = "", value?: unknown) {
     "The account request could not be confirmed. Refresh the saved account before trying again.",
     (value) =>
       path === "/license"
-        ? typeof value.license?.status === "string"
-        : path === "/github/lookup"
-          ? Number.isSafeInteger(value.profile?.id) &&
-            typeof value.profile?.login === "string"
-          : typeof value.account?.id === "string" &&
-            Number.isSafeInteger(value.account?.revision) &&
-            Array.isArray(value.github),
+        ? typeof value.trial?.status === "string"
+        : path === "/installations"
+          ? validInstallations(value)
+          : path === "/github/lookup"
+            ? Number.isSafeInteger(value.profile?.id) &&
+              typeof value.profile?.login === "string"
+            : typeof value.account?.id === "string" &&
+              Number.isSafeInteger(value.account?.revision) &&
+              Array.isArray(value.github),
   );
 }
 function message(error: unknown) {
@@ -62,7 +68,9 @@ function message(error: unknown) {
 function NavIcon({ view }: { view: View }) {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      {view === "accounts" ? (
+      {view === "home" ? (
+        <path d="m3 10 9-7 9 7v10H3ZM9 20v-7h6v7" />
+      ) : view === "accounts" ? (
         <>
           <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M16 3a4 4 0 0 1 0 8M22 21v-2a4 4 0 0 0-3-3.87" />
           <circle cx="9" cy="7" r="4" />
@@ -90,49 +98,64 @@ function NavIcon({ view }: { view: View }) {
 export default function AccountWorkspace({
   name,
   email,
+  initial,
 }: {
   name: string;
   email: string | null;
+  initial?: InitialAccountState;
 }) {
-  const [workspace, setWorkspace] = useState<Workspace | null>(null);
-  const [license, setLicense] = useState<License | null>(null);
-  const [view, setView] = useState<View>("accounts");
-  const [error, setError] = useState("");
+  const [workspace, setWorkspace] = useState<Workspace | null>(
+    initial && "workspace" in initial ? initial.workspace : null,
+  );
+  const [trial, setTrial] = useState<AccountTrial | null>(
+    initial && "trial" in initial ? initial.trial : null,
+  );
+  const [installations, setInstallations] = useState<Installation[]>(
+    initial && "installations" in initial ? initial.installations : [],
+  );
+  const [view, setView] = useState<View>("home");
+  const [error, setError] = useState(
+    initial && "error" in initial ? initial.error : "",
+  );
   const [notice, setNotice] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initial);
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [dialogError, setDialogError] = useState("");
   const [login, setLogin] = useState("");
   const [profile, setProfile] = useState<GitHubAccount | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const profileRef = useRef<HTMLDivElement>(null);
+  const profileButtonRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [saved, licensing] = await Promise.all([
+      const [saved, licensing, linked] = await Promise.all([
         request(),
         request("/license"),
+        request("/installations"),
       ]);
       setWorkspace(saved);
-      setLicense(licensing.license);
+      setTrial(licensing.trial);
+      setInstallations(linked.installations);
     } catch (failure) {
       setError(message(failure));
-      setLicense(null);
+      setTrial(null);
     } finally {
       setLoading(false);
     }
   }, []);
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (!initial) void refresh();
+  }, [refresh, initial]);
   useEffect(() => {
     const navigate = () => {
       const hash = window.location.hash.slice(1);
-      setView(Object.hasOwn(views, hash) ? (hash as View) : "accounts");
+      setView(Object.hasOwn(views, hash) ? (hash as View) : "home");
     };
     navigate();
     window.addEventListener("hashchange", navigate);
@@ -142,11 +165,31 @@ export default function AccountWorkspace({
     if (dialog) dialogRef.current?.showModal();
     else dialogRef.current?.close();
   }, [dialog]);
+  useEffect(() => {
+    if (!profileOpen) return;
+    const dismissOutside = (event: Event) => {
+      if (!profileRef.current?.contains(event.target as Node))
+        setProfileOpen(false);
+    };
+    const dismissEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setProfileOpen(false);
+        profileButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("keydown", dismissEscape);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("keydown", dismissEscape);
+    };
+  }, [profileOpen]);
   function open(next: DialogState) {
     setDialogError("");
     setProfile(null);
     setLogin("");
-    setConfirmed(false);
     setDialog(next);
   }
   async function lookup(event: FormEvent) {
@@ -195,8 +238,13 @@ export default function AccountWorkspace({
       setBusy(false);
     }
   }
-  const use = workspace?.account.use;
   const github = workspace?.github ?? [];
+  const commercialRelevant =
+    github.length > 0 ||
+    (trial !== null && trial.status !== "trial_not_started") ||
+    installations.some(
+      (item) => item.use === "commercial" && item.status !== "unlinked",
+    );
   const filtered = github.filter((item) =>
     [item.name, item.login, item.email].some((value) =>
       value?.toLowerCase().includes(filter.toLowerCase()),
@@ -210,30 +258,24 @@ export default function AccountWorkspace({
     .join("")
     .toUpperCase();
   const status =
-    use === "noncommercial"
-      ? "Free non-commercial"
-      : use === "commercial"
-        ? license?.status === "trial_active"
-          ? "Trial active"
-          : license?.status === "trial_expired"
-            ? "Trial expired"
-            : "Trial not started"
-        : "Choose use";
+    trial?.status === "trial_active"
+      ? "Trial active"
+      : trial?.status === "trial_expired"
+        ? "Trial expired"
+        : "Trial not started";
   const subscription = (
     <aside className="subscription-panel" aria-label="Subscription summary">
       <div className="panel-heading">
-        <h2>Subscription</h2>
+        <h2>Commercial licensing</h2>
         <span className="pill neutral">{status}</span>
       </div>
       <div className="panel-summary">
         <p className="panel-price">
-          {use === "noncommercial" ? "$0" : monthly}{" "}
-          <small>/ month{use === "commercial" ? " after purchase" : ""}</small>
+          {monthly} <small>/ month after purchase</small>
         </p>
         <p className="panel-description">
-          {use === "noncommercial"
-            ? "Non-commercial use · full product"
-            : `${github.length} GitHub accounts × $5`}
+          {github.length} GitHub accounts × $5. Non-commercial installations are
+          free.
         </p>
       </div>
       <div className="panel-accounting">
@@ -246,10 +288,10 @@ export default function AccountWorkspace({
             <dt>Paid subscription</dt>
             <dd>None</dd>
           </div>
-          {license?.trial_ends_at && (
+          {trial?.trial_ends_at && (
             <div className="detail-line">
               <dt>Original trial ends</dt>
-              <dd>{new Date(license.trial_ends_at).toLocaleDateString()}</dd>
+              <dd>{new Date(trial.trial_ends_at).toLocaleDateString()}</dd>
             </div>
           )}
         </dl>
@@ -291,17 +333,25 @@ export default function AccountWorkspace({
         </div>
         <nav className="app-nav" aria-label="Account navigation">
           <span className="nav-label">Workspace</span>
-          {(Object.keys(views) as View[]).map((item) => (
-            <a
-              key={item}
-              href={`#${item}`}
-              aria-current={view === item ? "page" : undefined}
-              onClick={() => setTimeout(() => mainRef.current?.focus(), 0)}
-            >
-              <NavIcon view={item} />
-              {views[item]}
-            </a>
-          ))}
+          {(Object.keys(views) as View[])
+            .filter(
+              (item) =>
+                loading ||
+                error ||
+                commercialRelevant ||
+                !["accounts", "billing"].includes(item),
+            )
+            .map((item) => (
+              <a
+                key={item}
+                href={`#${item}`}
+                aria-current={view === item ? "page" : undefined}
+                onClick={() => setTimeout(() => mainRef.current?.focus(), 0)}
+              >
+                <NavIcon view={item} />
+                {views[item]}
+              </a>
+            ))}
         </nav>
         <div className="sidebar-bottom">
           <p>
@@ -316,12 +366,38 @@ export default function AccountWorkspace({
             <span className="breadcrumb-separator">/</span>
             <strong>{views[view]}</strong>
           </div>
-          <span className="signed-in">
-            <span className="user-mark" aria-hidden="true">
-              {initials}
-            </span>
-            {name}
-          </span>
+          <div className="account-session" ref={profileRef}>
+            <button
+              type="button"
+              className="profile-trigger"
+              ref={profileButtonRef}
+              aria-expanded={profileOpen}
+              aria-controls="account-profile"
+              onClick={() => setProfileOpen(!profileOpen)}
+            >
+              <span className="user-mark" aria-hidden="true">
+                <span>{initials}</span>
+              </span>
+              <span className="profile-name">{name}</span>
+              <svg
+                className="profile-chevron"
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+              >
+                <path d="m4 6 4 4 4-4" />
+              </svg>
+            </button>
+            <div
+              id="account-profile"
+              className="profile-popup"
+              hidden={!profileOpen}
+            >
+              {email && <p className="profile-email">{email}</p>}
+              <SignOutButton redirectUrl="/">
+                <button type="button">Sign out</button>
+              </SignOutButton>
+            </div>
+          </div>
         </header>
         <main id="main" tabIndex={-1} ref={mainRef}>
           {error && (
@@ -343,240 +419,199 @@ export default function AccountWorkspace({
           )}
           {!loading && !error && workspace && (
             <>
-              {!use && (
-                <div className="notice warning">
-                  <div>
-                    <strong>How will you use MAR?</strong>Your declaration
-                    applies to every linked installation. Choosing commercial
-                    use does not start a trial or charge you.
-                  </div>
-                  <div className="actions">
-                    <button
-                      className="primary"
-                      onClick={() => open({ kind: "use", use: "commercial" })}
-                    >
-                      Commercial use
-                    </button>
-                    <button
-                      onClick={() =>
-                        open({ kind: "use", use: "noncommercial" })
-                      }
-                    >
-                      Non-commercial use
-                    </button>
-                  </div>
-                </div>
-              )}
-              {view === "accounts" && (
+              {view === "home" && <AccountHome installations={installations} />}
+              {(view === "accounts" || view === "billing") &&
+                !commercialRelevant && (
+                  <>
+                    <div className="page-heading">
+                      <div>
+                        <h1>{views[view]}</h1>
+                        <p>
+                          Commercial licensing becomes relevant when you connect
+                          a commercial installation.
+                        </p>
+                      </div>
+                    </div>
+                    <a className="button" href="#home">
+                      Continue setup
+                    </a>
+                  </>
+                )}
+              {view === "accounts" && commercialRelevant && (
                 <>
                   <div className="page-heading">
                     <div>
-                      <h1>
-                        {use === "noncommercial"
-                          ? "GitHub account licensing"
-                          : "Licensed accounts"}
-                      </h1>
+                      <h1>Licensed accounts</h1>
                       <p>
-                        Account licensing is shared across all linked AWS
-                        installations.
+                        Each GitHub account is licensed once across your
+                        commercial installations. Non-commercial installations
+                        need no paid assignments.
                       </p>
                     </div>
-                    {use === "commercial" && (
-                      <button
-                        className="primary heading-actions"
-                        onClick={() => open({ kind: "add" })}
-                      >
-                        + Add GitHub account
-                      </button>
-                    )}
+                    <button
+                      className="primary heading-actions"
+                      onClick={() => open({ kind: "add" })}
+                    >
+                      + Add GitHub account
+                    </button>
                   </div>
-                  {use === "commercial" && (
-                    <div className="notice">
-                      <div>
-                        <strong>
-                          {license?.status === "trial_expired"
-                            ? "Your original 14-day trial has ended"
-                            : license?.status === "trial_active"
-                              ? `Trial ends ${new Date(license.trial_ends_at!).toLocaleDateString()}`
-                              : "Your first commercial review starts the 14-day trial"}
-                        </strong>
-                        {license?.status === "trial_expired"
-                          ? "Your original trial is retained. Checkout is not available in this preview yet."
-                          : "All accounts can review during the trial. This list selects who will be licensed after purchase. No card is required to try MAR."}
-                      </div>
+                  <div className="notice">
+                    <div>
+                      <strong>
+                        {trial?.status === "trial_expired"
+                          ? "Your original 14-day trial has ended"
+                          : trial?.status === "trial_active"
+                            ? `Trial ends ${new Date(trial.trial_ends_at!).toLocaleDateString()}`
+                            : "Your first commercial review starts the 14-day trial"}
+                      </strong>
+                      {trial?.status === "trial_expired"
+                        ? "Your original trial is retained. Checkout is not available in this preview yet."
+                        : "All accounts can review during the trial. This list selects who will be licensed after purchase. No card is required to try MAR."}
                     </div>
-                  )}
+                  </div>
                   <div className="accounts-layout">
-                    {use === "noncommercial" ? (
-                      <section className="empty-state">
-                        <h2>No account assignments required</h2>
-                        <p>
-                          Every GitHub account can review for non-commercial
-                          use. Your previous selections are retained if you
-                          switch back to commercial use.
-                        </p>
-                        <div className="actions">
-                          <a className="button" href="#account">
-                            Manage use declaration
-                          </a>
-                        </div>
-                      </section>
-                    ) : (
-                      <section className="table-section">
-                        <div className="table-frame">
-                          <div className="table-toolbar">
-                            <div className="table-title">
-                              GitHub accounts{" "}
-                              <span className="count-label">
-                                {github.length}
-                              </span>
-                            </div>
-                            <label className="filter-field">
-                              <span className="sr-only">
-                                Filter GitHub accounts
-                              </span>
-                              <input
-                                type="search"
-                                placeholder="Filter accounts"
-                                value={filter}
-                                onChange={(event) =>
-                                  setFilter(event.target.value)
-                                }
-                              />
-                            </label>
+                    <section className="table-section">
+                      <div className="table-frame">
+                        <div className="table-toolbar">
+                          <div className="table-title">
+                            GitHub accounts{" "}
+                            <span className="count-label">{github.length}</span>
                           </div>
-                          <table
-                            className="account-table licensed-table"
-                            aria-label="Selected GitHub accounts"
-                          >
-                            <thead>
-                              <tr>
-                                <th className="name-column" scope="col">
-                                  Name
-                                </th>
-                                <th className="handle-column" scope="col">
-                                  GitHub account
-                                </th>
-                                <th scope="col">Public email</th>
-                                <th className="status-column" scope="col">
-                                  Status
-                                </th>
-                                <th className="action-column" scope="col">
-                                  <span className="sr-only">Actions</span>
-                                </th>
+                          <label className="filter-field">
+                            <span className="sr-only">
+                              Filter GitHub accounts
+                            </span>
+                            <input
+                              type="search"
+                              placeholder="Filter accounts"
+                              value={filter}
+                              onChange={(event) =>
+                                setFilter(event.target.value)
+                              }
+                            />
+                          </label>
+                        </div>
+                        <table
+                          className="account-table licensed-table"
+                          aria-label="Selected GitHub accounts"
+                        >
+                          <thead>
+                            <tr>
+                              <th className="name-column" scope="col">
+                                Name
+                              </th>
+                              <th className="handle-column" scope="col">
+                                GitHub account
+                              </th>
+                              <th scope="col">Public email</th>
+                              <th className="status-column" scope="col">
+                                Status
+                              </th>
+                              <th className="action-column" scope="col">
+                                <span className="sr-only">Actions</span>
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {filtered.map((item) => (
+                              <tr key={item.id}>
+                                <td className="account-name">
+                                  {item.name ?? item.login}
+                                </td>
+                                <td className="account-handle">
+                                  <strong>@{item.login}</strong>
+                                </td>
+                                <td className="account-email">
+                                  {item.email ?? (
+                                    <span className="muted">Not public</span>
+                                  )}
+                                </td>
+                                <td className="account-status">
+                                  <span className="row-status selected">
+                                    Selected
+                                  </span>
+                                </td>
+                                <td className="row-action">
+                                  <button
+                                    aria-label={`Remove ${item.login}`}
+                                    onClick={() =>
+                                      open({ kind: "remove", profile: item })
+                                    }
+                                  >
+                                    Remove
+                                  </button>
+                                </td>
                               </tr>
-                            </thead>
-                            <tbody>
-                              {filtered.map((item) => (
-                                <tr key={item.id}>
-                                  <td className="account-name">
-                                    {item.name ?? item.login}
-                                  </td>
-                                  <td className="account-handle">
-                                    <strong>@{item.login}</strong>
-                                  </td>
-                                  <td className="account-email">
-                                    {item.email ?? (
-                                      <span className="muted">Not public</span>
-                                    )}
-                                  </td>
-                                  <td className="account-status">
-                                    <span className="row-status selected">
-                                      Selected
-                                    </span>
-                                  </td>
-                                  <td className="row-action">
-                                    <button
-                                      aria-label={`Remove ${item.login}`}
-                                      onClick={() =>
-                                        open({ kind: "remove", profile: item })
-                                      }
-                                    >
-                                      Remove
-                                    </button>
-                                  </td>
-                                </tr>
-                              ))}
-                              {!filtered.length && (
-                                <tr>
-                                  <td colSpan={5} className="no-results">
-                                    {github.length
-                                      ? "No accounts match this filter."
-                                      : "No accounts selected."}
-                                  </td>
-                                </tr>
-                              )}
-                            </tbody>
-                          </table>
-                          <div className="table-footer">
-                            {filter
-                              ? `${filtered.length} matching · ${github.length} selected`
-                              : `${github.length} selected`}{" "}
-                            · No payment or trial has been started.
-                          </div>
+                            ))}
+                            {!filtered.length && (
+                              <tr>
+                                <td colSpan={5} className="no-results">
+                                  {github.length
+                                    ? "No accounts match this filter."
+                                    : "No accounts selected."}
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                        <div className="table-footer">
+                          {filter
+                            ? `${filtered.length} matching · ${github.length} selected`
+                            : `${github.length} selected`}{" "}
+                          · No payment or trial has been started.
                         </div>
-                        <details className="help-disclosure">
-                          <summary>Which accounts count?</summary>
-                          <p>
-                            Each GitHub PR author account counts once, whether
-                            used by a person, an agent or a service. Genuine
-                            Dependabot reviews do not need a paid seat. Only
-                            publicly available profile information appears here.
-                          </p>
-                        </details>
-                      </section>
-                    )}
+                      </div>
+                      <details className="help-disclosure">
+                        <summary>Which accounts count?</summary>
+                        <p>
+                          Each GitHub PR author account counts once, whether
+                          used by a person, an agent or a service. Genuine
+                          Dependabot reviews do not need a paid seat. Only
+                          publicly available profile information appears here.
+                        </p>
+                      </details>
+                    </section>
                     {subscription}
                   </div>
                 </>
               )}
-              {view === "billing" && (
+              {view === "billing" && commercialRelevant && (
                 <>
                   <div className="page-heading">
                     <div>
                       <h1>Billing</h1>
-                      <p>One subscription across all linked installations.</p>
+                      <p>
+                        One subscription across your commercial installations.
+                        Non-commercial installations are free.
+                      </p>
                     </div>
                   </div>
                   <div className="billing-layout">
                     <section className="billing-plan">
                       <div className="section-header">
-                        <h2>
-                          {use === "noncommercial"
-                            ? "Free non-commercial"
-                            : "Commercial subscription"}
-                        </h2>
+                        <h2>Commercial subscription</h2>
                         <span className="pill neutral">{status}</span>
                       </div>
                       <div className="section-body">
                         <p className="billing-amount">
-                          {use === "noncommercial" ? "$0" : monthly}{" "}
-                          <small>
-                            / month
-                            {use === "commercial" ? " after purchase" : ""}
-                          </small>
+                          {monthly} <small>/ month after purchase</small>
                         </p>
                         <p className="plan-description">
-                          {use === "noncommercial"
-                            ? "The full product. No subscription required."
-                            : `${github.length} GitHub accounts × $5. Your trial never charges automatically.`}
+                          {github.length} GitHub accounts × $5. Your trial never
+                          charges automatically.
                         </p>
-                        {use === "commercial" && (
-                          <>
-                            <div className="actions">
-                              <button className="primary" disabled>
-                                Subscribe · {monthly} / month
-                              </button>
-                              <a className="button" href="#accounts">
-                                Manage licensed accounts
-                              </a>
-                            </div>
-                            <p className="footnote">
-                              Checkout is not available yet. Your selections are
-                              saved; no payment is collected.
-                            </p>
-                          </>
-                        )}
+                        <div className="actions">
+                          <button className="primary" disabled>
+                            Subscribe · {monthly} / month
+                          </button>
+                          <a className="button" href="#accounts">
+                            Manage licensed accounts
+                          </a>
+                        </div>
+                        <p className="footnote">
+                          Checkout is not available yet. Your selections are
+                          saved; no payment is collected.
+                        </p>
                       </div>
                     </section>
                     <section className="billing-details">
@@ -601,18 +636,24 @@ export default function AccountWorkspace({
                 <>
                   <div className="page-heading">
                     <div>
-                      <h1>Connected installations</h1>
+                      <h1>Installations</h1>
                       <p>
-                        Each GitHub account is licensed once across linked
-                        installations.
+                        Choose commercial or non-commercial use separately for
+                        each installation.
                       </p>
                     </div>
+                    <a className="button" href="/install">
+                      Install MAR
+                    </a>
                   </div>
-                  <Installations />
+                  <Installations
+                    initial={installations}
+                    onChange={setInstallations}
+                  />
                   <p className="installations-note">
                     Source code, PRs, reviews and provider credentials stay in
-                    your installations. This website holds account licensing and
-                    public GitHub selections.
+                    your installations. This website holds installation
+                    licensing and public GitHub selections.
                   </p>
                 </>
               )}
@@ -622,48 +663,30 @@ export default function AccountWorkspace({
                     <div>
                       <h1>Account settings</h1>
                       <p>
-                        Your declaration applies to every linked installation.
+                        One MAR account can manage both commercial and
+                        non-commercial installations.
                       </p>
                     </div>
                   </div>
                   <div className="settings-list">
                     <section className="setting-row">
                       <div>
-                        <h2>
-                          {use === "noncommercial"
-                            ? "Non-commercial use"
-                            : use === "commercial"
-                              ? "Commercial use"
-                              : "Use declaration"}
-                        </h2>
+                        <h2>Installation use</h2>
                         <p>
-                          Commercial use requires a subscription after the
-                          trial. Changing use preserves account selections and
-                          original trial dates.
+                          Commercial or non-commercial use is saved separately
+                          for each installation. Changes retain your selected
+                          GitHub accounts and original commercial trial dates.
                         </p>
                       </div>
-                      <button
-                        onClick={() =>
-                          open({
-                            kind: "use",
-                            use:
-                              use === "commercial"
-                                ? "noncommercial"
-                                : "commercial",
-                          })
-                        }
-                      >
-                        Change use
-                      </button>
+                      <a className="button" href="#installations">
+                        Manage installations
+                      </a>
                     </section>
                     <section className="setting-row">
                       <div>
                         <h2>Signed-in account</h2>
                         <p>{email ?? name}</p>
                       </div>
-                      <SignOutButton redirectUrl="/">
-                        <button>Sign out</button>
-                      </SignOutButton>
                     </section>
                   </div>
                 </>
@@ -686,11 +709,7 @@ export default function AccountWorkspace({
               <h2 id="account-dialog-title">
                 {dialog.kind === "add"
                   ? "Add GitHub account"
-                  : dialog.kind === "remove"
-                    ? `Remove @${dialog.profile.login}?`
-                    : dialog.use === "noncommercial"
-                      ? "Use MAR non-commercially?"
-                      : "Use MAR commercially?"}
+                  : `Remove @${dialog.profile.login}?`}
               </h2>
               <button
                 className="close"
@@ -754,35 +773,6 @@ export default function AccountWorkspace({
                 retained.
               </p>
             )}
-            {dialog.kind === "use" && (
-              <>
-                <p className="muted">
-                  This declaration applies to every linked installation in your
-                  MAR account.
-                </p>
-                {dialog.use === "noncommercial" ? (
-                  <label className="checkbox">
-                    <input
-                      type="checkbox"
-                      checked={confirmed}
-                      disabled={busy}
-                      onChange={(event) => setConfirmed(event.target.checked)}
-                    />
-                    I confirm that all linked installations will be used only
-                    for non-commercial purposes.
-                  </label>
-                ) : (
-                  <p>
-                    Commercial use is $5 per licensed GitHub account / month
-                    after the once-per-account 14-day trial. No automatic
-                    purchase.
-                  </p>
-                )}
-                <p className="muted">
-                  Your account selections and original trial dates are retained.
-                </p>
-              </>
-            )}
             {dialogError && (
               <div className="field-error" role="alert">
                 {dialogError}
@@ -832,27 +822,6 @@ export default function AccountWorkspace({
                   }
                 >
                   Remove account
-                </button>
-              )}
-              {dialog.kind === "use" && (
-                <button
-                  className="primary"
-                  disabled={
-                    busy || (dialog.use === "noncommercial" && !confirmed)
-                  }
-                  onClick={() =>
-                    void mutate(
-                      "/use",
-                      { use: dialog.use, confirmed: true },
-                      "Use declaration saved. No payment or trial started.",
-                    )
-                  }
-                >
-                  Confirm{" "}
-                  {dialog.use === "noncommercial"
-                    ? "non-commercial"
-                    : "commercial"}{" "}
-                  use
                 </button>
               )}
             </div>

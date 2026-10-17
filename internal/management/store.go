@@ -15,16 +15,25 @@ import (
 var ErrMissing = errors.New("record not found")
 var ErrExists = errors.New("record already exists")
 
+type InstallationBuild struct {
+	ID        string `json:"id"`
+	Request   string `json:"request"`
+	Release   string `json:"release"`
+	Phase     string `json:"phase"`
+	Requested int64  `json:"requested"`
+}
+
 type Record struct {
-	stored     string
-	User       User               `json:"user"`
-	Generation string             `json:"generation"`
-	Grant      string             `json:"grant"`
-	CSRF       string             `json:"csrf"`
-	Verifier   string             `json:"verifier"`
-	Expires    int64              `json:"expires"`
-	Connection *ConnectionAttempt `json:"connection,omitempty"`
-	License    *licenseState      `json:"license,omitempty"`
+	InstallationBuild *InstallationBuild `json:"installation_build,omitempty"`
+	stored            string
+	User              User               `json:"user"`
+	Generation        string             `json:"generation"`
+	Grant             string             `json:"grant"`
+	CSRF              string             `json:"csrf"`
+	Verifier          string             `json:"verifier"`
+	Expires           int64              `json:"expires"`
+	Connection        *ConnectionAttempt `json:"connection,omitempty"`
+	License           *licenseState      `json:"license,omitempty"`
 }
 
 type Store interface {

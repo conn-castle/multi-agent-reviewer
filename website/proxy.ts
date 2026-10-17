@@ -21,6 +21,7 @@ export default async function proxy(
   const machineRequest =
     pathname === "/api/installation-links" ||
     /^\/api\/installation-links\/[^/]+\/claim$/.test(pathname) ||
+    pathname.startsWith("/api/installation-downloads/") ||
     pathname === "/api/license" ||
     pathname === "/api/license/trial-start";
 

@@ -1148,3 +1148,28 @@ func TestConnectVerificationAndStorageFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectUsesAttemptAdministratorIDWithoutResolvingHandleAgain(t *testing.T) {
+	e := newConnectEnv(t, strings.Repeat("n", 43), time.Hour)
+	e.req.AdminID = 77
+	raw, _ := json.Marshal(e.req)
+	e.params.values[path(e.state, "request")] = string(raw)
+	e.storeResult(t)
+	e.installed = true
+	original := e.server.Config.Handler
+	e.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/users/") {
+			t.Error("frozen administrator was resolved again")
+			http.Error(w, "handle now belongs to someone else", 404)
+			return
+		}
+		original.ServeHTTP(w, r)
+	})
+	if _, err := e.connect(context.Background(), e.now, e.req.Admin); err != nil {
+		t.Fatal(err)
+	}
+	config, err := management.LoadConfig(context.Background(), e.params)
+	if err != nil || config.Owner.ID != 77 {
+		t.Fatalf("wrong owner: %+v %v", config.Owner, err)
+	}
+}

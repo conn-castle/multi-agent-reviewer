@@ -1,5 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { AccountError, type AccountRecord } from "./account.ts";
+import {
+  AccountError,
+  type AccountRecord,
+  type AccountUse,
+} from "./account.ts";
 import { licenseFailureDetails } from "./license-errors.ts";
 import {
   LicenseStore,
@@ -38,7 +42,8 @@ export type Installation = {
   label: string;
   account: string;
   owner: string;
-  status: "pending" | "connected" | "disconnected";
+  status: "unlinked" | "pending" | "connected" | "disconnected";
+  use?: AccountUse; // Missing only on legacy records, migrated before use.
   pending?: string;
   keyId?: string;
   keyHash?: string;
@@ -52,6 +57,11 @@ type Registration = {
   status: "pending" | "active" | "retired" | "disconnected";
 };
 type Trial = { started: string };
+export type AccountTrial = {
+  status: "trial_not_started" | "trial_active" | "trial_expired";
+  trial_started_at?: string;
+  trial_ends_at?: string;
+};
 export type License = {
   account_id: string;
   use: "commercial" | "noncommercial";
@@ -176,11 +186,58 @@ export class Licensing {
     if (saved.data.expires <= this.deps.now()) expired();
     return saved;
   }
+  private async installation(id: string) {
+    // Copy the former account declaration once, with CAS. After migration the
+    // installation record is authoritative; account changes never override it.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const saved = await this.store.get<Installation>(`installation/${id}`);
+      if (!saved || saved.data.use !== undefined) return saved;
+      const legacy = await this.deps.account(saved.data.account);
+      if (!legacy.use) return saved;
+      try {
+        await this.store.save([
+          change(saved.pk, { ...saved.data, use: legacy.use }, saved),
+        ]);
+      } catch (failure) {
+        if (!(failure instanceof AccountError && failure.status === 409))
+          throw failure;
+      }
+    }
+    const saved = await this.store.get<Installation>(`installation/${id}`);
+    if (saved && !saved.data.use) conflict();
+    return saved;
+  }
+  async changeUse(
+    account: AccountRecord,
+    id: string,
+    use: AccountUse,
+    revision: number,
+  ) {
+    return this.store.lock(id, this.deps.now, async (lease) => {
+      const saved = await this.installation(id);
+      if (
+        !saved ||
+        saved.data.account !== account.id ||
+        saved.data.owner !== account.owner
+      )
+        error(
+          404,
+          "installation_not_found",
+          "This installation is not associated with your MAR account.",
+        );
+      if (saved!.version !== revision) conflict();
+      if (saved!.data.use !== use)
+        await this.store.save(
+          [change(saved!.pk, { ...saved!.data, use }, saved)],
+          lease,
+        );
+    });
+  }
   async preview(code: string, account: AccountRecord) {
-    const saved = await this.byCode(code);
-    const existing = await this.store.get<Installation>(
-      `installation/${saved.data.installation}`,
-    );
+    return this.previewLink(await this.byCode(code), account);
+  }
+  async previewLink(saved: Saved<Link>, account: AccountRecord) {
+    const existing = await this.installation(saved.data.installation);
     if (existing && existing.data.account !== account.id)
       error(
         409,
@@ -191,11 +248,16 @@ export class Licensing {
       link_id: saved.data.id,
       label: saved.data.label || "AWS installation",
       expires_at: new Date(saved.data.expires).toISOString(),
-      use: account.use,
+      use: existing?.data.use ?? null,
       status: saved.data.status,
     };
   }
-  async approve(id: string, account: AccountRecord, deny = false) {
+  async approve(
+    id: string,
+    account: AccountRecord,
+    deny = false,
+    use?: AccountUse,
+  ) {
     const first = await this.link(id);
     return this.store.lock(
       first.data.installation,
@@ -205,7 +267,7 @@ export class Licensing {
           link = saved.data;
         if (link.expires <= this.deps.now()) expired();
         const pk = `installation/${link.installation}`;
-        const existing = await this.store.get<Installation>(pk);
+        const existing = await this.installation(link.installation);
         if (existing && existing.data.account !== account.id)
           error(
             409,
@@ -237,11 +299,13 @@ export class Licensing {
           current.revision !== account.revision
         )
           conflict();
-        if (!current.use)
+        if (use && existing?.data.use && use !== existing.data.use) conflict();
+        const selectedUse = existing?.data.use ?? use;
+        if (!selectedUse)
           error(
             409,
             "use_required",
-            "Choose commercial or non-commercial use in your MAR account before connecting.",
+            "Choose how this installation will be used before connecting.",
           );
         if (existing?.data.pending && existing.data.pending !== id) {
           const previous = await this.link(existing.data.pending);
@@ -260,6 +324,7 @@ export class Licensing {
             id: link.installation,
             status: "pending" as const,
           }),
+          use: selectedUse,
           label: link.label,
           account: account.id,
           owner: account.owner,
@@ -494,46 +559,54 @@ export class Licensing {
     });
     return { ...record, license };
   }
-  async license(registration: Pick<Registration, "account">): Promise<License> {
-    const account = await this.deps.account(registration.account);
-    if (!account.use)
-      throw new Error("The connected account has no use declaration.");
-    if (account.use === "noncommercial")
-      return {
-        account_id: account.id,
-        use: account.use,
-        status: "noncommercial",
-      };
-    const trial = await this.store.get<Trial>(`trial/${account.id}`);
-    if (!trial)
-      return {
-        account_id: account.id,
-        use: account.use,
-        status: "trial_not_started",
-      };
+  async accountTrial(account: string): Promise<AccountTrial> {
+    const trial = await this.store.get<Trial>(`trial/${account}`);
+    if (!trial) return { status: "trial_not_started" };
     const end = new Date(
       Date.parse(trial.data.started) + 14 * 24 * 60 * 60 * 1000,
     ).toISOString();
     return {
-      account_id: account.id,
-      use: account.use,
       status:
         Date.parse(end) > this.deps.now() ? "trial_active" : "trial_expired",
       trial_started_at: trial.data.started,
       trial_ends_at: end,
     };
   }
+  async license(
+    registration: Pick<Registration, "account" | "installation">,
+  ): Promise<License> {
+    const account = await this.deps.account(registration.account);
+    const installation = await this.installation(registration.installation);
+    if (!installation || installation.data.account !== account.id)
+      throw new Error(
+        "The registered installation is missing or belongs to another account.",
+      );
+    const use = installation.data.use;
+    if (use !== "commercial" && use !== "noncommercial")
+      error(
+        409,
+        "use_required",
+        "Choose how this installation will be used in your MAR account's Installations page.",
+      );
+    if (use === "noncommercial")
+      return { account_id: account.id, use, status: "noncommercial" };
+    return {
+      account_id: account.id,
+      use: "commercial",
+      ...(await this.accountTrial(account.id)),
+    };
+  }
   async trial(
-    registration: Pick<Registration, "account">,
+    registration: Pick<Registration, "account" | "installation">,
     operation: string,
     started: string,
   ) {
     const account = registration.account;
-    if ((await this.deps.account(account)).use !== "commercial")
+    if ((await this.license(registration)).use !== "commercial")
       error(
         409,
         "commercial_use_required",
-        "Confirm commercial use in your MAR account before starting a trial.",
+        "This installation must be declared commercial before starting a trial.",
       );
     const operationPK = `trial-operation/${account}/${operation}`;
     // Preserve the caller's timestamp as the idempotency identity, but never
@@ -577,9 +650,7 @@ export class Licensing {
     );
     return Promise.all(
       entries.map(async (entry) => {
-        const saved = await this.store.get<Installation>(
-          `installation/${entry.data.installation}`,
-        );
+        const saved = await this.installation(entry.data.installation);
         if (!saved || saved.data.account !== account.id)
           throw new Error("Invalid installation membership.");
         const pending = saved.data.pending
@@ -603,6 +674,8 @@ export class Licensing {
         return {
           id: saved.data.id,
           label: saved.data.label || "AWS installation",
+          use: saved.data.use ?? null,
+          revision: saved.version,
           status,
         };
       }),

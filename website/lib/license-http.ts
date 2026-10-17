@@ -1,4 +1,8 @@
-import { AccountError, type AccountRecord } from "./account.ts";
+import {
+  AccountError,
+  type AccountRecord,
+  type AccountUse,
+} from "./account.ts";
 import { hash, type Licensing } from "./licensing.ts";
 import { change } from "./license-store.ts";
 import { isIP } from "node:net";
@@ -315,18 +319,18 @@ export async function handleConnect(
     );
   const saved = await service.link(flow!.data.link);
   if (request.method === "GET" && path === "/api/connect")
-    return json(200, {
-      link_id: saved.data.id,
-      label: saved.data.label || "AWS installation",
-      expires_at: new Date(saved.data.expires).toISOString(),
-      use: account.use,
-      status: saved.data.status,
-    });
+    return json(200, await service.previewLink(saved, account));
   if (
     request.method === "POST" &&
     ["/api/connect/approve", "/api/connect/deny"].includes(path)
   ) {
-    const value = await data(request, ["link_id"]);
+    const value = await data(request, ["link_id", "use", "confirmed"]);
+    if (
+      value.use !== undefined &&
+      (!["commercial", "noncommercial"].includes(value.use as string) ||
+        value.confirmed !== true)
+    )
+      bad();
     if (uuid(value.link_id) !== flow!.data.link)
       reject(
         409,
@@ -335,8 +339,60 @@ export async function handleConnect(
       );
     return json(
       200,
-      await service.approve(saved.data.id, account, path.endsWith("/deny")),
+      await service.approve(
+        saved.data.id,
+        account,
+        path.endsWith("/deny"),
+        value.use as AccountUse | undefined,
+      ),
     );
   }
   reject(404, "not_found", "This connection action does not exist.");
+}
+
+export async function handleInstallationAccount(
+  request: Request,
+  service: Licensing,
+  account: AccountRecord,
+) {
+  const path = new URL(request.url).pathname;
+  if (request.method === "GET" && path === "/api/account/installations")
+    return json(200, { installations: await service.installations(account) });
+  if (
+    request.method === "POST" &&
+    [
+      "/api/account/installations/disconnect",
+      "/api/account/installations/use",
+    ].includes(path)
+  ) {
+    sameOrigin(request);
+    const changingUse = path.endsWith("/use");
+    const value = await data(
+      request,
+      changingUse
+        ? ["installation_id", "revision", "use", "confirmed"]
+        : ["installation_id", "confirmed"],
+    );
+    const id = uuid(value.installation_id);
+    if (value.confirmed !== true) bad();
+    if (changingUse) {
+      if (
+        !["commercial", "noncommercial"].includes(value.use as string) ||
+        !Number.isSafeInteger(value.revision) ||
+        (value.revision as number) < 0
+      )
+        bad();
+      await service.changeUse(
+        account,
+        id,
+        value.use as AccountUse,
+        value.revision as number,
+      );
+    } else await service.disconnect(account, id);
+    return json(200, { installations: await service.installations(account) });
+  }
+  return json(404, {
+    error: "not_found",
+    message: "This installation action does not exist.",
+  });
 }

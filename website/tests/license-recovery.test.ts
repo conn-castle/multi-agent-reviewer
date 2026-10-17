@@ -194,7 +194,29 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
     link: "fixture-link",
     keyId: "fixture-key",
     status: "active" as const,
-    license: await service.license({ account: "fixture-account" }),
+    license: {
+      account_id: "fixture-account",
+      use: "commercial",
+      status: "trial_not_started",
+    },
+  };
+  const setUse = async (value: "commercial" | "noncommercial") => {
+    use = value;
+    const before = await store.get("installation/fixture");
+    await store.save([
+      change(
+        "installation/fixture",
+        {
+          id: "fixture",
+          account: "fixture-account",
+          owner: "fixture-owner",
+          label: "fixture",
+          status: "connected",
+          use,
+        },
+        before,
+      ),
+    ]);
   };
   t.mock.method(service, "authenticate", async () => registration);
   const call = (started: string, operation = crypto.randomUUID()) =>
@@ -210,14 +232,14 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
       }),
       async () => service,
     );
-  use = "noncommercial";
+  await setUse("noncommercial");
   assert.equal((await call(new Date(now).toISOString())).status, 409);
   assert.equal(
     db.items.size,
-    0,
+    1,
     "noncommercial calls must not write trial or operation rows",
   );
-  use = "commercial";
+  await setUse("commercial");
   for (const invalid of [
     new Date(now + 300_001).toISOString(),
     "2026-02-31T01:00:00Z",
@@ -236,11 +258,11 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
   const first = await started.json();
   assert.equal(first.trial_started_at, original);
   assert.equal(Date.parse(first.trial_ends_at), now + 14 * 24 * 60 * 60 * 1000);
-  use = "noncommercial";
+  await setUse("noncommercial");
   const rowCount = db.items.size;
   assert.equal((await call(original)).status, 409);
   assert.equal(db.items.size, rowCount);
-  use = "commercial";
+  await setUse("commercial");
   assert.deepEqual(
     await service.license(registration),
     first,

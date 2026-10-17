@@ -6,7 +6,6 @@ import {
   accountConflict,
   type AccountRecord,
   type AccountStore,
-  type AccountUse,
   type GitHubAccount,
 } from "../lib/account.ts";
 
@@ -41,9 +40,6 @@ function fixture() {
         records.set(owner, record);
       }
       return structuredClone(record);
-    },
-    async changeUse(account, use) {
-      update(account).account.use = use;
     },
     async add(account, profile) {
       update(account).github.push(profile);
@@ -96,7 +92,7 @@ function fixture() {
   };
 }
 
-test("website accounts are private, owner-bound, and navigation never declares use or starts a trial", async () => {
+test("website accounts are private and navigation never declares installation use or starts a trial", async () => {
   const f = fixture();
   f.setOwner(null);
   assert.equal((await f.call()).status, 401);
@@ -105,83 +101,29 @@ test("website accounts are private, owner-bound, and navigation never declares u
   const response = await f.call();
   assert.equal(response.headers.get("cache-control"), "private, no-store");
   const first = await response.json();
-  assert.equal(first.account.use, null);
+  assert.equal(first.account.use, undefined);
   assert.equal(first.account.trialStartedAt, undefined);
   assert.equal((await (await f.call()).json()).account.id, first.account.id);
   f.setOwner("owner-b");
-  const second = await (await f.call()).json();
-  assert.notEqual(first.account.id, second.account.id);
-  assert.equal(
-    (
-      await f.call("/use", {
-        account_id: first.account.id,
-        revision: 0,
-        use: "commercial",
-        confirmed: true,
-      })
-    ).status,
-    400,
-  );
-  assert.equal(f.records.get("owner-a")!.account.use, null);
-});
-
-test("declarations require explicit confirmation and cross-site requests cannot mutate the account", async () => {
-  const f = fixture();
-  assert.equal(
-    (
-      await f.call("/use", {
-        revision: 0,
-        use: "noncommercial",
-        confirmed: false,
-      })
-    ).status,
-    400,
-  );
-  assert.equal(
-    (
-      await f.call(
-        "/use",
-        { revision: 0, use: "commercial", confirmed: true },
-        { origin: "https://attacker.example" },
-      )
-    ).status,
-    403,
-  );
+  assert.notEqual((await (await f.call()).json()).account.id, first.account.id);
   assert.equal(
     (await f.call("/use", { revision: 0, use: "commercial", confirmed: true }))
       .status,
-    200,
+    404,
   );
-  assert.equal(f.records.get("owner-a")!.account.use, "commercial");
-  assert.equal(
-    (
-      await f.call("/use", {
-        revision: 1,
-        use: "noncommercial",
-        confirmed: true,
-      })
-    ).status,
-    200,
-  );
-  assert.equal(f.records.get("owner-a")!.account.use, "noncommercial");
+  assert.equal(f.records.get("owner-a")!.account.use, null);
 });
-
-test("account mutations support the actual local and hosted origin while rejecting foreign origins", async () => {
+test("account seat mutations enforce same-origin without requiring an account-wide declaration", async () => {
   for (const origin of [
     "http://localhost:3000",
     "https://branch-preview.amplifyapp.com",
   ]) {
     const f = fixture();
-    f.setOwner("owner-a");
     const request = (source: string) =>
-      new Request(`${origin}/api/account/use`, {
+      new Request(`${origin}/api/account/github/add`, {
         method: "POST",
         headers: { origin: source, "content-type": "application/json" },
-        body: JSON.stringify({
-          use: "commercial",
-          confirmed: true,
-          revision: 0,
-        }),
+        body: JSON.stringify({ revision: 0, login: "alice", id: 101 }),
       });
     assert.equal(
       (await handleAccount(request("https://attacker.example"), f.deps)).status,
@@ -189,27 +131,24 @@ test("account mutations support the actual local and hosted origin while rejecti
     );
     assert.equal(f.records.size, 0);
     assert.equal((await handleAccount(request(origin), f.deps)).status, 200);
-    assert.equal(f.records.get("owner-a")?.account.use, "commercial");
+    assert.deepEqual(f.records.get("owner-a")!.github, [alice]);
   }
 });
-
 test("public GitHub identities are rechecked before saving; missing emails and renames do not create duplicate seats", async () => {
   const f = fixture();
-  await f.call("/use", { revision: 0, use: "commercial", confirmed: true });
   assert.deepEqual(
     await (await f.call("/github/lookup", { login: "@alice" })).json(),
     { profile: alice },
   );
   assert.equal(
-    (await f.call("/github/add", { revision: 1, login: "alice", id: 999 }))
+    (await f.call("/github/add", { revision: 0, login: "alice", id: 999 }))
       .status,
     409,
   );
-  assert.equal(f.records.get("owner-a")!.github.length, 0);
   assert.equal(
     (
       await f.call("/github/add", {
-        revision: 1,
+        revision: 0,
         login: "alice",
         id: 101,
         name: "forged",
@@ -218,48 +157,36 @@ test("public GitHub identities are rechecked before saving; missing emails and r
     400,
   );
   const added = await (
-    await f.call("/github/add", { revision: 1, login: "alice", id: 101 })
+    await f.call("/github/add", { revision: 0, login: "alice", id: 101 })
   ).json();
   assert.deepEqual(added.github, [alice]);
   f.setProfile({ ...alice, login: "alice-renamed" });
   const duplicate = await (
     await f.call("/github/add", {
-      revision: 2,
+      revision: 1,
       login: "alice-renamed",
       id: 101,
     })
   ).json();
   assert.equal(duplicate.github.length, 1);
-  assert.equal(duplicate.account.revision, 2);
-  await f.call("/use", { revision: 2, use: "noncommercial", confirmed: true });
-  assert.deepEqual(f.records.get("owner-a")!.github, [alice]);
+  assert.equal(duplicate.account.revision, 1);
   assert.equal(
-    (
-      await f.call("/github/add", {
-        revision: 3,
-        login: "alice-renamed",
-        id: 101,
-      })
-    ).status,
+    (await f.call("/github/remove", { revision: 0, id: 101 })).status,
     409,
   );
   assert.equal(
-    (await f.call("/github/remove", { revision: 3, id: 101 })).status,
+    (await f.call("/github/remove", { revision: 1, id: 101 })).status,
     200,
   );
   assert.deepEqual(f.records.get("owner-a")!.github, []);
 });
-
-test("simultaneous stale edits produce a conflict and preserve the winning declaration", async () => {
+test("simultaneous stale seat edits conflict without overwriting the winner", async () => {
   const f = fixture();
   const responses = await Promise.all([
-    f.call("/use", { revision: 0, use: "commercial", confirmed: true }),
-    f.call("/use", { revision: 0, use: "noncommercial", confirmed: true }),
+    f.call("/github/add", { revision: 0, login: "alice", id: 101 }),
+    f.call("/github/add", { revision: 0, login: "alice", id: 101 }),
   ]);
-  assert.deepEqual(
-    responses.map((response) => response.status).sort(),
-    [200, 409],
-  );
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 409]);
   assert.equal(f.records.get("owner-a")!.account.revision, 1);
 });
 
@@ -279,7 +206,7 @@ test("invalid fields, oversized bodies and unsupported routes fail before extern
     413,
   );
   assert.equal((await f.call("/unknown", {})).status, 404);
-  assert.equal((await f.call("/use")).status, 405);
+  assert.equal((await f.call("/github/add")).status, 405);
   assert.equal(f.lookups(), 0);
 });
 

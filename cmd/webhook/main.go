@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -30,6 +31,12 @@ import (
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
 	slog.SetLogLoggerLevel(slog.LevelError)
+	if os.Getenv("MAR_BOOTSTRAP") == "1" {
+		lambda.Start(func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
+			return events.LambdaFunctionURLResponse{StatusCode: 503, Body: "Installation setup is incomplete. Finish setup in the customer dashboard.", Headers: map[string]string{"Cache-Control": "no-store", "Retry-After": "60"}}, nil
+		})
+		return
+	}
 	handler, err := configure(context.Background(), os.Getenv, func(ctx context.Context) (aws.Config, error) {
 		return config.LoadDefaultConfig(ctx)
 	})

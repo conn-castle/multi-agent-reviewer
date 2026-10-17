@@ -87,7 +87,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		return management.Handler{}, &startupError{reason: "auth_table_unset", message: "management auth table is not configured"}
 	}
 	machine := getenv("MAR_CODEX_AUTH_MACHINE")
-	if machine == "" {
+	if machine == "" && getenv("MAR_BOOTSTRAP") != "1" {
 		return management.Handler{}, &startupError{reason: "codex_machine_unset", message: "Codex connection workflow is not configured"}
 	}
 	p := ssm.NewFromConfig(cfg)
@@ -99,6 +99,69 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
+	if getenv("MAR_BOOTSTRAP") == "1" {
+		h.Bootstrap = true
+		h.Setup = githubonboarding.BrowserSetup{Parameters: p, GitHub: management.NewGitHub(), Status: func(ctx context.Context) (string, error) {
+			var identity githubonboarding.BrowserIdentity
+			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
+				return "", err
+			}
+			return githubonboarding.BrowserBuildStatus(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release)
+		}, Start: func(ctx context.Context) error {
+			var identity githubonboarding.BrowserIdentity
+			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
+				return err
+			}
+			var connected string
+			if err := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected); err == nil && connected == identity.Release {
+				return nil
+			} else if err != nil && !errors.Is(err, management.ErrMissing) {
+				return err
+			}
+			return githubonboarding.StartBrowserBuild(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release, "github")
+		}}
+		h.Connections = nil
+		h.Readiness = nil
+		h.SetupReady = func(ctx context.Context) (bool, error) {
+			var identity githubonboarding.BrowserIdentity
+			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
+				return false, err
+			}
+			var connected string
+			err := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected)
+			if errors.Is(err, management.ErrMissing) {
+				return false, nil
+			}
+			return connected == identity.Release, err
+		}
+		h.CompleteSetup = func(ctx context.Context) error {
+			var identity githubonboarding.BrowserIdentity
+			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
+				return err
+			}
+			config, err := management.LoadConfig(ctx, p)
+			if err != nil {
+				return err
+			}
+			if config.Owner.ID != identity.Admin.ID {
+				return errors.New("installation administrator does not match AWS approval")
+			}
+			var connected string
+			if err := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected); err != nil {
+				return err
+			}
+			if connected != identity.Release {
+				return errors.New("GitHub connection is not complete for this release")
+			}
+			// Repeating the same confirmation is harmless; it grants no access
+			// outside this immutable release/administrator association.
+			if err := githubonboarding.WriteSetup(ctx, p, "complete", identity.Release, true); err != nil {
+				return err
+			}
+			return githubonboarding.StartBrowserBuild(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release, "complete")
+		}
+		return h, nil
+	}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
 	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {
 		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: sfn.NewFromConfig(cfg), Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {
