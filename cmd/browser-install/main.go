@@ -12,7 +12,11 @@ import (
 
 func main() {
 	slog.SetDefault(logctx.NewJSONLogger(os.Stdout))
-	id, _ := strconv.ParseInt(os.Getenv("MAR_INITIAL_ADMIN_ID"), 10, 64)
+	id, err := strconv.ParseInt(os.Getenv("MAR_INITIAL_ADMIN_ID"), 10, 64)
+	if err != nil || id <= 0 {
+		slog.Error("browser_install_failed", "reason", "administrator_id_invalid")
+		os.Exit(1)
+	}
 	deadline := time.Now().Add(45 * time.Minute)
 	parent, err := time.Parse(time.RFC3339Nano, os.Getenv("MAR_INSTALL_DEADLINE"))
 	if err != nil {

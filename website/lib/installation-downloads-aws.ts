@@ -39,7 +39,7 @@ export function installationDownloads(): DownloadDependencies {
       return (await auth()).userId;
     },
     async account(owner) {
-      return (await accountStore().workspace(owner)).account;
+      return accountStore().ownerAccount(owner);
     },
     limit(owner) {
       return accountStore().limitLookup(owner);

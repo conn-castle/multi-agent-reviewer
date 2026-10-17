@@ -214,7 +214,14 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 			h.render(r.Context(), w, http.StatusOK, page{Title: "GitHub App created", Message: "Return to the installer to resume setup."})
 			return
 		}
-		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, withReason("conversion_failed", "GitHub App conversion failed", err), page{Title: "Unable to continue", Message: "GitHub App creation could not be completed. Reload this callback tab to retry the same App. Do not create another App."})
+		message := "GitHub App creation could not be completed. Reload this callback tab to retry the same App. Do not create another App."
+		var rejected *Error
+		if errors.As(err, &rejected) && rejected.Reason == "github_rejected" && (rejected.HTTPStatus == 404 || rejected.HTTPStatus == 422) {
+			// A used code can reject after an earlier or concurrent callback
+			// obtained credentials. Rejection cannot safely release its claim.
+			message = "GitHub no longer accepts this creation code. Inspect the existing GitHub App and saved setup in AWS before recovery; an earlier callback may have obtained credentials. Resume the original installer for recovery instructions. Do not create another App or delete saved credentials to bypass an unknown outcome."
+		}
+		h.reject(w, r, slog.LevelError, http.StatusBadGateway, route, req.State, withReason("conversion_failed", "GitHub App conversion failed", err), page{Title: "Unable to continue", Message: message})
 		return
 	}
 	if err = validateConvertibleResult(result); err != nil {

@@ -133,6 +133,31 @@ func Run(ctx context.Context, opts Options) (result error) {
 			if err = githubonboarding.WriteSetup(ctx, p, "attempt", attempt, true); err != nil {
 				return err
 			}
+			var previous githubonboarding.BrowserProgress
+			progressErr := githubonboarding.ReadSetup(ctx, p, "progress", &previous)
+			if progressErr != nil && !errors.Is(progressErr, management.ErrMissing) {
+				return progressErr
+			}
+			// Renewal must repair an interrupted bootstrap's status without
+			// rolling later GitHub/deployment work back to its initial step.
+			if errors.Is(progressErr, management.ErrMissing) || previous.Phase == "failed" || previous.Phase == "downloading" || previous.Phase == "installing" {
+				var connected string
+				connectedErr := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected)
+				if connectedErr != nil && !errors.Is(connectedErr, management.ErrMissing) {
+					return connectedErr
+				}
+				if connectedErr == nil {
+					if connected != opts.ReleaseID {
+						return fmt.Errorf("GitHub setup does not match the approved release")
+					}
+					err = progress("confirm_installation", "GitHub is connected. Sign in with your approved GitHub account to complete installation.")
+				} else {
+					err = progress("connect_github", "AWS endpoints are ready. Choose your GitHub App owner and connect GitHub.")
+				}
+				if err != nil {
+					return err
+				}
+			}
 			return saveBootstrapResult(ctx, p, opts.Callback.RequestID, output(application, "ManagementUrl"), opts.SetupToken)
 		} else if !errors.Is(cacheErr, management.ErrMissing) {
 			return cacheErr
@@ -144,6 +169,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if err != nil {
 			return err
 		}
+		defer func() {
+			if cleanupErr := os.RemoveAll(directory); cleanupErr != nil {
+				result = errors.Join(result, fmt.Errorf("private release temporary storage could not be removed: %w", cleanupErr))
+			}
+		}()
 		archive := filepath.Join(directory, "bundle.tar")
 		if err = downloadBundle(ctx, opts.Token, opts.BundleSHA, archive); err != nil {
 			return err
@@ -154,6 +184,9 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 		if err = extractBundle(archive, content); err != nil {
 			return err
+		}
+		if err = os.Remove(archive); err != nil {
+			return fmt.Errorf("private release archive could not be removed: %w", err)
 		}
 		raw, err := os.ReadFile(filepath.Join(content, "release.json"))
 		if err != nil {

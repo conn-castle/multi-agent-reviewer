@@ -12,7 +12,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { NextRequest } from "next/server.js";
 
 const require = createRequire(import.meta.url);
-async function boundary(entry: string) {
+async function boundary(entry: string, owner?: string | null) {
   const root =
     process.env.TMPDIR ??
     fileURLToPath(new URL("../../.agent-layer/tmp/", import.meta.url));
@@ -48,13 +48,17 @@ async function boundary(entry: string) {
           }));
           build.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({
             contents:
-              path === "clerk"
-                ? 'export function ClerkProvider(){throw new Error("Unready Clerk provider rendered")}; export function Show(){throw new Error("Unready Clerk UI rendered")}; export function SignOutButton(){throw new Error("Unready account rendered")}; export async function auth(){throw new Error("Unready authentication invoked")}; export async function currentUser(){throw new Error("Unready user lookup")}; export function clerkMiddleware(){throw new Error("Unready Clerk middleware invoked")}'
-                : path === "navigation"
-                  ? 'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}'
-                  : path === "storage"
-                    ? 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}'
-                    : "",
+              path === "clerk" && owner !== undefined
+                ? `export async function auth(){return {userId:${JSON.stringify(owner)}}}`
+                : path === "storage" && owner !== undefined
+                  ? `export function accountStore(){return {limitLookup:async()=>{}}}`
+                  : path === "clerk"
+                    ? 'export function ClerkProvider(){throw new Error("Unready Clerk provider rendered")}; export function Show(){throw new Error("Unready Clerk UI rendered")}; export function SignOutButton(){throw new Error("Unready account rendered")}; export async function auth(){throw new Error("Unready authentication invoked")}; export async function currentUser(){throw new Error("Unready user lookup")}; export function clerkMiddleware(){throw new Error("Unready Clerk middleware invoked")}'
+                    : path === "navigation"
+                      ? 'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}'
+                      : path === "storage"
+                        ? 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}'
+                        : "",
             loader: "js",
           }));
           build.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
@@ -164,5 +168,76 @@ test("unsupported installation paths and methods return 404 before auth, licensi
     );
     assert.equal(response.status, 404);
     assert.equal((await response.json()).error, "not_found");
+  }
+});
+
+test("administrator route authenticates and validates before public lookup and returns only the transient selection", async (t) => {
+  const original = { ...process.env };
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return Response.json({
+      id: 77,
+      login: "approved-admin",
+      type: "User",
+      name: "Private profile field",
+      email: "not-returned@example.invalid",
+    });
+  });
+  Object.assign(process.env, {
+    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_fixture",
+    CLERK_SECRET_KEY: "sk_test_fixture",
+  });
+  delete process.env.MAR_CLERK_SECRET_PARAMETER;
+  const post = (value: unknown, origin = "https://multiagentreviewer.com") =>
+    new Request(
+      "https://multiagentreviewer.com/api/account/install/administrator",
+      {
+        method: "POST",
+        headers: { Origin: origin, "Content-Type": "application/json" },
+        body: JSON.stringify(value),
+      },
+    );
+  try {
+    const signedOut = await boundary(
+      "app/api/account/install/administrator/route.ts",
+      null,
+    );
+    assert.equal(
+      (await signedOut.POST(post({ login: "approved-admin" }))).status,
+      401,
+    );
+    const signedIn = await boundary(
+      "app/api/account/install/administrator/route.ts",
+      "fixture-owner",
+    );
+    assert.equal(
+      (
+        await signedIn.POST(
+          post({ login: "https://github.com/approved-admin" }),
+        )
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await signedIn.POST(
+          post({ login: "approved-admin" }, "https://attacker.example"),
+        )
+      ).status,
+      403,
+    );
+    assert.equal(calls, 0);
+    const response = await signedIn.POST(post({ login: "approved-admin" }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      id: 77,
+      login: "approved-admin",
+    });
+    assert.equal(calls, 1);
+  } finally {
+    for (const key of Object.keys(process.env))
+      if (!(key in original)) delete process.env[key];
+    Object.assign(process.env, original);
   }
 });

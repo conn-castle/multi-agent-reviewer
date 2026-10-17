@@ -422,6 +422,28 @@ test("installation use edits identify one installation, require non-commercial c
   );
   await expect(dialog).toBeVisible();
   expect(edits[1].revision).toBe(1);
+  const table = page.getByRole("table", { name: "Linked AWS installations" });
+  await expect(table).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(table).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Change use for Work", exact: true })
+    .click();
+  await expect(page.getByRole("dialog").getByRole("alert")).toHaveCount(0);
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Save installation use", exact: true })
+    .click();
+  await expect(page.getByRole("dialog").getByRole("alert")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(table).toBeVisible();
+  await page
+    .getByRole("button", { name: "Change use for Personal", exact: true })
+    .click();
+  await expect(page.getByRole("dialog").getByRole("alert")).toHaveCount(0);
 });
 
 for (const width of [1280, 390]) {

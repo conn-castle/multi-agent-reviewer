@@ -557,8 +557,7 @@ function binding(value: unknown): string {
   if (typeof value === "string") return value;
   if (value && typeof value === "object") {
     const join = (value as Record<string, unknown>)["Fn::Join"] as
-      | [string, unknown[]]
-      | undefined;
+      [string, unknown[]] | undefined;
     if (join) return join[1].map(binding).join(join[0]);
   }
   return encodeURIComponent(JSON.stringify(value));
@@ -656,8 +655,7 @@ function walkStates(
   visit: (name: string, state: Record<string, unknown>) => void,
 ): void {
   const states = root.States as
-    | Record<string, Record<string, unknown>>
-    | undefined;
+    Record<string, Record<string, unknown>> | undefined;
   if (!states) {
     return;
   }
@@ -914,7 +912,14 @@ test("management is limited to sign-in, repository checks and provider connectio
   expect(privateKeyGets).toHaveLength(1);
   // Initial setup and callback recovery must both read the conversion result;
   // a missing parameter is normal, but an IAM denial makes setup unavailable.
-  for (const marker of ["request", "result", "complete", "ready", "failed"])
+  for (const marker of [
+    "request",
+    "result",
+    "complete",
+    "ready",
+    "failed",
+    "conversion",
+  ])
     expect(JSON.stringify(onboardingGets)).toContain(
       `github-app/onboarding/*/${marker}`,
     );
@@ -923,6 +928,17 @@ test("management is limited to sign-in, repository checks and provider connectio
     actionsOf(s).includes("ssm:PutParameter"),
   );
   expect(JSON.stringify(onboardingPuts)).toContain("*/result");
+  expect(JSON.stringify(onboardingPuts)).toContain(
+    "github-app/onboarding/*/conversion",
+  );
+  const conversionPermissions = statements.filter((s) =>
+    JSON.stringify(s.Resource).includes("onboarding/*/conversion"),
+  );
+  expect(conversionPermissions.flatMap(actionsOf).sort()).toEqual([
+    "ssm:GetParameter",
+    "ssm:PutParameter",
+  ]);
+  expect(JSON.stringify(conversionPermissions)).not.toContain("parameter/*");
   expect(JSON.stringify(onboardingPuts)).not.toContain("private-key");
   const start = policies
     .flatMap(

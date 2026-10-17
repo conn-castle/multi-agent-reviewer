@@ -134,7 +134,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			failed(err)
 			return
 		}
-		if status == "FAILED" || status == "FAULT" || status == "TIMED_OUT" || status == "STOPPED" || status == "ABORTED" || status == "START_UNCONFIRMED" {
+		if status == "FAILED" || status == "TIMED_OUT" || status == "ABORTED" || status == "START_UNCONFIRMED" {
 			p.Message = "Installation work stopped in AWS (" + status + "). Resume the affected setup step; completed configuration is retained."
 		}
 	}

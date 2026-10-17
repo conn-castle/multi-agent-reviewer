@@ -30,6 +30,7 @@ export default function Installations({
   const [items, setItems] = useState<Installation[]>(initial ?? []),
     [loading, setLoading] = useState(initial === undefined);
   const [error, setError] = useState(""),
+    [saveError, setSaveError] = useState(""),
     [busy, setBusy] = useState(false),
     [selected, setSelected] = useState<Installation | null>(null);
   const [editingUse, setEditingUse] = useState(false),
@@ -64,13 +65,14 @@ export default function Installations({
     if (initial === undefined) void load();
   }, [load, initial]);
   useEffect(() => {
+    setSaveError("");
     if (selected) modal.current?.showModal();
     else modal.current?.close();
   }, [selected]);
   async function save() {
     if (!selected || busy) return;
     setBusy(true);
-    setError("");
+    setSaveError("");
     try {
       const response = await fetch(
           `/api/account/installations/${editingUse ? "use" : "disconnect"}`,
@@ -95,7 +97,7 @@ export default function Installations({
       onChange?.(value.installations);
       setSelected(null);
     } catch (failure) {
-      setError(
+      setSaveError(
         failure instanceof Error
           ? failure.message
           : "Refresh to confirm the current connection.",
@@ -290,7 +292,7 @@ export default function Installations({
                   : "Only this installation’s licensing connection is revoked. Its use declaration, billing, GitHub setup, reviewer connections, AWS resources and original trial are retained."}
               </p>
             )}
-            {error && <p role="alert">{error}</p>}
+            {saveError && <p role="alert">{saveError}</p>}
             <div className="dialog-actions">
               <button disabled={busy} onClick={() => setSelected(null)}>
                 {["unlinked", "disconnected", "connection_incomplete"].includes(
@@ -322,7 +324,7 @@ export default function Installations({
                   </button>
                 )
               )}
-              {error && (
+              {saveError && (
                 <button
                   disabled={busy}
                   onClick={() => {

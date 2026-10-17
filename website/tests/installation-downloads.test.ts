@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import { createHash } from "node:crypto";
 import {
   handleInstallationDownload,
@@ -206,4 +209,83 @@ test("legacy reservations without a pinned release fail explicitly instead of gu
   assert.equal(response.status, 409);
   assert.equal((await response.json()).error, "installation_release_missing");
   assert.equal(f.grants.size, 0);
+});
+
+test("installation authorization is independent of licensed-profile query availability", async () => {
+  const original = { ...process.env };
+  let queries = 0;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const input = JSON.parse(Buffer.concat(chunks).toString());
+    const target = String(request.headers["x-amz-target"] ?? "");
+    response.setHeader("Content-Type", "application/x-amz-json-1.1");
+    if (target.endsWith(".Query")) {
+      queries++;
+      response.writeHead(400);
+      response.end(JSON.stringify({ __type: "AccessDeniedException" }));
+      return;
+    }
+    if (target.endsWith(".GetItem")) {
+      response.end(
+        JSON.stringify({
+          Item: input.Key.pk.S.startsWith("owner/")
+            ? { id: { S: "mar-account" } }
+            : {
+                id: { S: "mar-account" },
+                owner: { S: "clerk-owner" },
+                revision: { N: "4" },
+                createdAt: { S: "2026-10-16T00:00:00Z" },
+              },
+        }),
+      );
+      return;
+    }
+    response.end("{}");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    Object.assign(process.env, {
+      MAR_AWS_REGION: "us-east-1",
+      MAR_ACCOUNT_TABLE: "synthetic",
+      AWS_ENDPOINT_URL_DYNAMODB: `http://127.0.0.1:${address.port}`,
+      AWS_ACCESS_KEY_ID: "synthetic",
+      AWS_SECRET_ACCESS_KEY: "synthetic",
+      AWS_EC2_METADATA_DISABLED: "true",
+    });
+    const f = fixture(),
+      deps = installationDownloads();
+    deps.owner = f.deps.owner;
+    deps.release = f.deps.release;
+    const result = await handleInstallationDownload(
+      new Request("https://multiagentreviewer.com/api/account/install", {
+        method: "POST",
+        headers: {
+          Origin: "https://multiagentreviewer.com",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ use: "commercial", confirmed: true }),
+      }),
+      deps,
+    );
+    assert.equal(
+      result.status,
+      200,
+      JSON.stringify(await result.clone().json()),
+    );
+    assert.ok((await result.json()).installation_id);
+    assert.equal(
+      queries,
+      0,
+      "unrelated licensed-profile outage must not block installation authorization",
+    );
+  } finally {
+    for (const key of Object.keys(process.env))
+      if (!(key in original)) delete process.env[key];
+    Object.assign(process.env, original);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
