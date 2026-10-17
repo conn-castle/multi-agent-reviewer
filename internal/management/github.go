@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -56,6 +57,8 @@ func NewGitHub() GitHub {
 // MAR message and never contains GitHub response text.
 type GitHubError struct {
 	Upstream bool
+	// RetryAfter is a parsed upstream delay, never the raw response header.
+	RetryAfter time.Duration
 	// OperatorAction marks a rejection the visitor sees as a client outcome
 	// but only an operator can repair (GitHub rejecting this installation's
 	// OAuth client configuration), so it is logged at ERROR.
@@ -144,6 +147,20 @@ func (g GitHub) request(ctx context.Context, method, endpoint, token string, for
 	defer resp.Body.Close()
 	failed := func(e *GitHubError) *GitHubError {
 		e.Status = resp.StatusCode
+		if value := resp.Header.Get("Retry-After"); value != "" {
+			if delay, err := time.ParseDuration(value + "s"); err == nil && delay > 0 {
+				e.RetryAfter = delay
+			} else if when, err := http.ParseTime(value); err == nil && time.Until(when) > 0 {
+				e.RetryAfter = time.Until(when)
+			}
+		}
+		if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+				if delay := time.Until(time.Unix(reset, 0)); delay > e.RetryAfter {
+					e.RetryAfter = delay
+				}
+			}
+		}
 		if id := resp.Header.Get("X-GitHub-Request-Id"); id != "" {
 			e.RequestID = safeToken(id)
 		}
@@ -174,6 +191,22 @@ func (g GitHub) request(ctx context.Context, method, endpoint, token string, for
 
 func (g GitHub) Lookup(ctx context.Context, name string) (User, error) {
 	return g.LookupAccount(ctx, name, "User")
+}
+
+// LookupID resolves the current public username without trusting a mutable
+// handle. The numeric account ID remains the authority after a rename.
+func (g GitHub) LookupID(ctx context.Context, id int64) (User, error) {
+	if id <= 0 {
+		return User{}, rejectedBy("account_id_invalid", "a positive GitHub user ID is required")
+	}
+	var user User
+	if err := g.request(ctx, "GET", fmt.Sprintf("%s/user/%d", g.APIURL, id), "", nil, &user); err != nil {
+		return User{}, err
+	}
+	if user.ID != id || !user.valid() {
+		return User{}, rejectedBy("account_not_user", "GitHub did not return the requested personal account")
+	}
+	return user, nil
 }
 
 // LookupAccount resolves only a public profile of the requested type. It does

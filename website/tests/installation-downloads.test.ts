@@ -95,6 +95,19 @@ function fixture() {
     },
   };
 }
+test("installation handoff reports the saved template interface and rejects unknown interfaces", async () => {
+  const legacy = fixture();
+  assert.equal((await (await legacy.start()).json()).installer_interface, 1);
+  const current = fixture();
+  current.release.installer_interface = 2;
+  assert.equal((await (await current.start()).json()).installer_interface, 2);
+  assert.equal([...current.grants.values()][0].release.installer_interface, 2);
+  const unknown = fixture();
+  Object.assign(unknown.release, { installer_interface: 3 });
+  assert.equal((await unknown.start()).status, 503);
+  assert.equal(unknown.grants.size, 0);
+});
+
 test("private installation requires existing account authentication and same-origin approval", async () => {
   const f = fixture();
   assert.equal(

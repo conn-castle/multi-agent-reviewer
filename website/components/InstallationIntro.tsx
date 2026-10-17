@@ -188,16 +188,28 @@ export default function InstallationIntro({
       });
       const parameters = new URLSearchParams({
         templateURL: release.template_url,
-        stackName: "MarBrowserSetup",
+        stackName:
+          release.installer_interface === 2
+            ? "MultiAgentReviewerSetup"
+            : "MarBrowserSetup",
         param_DownloadToken: release.token,
         param_InstallationID: release.installation_id,
         param_ReleaseID: release.release_id,
         param_WorkerSHA256: release.worker_sha256,
         param_BundleSHA256: release.bundle_sha256,
         param_AdminID: String(profile.id),
-        param_AdminLogin: profile.login,
         param_SetupToken: secret(),
       });
+      // Saved installations keep their original template contract on retry.
+      if (
+        release.installer_interface === undefined ||
+        release.installer_interface === 1
+      )
+        parameters.set("param_AdminLogin", profile.login);
+      else if (release.installer_interface !== 2)
+        throw new Error(
+          "The installation interface is unsupported. Refresh and retry.",
+        );
       // Account/administrator/AWS selections are added in the browser. The
       // vendor download service receives none of these installation parameters.
       const target = `https://${region}.console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/create/review?${parameters}`;
@@ -269,9 +281,10 @@ export default function InstallationIntro({
                 <details>
                   <summary>Renew an expired setup link in AWS</summary>
                   <p>
-                    If your MarBrowserSetup stack already completed, keep it and
-                    its original administrator and release. Open its Workflow
-                    output, select MarBrowserInstaller in Step Functions, and
+                    If your setup stack already completed, keep it and its
+                    original administrator and release. Open its Workflow
+                    output, select MultiAgentReviewerInstaller in Step Functions
+                    (MarBrowserInstaller for an earlier installation), and
                     choose Start execution with this non-secret input:
                   </p>
                   <pre
@@ -380,10 +393,11 @@ export default function InstallationIntro({
               </h2>
               {installationId && (
                 <p>
-                  Use the GitHub account originally approved in AWS. Check
-                  AdminID in your MarBrowserSetup stack&apos;s Parameters tab
-                  and compare it with the account ID shown below. AWS rejects a
-                  different account to protect existing setup.
+                  Use the GitHub account originally approved in AWS. Check the
+                  GitHub administrator user ID (AdminID) in your setup
+                  stack&apos;s Parameters tab and compare it with the account ID
+                  shown below. AWS rejects a different account to protect
+                  existing setup.
                 </p>
               )}
               <p>

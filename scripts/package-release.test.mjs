@@ -247,7 +247,9 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_APP_ID,{Ref:"GitHubAppId"},"App-ID updates must affect a live bootstrap resource");
   assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_INSTALLATION_ID,{Ref:"GitHubInstallationId"});
   const policies=Object.values(bootstrap.Resources).filter(r=>r.Type==="AWS::IAM::Policy").flatMap(r=>r.Properties.PolicyDocument.Statement);
-  assert.ok(policies.some(s=>s.Action==="states:DescribeExecution"&&s.Resource["Fn::Sub"].endsWith(":execution:MarBrowserInstaller:*")),"Native workflow status must be scoped to the installation workflow");
+  for (const name of ["MultiAgentReviewerInstaller", "MarBrowserInstaller"]) {
+    assert.ok(policies.some(s=>s.Action==="states:DescribeExecution"&&s.Resource.some(r=>r["Fn::Sub"].endsWith(`:execution:${name}:*`))),"Native workflow status must support new and existing installations");
+  }
 
   assert.ok(Object.entries(bootstrap.Resources).every(([id,r]) => bundle.application_template.Resources[id]?.Type === r.Type), "bootstrap introduces removable resources");
   assert.equal(Object.values(bootstrap.Resources).some(r=>r.Type.startsWith("AWS::ECS::")||r.Type.startsWith("AWS::RDS::")||r.Type==="AWS::StepFunctions::StateMachine"),false);
@@ -272,6 +274,25 @@ test("starter can deploy native tasks and a first failed install does not reserv
  assert.equal(template.Resources.InstallerProject.Properties.ConcurrentBuildLimit,1);
  assert.ok(template.Resources.InstallerProject.Properties.TimeoutInMinutes<60,"worker must finish before the custom-resource callback expires");
  for(const key of ["DownloadToken","SetupToken"])assert.notEqual(template.Parameters[key].NoEcho,true,"AWS ignores NoEcho values in quick-create links");
+});
+
+test("AWS installation form explains each field and uses one administrator identity", () => {
+  const template = browserStarter();
+  const ui = template.Metadata["AWS::CloudFormation::Interface"];
+  assert.equal(ui.ParameterLabels.AdminID.default, "GitHub administrator user ID");
+  assert.match(template.Parameters.AdminID.Description, /Changing this value selects a different administrator/);
+  assert.equal("AdminLogin" in template.Parameters, false);
+  assert.equal(template.Resources.InstallerProject.Properties.Environment.EnvironmentVariables.some(v=>v.Name==="MAR_INITIAL_ADMIN_LOGIN"), false);
+  for (const name of ["AdminID", "InstallationID", "DownloadToken", "SetupToken", "ReleaseID", "WorkerSHA256", "BundleSHA256"]) {
+    assert.ok(ui.ParameterLabels[name]?.default.length > 10, `Missing user-facing label for ${name}`);
+    assert.ok(template.Parameters[name]?.Description.length > 40, `Missing explanation for ${name}`);
+    assert.ok(template.Parameters[name]?.ConstraintDescription, `Missing actionable validation for ${name}`);
+    assert.equal(ui.ParameterGroups.flatMap(g=>g.Parameters).filter(p=>p===name).length, 1, `Missing or repeated group for ${name}`);
+  }
+  for (const name of ["DownloadToken", "SetupToken"]) assert.match(template.Parameters[name].Description, /keep private/);
+  assert.equal(template.Resources.InstallerProject.Properties.Name, "MultiAgentReviewerInstaller");
+  assert.equal(template.Resources.InstallWorkflow.Properties.StateMachineName, "MultiAgentReviewerInstaller");
+  assert.equal(JSON.parse(template.Resources.InstallWorkflow.Properties.DefinitionString).States.RunBuild.Arguments.ProjectName, "MultiAgentReviewerInstaller");
 });
 
 

@@ -23,16 +23,16 @@ import (
 )
 
 type Options struct {
-	Installation, Account, Region, AdminLogin, ReleaseID, Token, SetupToken, BundleSHA, WorkerSHA, Phase string
-	AdminID                                                                                              int64
-	Callback                                                                                             Callback
+	Installation, Account, Region, ReleaseID, Token, SetupToken, BundleSHA, WorkerSHA, Phase string
+	AdminID                                                                                  int64
+	Callback                                                                                 Callback
 }
 type Callback struct{ RequestID string }
 type Cache struct{ Bucket, Release, WorkerKey, ManifestKey, WorkerSHA string }
 
 func Run(ctx context.Context, opts Options) (result error) {
 	owned := false
-	if opts.Account == "" || opts.Region == "" || opts.AdminID <= 0 || !management.ValidUsername(opts.AdminLogin) || len(opts.ReleaseID) != 64 {
+	if opts.Account == "" || opts.Region == "" || opts.AdminID <= 0 || len(opts.ReleaseID) != 64 {
 		return fmt.Errorf("AWS-approved installation parameters are invalid")
 	}
 	if opts.Phase != "bootstrap" && opts.Phase != "github" && opts.Phase != "complete" {
@@ -78,7 +78,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			}
 		}
 	}()
-	identity := githubonboarding.BrowserIdentity{Admin: management.User{ID: opts.AdminID, Login: opts.AdminLogin, Type: "User"}, Release: opts.ReleaseID}
+	identity := githubonboarding.BrowserIdentity{Release: opts.ReleaseID}
 	var saved githubonboarding.BrowserIdentity
 	if err = githubonboarding.ReadSetup(ctx, p, "identity", &saved); errors.Is(err, management.ErrMissing) {
 		if opts.Phase != "bootstrap" {
@@ -92,13 +92,21 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if lookupErr != nil && !missingStack(lookupErr) {
 			return fmt.Errorf("existing application could not be inspected (%T)", lookupErr)
 		}
+		identity.Admin, err = installationAdministrator(ctx, opts.AdminID)
+		if err != nil {
+			return err
+		}
 		if err = githubonboarding.WriteSetup(ctx, p, "identity", identity, false); err != nil {
 			return err
 		}
 	} else if err != nil {
 		return err
-	} else if saved.Admin.ID != identity.Admin.ID || saved.Release != identity.Release {
+	} else if saved.Admin.ID != opts.AdminID || saved.Release != identity.Release {
 		return fmt.Errorf("installation belongs to another administrator or release; refusing to replace it")
+	} else if saved.Admin.Type != "User" || !management.ValidUsername(saved.Admin.Login) {
+		return fmt.Errorf("saved GitHub administrator identity is invalid")
+	} else {
+		identity = saved
 	}
 	owned = true
 	if opts.Phase == "bootstrap" {
@@ -108,10 +116,14 @@ func Run(ctx context.Context, opts Options) (result error) {
 	}
 	if execution := os.Getenv("MAR_INSTALL_EXECUTION"); execution != "" {
 		parts := strings.Split(execution, ":execution:")
-		if len(parts) != 2 || !strings.HasPrefix(parts[1], "MarBrowserInstaller:") {
+		if len(parts) != 2 {
 			return fmt.Errorf("installation workflow execution is invalid")
 		}
-		machine := parts[0] + ":stateMachine:MarBrowserInstaller"
+		name, _, ok := strings.Cut(parts[1], ":")
+		if !ok || (name != "MultiAgentReviewerInstaller" && name != "MarBrowserInstaller") {
+			return fmt.Errorf("installation workflow execution is invalid")
+		}
+		machine := parts[0] + ":stateMachine:" + name
 		if err = githubonboarding.WriteSetup(ctx, p, "workflow", machine, true); err != nil {
 			return err
 		}
@@ -347,6 +359,44 @@ func saveBootstrapResult(ctx context.Context, p management.Parameters, requestID
 		return fmt.Errorf("bootstrap confirmation identity is invalid")
 	}
 	return githubonboarding.WriteSetup(ctx, p, "bootstrap-result/"+requestID, map[string]string{"RequestId": requestID, "SetupURL": strings.TrimRight(managementURL, "/") + "/setup?token=" + token}, true)
+}
+
+// Initial verification is bounded independently of the overall AWS build.
+// A long server-requested pause ends this attempt instead of retrying early.
+func installationAdministrator(ctx context.Context, id int64) (management.User, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		user, err := management.NewGitHub().LookupID(ctx, id)
+		if err == nil {
+			return user, nil
+		}
+		var upstream *management.GitHubError
+		if !errors.As(err, &upstream) || !upstream.Upstream {
+			return management.User{}, fmt.Errorf("GitHub administrator could not be verified; return to MAR and confirm the GitHub account before retrying: %w", err)
+		}
+		last = err
+		if attempt == 2 || ctx.Err() != nil {
+			break
+		}
+		delay := time.Second << attempt
+		if upstream.RetryAfter > delay {
+			delay = upstream.RetryAfter
+		}
+		deadline, _ := ctx.Deadline()
+		if time.Until(deadline) <= delay {
+			break
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation shortly without changing the selected administrator: %w", last)
+		}
+	}
+	return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation shortly without changing the selected administrator: %w", last)
 }
 
 func missingStack(err error) bool {

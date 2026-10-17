@@ -42,7 +42,7 @@ func (s *buildStore) Replace(_ context.Context, pk, sk string, before, after man
 	return nil
 }
 
-const testInstallMachine = "arn:aws:states:us-east-1:123456789012:stateMachine:MarBrowserInstaller"
+const testInstallMachine = "arn:aws:states:us-east-1:123456789012:stateMachine:MultiAgentReviewerInstaller"
 
 type buildAPI struct {
 	executions                     map[string]*sfn.DescribeExecutionOutput
@@ -134,5 +134,24 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	}
 	if len(api.names) != 2 || api.names[0] != api.names[1] || len(api.executions) != 1 {
 		t.Fatal("retry failed to join the immutable named workflow")
+	}
+}
+
+func TestBrowserBuildAllowsExistingWorkflowAndRejectsUnrelatedWorkflow(t *testing.T) {
+	for _, name := range []string{"MultiAgentReviewerInstaller", "MarBrowserInstaller", "UnrelatedWorkflow"} {
+		t.Run(name, func(t *testing.T) {
+			machine := "arn:aws:states:us-east-1:123456789012:stateMachine:" + name
+			raw, _ := json.Marshal(machine)
+			p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
+			api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}}
+			err := StartBrowserBuild(context.Background(), api, p, &buildStore{records: map[string]management.Record{}}, strings.Repeat("a", 64), "github")
+			if name == "UnrelatedWorkflow" {
+				if err == nil || len(api.names) != 0 {
+					t.Fatalf("unrelated workflow accepted: %v", err)
+				}
+			} else if err != nil || len(api.names) != 1 {
+				t.Fatalf("approved workflow could not start: %v", err)
+			}
+		})
 	}
 }

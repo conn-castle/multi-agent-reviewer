@@ -179,7 +179,8 @@ export default function AccountHome({
             <h3>Open your AWS dashboard</h3>
             <p>
               Use your saved dashboard link, or open the{" "}
-              <strong>MarBrowserSetup</strong> stack in AWS CloudFormation,
+              <strong>MultiAgentReviewerSetup</strong> stack in AWS
+              CloudFormation (MarBrowserSetup for an earlier installation),
               choose <strong>Outputs</strong>, then{" "}
               <strong>ContinueSetup</strong>. Use the AWS account and region
               where you started installation.
