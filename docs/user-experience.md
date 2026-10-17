@@ -6,8 +6,9 @@ installation linking and original trial storage are implemented and were
 deployed/qualified on 2026-10-10. The browser-installer candidate was deployed
 experimentally on 2026-10-16; private downloads and the guarded update of the
 existing development installation were verified. Website login, Home and
-installation-form design is now approved following annotation review; the
-latest refinements are pending code review/PR. Fresh AWS installation remains
+installation-form design is now approved following annotation review. The
+approved onboarding and account-loading refinements were deployed through
+Amplify on 2026-10-16. Fresh AWS installation remains
 unqualified. Stripe billing, customer-side licensing admission and the dashboard
 PR page remain future work.
 

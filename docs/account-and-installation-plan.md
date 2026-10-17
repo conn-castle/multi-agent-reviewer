@@ -7,8 +7,8 @@ use changes were deployed experimentally on 2026-10-16; hosted private downloads
 and the guarded update of the existing development installation were verified.
 The website login, Home and installation-form design is now approved following
 annotation review, alongside the existing [licensing flow](licensing-api.md).
-The latest onboarding, account-loading and error-feedback refinements remain
-local pending the current code review/PR. A fresh browser-driven AWS installation
+The approved onboarding, account-loading and error-feedback refinements were
+deployed through Amplify on 2026-10-16. A fresh browser-driven AWS installation
 still requires live qualification. Billing and review eligibility remain future
 steps.
 This plan follows the [approved experience](user-experience.md).
