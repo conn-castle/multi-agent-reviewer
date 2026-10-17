@@ -263,6 +263,147 @@ test("AWS handoff carries the saved installation identity and commercial choice 
   expect(target.searchParams.get("region")).toBe("us-east-2");
 });
 
+for (const width of [1280, 390])
+  test(`SSO carries the full installation into the selected AWS account and leaves role selection to AWS (${width}px)`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await account(page);
+    await page.goto(origin + "/install");
+    await page.getByRole("radio", { name: /^Commercial use/ }).check();
+    await administrator(page);
+    await page
+      .getByLabel("AWS sign-in method", { exact: true })
+      .selectOption("sso");
+    await page
+      .getByLabel("AWS SSO portal URL", { exact: true })
+      .fill("https://EXAMPLE.awsapps.com/start#/?tab=accounts");
+    await page
+      .getByLabel("AWS account ID", { exact: true })
+      .fill("012345678901");
+    await page
+      .getByLabel("AWS region", { exact: true })
+      .selectOption("eu-west-1");
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({
+      path: join(
+        root,
+        `.agent-layer/tmp/aws-sso-installation-20261017/sso-${width}.png`,
+      ),
+      fullPage: true,
+    });
+    const release = {
+      installation_id: "c39b4041-1eb8-4811-9654-23ebd3e24a43",
+      token: "s".repeat(43),
+      template_url: "https://fixture.s3.amazonaws.com/starter.json",
+      release_id: "a".repeat(64),
+      worker_sha256: "b".repeat(64),
+      bundle_sha256: "c".repeat(64),
+    };
+    let sent;
+    await page.route("**/api/account/install", (route) => {
+      sent = route.request().postDataJSON();
+      return route.fulfill({ json: release });
+    });
+    await page.route("https://example.awsapps.com/**", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<h1>SSO handoff captured</h1>",
+      }),
+    );
+    await page
+      .getByRole("button", { name: "Continue to AWS", exact: true })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "SSO handoff captured" }),
+    ).toBeVisible();
+    const sso = new URL(page.url());
+    expect(sso.origin + sso.pathname).toBe(
+      "https://example.awsapps.com/start/",
+    );
+    const shortcut = new URLSearchParams(sso.hash.slice("#/console?".length));
+    expect([...shortcut.keys()]).toEqual(["account_id", "destination"]);
+    expect(shortcut.get("account_id")).toBe("012345678901");
+    const destination = new URL(shortcut.get("destination"));
+    expect(destination.origin + destination.pathname).toBe(
+      "https://eu-west-1.console.aws.amazon.com/cloudformation/home",
+    );
+    expect(destination.searchParams.get("region")).toBe("eu-west-1");
+    expect(destination.hash.startsWith("#/stacks/create/review?")).toBe(true);
+    const parameters = new URLSearchParams(
+      destination.hash.slice("#/stacks/create/review?".length),
+    );
+    expect(Object.fromEntries(parameters)).toEqual({
+      templateURL: release.template_url,
+      stackName: "MarBrowserSetup",
+      param_DownloadToken: release.token,
+      param_InstallationID: release.installation_id,
+      param_ReleaseID: release.release_id,
+      param_WorkerSHA256: release.worker_sha256,
+      param_BundleSHA256: release.bundle_sha256,
+      param_AdminID: "123",
+      param_AdminLogin: "fixture",
+      param_SetupToken: expect.stringMatching(/^[A-Za-z\d_-]{43}$/),
+    });
+    // Portal and AWS account selections must never enter the vendor request.
+    expect(sent).toEqual({ use: "commercial", confirmed: true });
+  });
+
+test("invalid SSO inputs cannot reserve an installation, and switching to AWS console still works", async ({
+  page,
+}) => {
+  await account(page);
+  await page.goto(origin + "/install");
+  await page.getByRole("radio", { name: /^Commercial use/ }).check();
+  await administrator(page);
+  await page
+    .getByLabel("AWS sign-in method", { exact: true })
+    .selectOption("sso");
+  let requests = 0;
+  await page.route("**/api/account/install", (route) => {
+    requests++;
+    return route.fulfill({
+      status: 503,
+      json: { message: "AWS console installation requested." },
+    });
+  });
+  for (const [portal, accountId, error] of [
+    ["", "", /portal URL/],
+    [
+      "https://example.awsapps.com.attacker.example/start",
+      "012345678901",
+      /portal URL/,
+    ],
+    ["https://example.awsapps.com/start", "1234", /12-digit AWS account ID/],
+  ]) {
+    await page.getByLabel("AWS SSO portal URL", { exact: true }).fill(portal);
+    await page.getByLabel("AWS account ID", { exact: true }).fill(accountId);
+    await page
+      .getByRole("button", { name: "Continue to AWS", exact: true })
+      .click();
+    await expect(page.getByRole("alert")).toHaveText(error);
+    expect(requests).toBe(0);
+  }
+  await page
+    .getByLabel("AWS sign-in method", { exact: true })
+    .selectOption("console");
+  await expect(
+    page.getByLabel("AWS SSO portal URL", { exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Continue to AWS", exact: true })
+    .click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "AWS console installation requested.",
+  );
+  expect(requests).toBe(1);
+});
+
 test("retry reads its saved installation declaration without asking again", async ({
   page,
 }) => {

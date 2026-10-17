@@ -28,6 +28,37 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
    the existing dashboard flows. Saved defaults/overrides/catalog behavior stays
    unchanged. Connection checks do not start reviews or prove remaining usage.
 
+For AWS sign-in, the installation form supports the standard AWS console or
+IAM Identity Center (SSO). SSO asks for the AWS-hosted access portal URL and the
+12-digit target account ID, then opens an AWS console shortcut with the complete
+installation destination. AWS handles authentication and role selection; MAR
+does not specify a role. Portal/account inputs remain in browser state and are
+not sent to the vendor API or saved as account metadata.
+
+MAR puts installation parameters, including the temporary `param_DownloadToken`
+and `param_SetupToken` bearers, only in URL fragments of the links it opens.
+Later AWS redirects can move them into query strings, which server, proxy and
+history records may retain. The signed-out console page moves its fragment into
+a `hashArgs` query parameter (unauthenticated response, 2026-10-17). Static
+inspection of the AWS access portal bundle published 2026-10-13
+(`https://assets.sso-portal.us-east-1.amazonaws.com/2026-10-13-09-40-59-803/main.js`,
+SHA-256 `c413799291893b1a54a137605d6924606212a9b80446da55e3e121f5f62a51e9`)
+shows it sending the shortcut destination to AWS sign-in as a `Destination`
+query parameter and able to include its deep link in its sign-in request. This
+is not an observed authenticated handoff, and whether an external identity
+provider receives these values is unverified. See
+[bearer scope](#distribution-interface-and-data).
+
+Portal validation accepts commercial AWS `*.awsapps.com/start` and regional
+IAM Identity Center portal formats. It requires HTTPS, rejects credentials,
+nonstandard ports, unrelated hosts and unexpected paths, and normalizes the
+portal base while dropping pasted query/fragment navigation. The generated
+shortcut supplies the explicitly entered account and installation destination.
+Custom company redirect domains must use their underlying AWS-hosted portal URL.
+Validation happens before installation reservation/download authorization.
+Browser tests intercept the external handoff; live SSO role selection and
+destination preservation still require qualification with real AWS sign-in.
+
 The PR page and its **Try a review** destination remain deferred. The installer
 does not add a placeholder review action, billing or licensing admission.
 
@@ -78,11 +109,11 @@ linking remains the authority for which installations are connected.
 The starter template is public because AWS CloudFormation needs a directly
 fetchable S3 template. It contains infrastructure/build instructions, not runtime
 binaries or authorization. Existing private GitHub/GHCR packages stay private.
-AWS parameters include **temporary** download/setup bearers visible to users who can read the customer stack parameters (CloudFormation ignores NoEcho parameters in prefilled links);
+AWS parameters include **temporary** download/setup bearers visible to users who can read the customer stack parameters (CloudFormation ignores NoEcho parameters in prefilled links) and possibly in AWS redirect query strings ([AWS sign-in](#user-journey));
 no AWS/provider credential or lasting MAR installation key is put in the link.
 The limited setup URL authorizes only App owner selection/onboarding; numeric
 GitHub authentication and CSRF are still required for deployment completion.
-Do not put these links/query strings/headers in analytics or application logs.
+Do not put these links/query strings/headers in MAR analytics or application logs.
 
 ## AWS execution and recovery
 
