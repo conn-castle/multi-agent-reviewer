@@ -362,12 +362,15 @@ func saveBootstrapResult(ctx context.Context, p management.Parameters, requestID
 }
 
 // Initial verification is bounded independently of the overall AWS build.
-// A long server-requested pause ends this attempt instead of retrying early.
+// A required wait that exceeds the budget ends this attempt instead of
+// retrying early, and the latest failure's earliest retry time is reported.
 func installationAdministrator(ctx context.Context, id int64) (management.User, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var last error
 	var wait time.Duration
+	var retryAt time.Time
+lookup:
 	for attempt := 0; attempt < 3; attempt++ {
 		user, err := management.NewGitHub().LookupID(ctx, id)
 		if err == nil {
@@ -377,17 +380,17 @@ func installationAdministrator(ctx context.Context, id int64) (management.User, 
 		if !errors.As(err, &upstream) || !upstream.Upstream {
 			return management.User{}, fmt.Errorf("GitHub administrator could not be verified; return to MAR and confirm the GitHub account before retrying: %w", err)
 		}
-		last = err
+		// Only the latest failure's required wait applies; local backoff is not reported.
+		last, wait, retryAt = err, upstream.RetryAfter, time.Now().Add(upstream.RetryAfter)
+		if wait == management.RetryUnrepresentable {
+			return management.User{}, fmt.Errorf("GitHub is temporarily unavailable and returned retry timing beyond the supported range, so no retry time can be given; retry installation later without changing the selected administrator: %w", err)
+		}
 		if attempt == 2 || ctx.Err() != nil {
 			break
 		}
-		delay := time.Second << attempt
-		if upstream.RetryAfter > delay {
-			delay = upstream.RetryAfter
-		}
+		delay := max(time.Second<<attempt, wait)
 		deadline, _ := ctx.Deadline()
 		if time.Until(deadline) <= delay {
-			wait = delay
 			break
 		}
 		timer := time.NewTimer(delay)
@@ -395,11 +398,16 @@ func installationAdministrator(ctx context.Context, id int64) (management.User, 
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation later without changing the selected administrator: %w", last)
+			break lookup
 		}
 	}
 	if wait > 0 {
-		return management.User{}, fmt.Errorf("GitHub is temporarily unavailable and asked to wait %s; retry installation after %s without changing the selected administrator: %w", wait.Round(time.Second), time.Now().Add(wait).UTC().Format(time.RFC3339), last)
+		// Round up so the reported whole second is never before the required time.
+		earliest := retryAt.Truncate(time.Second)
+		if earliest.Before(retryAt) {
+			earliest = earliest.Add(time.Second)
+		}
+		return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; allow about %s after the last lookup and retry installation no earlier than %s without changing the selected administrator: %w", wait.Round(time.Second), earliest.UTC().Format(time.RFC3339), last)
 	}
 	return management.User{}, fmt.Errorf("GitHub is temporarily unavailable; retry installation later without changing the selected administrator: %w", last)
 }

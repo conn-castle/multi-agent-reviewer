@@ -24,6 +24,11 @@ import (
 
 func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T) {
 	reset := time.Now().Add(time.Hour).Truncate(time.Second)
+	type response struct {
+		status  int
+		headers http.Header
+	}
+	retryAfter := func(value string) http.Header { return http.Header{"Retry-After": {value}} }
 	for _, tc := range []struct {
 		name, body string
 		status     int
@@ -32,6 +37,12 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 		headers    http.Header
 		wait       time.Duration
 		retryAt    time.Time
+		// responses overrides status/headers per lookup; the last one repeats.
+		responses     []response
+		calls         int
+		parentTimeout time.Duration
+		unsupported   bool
+		cancelAfter   time.Duration
 	}{
 		{name: "renamed personal account", body: `{"id":77,"login":"renamed-admin","type":"User"}`, status: 200, accept: true},
 		{name: "temporary failure recovers", body: `{"id":77,"login":"renamed-admin","type":"User"}`, status: 200, accept: true, firstError: 503},
@@ -47,6 +58,13 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 		{name: "GitHub unavailable", body: `{}`, status: 503},
 		{name: "invalid response", body: `{`, status: 200},
 		{name: "long Retry-After does not retry early", body: `{}`, status: 429, headers: http.Header{"Retry-After": {"120"}}, wait: 2 * time.Minute},
+		{name: "final rate limit reports its required wait", body: `{}`, status: 429, responses: []response{{status: 503}, {status: 503}, {status: 429, headers: retryAfter("120")}}, calls: 3, wait: 2 * time.Minute},
+		{name: "earlier required wait is not reported after a later failure", body: `{}`, status: 503, responses: []response{{status: 429, headers: retryAfter("1")}, {status: 503}}, calls: 3},
+		{name: "local backoff beyond the budget is not reported as a required wait", body: `{}`, status: 503, calls: 1, parentTimeout: 800 * time.Millisecond},
+		{name: "cancelled wait reports the required retry time", body: `{}`, status: 429, headers: retryAfter("5"), calls: 1, cancelAfter: 300 * time.Millisecond, wait: 5 * time.Second},
+		{name: "Retry-After beyond 32 bits is honored", body: `{}`, status: 429, headers: retryAfter("4294967296"), wait: 4294967296 * time.Second},
+		{name: "Retry-After beyond the representable range fails without a retry time", body: `{}`, status: 429, headers: retryAfter("99999999999999999999"), calls: 1, unsupported: true},
+		{name: "Retry-After date beyond the representable range fails without a retry time", body: `{}`, status: 429, headers: retryAfter("Fri, 31 Dec 9999 23:59:59 GMT"), calls: 1, unsupported: true},
 		{name: "rate reset does not retry early", body: `{}`, status: 403, headers: http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {fmt.Sprint(reset.Unix())}}, wait: time.Hour, retryAt: reset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,6 +107,13 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 			t.Setenv("AWS_ENDPOINT_URL", server.URL)
 			t.Setenv("AWS_MAX_ATTEMPTS", "1")
 			t.Setenv("MAR_INSTALL_EXECUTION", "")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.parentTimeout > 0 {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, tc.parentTimeout)
+				defer stop()
+			}
 			calls := 0
 			var lookupTimes []time.Time
 			original := http.DefaultTransport
@@ -105,16 +130,25 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 				if r.Header.Get("Authorization") != "" {
 					t.Error("expected a public lookup without an Authorization header")
 				}
-				status := tc.status
+				status, headers := tc.status, tc.headers
 				if calls == 1 && tc.firstError != 0 {
 					status = tc.firstError
 				}
-				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: tc.headers}, nil
+				if len(tc.responses) > 0 {
+					next := tc.responses[min(calls, len(tc.responses))-1]
+					status, headers = next.status, next.headers
+				}
+				if calls == 1 && tc.cancelAfter > 0 {
+					time.AfterFunc(tc.cancelAfter, cancel)
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: headers}, nil
 			})
-			err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: strings.Repeat("a", 64), Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", Phase: "bootstrap"})
+			err := Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: strings.Repeat("a", 64), Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", Phase: "bootstrap"})
 			expectedCalls := 1
 			transient := tc.status == 429 || tc.status == 503 || tc.status == 403 || tc.body == "{"
-			if tc.firstError != 0 {
+			if tc.calls != 0 {
+				expectedCalls = tc.calls
+			} else if tc.firstError != 0 {
 				expectedCalls = 2
 			} else if transient && len(tc.headers) == 0 && tc.status != 429 && tc.status != 403 {
 				expectedCalls = 3
@@ -133,24 +167,27 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 				if len(writes) != 0 || !strings.Contains(err.Error(), message) {
 					t.Fatalf("unverified administrator changed setup: writes=%v err=%v", writes, err)
 				}
-				// A wait beyond the lookup budget tells the customer when a retry is allowed.
-				match := regexp.MustCompile(`retry installation after (\S+) without`).FindStringSubmatch(err.Error())
+				if tc.unsupported != strings.Contains(err.Error(), "beyond the supported range") {
+					t.Fatalf("unsupported retry timing was not reported exactly when expected: %v", err)
+				}
+				// An unmet required wait tells the customer when a retry is allowed.
+				match := regexp.MustCompile(`retry installation no earlier than (\S+) without`).FindStringSubmatch(err.Error())
 				if tc.wait == 0 {
-					if match != nil {
-						t.Fatalf("reported a server wait that was not requested: %v", err)
+					if match != nil || transient && !strings.Contains(err.Error(), "retry installation later") {
+						t.Fatalf("reported a required wait that the latest failure did not set: %v", err)
 					}
 					return
 				}
 				if match == nil {
-					t.Fatalf("long server wait was not reported: %v", err)
+					t.Fatalf("required wait was not reported: %v", err)
 				}
 				expected := tc.retryAt
 				if expected.IsZero() {
 					expected = lookupTimes[len(lookupTimes)-1].Add(tc.wait)
 				}
 				when, parseErr := time.Parse(time.RFC3339, match[1])
-				if parseErr != nil || when.Sub(expected).Abs() > 2*time.Second {
-					t.Fatalf("reported retry time %q does not match the server wait ending at %s: %v", match[1], expected.UTC().Format(time.RFC3339), err)
+				if parseErr != nil || when.Before(expected) || when.Sub(expected) > 2*time.Second {
+					t.Fatalf("reported retry time %q does not match the required wait ending at %s: %v", match[1], expected.UTC().Format(time.RFC3339), err)
 				}
 				return
 			}

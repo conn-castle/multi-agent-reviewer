@@ -19,8 +19,10 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
    attempts within 30 seconds, honoring GitHub retry delays without retrying early
    if that delay exceeds the budget. A rate limit without timing information
    requires at least a minute under GitHub guidance, so it ends this attempt
-   without an early retry. The build log then reports the requested wait and
-   the UTC time after which installation can be retried. Failed lookups leave setup unchanged;
+   without an early retry. When the last failure requires a wait, the build log
+   reports that wait and the earliest UTC retry time, rounded up to the second;
+   otherwise it asks to retry later. Timing beyond the supported range stops
+   without a retry time. Failed lookups leave setup unchanged;
    retries of saved approvals retain the original numeric administrator.
 3. Approve the `MultiAgentReviewerSetup` CloudFormation stack in the intended AWS account
    and region. Temporary AWS build compute imports the verified release and
