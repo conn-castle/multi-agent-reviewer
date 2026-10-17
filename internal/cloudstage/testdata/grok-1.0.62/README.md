@@ -13,8 +13,8 @@ is `409a87517f784d75c84d999869b68dbaf4b73d2da465f8626ec48bccf68f1505`;
 the captured bytes are identical to the previous 1.0.60 fixture.
 
 The bundle's `manifest.json` SHA-256 is
-`0daeafed079487acf0225301d9976cdcc611b1e3dfcc6fb2a2a9e900a8ef15fa`.
-Unlike the prior bundle, this manifest contains an empty checksum map; it does
+`b2a6d25a9109ff784f1332b0bbaf4ba39e5a73744a535d622902c1b82bf044b8`.
+This manifest contains an empty checksum map; it does
 not independently attest the helper digest. Provenance is the official binary
 and the exact helper it materialized in a fresh native home. The bundle archive
 was not retained by native sync, so no archive digest is available.

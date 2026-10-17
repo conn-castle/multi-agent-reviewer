@@ -33,7 +33,6 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		"-c", "approval_policy=never",
 		"-c", "sandbox_mode=danger-full-access",
 		"--ignore-user-config",
-		"--ephemeral",
 		"--json",
 		"--output-last-message", nativePath,
 		"-c", "model_reasoning_effort=" + tomlQuoted(req.Reasoning),
@@ -50,7 +49,8 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			{Name: "CODEX_HOME", Value: runtime.Auth},
 			{Name: "CODEX_DISABLE_AUTO_UPDATE", Value: "1"},
 		}, gitSafeEnv(req.CheckoutPath)...),
-		Credential: r.Credential,
+		Credential:    r.Credential,
+		codexSessions: runtime.Auth,
 	}
 	result, runErr := r.runner().Run(ctx, spec)
 	if err := classifyNativeFailure(provider, "exec-review", result, runErr); err != nil {

@@ -90,6 +90,59 @@ or unknown secret; evidence remains private. Publication independently screens
 findings fail-closed rather than rewriting a secret-bearing finding. There is
 no automatic artifact expiration/deletion policy.
 
+## Codex native reviewer usage
+
+Codex review retains only the invocation-local parent and its direct review-child
+rollouts as protected `diagnostic-N` chunks. Discovery walks actual dated
+`sessions/YYYY/MM/DD/rollout-*.jsonl` paths beneath the fresh private runtime.
+A bounded fresh first-line metadata check excludes unexpected session bodies
+and blocks complete accounting. Unfinished or overlong final headers are capture
+gaps. Probes are transient; admitted bytes use the existing diagnostic budgets,
+safe file openers, screening, immutable upload, private access and retention.
+Credential stores and unrelated home files are excluded. Full selected records
+can include instructions, tool results and opaque encrypted reasoning; MAR does
+not decrypt those items.
+
+Native rollout files remain unredacted in the private invocation runtime until
+normal runtime reset or task scratch disposal. The mode-0700 auth projection
+links only the credential file to the shared credential store; session files
+are not copied there. There is no additional cleanup or expiration policy.
+
+The terminal index's `codex_review_usage` is derived from screened retained
+records. It contains a request count and validated unique-response sums.
+Every counter must be explicit, non-negative, internally consistent and fit
+within the integer range; missing counters never mean zero. Response identity
+is checked and duplicate response IDs are counted once; conflicting duplicates
+are invalid. Each session's sum must match its final native aggregate, emitted
+after all counted responses, with matched task completion. Capture gaps,
+unaccounted sessions, native failure/retry notices or incomplete tasks withhold
+`total`. Accounting never uses the outer exec turn's default zeros.
+
+Screening changes in known non-accounting tool/message records do not affect
+accounting. Changed accounting records, unknown types or redacted type metadata
+are skipped and withhold complete accounting. Classification uses screened bytes
+only; it never restores protocol fields. Unaffected valid responses remain useful
+partial evidence. Requested model/effort remain in the index; raw `turn_context`
+records retain native context under ordinary screening, without a second indexed
+per-response model/effort table or running cumulative ledger.
+
+- `complete`: `total` equals `observed`, with full session/native completion and
+  capture. Explicit emitted zero counters can yield a genuine zero total.
+- `partial`: `observed` contains validated usage but certification is incomplete;
+  `total` is absent. A snapshot preceding a later zero response is still stale.
+- `unavailable`: no usable response accounting was captured; `total` is absent.
+- `invalid`: malformed/conflicting counters, identity failures, overflow or a
+  final aggregate mismatch; `total` is absent. Useful observed sums remain when
+  representable.
+
+Accounting failures are logged and do not change native review output or outcome.
+The offline inspector checks chunk integrity before exposing safe counters; old
+indexes without the field remain unavailable. Persistence removes `--ephemeral`
+while retaining the native `exec review --base` harness, prompts, model/effort,
+tools and final output. Historical zero-only captures cannot recover missing
+child accounting. Extraction and combination usage are separate. These are
+emitted token counters, with no prices, charges or historical estimates.
+
 ## What timings mean
 
 Use one column per review run and rows for the same stages when comparing runs.

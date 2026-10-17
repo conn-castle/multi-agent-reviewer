@@ -24,6 +24,35 @@ function inspectionFailure(error) {
   return 'evidence inspection failed: ' + safeErrorCode({name:error?.name});
 }
 
+const codexUsageErrors = {
+  invalidStatus: 'Invalid Codex usage status',
+  invalidCounters: 'Invalid Codex usage counters',
+  incompleteTotal: 'Incomplete Codex usage marked complete',
+  unknownTotal: 'Unknown Codex usage has a complete total',
+};
+
+// Counter availability is separate from native outcome and capture integrity.
+function codexUsageSummary(index) {
+  const usage=index.codex_review_usage;
+  if(!usage) return {status:'unavailable',reasons:['session_accounting_not_captured']};
+  if(!['complete','partial','unavailable','invalid'].includes(usage.status)) throw Error(codexUsageErrors.invalidStatus);
+  const counters=value=>{
+    if(value==null) return undefined;
+    const result={};
+    for(const key of ['input_tokens','cached_input_tokens','cache_write_input_tokens','output_tokens','reasoning_output_tokens','total_tokens']) {
+      if(!Number.isSafeInteger(value[key]) || value[key]<0) throw Error(codexUsageErrors.invalidCounters);
+      result[key]=value[key];
+    }
+    return result;
+  };
+  const observed=counters(usage.observed), total=counters(usage.total);
+  const requestCount=usage.request_count ?? usage.requests?.length ?? 0;
+  if(usage.status==='complete' && (!total || !observed || !Number.isSafeInteger(requestCount) || requestCount<=0 || JSON.stringify(total)!==JSON.stringify(observed))) throw Error(codexUsageErrors.incompleteTotal);
+  if(usage.status!=='complete' && total) throw Error(codexUsageErrors.unknownTotal);
+  const status=usage.status==='complete' && index.complete!==true ? 'partial' : usage.status;
+  return {status,reasons:(usage.reasons ?? []).map(identity).filter(Boolean),requests:requestCount,observed,total:status==='complete' ? total : undefined};
+}
+
 export function inspectRun(directory) {
   const root = resolve(directory);
   if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) throw Error('Run root must be a real directory');
@@ -269,6 +298,7 @@ export function inspectRun(directory) {
           }
           capture.integrity='verified';
           if(!capture.complete) report.gaps.push({path,reason:identity(obj.gap) ?? 'capture incomplete',details: (obj.gaps ?? []).map(g=>({reason:identity(g.reason),stream:identity(g.stream),offset:number(g.offset_bytes),invocation:number(g.invocation)}))});
+          if(obj.provider==='codex' && obj.operation==='review') capture.codex_review_usage=codexUsageSummary(obj);
         } else if(entry.name==='call-log' && Array.isArray(obj)) {
           for(const c of obj) {
             report.calls.push({path,call:identity(c.call_id),operation:identity(c.operation),classification:identity(c.classification),started:timestamp(c.started),completed:timestamp(c.completed),elapsed_ms:number(c.elapsed_ms),validation_failure:typeof c.validation_failure==='string'});
@@ -279,7 +309,7 @@ export function inspectRun(directory) {
         } else if(entry.name==='task.json') {
           report.tasks.push({path,task:identity(obj.TaskARN),family:identity(obj.Family),revision:identity(obj.Revision),pull_started:timestamp(obj.PullStartedAt),pull_stopped:timestamp(obj.PullStoppedAt),containers:(obj.Containers ?? []).map(c=>({created:timestamp(c.CreatedAt),started:timestamp(c.StartedAt),finished:timestamp(c.FinishedAt),image:identity(c.Image),digest:identity(c.ImageID)}))});
         }
-      } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity'].includes(error.message) ? error.message : inspectionFailure(error)});}
+      } catch(error) {report.gaps.push({path,reason: ['Evidence size/hash mismatch','Evidence path escapes run','Evidence is not a bounded regular file','Invalid evidence chunk identity',...Object.values(codexUsageErrors)].includes(error.message) ? error.message : inspectionFailure(error)});}
     }
   }
   visit(root, 0);

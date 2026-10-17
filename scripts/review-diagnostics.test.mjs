@@ -589,3 +589,77 @@ test('the CLI names the failure code when a run directory cannot be inspected',(
   assert.equal(record.reason,'inspection_failed');
   assert.equal(record.error_code,'ENOENT');
 });
+
+test('Codex review accounting distinguishes retained known zero from unavailable legacy zero and partial usage',()=>{
+  const {root,dir}=fixture();
+  const native=Buffer.from('{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}\n');
+  const name='000001-stdout';writeFileSync(join(dir,name),native);
+  const index={version:'execution-evidence.v1',provider:'codex',operation:'review',complete:true,chunks:[{stream:'stdout',key:'native/'+name,bytes:native.length,sha256:createHash('sha256').update(native).digest('hex')}]};
+  const save=()=>writeFileSync(join(dir,'index.json'),JSON.stringify(index));
+  save();assert.equal(inspectRun(root).captures[0].codex_review_usage.status,'unavailable');
+  const zero={input_tokens:0,cached_input_tokens:0,cache_write_input_tokens:0,output_tokens:0,reasoning_output_tokens:0,total_tokens:0};
+  index.codex_review_usage={status:'complete',request_count:1,observed:zero,total:zero};
+  save();let report=inspectRun(root);
+  assert.deepEqual(report.captures[0].codex_review_usage.total,zero);
+  assert.equal(report.captures[0].codex_review_usage.status,'complete');
+  // Existing captures with the earlier request array remain inspectable.
+  index.codex_review_usage={status:'complete',requests:[{response_id:'private-response-detail'}],observed:zero,total:zero};
+  save();report=inspectRun(root);
+  assert.equal(report.captures[0].codex_review_usage.requests,1);
+  assert.ok(!JSON.stringify(report).includes('private-response-detail'));
+  index.codex_review_usage={status:'partial',reasons:['session_incomplete'],request_count:1,observed:{...zero,input_tokens:10,total_tokens:10}};
+  save();report=inspectRun(root);
+  assert.equal(report.captures[0].codex_review_usage.status,'partial');
+  assert.equal(report.captures[0].codex_review_usage.observed.input_tokens,10);
+  assert.equal(report.captures[0].codex_review_usage.total,undefined);
+  for(const [usage,reason] of [
+    [{status:'unrecognized'},'Invalid Codex usage status'],
+    [{status:'partial',observed:{...zero,cache_write_input_tokens:-1}},'Invalid Codex usage counters'],
+    [{status:'partial',observed:{...zero,input_tokens:0.5}},'Invalid Codex usage counters'],
+    [{status:'complete',request_count:0,observed:zero,total:zero},'Incomplete Codex usage marked complete'],
+    [{status:'partial',observed:zero,total:zero},'Unknown Codex usage has a complete total'],
+  ]) {
+    index.codex_review_usage=usage;save();report=inspectRun(root);
+    assert.equal(report.captures[0].integrity,'verified');
+    assert.equal(report.captures[0].codex_review_usage,undefined);
+    assert.ok(report.gaps.some(g=>g.reason===reason),reason);
+  }
+  // Corrupt source evidence never exposes a verified complete usage summary.
+  index.codex_review_usage={status:'complete',request_count:1,observed:zero,total:zero};save();
+  writeFileSync(join(dir,name),'corrupt');report=inspectRun(root);
+  assert.equal(report.captures[0].integrity,'not_verified');
+  assert.equal(report.captures[0].codex_review_usage,undefined);
+});
+
+
+test('complete Codex usage in an incomplete capture is reported as partial without a total',()=>{
+  const {root}=fixture();
+  const dir=join(root,'providers/codex/review/abcdefghijklmnop/evidence/native');
+  mkdirSync(dir,{recursive:true});
+  const body=Buffer.from('{"type":"turn.completed"}\n');
+  const key='000001-stdout';writeFileSync(join(dir,key),body);
+  const counters={input_tokens:10,cached_input_tokens:4,cache_write_input_tokens:1,output_tokens:2,reasoning_output_tokens:1,total_tokens:12};
+  writeFileSync(join(dir,'index.json'),JSON.stringify({
+    version:'execution-evidence.v1',provider:'codex',operation:'review',complete:false,
+    gap:'native diagnostic cumulative byte limit exceeded',
+    chunks:[{key,stream:'stdout',bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}],
+    codex_review_usage:{status:'complete',request_count:1,observed:counters,total:counters},
+  }));
+  const report=inspectRun(root);
+  assert.equal(report.captures[0].integrity,'verified');
+  assert.equal(report.captures[0].codex_review_usage.status,'partial');
+  assert.equal(report.captures[0].codex_review_usage.total,undefined);
+  assert.deepEqual(report.captures[0].codex_review_usage.observed,counters);
+  assert.ok(report.gaps.some(g=>g.reason==='native diagnostic cumulative byte limit exceeded'));
+});
+
+test('invalid Codex summary preserves independent capture gap and details',()=>{
+ const {root,dir}=fixture();
+ const chunk=Buffer.from('{"type":"thread.started"}\n');
+ const key='000001-stdout';writeFileSync(join(dir,key),chunk);
+ writeFileSync(join(dir,'index.json'),JSON.stringify({version:'execution-evidence.v1',provider:'codex',operation:'review',complete:false,gap:'native diagnostic cumulative byte limit exceeded',gaps:[{reason:'native diagnostic cumulative byte limit exceeded',stream:'diagnostic-2',offset_bytes:123,invocation:0}],chunks:[{key,stream:'stdout',bytes:chunk.length,sha256:createHash('sha256').update(chunk).digest('hex')}],codex_review_usage:{status:'partial',observed:{input_tokens:1.5}}}));
+ const report=inspectRun(root);
+ assert.equal(report.captures[0].integrity,'verified');
+ assert.ok(report.gaps.some(g=>g.reason==='Invalid Codex usage counters'));
+ assert.deepEqual(report.gaps.find(g=>g.reason==='native diagnostic cumulative byte limit exceeded')?.details,[{reason:'native diagnostic cumulative byte limit exceeded',stream:'diagnostic-2',offset:123,invocation:0}]);
+});

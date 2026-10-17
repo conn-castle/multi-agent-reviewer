@@ -31,6 +31,8 @@ type DiagnosticSource struct {
 	// AllowEmptyRecreation is reserved for detached dispatch capture files
 	// that Agent Layer unlinks/recreates on a safe pre-start failure.
 	AllowEmptyRecreation bool
+	// Codex review discovery selects session metadata before admitting raw bytes.
+	codexReview bool
 }
 
 // One shared capture (including native continuations) may retain 32 MiB,
@@ -91,6 +93,9 @@ type diagnosticFile struct {
 	disabled bool
 }
 type diagnosticScope struct {
+	codexMeta     codexSessionMeta
+	codexHeader   []byte
+	codexPending  map[string]bool
 	source        DiagnosticSource
 	root          *os.File
 	dirs          map[string]*os.File
@@ -139,6 +144,10 @@ func (s *diagnosticScope) directory() (*os.File, error) {
 	if s.source.Pattern == nil {
 		path = filepath.Dir(path)
 	}
+	return s.directoryAt(path)
+}
+
+func (s *diagnosticScope) directoryAt(path string) (*os.File, error) {
 	current := s.root
 	prefix := ""
 	if path == "." {
@@ -221,12 +230,16 @@ func (c *evidenceCapture) followDiagnostics(sources []DiagnosticSource) func() {
 			c.scanDiagnosticScope(s, invocation, final)
 		}
 	}
-	// Pin existing names before launching the native process.
+	return followDiagnosticScans(scan, func() { c.closeDiagnosticScopes(scopes) })
+}
+
+// Both fixed sources and Codex's discovered date scopes share one lifecycle.
+func followDiagnosticScans(scan func(bool), closeScopes func()) func() {
 	scan(false)
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		defer c.closeDiagnosticScopes(scopes)
+		defer closeScopes()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -278,6 +291,13 @@ func (c *evidenceCapture) scanDiagnosticScope(s *diagnosticScope, invocation int
 	for _, f := range s.files {
 		if !f.disabled {
 			c.drainDiagnosticFile(s, f)
+		}
+	}
+	if final && s.source.codexReview {
+		for _, pending := range s.codexPending {
+			if pending {
+				s.gap("native Codex session metadata incomplete")
+			}
 		}
 	}
 	if final && len(s.files) == 0 && !s.source.Optional {
@@ -384,6 +404,10 @@ func (c *evidenceCapture) admitDiagnosticFile(s *diagnosticScope, dir *os.File, 
 			return true
 		}
 	}
+	if s.source.codexReview && !c.selectCodexSession(s, f, item.name) {
+		f.Close()
+		return true
+	}
 	if s.source.Pattern == nil && len(s.files) > 0 {
 		previous := s.files[0]
 		old, statErr := previous.file.Stat()
@@ -412,6 +436,18 @@ func (c *evidenceCapture) admitDiagnosticFile(s *diagnosticScope, dir *os.File, 
 		s.disabled = true
 		return false
 	}
+	if s.source.codexReview {
+		if int64(len(s.codexHeader)) > int64(diagnosticByteLimit)-c.diagnosticBytes {
+			c.mu.Unlock()
+			zero(s.codexHeader)
+			s.codexHeader = nil
+			f.Close()
+			s.gap("native diagnostic cumulative byte limit exceeded")
+			s.disabled = true
+			return false
+		}
+		c.diagnosticBytes += int64(len(s.codexHeader))
+	}
 	c.diagnosticFiles++
 	writer := s.writers[item.family]
 	if writer == nil {
@@ -419,12 +455,30 @@ func (c *evidenceCapture) admitDiagnosticFile(s *diagnosticScope, dir *os.File, 
 		if s.source.Pattern != nil {
 			stream = fmt.Sprintf("%s-%d", stream, len(s.writers)+1)
 		}
+		if s.source.codexReview {
+			stream = fmt.Sprintf("diagnostic-%d", c.diagnosticFiles)
+		}
 		writer = c.stream(stream)
+		if s.source.codexReview {
+			c.codex.sessions[stream] = &codexUsageSession{meta: s.codexMeta}
+		}
 		writer.(*evidenceStream).invocation = invocation
 		s.writers[item.family] = writer
 	}
 	c.mu.Unlock()
-	s.files = append(s.files, &diagnosticFile{file: f, info: info, writer: writer})
+	offset := int64(0)
+	if s.source.codexReview {
+		// Queue the freshly admitted header through ordinary redaction, once.
+		// Probes are transient; only retained bytes spend the shared allowance.
+		n, err := writer.Write(s.codexHeader)
+		offset = int64(n)
+		if err != nil || n != len(s.codexHeader) {
+			s.gap("native Codex session metadata capture failed")
+		}
+		zero(s.codexHeader)
+		s.codexHeader = nil
+	}
+	s.files = append(s.files, &diagnosticFile{file: f, info: info, writer: writer, offset: offset})
 	return true
 }
 
@@ -488,6 +542,7 @@ func (c *evidenceCapture) drainDiagnosticFile(s *diagnosticScope, f *diagnosticF
 
 func (c *evidenceCapture) closeDiagnosticScopes(scopes []*diagnosticScope) {
 	for _, s := range scopes {
+		zero(s.codexHeader)
 		for _, f := range s.files {
 			f.file.Close()
 		}
