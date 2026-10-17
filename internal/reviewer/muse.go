@@ -33,12 +33,13 @@ func (r MuseReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		Path: binary,
 		Args: []string{"exec", "--provider", "meta", "--workspace", req.CheckoutPath,
 			"--model", req.Model, "--reasoning-effort", req.Reasoning,
-			"--json", "--no-session-log", "--no-foreign-personal-context",
+			"--json", "--no-foreign-personal-context",
 			"--user-input-auto-resolve", "--worktree", "off", "--yolo", reviewInstruction(req)},
 		Dir:               req.CheckoutPath,
 		ExtraEnv:          append(MuseEnvironment(inv.Home, inv.Auth), gitSafeEnv(req.CheckoutPath)...),
 		Credential:        r.Credential,
 		DiagnosticSources: []DiagnosticSource{museDiagnostic(inv.Home)},
+		museSessions:      inv.Home,
 	})
 	if err := classifyNativeFailure(Muse, "exec", result, runErr); err != nil {
 		result.zero()
