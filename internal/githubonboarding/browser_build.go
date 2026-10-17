@@ -28,7 +28,7 @@ func workflow(ctx context.Context, p Parameters) (string, error) {
 		return "", err
 	}
 	a, err := arn.Parse(machine)
-	if err != nil || a.Partition != "aws" || a.Service != "states" || a.Region == "" || len(a.AccountID) != 12 || a.Resource != "stateMachine:MarBrowserInstaller" {
+	if err != nil || a.Partition != "aws" || a.Service != "states" || a.Region == "" || len(a.AccountID) != 12 || (a.Resource != "stateMachine:MultiAgentReviewerInstaller" && a.Resource != "stateMachine:MarBrowserInstaller") {
 		return "", fail("setup_workflow_invalid", "Installation workflow identity is invalid", nil)
 	}
 	return machine, nil

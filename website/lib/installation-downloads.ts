@@ -15,6 +15,8 @@ export type ReleaseArtifact = {
   bytes: number;
 };
 export type InstallationRelease = {
+  // Absent means the original interface 1 starter template.
+  installer_interface?: 1 | 2;
   version: string;
   release_id: string;
   template_url: string;
@@ -51,6 +53,7 @@ const digest = (token: string) =>
 function validRelease(release: InstallationRelease): boolean {
   if (
     !release.qualified ||
+    ![undefined, 1, 2].includes(release.installer_interface) ||
     !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(release.version) ||
     !/^[a-f\d]{64}$/.test(release.release_id)
   )
@@ -192,6 +195,7 @@ export async function handleInstallationDownload(
         version: release.version,
         release_id: release.release_id,
         template_url: release.template_url,
+        installer_interface: release.installer_interface ?? 1,
         worker_sha256: release.artifacts.worker.sha256,
         bundle_sha256: release.artifacts.bundle.sha256,
       });

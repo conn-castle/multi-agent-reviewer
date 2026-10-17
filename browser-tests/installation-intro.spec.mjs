@@ -217,51 +217,59 @@ for (const width of [1280, 390])
       fullPage: true,
     });
   });
-test("AWS handoff carries the saved installation identity and commercial choice without a second declaration", async ({
-  page,
-}) => {
-  await account(page);
-  await page.goto(origin + "/install");
-  await page.getByRole("radio", { name: /^Commercial use/ }).check();
-  await administrator(page);
-  await page
-    .getByLabel("AWS region", { exact: true })
-    .selectOption("us-east-2");
-  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
-  let sent;
-  await page.route("**/api/account/install", async (r) => {
-    sent = r.request().postDataJSON();
-    await r.fulfill({
-      json: {
-        installation_id: id,
-        token: "s".repeat(43),
-        template_url: "https://fixture.s3.amazonaws.com/starter.json",
-        release_id: "a".repeat(64),
-        worker_sha256: "b".repeat(64),
-        bundle_sha256: "c".repeat(64),
-      },
+for (const installerInterface of [1, 2])
+  test(`AWS handoff retains installation identity and template interface ${installerInterface}`, async ({
+    page,
+  }) => {
+    await account(page);
+    await page.goto(origin + "/install");
+    await page.getByRole("radio", { name: /^Commercial use/ }).check();
+    await administrator(page);
+    await page
+      .getByLabel("AWS region", { exact: true })
+      .selectOption("us-east-2");
+    const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+    let sent;
+    await page.route("**/api/account/install", async (r) => {
+      sent = r.request().postDataJSON();
+      await r.fulfill({
+        json: {
+          installation_id: id,
+          token: "s".repeat(43),
+          template_url: "https://fixture.s3.amazonaws.com/starter.json",
+          installer_interface: installerInterface,
+          release_id: "a".repeat(64),
+          worker_sha256: "b".repeat(64),
+          bundle_sha256: "c".repeat(64),
+        },
+      });
     });
+    // Fully intercept the synthetic AWS navigation; this test creates no real stack.
+    await page.route("https://us-east-2.console.aws.amazon.com/**", (r) =>
+      r.fulfill({
+        contentType: "text/html",
+        body: "<h1>AWS handoff captured</h1>",
+      }),
+    );
+    await page
+      .getByRole("button", { name: "Continue to AWS", exact: true })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "AWS handoff captured" }),
+    ).toBeVisible();
+    const target = new URL(page.url()),
+      parameters = new URLSearchParams(target.hash.split("?")[1]);
+    expect(sent).toEqual({ use: "commercial", confirmed: true });
+    expect(parameters.get("param_InstallationID")).toBe(id);
+    expect(parameters.get("param_AdminID")).toBe("123");
+    expect(parameters.get("param_AdminLogin")).toBe(
+      installerInterface === 1 ? "fixture" : null,
+    );
+    expect(parameters.get("stackName")).toBe(
+      installerInterface === 1 ? "MarBrowserSetup" : "MultiAgentReviewerSetup",
+    );
+    expect(target.searchParams.get("region")).toBe("us-east-2");
   });
-  // Fully intercept the synthetic AWS navigation; this test creates no real stack.
-  await page.route("https://us-east-2.console.aws.amazon.com/**", (r) =>
-    r.fulfill({
-      contentType: "text/html",
-      body: "<h1>AWS handoff captured</h1>",
-    }),
-  );
-  await page
-    .getByRole("button", { name: "Continue to AWS", exact: true })
-    .click();
-  await expect(
-    page.getByRole("heading", { name: "AWS handoff captured" }),
-  ).toBeVisible();
-  const target = new URL(page.url()),
-    parameters = new URLSearchParams(target.hash.split("?")[1]);
-  expect(sent).toEqual({ use: "commercial", confirmed: true });
-  expect(parameters.get("param_InstallationID")).toBe(id);
-  expect(parameters.get("param_AdminID")).toBe("123");
-  expect(target.searchParams.get("region")).toBe("us-east-2");
-});
 
 for (const width of [1280, 390])
   test(`SSO carries the full installation into the selected AWS account and leaves role selection to AWS (${width}px)`, async ({
@@ -300,6 +308,7 @@ for (const width of [1280, 390])
       installation_id: "c39b4041-1eb8-4811-9654-23ebd3e24a43",
       token: "s".repeat(43),
       template_url: "https://fixture.s3.amazonaws.com/starter.json",
+      installer_interface: 2,
       release_id: "a".repeat(64),
       worker_sha256: "b".repeat(64),
       bundle_sha256: "c".repeat(64),
@@ -339,14 +348,13 @@ for (const width of [1280, 390])
     );
     expect(Object.fromEntries(parameters)).toEqual({
       templateURL: release.template_url,
-      stackName: "MarBrowserSetup",
+      stackName: "MultiAgentReviewerSetup",
       param_DownloadToken: release.token,
       param_InstallationID: release.installation_id,
       param_ReleaseID: release.release_id,
       param_WorkerSHA256: release.worker_sha256,
       param_BundleSHA256: release.bundle_sha256,
       param_AdminID: "123",
-      param_AdminLogin: "fixture",
       param_SetupToken: expect.stringMatching(/^[A-Za-z\d_-]{43}$/),
     });
     // Portal and AWS account selections must never enter the vendor request.

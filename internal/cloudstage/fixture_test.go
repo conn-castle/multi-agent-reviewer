@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -88,10 +90,35 @@ func useFixtureStorage(t *testing.T) (*memStore, []byte) {
 	return store, raw
 }
 
+// diagnosticGitRunner runs fixture Git through the production runner and logs
+// the bounded command detail that stage errors deliberately omit, so a failed
+// fixture repository build names its Git or process-cleanup cause. The fixture
+// environment carries no credentials.
+func diagnosticGitRunner(t *testing.T) func(string) githubcli.Runner {
+	t.Helper()
+	return func(string) githubcli.Runner {
+		return func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
+			out, err := githubcli.Run(ctx, name, args, opts)
+			if err == nil {
+				return out, nil
+			}
+			const limit = 2048
+			bounded := func(b []byte) string { return string(b[:min(len(b), limit)]) }
+			var command *githubcli.CommandError
+			if errors.As(err, &command) {
+				t.Logf("%s %s failed: exit=%d cause=%v stdout=%q stderr=%q", name, strings.Join(args, " "), command.ExitCode, command.Cause, bounded(command.Stdout), bounded(command.Stderr))
+			} else {
+				t.Logf("%s %s failed: %v", name, strings.Join(args, " "), err)
+			}
+			return out, err
+		}
+	}
+}
+
 func TestFixturePrepareUploadsVerifiedRun(t *testing.T) {
 	store, raw := useFixtureStorage(t)
 	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
-	out, err := FixturePrepare(context.Background(), raw, Host{Store: store, Now: func() time.Time { return now }})
+	out, err := FixturePrepare(context.Background(), raw, Host{Store: store, Now: func() time.Time { return now }, TokenRunner: diagnosticGitRunner(t)})
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" || out.Stage != "fixture-prepare" || out.RunID != "abcdefghijklmnop" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
@@ -174,7 +201,7 @@ func TestFixturePrepareFailuresAreStructuredPreparationFailures(t *testing.T) {
 func TestFixtureReviewWritesReviewTimingAndStartEvent(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	store, raw := useFixtureStorage(t)
-	if _, err := FixturePrepare(context.Background(), raw, Host{Store: store}); err != nil {
+	if _, err := FixturePrepare(context.Background(), raw, Host{Store: store, TokenRunner: diagnosticGitRunner(t)}); err != nil {
 		t.Fatal(err)
 	}
 	records := captureStageLogs(t)
@@ -229,7 +256,7 @@ func (s *deadlineStore) PutImmutable(ctx context.Context, bucket, key string, bo
 func TestFixturePrepareDeadlineLeavesTaskStartupMargin(t *testing.T) {
 	store, raw := useFixtureStorage(t)
 	bounded := &deadlineStore{memStore: store}
-	if _, err := FixturePrepare(context.Background(), raw, Host{Store: bounded}); err != nil {
+	if _, err := FixturePrepare(context.Background(), raw, Host{Store: bounded, TokenRunner: diagnosticGitRunner(t)}); err != nil {
 		t.Fatal(err)
 	}
 	if len(bounded.remaining) == 0 {

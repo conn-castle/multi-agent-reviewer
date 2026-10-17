@@ -14,7 +14,17 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
    one MAR account can manage both kinds of installation.
 2. Look up and confirm the intended GitHub administrator. The browser adds that
    numeric ID to the AWS approval; the vendor does not retain this selection.
-3. Approve the `MarBrowserSetup` CloudFormation stack in the intended AWS account
+   Customer AWS resolves the current public username from GitHub using that ID
+   before saving the initial approval. Temporary failures use up to three
+   attempts within 30 seconds, honoring GitHub retry delays without retrying early
+   if that delay exceeds the budget. A rate limit without timing information
+   requires at least a minute under GitHub guidance, so it ends this attempt
+   without an early retry. When the last failure requires a wait, the build log
+   reports that wait and the earliest UTC retry time, rounded up to the second;
+   otherwise it asks to retry later. Timing beyond the supported range stops
+   without a retry time. Failed lookups leave setup unchanged;
+   retries of saved approvals retain the original numeric administrator.
+3. Approve the `MultiAgentReviewerSetup` CloudFormation stack in the intended AWS account
    and region. Temporary AWS build compute imports the verified release and
    creates the permanent dashboard and webhook endpoints.
 4. Open **ContinueSetup** in the starter stack's Outputs. Choose a personal App
@@ -27,6 +37,14 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
    and combination agents, configure settings, and connect the MAR account using
    the existing dashboard flows. Saved defaults/overrides/catalog behavior stays
    unchanged. Connection checks do not start reviews or prove remaining usage.
+
+The setup form uses friendly parameter labels, grouped prefilled details and
+explanations for each verification or temporary authorization value. New
+installations have no separate editable administrator username. Release metadata
+marks installer interface version 2; saved releases without that marker retain
+the original MarBrowserSetup and AdminLogin handoff when retried. The older
+workflow name remains supported for recovery; new installations use
+MultiAgentReviewerInstaller for both the workflow and build project.
 
 For AWS sign-in, the installation form supports the standard AWS console or
 IAM Identity Center (SSO). SSO asks for the AWS-hosted access portal URL and the
@@ -71,7 +89,7 @@ continue recovery from the existing AWS dashboard instead.
 
 When recreating a failed starter, retry must use its original GitHub
 administrator. Compare the lookup's numeric account ID with **AdminID** in the
-original MarBrowserSetup stack's Parameters; a renamed GitHub account retains
+original setup stack's Parameters; a renamed GitHub account retains
 its numeric ID. The website does not retain this selection and cannot verify
 that match for the customer. Existing successful starters renew their link
 through the AWS workflow using the approved environment instead.
@@ -146,7 +164,7 @@ same release and administrator. Existing application/storage/settings are
 separate and remain preserved. An AWS-authorized bootstrap rebuild may renew the limited setup link;
 it cannot change the frozen administrator, release, selected App or credentials.
 If a successful starter's limited setup link has expired, keep the starter stack.
-Open its **Workflow** output, select **MarBrowserInstaller** in Step Functions,
+Open its **Workflow** output, select **MultiAgentReviewerInstaller** (or **MarBrowserInstaller** for an earlier installation) in Step Functions,
 and choose **Start execution** with this non-secret input:
 
 ```json
@@ -182,10 +200,14 @@ Do not publish or call a fresh installation qualified from local tests alone.
   Only `bootstrap/*/starter.json` is publicly readable. Runtime object versions
   under `releases/<version>/` remain private.
 - After authorized upload and object-access/checksum validation, supply a release
-  manifest with version/release_id/template_url, distribution-qualified flag and
+  manifest with version/release_id/template_url, `installer_interface: 2`, distribution-qualified flag and
   worker/bundle key, immutable S3 version, SHA-256 and byte count. Set Amplify's
   non-secret `MAR_INSTALLATION_BUCKET` and `MAR_INSTALLATION_RELEASE_PARAMETER`.
   A missing/unqualified manifest leaves the real handoff unavailable.
+  Copy the interface marker from the packaged `manifest.json`; read back the
+  deployed SSM release and verify that a new installation response reports
+  `installer_interface: 2` before calling the new handoff deployed. Existing
+  saved releases must keep their original interface marker or lack of one.
 - Deploy the local candidate to the existing development installation before
   ship-pr, preserving endpoint/storage/workflow identities and all credentials.
 - In a disposable AWS account/region, capture actual AWS approval and Outputs,
