@@ -33,7 +33,11 @@ IAM Identity Center (SSO). SSO asks for the AWS-hosted access portal URL and the
 12-digit target account ID, then opens an AWS console shortcut with the complete
 installation destination. AWS handles authentication and role selection; MAR
 does not specify a role. Portal/account inputs remain in browser state and are
-not sent to the vendor API or saved as account metadata.
+not sent to the vendor API or saved as account metadata. Unlike the console
+link, where installation parameters stay in the URL fragment, the AWS portal
+forwards the destination, including the temporary download/setup bearers, to
+AWS sign-in as a query parameter. These installation values therefore reach
+AWS sign-in as well as CloudFormation.
 
 Portal validation accepts commercial AWS `*.awsapps.com/start` and regional
 IAM Identity Center portal formats. It requires HTTPS, rejects credentials,
