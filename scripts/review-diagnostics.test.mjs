@@ -598,12 +598,16 @@ test('Codex review accounting distinguishes retained known zero from unavailable
   const save=()=>writeFileSync(join(dir,'index.json'),JSON.stringify(index));
   save();assert.equal(inspectRun(root).captures[0].codex_review_usage.status,'unavailable');
   const zero={input_tokens:0,cached_input_tokens:0,cache_write_input_tokens:0,output_tokens:0,reasoning_output_tokens:0,total_tokens:0};
-  index.codex_review_usage={status:'complete',requests:[{response_id:'private-response-detail'}],observed:zero,total:zero};
+  index.codex_review_usage={status:'complete',request_count:1,observed:zero,total:zero};
   save();let report=inspectRun(root);
   assert.deepEqual(report.captures[0].codex_review_usage.total,zero);
   assert.equal(report.captures[0].codex_review_usage.status,'complete');
+  // Existing captures with the earlier request array remain inspectable.
+  index.codex_review_usage={status:'complete',requests:[{response_id:'private-response-detail'}],observed:zero,total:zero};
+  save();report=inspectRun(root);
+  assert.equal(report.captures[0].codex_review_usage.requests,1);
   assert.ok(!JSON.stringify(report).includes('private-response-detail'));
-  index.codex_review_usage={status:'partial',reasons:['session_incomplete'],requests:[{}],observed:{...zero,input_tokens:10,total_tokens:10}};
+  index.codex_review_usage={status:'partial',reasons:['session_incomplete'],request_count:1,observed:{...zero,input_tokens:10,total_tokens:10}};
   save();report=inspectRun(root);
   assert.equal(report.captures[0].codex_review_usage.status,'partial');
   assert.equal(report.captures[0].codex_review_usage.observed.input_tokens,10);
@@ -611,7 +615,8 @@ test('Codex review accounting distinguishes retained known zero from unavailable
   for(const [usage,reason] of [
     [{status:'unrecognized'},'Invalid Codex usage status'],
     [{status:'partial',observed:{...zero,cache_write_input_tokens:-1}},'Invalid Codex usage counters'],
-    [{status:'complete',requests:[],observed:zero,total:zero},'Incomplete Codex usage marked complete'],
+    [{status:'partial',observed:{...zero,input_tokens:0.5}},'Invalid Codex usage counters'],
+    [{status:'complete',request_count:0,observed:zero,total:zero},'Incomplete Codex usage marked complete'],
     [{status:'partial',observed:zero,total:zero},'Unknown Codex usage has a complete total'],
   ]) {
     index.codex_review_usage=usage;save();report=inspectRun(root);
@@ -620,7 +625,7 @@ test('Codex review accounting distinguishes retained known zero from unavailable
     assert.ok(report.gaps.some(g=>g.reason===reason),reason);
   }
   // Corrupt source evidence never exposes a verified complete usage summary.
-  index.codex_review_usage={status:'complete',requests:[{}],observed:zero,total:zero};save();
+  index.codex_review_usage={status:'complete',request_count:1,observed:zero,total:zero};save();
   writeFileSync(join(dir,name),'corrupt');report=inspectRun(root);
   assert.equal(report.captures[0].integrity,'not_verified');
   assert.equal(report.captures[0].codex_review_usage,undefined);
@@ -634,12 +639,11 @@ test('complete Codex usage in an incomplete capture is reported as partial witho
   const body=Buffer.from('{"type":"turn.completed"}\n');
   const key='000001-stdout';writeFileSync(join(dir,key),body);
   const counters={input_tokens:10,cached_input_tokens:4,cache_write_input_tokens:1,output_tokens:2,reasoning_output_tokens:1,total_tokens:12};
-  const request={response_id:'resp_complete',thread_id:'22222222-2222-2222-2222-222222222222',turn_id:'33333333-3333-3333-3333-333333333333',root_turn_id:'44444444-4444-4444-4444-444444444444',model:'gpt-6.1-sol',reasoning:'medium',usage:counters};
   writeFileSync(join(dir,'index.json'),JSON.stringify({
     version:'execution-evidence.v1',provider:'codex',operation:'review',complete:false,
     gap:'native diagnostic cumulative byte limit exceeded',
     chunks:[{key,stream:'stdout',bytes:body.length,sha256:createHash('sha256').update(body).digest('hex')}],
-    codex_review_usage:{status:'complete',requests:[request],observed:counters,total:counters},
+    codex_review_usage:{status:'complete',request_count:1,observed:counters,total:counters},
   }));
   const report=inspectRun(root);
   assert.equal(report.captures[0].integrity,'verified');

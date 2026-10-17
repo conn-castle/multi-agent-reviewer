@@ -46,10 +46,11 @@ function codexUsageSummary(index) {
     return result;
   };
   const observed=counters(usage.observed), total=counters(usage.total);
-  if(usage.status==='complete' && (!total || !observed || !Array.isArray(usage.requests) || usage.requests.length===0 || JSON.stringify(total)!==JSON.stringify(observed))) throw Error(codexUsageErrors.incompleteTotal);
+  const requestCount=usage.request_count ?? usage.requests?.length ?? 0;
+  if(usage.status==='complete' && (!total || !observed || !Number.isSafeInteger(requestCount) || requestCount<=0 || JSON.stringify(total)!==JSON.stringify(observed))) throw Error(codexUsageErrors.incompleteTotal);
   if(usage.status!=='complete' && total) throw Error(codexUsageErrors.unknownTotal);
   const status=usage.status==='complete' && index.complete!==true ? 'partial' : usage.status;
-  return {status,reasons:(usage.reasons ?? []).map(identity).filter(Boolean),requests:usage.requests?.length ?? 0,observed,total:status==='complete' ? total : undefined};
+  return {status,reasons:(usage.reasons ?? []).map(identity).filter(Boolean),requests:requestCount,observed,total:status==='complete' ? total : undefined};
 }
 
 export function inspectRun(directory) {

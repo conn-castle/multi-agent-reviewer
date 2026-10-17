@@ -118,11 +118,8 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 			}
 		} else {
 			want := CodexTokenUsage{100, 40, 0, 20, 5, 120}
-			if u.Status != "complete" || u.Total == nil || *u.Total != want || len(u.Requests) != 1 {
+			if u.Status != "complete" || u.Total == nil || *u.Total != want || u.RequestCount != 1 {
 				t.Fatalf("retained session accounting: %+v", u)
-			}
-			if u.Requests[0].Model != req.Model || u.Requests[0].Reasoning != req.Reasoning {
-				t.Fatalf("identity changed: %+v", u.Requests)
 			}
 			if ref := LocalEvidenceReference(dir, "native/index.json"); !ref.Complete {
 				t.Fatalf("unsafe local evidence handoff: %+v", ref)

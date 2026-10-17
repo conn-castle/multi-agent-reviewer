@@ -301,7 +301,6 @@ func (s *evidenceStream) flush() {
 		return
 	}
 	raw := s.pending
-	original := raw
 	s.pending = nil
 	defer zero(raw)
 	// Match literal and JSON-escaped newlines in PEM data. Do not retain any
@@ -318,9 +317,6 @@ func (s *evidenceStream) flush() {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
 		if decoder.Decode(&parsed) == nil && s.redactJSONPEM(&parsed, "") {
-			if s.c.codex != nil {
-				preserveCodexProtocolLiterals(s.name, parsed, raw)
-			}
 			raw, _ = json.Marshal(parsed)
 			raw = append(raw, '\n')
 			pemRedacted = true
@@ -335,10 +331,7 @@ func (s *evidenceStream) flush() {
 	}
 	safe, changed := redactEvidence(raw, s.c.cfg.Secrets)
 	if s.c.codex != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "diagnostic-")) {
-		// This flag carries no raw metadata. Accounting still reads exactly
-		// the credential-screened bytes queued below.
-		sanitized := (changed || pemRedacted) && s.c.codex.metadataSanitized(s.name, original, safe)
-		s.c.codex.observe(s.name, safe, sanitized)
+		s.c.codex.observe(s.name, safe, changed || pemRedacted)
 	}
 	s.safe = append(s.safe, safe...)
 	s.redacted = s.redacted || changed || pemRedacted
