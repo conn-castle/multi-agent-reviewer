@@ -33,10 +33,20 @@ does not add a placeholder review action, billing or licensing admission.
 
 The MAR account’s installation list shows **Retry installation** for a saved
 installation that has not begun linking. Retry reuses its original opaque ID
-and saved declaration with a fresh limited download authorization; it does not
+and saved declaration and release with a fresh limited download authorization; it does not
 replace customer licensing identity or ask the use question again. The browser
 also retains this retry URL when handing off to AWS. After linking begins,
 continue recovery from the existing AWS dashboard instead.
+
+The initial qualified release metadata is saved with new installation reservations,
+so publishing a newer release cannot silently change a retry's images or checksums.
+The current distribution readiness gate still applies: pausing or disabling
+distribution prevents new grants for both new installations and retries.
+An older reservation can recover its metadata when the durable download history
+identifies exactly one original release matching the available manifest. That
+metadata is saved atomically with its retry grant. Missing/conflicting history
+or an unavailable original manifest fails explicitly instead of guessing a
+release; recover those using their original AWS starter and approved release.
 
 ## Distribution interface and data
 
@@ -97,6 +107,21 @@ permission or download failure and recreate the failed starter stack with the
 same release and administrator. Existing application/storage/settings are
 separate and remain preserved. An AWS-authorized bootstrap rebuild may renew the limited setup link;
 it cannot change the frozen administrator, release, selected App or credentials.
+If a successful starter's limited setup link has expired, keep the starter stack.
+Open its **Workflow** output, select **MarBrowserInstaller** in Step Functions,
+and choose **Start execution** with this non-secret input:
+
+```json
+{"env":[{"Name":"MAR_CFN_REQUEST_ID","Value":"setup-link-renewal","Type":"PLAINTEXT"}]}
+```
+
+After it succeeds, reopen the existing stack's **ContinueSetup** output. The
+bootstrap reuses its approved project environment and verified customer cache,
+renews the same limited token's expiration, and retains all App/configuration
+state. This needs customer AWS authority and no new vendor download. Do not
+delete a successful starter or try to create another stack with its fixed names.
+If bootstrap never completed and no cache exists, correct the original failure
+and use the original release/administrator and a fresh download authorization.
 Once GitHub is configured, sign in as the approved owner to confirm/retry
 completion. Do not create another App to bypass an unknown conversion outcome.
 A conversion attempt binds to one manifest code; uncertain conversion state is

@@ -44,13 +44,21 @@ export async function publicGitHubAccount(
     throw new AccountError(
       400,
       "github_organization",
-      "Choose a GitHub user or bot account, rather than an organization.",
+      administrator
+        ? "Choose a GitHub user account, rather than an organization."
+        : "Choose a GitHub user or bot account, rather than an organization.",
+    );
+  if (administrator && value.type === "Bot")
+    throw new AccountError(
+      400,
+      "github_bot",
+      "Choose a GitHub user account to administer the installation, rather than a bot.",
     );
   if (
     !Number.isSafeInteger(value.id) ||
     value.id <= 0 ||
     typeof value.login !== "string" ||
-    !(administrator ? ["User"] : ["User", "Bot"]).includes(value.type) ||
+    !["User", "Bot"].includes(value.type) ||
     (value.name != null && typeof value.name !== "string") ||
     (value.email != null && typeof value.email !== "string")
   )

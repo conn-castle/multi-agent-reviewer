@@ -252,12 +252,49 @@ export default function InstallationIntro({
         <div className="install-grid">
           <div className="requirements">
             {installationId ? (
-              <p className="notice">
-                Retrying your saved{" "}
-                {purpose === "commercial" ? "commercial" : "non-commercial"}{" "}
-                installation. Its identity and use declaration are retained.{" "}
-                <a href="/account#installations">Manage installations</a>
-              </p>
+              <>
+                <p className="notice">
+                  Retrying your saved{" "}
+                  {purpose === "commercial" ? "commercial" : "non-commercial"}{" "}
+                  installation. Its identity and use declaration are retained.{" "}
+                  <a href="/account#installations">Manage installations</a>
+                </p>
+                <details>
+                  <summary>Renew an expired setup link in AWS</summary>
+                  <p>
+                    If your MarBrowserSetup stack already completed, keep it and
+                    its original administrator and release. Open its Workflow
+                    output, select MarBrowserInstaller in Step Functions, and
+                    choose Start execution with this non-secret input:
+                  </p>
+                  <pre
+                    style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                  >
+                    <code>
+                      {JSON.stringify(
+                        {
+                          env: [
+                            {
+                              Name: "MAR_CFN_REQUEST_ID",
+                              Value: "setup-link-renewal",
+                              Type: "PLAINTEXT",
+                            },
+                          ],
+                        },
+                        null,
+                        2,
+                      )}
+                    </code>
+                  </pre>
+                  <p>
+                    After the execution succeeds, reopen ContinueSetup in your
+                    existing stack&apos;s Outputs. This renews its limited link
+                    using the release cached in your AWS account. It preserves
+                    GitHub, credentials and setup progress. Use Continue to AWS
+                    below only when creating the starter stack.
+                  </p>
+                </details>
+              </>
             ) : (
               <fieldset className="installation-use">
                 <legend>How will you use this installation?</legend>

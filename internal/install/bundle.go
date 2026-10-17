@@ -53,7 +53,11 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 			return b, fail("release_invalid", fmt.Sprintf("release image %s must be a digest-pinned GHCR image", target), nil)
 		}
 	}
-	for label, raw := range map[string]json.RawMessage{"assets": b.AssetsTemplate, "application": b.ApplicationTemplate} {
+	templates := map[string]json.RawMessage{"assets": b.AssetsTemplate, "application": b.ApplicationTemplate}
+	if len(b.BootstrapTemplate) > 0 {
+		templates["bootstrap"] = b.BootstrapTemplate
+	}
+	for label, raw := range templates {
 		var t struct{ Resources map[string]json.RawMessage }
 		if json.Unmarshal(raw, &t) != nil || len(t.Resources) == 0 {
 			return b, fail("release_invalid", fmt.Sprintf("release has no valid %s CloudFormation template", label), nil)
@@ -61,11 +65,16 @@ func DecodeBundle(raw []byte) (Bundle, error) {
 	}
 	// Install submits these parameter names; a template that does not declare
 	// each one would fail only after images were copied.
-	var application struct{ Parameters map[string]json.RawMessage }
-	_ = json.Unmarshal(b.ApplicationTemplate, &application)
-	for _, key := range applicationParameterKeys() {
-		if _, ok := application.Parameters[key]; !ok {
-			return b, fail("release_invalid", fmt.Sprintf("release application template does not declare the %s parameter", key), nil)
+	for _, label := range []string{"application", "bootstrap"} {
+		if len(templates[label]) == 0 {
+			continue
+		}
+		var application struct{ Parameters map[string]json.RawMessage }
+		_ = json.Unmarshal(templates[label], &application)
+		for _, key := range applicationParameterKeys() {
+			if _, ok := application.Parameters[key]; !ok {
+				return b, fail("release_invalid", fmt.Sprintf("release %s template does not declare the %s parameter", label, key), nil)
+			}
 		}
 	}
 	return b, nil

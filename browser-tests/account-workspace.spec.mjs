@@ -122,6 +122,56 @@ async function openProfile(page) {
     await trigger.click();
   await expect(trigger).toHaveAttribute("aria-expanded", "true");
 }
+test("a confirmed seat selection stays usable when unrelated follow-up reads would fail", async ({
+  page,
+}) => {
+  await responses(page, "new");
+  const existing = {
+    id: 101,
+    login: "existing",
+    name: "Existing",
+    email: null,
+  };
+  const added = { id: 102, login: "added", name: "Added", email: null };
+  let saved = false;
+  await page.route("**/api/account", (route) =>
+    route.fulfill(
+      saved
+        ? { status: 503, json: { message: "Follow-up reads unavailable." } }
+        : { json: { ...workspace, github: [existing] } },
+    ),
+  );
+  await page.route("**/api/account/github/lookup", (route) =>
+    route.fulfill({ json: { profile: added } }),
+  );
+  await page.route("**/api/account/github/add", (route) => {
+    saved = true;
+    return route.fulfill({
+      json: {
+        account: { ...workspace.account, revision: 1 },
+        github: [existing, added],
+      },
+    });
+  });
+  await page.goto(origin + "/account#accounts");
+  await page.getByRole("button", { name: "+ Add GitHub account" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "GitHub username" }).fill("added");
+  await dialog
+    .getByRole("button", { name: "Look up account", exact: true })
+    .click();
+  await dialog
+    .getByRole("button", { name: "Select account", exact: true })
+    .click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("status")).toHaveText(
+    "@added is selected. No payment or trial started.",
+  );
+  await expect(
+    page.getByRole("table", { name: "Selected GitHub accounts" }),
+  ).toContainText("@added");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
 async function signOut(page) {
   await openProfile(page);
   const button = page.getByRole("button", { name: "Sign out", exact: true });
@@ -344,14 +394,12 @@ test("installation use edits identify one installation, require non-commercial c
     revision: 0,
   });
   await expect(
-    page
-      .getByRole("row")
-      .filter({
-        has: page.getByRole("button", {
-          name: "Change use for Work",
-          exact: true,
-        }),
+    page.getByRole("row").filter({
+      has: page.getByRole("button", {
+        name: "Change use for Work",
+        exact: true,
       }),
+    }),
   ).toContainText("Commercial");
   await page
     .getByRole("button", { name: "Change use for Personal", exact: true })

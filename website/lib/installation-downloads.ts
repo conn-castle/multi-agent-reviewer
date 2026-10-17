@@ -36,6 +36,7 @@ export type DownloadDependencies = {
   limit(owner: string): Promise<void>;
   release(): Promise<InstallationRelease | null>;
   installation(id: string): Promise<Saved<Installation> | null>;
+  originalRelease(installation: Installation): Promise<string | null>;
   save(
     hash: string,
     authorization: DownloadAuthorization,
@@ -147,13 +148,29 @@ export async function handleInstallationDownload(
         existing = saved;
       }
       await deps.limit(owner);
-      const release = await deps.release();
-      if (!release || !validRelease(release))
+      const available = await deps.release();
+      const release = existing?.data.release ?? available;
+      if (
+        !available ||
+        !validRelease(available) ||
+        !release ||
+        !validRelease(release)
+      )
         return json(503, {
           error: "installer_not_ready",
           message:
             "Browser installation is not available yet. No AWS resources have been created.",
         });
+      if (
+        existing &&
+        !existing.data.release &&
+        (await deps.originalRelease(existing.data)) !== release.release_id
+      )
+        throw new AccountError(
+          409,
+          "installation_release_missing",
+          "The original release for this saved installation cannot be established from its download history and available manifest. Recover it from its original AWS starter stack and approved release; a current release cannot replace its saved setup.",
+        );
       const token = randomBytes(32).toString("base64url");
       const installation = existing?.data.id ?? randomUUID();
       await deps.save(

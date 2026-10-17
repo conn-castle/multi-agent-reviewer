@@ -335,9 +335,16 @@ not proof that the App should be replaced.
 For `app_settings_mismatch`, `result_invalid`, or `attempt_failed`, use the
 attempt ID/owner/App slug named by the error. If abandoning that failed attempt,
 remove its SSM parameters in this order: **result → complete → ready → failed →
-request last**, then remove the unused App in GitHub and rerun connection.
+conversion → request last**, then remove the unused App in GitHub and rerun connection.
 Request-last preserves discoverability if cleanup is interrupted. Never remove
 another attempt or an App still used by the installation.
+
+The same inspection and request-last cleanup applies to an abandoned manifest
+conversion with a `conversion` marker but no saved `result` (for example, the
+one-time callback was lost or expired). Inspect the existing GitHub App and AWS
+state before deciding it is unused. An expired attempt reports these steps;
+an unexpired attempt remains bound to its original callback. Do not remove the
+marker automatically or create another App to bypass an uncertain conversion.
 
 A connection consists of stack `GitHubAppId` / `GitHubInstallationId` and
 SSM SecureStrings `/multi-agent-reviewer/github-app/private-key`,

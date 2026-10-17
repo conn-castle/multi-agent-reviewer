@@ -46,6 +46,7 @@ function fixture() {
     limit: async () => {},
     release: async () => release,
     installation: async () => null,
+    originalRelease: async () => null,
     save: async (hash, grant) => {
       grants.set(hash, grant);
     },
@@ -179,4 +180,30 @@ test("storage failure is explicit and does not return a successful download", as
   } finally {
     console.error = old;
   }
+});
+
+test("legacy reservations without a pinned release fail explicitly instead of guessing the current release", async () => {
+  const f = fixture();
+  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+  f.deps.installation = async () => ({
+    pk: `installation/${id}`,
+    sk: "value",
+    version: 0,
+    data: {
+      id,
+      account: "mar-account",
+      owner: "clerk-owner",
+      label: "",
+      status: "unlinked",
+      use: "commercial",
+    },
+  });
+  const response = await f.start({
+    installation_id: id,
+    use: "commercial",
+    confirmed: true,
+  });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error, "installation_release_missing");
+  assert.equal(f.grants.size, 0);
 });

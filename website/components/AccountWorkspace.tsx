@@ -229,7 +229,6 @@ export default function AccountWorkspace({
           revision: workspace.account.revision,
         }),
       );
-      await refresh();
       setDialog(null);
       setNotice(success);
     } catch (failure) {

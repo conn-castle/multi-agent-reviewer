@@ -8,7 +8,12 @@ import {
 } from "@aws-sdk/client-dynamodb";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { LicenseStore, change } from "../lib/license-store.ts";
-import { Licensing, scopes, type ProviderKey } from "../lib/licensing.ts";
+import {
+  Licensing,
+  scopes,
+  type ProviderKey,
+  type Installation,
+} from "../lib/licensing.ts";
 import {
   handleLicense,
   handleConnect,
@@ -242,9 +247,70 @@ test(
       const free = await launch("noncommercial"),
         commercial = await launch("commercial");
       assert.notEqual(free.installation_id, commercial.installation_id);
+      const disconnected = await safely("disconnect_unlinked", () =>
+        handleInstallationAccount(
+          request("/api/account/installations/disconnect", {
+            installation_id: free.installation_id,
+            confirmed: true,
+          }),
+          service,
+          account,
+        ),
+      );
+      assert.equal(disconnected.status, 200);
+      assert.equal(
+        (await disconnected.json()).installations.find(
+          (item: any) => item.id === free.installation_id,
+        ).status,
+        "unlinked",
+      );
+      const reserved = await dependencies.store.get<Installation>(
+        `installation/${free.installation_id}`,
+      );
+      const { release: _savedRelease, ...legacyReservation } = reserved!.data;
+      await dependencies.store.save([
+        change(reserved!.pk, legacyReservation, reserved),
+      ]);
+      const originalRelease = structuredClone(release);
+      release.version = "v1.2.4";
+      release.release_id = "d".repeat(64);
+      for (const artifact of Object.values(release.artifacts))
+        artifact.key = artifact.key.replace("v1.2.3", "v1.2.4");
+      const newerRelease = structuredClone(release);
+      const unknownLegacyRetry = await handleInstallationDownload(
+        request("/api/account/install", {
+          use: "noncommercial",
+          confirmed: true,
+          installation_id: free.installation_id,
+        }),
+        downloadDeps,
+      );
+      assert.equal(unknownLegacyRetry.status, 409);
+      Object.assign(release, originalRelease);
+      const recoveredLegacy = await launch(
+        "noncommercial",
+        free.installation_id,
+      );
+      assert.equal(recoveredLegacy.release_id, free.release_id);
+      assert.equal(recoveredLegacy.installation_id, free.installation_id);
+      Object.assign(release, newerRelease);
       const retry = await launch("noncommercial", free.installation_id);
       assert.equal(retry.installation_id, free.installation_id);
       assert.notEqual(retry.token, free.token);
+      assert.equal(retry.release_id, free.release_id);
+      assert.equal(retry.version, free.version);
+      release.qualified = false;
+      const pausedRetry = await handleInstallationDownload(
+        request("/api/account/install", {
+          use: "noncommercial",
+          confirmed: true,
+          installation_id: free.installation_id,
+        }),
+        downloadDeps,
+      );
+      assert.equal(pausedRetry.status, 503);
+      assert.equal((await pausedRetry.json()).error, "installer_not_ready");
+      Object.assign(release, originalRelease);
       assert.equal(
         (
           await handleInstallationDownload(
@@ -304,6 +370,10 @@ test(
         }),
       );
       assert.equal(JSON.parse(raw.Item!.data.S!).use, "noncommercial");
+      assert.equal(
+        JSON.parse(raw.Item!.data.S!).release.release_id,
+        free.release_id,
+      );
       assert.equal((await accounts.account(account.id)).use, null);
       const personal = await connect(free.installation_id),
         work = await connect(commercial.installation_id);

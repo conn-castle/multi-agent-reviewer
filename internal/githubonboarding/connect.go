@@ -275,7 +275,7 @@ func failedAttemptRecovery(state, slug string) string {
 	if slug != "" {
 		app = "GitHub App " + slug
 	}
-	return fmt.Sprintf("delete the attempt's parameters under %s%s… in this order: result, complete, ready, failed, then request last, delete %s in GitHub settings if it is unused, then rerun this command to start a new attempt", Prefix, attemptID(state), app)
+	return fmt.Sprintf("delete the attempt's parameters under %s%s… in this order: result, complete, ready, failed, conversion, then request last, delete %s in GitHub settings if it is unused, then rerun this command to start a new attempt", Prefix, attemptID(state), app)
 }
 
 // connectedCleanupFailure is the message of a cleanup that fails after the
@@ -488,7 +488,7 @@ func waitResult(ctx context.Context, p ConnectParameters, state string, wait boo
 			return Result{}, awsFailure(ctx, "result_unreadable", "SSM", "GetParameter", "onboarding result", err, "GitHub onboarding result could not be read (%s); rerun this command")
 		}
 		if !wait {
-			return Result{}, fail("attempt_result_missing", "the earlier GitHub onboarding attempt has no stored App result to resume; it cannot be completed automatically", nil)
+			return Result{}, fail("attempt_result_missing", "the earlier GitHub onboarding attempt has no stored App result to resume; inspect the existing GitHub App and saved AWS state before abandoning it; "+failedAttemptRecovery(state, ""), nil)
 		}
 		select {
 		case <-ctx.Done():

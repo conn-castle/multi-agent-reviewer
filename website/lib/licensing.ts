@@ -5,6 +5,7 @@ import {
   type AccountUse,
 } from "./account.ts";
 import { licenseFailureDetails } from "./license-errors.ts";
+import type { InstallationRelease } from "./installation-downloads.ts";
 import {
   LicenseStore,
   change,
@@ -44,6 +45,7 @@ export type Installation = {
   owner: string;
   status: "unlinked" | "pending" | "connected" | "disconnected";
   use?: AccountUse; // Missing only on legacy records, migrated before use.
+  release?: InstallationRelease;
   pending?: string;
   keyId?: string;
   keyHash?: string;
@@ -695,6 +697,7 @@ export class Licensing {
           "This installation is not associated with your MAR account.",
         );
       const installation = saved!.data;
+      if (installation.status === "unlinked") return;
       if (installation.status === "disconnected" && !installation.pending)
         return;
       const writes = [];

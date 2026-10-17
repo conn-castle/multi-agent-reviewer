@@ -11,3 +11,10 @@ func TestWorkflowCloudFormationCallbacks(t *testing.T) {
 		t.Fatalf("actual Lambda callback behavior: %v\n%s", err, out)
 	}
 }
+
+func TestWorkerDownloadBoundaries(t *testing.T) {
+	command := exec.Command("python3", "-B", "assets/download_worker_test.py")
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("actual worker download behavior: %v\n%s", err, out)
+	}
+}

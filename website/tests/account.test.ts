@@ -267,3 +267,35 @@ test("upstream lookup rejects organizations, rate limits and malformed identity;
   response = Response.json({ id: "101", login: "alice", type: "User" });
   await assert.rejects(publicGitHubAccount("alice"), /invalid public profile/);
 });
+
+test("administrator lookup rejects bots and organizations as permanent input errors while licensed bots remain valid", async (context) => {
+  let type = "Bot";
+  context.mock.method(globalThis, "fetch", async () =>
+    Response.json({ ...alice, type }),
+  );
+  await assert.rejects(
+    publicGitHubAccount("alice", true),
+    (error: unknown) =>
+      error instanceof AccountError &&
+      error.status === 400 &&
+      error.code === "github_bot" &&
+      /user account/.test(error.message),
+  );
+  assert.deepEqual(await publicGitHubAccount("alice"), alice);
+  type = "Organization";
+  await assert.rejects(
+    publicGitHubAccount("alice", true),
+    (error: unknown) =>
+      error instanceof AccountError &&
+      error.status === 400 &&
+      /user account/.test(error.message) &&
+      !/or bot/.test(error.message),
+  );
+  await assert.rejects(
+    publicGitHubAccount("alice"),
+    (error: unknown) =>
+      error instanceof AccountError && /user or bot/.test(error.message),
+  );
+  type = "User";
+  assert.deepEqual(await publicGitHubAccount("alice", true), alice);
+});

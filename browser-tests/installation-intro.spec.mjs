@@ -116,6 +116,12 @@ test("signed-out retry returns to the saved installation and reuses its identity
     }),
   ).toBeVisible();
   await expect(page.getByRole("radio")).toHaveCount(0);
+  await page
+    .getByText("Renew an expired setup link in AWS", { exact: true })
+    .click();
+  await expect(
+    page.getByText("setup-link-renewal", { exact: false }),
+  ).toBeVisible();
   await administrator(page);
   await page.route("**/api/account/install", (route) =>
     route.fulfill({

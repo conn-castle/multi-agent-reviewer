@@ -453,8 +453,8 @@ func TestBrowserInstallationLicenseIdentityIsDurableAndCannotBeReplaced(t *testi
 	if err := SeedLicenseIdentity(ctx, parameters, qaAccount); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedLicenseIdentity(ctx, parameters, qaAttempt); err == nil {
-		t.Fatal("replaced the original installation identity")
+	if err := SeedLicenseIdentity(ctx, parameters, qaAttempt); err == nil || !strings.Contains(err.Error(), "/install?installation="+qaAccount) {
+		t.Fatalf("mismatched identity did not direct recovery to the original installation: %v", err)
 	}
 	if err := SeedLicenseIdentity(ctx, parameters, "invalid"); err == nil {
 		t.Fatal("accepted an invalid installation identity")

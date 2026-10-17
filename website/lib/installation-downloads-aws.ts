@@ -1,6 +1,8 @@
 import {
   DynamoDBClient,
   GetItemCommand,
+  QueryCommand,
+  type AttributeValue,
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
@@ -55,6 +57,39 @@ export function installationDownloads(): DownloadDependencies {
     installation(id) {
       return new LicenseStore(db, table).get(`installation/${id}`);
     },
+    async originalRelease(installation) {
+      const releases = new Set<string>();
+      let cursor: Record<string, AttributeValue> | undefined;
+      do {
+        const result = await db.send(
+          new QueryCommand({
+            TableName: table,
+            ConsistentRead: true,
+            KeyConditionExpression:
+              "pk = :account AND begins_with(sk, :download)",
+            FilterExpression: "#installation = :installation",
+            ExpressionAttributeNames: {
+              "#installation": "installation",
+              "#release": "release",
+            },
+            ExpressionAttributeValues: {
+              ":account": { S: `account/${installation.account}` },
+              ":download": { S: "download/" },
+              ":installation": { S: installation.id },
+            },
+            ProjectionExpression: "#release",
+            ExclusiveStartKey: cursor,
+          }),
+        );
+        for (const item of result.Items ?? []) {
+          if (!item.release?.S) return null;
+          releases.add(item.release.S);
+        }
+        if (releases.size > 1) return null;
+        cursor = result.LastEvaluatedKey;
+      } while (cursor);
+      return releases.size === 1 ? [...releases][0] : null;
+    },
     async save(hash, grant, existing) {
       await db.send(
         new TransactWriteItemsCommand({
@@ -72,18 +107,41 @@ export function installationDownloads(): DownloadDependencies {
               },
             },
             ...(existing
-              ? [
-                  {
-                    ConditionCheck: {
-                      TableName: table,
-                      Key: { pk: { S: existing.pk }, sk: { S: existing.sk } },
-                      ConditionExpression: "version = :version",
-                      ExpressionAttributeValues: {
-                        ":version": { N: String(existing.version) },
+              ? existing.data.release
+                ? [
+                    {
+                      ConditionCheck: {
+                        TableName: table,
+                        Key: { pk: { S: existing.pk }, sk: { S: existing.sk } },
+                        ConditionExpression: "version = :version",
+                        ExpressionAttributeValues: {
+                          ":version": { N: String(existing.version) },
+                        },
                       },
                     },
-                  },
-                ]
+                  ]
+                : [
+                    {
+                      Put: {
+                        TableName: table,
+                        Item: {
+                          pk: { S: existing.pk },
+                          sk: { S: existing.sk },
+                          version: { N: String(existing.version + 1) },
+                          data: {
+                            S: JSON.stringify({
+                              ...existing.data,
+                              release: grant.release,
+                            }),
+                          },
+                        },
+                        ConditionExpression: "version = :version",
+                        ExpressionAttributeValues: {
+                          ":version": { N: String(existing.version) },
+                        },
+                      },
+                    },
+                  ]
               : [
                   // Persist the canonical installation declaration and membership in
                   // the same transaction as the launch authorization. No browser-only state.
@@ -101,6 +159,7 @@ export function installationDownloads(): DownloadDependencies {
                             owner: grant.owner,
                             label: "",
                             use: grant.use,
+                            release: grant.release,
                             status: "unlinked",
                           }),
                         },
