@@ -5,7 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -87,5 +92,53 @@ func TestStartupWiresHandlerFromEnvironment(t *testing.T) {
 	}
 	if logs.Len() != 0 {
 		t.Fatalf("successful startup logged: %s", logs.String())
+	}
+}
+
+func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *testing.T) {
+	var messages []statusqueue.Envelope
+	fail := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input struct{ MessageBody, MessageGroupId, QueueUrl string }
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Error(err)
+		}
+		if input.MessageGroupId != statusqueue.Group || input.QueueUrl != "https://sqs.us-east-1.amazonaws.com/123456789012/status.fifo" {
+			t.Error("wrong FIFO boundary")
+		}
+		var e statusqueue.Envelope
+		if err := json.Unmarshal([]byte(input.MessageBody), &e); err != nil {
+			t.Error(err)
+		}
+		messages = append(messages, e)
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		if fail {
+			w.WriteHeader(400)
+			io.WriteString(w, `{"__type":"InvalidAddress","message":"PRIVATE_TRANSPORT_TEXT"}`)
+			return
+		}
+		io.WriteString(w, `{"MessageId":"message-one"}`)
+	}))
+	defer server.Close()
+	values := validEnvironment()
+	values["MAR_STATUS_QUEUE_URL"] = "https://sqs.us-east-1.amazonaws.com/123456789012/status.fifo"
+	handler, err := configure(context.Background(), environment(values), func(context.Context) (aws.Config, error) {
+		return aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL)}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := reviewstatus.CheckActionRequest{Delivery: "same-business-delivery"}
+	for range 2 {
+		if err := handler.Resume(context.Background(), action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(messages) != 2 || messages[0].RequestID == messages[1].RequestID || messages[0].Event.CheckAction.Delivery != messages[1].Event.CheckAction.Delivery {
+		t.Fatal("transport dedup hides a retried unspent click")
+	}
+	fail = true
+	if err := handler.Resume(context.Background(), action); err == nil || strings.Contains(err.Error(), "PRIVATE_TRANSPORT_TEXT") {
+		t.Fatalf("enqueue acceptance guessed or SDK text leaked: %v", err)
 	}
 }

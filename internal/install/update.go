@@ -102,10 +102,17 @@ func safeChanges(changes []types.Change, out io.Writer) error {
 		if r.Action != types.ChangeActionAdd && r.Action != types.ChangeActionModify {
 			return fail("change_set_unsafe", fmt.Sprintf("update would %s %s; removal/import/indeterminate changes require a separately reviewed migration", r.Action, name), nil)
 		}
+		if kind == "AWS::Lambda::Function" && r.Action == types.ChangeActionModify && (logicalResource(name, "Webhook") || logicalResource(name, "Management")) {
+			for _, detail := range r.Details {
+				if detail.Target != nil && detail.Target.Attribute == types.ResourceAttributeProperties && aws.ToString(detail.Target.Name) == "ReservedConcurrentExecutions" {
+					return fail("change_set_unsafe", fmt.Sprintf("update would change %s reserved concurrency and could clear its maintenance pause; a separately reviewed migration is required", name), nil)
+				}
+			}
+		}
 		if kind == "AWS::Lambda::Url" && r.Action == types.ChangeActionModify && !stableFunctionURL(r, changes) {
 			return fail("change_set_unsafe", fmt.Sprintf("update could change the Function URL configuration/identity (%s); a separately reviewed migration is required", name), nil)
 		}
-		protected := kind == "AWS::StepFunctions::StateMachine" || kind == "AWS::CloudFormation::Stack"
+		protected := kind == "AWS::StepFunctions::StateMachine" || kind == "AWS::CloudFormation::Stack" || kind == "AWS::SQS::Queue"
 		for _, prefix := range []string{"AWS::S3::", "AWS::ECR::", "AWS::RDS::", "AWS::EFS::", "AWS::DynamoDB::", "AWS::SecretsManager::", "AWS::SSM::"} {
 			protected = protected || strings.HasPrefix(kind, prefix)
 		}
@@ -244,8 +251,17 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		changes = append(changes, page.Changes...)
 		token = page.NextToken
 	}
+	// A rejected executable plan must not remain available for a console/API
+	// execution that bypasses this installer's inspection and stop sweep.
+	rejectPlan := func(reason error) error {
+		if _, err := u.DeleteChangeSet(ctx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
+			cleanup := awsFailure(ctx, "change_set_delete_failed", "delete rejected update plan", "CloudFormation", "DeleteChangeSet", name, err)
+			return planFailure(fail("change_set_cleanup_failed", "update refused, but its unexecuted change set could not be deleted; do not execute it; inspect the change set and interruption errors before retrying", errors.Join(reason, cleanup)))
+		}
+		return planFailure(reason)
+	}
 	if err = safeChanges(changes, out); err != nil {
-		return planFailure(err)
+		return rejectPlan(err)
 	}
 	// Refuse a plan if another operation changed the base stack while it built.
 	current, err := findStack(ctx, api, aws.ToString(stack.StackId))
@@ -253,15 +269,15 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		return planFailure(err)
 	}
 	if current == nil || aws.ToString(current.StackId) != aws.ToString(stack.StackId) || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) {
-		return planFailure(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
+		return rejectPlan(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
 	}
 	if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
 		lifecycle, ok := api.(releaseLifecycle)
 		if !ok {
-			return planFailure(fail("release_interruption_unavailable", "application update requires release interruption support", nil))
+			return rejectPlan(fail("release_interruption_unavailable", "application update requires release interruption support", nil))
 		}
 		if err := lifecycle.interruptWork(ctx, stack, id, out); err != nil {
-			return planFailure(err)
+			return rejectPlan(err)
 		}
 		// The sweep can take minutes. Recheck the base before executing its plan.
 		latest, err := findStack(ctx, api, aws.ToString(stack.StackId))
@@ -269,7 +285,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 			return planFailure(err)
 		}
 		if latest == nil || aws.ToString(latest.StackId) != aws.ToString(stack.StackId) || latest.StackStatus != stack.StackStatus || !aws.ToTime(latest.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(latest) != releaseID(stack) {
-			return planFailure(fail("stack_changed_during_interruption", "stack changed while stopping work; no update executed, rerun to inspect", nil))
+			return rejectPlan(fail("stack_changed_during_interruption", "stack changed while stopping work; no update executed, rerun to inspect", nil))
 		}
 	}
 	_, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)})

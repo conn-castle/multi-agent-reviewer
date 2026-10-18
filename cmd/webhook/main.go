@@ -2,11 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
-	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"log/slog"
 	"os"
 	"strconv"
@@ -18,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
@@ -25,6 +22,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
 )
 
@@ -72,11 +71,11 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
 	return webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: getenv("MAR_STATE_MACHINE_ARN"), Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
 		Resume: func(ctx context.Context, a reviewstatus.CheckActionRequest) error {
-			raw, err := json.Marshal(reviewstatus.Event{CheckAction: &a})
+			nonce, err := statusqueue.Nonce()
 			if err != nil {
 				return err
 			}
-			_, err = awslambda.NewFromConfig(cfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_REPORT_FUNCTION")), InvocationType: lambdatypes.InvocationTypeEvent, Payload: raw})
+			_, err = statusqueue.Send(ctx, sqs.NewFromConfig(cfg), getenv("MAR_STATUS_QUEUE_URL"), statusqueue.Envelope{Version: statusqueue.Version, Kind: "resume", RequestID: nonce, Event: reviewstatus.Event{CheckAction: &a}})
 			return err
 		},
 		Deployment: func(ctx context.Context) (deployment.Snapshot, error) {

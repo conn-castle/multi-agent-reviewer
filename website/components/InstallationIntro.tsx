@@ -626,9 +626,11 @@ export default function InstallationIntro({
               charges.
             </p>
             <p>
-              The region needs at least 103 available unreserved Lambda
-              concurrency slots before deployment. Insufficient capacity stops
-              installation with an actionable error.
+              MAR needs at least 10 available unreserved Lambda concurrency
+              slots in the region. Background work can queue, and other account
+              functions share this capacity. A quota increase is optional for
+              better throughput. Insufficient capacity stops installation with
+              an actionable error.
             </p>
             <h3>Next: Connect accounts</h3>
             <p>

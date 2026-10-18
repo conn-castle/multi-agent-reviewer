@@ -15,9 +15,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 )
 
 // TestLiveReleaseLifecycle exercises production planning, interruption and Check
@@ -58,7 +59,7 @@ func TestLiveReleaseLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	cf := cloudformation.NewFromConfig(cfg)
-	base := &releaseCloud{updateAPI: cf, resources: cf, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), reporter: lambda.NewFromConfig(cfg)}
+	base := &releaseCloud{updateAPI: cf, resources: cf, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), sender: sqs.NewFromConfig(cfg), receipts: &artifacts.S3{Client: s3.NewFromConfig(cfg)}}
 	audit := &liveLifecycleAudit{releaseCloud: base, mode: mode, directory: directory, expected: map[string]bool{}, runs: map[string]bool{}}
 	base.workflows = liveLifecycleWorkflows{releaseWorkflows: base.workflows, audit: audit}
 	base.tasks = liveLifecycleTasks{releaseTasks: base.tasks, audit: audit}

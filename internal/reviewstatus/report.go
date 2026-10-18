@@ -88,7 +88,7 @@ type WorkflowFailure struct {
 var workflowErrorCode = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.]{0,95}$`)
 
 // Report always reloads current execution state, including for delayed events.
-// The deployed function has reserved concurrency one to serialize Check upserts.
+// The deployed function consumes one FIFO message group to serialize Check upserts.
 func (r Reporter) Report(ctx context.Context, event Event) error {
 	_, err := r.ReportResult(ctx, event)
 	return err

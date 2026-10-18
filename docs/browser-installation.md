@@ -153,7 +153,10 @@ resource identities. Completion adds review infrastructure to that same stack.
 The installer keeps existing change-set safety checks. Its narrowly separated
 bootstrap transition verifies the exact deployed resource inventory before
 skipping interruption; a complete installation still requires normal guarded
-release interruption. Initial Lambda concurrency remains 103 slots.
+release interruption. Fresh installations require 10 available unreserved Lambda slots. Status work
+queues outside Lambda; other account functions share capacity, and a quota
+increase is optional for throughput. The bootstrap excludes deferred queue
+resources, environment and permissions.
 
 The website grants no vendor AWS role. Recovery before GitHub sign-in requires
 customer AWS authority: use the workflow/build links in the starter Outputs to inspect work. Use **Resume GitHub setup** or **Complete installation** in the dashboard to retry their respective phases; do not use CodeBuild Retry, which retains the previous execution identity.

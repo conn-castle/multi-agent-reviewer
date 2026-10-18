@@ -232,9 +232,20 @@ original-hour attribution requires its cancellation cause at the failed
 operation boundary. Earlier stage, invocation and local safety caps do not
 establish exhaustion of AWS's original hour.
 Verified publication still takes precedence.
-Lambda invocation retries are limited to two service-error retries with
-1/2-second maximum delays and full jitter; all attempts share the original
-stage budget. Application failures and timeouts are not replayed. Reporting
+Lambda invocation retries separate explicit pre-start capacity rejection from
+ambiguous service errors: throttles use bounded exponential backoff with full
+jitter (up to 12 retries, ten-second maximum delay), while other service errors
+retain two retries and 1/2-second maximum delays. Short task timeouts retain the original stage budget and its 5–10 second
+response allowance, capped by the execution hour; no retry renews the work budget.
+Application failures and timeouts are not replayed. Status writes instead use
+one private SQS FIFO group with durable per-delivery claims and receipts. SFN
+waits for its raw typed result outside Lambda, up to 20 minutes within the
+original hour; queue work gets 70 seconds from dequeue with receipt/callback
+headroom. Expired callbacks are discarded before any mutation; uncertain claimed
+writes are never automatically repeated. Resume's durable controller retains
+its own reentry authority before the reporting claim. No default function has a
+positive concurrency reservation. See [installation operations](installation.md#shared-lambda-capacity-and-ordered-reporting)
+for backlog, DLQ and interruption repair limits. Reporting
 retries safe GET/PATCH operations and token minting, while Check/reaction POSTs
 remain single attempts with existing external-ID reconciliation on later reports. Native
 process groups receive termination and then hard kill if needed; normalization

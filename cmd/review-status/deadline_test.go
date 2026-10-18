@@ -28,7 +28,7 @@ func TestWorkflowHandlerMetadataMatrix(t *testing.T) {
 			}
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				captureLogs(t)
-				h, err := newHandler(mode, env(githubEnv), awsClients{}) // nil dependencies prove rejection before effects
+				h, err := testOperationHandler(mode, env(githubEnv), awsClients{}) // nil dependencies prove rejection before effects
 				if err != nil {
 					t.Fatal(err)
 				}

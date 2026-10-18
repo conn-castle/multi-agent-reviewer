@@ -16,16 +16,17 @@ import (
 
 type updateCloud struct {
 	fakeCFN
-	plan                     *cloudformation.CreateChangeSetInput
-	pages                    [][]types.Change
-	executions               int
-	createErr, executeErr    error
-	rollback, stale, pending bool
-	planStatus               types.ChangeSetStatus
-	executionStatus          types.ExecutionStatus
-	reason                   string
-	deletes                  int
-	afterExecute             []types.Stack
+	plan                             *cloudformation.CreateChangeSetInput
+	pages                            [][]types.Change
+	executions                       int
+	createErr, executeErr, deleteErr error
+	rollback, stale, pending         bool
+	staleAfterInterruption           bool
+	planStatus                       types.ChangeSetStatus
+	executionStatus                  types.ExecutionStatus
+	reason                           string
+	deletes                          int
+	afterExecute                     []types.Stack
 }
 
 func (f *updateCloud) DescribeStacks(ctx context.Context, in *cloudformation.DescribeStacksInput, opts ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
@@ -42,6 +43,9 @@ func (f *updateCloud) DeleteChangeSet(_ context.Context, in *cloudformation.Dele
 		return nil, errors.New("wrong plan deletion")
 	}
 	f.deletes++
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
 	f.planStatus = ""
 	f.executionStatus = ""
 	f.createErr = nil
@@ -148,6 +152,9 @@ func TestUpdatePreservesConfigurationAndRepeatsWithoutMutation(t *testing.T) {
 
 func TestUpdateRejectsUnsafePlansIncludingLaterPages(t *testing.T) {
 	for _, bad := range []types.Change{
+		resourceChange("Queue", "AWS::SQS::Queue", types.ChangeActionModify, types.ReplacementTrue),
+		resourceChange("Queue", "AWS::SQS::Queue", types.ChangeActionModify, types.ReplacementConditional),
+		resourceChange("Queue", "AWS::SQS::Queue", types.ChangeActionRemove, types.ReplacementFalse),
 		resourceChange("History", "AWS::RDS::DBCluster", types.ChangeActionRemove, types.ReplacementFalse),
 		resourceChange("Credentials", "AWS::EFS::FileSystem", types.ChangeActionModify, types.ReplacementTrue),
 		resourceChange("Access", "AWS::DynamoDB::Table", types.ChangeActionModify, types.ReplacementConditional),
@@ -163,11 +170,47 @@ func TestUpdateRejectsUnsafePlansIncludingLaterPages(t *testing.T) {
 		if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.executions != 0 || releaseID(f.stack) != "old" {
 			t.Fatalf("unsafe update executed: %+v, err=%v", bad, err)
 		}
+		if f.deletes != 1 {
+			t.Fatal("rejected executable plan was left behind")
+		}
+	}
+}
+
+func TestMaintenanceConcurrencyChangesAreRefusedAndTheirPlansDeleted(t *testing.T) {
+	for _, id := range []string{"Webhook1234ABCD", "Management1234ABCD"} {
+		for _, property := range []string{"ReservedConcurrentExecutions", "Code"} {
+			t.Run(id+"/"+property, func(t *testing.T) {
+				f := newUpdateCloud()
+				change := resourceChange(id, "AWS::Lambda::Function", types.ChangeActionModify, types.ReplacementFalse)
+				change.ResourceChange.Details = []types.ResourceChangeDetail{{Target: &types.ResourceTargetDefinition{Attribute: types.ResourceAttributeProperties, Name: aws.String(property)}}}
+				f.pages = [][]types.Change{{change}}
+				_, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard)
+				if property == "ReservedConcurrentExecutions" {
+					var typed *Error
+					if !errors.As(err, &typed) || typed.Reason != "change_set_unsafe" || f.executions != 0 || f.deletes != 1 {
+						t.Fatalf("maintenance pause was not protected: %v execute=%d delete=%d", err, f.executions, f.deletes)
+					}
+				} else if err != nil || f.executions != 1 || f.deletes != 0 {
+					t.Fatalf("ordinary code update was blocked: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestRejectedPlanDeletionFailureRemainsActionable(t *testing.T) {
+	f := newUpdateCloud()
+	f.pages = [][]types.Change{{resourceChange("History", "AWS::RDS::DBCluster", types.ChangeActionRemove, types.ReplacementFalse)}}
+	f.deleteErr = errors.New("private service response")
+	_, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "change_set_cleanup_failed" || typed.StackID != "stack-identity" || typed.ChangeSet == "" || !strings.Contains(err.Error(), "do not execute") || strings.Contains(err.Error(), "private service response") || f.executions != 0 {
+		t.Fatalf("unsafe cleanup outcome: %v", err)
 	}
 }
 
 func TestUpdateRollbackAndUncertainStartAreNotSuccess(t *testing.T) {
-	for _, scenario := range []string{"rollback", "execute error", "stale"} {
+	for _, scenario := range []string{"rollback", "execute error", "stale", "stale after interruption"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newUpdateCloud()
 			switch scenario {
@@ -177,9 +220,14 @@ func TestUpdateRollbackAndUncertainStartAreNotSuccess(t *testing.T) {
 				f.executeErr = errors.New("lost response")
 			case "stale":
 				f.stale = true
+			case "stale after interruption":
+				f.staleAfterInterruption = true
 			}
 			if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || releaseID(f.stack) != "old" {
 				t.Fatalf("failed update reported success: %v", err)
+			}
+			if strings.HasPrefix(scenario, "stale") && (f.deletes != 1 || f.executions != 0) {
+				t.Fatal("stale-stack refusal left an executable plan")
 			}
 		})
 	}
@@ -452,6 +500,9 @@ func TestUpdateFailuresCarryReasonAndCorrelation(t *testing.T) {
 // Existing change-set tests isolate CloudFormation planning. Interruption's AWS
 // boundaries and lifecycle ordering are exercised in interruption_test.go.
 func (f *updateCloud) interruptWork(context.Context, *types.Stack, string, io.Writer) error {
+	if f.staleAfterInterruption {
+		f.stack.LastUpdatedTime = aws.Time(time.Unix(200, 0))
+	}
 	return nil
 }
 func (f *updateCloud) reportInterruptions(context.Context, *types.Stack, io.Writer) error { return nil }

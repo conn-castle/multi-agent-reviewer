@@ -11,6 +11,8 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
+import * as sqs from "aws-cdk-lib/aws-sqs";
+import * as sources from "aws-cdk-lib/aws-lambda-event-sources";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
@@ -797,17 +799,34 @@ export class ReviewerStack extends cdk.Stack {
     grantReadOnly(bucket, stoppedWriter.role!, ["ecs-stopped/*.json"]);
     grantExactListing(bucket, stoppedWriter.role!, ["ecs-stopped/*.json"]);
 
+    const statusDLQ = new sqs.Queue(this, "ReviewStatusDLQ", {
+      fifo: true,
+      retentionPeriod: cdk.Duration.days(14),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    const statusQueue = new sqs.Queue(this, "ReviewStatusQueue", {
+      fifo: true,
+      contentBasedDeduplication: true,
+      visibilityTimeout: cdk.Duration.seconds(540),
+      retentionPeriod: cdk.Duration.days(1),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      deadLetterQueue: { queue: statusDLQ, maxReceiveCount: 10 },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    new cdk.CfnOutput(this, "ReviewStatusQueueUrl", {
+      value: statusQueue.queueUrl,
+    });
     const reporting = new lambda.DockerImageFunction(this, "ReviewStatus", {
       code: reportingCode,
       architecture: lambda.Architecture.X86_64,
       memorySize: 256,
       timeout: cdk.Duration.seconds(90),
-      // Serialize only brief status writes, never native reviews. Each invocation
-      // reloads canonical state so delayed events cannot overwrite newer status.
-      reservedConcurrentExecutions: 1,
-      // Never replay an application failure, including an ambiguous Check POST.
-      retryAttempts: 0,
+      // One FIFO group serializes status writes without reserved Lambda slots.
       environment: {
+        MAR_STATUS_QUEUE_ARN: statusQueue.queueArn,
         MAR_EXECUTION_PREFIX: `arn:${this.partition}:states:${this.region}:${this.account}:execution:`,
         MAR_BUCKET: bucket.bucketName,
         MAR_GITHUB_APP_ID: githubIdString(props.githubAppId),
@@ -823,6 +842,25 @@ export class ReviewerStack extends cdk.Stack {
       "Code.ImageUri",
       repository.repositoryUriForDigest(props.imageDigests["review-status"]),
     );
+    reporting.addEventSource(
+      new sources.SqsEventSource(statusQueue, {
+        batchSize: 1,
+        maxConcurrency: 2,
+      }),
+    );
+    reporting.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "states:SendTaskHeartbeat",
+          "states:SendTaskSuccess",
+          "states:SendTaskFailure",
+        ],
+        resources: ["*"],
+      }),
+    );
+    grantCreateOnly(bucket, reporting.role!, "status-queue/");
+    grantReadOnly(bucket, reporting.role!, ["status-queue/*"]);
+    grantExactListing(bucket, reporting.role!, ["status-queue/*"]);
     githubKey.grantRead(reporting);
     grantCreateOnly(bucket, reporting.role!, "runs/*/status/");
     grantVerifiedWrites(bucket, reporting.role!, ["runs/*/status/timing/*"]);
@@ -1078,7 +1116,7 @@ export class ReviewerStack extends cdk.Stack {
       finalizerSg,
       fixture: false,
       bucket,
-      reporting,
+      reporting: statusQueue,
       extractionStatus,
       reconciliation,
       imageRepository: props.imageRepositoryName,
@@ -1098,7 +1136,7 @@ export class ReviewerStack extends cdk.Stack {
       finalizerSg,
       fixture: true,
       bucket,
-      joinReporting: reporting,
+      joinReporting: statusQueue,
       extractionStatus,
       reconciliation,
       fixtureLaunchFailedTask,
@@ -1135,7 +1173,7 @@ export class ReviewerStack extends cdk.Stack {
             fixture: false,
             canaryRepository,
             bucket,
-            reporting,
+            reporting: statusQueue,
             extractionStatus,
             reconciliation,
             admission,
@@ -1265,9 +1303,15 @@ export class ReviewerStack extends cdk.Stack {
         },
       },
       targets: [
-        new targets.LambdaFunction(reporting, {
-          event: events.RuleTargetInput.fromObject({
-            execution_arn: events.EventField.fromPath("$.detail.group"),
+        new targets.SqsQueue(statusQueue, {
+          messageGroupId: "review-status",
+          message: events.RuleTargetInput.fromObject({
+            version: 1,
+            kind: "refresh",
+            event_id: events.EventField.fromPath("$.id"),
+            event: {
+              execution_arn: events.EventField.fromPath("$.detail.group"),
+            },
           }),
           retryAttempts: 3,
           maxEventAge: cdk.Duration.hours(1),
@@ -1294,7 +1338,18 @@ export class ReviewerStack extends cdk.Stack {
         },
       },
       targets: [
-        new targets.LambdaFunction(reporting, {
+        new targets.SqsQueue(statusQueue, {
+          messageGroupId: "review-status",
+          message: events.RuleTargetInput.fromObject({
+            version: 1,
+            kind: "refresh",
+            event_id: events.EventField.fromPath("$.id"),
+            event: {
+              execution_arn: events.EventField.fromPath(
+                "$.detail.executionArn",
+              ),
+            },
+          }),
           retryAttempts: 3,
           maxEventAge: cdk.Duration.hours(1),
         }),
@@ -1369,8 +1424,8 @@ export class ReviewerStack extends cdk.Stack {
       repository.repositoryUriForDigest(props.imageDigests.webhook),
     );
     webhookSecret.grantRead(webhook);
-    reporting.grantInvoke(webhook);
-    webhook.addEnvironment("MAR_REPORT_FUNCTION", reporting.functionArn);
+    statusQueue.grantSendMessages(webhook);
+    webhook.addEnvironment("MAR_STATUS_QUEUE_URL", statusQueue.queueUrl);
     webhook.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject", "s3:GetObject"],
@@ -1689,7 +1744,6 @@ export class ReviewerStack extends cdk.Stack {
       architecture: lambda.Architecture.X86_64,
       memorySize: 128,
       timeout: cdk.Duration.seconds(30),
-      reservedConcurrentExecutions: 2,
       environment: {
         MAR_AUTH_TABLE: authTable.tableName,
         ...Object.fromEntries(
@@ -2618,8 +2672,8 @@ function grantReadOnly(
 
 interface MachineOpts {
   admission?: lambda.IFunction;
-  reporting?: lambda.IFunction;
-  joinReporting?: lambda.IFunction;
+  reporting?: sqs.IQueue;
+  joinReporting?: sqs.IQueue;
   // Trusted artifact reader that derives each branch's extraction status and
   // records caught extraction task failures. Never the native reconciler.
   extractionStatus: lambda.IFunction;
@@ -2700,8 +2754,8 @@ function stateMachine(
 
   opts.prepareLambda.grantInvoke(role);
   const definition = reviewDefinition(scope, id, opts);
-  if (opts.reporting) opts.reporting.grantInvoke(role);
-  if (opts.joinReporting) opts.joinReporting.grantInvoke(role);
+  if (opts.reporting) opts.reporting.grantSendMessages(role);
+  if (opts.joinReporting) opts.joinReporting.grantSendMessages(role);
   if (opts.admission) opts.admission.grantInvoke(role);
   opts.extractionStatus.grantInvoke(role);
   opts.reconciliation.grantInvoke(role);
@@ -2736,7 +2790,7 @@ function reviewDefinition(
         },
       },
       TimeoutSeconds: preparationRemaining(id),
-      Retry: [LAMBDA_INVOCATION_RETRY],
+      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
       Output: "{% $states.input %}",
     },
   });
@@ -2883,8 +2937,8 @@ function reviewDefinition(
       },
       Output:
         '{% $merge([$states.input, {"admission_result": $states.result.Payload, "admission": $states.result.Payload.handoff}]) %}',
-      TimeoutSeconds: 65,
-      Retry: [LAMBDA_INVOCATION_RETRY],
+      TimeoutSeconds: lambdaRemaining(`${id}Admission`, 60),
+      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
     },
   });
   (admit as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -3144,7 +3198,6 @@ function branch(
 // so every attempt also receives the once-captured original stage start.
 const LAMBDA_INVOCATION_RETRY = {
   ErrorEquals: [
-    "Lambda.TooManyRequestsException",
     "Lambda.ServiceException",
     "Lambda.AWSLambdaException",
     "Lambda.SdkClientException",
@@ -3155,6 +3208,25 @@ const LAMBDA_INVOCATION_RETRY = {
   JitterStrategy: "FULL",
   MaxAttempts: 2,
 };
+
+const LAMBDA_CAPACITY_RETRY = {
+  ErrorEquals: ["Lambda.TooManyRequestsException"],
+  IntervalSeconds: 1,
+  BackoffRate: 2,
+  MaxDelaySeconds: 10,
+  JitterStrategy: "FULL",
+  MaxAttempts: 12,
+};
+
+// Keep the original work budget and its response allowance across retries;
+// neither may extend the execution hour. The handler still stops work earlier.
+function lambdaRemaining(
+  id: string,
+  seconds: number,
+  responseSeconds = 5,
+): string {
+  return `{% $max([1, $floor(($min([$toMillis($${id}StartedAt) + ${(seconds + responseSeconds) * 1000}, $toMillis($states.context.Execution.StartTime) + 3600000]) - $millis()) / 1000)]) %}`;
+}
 
 // Assign before invocation rather than on the retried Task: neither a caller's
 // input nor another attempt can reset this stage's budget. Unique variables
@@ -3211,8 +3283,8 @@ function reportExtraction(
       // Accept the status only for this branch's identity and native outcome.
       Output:
         '{% $merge([$states.input, {"extraction_status": $states.result.Payload.branch.reviewer_id = $states.input.reviewer_id and $states.result.Payload.branch.provider = $states.input.provider and $states.result.Payload.branch.provider_attempt_id = $states.input.provider_attempt_id and $states.result.Payload.branch.reconciliation = "recorded" ? $states.result.Payload.branch.extraction : "failed"}]) %}',
-      TimeoutSeconds: 100,
-      Retry: [LAMBDA_INVOCATION_RETRY],
+      TimeoutSeconds: lambdaRemaining(id, 90, 10),
+      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
     },
   });
   (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -3409,9 +3481,9 @@ function stageRetryProbe(
         },
       },
       Output: `{% $merge([$states.input, {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`,
-      TimeoutSeconds: 100,
+      TimeoutSeconds: lambdaRemaining(id, 90, 10),
       // Share the least-privileged serialized host probe and invocation budget.
-      Retry: [LAMBDA_INVOCATION_RETRY],
+      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
     },
   });
   (probe as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -3536,8 +3608,8 @@ function reconcileLaunch(
       },
       Output:
         '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation": $states.result.Payload}]) %}',
-      TimeoutSeconds: 35,
-      Retry: [LAMBDA_INVOCATION_RETRY],
+      TimeoutSeconds: lambdaRemaining(id, 30),
+      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
     },
   });
   (reconcile as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
@@ -3552,7 +3624,7 @@ function reconcileLaunch(
 function reportThen(
   scope: Construct,
   id: string,
-  fn: lambda.IFunction | undefined,
+  queue: sqs.IQueue | undefined,
   next: sfn.IChainable,
   failed = false,
   retainResult = false,
@@ -3560,56 +3632,63 @@ function reportThen(
   fixtureJoin = false,
   branchOutcome = false,
 ): sfn.IChainable {
-  if (!fn) return next;
+  if (!queue) return next;
   // Only the reporter's verified outcome for this exact branch is kept.
   const output = branchOutcome
-    ? '{% $merge([$states.input, {"native_outcome": ($n := $states.result.Payload.native; $n.reviewer_id = $states.input.reviewer_id and $n.provider = $states.input.provider and $n.provider_attempt_id = $states.input.provider_attempt_id and $n.outcome in ["success", "failed"] ? $n.outcome : "unverified")}]) %}'
+    ? '{% $merge([$states.input, {"native_outcome": ($n := $states.result.native; $n.reviewer_id = $states.input.reviewer_id and $n.provider = $states.input.provider and $n.provider_attempt_id = $states.input.provider_attempt_id and $n.outcome in ["success", "failed"] ? $n.outcome : "unverified")}]) %}'
     : retainResult
-      ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
+      ? '{% $merge([$states.input, {"review_result": $states.result}]) %}'
       : "{% $states.input %}";
   const report = new sfn.CustomState(scope, id, {
     stateJson: {
       Type: "Task",
       QueryLanguage: "JSONata",
-      Resource: "arn:aws:states:::lambda:invoke",
+      Resource: "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
       Arguments: {
-        FunctionName: fn.functionArn,
-        Payload: {
-          stage_started_at: lambdaStartedAt(id),
-          execution_deadline: executionDeadline(),
-          execution_arn: "{% $states.context.Execution.Id %}",
-          failed,
-          workflow_failure:
-            "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
-          ...(fixtureJoin ? { fixture_join: true } : {}),
-          ...(branchOutcome
-            ? {
-                provider_branch:
-                  '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id} %}',
-              }
-            : {}),
-          ...(joinDecision
-            ? {
-                join: {
-                  decision: joinDecision,
-                  results: "{% $states.input.provider_results %}",
-                },
-              }
-            : {}),
+        QueueUrl: queue.queueUrl,
+        MessageGroupId: "review-status",
+        MessageBody: {
+          version: 1,
+          kind: "workflow",
+          task_token: "{% $states.context.Task.Token %}",
+          deadline: executionDeadline(),
+          event: {
+            execution_deadline: executionDeadline(),
+            execution_arn: "{% $states.context.Execution.Id %}",
+            failed,
+            workflow_failure:
+              "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
+            ...(fixtureJoin ? { fixture_join: true } : {}),
+            ...(branchOutcome
+              ? {
+                  provider_branch:
+                    '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id} %}',
+                }
+              : {}),
+            ...(joinDecision
+              ? {
+                  join: {
+                    decision: joinDecision,
+                    results: "{% $states.input.provider_results %}",
+                  },
+                }
+              : {}),
+          },
         },
       },
       Output: output,
-      TimeoutSeconds: 100,
-      Retry: [LAMBDA_INVOCATION_RETRY],
+      TimeoutSeconds: `{% $max([1, $min([1200, $floor(($toMillis($states.context.Execution.StartTime) + 3600000 - $millis()) / 1000)])]) %}`,
+      // Do not automatically re-enqueue a report after an ambiguous send or
+      // callback failure. Lambda pre-start capacity retries are independent.
     },
   });
   (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
     sfn.QueryLanguage.JSONATA;
-  // Lambda logs reporting errors. Failed invocations are also retained in
+  // The queue worker logs reporting errors. Failed invocations are also retained in
   // execution history, but cannot change the underlying review's outcome.
   report.addCatch(next, { outputs: "{% $states.input %}" });
   report.next(next);
-  return captureLambdaStart(scope, id, report);
+  return report;
 }
 
 function preparationDeadline(id: string): string {

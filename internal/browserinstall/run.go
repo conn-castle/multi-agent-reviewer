@@ -70,7 +70,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			message := "Installation stopped. Inspect the workflow and build logs in AWS. Resume GitHub setup or Complete installation from the dashboard; if the initial AWS stack failed, restart installation from the website. Completed configuration is retained."
 			var installationError *install.Error
 			if errors.As(result, &installationError) && installationError.Reason == "lambda_quota_insufficient" {
-				message = "AWS Lambda concurrency is insufficient. Request at least 103 available unreserved concurrency slots in this region, then resume the affected step from the dashboard, or restart installation from the website if the initial AWS stack failed. Completed configuration is retained."
+				message = "AWS Lambda concurrency is insufficient. Ensure at least 10 available unreserved concurrency slots in this region, then resume the affected step from the dashboard, or restart installation from the website if the initial AWS stack failed. Completed configuration is retained."
 			}
 			e := githubonboarding.WriteSetup(reportCtx, p, "progress", githubonboarding.BrowserProgress{Phase: "failed", Message: message, Release: opts.ReleaseID, Updated: time.Now().UTC()}, true)
 			if e != nil {
