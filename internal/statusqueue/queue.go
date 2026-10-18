@@ -270,7 +270,10 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 			Version           int `json:"version"`
 			MessageID, Digest string
 		}
-		if json.Unmarshal(existing.Bytes(), &claim) != nil || claim.Version != Version || claim.MessageID == "" || (e.RequestID == "" && claim.MessageID != m.MessageId) || claim.Digest != digest {
+		if json.Unmarshal(existing.Bytes(), &claim) != nil || claim.Version != Version || claim.MessageID == "" {
+			return w.rejectEvidence(ctx, e, m.MessageId, "claim_invalid")
+		}
+		if (e.RequestID == "" && claim.MessageID != m.MessageId) || claim.Digest != digest {
 			return w.rejectEvidence(ctx, e, m.MessageId, "claim_identity_mismatch")
 		}
 		if r.ErrorType == "" {
@@ -325,11 +328,8 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 	return w.complete(ctx, e, *r, key)
 }
 
-// Reject immutable invalid evidence without overwriting it or repeating work.
-// Only callback transport failures redeliver; a poison record must not hold the
-// shared group until DLQ redrive. Invalid evidence is preserved; operators must
-// not equate acknowledgment or enqueue acceptance with a successful report.
-// A missing receipt leaves reporting unconfirmed; the operator wait is bounded.
+// Fail any waiting callback and acknowledge poison evidence to unblock the FIFO
+// group, preserving immutable evidence without replaying an uncertain report.
 func (w Worker) rejectEvidence(ctx context.Context, e Envelope, messageID, reason string) error {
 	slog.ErrorContext(ctx, "status_queue_evidence_invalid", "message_id", messageID, "reason", reason, "action", "reconcile_private_evidence")
 	return w.callback(ctx, e, Receipt{ErrorType: "ReportFailed.invalid_evidence", Cause: "Stored delivery evidence is invalid; reconcile private queue evidence before explicit repair."})

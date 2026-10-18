@@ -41,6 +41,7 @@ type interruptionCloud struct {
 	tasks                                    map[string]*ecstypes.Task
 	events                                   []string
 	fail                                     string
+	failSendAt                               int
 	reportError                              string
 	reportStatus                             int32
 	describeFailures                         bool
@@ -329,7 +330,7 @@ func (f *interruptionCloud) SendMessage(_ context.Context, in *sqs.SendMessageIn
 	}
 	f.nonces = append(f.nonces, e.RequestID)
 	f.events = append(f.events, "report "+id)
-	if f.fail == "invoke" {
+	if f.fail == "invoke" || f.failSendAt == len(f.nonces) {
 		return nil, errors.New("enqueue failed")
 	}
 	messageID := "message-" + e.RequestID
@@ -824,5 +825,41 @@ func TestInterruptionBatchEnqueuesBeforePollingAndDoesNotWaitOnFirstReceipt(t *t
 	}
 	if len(f.nonces) != 2 || strings.Count(out.String(), "Reported release interruption:") != 2 {
 		t.Fatalf("batch not fully confirmed: sends=%d output=%s", len(f.nonces), &out)
+	}
+}
+
+func TestPartialInterruptionEnqueueFailsWithoutClaimingCompletion(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	f.failSendAt = 2
+	var out bytes.Buffer
+	_, err := ensureStack(context.Background(), c, updateInput(), "new", &out)
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Reason != "release_report_failed" || !strings.Contains(err.Error(), "keep starts paused") {
+		t.Fatalf("partial enqueue did not fail with repair instructions: %v", err)
+	}
+	if len(f.nonces) != 2 || len(f.receipts) != 1 || strings.Contains(out.String(), "Reported release interruption:") {
+		t.Fatalf("partial acceptance claimed completion: sends=%d receipts=%d output=%s", len(f.nonces), len(f.receipts), &out)
+	}
+	// Explicit exact-release repair may re-report already completed work;
+	// it must neither reuse uncertain delivery identities nor stop new work.
+	firstNonce := f.nonces[0]
+	f.failSendAt = 0
+	f.events = nil
+	out.Reset()
+	if _, err := ensureStack(context.Background(), c, updateInput(), "new", &out); err != nil {
+		t.Fatal(err)
+	}
+	if f.executions != 1 || strings.Count(out.String(), "Reported release interruption:") != 2 {
+		t.Fatalf("exact-release repair did not confirm the batch: executes=%d output=%s", f.executions, &out)
+	}
+	for _, event := range f.events {
+		if strings.HasPrefix(event, "stop ") {
+			t.Fatal("repair stopped new work")
+		}
+	}
+	for _, nonce := range f.nonces[2:] {
+		if nonce == firstNonce {
+			t.Fatal("explicit repair reused an earlier transport identity")
+		}
 	}
 }

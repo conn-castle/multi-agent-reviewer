@@ -1,9 +1,11 @@
 package statusqueue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +23,22 @@ func withMessageID(raw json.RawMessage, id string) json.RawMessage {
 }
 
 func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) {
-	for _, kind := range []string{"receipt_json", "receipt_identity", "receipt_timestamp", "receipt_oversized", "claim_json", "claim_identity", "claim_oversized"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct{ kind, reason string }{
+		{"receipt_json", "receipt_invalid"},
+		{"receipt_identity", "receipt_identity_mismatch"},
+		{"receipt_timestamp", "receipt_invalid"},
+		{"receipt_oversized", "receipt_invalid"},
+		{"claim_json", "claim_invalid"},
+		{"claim_version", "claim_invalid"},
+		{"claim_identity", "claim_identity_mismatch"},
+		{"claim_oversized", "claim_invalid"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			kind := tc.kind
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
 			w, store, cb, calls := setup()
 			e := envelope()
 			key := ReceiptKey(queueARN, "one", "")
@@ -41,6 +57,8 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 				raw, _ = json.Marshal(r)
 			case "claim_identity":
 				raw, _ = json.Marshal(map[string]any{"version": Version, "MessageID": "another", "Digest": Digest(e)})
+			case "claim_version":
+				raw, _ = json.Marshal(map[string]any{"version": Version + 1, "MessageID": "one", "Digest": Digest(e)})
 			case "receipt_oversized":
 				raw = []byte(strings.Repeat("x", MaxBytes+1))
 			case "claim_oversized":
@@ -59,6 +77,19 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 			}
 			if cb.kind != "ReportFailed.invalid_evidence" || *calls != 0 || len(store.objects) != 1 || string(store.objects[key]) != string(raw) {
 				t.Fatalf("evidence overwritten or effects repeated: kind=%s calls=%d", cb.kind, *calls)
+			}
+			diagnostics := 0
+			for _, line := range strings.Split(logs.String(), "\n") {
+				var event map[string]any
+				if json.Unmarshal([]byte(line), &event) == nil && event["msg"] == "status_queue_evidence_invalid" {
+					diagnostics++
+					if event["reason"] != tc.reason {
+						t.Fatalf("misleading evidence diagnostic: got=%v want=%s", event["reason"], tc.reason)
+					}
+				}
+			}
+			if diagnostics != 2 {
+				t.Fatalf("missing explicit evidence errors: got %d", diagnostics)
 			}
 			// The next PR's delivery remains runnable.
 			next := envelope()
