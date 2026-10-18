@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,9 +28,18 @@ type updateCloud struct {
 	reason                           string
 	deletes                          int
 	afterExecute                     []types.Stack
+	inspectStack                     func(context.Context) error
+	interrupt                        func(context.Context) error
+	inspectCleanup                   func(context.Context)
+	pageErr                          error
 }
 
 func (f *updateCloud) DescribeStacks(ctx context.Context, in *cloudformation.DescribeStacksInput, opts ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
+	if f.plan != nil && f.executions == 0 && f.inspectStack != nil {
+		if err := f.inspectStack(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if f.executions > 0 && len(f.afterExecute) > 0 {
 		next := f.afterExecute[0]
 		f.afterExecute = f.afterExecute[1:]
@@ -38,7 +48,10 @@ func (f *updateCloud) DescribeStacks(ctx context.Context, in *cloudformation.Des
 	return f.fakeCFN.DescribeStacks(ctx, in, opts...)
 }
 
-func (f *updateCloud) DeleteChangeSet(_ context.Context, in *cloudformation.DeleteChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.DeleteChangeSetOutput, error) {
+func (f *updateCloud) DeleteChangeSet(ctx context.Context, in *cloudformation.DeleteChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.DeleteChangeSetOutput, error) {
+	if f.inspectCleanup != nil {
+		f.inspectCleanup(ctx)
+	}
 	if aws.ToString(in.ChangeSetName) != "plan-identity" || f.executions != 0 {
 		return nil, errors.New("wrong plan deletion")
 	}
@@ -74,6 +87,9 @@ func (f *updateCloud) CreateChangeSet(_ context.Context, in *cloudformation.Crea
 func (f *updateCloud) DescribeChangeSet(_ context.Context, in *cloudformation.DescribeChangeSetInput, _ ...func(*cloudformation.Options)) (*cloudformation.DescribeChangeSetOutput, error) {
 	page := 0
 	if in.NextToken != nil {
+		if f.pageErr != nil {
+			return nil, f.pageErr
+		}
 		page = 1
 	}
 	result := &cloudformation.DescribeChangeSetOutput{ChangeSetId: aws.String("plan-identity"), StackId: f.stack.StackId, Tags: f.plan.Tags, Status: types.ChangeSetStatusCreateComplete, ExecutionStatus: types.ExecutionStatusAvailable, Changes: f.pages[page]}
@@ -499,10 +515,62 @@ func TestUpdateFailuresCarryReasonAndCorrelation(t *testing.T) {
 
 // Existing change-set tests isolate CloudFormation planning. Interruption's AWS
 // boundaries and lifecycle ordering are exercised in interruption_test.go.
-func (f *updateCloud) interruptWork(context.Context, *types.Stack, string, io.Writer) error {
+func (f *updateCloud) interruptWork(ctx context.Context, _ *types.Stack, _ string, _ io.Writer) error {
+	if f.interrupt != nil {
+		return f.interrupt(ctx)
+	}
 	if f.staleAfterInterruption {
 		f.stack.LastUpdatedTime = aws.Time(time.Unix(200, 0))
 	}
 	return nil
 }
 func (f *updateCloud) reportInterruptions(context.Context, *types.Stack, io.Writer) error { return nil }
+
+func TestExecutablePlanIsDeletedWhenBaseStackCannotBeRechecked(t *testing.T) {
+	for _, failAt := range []int{1, 2} {
+		t.Run(strconv.Itoa(failAt), func(t *testing.T) {
+			f := newUpdateCloud()
+			checks := 0
+			f.inspectStack = func(context.Context) error {
+				checks++
+				if checks == failAt {
+					return errors.New("temporary DescribeStacks failure")
+				}
+				return nil
+			}
+			if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.executions != 0 || f.deletes != 1 {
+				t.Fatalf("unchecked executable plan retained: err=%v execute=%d delete=%d", err, f.executions, f.deletes)
+			}
+		})
+	}
+}
+
+func TestExecutablePlanCleanupSurvivesCallerCancellation(t *testing.T) {
+	f := newUpdateCloud()
+	type correlationKey struct{}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), correlationKey{}, "retained"))
+	defer cancel()
+	f.interrupt = func(context.Context) error {
+		cancel()
+		return context.Canceled
+	}
+	f.inspectCleanup = func(cleanup context.Context) {
+		deadline, ok := cleanup.Deadline()
+		if cleanup.Err() != nil || !ok || time.Until(deadline) > 30*time.Second || cleanup.Value(correlationKey{}) != "retained" {
+			t.Fatal("cleanup did not get a bounded live context with correlation")
+		}
+	}
+	_, err := ensureStack(ctx, f, updateInput(), "new", io.Discard)
+	if !errors.Is(err, context.Canceled) || f.deletes != 1 || f.executions != 0 {
+		t.Fatalf("canceled refusal retained executable plan: err=%v deletes=%d executes=%d", err, f.deletes, f.executions)
+	}
+}
+
+func TestIncompleteExecutablePlanIsDeleted(t *testing.T) {
+	f := newUpdateCloud()
+	f.pages = append(f.pages, f.pages[0])
+	f.pageErr = errors.New("temporary plan pagination failure")
+	if _, err := ensureStack(context.Background(), f, updateInput(), "new", io.Discard); err == nil || f.deletes != 1 || f.executions != 0 {
+		t.Fatalf("partial executable plan retained: err=%v deletes=%d executes=%d", err, f.deletes, f.executions)
+	}
+}

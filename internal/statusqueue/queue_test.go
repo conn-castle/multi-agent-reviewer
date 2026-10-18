@@ -51,8 +51,11 @@ func (m *memory) GetVerified(_ context.Context, _, key string, out io.Writer, si
 	_, err := out.Write(raw)
 	return err
 }
-func (m *memory) GetExact(_ context.Context, _, key string, out io.Writer, _ int64) (int64, string, error) {
+func (m *memory) GetExact(_ context.Context, _, key string, out io.Writer, bound int64) (int64, string, error) {
 	raw := m.objects[key]
+	if int64(len(raw)) > bound {
+		return 0, "", artifacts.ErrSizeLimit
+	}
 	_, err := out.Write(raw)
 	n, sum := artifacts.HashBytes(raw)
 	return n, sum, err

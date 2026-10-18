@@ -95,6 +95,7 @@ type Receipt struct {
 
 var noncePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var codePattern = regexp.MustCompile(`^(ReportFailed\.[A-Za-z0-9._-]+|StageBudget\.[A-Za-z0-9._-]+|ExecutionDeadline\.[A-Za-z0-9._-]+)$`)
+var errInvalidReceipt = errors.New("status queue receipt invalid; inspect private delivery evidence")
 
 func validate(e Envelope) error {
 	valid := false
@@ -145,16 +146,18 @@ func LoadReceipt(ctx context.Context, store Store, bucket, key string) (*Receipt
 	}
 	var r Receipt
 	if json.Unmarshal(buf.Bytes(), &r) != nil || r.Version != Version || r.MessageID == "" || !artifacts.ValidSHA256(r.Digest) || r.CompletedAt == "" || (r.ErrorType != "" && !codePattern.MatchString(r.ErrorType)) || len(r.Cause) > 256 {
-		return nil, errors.New("status queue receipt invalid; inspect private delivery evidence")
+		return nil, errInvalidReceipt
 	}
 	if _, err := time.Parse(time.RFC3339Nano, r.CompletedAt); err != nil {
-		return nil, errors.New("status queue receipt timestamp invalid")
+		return nil, errInvalidReceipt
 	}
 	return &r, nil
 }
 
 func (r Receipt) Matches(messageID, digest, requestID string) bool {
-	return r.MessageID == messageID && r.Digest == digest && r.RequestID == requestID
+	// A retried ingress request can receive a different SQS ID after dedup
+	// expires. Its nonce and complete payload still identify the same work.
+	return r.Digest == digest && r.RequestID == requestID && (requestID != "" || r.MessageID == messageID)
 }
 
 // Worker must run with batch size one on the one shared FIFO group. Resolve
@@ -223,11 +226,14 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 	key := ReceiptKey(w.QueueARN, m.MessageId, e.RequestID)
 	r, err := LoadReceipt(work, w.Store, w.Bucket, key)
 	if err != nil {
+		if errors.Is(err, errInvalidReceipt) || errors.Is(err, artifacts.ErrSizeLimit) {
+			return w.rejectEvidence(ctx, e, m.MessageId, "receipt_invalid")
+		}
 		return errors.New("status queue receipt read failed")
 	}
 	if r != nil {
 		if !r.Matches(m.MessageId, digest, e.RequestID) {
-			return errors.New("status queue receipt identity mismatch")
+			return w.rejectEvidence(ctx, e, m.MessageId, "receipt_identity_mismatch")
 		}
 		return w.callback(ctx, e, *r)
 	}
@@ -255,16 +261,21 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 	if exists {
 		var existing bytes.Buffer
 		if _, _, err := w.Store.GetExact(work, w.Bucket, claimKey, &existing, 1024); err != nil {
+			if errors.Is(err, artifacts.ErrSizeLimit) {
+				return w.rejectEvidence(ctx, e, m.MessageId, "claim_invalid")
+			}
 			return errors.New("status queue claim evidence unreadable")
 		}
 		var claim struct {
 			Version           int `json:"version"`
 			MessageID, Digest string
 		}
-		if json.Unmarshal(existing.Bytes(), &claim) != nil || claim.Version != Version || claim.MessageID != m.MessageId || claim.Digest != digest {
-			return errors.New("status queue claim identity mismatch")
+		if json.Unmarshal(existing.Bytes(), &claim) != nil || claim.Version != Version || claim.MessageID == "" || (e.RequestID == "" && claim.MessageID != m.MessageId) || claim.Digest != digest {
+			return w.rejectEvidence(ctx, e, m.MessageId, "claim_identity_mismatch")
 		}
-		r.ErrorType = "ReportFailed.unknown"
+		if r.ErrorType == "" {
+			r.ErrorType = "ReportFailed.unknown"
+		}
 	} else if r.ErrorType == "" {
 		if w.Resolve != nil && event.CheckAction != nil {
 			var skip bool
@@ -312,6 +323,16 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 		}
 	}
 	return w.complete(ctx, e, *r, key)
+}
+
+// Reject immutable invalid evidence without overwriting it or repeating work.
+// Only callback transport failures redeliver; a poison record must not hold the
+// shared group until DLQ redrive. Invalid evidence is preserved; operators must
+// not equate acknowledgment or enqueue acceptance with a successful report.
+// A missing receipt leaves reporting unconfirmed; the operator wait is bounded.
+func (w Worker) rejectEvidence(ctx context.Context, e Envelope, messageID, reason string) error {
+	slog.ErrorContext(ctx, "status_queue_evidence_invalid", "message_id", messageID, "reason", reason, "action", "reconcile_private_evidence")
+	return w.callback(ctx, e, Receipt{ErrorType: "ReportFailed.invalid_evidence", Cause: "Stored delivery evidence is invalid; reconcile private queue evidence before explicit repair."})
 }
 
 func (w Worker) complete(ctx context.Context, e Envelope, r Receipt, key string) error {

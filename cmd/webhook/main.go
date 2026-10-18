@@ -68,6 +68,7 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 		return fail("deployment_parameter_invalid", nil)
 	}
 	parameters := ssm.NewFromConfig(cfg)
+	queue := sqs.NewFromConfig(cfg)
 	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
 	return webhook.Handler{SFN: sfn.NewFromConfig(cfg), Machine: getenv("MAR_STATE_MACHINE_ARN"), Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
 		Resume: func(ctx context.Context, a reviewstatus.CheckActionRequest) error {
@@ -75,7 +76,7 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 			if err != nil {
 				return err
 			}
-			_, err = statusqueue.Send(ctx, sqs.NewFromConfig(cfg), getenv("MAR_STATUS_QUEUE_URL"), statusqueue.Envelope{Version: statusqueue.Version, Kind: "resume", RequestID: nonce, Event: reviewstatus.Event{CheckAction: &a}})
+			_, err = statusqueue.Send(ctx, queue, getenv("MAR_STATUS_QUEUE_URL"), statusqueue.Envelope{Version: statusqueue.Version, Kind: "resume", RequestID: nonce, Event: reviewstatus.Event{CheckAction: &a}})
 			return err
 		},
 		Deployment: func(ctx context.Context) (deployment.Snapshot, error) {

@@ -239,26 +239,30 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		fmt.Fprintln(out, "Update plan is not executable:", reason)
 		return planFailure(fail("change_set_not_executable", fmt.Sprintf("update plan is not executable (%s/%s); inspect the current stack operation", statusLabel(types.StackStatus(change.Status)), statusLabel(types.StackStatus(change.ExecutionStatus))), nil))
 	}
+	// A rejected executable plan must not remain available for a console/API
+	// execution that bypasses this installer's inspection and stop sweep.
+	rejectPlan := func(reason error) error {
+		// Refusal must clear the executable plan even when the caller canceled
+		// the stop sweep. Retain correlation values, with a separate short bound.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if _, err := u.DeleteChangeSet(cleanupCtx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
+			cleanup := awsFailure(cleanupCtx, "change_set_delete_failed", "delete rejected update plan", "CloudFormation", "DeleteChangeSet", name, err)
+			return planFailure(fail("change_set_cleanup_failed", "update refused, but its unexecuted change set could not be deleted; do not execute it; inspect the change set and interruption errors before retrying", errors.Join(reason, cleanup)))
+		}
+		return planFailure(reason)
+	}
 	changes := append([]types.Change(nil), change.Changes...)
 	for token := change.NextToken; token != nil && *token != ""; {
 		page, err := u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(name), NextToken: token})
 		if err != nil {
-			return planFailure(awsFailure(ctx, "change_set_inspect_failed", "could not read the complete update plan", "CloudFormation", "DescribeChangeSet", name, err))
+			return rejectPlan(awsFailure(ctx, "change_set_inspect_failed", "could not read the complete update plan", "CloudFormation", "DescribeChangeSet", name, err))
 		}
 		if page == nil {
-			return planFailure(fail("change_set_invalid", "CloudFormation returned an empty update-plan page", nil))
+			return rejectPlan(fail("change_set_invalid", "CloudFormation returned an empty update-plan page", nil))
 		}
 		changes = append(changes, page.Changes...)
 		token = page.NextToken
-	}
-	// A rejected executable plan must not remain available for a console/API
-	// execution that bypasses this installer's inspection and stop sweep.
-	rejectPlan := func(reason error) error {
-		if _, err := u.DeleteChangeSet(ctx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
-			cleanup := awsFailure(ctx, "change_set_delete_failed", "delete rejected update plan", "CloudFormation", "DeleteChangeSet", name, err)
-			return planFailure(fail("change_set_cleanup_failed", "update refused, but its unexecuted change set could not be deleted; do not execute it; inspect the change set and interruption errors before retrying", errors.Join(reason, cleanup)))
-		}
-		return planFailure(reason)
 	}
 	if err = safeChanges(changes, out); err != nil {
 		return rejectPlan(err)
@@ -266,7 +270,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	// Refuse a plan if another operation changed the base stack while it built.
 	current, err := findStack(ctx, api, aws.ToString(stack.StackId))
 	if err != nil {
-		return planFailure(err)
+		return rejectPlan(err)
 	}
 	if current == nil || aws.ToString(current.StackId) != aws.ToString(stack.StackId) || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) {
 		return rejectPlan(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
@@ -282,7 +286,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		// The sweep can take minutes. Recheck the base before executing its plan.
 		latest, err := findStack(ctx, api, aws.ToString(stack.StackId))
 		if err != nil {
-			return planFailure(err)
+			return rejectPlan(err)
 		}
 		if latest == nil || aws.ToString(latest.StackId) != aws.ToString(stack.StackId) || latest.StackStatus != stack.StackStatus || !aws.ToTime(latest.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(latest) != releaseID(stack) {
 			return rejectPlan(fail("stack_changed_during_interruption", "stack changed while stopping work; no update executed, rerun to inspect", nil))

@@ -428,10 +428,13 @@ without a result means an uncertain effect and never automatically repeats a
 GitHub write. Malformed messages and known report failures are acknowledged and
 logged so they do not block the group for another nine minutes. Failed callback
 transport or unresolved pre-claim infrastructure may cause redelivery. Corrupt
-stored receipts or mismatched claim/receipt identities also remain explicit
-errors: they can hold the shared group for roughly 90 minutes across ten receives
-before DLQ redrive. Inspect and reconcile that private evidence; the worker does
-not discard it or guess that reporting succeeded. Resume
+stored receipts or mismatched claim/receipt identities fail a waiting workflow
+with `ReportFailed.invalid_evidence` and an ERROR log, then acknowledge delivery
+so immutable poison evidence does not block every PR. The stored evidence is
+preserved for explicit reconciliation; acknowledgment never confirms reporting.
+Temporary receipt/claim storage failures still redeliver. A repeated ingress
+nonce with the same complete payload shares its claim/result even when SQS
+assigns a new message ID after the deduplication window. Resume
 controller errors are acknowledged with an actionable `status_queue_resume_failed`
 log and no reporting claim; the existing recovery authority allows an explicit
 retry without holding the shared group. Rejected workflow envelopes with a
@@ -448,6 +451,12 @@ or terminal refresh only after reconciling an uncertain GitHub creation; operato
 repair uses a fresh nonce and polls its own receipt outside Lambda. Enqueue
 acceptance alone never confirms reporting. Successful deliberate no-Check skips
 remain successful. Keep starts paused until interruption reporting is confirmed.
+The installer enqueues the complete interruption batch before polling all pending
+receipts under one bounded 20-minute operation. Arbitrary backlog can still
+exhaust that bound. An explicit rerun uses fresh repair nonces and may report
+previously confirmed executions again; Check identity still comes from canonical
+execution/external-ID reconciliation, not from transport receipts. Reconcile
+uncertain GitHub creation before retrying; this is not exactly-once publication.
 
 ## Maintainer transition from the sole reserved development installation
 

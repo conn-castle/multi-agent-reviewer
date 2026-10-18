@@ -35,6 +35,7 @@ type interruptionCloud struct {
 	t                                        *testing.T
 	receipts                                 map[string][]byte
 	nonces                                   []string
+	receiptProbe                             func(string)
 	resources                                []cfntypes.StackResourceSummary
 	workflows                                map[string]*sfn.DescribeExecutionOutput
 	tasks                                    map[string]*ecstypes.Task
@@ -357,6 +358,9 @@ func (f *interruptionCloud) GetVerified(context.Context, string, string, io.Writ
 func (f *interruptionCloud) ExactObjectExists(_ context.Context, bucket, key string) (bool, error) {
 	if bucket != "owned-artifacts" {
 		f.t.Fatal("wrong receipt bucket")
+	}
+	if f.receiptProbe != nil {
+		f.receiptProbe(key)
 	}
 	_, ok := f.receipts[key]
 	return ok, nil
@@ -792,5 +796,33 @@ func TestReportingQueueMustBeOwnedFIFOInSameRegionAndAccount(t *testing.T) {
 				t.Fatal("foreign queue accepted")
 			}
 		})
+	}
+}
+
+func TestInterruptionBatchEnqueuesBeforePollingAndDoesNotWaitOnFirstReceipt(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	var firstKey string
+	var held []byte
+	f.receiptProbe = func(key string) {
+		if len(f.nonces) != 2 {
+			t.Fatalf("receipt wait began before full repair batch enqueue: sends=%d", len(f.nonces))
+		}
+		if firstKey == "" {
+			firstKey, held = key, f.receipts[key]
+			delete(f.receipts, key)
+		} else if key != firstKey {
+			// The first report is delayed, while a later receipt is ready.
+			// Reaching it must not depend on the first report completing.
+			f.receipts[firstKey] = held
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	if _, err := ensureStack(ctx, c, updateInput(), "new", &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.nonces) != 2 || strings.Count(out.String(), "Reported release interruption:") != 2 {
+		t.Fatalf("batch not fully confirmed: sends=%d output=%s", len(f.nonces), &out)
 	}
 }

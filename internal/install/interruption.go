@@ -530,9 +530,37 @@ func (c *releaseCloud) reportInterruptions(ctx context.Context, stack *cfntypes.
 	if inventory.queueURL == "" || !artifacts.ValidBucket(inventory.bucket) || c.sender == nil || c.receipts == nil {
 		return fail("release_report_queue_invalid", "owned FIFO queue and canonical artifact storage required; interruption reporting unconfirmed", nil)
 	}
+	// Submit the whole repair batch before waiting: polling a stalled first
+	// delivery must not postpone every later execution's enqueue.
+	var pending []interruptionReport
 	for _, machine := range inventory.reviews {
-		if err := c.reportWorkflowInterruptions(ctx, stack, machine, inventory, out); err != nil {
+		reports, err := c.enqueueWorkflowInterruptions(ctx, stack, machine, inventory)
+		if err != nil {
 			return err
+		}
+		pending = append(pending, reports...)
+	}
+	for len(pending) > 0 {
+		remaining := pending[:0]
+		for _, report := range pending {
+			receipt, err := statusqueue.LoadReceipt(ctx, c.receipts, inventory.bucket, report.key)
+			if err != nil {
+				return fail("release_report_unconfirmed", "interruption receipt unavailable; keep starts paused and rerun this exact release", err)
+			}
+			if receipt == nil {
+				remaining = append(remaining, report)
+				continue
+			}
+			if !receipt.Matches(report.messageID, report.digest, report.nonce) || receipt.ErrorType != "" {
+				return fail("release_report_failed", "interruption reporting failed or uncertain; keep starts paused and rerun this exact release", nil)
+			}
+			fmt.Fprintln(out, "Reported release interruption:", report.execution)
+		}
+		pending = remaining
+		if len(pending) > 0 {
+			if err := releaseWait(ctx); err != nil {
+				return fail("release_report_unconfirmed", "interruption reporting not confirmed before deadline; enqueue acceptance is not report completion; keep starts paused and rerun this exact release", err)
+			}
 		}
 	}
 	return nil
@@ -584,10 +612,15 @@ func (c *releaseCloud) verifyReceiptBucket(ctx context.Context, assets, app *cfn
 	return nil
 }
 
-func (c *releaseCloud) reportWorkflowInterruptions(ctx context.Context, stack *cfntypes.Stack, machine string, inventory releaseInventory, out io.Writer) error {
+type interruptionReport struct {
+	execution, key, messageID, digest, nonce string
+}
+
+func (c *releaseCloud) enqueueWorkflowInterruptions(ctx context.Context, stack *cfntypes.Stack, machine string, inventory releaseInventory) ([]interruptionReport, error) {
+	var reports []interruptionReport
 	ids, err := c.executions(ctx, machine, sfntypes.ExecutionStatusAborted)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	candidates := map[string]bool{}
 	for _, id := range ids {
@@ -606,40 +639,26 @@ func (c *releaseCloud) reportWorkflowInterruptions(ctx context.Context, stack *c
 	for _, id := range ids {
 		current, err := c.execution(ctx, id, machine)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if current.Status == sfntypes.ExecutionStatusRunning {
-			return fail("release_report_unconfirmed", "release installed but interrupted execution state is not yet visible; rerun this exact release to retry reporting", nil)
+			return nil, fail("release_report_unconfirmed", "release installed but interrupted execution state is not yet visible; rerun this exact release to retry reporting", nil)
 		}
 		if current.Status != sfntypes.ExecutionStatusAborted || aws.ToString(current.Error) != release.Interrupted || aws.ToString(current.Cause) != interruptionCause(releaseID(stack)) {
 			continue
 		}
 		nonce, err := statusqueue.Nonce()
 		if err != nil {
-			return fail("release_report_failed", "interruption report identity unavailable", err)
+			return nil, fail("release_report_failed", "interruption report identity unavailable", err)
 		}
 		envelope := statusqueue.Envelope{Version: statusqueue.Version, Kind: "operator", RequestID: nonce, Event: reviewstatus.Event{ExecutionARN: id}}
 		messageID, err := statusqueue.Send(ctx, c.sender, inventory.queueURL, envelope)
 		if err != nil {
-			return fail("release_report_failed", "release installed but interruption enqueue unconfirmed; keep starts paused and rerun this exact release", err)
+			return nil, fail("release_report_failed", "release installed but interruption enqueue unconfirmed; keep starts paused and rerun this exact release", err)
 		}
-		key := statusqueue.ReceiptKey(inventory.queueARN, messageID, nonce)
-		for {
-			receipt, err := statusqueue.LoadReceipt(ctx, c.receipts, inventory.bucket, key)
-			if err != nil {
-				return fail("release_report_unconfirmed", "interruption receipt unavailable; keep starts paused and rerun this exact release", err)
-			}
-			if receipt != nil {
-				if !receipt.Matches(messageID, statusqueue.Digest(envelope), nonce) || receipt.ErrorType != "" {
-					return fail("release_report_failed", "interruption reporting failed or uncertain; keep starts paused and rerun this exact release", nil)
-				}
-				break
-			}
-			if err := releaseWait(ctx); err != nil {
-				return fail("release_report_unconfirmed", "interruption reporting not confirmed before deadline; enqueue acceptance is not report completion; keep starts paused and rerun this exact release", err)
-			}
-		}
-		fmt.Fprintln(out, "Reported release interruption:", id)
+		reports = append(reports, interruptionReport{execution: id,
+			key:       statusqueue.ReceiptKey(inventory.queueARN, messageID, nonce),
+			messageID: messageID, digest: statusqueue.Digest(envelope), nonce: nonce})
 	}
-	return nil
+	return reports, nil
 }

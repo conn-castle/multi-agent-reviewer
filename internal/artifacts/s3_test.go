@@ -397,7 +397,7 @@ func TestGetExactRejectsObjectsOverManifestLimit(t *testing.T) {
 	store := &S3{Client: fake}
 	var buf bytes.Buffer
 	_, _, err := store.GetExact(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/run-manifest.json", &buf, MaxManifestBytes)
-	if err == nil || !strings.Contains(err.Error(), "exceeded the download limit") {
+	if !errors.Is(err, ErrSizeLimit) || !strings.Contains(err.Error(), "exceeded the download limit") {
 		t.Fatalf("oversize err=%v", err)
 	}
 	if buf.Len() > MaxManifestBytes {

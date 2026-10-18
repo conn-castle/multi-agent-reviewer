@@ -81,16 +81,18 @@ func TestReadOnlyInvocationRetainsTransientSDKRetries(t *testing.T) {
 		status   int
 		code     string
 		want     int32
+		rejects  int32
 	}{
-		{"read_only_service", true, 500, "ServiceException", 2},
-		{"mutating_service", false, 500, "ServiceException", 1},
-		{"read_only_capacity", true, 429, "TooManyRequestsException", 2},
+		{"read_only_service", true, 500, "ServiceException", 2, 1},
+		{"mutating_service", false, 500, "ServiceException", 1, 1},
+		{"read_only_capacity", true, 429, "TooManyRequestsException", 2, 1},
+		{"read_only_capacity_after_three_rejections", true, 429, "TooManyRequestsException", 4, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				if calls.Add(1) == 1 {
+				if calls.Add(1) <= tc.rejects {
 					w.Header().Set("X-Amzn-ErrorType", tc.code)
 					w.WriteHeader(tc.status)
 					_, _ = w.Write([]byte(`{"message":"temporary"}`))
@@ -122,5 +124,79 @@ func TestReadOnlyInvocationRetainsTransientSDKRetries(t *testing.T) {
 				t.Fatal("ambiguous mutation reported successful")
 			}
 		})
+	}
+}
+
+func TestReadOnlySustainedThrottleUsesOneSDKRetryBudget(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Amzn-ErrorType", "TooManyRequestsException")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"message":"capacity unavailable"}`))
+	}))
+	defer server.Close()
+	client := lambda.New(lambda.Options{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL),
+		Retryer: retry.NewStandard(func(o *retry.StandardOptions) { o.MaxBackoff = time.Millisecond })})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := InvokeReadOnly(ctx, client, &lambda.InvokeInput{FunctionName: aws.String("authorize")})
+	if err == nil || calls.Load() != 9 {
+		t.Fatalf("SDK throttle budget multiplied: error=%v HTTP calls=%d", err, calls.Load())
+	}
+}
+
+func TestReadOnlyCallerDeadlineAndCancellationStopSDKBackoff(t *testing.T) {
+	for _, mode := range []string{"deadline", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Amzn-ErrorType", "TooManyRequestsException")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"message":"capacity unavailable"}`))
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			var backoffs atomic.Int32
+			client := lambda.New(lambda.Options{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL),
+				Retryer: retry.NewStandard(func(o *retry.StandardOptions) {
+					o.Backoff = retry.BackoffDelayerFunc(func(int, error) (time.Duration, error) {
+						backoffs.Add(1)
+						if mode == "cancel" {
+							cancel()
+						}
+						return time.Hour, nil
+					})
+				})})
+			_, err := InvokeReadOnly(ctx, client, &lambda.InvokeInput{FunctionName: aws.String("authorize")})
+			want := context.DeadlineExceeded
+			if mode == "cancel" {
+				want = context.Canceled
+			}
+			if !errors.Is(err, want) || calls.Load() != 1 || backoffs.Load() != 1 {
+				t.Fatalf("caller bound did not stop SDK backoff: error=%v HTTP calls=%d backoffs=%d", err, calls.Load(), backoffs.Load())
+			}
+		})
+	}
+}
+
+func TestReadOnlyFunctionErrorIsReturnedWithoutReplay(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Amz-Function-Error", "Unhandled")
+		_, _ = w.Write([]byte(`{"errorMessage":"application failed"}`))
+	}))
+	defer server.Close()
+	client := lambda.New(lambda.Options{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL),
+		Retryer: retry.NewStandard(func(o *retry.StandardOptions) { o.MaxBackoff = time.Millisecond })})
+	out, err := InvokeReadOnly(context.Background(), client, &lambda.InvokeInput{FunctionName: aws.String("authorize")})
+	if err != nil || out == nil || aws.ToString(out.FunctionError) != "Unhandled" || calls.Load() != 1 {
+		t.Fatalf("function result replayed or lost: error=%v output=%+v HTTP calls=%d", err, out, calls.Load())
 	}
 }
