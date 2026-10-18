@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -142,7 +143,7 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 	}
 	fmt.Fprintf(out, "Release %s → AWS account %s, region %s\n", b.Version, opts.Account, opts.Region)
 	cfnClient := cloudformation.NewFromConfig(cfg)
-	runtime := &releaseCloud{updateAPI: cfnClient, resources: cfnClient, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), reporter: lambda.NewFromConfig(cfg)}
+	runtime := &releaseCloud{updateAPI: cfnClient, resources: cfnClient, workflows: sfn.NewFromConfig(cfg), tasks: ecs.NewFromConfig(cfg), sender: sqs.NewFromConfig(cfg), receipts: &artifacts.S3{Client: s3.NewFromConfig(cfg)}}
 	var cfn cloudFormationAPI = runtime
 	if opts.browser {
 		cfn = &bootstrapCloud{releaseCloud: runtime, release: b.ID(), template: b.BootstrapTemplate}
@@ -207,14 +208,25 @@ func Install(ctx context.Context, b Bundle, opts Options, in io.Reader, out io.W
 		printInstallNextSteps(out, opts, outputs, existing)
 		return nil
 	}
+	// Reject unsupported ordinary updates before changing assets or copying
+	// images. Browser completion intentionally begins with a partial bootstrap
+	// inventory, and has its own exact-release checks above.
+	if existing != nil && !opts.browser && releaseID(existing) != applicationID {
+		if _, err := runtime.inventory(ctx, existing); err != nil {
+			return err
+		}
+	}
 	if existing == nil {
 		quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
 		if err != nil {
 			return awsFailure(ctx, "lambda_quota_unavailable", "Lambda concurrency could not be checked; no resources created", "Lambda", "GetAccountSettings", "account", err)
 		}
-		if quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 103 {
-			return fail("lambda_quota_insufficient", "Lambda needs 103 available unreserved concurrency slots before reserving one reporter and two management slots; request a regional concurrency quota increase (no resources created)", nil)
+		if quota == nil || quota.AccountLimit == nil || aws.ToInt32(quota.AccountLimit.UnreservedConcurrentExecutions) < 10 {
+			return fail("lambda_quota_insufficient", "Lambda needs at least 10 available unreserved concurrency slots; verify regional capacity before retrying (no resources created)", nil)
 		}
+	}
+	if existing == nil {
+		fmt.Fprintln(out, "MAR shares Lambda capacity with other account functions. Background status work can queue; an optional concurrency quota increase improves throughput.")
 	}
 	sourceAuth, err := releaseAuth(opts.ReleaseUsername, opts.ReleaseToken)
 	if err != nil {

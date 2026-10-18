@@ -17,10 +17,11 @@ import (
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 )
 
 const testCluster = "arn:aws:ecs:us-east-1:123456789012:cluster/dedicated"
@@ -32,11 +33,15 @@ const testReporter = "arn:aws:lambda:us-east-1:123456789012:function:reporter"
 type interruptionCloud struct {
 	*updateCloud
 	t                                        *testing.T
+	receipts                                 map[string][]byte
+	nonces                                   []string
+	receiptProbe                             func(string)
 	resources                                []cfntypes.StackResourceSummary
 	workflows                                map[string]*sfn.DescribeExecutionOutput
 	tasks                                    map[string]*ecstypes.Task
 	events                                   []string
 	fail                                     string
+	failSendAt                               int
 	reportError                              string
 	reportStatus                             int32
 	describeFailures                         bool
@@ -57,6 +62,8 @@ func newInterruptionCloud(t *testing.T) (*releaseCloud, *interruptionCloud) {
 	releasePollInterval = time.Millisecond
 	t.Cleanup(func() { releasePollInterval = old })
 	f := &interruptionCloud{updateCloud: newUpdateCloud(), t: t, workflows: map[string]*sfn.DescribeExecutionOutput{}, tasks: map[string]*ecstypes.Task{}, executionLag: map[string]int{}, taskLag: map[string]int{}, reportStatus: 200}
+	f.receipts = map[string][]byte{}
+	f.stack.Parameters = append(f.stack.Parameters, cfntypes.Parameter{ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("owned-artifacts")}, cfntypes.Parameter{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String("images")})
 	f.stack.StackId = aws.String("arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/owned")
 	for _, name := range []string{"ReviewMachine", "FixtureMachine", "CodexConnection", "ClaudeConnection", "AntigravityConnection", "GrokConnection"} {
 		machine := "arn:aws:states:us-east-1:123456789012:stateMachine:" + name
@@ -64,6 +71,7 @@ func newInterruptionCloud(t *testing.T) (*releaseCloud, *interruptionCloud) {
 		f.addExecution(machine, "active", sfntypes.ExecutionStatusRunning, "")
 	}
 	f.resources = append(f.resources,
+		cfntypes.StackResourceSummary{LogicalResourceId: aws.String("ReviewStatusQueue1234ABCD"), PhysicalResourceId: aws.String(testStatusQueue), ResourceType: aws.String("AWS::SQS::Queue"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
 		cfntypes.StackResourceSummary{LogicalResourceId: aws.String("Cluster1234ABCD"), PhysicalResourceId: aws.String("dedicated"), ResourceType: aws.String("AWS::ECS::Cluster"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
 		cfntypes.StackResourceSummary{LogicalResourceId: aws.String("ReviewStatus1234ABCD"), PhysicalResourceId: aws.String("reporter"), ResourceType: aws.String("AWS::Lambda::Function"), ResourceStatus: cfntypes.ResourceStatusCreateComplete},
 		cfntypes.StackResourceSummary{LogicalResourceId: aws.String("UnrelatedLambda1234ABCD"), PhysicalResourceId: aws.String("other"), ResourceType: aws.String("AWS::Lambda::Function"), ResourceStatus: cfntypes.ResourceStatusCreateComplete})
@@ -75,7 +83,7 @@ func newInterruptionCloud(t *testing.T) (*releaseCloud, *interruptionCloud) {
 		id := strings.Replace(testCluster, ":cluster/", ":task/", 1) + "/" + item.name
 		f.tasks[id] = &ecstypes.Task{TaskArn: aws.String(id), ClusterArn: aws.String(testCluster), DesiredStatus: aws.String(item.desired), LastStatus: aws.String(item.last)}
 	}
-	return &releaseCloud{updateAPI: f, resources: f, workflows: f, tasks: f, reporter: f}, f
+	return &releaseCloud{updateAPI: f, resources: f, workflows: f, tasks: f, sender: f, receipts: f}, f
 }
 func (f *interruptionCloud) addExecution(machine, name string, status sfntypes.ExecutionStatus, marker string) {
 	id := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":" + name
@@ -95,6 +103,13 @@ func (f *interruptionCloud) ListStackResources(_ context.Context, in *cloudforma
 	f.events = append(f.events, "inventory")
 	if f.fail == "inventory" {
 		return nil, errors.New("service failure")
+	}
+	if aws.ToString(in.StackName) == "arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/owned" {
+		physical := "owned-artifacts"
+		if f.fail == "bucket mismatch" {
+			physical = "foreign-bucket"
+		}
+		return &cloudformation.ListStackResourcesOutput{StackResourceSummaries: []cfntypes.StackResourceSummary{{LogicalResourceId: aws.String("Artifacts1234ABCD"), PhysicalResourceId: aws.String(physical), ResourceType: aws.String("AWS::S3::Bucket"), ResourceStatus: cfntypes.ResourceStatusCreateComplete}}}, nil
 	}
 	if aws.ToString(in.StackName) != aws.ToString(f.stack.StackId) {
 		f.t.Fatal("inventory was not scoped to physical stack identity")
@@ -288,30 +303,74 @@ func (f *interruptionCloud) ExecuteChangeSet(ctx context.Context, in *cloudforma
 	}
 	return f.updateCloud.ExecuteChangeSet(ctx, in, opts...)
 }
-func (f *interruptionCloud) Invoke(_ context.Context, in *lambda.InvokeInput, _ ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
+
+const testStatusQueue = "https://sqs.us-east-1.amazonaws.com/123456789012/status.fifo"
+const testStatusQueueARN = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
+
+func (f *interruptionCloud) DescribeStacks(ctx context.Context, in *cloudformation.DescribeStacksInput, opts ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
+	if aws.ToString(in.StackName) == "MarAssets" && aws.ToString(f.stack.StackName) != "MarAssets" {
+		return &cloudformation.DescribeStacksOutput{Stacks: []cfntypes.Stack{{StackName: aws.String("MarAssets"), StackId: aws.String("arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/owned"), StackStatus: cfntypes.StackStatusUpdateComplete, Tags: []cfntypes.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}, {Key: aws.String("mar:release-id"), Value: aws.String("new")}}, Outputs: []cfntypes.Output{{OutputKey: aws.String("Bucket"), OutputValue: aws.String("owned-artifacts")}, {OutputKey: aws.String("RepositoryName"), OutputValue: aws.String("images")}}}}}, nil
+	}
+	return f.updateCloud.DescribeStacks(ctx, in, opts...)
+}
+func (f *interruptionCloud) SendMessage(_ context.Context, in *sqs.SendMessageInput, _ ...func(*sqs.Options)) (*sqs.SendMessageOutput, error) {
 	if releaseID(f.stack) != "new" || f.stack.StackStatus != cfntypes.StackStatusUpdateComplete {
 		f.t.Fatal("report before positive update completion")
 	}
-	if aws.ToString(in.FunctionName) != testReporter || in.InvocationType != lambdatypes.InvocationTypeRequestResponse {
-		f.t.Fatal("wrong reporter or asynchronous invoke")
+	if aws.ToString(in.QueueUrl) != testStatusQueue || aws.ToString(in.MessageGroupId) != statusqueue.Group {
+		f.t.Fatal("wrong owned reporting queue")
 	}
-	var payload struct {
-		Execution string `json:"execution_arn"`
+	var e statusqueue.Envelope
+	if json.Unmarshal([]byte(aws.ToString(in.MessageBody)), &e) != nil || e.Kind != "operator" {
+		f.t.Fatal("bad queue envelope")
 	}
-	if json.Unmarshal(in.Payload, &payload) != nil {
-		f.t.Fatal("bad payload")
+	id := e.Event.ExecutionARN
+	if f.workflows[id].Status != sfntypes.ExecutionStatusAborted || aws.ToString(f.workflows[id].Error) != "ReleaseInterrupted" || aws.ToString(f.workflows[id].Cause) != interruptionCause("new") {
+		f.t.Fatal("reported unmarked or foreign-release execution")
 	}
-	if f.workflows[payload.Execution].Status != sfntypes.ExecutionStatusAborted || aws.ToString(f.workflows[payload.Execution].Error) != "ReleaseInterrupted" {
-		f.t.Fatal("reported an unmarked execution")
+	f.nonces = append(f.nonces, e.RequestID)
+	f.events = append(f.events, "report "+id)
+	if f.fail == "invoke" || f.failSendAt == len(f.nonces) {
+		return nil, errors.New("enqueue failed")
 	}
-	if aws.ToString(f.workflows[payload.Execution].Cause) != interruptionCause("new") {
-		f.t.Fatal("replayed another release's interruption")
+	messageID := "message-" + e.RequestID
+	_, digest := artifacts.HashBytes([]byte(aws.ToString(in.MessageBody)))
+	r := statusqueue.Receipt{Version: 1, MessageID: messageID, RequestID: e.RequestID, Digest: digest, CompletedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	if f.reportError != "" || f.reportStatus != 200 {
+		r.ErrorType = "ReportFailed.unknown"
 	}
-	f.events = append(f.events, "report "+payload.Execution)
-	if f.fail == "invoke" {
-		return nil, errors.New("invoke failed")
+	raw, _ := json.Marshal(r)
+	if f.fail == "receipt mismatch" {
+		r.Digest = strings.Repeat("b", 64)
+		raw, _ = json.Marshal(r)
 	}
-	return &lambda.InvokeOutput{StatusCode: f.reportStatus, FunctionError: aws.String(f.reportError), Payload: []byte(`{"status":"completed","conclusion":"failure"}`)}, nil
+	if f.fail != "receipt missing" {
+		f.receipts[statusqueue.ReceiptKey(testStatusQueueARN, messageID, e.RequestID)] = raw
+	}
+	return &sqs.SendMessageOutput{MessageId: aws.String(messageID)}, nil
+}
+func (f *interruptionCloud) HeadBucket(context.Context, string) error { return nil }
+func (f *interruptionCloud) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
+	return errors.New("unexpected write")
+}
+func (f *interruptionCloud) GetVerified(context.Context, string, string, io.Writer, int64, string) error {
+	return errors.New("unexpected verified read")
+}
+func (f *interruptionCloud) ExactObjectExists(_ context.Context, bucket, key string) (bool, error) {
+	if bucket != "owned-artifacts" {
+		f.t.Fatal("wrong receipt bucket")
+	}
+	if f.receiptProbe != nil {
+		f.receiptProbe(key)
+	}
+	_, ok := f.receipts[key]
+	return ok, nil
+}
+func (f *interruptionCloud) GetExact(_ context.Context, bucket, key string, dest io.Writer, _ int64) (int64, string, error) {
+	raw := f.receipts[key]
+	_, err := dest.Write(raw)
+	size, sum := artifacts.HashBytes(raw)
+	return size, sum, err
 }
 
 func TestReleaseUpdateStopsOwnedWorkBeforeExecuteAndReportsAfter(t *testing.T) {
@@ -476,12 +535,14 @@ func TestReleaseMissingTasksRemainFailClosed(t *testing.T) {
 }
 
 func TestReleaseInventoryRefusesIncompleteOrForeignResourcesBeforeStopping(t *testing.T) {
-	for _, scenario := range []string{"missing", "foreign account", "foreign region", "foreign canary", "duplicate canary", "extra workflow", "extra cluster", "duplicate", "unowned stack", "wrong stack", "missing physical", "deleted resource"} {
+	for _, scenario := range []string{"missing", "missing queue", "foreign account", "foreign region", "foreign canary", "duplicate canary", "extra workflow", "extra cluster", "duplicate", "unowned stack", "wrong stack", "missing physical", "deleted resource"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, f := newInterruptionCloud(t)
 			switch scenario {
 			case "missing":
 				f.resources = f.resources[1:]
+			case "missing queue":
+				f.resources = slices.DeleteFunc(f.resources, func(r cfntypes.StackResourceSummary) bool { return aws.ToString(r.ResourceType) == "AWS::SQS::Queue" })
 			case "foreign account":
 				f.resources[0].PhysicalResourceId = aws.String(strings.Replace(testReview, "123456789012", "999999999999", 1))
 			case "foreign region":
@@ -501,7 +562,7 @@ func TestReleaseInventoryRefusesIncompleteOrForeignResourcesBeforeStopping(t *te
 				r.LogicalResourceId = aws.String("Unknown1234ABCD")
 				f.resources = append(f.resources, r)
 			case "extra cluster":
-				r := f.resources[6]
+				r := f.resources[7]
 				r.LogicalResourceId = aws.String("OtherCluster1234ABCD")
 				f.resources = append(f.resources, r)
 			case "duplicate":
@@ -518,6 +579,9 @@ func TestReleaseInventoryRefusesIncompleteOrForeignResourcesBeforeStopping(t *te
 			_, err := ensureStack(context.Background(), c, updateInput(), "new", io.Discard)
 			if err == nil || f.executions != 0 {
 				t.Fatalf("invalid inventory accepted: %v", err)
+			}
+			if f.plan != nil && f.deletes != 1 {
+				t.Fatal("inventory refusal left an executable update plan")
 			}
 			for _, event := range f.events {
 				if strings.HasPrefix(event, "stop ") {
@@ -587,10 +651,16 @@ func TestReleaseReportFailureCanRecoverOnExactRerunWithoutStoppingNewWork(t *tes
 			f.fail = ""
 			f.reportError = ""
 			f.reportStatus = 200
+			previousNonces := append([]string(nil), f.nonces...)
 			f.events = nil
 			f.addExecution(testReview, "new-after-release", sfntypes.ExecutionStatusRunning, "")
 			if _, err = ensureStack(context.Background(), c, updateInput(), "new", io.Discard); err != nil {
 				t.Fatal(err)
+			}
+			for _, nonce := range f.nonces[len(previousNonces):] {
+				if slices.Contains(previousNonces, nonce) {
+					t.Fatal("repair rerun reused transport identity")
+				}
 			}
 			reports := 0
 			for _, event := range f.events {
@@ -691,5 +761,105 @@ func TestReleaseStopsCatalogWorkflowWithoutReportingGitHubReview(t *testing.T) {
 	}
 	if c.stoppedReviews[execution] {
 		t.Fatal("catalog treated as GitHub review")
+	}
+}
+
+func TestInterruptionAcceptanceWithoutMatchingSuccessfulReceiptNeverReportsSuccess(t *testing.T) {
+	for _, scenario := range []string{"receipt missing", "receipt mismatch", "bucket mismatch"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			f.fail = scenario
+			var out bytes.Buffer
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			_, err := ensureStack(ctx, c, updateInput(), "new", &out)
+			if err == nil || f.executions != 1 {
+				t.Fatalf("completion not established: %v", err)
+			}
+			if strings.Contains(out.String(), "Reported release interruption:") {
+				t.Fatalf("enqueue acceptance reported as completion: %s", out.String())
+			}
+		})
+	}
+}
+
+func TestReportingQueueMustBeOwnedFIFOInSameRegionAndAccount(t *testing.T) {
+	for _, url := range []string{"http://sqs.us-east-1.amazonaws.com/123456789012/status.fifo", "https://sqs.us-west-2.amazonaws.com/123456789012/status.fifo", "https://sqs.us-east-1.amazonaws.com/999999999999/status.fifo", "https://sqs.us-east-1.amazonaws.com/123456789012/status", "https://evil.example/123456789012/status.fifo", "https://sqs.us-east-1.amazonaws.com/123456789012/status.fifo?redirect=1"} {
+		t.Run(url, func(t *testing.T) {
+			c, f := newInterruptionCloud(t)
+			for i := range f.resources {
+				if aws.ToString(f.resources[i].ResourceType) == "AWS::SQS::Queue" {
+					f.resources[i].PhysicalResourceId = aws.String(url)
+				}
+			}
+			_, err := c.inventory(context.Background(), f.stack)
+			if err == nil {
+				t.Fatal("foreign queue accepted")
+			}
+		})
+	}
+}
+
+func TestInterruptionBatchEnqueuesBeforePollingAndDoesNotWaitOnFirstReceipt(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	var firstKey string
+	var held []byte
+	f.receiptProbe = func(key string) {
+		if len(f.nonces) != 2 {
+			t.Fatalf("receipt wait began before full repair batch enqueue: sends=%d", len(f.nonces))
+		}
+		if firstKey == "" {
+			firstKey, held = key, f.receipts[key]
+			delete(f.receipts, key)
+		} else if key != firstKey {
+			// The first report is delayed, while a later receipt is ready.
+			// Reaching it must not depend on the first report completing.
+			f.receipts[firstKey] = held
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	if _, err := ensureStack(ctx, c, updateInput(), "new", &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.nonces) != 2 || strings.Count(out.String(), "Reported release interruption:") != 2 {
+		t.Fatalf("batch not fully confirmed: sends=%d output=%s", len(f.nonces), &out)
+	}
+}
+
+func TestPartialInterruptionEnqueueFailsWithoutClaimingCompletion(t *testing.T) {
+	c, f := newInterruptionCloud(t)
+	f.failSendAt = 2
+	var out bytes.Buffer
+	_, err := ensureStack(context.Background(), c, updateInput(), "new", &out)
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Reason != "release_report_failed" || !strings.Contains(err.Error(), "keep starts paused") {
+		t.Fatalf("partial enqueue did not fail with repair instructions: %v", err)
+	}
+	if len(f.nonces) != 2 || len(f.receipts) != 1 || strings.Contains(out.String(), "Reported release interruption:") {
+		t.Fatalf("partial acceptance claimed completion: sends=%d receipts=%d output=%s", len(f.nonces), len(f.receipts), &out)
+	}
+	// Explicit exact-release repair may re-report already completed work;
+	// it must neither reuse uncertain delivery identities nor stop new work.
+	firstNonce := f.nonces[0]
+	f.failSendAt = 0
+	f.events = nil
+	out.Reset()
+	if _, err := ensureStack(context.Background(), c, updateInput(), "new", &out); err != nil {
+		t.Fatal(err)
+	}
+	if f.executions != 1 || strings.Count(out.String(), "Reported release interruption:") != 2 {
+		t.Fatalf("exact-release repair did not confirm the batch: executes=%d output=%s", f.executions, &out)
+	}
+	for _, event := range f.events {
+		if strings.HasPrefix(event, "stop ") {
+			t.Fatal("repair stopped new work")
+		}
+	}
+	for _, nonce := range f.nonces[2:] {
+		if nonce == firstNonce {
+			t.Fatal("explicit repair reused an earlier transport identity")
+		}
 	}
 }

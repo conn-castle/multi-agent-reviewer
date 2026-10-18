@@ -102,24 +102,30 @@ test("review task starts refresh canonical Checks across every stage without tas
   for (const group of started.EventPattern.detail.group)
     expect(Object.keys(group)).toEqual(["prefix"]);
   const target = started.Targets[0];
-  const reportingId = Object.keys(
-    template.findResources("AWS::Lambda::Function"),
-  ).find((id) => /^ReviewStatus[A-F0-9]{8}$/.test(id))!;
-  expect(target.Arn).toEqual({ "Fn::GetAtt": [reportingId, "Arn"] });
-  expect(Object.values(target.InputTransformer.InputPathsMap)).toEqual([
-    "$.detail.group",
-  ]);
+  const queueId = Object.keys(template.findResources("AWS::SQS::Queue")).find(
+    (id) => /^ReviewStatusQueue[A-F0-9]{8}$/.test(id),
+  )!;
+  expect(target.Arn).toEqual({ "Fn::GetAtt": [queueId, "Arn"] });
+  expect(target.SqsParameters).toEqual({ MessageGroupId: "review-status" });
+  expect(Object.values(target.InputTransformer.InputPathsMap)).toEqual(
+    expect.arrayContaining(["$.detail.group", "$.id"]),
+  );
   const execution =
     "arn:aws:states:us-east-1:333344445555:execution:review:run";
-  const key = Object.keys(target.InputTransformer.InputPathsMap)[0];
-  expect(
-    JSON.parse(
-      target.InputTransformer.InputTemplate.replace(
-        `<${key}>`,
-        JSON.stringify(execution),
-      ),
-    ),
-  ).toEqual({ execution_arn: execution });
+  let transformed = target.InputTransformer.InputTemplate;
+  for (const [key, path] of Object.entries(
+    target.InputTransformer.InputPathsMap,
+  ))
+    transformed = transformed.replace(
+      `<${key}>`,
+      JSON.stringify(path === "$.id" ? "event-1" : execution),
+    );
+  expect(JSON.parse(transformed)).toEqual({
+    version: 1,
+    kind: "refresh",
+    event_id: "event-1",
+    event: { execution_arn: execution },
+  });
   expect(target.RetryPolicy).toEqual({
     MaximumRetryAttempts: 3,
     MaximumEventAgeInSeconds: 3600,
@@ -1083,10 +1089,10 @@ test("admission skips finish before Fargate and accepted work carries a verified
       expect(preparation.Arguments.Payload.request).toContain(
         '"admission": $exists($states.input.admission)',
       );
-      const reportBudget = states[preparation.Next];
-      const report = states[reportBudget.Next];
-      expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
-      expect(reportBudget.Type).toBe("Pass");
+      const report = states[preparation.Next];
+      expect(report.Resource).toBe(
+        "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      );
       expect(states[report.Next].Type).toBe("Map");
     } else {
       expect(next.Type).toBe("Succeed");
@@ -1107,14 +1113,16 @@ test("admission skips finish before Fargate and accepted work carries a verified
   expect(admission.Catch).toEqual([
     {
       ErrorEquals: ["States.ALL"],
-      Next: expect.stringMatching(/ReportPreparationFailureBudget$/),
+      Next: expect.stringMatching(/ReportPreparationFailure$/),
       Output: expect.stringContaining('"stage": "admission"'),
     },
   ]);
-  const report = states[states[admission.Catch[0].Next].Next];
-  expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
+  const report = states[admission.Catch[0].Next];
+  expect(report.Resource).toBe(
+    "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+  );
   expect(admission.Catch[0].Output).toContain("$states.errorOutput.Error");
-  expect(report.Arguments.Payload.workflow_failure).toBe(
+  expect(reportEvent(report).workflow_failure).toBe(
     "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
   );
   const prepare = states[states[decision.Choices[0].Next].Next];
@@ -1166,12 +1174,12 @@ test("reporting payloads evaluate with and without a caught workflow failure", a
     const reports = Object.entries(states)
       .filter(
         ([name, state]) =>
-          name.includes("Report") && state.Arguments?.Payload?.workflow_failure,
+          name.includes("Report") && reportEvent(state)?.workflow_failure,
       )
       .map(([, state]) => state);
     expect(reports.length).toBeGreaterThan(0);
     for (const report of reports) {
-      const expression = report.Arguments.Payload.workflow_failure;
+      const expression = reportEvent(report).workflow_failure;
       const evaluate = (input: Record<string, unknown>) =>
         jsonata(expression.slice(2, -2)).evaluate({}, { states: { input } });
       expect(await evaluate({ run_id: "example" })).toBeNull();
@@ -1192,7 +1200,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   template.hasResourceProperties("AWS::Lambda::Function", {
     MemorySize: 256,
     Timeout: 90,
-    ReservedConcurrentExecutions: 1,
+    ReservedConcurrentExecutions: Match.absent(),
     VpcConfig: Match.absent(),
     Environment: {
       Variables: Match.objectLike({
@@ -1221,17 +1229,25 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     template.findResources("AWS::Events::Rule"),
   ).find(([id]) => id.startsWith("ReviewStatusTerminal"))!;
   expect(rule.Properties.Targets).toHaveLength(1);
+  const queueId = Object.keys(template.findResources("AWS::SQS::Queue")).find(
+    (id) => /^ReviewStatusQueue[A-F0-9]{8}$/.test(id),
+  )!;
   expect(rule.Properties.Targets[0].Arn).toEqual({
-    "Fn::GetAtt": [reportingId, "Arn"],
+    "Fn::GetAtt": [queueId, "Arn"],
   });
   expect(rule.Properties.Targets[0].RetryPolicy).toEqual({
     MaximumRetryAttempts: 3,
     MaximumEventAgeInSeconds: 3600,
   });
-  template.hasResourceProperties("AWS::Lambda::EventInvokeConfig", {
-    FunctionName: { Ref: reportingId },
-    MaximumRetryAttempts: 0,
-  });
+  expect(
+    Object.values(
+      template.findResources("AWS::Lambda::EventInvokeConfig"),
+    ).filter(
+      (resource) =>
+        JSON.stringify(resource.Properties.FunctionName) ===
+        JSON.stringify({ Ref: reportingId }),
+    ),
+  ).toHaveLength(0);
   const policies = JSON.stringify(
     Object.entries(template.findResources("AWS::IAM::Policy")).filter(([id]) =>
       id.startsWith("ReviewStatus"),
@@ -1251,6 +1267,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   const reportingReads = objectPatterns(reportingStatements, "s3:GetObject");
   expect(reportingReads).toEqual(
     [
+      "status-queue/*",
       "deployments/*.json",
       "ecs-stopped/*.json",
       "runs/*/execution-input.json",
@@ -1275,10 +1292,12 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     ].sort(),
   );
   expect(listPrefixes(reportingStatements)).toEqual([
+    ["status-queue/*"],
     ["runs/*/status/timing/*"],
     reportingReads.filter(
       (p) =>
         ![
+          "status-queue/*",
           "deployments/*.json",
           "runs/*/status/timing/*",
           "runs/*/execution-input.json",
@@ -1298,6 +1317,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
     "runs/*/recovery/*",
     "runs/*/status/*",
     "runs/*/status/timing/*",
+    "status-queue/*",
   ]);
   for (const forbidden of [
     "normalized-output",
@@ -1314,7 +1334,13 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   const states = live.States as Record<string, Record<string, unknown>>;
   const checkReporting = (all: Record<string, Record<string, unknown>>) => {
     for (const [name, state] of Object.entries(all)) {
-      if (state.Resource !== "arn:aws:states:::lambda:invoke") continue;
+      if (
+        ![
+          "arn:aws:states:::lambda:invoke",
+          "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+        ].includes(String(state.Resource))
+      )
+        continue;
       if (name.includes("Reconcile")) {
         expect(state.Output).toContain('"reconciliation"');
         continue;
@@ -1322,7 +1348,10 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       if (name.endsWith("Admission") || name.endsWith("Prepare")) continue;
       if (name.endsWith("ReportExtraction")) {
         expect(state.Output).toContain('"extraction_status"');
-        expect(state.Retry).toEqual([lambdaInvocationRetry]);
+        expect(state.Retry).toEqual([
+          lambdaCapacityRetry,
+          lambdaInvocationRetry,
+        ]);
         expect(state.Catch).toEqual([
           expect.objectContaining({
             ErrorEquals: ["States.ALL"],
@@ -1350,14 +1379,11 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         // The only result kept is this branch's verified native outcome;
         // a failed report keeps the input and the branch extracts.
         expect(state.Output).toContain('"native_outcome"');
-        expect(
-          (state.Arguments as { Payload: Record<string, unknown> }).Payload
-            .provider_branch,
-        ).toBeDefined();
+        expect(reportEvent(state).provider_branch).toBeDefined();
       } else {
         expect(state.Output).toBe(
           name.endsWith("ReportComplete")
-            ? '{% $merge([$states.input, {"review_result": $states.result.Payload}]) %}'
+            ? '{% $merge([$states.input, {"review_result": $states.result}]) %}'
             : "{% $states.input %}",
         );
       }
@@ -1371,7 +1397,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
           }),
         ]),
       );
-      expect(JSON.stringify(state.Retry)).not.toContain("States.ALL");
+      expect(state.Retry).toBeUndefined();
     }
   };
   checkReporting(states);
@@ -1397,8 +1423,8 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       continue;
     }
     expect(next.Type).toBe("Pass");
-    expect(branches[String(branches[String(next.Next)].Next)].Resource).toBe(
-      "arn:aws:states:::lambda:invoke",
+    expect(branches[String(next.Next)].Resource).toBe(
+      "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
     );
   }
   const fixture = machineDefinitions(template).find(
@@ -1419,7 +1445,9 @@ test("extraction reports use independent capacity without Check authority", () =
   const extractionId = Object.keys(functions).find((id) =>
     /^ExtractionStatus[A-F0-9]{8}$/.test(id),
   )!;
-  expect(functions[checkId].Properties.ReservedConcurrentExecutions).toBe(1);
+  expect(
+    functions[checkId].Properties.ReservedConcurrentExecutions,
+  ).toBeUndefined();
   expect(
     functions[extractionId].Properties.ReservedConcurrentExecutions,
   ).toBeUndefined();
@@ -1495,19 +1523,19 @@ test("join reports both decisions without changing the handoff or blocking on te
       [gate.Choices[0].Next, "passed"],
       [gate.Default, "blocked"],
     ]) {
-      const report = states[states[target].Next];
+      const report = states[target];
       expect(report.Type).toBe("Task");
-      expect(report.Resource).toBe("arn:aws:states:::lambda:invoke");
-      expect(report.Arguments.Payload.join).toEqual({
+      expect(report.Resource).toBe(
+        "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      );
+      expect(reportEvent(report).join).toEqual({
         decision,
         results: "{% $states.input.provider_results %}",
       });
-      expect(report.Arguments.Payload.execution_arn).toBe(
+      expect(reportEvent(report).execution_arn).toBe(
         "{% $states.context.Execution.Id %}",
       );
-      expect(report.Arguments.Payload.fixture_join).toBe(
-        fixture ? true : undefined,
-      );
+      expect(reportEvent(report).fixture_join).toBe(fixture ? true : undefined);
       expect(report.Output).toBe("{% $states.input %}");
       expect(report.Catch[0].Next).toBe(report.Next);
       expect(report.Catch[0].Output).toBe("{% $states.input %}");
@@ -1636,23 +1664,22 @@ test("join evaluates real boundary inputs and preserves Normalize handoff", asyn
     // task payloads are rejected by the typed Lambda input, not coerced into
     // missing results. The reference engine is not an AWS task evaluator.
     if (!Array.isArray(results)) continue;
-    const capture = states[actual ? gate.Choices[0].Next : gate.Default];
-    const report = states[capture.Next];
-    expect(report.Arguments.Payload.join.decision).toBe(
+    const report = states[actual ? gate.Choices[0].Next : gate.Default];
+    expect(reportEvent(report).join.decision).toBe(
       passed ? "passed" : "blocked",
     );
     expect(await evaluate(report.Output, input)).toEqual(input);
     expect(await evaluate(report.Catch[0].Output, input)).toEqual(input);
-    expect(
-      await evaluate(report.Arguments.Payload.join.results, input),
-    ).toEqual(results);
+    expect(await evaluate(reportEvent(report).join.results, input)).toEqual(
+      results,
+    );
     // One passed and one blocked payload cross the real Go reporting types.
     if (
       name === "every typed extraction status" ||
       name === "unreconciled native"
     ) {
       const payload = plain(
-        await evaluateField(report.Arguments.Payload, {
+        await evaluateField(reportEvent(report), {
           input,
           context: {
             Execution: { Id: EXECUTION, StartTime: "2026-10-11T11:00:00.000Z" },
@@ -1763,7 +1790,16 @@ function boundMachines(template: Template): Record<string, any> {
 
 // Identifies each Task by its bound resource, so a state that invokes the
 // wrong function or task definition is classified as what it really targets.
+function reportEvent(state: any): any {
+  return state.Arguments?.MessageBody?.event ?? state.Arguments?.Payload;
+}
+
 function kindOf(state: any, args: any): BranchCall["kind"] {
+  if (
+    state.Resource === "arn:aws:states:::sqs:sendMessage.waitForTaskToken" &&
+    String(args.QueueUrl).includes("ReviewStatusQueue")
+  )
+    return "reporting";
   const target = decodeURIComponent(
     String(args.FunctionName ?? args.TaskDefinition),
   );
@@ -1848,6 +1884,7 @@ async function runStateGraph(
       ...context.State,
       EnteredTime: "2026-10-11T12:00:00.000Z",
     };
+    context.Task = { Token: "test-callback-token" };
     const states = { input, context };
     if (state.Type === "Choice") {
       let next: string | undefined = state.Default;
@@ -1874,10 +1911,15 @@ async function runStateGraph(
         await evaluateField(state.Output ?? "{% $states.input %}", states),
       );
     } else if (state.Type === "Task") {
-      const args = plain(
+      const args: any = plain(
         await evaluateField(state.Arguments, states, variables),
       );
       const kind = kindOf(state, args);
+      // Responders model the underlying Go report operation. SQS completion
+      // carries its raw Result, whereas Lambda wraps extraction results in Payload.
+      const queued =
+        state.Resource === "arn:aws:states:::sqs:sendMessage.waitForTaskToken";
+      if (queued) args.Payload = args.MessageBody.event;
       const index = calls.filter((call) => call.kind === kind).length;
       const call = { state: name, kind, index, args };
       calls.push(call);
@@ -1900,7 +1942,9 @@ async function runStateGraph(
       input = plain(
         await evaluateField(state.Output ?? "{% $states.result %}", {
           ...states,
-          result: outcome.result,
+          result: queued
+            ? ((outcome.result as any)?.Payload ?? outcome.result)
+            : outcome.result,
         }),
       );
     } else {
@@ -2813,9 +2857,9 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
         }
       name = next;
     }
-    const report = top[top[name].Next];
+    const report = top[name];
     expect(report.Type).toBe("Task");
-    expect(report.Arguments.Payload.fixture_join).toBe(true);
+    expect(reportEvent(report).fixture_join).toBe(true);
     return top[report.Next];
   };
   for (const uncommitted of [true, false]) {
@@ -3188,7 +3232,13 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
       .flatMap((s) => [s.Resource].flat())
       .map(binding)
       .join(" ");
-    expect(decodeURIComponent(invokes)).toContain(`"${reportingLogicalId}"`);
+    expect(decodeURIComponent(invokes)).not.toContain(
+      `"${reportingLogicalId}"`,
+    );
+    const sends = statementsForRole(template, role).filter((s) =>
+      actionsOf(s).includes("sqs:SendMessage"),
+    );
+    expect(JSON.stringify(sends)).toContain("ReviewStatusQueue");
   }
   const describe = Object.entries(template.findResources("AWS::IAM::Policy"))
     .filter(([id]) => id.startsWith("ReviewStatusExecutionRead"))
@@ -3203,9 +3253,17 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   expect(described).not.toContain("Connection");
 });
 
+const lambdaCapacityRetry = {
+  ErrorEquals: ["Lambda.TooManyRequestsException"],
+  IntervalSeconds: 1,
+  BackoffRate: 2,
+  MaxDelaySeconds: 10,
+  JitterStrategy: "FULL",
+  MaxAttempts: 12,
+};
+
 const lambdaInvocationRetry = {
   ErrorEquals: [
-    "Lambda.TooManyRequestsException",
     "Lambda.ServiceException",
     "Lambda.AWSLambdaException",
     "Lambda.SdkClientException",
@@ -3244,7 +3302,10 @@ test("all hosted reviews share a one-hour ceiling and independent parallel stage
     const checkScope = async (states: Record<string, any>) => {
       for (const [name, task] of Object.entries(states)) {
         if (task.Resource !== "arn:aws:states:::lambda:invoke") continue;
-        expect(task.Retry).toEqual([lambdaInvocationRetry]);
+        expect(task.Retry).toEqual([
+          lambdaCapacityRetry,
+          lambdaInvocationRetry,
+        ]);
         const capture = states[`${name}Budget`];
         expect(capture.Type).toBe("Pass");
         expect(capture.Next).toBe(name);
@@ -3407,7 +3468,7 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
       expect(state.Output).not.toMatch(
         /\$merge\(\[\$states\.input,\s*\{\s*"reconciliation"/,
       );
-      expect(state.Retry).toEqual([lambdaInvocationRetry]);
+      expect(state.Retry).toEqual([lambdaCapacityRetry, lambdaInvocationRetry]);
       expect(JSON.stringify(state.Catch)).toContain("$states.errorOutput");
       expect(JSON.stringify(state.Catch)).toContain("reconciliation_failure");
       expect(JSON.stringify(state.Catch)).toContain("$sift");
@@ -4186,6 +4247,10 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     role.reads.push(...own);
     role.probes.push(...own);
   }
+  keys.queue_claim = "status-queue/" + "a".repeat(64) + "/claim.json";
+  keys.queue_result = "status-queue/" + "a".repeat(64) + "/result.json";
+  roles.ReviewStatus.reads.push("queue_claim", "queue_result");
+  roles.ReviewStatus.probes.push("queue_claim", "queue_result");
   const timingRoles: Array<[RegExp, string]> = [
     [/^(PrepareTask|PrepareLambda)$/, "preparation_timing"],
     [
@@ -4655,7 +4720,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     memory_mib: 128,
     timeout_seconds: 8,
   });
-  expect(snapshot.functions.reporting.reserved_concurrency).toBe(1);
+  expect(snapshot.functions.reporting.reserved_concurrency).toBeUndefined();
   expect(snapshot.workflow).toEqual({
     timeout_seconds: 3600,
     provider_concurrency: 40,
@@ -5342,7 +5407,7 @@ test("recovery skips admission and retained native work but schedules every extr
   expect(top[top[mode.Default].Next].Resource).toBe(
     "arn:aws:states:::lambda:invoke",
   );
-  const recoveryReport = top[top[mode.Choices[0].Next].Next];
+  const recoveryReport = top[mode.Choices[0].Next];
   const map = top[recoveryReport.Next];
   expect(map.Type).toBe("Map");
   const branch = map.ItemProcessor;
@@ -5429,7 +5494,7 @@ test("paid resume authorization has no public URL and keeps OAuth out of webhook
     );
     expect(access).not.toContain("management/oauth");
     if (prefix === "ReviewStatus")
-      expect(fn.Properties.ReservedConcurrentExecutions).toBe(1);
+      expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
   }
 });
 
@@ -5833,21 +5898,7 @@ test("preparation Lambda and capacity fallback share original identity and budge
     });
     expect(capture).toBe(started);
     expect(task.Resource).toBe("arn:aws:states:::lambda:invoke");
-    expect(task.Retry).toEqual([
-      {
-        ErrorEquals: [
-          "Lambda.TooManyRequestsException",
-          "Lambda.ServiceException",
-          "Lambda.AWSLambdaException",
-          "Lambda.SdkClientException",
-        ],
-        IntervalSeconds: 1,
-        BackoffRate: 2,
-        MaxDelaySeconds: 2,
-        JitterStrategy: "FULL",
-        MaxAttempts: 2,
-      },
-    ]);
+    expect(task.Retry).toEqual([lambdaCapacityRetry, lambdaInvocationRetry]);
     const capacity = task.Catch.find((c: any) =>
       c.ErrorEquals.includes("PrepareCapacity"),
     );
@@ -6503,4 +6554,160 @@ test("model catalogs discover metadata with isolated provider authority and fixe
       }),
     }),
   });
+});
+
+test("one private FIFO status writer needs no positive Lambda reservation or direct bypass", async () => {
+  const template = synth();
+  const queues = template.findResources("AWS::SQS::Queue");
+  const [queueId, queue] = Object.entries(queues).find(([id]) =>
+    /^ReviewStatusQueue[A-F0-9]{8}$/.test(id),
+  )!;
+  const [dlqId, dlq] = Object.entries(queues).find(([id]) =>
+    /^ReviewStatusDLQ[A-F0-9]{8}$/.test(id),
+  )!;
+  expect(queue.Properties).toMatchObject({
+    FifoQueue: true,
+    ContentBasedDeduplication: true,
+    SqsManagedSseEnabled: true,
+    VisibilityTimeout: 540,
+    MessageRetentionPeriod: 86400,
+    RedrivePolicy: {
+      deadLetterTargetArn: { "Fn::GetAtt": [dlqId, "Arn"] },
+      maxReceiveCount: 10,
+    },
+  });
+  expect(queue.DeletionPolicy).toBe("Retain");
+  expect(dlq.Properties.MessageRetentionPeriod).toBe(14 * 86400);
+  const functions = template.findResources("AWS::Lambda::Function");
+  for (const fn of Object.values(functions))
+    expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
+  const [reporterId, reporter] = Object.entries(functions).find(([id]) =>
+    /^ReviewStatus[A-F0-9]{8}$/.test(id),
+  )!;
+  template.hasResourceProperties("AWS::Lambda::EventSourceMapping", {
+    BatchSize: 1,
+    EventSourceArn: { "Fn::GetAtt": [queueId, "Arn"] },
+    FunctionName: { Ref: reporterId },
+    ScalingConfig: { MaximumConcurrency: 2 },
+  });
+  const role = reporter.Properties.Role["Fn::GetAtt"][0];
+  const statements = statementsForRole(template, role);
+  for (const action of [
+    "states:SendTaskHeartbeat",
+    "states:SendTaskSuccess",
+    "states:SendTaskFailure",
+  ])
+    expect(statements.filter((s) => actionsOf(s).includes(action))).toEqual(
+      expect.arrayContaining([expect.objectContaining({ Resource: "*" })]),
+    );
+  expect(
+    JSON.stringify(template.findResources("AWS::Lambda::Permission")),
+  ).not.toContain(reporterId);
+  const webhook = Object.entries(functions).find(([id]) =>
+    /^Webhook[A-F0-9]{8}$/.test(id),
+  )![1];
+  expect(
+    webhook.Properties.Environment.Variables.MAR_REPORT_FUNCTION,
+  ).toBeUndefined();
+  expect(webhook.Properties.Environment.Variables.MAR_STATUS_QUEUE_URL).toEqual(
+    { Ref: queueId },
+  );
+  const webhookStatements = statementsForRole(
+    template,
+    webhook.Properties.Role["Fn::GetAtt"][0],
+  );
+  expect(webhookStatements.flatMap(actionsOf)).toContain("sqs:SendMessage");
+  expect(
+    JSON.stringify(
+      webhookStatements.filter((s) =>
+        actionsOf(s).includes("lambda:InvokeFunction"),
+      ),
+    ),
+  ).not.toContain(reporterId);
+  let reports = 0;
+  for (const definition of Object.values(boundMachines(template)))
+    walkStates(definition, (_name, state) => {
+      if (
+        state.Resource !== "arn:aws:states:::sqs:sendMessage.waitForTaskToken"
+      )
+        return;
+      reports++;
+      const args = state.Arguments as any;
+      expect(args.MessageGroupId).toBe("review-status");
+      expect(args.MessageBody).toMatchObject({
+        version: 1,
+        kind: "workflow",
+        task_token: "{% $states.context.Task.Token %}",
+      });
+      expect(args.MessageDeduplicationId).toBeUndefined();
+      expect(args.MessageBody.event.stage_started_at).toBeUndefined();
+      expect(state.HeartbeatSeconds).toBeUndefined();
+      expect(String(state.TimeoutSeconds)).toContain("1200");
+      expect(String(state.TimeoutSeconds)).toContain("Execution.StartTime");
+      expect(state.Retry).toBeUndefined();
+      expect(JSON.stringify(state.Output)).not.toContain("result.Payload");
+    });
+  expect(reports).toBeGreaterThan(5);
+});
+
+test("short Lambda retries consume their original stage and hour budgets", async () => {
+  const live = boundMachines(synth()).live;
+  let checked = 0;
+  const now = Date.parse("2026-10-11T12:00:00.000Z");
+  const states = {
+    context: {
+      Execution: { StartTime: new Date(now - 3540_000).toISOString() },
+    },
+  };
+  walkStates(live, () => {});
+  const scopes = [
+    live.States,
+    ...Object.values(live.States as Record<string, any>)
+      .filter((s) => s.Type === "Map")
+      .map((s) => s.ItemProcessor.States),
+  ];
+  for (const scope of scopes)
+    for (const [name, task] of Object.entries(scope) as Array<[string, any]>) {
+      if (
+        task.Resource !== "arn:aws:states:::lambda:invoke" ||
+        name.endsWith("Prepare")
+      )
+        continue;
+      const expr = jsonata(task.TimeoutSeconds.slice(2, -2));
+      expr.registerFunction("millis", () => now);
+      const variable = `${name}StartedAt`;
+      const first = await expr.evaluate(
+        {},
+        { states, [variable]: new Date(now - 10_000).toISOString() },
+      );
+      const later = await expr.evaluate(
+        {},
+        { states, [variable]: new Date(now - 25_000).toISOString() },
+      );
+      expect(first).toBeGreaterThan(0);
+      expect(first).toBeLessThanOrEqual(60);
+      expect(later).toBeLessThanOrEqual(first);
+      // Early in the hour, the task must leave the handler time to retain and
+      // return its outcome after the original work budget, including on retry.
+      const workSeconds = name.endsWith("Admission")
+        ? 60
+        : name.includes("Reconcile")
+          ? 30
+          : 90;
+      const early = await expr.evaluate(
+        {},
+        {
+          states: {
+            context: {
+              Execution: { StartTime: new Date(now - 600_000).toISOString() },
+            },
+          },
+          [variable]: new Date(now - 10_000).toISOString(),
+        },
+      );
+      expect(early).toBeGreaterThan(workSeconds - 10);
+      expect(early).toBeLessThanOrEqual(workSeconds);
+      checked++;
+    }
+  expect(checked).toBeGreaterThan(10);
 });

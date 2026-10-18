@@ -926,22 +926,34 @@ func TestWholeExecutionTimeoutPreservesCompletedSiblingAndMissingTail(t *testing
 }
 
 func TestRedriveDeadlineFailureRemainsTimedOutAndPublicationStillWins(t *testing.T) {
-	for _, status := range []types.ExecutionStatus{types.ExecutionStatusFailed, types.ExecutionStatusSucceeded} {
-		for _, published := range []bool{false, true} {
-			h := newHarness(t)
-			h.prepared()
-			h.execution.description.Status = status
-			h.execution.description.StartDate = aws.Time(time.Now().Add(-2 * time.Hour))
-			h.execution.description.RedriveDate = aws.Time(time.Now())
-			h.execution.history = []types.HistoryEvent{entered(1, "ReviewMachineReportPrepared"), {Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed, TaskFailedEventDetails: &types.TaskFailedEventDetails{Error: aws.String(cloudstage.ExecutionDeadlineFailure)}}}
-			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
-			check := h.report(t) // asynchronous terminal reporting remains allowed
-			want := "timed_out"
-			if published {
-				want = "success"
-			}
-			if check.Conclusion != want || check.Status != "completed" {
-				t.Fatalf("status=%s published=%t check=%+v", status, published, check)
+	for _, failure := range []struct{ code, conclusion string }{
+		{cloudstage.ExecutionDeadlineFailure, "timed_out"},
+		{"StageBudget.invalid_request", "failure"},
+		{"ReportFailed.unknown", "failure"},
+	} {
+		for _, status := range []types.ExecutionStatus{types.ExecutionStatusFailed, types.ExecutionStatusSucceeded} {
+			for _, published := range []bool{false, true} {
+				h := newHarness(t)
+				h.prepared()
+				h.execution.description.Status = status
+				h.execution.description.StartDate = aws.Time(time.Now().Add(-2 * time.Hour))
+				h.execution.description.RedriveDate = aws.Time(time.Now())
+				// A queued report failure enters SFN history through its callback.
+				// The Catch preserves input; the canonical reporter reloads this
+				// history and publication evidence rather than reading a receipt.
+				h.execution.history = []types.HistoryEvent{entered(1, "ReviewMachineReportPrepared"), {
+					Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed,
+					TaskFailedEventDetails: &types.TaskFailedEventDetails{ResourceType: aws.String("sqs"), Error: aws.String(failure.code)},
+				}}
+				h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
+				check := h.report(t) // asynchronous terminal reporting remains allowed
+				want := failure.conclusion
+				if published {
+					want = "success"
+				}
+				if check.Conclusion != want || check.Status != "completed" {
+					t.Fatalf("code=%s status=%s published=%t check=%+v", failure.code, status, published, check)
+				}
 			}
 		}
 	}

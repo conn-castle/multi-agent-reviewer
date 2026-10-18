@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -93,7 +94,7 @@ func (r *Root) Complete(ctx context.Context, mode string, raw []byte) error {
 		return errors.New("trusted ECS completion request invalid")
 	}
 	defer clear(payload)
-	out, err := lambda.NewFromConfig(cfg).Invoke(work, &lambda.InvokeInput{FunctionName: aws.String(r.broker), Payload: payload}, func(o *lambda.Options) { o.RetryMaxAttempts = 1 })
+	out, err := lambdacapacity.Invoke(work, lambda.NewFromConfig(cfg), &lambda.InvokeInput{FunctionName: aws.String(r.broker), Payload: payload})
 	if err != nil || out == nil || out.FunctionError != nil || out.StatusCode != 200 {
 		return errors.New("trusted ECS completion delivery failed; awaiting native sync failure path")
 	}

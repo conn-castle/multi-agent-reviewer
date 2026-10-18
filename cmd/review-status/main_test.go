@@ -41,7 +41,7 @@ func TestCompletionStartupNamesMalformedConfiguration(t *testing.T) {
 				t.Run(mode+"/"+variable+"/"+bad, func(t *testing.T) {
 					values := map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"definition":{"stage":"review","image":"pinned"}}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`}
 					values[variable] = bad
-					_, err := newHandler(mode, env(values), awsClients{})
+					_, err := testOperationHandler(mode, env(values), awsClients{})
 					var startup *startupError
 					want := "ecs_completion_definitions_invalid"
 					if variable == "MAR_COMPLETION_EXECUTIONS" {
@@ -53,7 +53,7 @@ func TestCompletionStartupNamesMalformedConfiguration(t *testing.T) {
 				})
 			}
 		}
-		_, err := newHandler(mode, env(map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"definition":{"stage":"review","image":"pinned"}}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`, "MAR_COMPLETION_CANARY_EXECUTION": "foreign-prefix-"}), awsClients{})
+		_, err := testOperationHandler(mode, env(map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"definition":{"stage":"review","image":"pinned"}}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`, "MAR_COMPLETION_CANARY_EXECUTION": "foreign-prefix-"}), awsClients{})
 		var startup *startupError
 		if !errors.As(err, &startup) || startup.Reason != "ecs_completion_canary_execution_invalid" {
 			t.Fatalf("untrusted canary namespace accepted: %v", err)
@@ -98,7 +98,7 @@ var githubEnv = map[string]string{"MAR_GITHUB_APP_ID": "17", "MAR_GITHUB_INSTALL
 
 func TestNewHandlerDispatchesByMode(t *testing.T) {
 	t.Run("reconcile-launch needs no GitHub identity", func(t *testing.T) {
-		handler, err := newHandler("reconcile-launch", env(nil), awsClients{})
+		handler, err := testOperationHandler("reconcile-launch", env(nil), awsClients{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,7 +112,7 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 		}
 	})
 	t.Run("admission", func(t *testing.T) {
-		handler, err := newHandler("admission", env(githubEnv), awsClients{})
+		handler, err := testOperationHandler("admission", env(githubEnv), awsClients{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +123,7 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 	// Any other mode value is the reporter, bound to the configured workflow.
 	for _, mode := range []string{"", "report"} {
 		t.Run("reporter "+mode, func(t *testing.T) {
-			handler, err := newHandler(mode, env(githubEnv), awsClients{})
+			handler, err := testOperationHandler(mode, env(githubEnv), awsClients{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,7 +148,7 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	logs := captureLogs(t)
 	objects := &objectStub{}
-	handler, err := newHandler("extraction", env(map[string]string{
+	handler, err := testOperationHandler("extraction", env(map[string]string{
 		"MAR_BUCKET": testBucket, "MAR_EXECUTION_PREFIX": githubEnv["MAR_EXECUTION_PREFIX"],
 	}), awsClients{S3: objects})
 	if err != nil {
@@ -193,7 +193,7 @@ func TestExtractionHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 			t.Fatalf("unusable rejection record: %v", record)
 		}
 	}
-	probeHandler, err := newHandler("extraction", env(map[string]string{
+	probeHandler, err := testOperationHandler("extraction", env(map[string]string{
 		"MAR_BUCKET": testBucket, "MAR_EXECUTION_PREFIX": githubEnv["MAR_EXECUTION_PREFIX"],
 	}), awsClients{S3: objects, SFN: executionStub{input: reportInput(t)}})
 	if err != nil {
@@ -227,7 +227,7 @@ func TestNewHandlerRejectsInvalidGitHubIdentity(t *testing.T) {
 					values[k] = v
 				}
 				values[tc.key] = tc.value
-				handler, err := newHandler(mode, env(values), awsClients{})
+				handler, err := testOperationHandler(mode, env(values), awsClients{})
 				var startup *startupError
 				if handler != nil || !errors.As(err, &startup) || startup.Reason != tc.reason {
 					t.Fatalf("handler=%T err=%v want %s", handler, err, tc.reason)
@@ -498,7 +498,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 		reporting, cancel := context.WithCancel(ctx)
 		defer cancel()
 		parameters := &parameterStub{err: denied, after: cancel}
-		handler, err := newHandler("", env(values), awsClients{S3: &objectStub{bodies: map[string][]byte{}}, SFN: executionStub{input: string(input)}, SSM: parameters})
+		handler, err := testOperationHandler("", env(values), awsClients{S3: &objectStub{bodies: map[string][]byte{}}, SFN: executionStub{input: string(input)}, SSM: parameters})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -518,7 +518,7 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 	})
 	t.Run("admission", func(t *testing.T) {
 		logs := captureLogs(t)
-		handler, err := newHandler("admission", env(values), awsClients{S3: &objectStub{}, SSM: &parameterStub{err: denied}})
+		handler, err := testOperationHandler("admission", env(values), awsClients{S3: &objectStub{}, SSM: &parameterStub{err: denied}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -588,7 +588,7 @@ func TestJoinedReportFailureNamesOnePrimaryFailure(t *testing.T) {
 	// The status read is oversized (primary); retaining the join evidence
 	// fails afterwards as a transfer failure (secondary).
 	stub := &objectStub{listed: []string{key}, bodies: map[string][]byte{key: bytes.Repeat([]byte("a"), maxStatusRead+1)}}
-	handler, err := newHandler("", env(githubEnv), awsClients{S3: stub, SFN: executionStub{input: reportInput(t)}})
+	handler, err := testOperationHandler("", env(githubEnv), awsClients{S3: stub, SFN: executionStub{input: reportInput(t)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -679,7 +679,7 @@ func TestAWSReportingReserveCancellationRetainsOriginalHour(t *testing.T) {
 			<-r.Context().Done()
 		}))
 		client := sfn.New(sfn.Options{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL)})
-		handler, err := newHandler("", env(githubEnv), awsClients{SFN: client})
+		handler, err := testOperationHandler("", env(githubEnv), awsClients{SFN: client})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -718,5 +718,38 @@ func TestRawStageMetadataDoesNotReachStrictDecoders(t *testing.T) {
 		if !deadline.Equal(started.Add(budget)) || strings.Contains(string(raw), "stage_started_at") || !strings.Contains(string(raw), "testrun000000001") {
 			t.Fatalf("deadline=%v raw=%s", deadline, raw)
 		}
+	}
+}
+
+// Operation tests exercise the configured reporter; deployment delivery is
+// independently tested through newHandler's raw SQS public boundary.
+func testOperationHandler(mode string, env func(string) string, c awsClients) (any, error) {
+	h, err := configureHandler(mode, env, c)
+	if report, ok := h.(reportHandler); ok {
+		return report.handle, err
+	}
+	return h, err
+}
+
+func TestDeployedReporterAcceptsOnlySQS(t *testing.T) {
+	logs := captureLogs(t)
+	values := map[string]string{}
+	for key, value := range githubEnv {
+		values[key] = value
+	}
+	values["MAR_STATUS_QUEUE_ARN"] = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
+	client := sfn.New(sfn.Options{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}})
+	handler, err := newHandler("", env(values), awsClients{SFN: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := handler.(func(context.Context, json.RawMessage) error)
+	// A valid execution identity on the old direct boundary must never reach
+	// even DescribeExecution (the nil storage dependencies would fail later).
+	if err := raw(context.Background(), json.RawMessage(`{"execution_arn":"arn:aws:states:us-east-1:123456789012:execution:review:one","task_token":"PRIVATE_CALLBACK"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "status_queue_rejected") || strings.Contains(logs.String(), "PRIVATE_CALLBACK") {
+		t.Fatalf("unsafe rejection logging: %s", logs)
 	}
 }

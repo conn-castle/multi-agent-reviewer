@@ -2,10 +2,10 @@ package install
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -18,11 +18,12 @@ import (
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/release"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 )
 
 // releaseLifecycle is required for existing application stacks. Asset updates
@@ -44,22 +45,21 @@ type releaseTasks interface {
 	DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error)
 	StopTask(context.Context, *ecs.StopTaskInput, ...func(*ecs.Options)) (*ecs.StopTaskOutput, error)
 }
-type releaseReporter interface {
-	Invoke(context.Context, *lambda.InvokeInput, ...func(*lambda.Options)) (*lambda.InvokeOutput, error)
-}
 type releaseCloud struct {
 	updateAPI
 	resources stackResources
 	workflows releaseWorkflows
 	tasks     releaseTasks
-	reporter  releaseReporter
+	sender    statusqueue.Sender
+	receipts  statusqueue.Store
 	// Only a local optimization for listings that lag. Recovery across installer
 	// invocations uses canonical ABORTED execution markers, never a new ledger.
 	stoppedReviews map[string]bool
 }
 type releaseInventory struct {
-	machines, reviews []string
-	cluster, reporter string
+	machines, reviews          []string
+	cluster, reporter          string
+	queueURL, queueARN, bucket string
 }
 
 var releasePollInterval = 5 * time.Second
@@ -73,7 +73,7 @@ func logicalResource(id, construct string) bool {
 }
 
 func inventoryFailure() error {
-	return fail("release_inventory_invalid", "release interruption requires the complete owned inventory: all known workflows, one dedicated cluster, and the Check reporter; inspect stack resources", nil)
+	return fail("release_inventory_invalid", "release interruption requires the complete owned inventory: all known workflows, one dedicated cluster, the Check reporter, and its owned FIFO queue; inspect stack resources (reserved installations require the documented controlled rebuild)", nil)
 }
 
 func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (releaseInventory, error) {
@@ -102,6 +102,19 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 		for _, resource := range page.StackResourceSummaries {
 			kind, logical, physical := aws.ToString(resource.ResourceType), aws.ToString(resource.LogicalResourceId), aws.ToString(resource.PhysicalResourceId)
 			selected, service, prefix := "", "", ""
+			if kind == "AWS::SQS::Queue" && logicalResource(logical, "ReviewStatusQueue") {
+				parsed, err := url.Parse(physical)
+				if result.queueURL != "" || err != nil || parsed.Scheme != "https" || parsed.Host != "sqs."+owner.Region+".amazonaws.com" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil || parsed.RawPath != "" {
+					return result, inventoryFailure()
+				}
+				parts := strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/")
+				if len(parts) != 2 || parts[0] != owner.AccountID || !strings.HasSuffix(parts[1], ".fifo") || !safeName(parts[1], 80) || (resource.ResourceStatus != cfntypes.ResourceStatusCreateComplete && resource.ResourceStatus != cfntypes.ResourceStatusUpdateComplete && resource.ResourceStatus != cfntypes.ResourceStatusUpdateRollbackComplete) {
+					return result, inventoryFailure()
+				}
+				result.queueURL = physical
+				result.queueARN = fmt.Sprintf("arn:aws:sqs:%s:%s:%s", owner.Region, owner.AccountID, parts[1])
+				continue
+			}
 			switch kind {
 			case "AWS::StepFunctions::StateMachine":
 				for name := range expected {
@@ -171,7 +184,7 @@ func (c *releaseCloud) inventory(ctx context.Context, stack *cfntypes.Stack) (re
 			return result, inventoryFailure()
 		}
 	}
-	if result.cluster == "" || result.reporter == "" {
+	if result.cluster == "" || result.reporter == "" || result.queueURL == "" {
 		return result, inventoryFailure()
 	}
 	sort.Strings(result.machines)
@@ -485,24 +498,129 @@ func interruptionCause(id string) string {
 }
 
 func (c *releaseCloud) reportInterruptions(ctx context.Context, stack *cfntypes.Stack, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, releaseStopTimeout)
+	defer cancel()
 	// Called only after ensureStack positively confirms the requested release.
-	// Re-inventory so a replaced reporter is invoked through its current identity.
+	// Re-inventory the owned queue before enqueuing any interruption repair.
 	inventory, err := c.inventory(ctx, stack)
 	if err != nil {
 		return err
 	}
+	assets, err := findStack(ctx, c, "MarAssets")
+	if err != nil {
+		return err
+	}
+	if assets == nil {
+		return fail("release_report_storage_invalid", "owned artifact storage missing; interruption reporting unconfirmed", nil)
+	}
+	if err := checkStack(assets, releaseID(assets)); err != nil {
+		return err
+	}
+	if err := checkAssetBindings(assets, stack); err != nil {
+		return err
+	}
+	for _, parameter := range stack.Parameters {
+		if aws.ToString(parameter.ParameterKey) == "ArtifactsBucket" {
+			inventory.bucket = aws.ToString(parameter.ParameterValue)
+		}
+	}
+	if err := c.verifyReceiptBucket(ctx, assets, stack, inventory.bucket); err != nil {
+		return err
+	}
+	if inventory.queueURL == "" || !artifacts.ValidBucket(inventory.bucket) || c.sender == nil || c.receipts == nil {
+		return fail("release_report_queue_invalid", "owned FIFO queue and canonical artifact storage required; interruption reporting unconfirmed", nil)
+	}
+	// Submit the whole repair batch before waiting: polling a stalled first
+	// delivery must not postpone every later execution's enqueue.
+	var pending []interruptionReport
 	for _, machine := range inventory.reviews {
-		if err := c.reportWorkflowInterruptions(ctx, stack, machine, inventory.reporter, out); err != nil {
+		reports, err := c.enqueueWorkflowInterruptions(ctx, stack, machine, inventory)
+		if err != nil {
 			return err
+		}
+		pending = append(pending, reports...)
+	}
+	for len(pending) > 0 {
+		remaining := pending[:0]
+		for _, report := range pending {
+			receipt, err := statusqueue.LoadReceipt(ctx, c.receipts, inventory.bucket, report.key)
+			if err != nil {
+				return fail("release_report_unconfirmed", "interruption receipt unavailable; keep starts paused and rerun this exact release", err)
+			}
+			if receipt == nil {
+				remaining = append(remaining, report)
+				continue
+			}
+			if !receipt.Matches(report.messageID, report.digest, report.nonce) || receipt.ErrorType != "" {
+				return fail("release_report_failed", "interruption reporting failed or uncertain; keep starts paused and rerun this exact release", nil)
+			}
+			fmt.Fprintln(out, "Reported release interruption:", report.execution)
+		}
+		pending = remaining
+		if len(pending) > 0 {
+			if err := releaseWait(ctx); err != nil {
+				return fail("release_report_unconfirmed", "interruption reporting not confirmed before deadline; enqueue acceptance is not report completion; keep starts paused and rerun this exact release", err)
+			}
 		}
 	}
 	return nil
 }
 
-func (c *releaseCloud) reportWorkflowInterruptions(ctx context.Context, stack *cfntypes.Stack, machine, reporter string, out io.Writer) error {
+// Bind receipt reads to the owned physical asset bucket, not an arbitrary
+// stack output URL or a name supplied by the interruption request.
+func (c *releaseCloud) verifyReceiptBucket(ctx context.Context, assets, app *cfntypes.Stack, bucket string) error {
+	owner, err := arn.Parse(aws.ToString(app.StackId))
+	storage, parse := arn.Parse(aws.ToString(assets.StackId))
+	invalid := func() error {
+		return fail("release_report_storage_invalid", "canonical owned artifact bucket could not be verified; interruption reporting unconfirmed", nil)
+	}
+	if err != nil || parse != nil || storage.Partition != owner.Partition || storage.AccountID != owner.AccountID || storage.Region != owner.Region || storage.Service != "cloudformation" || !strings.HasPrefix(storage.Resource, "stack/MarAssets/") || aws.ToString(assets.StackName) != "MarAssets" || !artifacts.ValidBucket(bucket) {
+		return invalid()
+	}
+	var token *string
+	seen := map[string]bool{}
+	found := false
+	for {
+		page, err := c.resources.ListStackResources(ctx, &cloudformation.ListStackResourcesInput{StackName: assets.StackId, NextToken: token})
+		if err != nil {
+			return awsFailure(ctx, "release_report_storage_invalid", "verify canonical receipt bucket", "CloudFormation", "ListStackResources", "MarAssets", err)
+		}
+		if page == nil {
+			return invalid()
+		}
+		for _, r := range page.StackResourceSummaries {
+			if aws.ToString(r.ResourceType) != "AWS::S3::Bucket" || !logicalResource(aws.ToString(r.LogicalResourceId), "Artifacts") {
+				continue
+			}
+			if found || aws.ToString(r.PhysicalResourceId) != bucket || (r.ResourceStatus != cfntypes.ResourceStatusCreateComplete && r.ResourceStatus != cfntypes.ResourceStatusUpdateComplete && r.ResourceStatus != cfntypes.ResourceStatusUpdateRollbackComplete) {
+				return invalid()
+			}
+			found = true
+		}
+		if aws.ToString(page.NextToken) == "" {
+			break
+		}
+		if seen[*page.NextToken] {
+			return invalid()
+		}
+		seen[*page.NextToken] = true
+		token = page.NextToken
+	}
+	if !found {
+		return invalid()
+	}
+	return nil
+}
+
+type interruptionReport struct {
+	execution, key, messageID, digest, nonce string
+}
+
+func (c *releaseCloud) enqueueWorkflowInterruptions(ctx context.Context, stack *cfntypes.Stack, machine string, inventory releaseInventory) ([]interruptionReport, error) {
+	var reports []interruptionReport
 	ids, err := c.executions(ctx, machine, sfntypes.ExecutionStatusAborted)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	candidates := map[string]bool{}
 	for _, id := range ids {
@@ -521,28 +639,26 @@ func (c *releaseCloud) reportWorkflowInterruptions(ctx context.Context, stack *c
 	for _, id := range ids {
 		current, err := c.execution(ctx, id, machine)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if current.Status == sfntypes.ExecutionStatusRunning {
-			return fail("release_report_unconfirmed", "release installed but interrupted execution state is not yet visible; rerun this exact release to retry reporting", nil)
+			return nil, fail("release_report_unconfirmed", "release installed but interrupted execution state is not yet visible; rerun this exact release to retry reporting", nil)
 		}
 		if current.Status != sfntypes.ExecutionStatusAborted || aws.ToString(current.Error) != release.Interrupted || aws.ToString(current.Cause) != interruptionCause(releaseID(stack)) {
 			continue
 		}
-		payload, _ := json.Marshal(struct {
-			Execution string `json:"execution_arn"`
-		}{id})
-		result, err := c.reporter.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(reporter), InvocationType: lambdatypes.InvocationTypeRequestResponse, Payload: payload})
+		nonce, err := statusqueue.Nonce()
 		if err != nil {
-			return awsFailure(ctx, "release_report_failed", "release installed but interruption reporting failed; rerun this exact release to retry reporting without stopping new work", "Lambda", "Invoke", reporter, err)
+			return nil, fail("release_report_failed", "interruption report identity unavailable", err)
 		}
-		// A successful Invoke HTTP response can still carry a handler failure.
-		// The reporter intentionally skips duplicate/limited runs; its successful
-		// handler return is authoritative, rather than requiring a Check for those.
-		if result == nil || result.StatusCode != 200 || aws.ToString(result.FunctionError) != "" {
-			return fail("release_report_failed", "release installed but interruption reporting failed; rerun this exact release to retry reporting without stopping new work", nil)
+		envelope := statusqueue.Envelope{Version: statusqueue.Version, Kind: "operator", RequestID: nonce, Event: reviewstatus.Event{ExecutionARN: id}}
+		messageID, err := statusqueue.Send(ctx, c.sender, inventory.queueURL, envelope)
+		if err != nil {
+			return nil, fail("release_report_failed", "release installed but interruption enqueue unconfirmed; keep starts paused and rerun this exact release", err)
 		}
-		fmt.Fprintln(out, "Reported release interruption:", id)
+		reports = append(reports, interruptionReport{execution: id,
+			key:       statusqueue.ReceiptKey(inventory.queueARN, messageID, nonce),
+			messageID: messageID, digest: statusqueue.Digest(envelope), nonce: nonce})
 	}
-	return nil
+	return reports, nil
 }

@@ -99,11 +99,11 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.4.1-6385551759245312
+ENV MAR_NATIVE_VERSION=antigravity-1.4.2-4835981233356800
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:e165aa7bccbd1c43e3db4a89f499b6bcf32598ce59b1de6184188cdec4418dab \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.1-6385551759245312/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:6395837ac0e193dd3fe50f1228e1c4aea345ca99636d54404ab7e74397d4091c \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.2-4835981233356800/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \

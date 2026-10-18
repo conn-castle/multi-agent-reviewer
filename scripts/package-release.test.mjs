@@ -243,6 +243,9 @@ test("packages four archives, the release bundle, and matching checksums", { tim
     assert.deepEqual(bootstrap.Resources[fnID].Properties.Code, bundle.application_template.Resources[fnID].Properties.Code);
   }
   assert.ok(Object.keys(bootstrap.Resources).length < 25);
+  assert.equal(Object.values(bootstrap.Resources).some(r=>r.Type.startsWith("AWS::SQS::")||r.Type==="AWS::Lambda::EventSourceMapping"),false,"bootstrap deferred queue");
+  assert.equal(JSON.stringify(bootstrap).includes("MAR_STATUS_QUEUE"),false,"bootstrap deferred queue environment");
+  assert.equal(JSON.stringify(bootstrap).includes("sqs:"),false,"bootstrap deferred queue permissions/dependencies");
   const management=Object.values(bootstrap.Resources).find(r=>r.Type==="AWS::Lambda::Function"&&r.Properties.Environment.Variables.MAR_AUTH_TABLE);
   assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_APP_ID,{Ref:"GitHubAppId"},"App-ID updates must affect a live bootstrap resource");
   assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_INSTALLATION_ID,{Ref:"GitHubInstallationId"});

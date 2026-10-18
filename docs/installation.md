@@ -13,9 +13,12 @@ installation is [proposed design](user-experience.md), not current behavior.
   region supporting the release's Aurora PostgreSQL/Serverless v2 capabilities.
   Use a short-lived administrator deployment identity, such as IAM Identity
   Center / SSO or an assumed role; installation creates IAM roles and policies.
-- **103 available unreserved Lambda concurrency slots** for a fresh installation:
-  one reporting reservation, two management reservations, and AWS's 100-slot
-  unreserved minimum. The installer checks this and does not request increases.
+- **10 available unreserved Lambda concurrency slots** for a fresh installation.
+  No function has a positive reservation. Background status work queues outside
+  Lambda; other functions in the account compete for the same capacity. A quota
+  increase is an optional throughput improvement. The installer checks available
+  unreserved capacity and fails before creating resources if it is unknown or
+  below 10; it does not request increases.
 - Fargate capacity for your enabled reviewers and overlapping runs. The initial
   four-reviewer configuration can run four 1-vCPU review tasks concurrently;
   configurations can enable up to ten reviewer instances. A smaller deterministic
@@ -281,6 +284,9 @@ already claimed head. See the [hosted canary](review-qualification.md#hosted-res
 Download the new packaged binary, then run the same scoped `mar install` command.
 An older installer never fetches newer application code. Existing provider accounts,
 settings, and history stay in place; do not reconnect merely to update.
+The old reserved development installation requires the
+[controlled transition](#maintainer-transition-from-the-sole-reserved-development-installation)
+instead of this ordinary update procedure.
 
 1. Set **reserved concurrency to 0 on both the Webhook and Management Lambda
    functions**, record their previous concurrency settings, and pause CLI/operator
@@ -297,8 +303,10 @@ settings, and history stay in place; do not reconnect merely to update.
 2. Apply the new release. A changed application update force-stops ongoing reviews,
    fixtures, login tasks, and catalog discovery, verifies they stopped, then applies validated changes.
 3. Complete interruption reporting and any exact-release retry before moving to
-   another release. Restore both Lambda functions' previous concurrency settings
-   only after the stack is terminal and interruption reporting finishes. Scheduled
+   another release. For the default unreserved installation, restore both functions
+   with `aws lambda delete-function-concurrency --function-name <owned-function>`
+   only after the stack is terminal and interruption reporting finishes. Do not
+   restore a positive reservation. Scheduled
    refresh events can then retry. Run infrastructure verification and a real PR
    afterward.
 
@@ -318,8 +326,11 @@ identities. Migration refusals are not instructions to delete the installation.
 It is not a general database migration or backwards-compatible rollback engine.
 
 The deployment identity also needs stack resource listing, workflow listing/
-description/stopping, ECS task listing/description/stopping, and reporter Lambda
-invocation permissions. Direct CDK/CloudFormation updates or older installers
+description/stopping, ECS task listing/description/stopping, status FIFO send,
+and artifact receipt read/exact-list permissions. Rejected executable
+plans are deleted; if deletion fails, the installer identifies the plan and
+explicitly warns against executing it. Ordinary updates also refuse changes to
+Webhook or Management's reserved concurrency. Direct CDK/CloudFormation updates or older installers
 bypass interruption safeguards. Use the packaged guarded installer for updates;
 [development](development.md#deployment-and-release) describes maintainer preparation.
 
@@ -383,3 +394,96 @@ preserve before authorizing deletion. See [architecture](architecture.md#runtime
 - [Development and release production](development.md)
 - [CLI upgrade contract](cli-upgrades.md)
 - [Qualification gates and limitations](review-qualification.md)
+
+## Shared Lambda capacity and ordered reporting
+
+ReviewStatus consumes one private SQS FIFO queue, with constant group
+`review-status`, batch size 1 and event-source maximum concurrency 2 (AWS's
+minimum; the single group actually permits one writer). SFN, EventBridge,
+signed Resume requests and installer interruption repair all use that boundary.
+Native reviews remain parallel Fargate work. Public Webhook and Management
+requests still need shared Lambda capacity; arbitrary account traffic can cause
+visible request failures. Retry a failed user action explicitly; no mutation or
+login reset is automatically replayed to hide contention.
+
+The worker timeout is 90 seconds, with at most 70 seconds for work and the
+remaining time for durable delivery receipts and callbacks. Its work clock starts
+on dequeue. Workflow callback waits are at most 1,200 seconds, capped by the
+original execution hour, without a heartbeat timer. One crashed receive can hold
+the whole group for the 540-second visibility timeout (nine minutes). The wait
+allows one such stall plus six worst-case 90-second reports; repeated failures
+or arbitrary backlog can still exhaust it. Reporting then stays visibly unknown
+or unverified, never successful by assumption.
+
+Monitor SQS `ApproximateAgeOfOldestMessage`, visible/in-flight message counts,
+DLQ depth, Lambda Throttles and ERROR logs (`status_queue_*` and
+`review_status_update_failed`). These metrics do not send notifications by
+themselves. Source retention is one day, FIFO DLQ retention 14 days, with ten
+receives before redrive. The artifact bucket retains immutable `status-queue/`
+claims/results beyond that lifetime and denies object deletion. Never log queue
+bodies: workflow task tokens and signed Resume action data are private.
+
+A completed delivery replays only its bounded receipt/callback. A report claim
+without a result means an uncertain effect and never automatically repeats a
+GitHub write. Malformed messages and known report failures are acknowledged and
+logged so they do not block the group for another nine minutes. Failed callback
+transport or unresolved pre-claim infrastructure may cause redelivery. Corrupt
+stored receipts or mismatched claim/receipt identities fail a waiting workflow
+with `ReportFailed.invalid_evidence` and an ERROR log, then acknowledge delivery
+so immutable poison evidence does not block every PR. The stored evidence is
+preserved for explicit reconciliation; acknowledgment never confirms reporting.
+Temporary receipt/claim storage failures still redeliver. A repeated ingress
+nonce with the same complete payload shares its claim/result even when SQS
+assigns a new message ID after the deduplication window. Resume
+controller errors are acknowledged with an actionable `status_queue_resume_failed`
+log and no reporting claim; the existing recovery authority allows an explicit
+retry without holding the shared group. Rejected workflow envelopes with a
+readable callback token fail that task promptly. Transport accepts up to the
+256 KiB Step Functions payload limit. SFN sends are not automatically re-enqueued
+on service errors; they follow the explicit reporting-failure path instead of
+relying on speculative error names or replaying an uncertain send.
+
+For DLQ recovery, first inspect private delivery evidence and reporter logs,
+resolve permissions/capacity, and confirm canonical execution/Check state. Do
+not bulk redrive uncertain claims or change message bodies to force reporting.
+An expired/closed callback cannot resume its SFN task. Use a new explicit repair
+or terminal refresh only after reconciling an uncertain GitHub creation; operator
+repair uses a fresh nonce and polls its own receipt outside Lambda. Enqueue
+acceptance alone never confirms reporting. Successful deliberate no-Check skips
+remain successful. Keep starts paused until interruption reporting is confirmed.
+The installer enqueues the complete interruption batch before polling all pending
+receipts under one bounded 20-minute operation. Arbitrary backlog can still
+exhaust that bound. An explicit rerun uses fresh repair nonces and may report
+previously confirmed executions again; Check identity still comes from canonical
+execution/external-ID reconciliation, not from transport receipts. Reconcile
+uncertain GitHub creation before retrying; this is not exactly-once publication.
+
+## Maintainer transition from the sole reserved development installation
+
+The previous reserved installation is not a zero-pause upgrade target: removing
+Management's reservation during an update can erase an operator's concurrency-0
+pause. Use a separately reviewed admission-stop and rebuild procedure; this is
+not an automatic migration feature. Ordinary updates reject the unsupported
+inventory before asset changes or image copies. No rebuild is performed by
+local verification.
+
+Before any infrastructure change, inventory and export **all** data and
+configuration: S3 objects/versions including frozen inputs and receipts,
+Aurora history with a verified restore, DynamoDB settings/auth/recovery state,
+SSM parameters and SecureStrings, Secrets Manager versions, EFS provider state,
+GitHub App ownership/private key/webhook configuration, deployment provenance,
+retained queues and any undelivered messages, and operational evidence/logs.
+Keep exports private. Record resource identities, counts/checksums, backups and
+restore checks before approving a rebuild. Retained CloudFormation resources
+alone do not prove that all data is preserved. Review imports/bindings and verify
+restored data/configuration before enabling admission. Do not delete the old
+resources until preservation and restored behavior have been independently
+confirmed by the maintainer.
+
+Live qualification is still required at the actual observed regional quota:
+record STS identity and `GetAccountSettings` first. Run six reviewer branches
+with dashboard reads, controlled capacity rejections, backlog drain, delayed
+terminal/refresh events, Check identity uniqueness, Resume and guarded release
+interruption repair. A larger quota or function reservation set to ten does not
+establish behavior in an actual ten-slot account. Native/provider/Fargate quotas
+and end-to-end latency require separate qualification.

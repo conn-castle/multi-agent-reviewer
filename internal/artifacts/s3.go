@@ -172,7 +172,7 @@ func (s *S3) GetExact(ctx context.Context, bucket, key string, dest io.Writer, m
 		return 0, "", err
 	}
 	if written > maxBytes {
-		return 0, "", failure.New(fmt.Sprintf("S3 object %s exceeded the download limit", key))
+		return 0, "", failure.Wrap(fmt.Sprintf("S3 object %s exceeded the download limit", key), ErrSizeLimit)
 	}
 	if _, err := dest.Write(buf.Bytes()); err != nil {
 		if ctx.Err() != nil {

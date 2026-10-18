@@ -35,6 +35,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
@@ -43,6 +44,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -127,6 +129,32 @@ func logStartupFailure(mode string, err error) {
 // newHandler returns the lambda.Start handler for mode. Only the admission and
 // reporter modes need the GitHub App identity.
 func newHandler(mode string, env func(string) string, c awsClients) (any, error) {
+	handler, err := configureHandler(mode, env, c)
+	if err != nil {
+		return nil, err
+	}
+	report, ok := handler.(reportHandler)
+	if !ok {
+		return handler, nil
+	}
+	callbacks, ok := c.SFN.(statusqueue.Callbacks)
+	if !ok || env("MAR_STATUS_QUEUE_ARN") == "" {
+		return nil, &startupError{Reason: "status_queue_configuration_invalid"}
+	}
+	worker := statusqueue.Worker{Store: &artifacts.S3{Client: c.S3}, Bucket: env("MAR_BUCKET"), QueueARN: env("MAR_STATUS_QUEUE_ARN"), Callbacks: callbacks, Resolve: report.resolve, Report: report.handle,
+		Classify: func(err error) string {
+			var typed messages.InvokeResponse_Error
+			if errors.As(err, &typed) {
+				return typed.Type
+			}
+			return "ReportFailed.unclassified"
+		}}
+	return worker.Handle, nil
+}
+
+// configureHandler constructs the existing operation independently of delivery.
+// Only newHandler exposes it to Lambda, behind the SQS boundary for reporting.
+func configureHandler(mode string, env func(string) string, c awsClients) (any, error) {
 	if mode == "ecs-completion" || mode == "ecs-stopped" {
 		var prefixes []string
 		definitions, err := ecscompletion.DecodeDefinitions([]byte(env("MAR_COMPLETION_DEFINITIONS")))
@@ -286,7 +314,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			return reviewstatus.GitHub{Token: token, AppID: appID}, err
 		},
 	}
-	report := reporter.ReportResult
+	var resolve func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error)
 	if env("MAR_RESUME_AUTHORIZER") != "" {
 		executions, ok := c.SFN.(recovery.Executions)
 		if !ok {
@@ -295,7 +323,9 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 		controller := recovery.Controller{Store: reporter.Evidence, Progress: progress, SFN: executions, Tasks: c.ECS, Cluster: env("MAR_CLUSTER_ARN"), Machine: env("MAR_STATE_MACHINE_ARN"), Bucket: bucket, AppID: appID, InstallationID: installation, GitHub: reporter.GitHub,
 			Authorize: func(ctx context.Context, id int64) (bool, error) {
 				raw, _ := json.Marshal(management.PaidAuthorization{SenderID: id})
-				out, err := c.Lambda.Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(env("MAR_RESUME_AUTHORIZER")), Payload: raw})
+				// Authorization only reads the current identity/grant; safe SDK retries
+				// prevent a brief service/network failure from requiring another click.
+				out, err := lambdacapacity.InvokeReadOnly(ctx, c.Lambda, &awslambda.InvokeInput{FunctionName: aws.String(env("MAR_RESUME_AUTHORIZER")), Payload: raw})
 				if err != nil {
 					return false, artifacts.ServiceFailure(ctx, "Lambda", "Invoke", env("MAR_RESUME_AUTHORIZER"), err)
 				}
@@ -322,22 +352,15 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 		reporter.RecordRecoveryCheck = progress.RecordRecoveryCheck
 		reporter.OfferResume = controller.Offer
 		reporter.ManagementURL = env("MAR_MANAGEMENT_URL")
-		report = func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
-			if event.CheckAction != nil {
-				arn, err := controller.Handle(ctx, *event.CheckAction)
-				if err != nil {
-					return reviewstatus.Result{}, err
-				}
-				if arn == "" {
-					return reviewstatus.Result{Status: "ignored"}, nil
-				}
-				event = reviewstatus.Event{ExecutionARN: arn}
+		resolve = func(ctx context.Context, event reviewstatus.Event) (reviewstatus.Event, bool, error) {
+			arn, err := controller.Handle(ctx, *event.CheckAction)
+			if err != nil {
+				return event, false, err
 			}
-			return reporter.ReportResult(ctx, event)
+			return reviewstatus.Event{ExecutionARN: arn}, arn == "", nil
 		}
 	}
-	handler := reportHandler{report: report}
-	return handler.handle, nil
+	return reportHandler{report: reporter.ReportResult, resolve: resolve}, nil
 }
 
 // withInvocation attaches the Lambda request ID so records logged by shared
@@ -382,7 +405,8 @@ func statusReader(objects objectClient, bucket string) func(context.Context, str
 // reportHandler runs reporting once. Dependency retries belong to replay-safe
 // operations; repeating the report can repeat an ambiguous GitHub POST.
 type reportHandler struct {
-	report func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
+	resolve func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error)
+	report  func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
 }
 
 func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {

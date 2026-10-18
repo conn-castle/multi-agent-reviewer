@@ -243,14 +243,30 @@ func TestDestinationMustBeExplicitBeforeAWSAccess(t *testing.T) {
 }
 
 func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
-	for _, wrongAccount := range []bool{true, false} {
-		t.Run(fmt.Sprintf("wrong_account_%t", wrongAccount), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, quota, want string
+		wrongAccount      bool
+	}{
+		{name: "wrong_account", quota: `{"AccountLimit":{"UnreservedConcurrentExecutions":10}}`, want: "does not match", wrongAccount: true},
+		{name: "below_ten", quota: `{"AccountLimit":{"ConcurrentExecutions":1000,"UnreservedConcurrentExecutions":9}}`, want: "Lambda needs at least 10"},
+		{name: "unknown", quota: `{"AccountLimit":{"ConcurrentExecutions":1000}}`, want: "Lambda needs at least 10"},
+		{name: "missing", quota: `{}`, want: "Lambda needs at least 10"},
+		{name: "denied", quota: `denied`, want: "Lambda concurrency could not be checked"},
+		{name: "ten_passes", quota: `{"AccountLimit":{"ConcurrentExecutions":10,"UnreservedConcurrentExecutions":10}}`, want: "set both MAR_RELEASE_USERNAME and MAR_RELEASE_TOKEN"},
+	} {
+		wrongAccount := tc.wrongAccount
+		t.Run(tc.name, func(t *testing.T) {
 			var mutations, cloudCalls int
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "account-settings") {
 					cloudCalls++
 					w.Header().Set("Content-Type", "application/json")
-					fmt.Fprint(w, `{"AccountLimit":{"ConcurrentExecutions":10,"UnreservedConcurrentExecutions":10}}`)
+					if tc.quota == "denied" {
+						w.WriteHeader(403)
+						fmt.Fprint(w, `{"Type":"AccessDeniedException","message":"private"}`)
+					} else {
+						fmt.Fprint(w, tc.quota)
+					}
 					return
 				}
 				_ = r.ParseForm()
@@ -279,11 +295,8 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 			if wrongAccount {
 				account = "999999999999"
 			}
-			err := Install(context.Background(), testBundle(), Options{Account: account, Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
-			want := "Lambda needs 103"
-			if wrongAccount {
-				want = "does not match"
-			}
+			err := Install(context.Background(), testBundle(), Options{Account: account, Region: "us-east-1", Yes: true, ReleaseUsername: "user"}, strings.NewReader(""), io.Discard)
+			want := tc.want
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("expected %q: %v", want, err)
 			}
@@ -668,5 +681,39 @@ func TestInstallDestinationRegistryDenialNamesTargetAndRegistryCall(t *testing.T
 	}
 	if cloud.calls["PutObject"] != 0 {
 		t.Fatal("template uploaded after a failed image copy")
+	}
+}
+
+func TestUnsupportedExistingInstallationRefusesBeforeAssetOrImageWrites(t *testing.T) {
+	var inventoryReads, unexpectedCalls int
+	useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "text/xml")
+		switch r.Form.Get("Action") {
+		case "GetCallerIdentity":
+			fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
+		case "DescribeStacks":
+			name := r.Form.Get("StackName")
+			if name != "MarAssets" && name != "MultiAgentReviewer" {
+				t.Errorf("unexpected stack: %s", name)
+				w.WriteHeader(400)
+				return
+			}
+			fmt.Fprintf(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/owned</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-09-22T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member><member><Key>mar:release-id</Key><Value>old-release</Value></member></Tags><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>owned-artifacts</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Parameters><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>owned-artifacts</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, name, name)
+		case "ListStackResources":
+			inventoryReads++
+			fmt.Fprint(w, `<ListStackResourcesResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><ListStackResourcesResult><StackResourceSummaries/></ListStackResourcesResult></ListStackResourcesResponse>`)
+		default:
+			unexpectedCalls++
+			w.WriteHeader(400)
+		}
+	}))
+	err := Install(context.Background(), testBundle(), Options{Account: "123456789012", Region: "us-east-1", Yes: true}, strings.NewReader(""), io.Discard)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "release_inventory_invalid" {
+		t.Fatalf("unsupported inventory was not refused first: %v", err)
+	}
+	if inventoryReads != 1 || unexpectedCalls != 0 {
+		t.Fatalf("unexpected work before refusal: inventory=%d other=%d", inventoryReads, unexpectedCalls)
 	}
 }

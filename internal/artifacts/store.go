@@ -33,6 +33,9 @@ var ErrConditionalConflict = errors.New("conditional write conflicted")
 // the object is corrupt, tampered with, or different from the intended write.
 var ErrIntegrity = errors.New("artifact integrity check failed")
 
+// ErrSizeLimit means a stored object exceeds the caller's download bound.
+var ErrSizeLimit = errors.New("artifact download size limit exceeded")
+
 // Store is the immutable byte/file artifact boundary.
 type Store interface {
 	HeadBucket(ctx context.Context, bucket string) error

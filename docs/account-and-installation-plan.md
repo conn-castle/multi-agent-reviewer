@@ -258,9 +258,10 @@ owner identity; configuration does not re-resolve the administrator handle.
 Older CLI attempts without those fields retain their legacy recovery path.
 
 Retain preflight checks before substantial deployment: current fresh installs
-need 103 available unreserved Lambda concurrency slots, and native reviewer
-capacity must cover the configured parallel workload. Recalculate that budget
-if adding reserved setup functions; retain existing image/platform validation,
+need 10 available unreserved Lambda concurrency slots, and native reviewer
+capacity must cover the configured parallel workload. No default function has a
+positive reservation; background status work queues and other account functions
+share capacity. A quota increase is optional for throughput. Retain image/platform validation,
 resource ownership and exact-release recovery. Show actionable capacity failures
 and preserve completed work; do not describe an unsubmitted quota increase as
 pending approval or successful installation.
