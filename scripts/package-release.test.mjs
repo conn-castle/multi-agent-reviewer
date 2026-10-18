@@ -252,7 +252,10 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   const policies=Object.values(bootstrap.Resources).filter(r=>r.Type==="AWS::IAM::Policy").flatMap(r=>r.Properties.PolicyDocument.Statement);
   for (const name of ["MultiAgentReviewerInstaller", "MarBrowserInstaller"]) {
     assert.ok(policies.some(s=>s.Action==="states:DescribeExecution"&&s.Resource.some(r=>r["Fn::Sub"].endsWith(`:execution:${name}:*`))),"Native workflow status must support new and existing installations");
+    assert.ok(policies.some(s=>s.Action==="states:ListExecutions"&&s.Resource.some(r=>r["Fn::Sub"].endsWith(`:stateMachine:${name}`))),"Queued bootstrap and manual renewal status requires native workflow history");
   }
+
+  assert.equal(policies.some(s=>(Array.isArray(s.Action)?s.Action:[s.Action]).includes("cloudformation:DescribeStacks")),false,"Manual recovery guidance must not require discovery or guessed names for editable control stacks");
 
   assert.ok(Object.entries(bootstrap.Resources).every(([id,r]) => bundle.application_template.Resources[id]?.Type === r.Type), "bootstrap introduces removable resources");
   assert.equal(Object.values(bootstrap.Resources).some(r=>r.Type.startsWith("AWS::ECS::")||r.Type.startsWith("AWS::RDS::")||r.Type==="AWS::StepFunctions::StateMachine"),false);

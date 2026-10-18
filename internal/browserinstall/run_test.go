@@ -553,3 +553,39 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 		t.Fatal("failure changed frozen identity")
 	}
 }
+
+func TestDownloadAuthorizationFailuresClassifyHTTPStatus(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError, http.StatusServiceUnavailable, http.StatusFound} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			token := strings.Repeat("d", 43)
+			calls := 0
+			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.String() != vendorOrigin+"/api/installation-downloads/bundle" || r.Header.Get("Authorization") != "Bearer "+token {
+					t.Fatal("unexpected authorization request")
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Location": {"https://attacker.invalid/"}}, Body: io.NopCloser(strings.NewReader("secret-bearing upstream exception " + token))}, nil
+			})
+			err := downloadBundle(context.Background(), token, strings.Repeat("a", 64), filepath.Join(t.TempDir(), "bundle.tar"))
+			if err == nil {
+				t.Fatal("failed authorization accepted")
+			}
+			message := err.Error()
+			recovery := strings.Contains(message, "invalid or expired")
+			if recovery != (status == http.StatusUnauthorized) {
+				t.Fatalf("wrong recovery for HTTP %d: %s", status, message)
+			}
+			if !strings.Contains(message, "Retry installation") {
+				t.Fatal("download failure has no saved-installation retry path")
+			}
+			if !strings.Contains(message, fmt.Sprintf("HTTP %d", status)) {
+				t.Fatal("status missing from error")
+			}
+			if calls != 1 || strings.Contains(message, token) || strings.Contains(message, "secret-bearing") || strings.Contains(message, "attacker.invalid") {
+				t.Fatal("failure followed a redirect or leaked an upstream body")
+			}
+		})
+	}
+}

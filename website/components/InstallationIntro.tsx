@@ -282,12 +282,35 @@ export default function InstallationIntro({
                   installation. Its identity and use declaration are retained.{" "}
                   <a href="/account#installations">Manage installations</a>
                 </p>
-                <details>
+                <p className="install-aws-note">
+                  Before retrying, check the setup stack in AWS CloudFormation.
+                  If MultiAgentReviewerSetup (MarBrowserSetup for an older
+                  installation) is ROLLBACK_COMPLETE, delete only that failed
+                  setup stack, then continue below. Keep a successful setup
+                  stack and use its setup-link renewal steps instead. Existing
+                  application and storage stacks are retained.
+                </p>
+                <details id="setup-link-renewal">
                   <summary>Renew an expired setup link in AWS</summary>
                   <p>
-                    If your setup stack already completed, keep it and its
-                    original administrator and release. Open its Workflow
-                    output, select MultiAgentReviewerInstaller in Step Functions
+                    Use these steps only after the initial AWS setup stack is
+                    CREATE_COMPLETE or UPDATE_COMPLETE and cached the release. A
+                    retained cache alone does not prove the stack succeeded.
+                    Confirm no installation workflow execution is running. Keep
+                    the existing stack, its original administrator and release.
+                  </p>
+                  <p>
+                    If initial setup failed, even after caching the release,
+                    inspect the workflow and build logs and correct the failure.
+                    If the setup stack is ROLLBACK_COMPLETE, delete only that
+                    rolled-back setup stack, then choose Retry installation on
+                    your saved installation in MAR for fresh download
+                    authorization. Keep a successful setup stack and the
+                    separate application and storage stacks.
+                  </p>
+                  <p>
+                    For a successful setup stack, open its Workflow output,
+                    select MultiAgentReviewerInstaller in Step Functions
                     (MarBrowserInstaller for an earlier installation), and
                     choose Start execution with this non-secret input:
                   </p>
@@ -312,10 +335,11 @@ export default function InstallationIntro({
                   </pre>
                   <p>
                     After the execution succeeds, reopen ContinueSetup in your
-                    existing stack&apos;s Outputs. This renews its limited link
-                    using the release cached in your AWS account. It preserves
-                    GitHub, credentials and setup progress. Use Continue to AWS
-                    below only when creating the starter stack.
+                    existing stack&apos;s Outputs. This renews setup access for
+                    another 24 hours using the release cached in your AWS
+                    account. It preserves GitHub, credentials and setup
+                    progress. For a successful setup stack, renew access here
+                    instead of using Continue to AWS to create another stack.
                   </p>
                 </details>
               </>
@@ -563,6 +587,28 @@ export default function InstallationIntro({
                 permissions, and approve the stack. We never request your AWS
                 access keys or a role in your account.
               </p>
+              <p className="install-aws-note">
+                Download authorization expires <strong>8 hours</strong> after
+                Continue to AWS. If it expires before AWS downloads the release,
+                check whether a setup stack already exists. If it is
+                ROLLBACK_COMPLETE, delete only that rolled-back setup stack
+                (MultiAgentReviewerSetup, or MarBrowserSetup for an older
+                installation) first. Then open your{" "}
+                <a href="/account#installations">saved installation</a> and
+                choose Retry installation for fresh download authorization. Keep
+                a successful setup stack and the separate application and
+                storage stacks.
+              </p>
+              <p className="install-aws-note">
+                Initial GitHub setup authorization expires{" "}
+                <strong>24 hours</strong> after AWS creates it during setup,
+                before ContinueSetup becomes available. If it expires after AWS
+                setup completes, return to your saved installation in MAR for
+                setup-link renewal steps. For a successful setup stack, use
+                those steps instead of creating another stack with Continue to
+                AWS.
+              </p>
+
               <p className="install-aws-note">
                 AWS usage is billed separately.{" "}
                 <a href="#installation-costs">See AWS costs and requirements</a>

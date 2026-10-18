@@ -216,11 +216,12 @@ export async function handleInstallationDownload(
         message: "A temporary installation authorization is required.",
       });
     const saved = await deps.load(digest(authorization.slice(7)));
+    // Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
     if (!saved || saved.expiresAt <= Math.floor(deps.now() / 1000))
       return json(401, {
         error: "download_expired",
         message:
-          "Installation download authorization expired. Restart from the signed-in website; existing AWS setup is retained.",
+          "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration.",
       });
     if (!validRelease(saved.release))
       throw new Error("Saved installation release is invalid.");

@@ -40,8 +40,12 @@ func downloadBundle(ctx context.Context, token, want, path string) error {
 		return fmt.Errorf("private download authorization unavailable (%T)", err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		return fmt.Errorf("private download authorization failed (HTTP %d); restart installation from the signed-in MAR website if the authorization expired", response.StatusCode)
+	// Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
+	if response.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("private download authorization is invalid or expired (HTTP %d); download access lasts 8 hours; if the setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE, delete only that rolled-back setup stack, then open your saved installation in MAR and choose Retry installation; keep a successful setup stack and existing application configuration", response.StatusCode)
+	}
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("private download authorization failed (HTTP %d); installation downloads are unavailable or were rejected; inspect the workflow and build logs; for a temporary service failure, wait for service recovery, then if the setup stack is ROLLBACK_COMPLETE delete only that rolled-back setup stack and open your saved installation in MAR to choose Retry installation for fresh 8-hour download authorization; keep a successful setup stack and the separate application and storage stacks", response.StatusCode)
 	}
 	var grant downloadGrant
 	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&grant) != nil || grant.SHA256 != want || grant.Bytes <= 0 || grant.Bytes > maxBundleBytes {

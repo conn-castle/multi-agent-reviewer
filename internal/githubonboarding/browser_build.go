@@ -17,6 +17,7 @@ import (
 )
 
 type BrowserBuilds interface {
+	ListExecutions(context.Context, *sfn.ListExecutionsInput, ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error)
 	StartExecution(context.Context, *sfn.StartExecutionInput, ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
 	DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
 }
@@ -129,6 +130,35 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		return "", err
 	}
 	prefix := strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":"
+	// The workflow history includes manual renewals and builds still queued
+	// before a worker can update the saved execution ARN. Do not infer absence
+	// of active work from github/complete request records or a stale SSM ARN.
+	var newest *sfn.DescribeExecutionOutput
+	for _, filter := range []types.ExecutionStatus{types.ExecutionStatusRunning, ""} {
+		listed, err := client.ListExecutions(ctx, &sfn.ListExecutionsInput{StateMachineArn: aws.String(machine), StatusFilter: filter, MaxResults: 1})
+		var missing *types.StateMachineDoesNotExist
+		if errors.As(err, &missing) {
+			return "WORKFLOW_MISSING", nil
+		}
+		if err != nil {
+			return "", awsFailure(ctx, "setup_workflow_unavailable", "StepFunctions", "ListExecutions", "installation workflow", err, "Installation workflow history could not be checked (%s)")
+		}
+		if listed == nil {
+			return "", fail("setup_workflow_invalid", "AWS returned no installation workflow history", nil)
+		}
+		for _, execution := range listed.Executions {
+			if !strings.HasPrefix(aws.ToString(execution.ExecutionArn), prefix) || execution.StartDate == nil {
+				return "", fail("setup_workflow_invalid", "AWS returned invalid installation workflow history", nil)
+			}
+			if execution.Status == types.ExecutionStatusRunning {
+				return "RUNNING", nil
+			}
+			if filter == types.ExecutionStatusRunning {
+				return "", fail("setup_workflow_invalid", "AWS returned a non-running execution for active installation work", nil)
+			}
+			newest = &sfn.DescribeExecutionOutput{ExecutionArn: execution.ExecutionArn, StartDate: execution.StartDate, Status: execution.Status}
+		}
+	}
 	ids := []string{}
 	seen := map[string]bool{}
 	var id string
@@ -156,7 +186,6 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 			seen[attempt.ID] = true
 		}
 	}
-	var newest *sfn.DescribeExecutionOutput
 	for _, id := range ids {
 		if !strings.HasPrefix(id, prefix) {
 			return "", fail("setup_workflow_invalid", "Installation execution belongs to another workflow", nil)
@@ -178,6 +207,9 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		if execution.StartDate == nil {
 			return "", fail("setup_workflow_invalid", "Installation execution has no start time", nil)
 		}
+		if execution.Status == types.ExecutionStatusRunning {
+			return "RUNNING", nil
+		}
 		if newest == nil || execution.StartDate.After(*newest.StartDate) {
 			newest = execution
 		}
@@ -191,5 +223,10 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 	if pending > 0 && pending >= newest.StartDate.Unix() {
 		return "START_UNCONFIRMED", nil
 	}
-	return string(newest.Status), nil
+	switch newest.Status {
+	case types.ExecutionStatusSucceeded, types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
+		return string(newest.Status), nil
+	default:
+		return "", fail("setup_workflow_invalid", "AWS returned an unknown installation execution state", nil)
+	}
 }

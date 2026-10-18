@@ -38,6 +38,7 @@ export function bootstrapTemplate(application) {
         'multi-agent-reviewer/github-app/onboarding/*/result', 'multi-agent-reviewer/github-app/onboarding/*/complete', 'multi-agent-reviewer/github-app/onboarding/*/conversion',
       ].map(path => ({ 'Fn::Sub': `arn:\${AWS::Partition}:ssm:\${AWS::Region}:\${AWS::AccountId}:parameter/${path}` })) },
       { Effect: 'Allow', Action: 'states:StartExecution', Resource: ['MultiAgentReviewerInstaller', 'MarBrowserInstaller'].map(name => ({ 'Fn::Sub': `arn:\${AWS::Partition}:states:\${AWS::Region}:\${AWS::AccountId}:stateMachine:${name}` })) },
+      { Effect: 'Allow', Action: 'states:ListExecutions', Resource: ['MultiAgentReviewerInstaller', 'MarBrowserInstaller'].map(name => ({ 'Fn::Sub': `arn:\${AWS::Partition}:states:\${AWS::Region}:\${AWS::AccountId}:stateMachine:${name}` })) },
       { Effect: 'Allow', Action: 'states:DescribeExecution', Resource: ['MultiAgentReviewerInstaller', 'MarBrowserInstaller'].map(name => ({ 'Fn::Sub': `arn:\${AWS::Partition}:states:\${AWS::Region}:\${AWS::AccountId}:execution:${name}:*` })) },
       { Effect: 'Allow', Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:Query'], Resource: { 'Fn::GetAtt': [table, 'Arn'] } },
     ] : [];

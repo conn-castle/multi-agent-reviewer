@@ -39,7 +39,15 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
    unchanged. Connection checks do not start reviews or prove remaining usage.
 
 The setup form uses friendly parameter labels, grouped prefilled details and
-explanations for each verification or temporary authorization value. New
+explanations for each verification or temporary authorization value. Download
+authorization expires eight hours after **Continue to AWS**. Initial GitHub setup
+authorization expires 24 hours after AWS creates it during setup, before
+ContinueSetup becomes available; renewing setup access starts a new 24-hour
+window. The website and AWS parameter descriptions state these lifetimes and
+their distinct recovery paths: retry the saved installation in MAR for expired
+downloads; renew setup access through the existing AWS workflow for an expired
+setup link.
+Expiration retains existing AWS resources and completed configuration. New
 installations have no separate editable administrator username. Release metadata
 marks installer interface version 2; saved releases without that marker retain
 the original MarBrowserSetup and AdminLogin handoff when retried. The older
@@ -144,8 +152,9 @@ execution permits a fresh attempt. The workflow reports the verified bootstrap o
 Bootstrap verifies a private release archive, imports all nine pinned images
 into customer ECR, and caches its checksum-pinned worker and release manifest in
 customer S3. GitHub/completion phases use customer caches, without vendor access
-or expired-download dependence. The workflow's current execution state is read for progress, so stopped or
-timed-out work cannot look indefinitely active based on a stale progress row.
+or expired-download dependence. The workflow's native execution history
+(including manual renewals and queued bootstrap builds) and saved execution/request identities are read for progress.
+Stopped or timed-out work cannot look indefinitely active based on a stale progress row.
 
 The endpoint-only application template is derived from the canonical full
 template. It retains the same function, URL, role, log, auth-table and Outputs
@@ -163,11 +172,19 @@ customer AWS authority: use the workflow/build links in the starter Outputs to i
 If initial stack creation rolls back, its fixed control resources are released
 instead of permanently blocking recreation; correct the underlying quota,
 permission or download failure and recreate the failed starter stack with the
-same release and administrator. Existing application/storage/settings are
+same release and administrator. If the setup stack is `ROLLBACK_COMPLETE`, delete
+only that rolled-back setup stack (`MultiAgentReviewerSetup`, or `MarBrowserSetup`
+for an older release) before choosing **Retry installation** in MAR. Keep a
+successful setup stack and the separate application/storage stacks. AWS permits
+only deletion of a `ROLLBACK_COMPLETE` stack; see its
+[stack status reference](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/view-stack-events.html#cfn-console-view-stack-data-resources-status-codes). Existing application/storage/settings are
 separate and remain preserved. An AWS-authorized bootstrap rebuild may renew the limited setup link;
 it cannot change the frozen administrator, release, selected App or credentials.
-If a successful starter's limited setup link has expired, keep the starter stack.
-Open its **Workflow** output, select **MultiAgentReviewerInstaller** (or **MarBrowserInstaller** for an earlier installation) in Step Functions,
+Setup-link renewal requires a completed bootstrap and its verified customer
+cache. If a successful starter's limited setup link has expired, keep the starter
+stack, confirm its status is `CREATE_COMPLETE` or `UPDATE_COMPLETE`, and confirm
+no installation workflow execution is running. A retained cache alone does not
+prove the setup stack succeeded. Open its **Workflow** output, select **MultiAgentReviewerInstaller** (or **MarBrowserInstaller** for an earlier installation) in Step Functions,
 and choose **Start execution** with this non-secret input:
 
 ```json
@@ -179,8 +196,13 @@ bootstrap reuses its approved project environment and verified customer cache,
 renews the same limited token's expiration, and retains all App/configuration
 state. This needs customer AWS authority and no new vendor download. Do not
 delete a successful starter or try to create another stack with its fixed names.
-If bootstrap never completed and no cache exists, correct the original failure
-and use the original release/administrator and a fresh download authorization.
+If bootstrap or its CloudFormation callback failed, even after caching, inspect
+the workflow/build logs and correct the original failure. If the setup stack is `ROLLBACK_COMPLETE`,
+delete only that rolled-back setup stack, then open the saved installation in
+MAR and choose **Retry installation** for fresh download authorization using the
+original release and administrator. Keep a successful setup stack and the separate
+application/storage stacks. Do not start a cache-based renewal while initial
+bootstrap is running or before it completes.
 Once GitHub is configured, sign in as the approved owner to confirm/retry
 completion. Do not create another App to bypass an unknown conversion outcome.
 A conversion attempt binds to one manifest code; uncertain conversion state is

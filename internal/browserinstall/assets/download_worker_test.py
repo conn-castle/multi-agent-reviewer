@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import Mock, mock_open, patch
 
 
@@ -40,8 +41,8 @@ class DownloadWorker(unittest.TestCase):
         self.environment = {"MAR_WORKER_SHA256": SHA, "MAR_RELEASE_ID": "a" * 64,
                             "MAR_DOWNLOAD_TOKEN": "s" * 43, "MAR_EXPECTED_ACCOUNT": "123456789012"}
 
-    def run_worker(self, grant=None, body=None):
-        self.opener.open.side_effect = [io.BytesIO(json.dumps(self.grant if grant is None else grant).encode()),
+    def run_worker(self, grant=None, body=None, error=None):
+        self.opener.open.side_effect = [error] if error is not None else [io.BytesIO(json.dumps(self.grant if grant is None else grant).encode()),
                                         io.BytesIO(WORKER) if body is None else body]
         with patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=lambda _: self.aws),
                                       "botocore.exceptions": types.SimpleNamespace(ClientError=ClientError)}), \
@@ -88,6 +89,27 @@ class DownloadWorker(unittest.TestCase):
         self.assertEqual(failure.exception.code, 1)
         self.assertIn("RuntimeError", self.logs.getvalue())
         self.execute.assert_not_called()
+
+    def test_http_failures_report_status_and_only_401_offers_authorization_recovery(self):
+        for status in (401, 403, 500, 503):
+            with self.subTest(status=status):
+                self.logs.seek(0)
+                self.logs.truncate(0)
+                self.execute.reset_mock()
+                secret = "upstream-sensitive-response-" + self.environment["MAR_DOWNLOAD_TOKEN"]
+                error = HTTPError(URL, status, secret, {}, io.BytesIO(secret.encode()))
+                with self.assertRaises(SystemExit) as failure:
+                    self.run_worker(error=error)
+                self.assertEqual(failure.exception.code, 1)
+                event = json.loads(self.logs.getvalue())
+                self.assertEqual(event["event"], "browser_worker_download_failed")
+                self.assertEqual(event["error_type"], "HTTPError")
+                self.assertEqual(event["http_status"], status)
+                self.assertEqual("message" in event, status == 401)
+                self.assertNotIn(secret, self.logs.getvalue())
+                self.assertNotIn(URL, self.logs.getvalue())
+                self.execute.assert_not_called()
+                self.assertFalse(Path("worker").exists())
 
     def test_customer_cache_verifies_worker_without_vendor_download(self):
         self.aws.get_parameter.side_effect = None

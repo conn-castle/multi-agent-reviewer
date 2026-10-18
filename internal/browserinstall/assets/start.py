@@ -65,7 +65,7 @@ def failure_handler(event, _context):
     except ClientError as error:
         if error.response["Error"]["Code"] != "ParameterNotFound":
             raise RuntimeError("Bootstrap outcome could not be read") from None
-        respond(event, "FAILED", "AWS installation work failed. Inspect the workflow and build logs, correct the cause, then restart installation from the MAR website. Completed configuration is retained.")
+        respond(event, "FAILED", "AWS installation work failed. Inspect the workflow and build logs, correct the cause, then, if the setup stack is ROLLBACK_COMPLETE, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) and open your saved installation in MAR to choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained.")
         return {"Status": "FAILED"}
     verified = json.loads(result["Parameter"]["Value"])
     if verified.get("RequestId") != request_id or not verified.get("SetupURL", "").startswith("https://"):

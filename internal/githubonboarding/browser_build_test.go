@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +49,8 @@ const testInstallMachine = "arn:aws:states:us-east-1:123456789012:stateMachine:M
 
 type buildAPI struct {
 	executions                     map[string]*sfn.DescribeExecutionOutput
+	history                        []types.ExecutionListItem
+	listError                      error
 	names                          []string
 	failResponse, beforeAcceptance bool
 }
@@ -70,6 +75,26 @@ func (b *buildAPI) StartExecution(_ context.Context, in *sfn.StartExecutionInput
 		return nil, errors.New("response was lost after AWS accepted the execution")
 	}
 	return &sfn.StartExecutionOutput{ExecutionArn: aws.String(id)}, nil
+}
+func (b *buildAPI) ListExecutions(_ context.Context, in *sfn.ListExecutionsInput, _ ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error) {
+	if b.listError != nil {
+		return nil, b.listError
+	}
+	items := append([]types.ExecutionListItem{}, b.history...)
+	for _, execution := range b.executions {
+		items = append(items, types.ExecutionListItem{ExecutionArn: execution.ExecutionArn, StartDate: execution.StartDate, Status: execution.Status})
+	}
+	filtered := items[:0]
+	for _, item := range items {
+		if in.StatusFilter == "" || in.StatusFilter == item.Status {
+			filtered = append(filtered, item)
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool { return filtered[i].StartDate.After(*filtered[j].StartDate) })
+	if len(filtered) > int(in.MaxResults) {
+		filtered = filtered[:in.MaxResults]
+	}
+	return &sfn.ListExecutionsOutput{Executions: filtered}, nil
 }
 func (b *buildAPI) DescribeExecution(_ context.Context, in *sfn.DescribeExecutionInput, _ ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
 	if result := b.executions[aws.ToString(in.ExecutionArn)]; result != nil {
@@ -153,5 +178,110 @@ func TestBrowserBuildAllowsExistingWorkflowAndRejectsUnrelatedWorkflow(t *testin
 				t.Fatalf("approved workflow could not start: %v", err)
 			}
 		})
+	}
+}
+
+// Exercise the native workflow reader through HTTP with saved metadata that
+// predates queued/manual work. Cache presence permits conditional help, never
+// an assertion that the customer's actual control stack completed.
+func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	release := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, action        string
+		native              types.ExecutionStatus
+		listErr             error
+		cacheMissing, steps bool
+		code                int
+	}{
+		{name: "queued bootstrap unseen by worker", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
+		{name: "manual renewal unseen by saved ARN", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
+		{name: "older active renewal despite newer completed work", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
+		{name: "retained cache after failed bootstrap", native: types.ExecutionStatusFailed, action: "First check your actual setup stack", steps: true, code: 200},
+		{name: "successful workflow is not proof of stack success", native: types.ExecutionStatusSucceeded, action: "First check your actual setup stack", steps: true, code: 200},
+		{name: "removed workflow", listErr: &types.StateMachineDoesNotExist{}, action: "Retry installation", code: 200},
+		{name: "history denied", listErr: errors.New("sensitive upstream history body"), action: "could not be checked", code: 503},
+		{name: "missing cache", native: types.ExecutionStatusSucceeded, cacheMissing: true, action: "Retry installation", code: 200},
+		{name: "unknown workflow state", native: types.ExecutionStatus("UNKNOWN"), action: "could not be checked", code: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &connectSSM{values: map[string]string{}}
+			prefix := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":"
+			values := map[string]any{"workflow": testInstallMachine, "execution": prefix + "github-old", "progress": BrowserProgress{Phase: "connect_github", Release: release}, "attempt": BrowserAttempt{Expires: now.Unix()}}
+			if !tc.cacheMissing {
+				values["cache"] = map[string]string{"Release": release}
+			}
+			for key, value := range values {
+				if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{prefix + "github-old": {ExecutionArn: aws.String(prefix + "github-old"), StartDate: aws.Time(now.Add(-time.Hour)), Status: types.ExecutionStatusSucceeded}}, listError: tc.listErr}
+			if tc.native != "" {
+				api.history = []types.ExecutionListItem{{ExecutionArn: aws.String(prefix + "manual-renewal"), StartDate: aws.Time(now.Add(-time.Minute)), Status: tc.native}}
+			}
+			if tc.name == "older active renewal despite newer completed work" {
+				api.history[0].StartDate = aws.Time(now.Add(-2 * time.Hour))
+			}
+			store := &buildStore{records: map[string]management.Record{}}
+			h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(ctx context.Context) (string, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://customer.example/setup", nil))
+			body := w.Body.String()
+			if w.Code != tc.code || !strings.Contains(body, tc.action) || strings.Contains(body, "setup-link-renewal") != tc.steps {
+				t.Fatalf("wrong recovery HTTP %d: %s", w.Code, body)
+			}
+			if tc.steps {
+				_, after, _ := strings.Cut(body, `<p role="status">`)
+				status, _, _ := strings.Cut(after, "</p>")
+				for _, condition := range []string{"CREATE_COMPLETE", "UPDATE_COMPLETE", "ROLLBACK_COMPLETE", "Retry installation"} {
+					if !strings.Contains(status, condition) {
+						t.Fatalf("status omits the immediate conditional recovery choice %q: %s", condition, status)
+					}
+				}
+				if strings.Contains(status, "Renew access using the AWS steps below") {
+					t.Fatal("cache alone produced unconditional renewal advice")
+				}
+			}
+			if strings.Contains(body, "sensitive upstream") {
+				t.Fatal("upstream error body exposed")
+			}
+		})
+	}
+}
+
+func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	release := strings.Repeat("a", 64)
+	token := strings.Repeat("s", 43)
+	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	for key, value := range map[string]any{"workflow": testInstallMachine, "identity": BrowserIdentity{Release: release, Admin: management.User{ID: 77, Login: "admin", Type: "User"}}, "selection": Owner{ID: 42, Login: "org", Type: "Organization"}, "progress": BrowserProgress{Phase: "connecting_github", Release: release}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}} {
+		if err := WriteSetup(ctx, p, key, value, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, beforeAcceptance: true}
+	store := &buildStore{records: map[string]management.Record{}}
+	start := func(ctx context.Context) error { return StartBrowserBuild(ctx, api, p, store, release, "github") }
+	if err := start(ctx); err == nil {
+		t.Fatal("test did not leave an unconfirmed request")
+	}
+	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Start: start, Status: func(ctx context.Context) (string, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
+	get := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+	get.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+	view := httptest.NewRecorder()
+	h.ServeHTTP(view, get)
+	if view.Code != 200 || !strings.Contains(view.Body.String(), "Reconcile GitHub setup") || strings.Contains(view.Body.String(), "Installation work stopped") {
+		t.Fatalf("unconfirmed request lacks safe reconciliation: %s", view.Body.String())
+	}
+	post := httptest.NewRequest("POST", "https://customer.example/setup/owner", strings.NewReader("retry=yes"))
+	post.Header.Set("Origin", "https://customer.example")
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	post.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+	result := httptest.NewRecorder()
+	h.ServeHTTP(result, post)
+	if result.Code != 303 || len(api.executions) != 1 || len(api.names) != 2 || api.names[0] != api.names[1] {
+		t.Fatalf("reconciliation did not reuse the same immutable execution: HTTP %d, names %v", result.Code, api.names)
 	}
 }

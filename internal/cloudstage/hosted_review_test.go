@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -34,7 +35,10 @@ func hostedSnapshot(t *testing.T) *memStore {
 	ctx := context.Background()
 	work := t.TempDir()
 	repo := filepath.Join(work, "git")
-	base, err := initFixtureRepo(ctx, repo)
+	// Keep production errors secret-safe while retaining bounded native Git
+	// diagnostics for this isolated, credential-free test repository.
+	runner := diagnosticGitRunner(t)("")
+	base, err := initFixtureRepoWithRunner(ctx, repo, runner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,10 +46,8 @@ func hostedSnapshot(t *testing.T) *memStore {
 		t.Fatal(err)
 	}
 	git := func(args ...string) string {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=Fixture", "GIT_AUTHOR_EMAIL=fixture@example.test", "GIT_COMMITTER_NAME=Fixture", "GIT_COMMITTER_EMAIL=fixture@example.test"}
-		out, err := cmd.Output()
+		env := []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=Fixture", "GIT_AUTHOR_EMAIL=fixture@example.test", "GIT_COMMITTER_NAME=Fixture", "GIT_COMMITTER_EMAIL=fixture@example.test"}
+		out, err := runner(ctx, "git", args, githubcli.RunOpts{Dir: repo, Env: env, ManageProcessGroup: true})
 		if err != nil {
 			t.Fatalf("git %v: %v", args, err)
 		}

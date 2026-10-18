@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import urllib.request
+import urllib.error
 from botocore.exceptions import ClientError
 
 
@@ -62,6 +63,12 @@ def get_worker():
 try:
     get_worker()
 except Exception as error:
-    print(json.dumps({"event": "browser_worker_download_failed", "error_type": type(error).__name__}))
+    failure = {"event": "browser_worker_download_failed", "error_type": type(error).__name__}
+    if isinstance(error, urllib.error.HTTPError):
+        failure["http_status"] = error.code
+        # Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
+        if error.code == 401:
+            failure["message"] = "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration."
+    print(json.dumps(failure))
     sys.exit(1)
 os.execv("./worker", ["./worker"])

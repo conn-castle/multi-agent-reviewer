@@ -8,11 +8,12 @@ export function browserStarter() {
   const sub = expr => ({ 'Fn::Sub': expr });
   const get = (id, attr) => ({ 'Fn::GetAtt': [id, attr] });
   const installerName = 'MultiAgentReviewerInstaller';
+  // Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
   const fields = {
     AdminID: ['GitHub administrator user ID', 'Set by MAR from the GitHub account you confirmed. This account controls your installation dashboard. Changing this value selects a different administrator.'],
     InstallationID: ['Installation identifier', 'Set by MAR to connect this installation to your saved setup. Leave unchanged.'],
-    DownloadToken: ['Temporary download authorization', 'Allows this installer to download the selected release. Leave unchanged and keep private; this is not an AWS or provider credential.'],
-    SetupToken: ['Temporary setup authorization', 'Allows the initial GitHub setup page to open. Leave unchanged and keep private; GitHub sign-in is still required to administer the installation.'],
+    DownloadToken: ['Temporary download authorization', 'Valid for 8 hours after Continue to AWS. If it expires before downloads begin, first delete only a ROLLBACK_COMPLETE setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and separate application/storage stacks. Leave unchanged and keep private; this is not an AWS or provider credential.'],
+    SetupToken: ['Temporary setup authorization', 'Valid for 24 hours from creation during AWS setup, before ContinueSetup becomes available. If it expires after initial AWS setup completes and caches the release, confirm no installation workflow is running, then renew access through the Workflow output and reopen ContinueSetup. If initial setup failed, inspect workflow/build logs; delete only a ROLLBACK_COMPLETE setup stack and choose Retry installation in your saved MAR installation for fresh download access. Existing configuration is retained. Leave unchanged and keep private; GitHub sign-in is still required.'],
     ReleaseID: ['Software release identifier', 'Identifies the exact software release selected by MAR. Leave unchanged.'],
     WorkerSHA256: ['Installer verification checksum', 'Verifies the downloaded installation program before AWS runs it. Leave unchanged.'],
     BundleSHA256: ['Release verification checksum', 'Verifies the downloaded software release before installation. Leave unchanged.'],
@@ -89,7 +90,7 @@ export function browserStarter() {
       Starter:{Type:'AWS::Lambda::Function',Properties:{Runtime:'python3.13',Handler:'index.handler',Role:get('StarterRole','Arn'),Timeout:60,Environment:{Variables:{MAR_INSTALL_WORKFLOW:ref('InstallWorkflow')}},Code:{ZipFile:asset('start.py')}}},
       Installation:{Type:'Custom::BrowserInstallation',Properties:{ServiceToken:get('Starter','Arn'),ServiceTimeout:3600,Release:ref('ReleaseID'),Administrator:ref('AdminID'),InstallationID:ref('InstallationID'),DownloadToken:ref('DownloadToken'),SetupToken:ref('SetupToken')}},
     },
-    Outputs:{Workflow:{Description:'View installation progress or recover setup in the MultiAgentReviewerInstaller workflow.',Value:sub('https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}')},ContinueSetup:{Description:'Continue installation: open this temporary link to connect GitHub, then sign in with the approved administrator account.',Value:get('Installation','SetupURL')},Builds:{Description:'View installation logs. Resume setup from your dashboard after correcting a failure.',Value:sub(`https://\${AWS::Region}.console.aws.amazon.com/codesuite/codebuild/projects/${installerName}/history?region=\${AWS::Region}`)}},
+    Outputs:{Workflow:{Description:'View installation progress or recover setup in the MultiAgentReviewerInstaller workflow.',Value:sub('https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}')},ContinueSetup:{Description:'Open this link to connect GitHub, then sign in as the approved administrator. Setup access expires after 24 hours from creation during setup; after successful bootstrap, renew it through the Workflow output when no installation execution is running.',Value:get('Installation','SetupURL')},Builds:{Description:'View installation logs. Resume setup from your dashboard after correcting a failure.',Value:sub(`https://\${AWS::Region}.console.aws.amazon.com/codesuite/codebuild/projects/${installerName}/history?region=\${AWS::Region}`)}},
   };
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
