@@ -113,8 +113,8 @@ class DownloadWorker(unittest.TestCase):
 
     def test_customer_cache_verifies_worker_without_vendor_download(self):
         self.aws.get_parameter.side_effect = None
-        self.aws.get_parameter.return_value = {"Parameter": {"Value": json.dumps({
-            "Release": "a" * 64, "WorkerSHA": SHA, "Bucket": "customer-cache", "WorkerKey": "worker"})}}
+        self.aws.get_parameter.side_effect = lambda Name, **_: {"Parameter": {"Value": json.dumps({
+            "Release": "a" * 64, "WorkerSHA": SHA, "Bucket": "customer-cache", "WorkerKey": "worker"})}} if Name.endswith("/cache") else (_ for _ in ()).throw(ClientError("ParameterNotFound"))
         self.aws.get_object.return_value = {"Body": io.BytesIO(WORKER)}
         self.run_worker()
         self.opener.open.assert_not_called()

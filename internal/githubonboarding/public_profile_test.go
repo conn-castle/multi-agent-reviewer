@@ -1,0 +1,176 @@
+package githubonboarding
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"testing/iotest"
+	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+)
+
+type profileRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f profileRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestInterface3BrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) {
+	now := time.Now().UTC()
+	release := strings.Repeat("a", 64)
+	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
+	token := strings.Repeat("s", 43)
+	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	for k, v := range map[string]any{
+		"identity":               BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
+		"attempt":                BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
+		"progress":               BrowserProgress{Phase: "connect_github", Release: release},
+		"control":                map[string]any{"installation": installation, "release": release, "progress_url": "https://progress.lambda-url.us-east-1.on.aws/"},
+		"download-authorization": map[string]any{"token": strings.Repeat("d", 43), "installation_id": installation, "release_id": release, "expires_at": now.Add(time.Hour).Unix()},
+	} {
+		if err := WriteSetup(context.Background(), p, k, v, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	calls := 0
+	status := 200
+	patch := map[string]any{}
+	var responseBody string
+	var readError error
+	starts := 0
+	http.DefaultTransport = profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.String() != "https://multiagentreviewer.com/api/installation-downloads/profile" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("d", 43) {
+			t.Fatalf("unscoped or unauthenticated lookup: %s", r.URL)
+		}
+		var input map[string]any
+		json.NewDecoder(r.Body).Decode(&input)
+		if len(input) != 3 || input["organization_login"] != "Example-Org" || input["installation_id"] != installation || input["release_id"] != release {
+			t.Fatalf("invalid profile request: %v", input)
+		}
+		value := map[string]any{"id": 42, "login": "example-org", "type": "Organization", "installation_id": installation, "release_id": release, "expires_at": now.Add(time.Hour).Unix()}
+		for k, v := range patch {
+			value[k] = v
+		}
+		raw, _ := json.Marshal(value)
+		var body io.Reader = strings.NewReader(string(raw))
+		if responseBody != "" {
+			body = strings.NewReader(responseBody)
+		}
+		if readError != nil {
+			body = iotest.ErrReader(readError)
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"60"}}, Body: io.NopCloser(body)}, nil
+	})
+	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Start: func(context.Context) error { starts++; return nil }}
+	owner := "Example-Org"
+	request := func(path, id string) *httptest.ResponseRecorder {
+		form := url.Values{"owner": {owner}, "kind": {"Organization"}, "id": {id}}
+		r := httptest.NewRequest("POST", "https://customer.example"+path, strings.NewReader(form.Encode()))
+		r.Header.Set("Origin", "https://customer.example")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	owner = "x/y"
+	if w := request("/setup/lookup", ""); w.Code != 400 || !strings.Contains(w.Body.String(), "Check the organization name") || strings.Contains(w.Body.String(), "Retry no earlier than") || strings.Contains(w.Body.String(), "Open installation progress to renew") {
+		t.Fatalf("invalid name recovery: %d %s", w.Code, w.Body.String())
+	}
+	owner = "Example-Org"
+	for _, change := range []map[string]any{{"id": 0}, {"id": 42.5}, {"type": "User"}, {"login": "other"}, {"release_id": "wrong"}, {"expires_at": now.Add(2 * time.Hour).Unix()}} {
+		patch = change
+		w := request("/setup/owner", "42")
+		if w.Code == 303 || p.values[SetupPrefix+"selection"] != "" {
+			t.Fatalf("mismatched owner frozen: %d", w.Code)
+		}
+	}
+	patch = map[string]any{}
+	status = 429
+	if w := request("/setup/lookup", ""); !strings.Contains(w.Body.String(), "Retry no earlier than") {
+		t.Fatal("rate time missing")
+	}
+	for _, inputError := range []string{"github_not_found", "github_type", "github_account"} {
+		status = 400
+		patch = map[string]any{"error": inputError}
+		w := request("/setup/lookup", "")
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "Check and correct the organization name") || strings.Contains(w.Body.String(), "Retry no earlier than") || strings.Contains(w.Body.String(), "after service recovery") {
+			t.Fatalf("input failure misclassified: %d %s", w.Code, w.Body.String())
+		}
+	}
+	patch = map[string]any{}
+	for _, test := range []struct {
+		status int
+		body   string
+		err    error
+		retry  bool
+	}{
+		{502, "<html>private upstream detail</html>", nil, true},
+		{504, "<html>private upstream detail</html>", nil, true},
+		{503, strings.Repeat("x", 16385), nil, true},
+		{200, "", errors.New("private upstream detail"), true},
+		{200, "<html>private upstream detail</html>", nil, false},
+	} {
+		status, responseBody, readError = test.status, test.body, test.err
+		w := request("/setup/lookup", "")
+		if w.Code != 502 || strings.Contains(w.Body.String(), "private upstream detail") || p.values[SetupPrefix+"selection"] != "" || starts != 0 {
+			t.Fatalf("unsafe vendor failure: %d %s", w.Code, w.Body.String())
+		}
+		if test.retry && (!strings.Contains(w.Body.String(), "temporarily unavailable. Retry shortly") || strings.Contains(w.Body.String(), "contact MAR support")) {
+			t.Fatalf("transient vendor failure has no retry guidance: %s", w.Body.String())
+		}
+		if !test.retry && !strings.Contains(w.Body.String(), "invalid public profile; contact MAR support") {
+			t.Fatalf("invalid success response no longer fails closed: %s", w.Body.String())
+		}
+	}
+	responseBody, readError = "", nil
+	status = 401
+	if w := request("/setup/lookup", ""); !strings.Contains(w.Body.String(), "Renew download access") {
+		t.Fatal("vendor expiry has no renewal action")
+	}
+	status = 200
+	if w := request("/setup/owner", "999"); w.Code != 409 {
+		t.Fatal("changed numeric owner accepted")
+	}
+	if w := request("/setup/owner", "42"); w.Code != 303 {
+		t.Fatalf("org selection: %d %s", w.Code, w.Body.String())
+	}
+	if starts != 1 {
+		t.Fatal("selection did not start existing GitHub flow")
+	}
+	selected := p.values[SetupPrefix+"selection"]
+	if w := request("/setup/owner", "99"); w.Code != 409 || p.values[SetupPrefix+"selection"] != selected {
+		t.Fatal("selected owner changed")
+	}
+	delete(p.values, SetupPrefix+"selection")
+	before := calls
+	var grant map[string]any
+	json.Unmarshal([]byte(p.values[SetupPrefix+"download-authorization"]), &grant)
+	grant["expires_at"] = now.Unix() - 1
+	WriteSetup(context.Background(), p, "download-authorization", grant, true)
+	if w := request("/setup/lookup", ""); !strings.Contains(w.Body.String(), "Renew download access") || !strings.Contains(w.Body.String(), `href="https://progress.lambda-url.us-east-1.on.aws/"`) {
+		t.Fatal("expiry has no retained private recovery")
+	}
+	if calls != before {
+		t.Fatal("expired grant reached vendor")
+	}
+	// A recreated setup's starter marker has no local deadline; MAR decides.
+	grant["expires_at"], grant["initial"] = 0, true
+	WriteSetup(context.Background(), p, "download-authorization", grant, true)
+	if w := request("/setup/owner", "42"); w.Code != 303 || calls != before+1 {
+		t.Fatalf("starter marker was not checked by MAR: %d %s", w.Code, w.Body.String())
+	}
+	delete(p.values, SetupPrefix+"selection")
+	status = 401
+	if w := request("/setup/lookup", ""); !strings.Contains(w.Body.String(), "Renew download access") || calls != before+2 {
+		t.Fatal("rejected starter marker has no renewal action")
+	}
+}

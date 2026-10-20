@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import { createHash } from "node:crypto";
+import { AccountError } from "../lib/account.ts";
 import {
   handleInstallationDownload,
   type DownloadAuthorization,
@@ -109,7 +110,7 @@ test("installation handoff reports the saved template interface and rejects unkn
   assert.equal((await (await current.start()).json()).installer_interface, 2);
   assert.equal([...current.grants.values()][0].release.installer_interface, 2);
   const unknown = fixture();
-  Object.assign(unknown.release, { installer_interface: 3 });
+  Object.assign(unknown.release, { installer_interface: 5 });
   assert.equal((await unknown.start()).status, 503);
   assert.equal(unknown.grants.size, 0);
 });
@@ -307,4 +308,326 @@ test("installation authorization is independent of licensed-profile query availa
     Object.assign(process.env, original);
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("interface 3 fails closed before reserving an installation and profile is bearer/binding scoped", async () => {
+  const f = fixture();
+  f.release.installer_interface = 3;
+  assert.equal((await f.start()).status, 503);
+  assert.equal(f.grants.size, 0);
+  f.deps.profileReady = async () => {};
+  const launch = await (await f.start()).json();
+  assert.equal(launch.installer_interface, 3);
+  let calls = 0;
+  f.deps.profileLimit = async () => {};
+  f.deps.profile = async (id) => {
+    calls++;
+    assert.equal(typeof id, "number");
+    return { id: id as number, login: "approved", type: "User" };
+  };
+  const profile = (
+    token = launch.token,
+    value: unknown = {
+      installation_id: launch.installation_id,
+      release_id: launch.release_id,
+      admin_id: 77,
+    },
+  ) =>
+    handleInstallationDownload(
+      new Request(
+        "https://multiagentreviewer.com/api/installation-downloads/profile",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(value),
+        },
+      ),
+      f.deps,
+    );
+  assert.equal((await profile("")).status, 401);
+  assert.equal((await profile("s".repeat(43))).status, 401);
+  assert.equal(
+    (
+      await profile(launch.token, {
+        installation_id: "other",
+        release_id: launch.release_id,
+        admin_id: 77,
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await profile(launch.token, {
+        installation_id: launch.installation_id,
+        release_id: "b".repeat(64),
+        admin_id: 77,
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await profile(launch.token, {
+        installation_id: launch.installation_id,
+        release_id: launch.release_id,
+        admin_id: -1,
+      })
+    ).status,
+    400,
+  );
+  assert.equal(calls, 0);
+  const result = await (await profile()).json();
+  assert.deepEqual(Object.keys(result).sort(), [
+    "expires_at",
+    "id",
+    "installation_id",
+    "login",
+    "release_id",
+    "type",
+  ]);
+  assert.equal(result.id, 77);
+  assert.equal(calls, 1);
+  assert.equal("admin_id" in [...f.grants.values()][0], false);
+  f.advance(8 * 3600_000);
+  assert.equal((await profile()).status, 401);
+  assert.equal(calls, 1);
+});
+
+test("machine public organization profiles use the same grant and rate boundary without retaining an organization association", async () => {
+  const f = fixture();
+  f.release.installer_interface = 3;
+  f.deps.profileReady = async () => {};
+  const launch = await (await f.start()).json();
+  let calls = 0,
+    limits = 0;
+  f.deps.profileLimit = async () => {
+    limits++;
+  };
+  let result = { id: 42, login: "example-org", type: "Organization" };
+  f.deps.profile = async (selector) => {
+    calls++;
+    assert.equal(selector, "Example-Org");
+    return result;
+  };
+  const input = {
+    installation_id: launch.installation_id,
+    release_id: launch.release_id,
+    organization_login: "Example-Org",
+  };
+  const request = (body: unknown = input) =>
+    handleInstallationDownload(
+      new Request(
+        "https://multiagentreviewer.com/api/installation-downloads/profile",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${launch.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        },
+      ),
+      f.deps,
+    );
+  assert.equal((await request()).status, 200);
+  for (const change of [
+    { id: 0 },
+    { id: 1.5 },
+    { type: "User" },
+    { login: "other" },
+  ]) {
+    result = { id: 42, login: "example-org", type: "Organization", ...change };
+    const response = await request();
+    assert.equal(response.status, change.type === "User" ? 400 : 503);
+    if (change.type === "User")
+      assert.equal((await response.json()).error, "github_type");
+  }
+  assert.equal((await request({ ...input, admin_id: 77 })).status, 400);
+  assert.equal(
+    (await request({ ...input, organization_login: "x/y" })).status,
+    400,
+  );
+  assert.equal(
+    (await request({ ...input, installation_id: "other" })).status,
+    403,
+  );
+  assert.equal(calls, 5);
+  assert.equal(limits, 5);
+  f.deps.profileLimit = async () => {
+    throw new AccountError(429, "vendor_limit", "Retry later");
+  };
+  assert.equal((await request()).status, 429);
+  assert.equal(calls, 5);
+  const grant = [...f.grants.values()][0];
+  assert.deepEqual(Object.keys(grant).sort(), [
+    "account",
+    "expiresAt",
+    "installation",
+    "owner",
+    "release",
+    "requestedAt",
+    "use",
+  ]);
+  f.advance(8 * 3600_000);
+  assert.equal((await request()).status, 401);
+  assert.equal(calls, 5);
+});
+
+test("actual authenticated profile transport maps mistyped or personal organization selections to input errors", async () => {
+  const { authenticatedPublicProfile } =
+    await import("../lib/github-public.ts");
+  const f = fixture();
+  f.deps.profileReady = async () => {};
+  f.deps.profileLimit = async () => {};
+  const launch = await (await f.start()).json();
+  let status = 200,
+    kind = "User",
+    login = "example-org";
+  f.deps.profile = (selector) =>
+    authenticatedPublicProfile(selector, "Organization", {
+      credentials: async () => ({ client: "app", secret: "synthetic" }),
+      now: Date.now,
+      fetch: async () =>
+        Response.json(
+          status === 404
+            ? { message: "Not Found" }
+            : { id: 77, login, type: kind },
+          { status },
+        ),
+    });
+  const request = () =>
+    handleInstallationDownload(
+      new Request(
+        "https://multiagentreviewer.com/api/installation-downloads/profile",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${launch.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            installation_id: launch.installation_id,
+            release_id: launch.release_id,
+            organization_login: "example-org",
+          }),
+        },
+      ),
+      f.deps,
+    );
+  for (const type of ["User", "Bot"]) {
+    kind = type;
+    const response = await request();
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, "github_type");
+  }
+  status = 404;
+  const notFound = await request();
+  assert.equal(notFound.status, 404);
+  assert.equal((await notFound.json()).error, "github_not_found");
+  status = 200;
+  kind = "Organization";
+  login = "other";
+  assert.equal((await request()).status, 503);
+  login = "example-org";
+  assert.equal((await request()).status, 200);
+});
+
+test("selected administrator and AWS destination are validated display metadata, with lookup after admission limiting", async () => {
+  const f = fixture();
+  let admitted = false,
+    lookups = 0;
+  f.deps.limit = async () => {
+    admitted = true;
+  };
+  f.deps.profile = async (id) => {
+    assert.equal(admitted, true);
+    lookups++;
+    return { id: Number(id), login: "canonical-admin", type: "User" };
+  };
+  const details = {
+    use: "commercial",
+    confirmed: true,
+    admin_id: 77,
+    region: "us-east-1",
+    aws_account_id: "012345678901",
+  };
+  for (const invalid of [
+    { ...details, aws_account_id: "123" },
+    { ...details, region: "https://evil.example" },
+    { ...details, admin_id: -1 },
+    { ...details, administrator_login: "forged" },
+  ]) {
+    assert.equal((await f.start(invalid)).status, 400);
+  }
+  assert.equal((await f.start({ ...details, confirmed: false })).status, 409);
+  assert.equal(lookups, 0);
+  const response = await f.start(details);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(result.selection, {
+    administrator: { id: 77, login: "canonical-admin" },
+    awsAccountId: "012345678901",
+    region: "us-east-1",
+  });
+  assert.equal(result.created_at, "2026-10-16T12:00:00.000Z");
+  assert.equal(lookups, 1);
+  assert.equal("portal" in result.selection, false);
+  assert.equal("dashboard_url" in result.selection, false);
+});
+
+test("retry preserves the original destination, administrator and date instead of changing an existing installation", async () => {
+  const f = fixture(),
+    id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+  const selection = {
+    administrator: { id: 77, login: "original-admin" },
+    awsAccountId: "012345678901",
+    region: "us-east-1",
+  };
+  f.deps.installation = async () => ({
+    pk: `installation/${id}`,
+    sk: "value",
+    version: 2,
+    data: {
+      id,
+      label: "",
+      account: "mar-account",
+      owner: "clerk-owner",
+      status: "unlinked",
+      use: "commercial",
+      createdAt: "2026-10-01T12:00:00.000Z",
+      selection,
+      release: f.release,
+    },
+  });
+  f.deps.profile = async (id) => ({
+    id: Number(id),
+    login: "renamed-admin",
+    type: "User",
+  });
+  const details = {
+    use: "commercial",
+    confirmed: true,
+    installation_id: id,
+    admin_id: 77,
+    region: "us-east-1",
+    aws_account_id: "012345678901",
+  };
+  assert.equal((await f.start({ ...details, admin_id: 78 })).status, 409);
+  assert.equal(
+    (await f.start({ ...details, aws_account_id: "999999999999" })).status,
+    409,
+  );
+  assert.equal(
+    (await f.start({ ...details, region: "us-east-2" })).status,
+    409,
+  );
+  assert.equal(f.grants.size, 0);
+  const result = await (await f.start(details)).json();
+  assert.deepEqual(result.selection, selection);
+  assert.equal(result.created_at, "2026-10-01T12:00:00.000Z");
+  assert.equal(result.installation_id, id);
 });

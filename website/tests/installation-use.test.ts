@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import {
   DynamoDBClient,
   CreateTableCommand,
@@ -63,6 +64,18 @@ test(
         ],
       }),
     );
+    // Counts download-ledger reads at the DynamoDB boundary.
+    let historyReads = 0;
+    const counting = {
+      send: (command: any) => {
+        if (
+          command.input?.ExpressionAttributeValues?.[":prefix"]?.S ===
+          "download/"
+        )
+          historyReads++;
+        return client.send(command);
+      },
+    } as unknown as DynamoDBClient;
     const accounts = new DynamoAccountStore(client, table),
       account = (await accounts.workspace("mixed-use-owner")).account,
       other = (await accounts.workspace("other-owner")).account;
@@ -172,12 +185,28 @@ test(
     const downloadDeps = installationDownloads();
     downloadDeps.owner = async () => account.owner;
     downloadDeps.release = async () => release;
-    const launch = async (use: string, installation?: string) => {
+    downloadDeps.profile = async (id) => ({
+      id: Number(id),
+      login: "confirmed-admin",
+      type: "User",
+    });
+    const launch = async (
+      use: string,
+      installation?: string,
+      details = false,
+    ) => {
       const response = await handleInstallationDownload(
         request("/api/account/install", {
           use,
           confirmed: true,
           ...(installation ? { installation_id: installation } : {}),
+          ...(details
+            ? {
+                admin_id: 77,
+                aws_account_id: "012345678901",
+                region: "us-east-1",
+              }
+            : {}),
         }),
         downloadDeps,
       );
@@ -245,7 +274,7 @@ test(
       (await machine(request("/api/license", undefined, key))).json();
     try {
       const free = await launch("noncommercial"),
-        commercial = await launch("commercial");
+        commercial = await launch("commercial", undefined, true);
       assert.notEqual(free.installation_id, commercial.installation_id);
       const disconnected = await safely("disconnect_unlinked", () =>
         handleInstallationAccount(
@@ -264,10 +293,26 @@ test(
         ).status,
         "unlinked",
       );
+      service = new Licensing({
+        ...dependencies,
+        store: new LicenseStore(counting, table, () => now),
+      });
+      assert.equal(
+        (await (await manage()).json()).installations.find(
+          (item: any) => item.id === free.installation_id,
+        ).created_at,
+        free.created_at,
+      );
+      assert.equal(historyReads, 0, "saved dates need no ledger scan");
+      service = new Licensing(dependencies);
       const reserved = await dependencies.store.get<Installation>(
         `installation/${free.installation_id}`,
       );
-      const { release: _savedRelease, ...legacyReservation } = reserved!.data;
+      const {
+        release: _savedRelease,
+        createdAt: _oldDate,
+        ...legacyReservation
+      } = reserved!.data;
       await dependencies.store.save([
         change(reserved!.pk, legacyReservation, reserved),
       ]);
@@ -343,9 +388,10 @@ test(
       // Read with a new service instance and the real storage adapter, not in-memory form state.
       service = new Licensing({
         ...dependencies,
-        store: new LicenseStore(client, table, () => now),
+        store: new LicenseStore(counting, table, () => now),
       });
       const rows = (await (await manage()).json()).installations;
+      assert.equal(historyReads, 1, "legacy dates read the ledger once");
       assert.equal(
         rows.length,
         2,
@@ -358,6 +404,38 @@ test(
       assert.equal(
         rows.find((i: any) => i.id === commercial.installation_id).use,
         "commercial",
+      );
+      assert.equal(
+        rows.find((i: any) => i.id === free.installation_id).created_at,
+        free.created_at,
+        "legacy date comes from the original ledger entry, not a retry",
+      );
+      assert.deepEqual(
+        rows.find((i: any) => i.id === commercial.installation_id).selection,
+        {
+          administrator: { id: 77, login: "confirmed-admin" },
+          awsAccountId: "012345678901",
+          region: "us-east-1",
+        },
+      );
+      const grant = await client.send(
+        new GetItemCommand({
+          TableName: table,
+          Key: {
+            pk: {
+              S:
+                "installation-download/" +
+                createHash("sha256").update(commercial.token).digest("hex"),
+            },
+            sk: { S: "grant" },
+          },
+          ConsistentRead: true,
+        }),
+      );
+      assert.equal(
+        "selection" in JSON.parse(grant.Item!.data.S!),
+        false,
+        "display metadata stays on the canonical installation, not download grants",
       );
       const raw = await client.send(
         new GetItemCommand({

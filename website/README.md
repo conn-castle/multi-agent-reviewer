@@ -24,6 +24,15 @@ The secret key is available only to the server. For local development, set
 `CLERK_SECRET_KEY` and leave `MAR_CLERK_SECRET_PARAMETER` empty. Do not use another
 product's Clerk credentials or paste secrets into tracked files.
 
+For a private HTTPS review through Tailscale, set `MAR_WEBSITE_DEV_HOST` to the
+review hostname (without a scheme or port) before starting the development
+server. Next.js uses this exact `allowedDevOrigins` entry for its development
+assets and hot-reload connection. The review proxy must provide the public
+hostname and HTTPS scheme in trusted forwarding headers so Clerk keeps sign-in
+and session-refresh returns on the review address. Verify the rendered sign-in
+form and callback destination in a browser; an HTTP 200 alone does not confirm
+that authentication can load.
+
 Without credentials, the public pages remain available and account pages
 explicitly report unavailable authentication. No synthetic website account is
 created. Creating a Clerk account does not start the trial or grant GitHub
@@ -143,8 +152,11 @@ setting in the deployed server bundle.
 
 The website targets **managed Amplify Hosting compute**, with a normal Next.js
 Webpack build and no framework adapter. [amplify.yml](../amplify.yml) selects Node.js 24,
-builds this package as a monorepo application, runs its checks, and publishes
-`.next`. The App must use `WEB_COMPUTE` and
+builds this package as a monorepo application through `npm run build:hosting`,
+runs its checks, and publishes `.next`. The hosting command first runs the required
+live GitHub credential readiness check; failures stop before runtime environment
+writing, website building or promotion. Ordinary `npm run build` and PR checks
+remain hermetic and require no live AWS/GitHub access. The App must use `WEB_COMPUTE` and
 `AMPLIFY_MONOREPO_APP_ROOT=website`.
 
 The production build explicitly uses `next build --webpack` and native Node
@@ -163,8 +175,10 @@ outside the documented managed Hosting support. See
 [hosting.cfn.yml](hosting.cfn.yml) defines the website's separate AWS resources:
 
 - An Amplify App and one branch, with automatic builds and no PR previews.
-- A service role for Hosting logs and a branch-specific compute role. The
-  compute role can read one SSM parameter, update the contact rate-limit table,
+- A service role for Hosting logs and read-only access to the exact GitHub OAuth
+  SecureString for the build readiness check, plus a separate branch-specific
+  compute role. The compute role can read the Clerk and GitHub OAuth parameters,
+  update the contact rate-limit table,
   read/query/mutate the private account table, and send email from the configured
   identity to the configured contact recipient.
 - The runtime log group, created before the branch, with 30-day retention.
@@ -191,7 +205,12 @@ approve SES production access, or change DNS.
 2. Store the secret in an SSM **SecureString**, in the same region as Hosting,
    at `/mar/website/clerk-secret-key` or the path supplied to the template. The
    template expects the default AWS-managed SSM encryption key. A custom KMS key
-   would also require its decrypt permission on the compute role.
+   would also require its decrypt permission on the compute role. Separately
+   provision and verify the GitHub public-profile OAuth SecureString using the
+   procedure below before enabling a Hosting build. The template supplies the
+   build's expected account through `MAR_AWS_ACCOUNT_ID: !Ref AWS::AccountId`;
+   account, region and parameter path must come from the intended stack, never
+   from whichever AWS credentials happen to be active.
 3. Publish the website source and root build specification to the Git branch
    that Amplify will build, with explicit authorization before committing or
    pushing. Amplify's managed SSR deployment requires a Git source;
@@ -237,7 +256,8 @@ compute role before Clerk's server modules load. Amplify supplies those IAM
 credentials during requests, so startup hooks cannot perform this lookup. The
 validated key is retained in the server process and concurrent first requests
 share one lookup. Invalid or inaccessible credentials fail authentication setup
-with a sanitized log. Builds never fetch the secret. Secret rotation requires a
+with a sanitized log. Builds never fetch the Clerk secret; the separate OAuth
+readiness gate decrypts only the configured GitHub secret in memory. Secret rotation requires a
 redeployment to replace existing server processes; changing the public key also
 requires a rebuild.
 
@@ -386,3 +406,120 @@ for the API boundary, distribution setup, recovery and required live qualificati
 The website receives no customer AWS role or provider/repository credentials.
 Download authorization does not begin a trial. Stripe checkout, licensing
 admission and the PR dashboard remain deferred.
+
+## Server-authenticated public GitHub profiles (interface 3)
+
+The server uses HTTP Basic with the existing MAR OAuth application client
+`Ov23li0TX4SVLsZcnvo7` (app 1000000) for public profile selection and the scoped
+installation profile endpoint. Google website sign-in remains supported. Never
+substitute Clerk user OAuth tokens, a personal token, customer App credentials or
+an unauthenticated fallback.
+
+`MAR_GITHUB_OAUTH_CLIENT_ID` is the public client ID above.
+`MAR_GITHUB_OAUTH_SECRET_PARAMETER` names a vendor SSM **SecureString**, defaulting
+to `/mar/website/production/github-oauth-client-secret`. Hosting compute may read
+only that parameter in addition to the existing Clerk parameter. The runtime
+configuration bundle contains the parameter name and client ID, never the secret.
+Runtime resolution checks SecureString type and 40-character hex secret format,
+with a short memory cache keyed by client ID, exact parameter path and region. New interface-3 issuance checks this configuration
+before reserving an installation; it does not probe GitHub on every launch.
+
+Provisioning is a vendor operator prerequisite BEFORE deploying this website.
+All username/account and administrator lookups now use this transport, including
+handoffs to immutable interface-1/2 releases; deploying before the credential and
+live authenticated probe are ready would fail those lookups closed. Customers
+perform no provisioning or additional GitHub sign-in/permission step.
+
+The sign-in secret is managed inside Clerk. Prefer an additional secret on the
+**same** OAuth app and preserve the secret used by existing Clerk sign-in. The
+vendor operator obtains that credential through the authorized app owner; this
+command does not retrieve GitHub secrets, rotate existing records or reconfigure
+Clerk consumers.
+
+From the `website` directory, set only the nonsecret expected stack configuration:
+
+```sh
+export MAR_AWS_ACCOUNT_ID=555566667777
+export MAR_AWS_REGION=us-east-1
+export MAR_GITHUB_OAUTH_CLIENT_ID=Ov23li0TX4SVLsZcnvo7
+export MAR_GITHUB_OAUTH_SECRET_PARAMETER=/mar/website/production/github-oauth-client-secret
+```
+
+Confirm these values against the intended Hosting CloudFormation stack. Select
+the authorized operator AWS identity separately. Supply the secret from a protected
+secret source directly to the provisioning command's stdin (substitute the source
+command; do not type a secret literal into a shell pipeline):
+
+```sh
+<protected-secret-source-command> | timeout -k 30s 90s npm run credentials:provision
+```
+
+The command accepts one 40-character hexadecimal secret, optionally followed by
+one newline. It refuses secret arguments and terminal input. Never store the app
+secret in tooling `.env`, `.env.production`, Amplify variables, shell history,
+plaintext scratch, chat or build artifacts. Keep command tracing disabled and
+ensure the source command does not log its output elsewhere. The command uses the
+official AWS SDK credential chain; it does not load tooling `.env` files.
+
+Provisioning verifies the STS caller account before any SSM read/write, creates
+only the exact configured SecureString with `Overwrite: false` using the default
+AWS-managed SSM key, decrypts a fresh readback and checks value/version equality,
+then probes using that canonical persisted value. A matching existing record is
+verified idempotently; a different or invalid record is a blocking conflict and
+is preserved. Operator permissions need `ssm:GetParameter` and `ssm:PutParameter`
+for that exact parameter. The Hosting build role needs only `ssm:GetParameter`;
+it cannot provision or overwrite credentials. No broad KMS grant is added.
+
+Recheck readiness independently, or retry after service/rate failures:
+
+```sh
+timeout -k 30s 90s npm run credentials:check
+```
+
+Every invocation verifies the account and freshly decrypts SSM without the runtime
+cache. Returned ARN, parameter name, region/account binding, SecureString type,
+positive version and secret format must match. The real bounded, nonredirecting
+request to `https://api.github.com/user/350756` uses the same authenticated runtime
+transport and requires the exact public `User` ID plus a `core` rate-limit quota of
+at least 5000. An anonymous HTTP 200 with quota 60 fails. Rejected, revoked, denied,
+malformed, rate-limited or unavailable responses block deployment, with safe retry
+diagnostics and no bypass. AWS failures include only a sanitized error type and
+request ID; only explicitly transient service/network/429/5xx failures include a
+retry delay. Deterministic or unclassified failures require investigation first.
+The CLI has a 60-second total deadline; individual
+AWS calls and the GitHub request are also bounded. Success emits only account,
+region, the validated STS caller ARN, parameter ARN/version, app/client IDs and
+probe evidence, with `scope: "caller-identity-only"`; provisioning
+also reports persistence mode and equality. A failure after a write can leave the
+new parameter persisted: inspect metadata and rerun verification; the command
+never deletes or rolls back it automatically.
+
+Keep the operational order **SSM persistence → decrypted readback → consumer
+configuration → live verification**. Provisioning's final probe verifies the
+persisted credential before enabling consumers; Amplify then repeats the live
+check with its actual build identity. That build receipt proves only the Hosting
+service role. It does not establish branch SSR compute-role permissions: qualify
+the deployed installation profile/organization path through the actual runtime,
+and verify existing Google/GitHub website sign-in before enabling the release.
+Unconfigured dev/preview must fail closed; do not use Clerk's shared development
+OAuth credentials.
+
+Minute limits remain; website GitHub lookups and installation authorizations
+share a 60/hour owner cap. Machine
+profile lookups have 12/hour per grant and 60/hour per account caps using atomic
+Dynamo counters. Rate responses distinguish local caps, upstream rate limits and
+credential configuration. Authenticated profile errors include the grant expiry
+so customer workflow waits cannot extend beyond it. Missing or unusable timing
+pauses rather than retrying early. Application authentication does not eliminate
+GitHub outages. Interface-3 organization selection uses the same authenticated,
+rate-bounded service for a single exact public login. It requires no roster,
+membership permission, user token or lasting organization association. Customer
+SSM retains only the temporary installation grant and its effective expiry;
+private renewal after bootstrap refreshes that grant without rerunning bootstrap
+or extending 24-hour setup authority. Profile diagnostics log safe classifications
+and correlation IDs, never credentials or upstream response bodies.
+
+Fresh download recovery reuses the licensing delivery KMS key with the separate
+`mar-download-renewal` encryption context and `download-renewal/` records. It
+creates no license linkage or Clerk key. See [browser installation](../docs/browser-installation.md)
+and [the renewal contract](../docs/licensing-api.md#temporary-download-renewal).

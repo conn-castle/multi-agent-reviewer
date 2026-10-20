@@ -91,6 +91,15 @@ const workspace = {
   github: [],
 };
 async function responses(page, mode) {
+  await page.route("**/api/account/installations/*/progress", (r) =>
+    r.fulfill({
+      json: {
+        supported: false,
+        progress: null,
+        server_time: new Date().toISOString(),
+      },
+    }),
+  );
   await page.route("**/api/account/installations", (route) =>
     route.fulfill({ json: { installations: [] } }),
   );
@@ -257,7 +266,9 @@ test("malformed license response stays an error, with sign-out available", async
   await expect(page.getByRole("alert")).toContainText(
     "Account state could not be confirmed",
   );
-  await expect(page.getByRole("button", { name: "Change use" })).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Change license type" }),
+  ).toHaveCount(0);
   await signOut(page);
 });
 
@@ -379,12 +390,15 @@ test("installation use edits identify one installation, require non-commercial c
   });
   await page.goto(origin + "/account#installations");
   await page
-    .getByRole("button", { name: "Change use for Personal", exact: true })
+    .getByRole("button", {
+      name: "Change license type for Personal",
+      exact: true,
+    })
     .click();
   let dialog = page.getByRole("dialog");
   await dialog.getByRole("radio", { name: /^Commercial/ }).check();
   await dialog
-    .getByRole("button", { name: "Save installation use", exact: true })
+    .getByRole("button", { name: "Save license type", exact: true })
     .click();
   await expect(dialog).toBeHidden();
   expect(edits[0]).toEqual({
@@ -396,18 +410,21 @@ test("installation use edits identify one installation, require non-commercial c
   await expect(
     page.getByRole("row").filter({
       has: page.getByRole("button", {
-        name: "Change use for Work",
+        name: "Change license type for Work",
         exact: true,
       }),
     }),
   ).toContainText("Commercial");
   await page
-    .getByRole("button", { name: "Change use for Personal", exact: true })
+    .getByRole("button", {
+      name: "Change license type for Personal",
+      exact: true,
+    })
     .click();
   dialog = page.getByRole("dialog");
   await dialog.getByRole("radio", { name: /^Non-commercial/ }).check();
   await expect(
-    dialog.getByRole("button", { name: "Save installation use", exact: true }),
+    dialog.getByRole("button", { name: "Save license type", exact: true }),
   ).toBeDisabled();
   await dialog
     .getByRole("checkbox", {
@@ -415,33 +432,46 @@ test("installation use edits identify one installation, require non-commercial c
     })
     .check();
   await dialog
-    .getByRole("button", { name: "Save installation use", exact: true })
+    .getByRole("button", { name: "Save license type", exact: true })
     .click();
-  await expect(dialog.getByRole("alert")).toHaveText(
+  await expect(dialog.getByRole("alert")).toContainText(
     "Saved installation storage is unavailable.",
+  );
+  await expect(dialog.getByRole("alert")).toContainText(
+    "We checked your saved license: Commercial.",
   );
   await expect(dialog).toBeVisible();
   expect(edits[1].revision).toBe(1);
-  const table = page.getByRole("table", { name: "Linked AWS installations" });
+  const table = page.getByRole("table", {
+    name: "AWS installations",
+  });
   await expect(table).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(1);
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(table).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await page
-    .getByRole("button", { name: "Change use for Work", exact: true })
+    .getByRole("button", { name: "Change license type for Work", exact: true })
     .click();
   await expect(page.getByRole("dialog").getByRole("alert")).toHaveCount(0);
   await page
     .getByRole("dialog")
-    .getByRole("button", { name: "Save installation use", exact: true })
+    .getByRole("radio", { name: /^Non-commercial/ })
+    .check();
+  await page.getByRole("dialog").getByRole("checkbox").check();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Save license type", exact: true })
     .click();
   await expect(page.getByRole("dialog").getByRole("alert")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(table).toBeVisible();
   await page
-    .getByRole("button", { name: "Change use for Personal", exact: true })
+    .getByRole("button", {
+      name: "Change license type for Personal",
+      exact: true,
+    })
     .click();
   await expect(page.getByRole("dialog").getByRole("alert")).toHaveCount(0);
 });
@@ -605,7 +635,10 @@ for (const status of [
     if (status === "unlinked") {
       await expect(
         page.getByRole("link", { name: "Continue installation", exact: true }),
-      ).toHaveAttribute("href", `/install?installation=${installation.id}`);
+      ).toHaveAttribute(
+        "href",
+        `/install?installation=${installation.id}&step=continue`,
+      );
       await expect(
         page.getByText("Awaiting AWS setup", { exact: true }),
       ).toBeVisible();
@@ -620,16 +653,14 @@ for (const status of [
           .getByRole("list", { name: "Setup steps" })
           .locator('[aria-current="step"]'),
       ).toContainText("Connect accounts");
-      const action = page.getByRole("button", {
+      const action = page.getByRole("link", {
         name: "Continue in AWS",
         exact: true,
       });
-      await expect(action).toHaveAttribute("aria-expanded", "false");
-      await action.click();
-      await expect(action).toHaveAttribute("aria-expanded", "true");
-      await expect(
-        page.getByRole("region", { name: "Continue in your AWS dashboard" }),
-      ).toContainText("ContinueSetup");
+      await expect(action).toHaveAttribute(
+        "href",
+        `/install?installation=${installation.id}&step=continue`,
+      );
       if (status === "connected")
         await expect(
           page.getByText(
@@ -660,7 +691,7 @@ test("multiple installations have an explicit selection and retain their own con
   ]);
   await page.goto(origin + "/account");
   await expect(
-    page.getByRole("button", { name: "Continue in AWS", exact: true }),
+    page.getByRole("link", { name: "Continue in AWS", exact: true }),
   ).toBeVisible();
   await page
     .getByRole("combobox", { name: "Installation", exact: true })
@@ -669,7 +700,7 @@ test("multiple installations have an explicit selection and retain their own con
     page.getByRole("link", { name: "Continue installation", exact: true }),
   ).toHaveAttribute(
     "href",
-    "/install?installation=8a9683eb-20a2-4004-8db1-6ce6e098f980",
+    "/install?installation=8a9683eb-20a2-4004-8db1-6ce6e098f980&step=continue",
   );
   await expect(
     page.getByRole("link", { name: "Billing", exact: true }),
@@ -727,7 +758,10 @@ test("installation edits immediately update commercial navigation and survive re
   );
   await page.goto(origin + "/account#installations");
   await page
-    .getByRole("button", { name: "Change use for Personal AWS", exact: true })
+    .getByRole("button", {
+      name: "Change license type for Personal AWS",
+      exact: true,
+    })
     .click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("radio", { name: /^Non-commercial/ }).check();
@@ -737,7 +771,7 @@ test("installation edits immediately update commercial navigation and survive re
     })
     .check();
   await dialog
-    .getByRole("button", { name: "Save installation use", exact: true })
+    .getByRole("button", { name: "Save license type", exact: true })
     .click();
   await expect(dialog).toBeHidden();
   await expect(
@@ -752,7 +786,7 @@ test("installation edits immediately update commercial navigation and survive re
     .getByRole("link", { name: "Installations", exact: true })
     .click();
   await expect(
-    page.getByRole("cell", { name: "Free non-commercial", exact: true }),
+    page.getByRole("cell").filter({ hasText: /Non-commercial.*Free/ }),
   ).toBeVisible();
 });
 for (const mode of ["unavailable", "malformed"]) {
@@ -792,3 +826,276 @@ for (const mode of ["unavailable", "malformed"]) {
     ).toBeVisible();
   });
 }
+
+for (const outcome of ["committed", "conflict"]) {
+  test(`license save ${outcome} reconciles automatically without repeating the write`, async ({
+    page,
+  }) => {
+    let saved = {
+      ...installation,
+      status: "connected",
+      use: "noncommercial",
+      revision: 0,
+    };
+    await savedInstallations(page, [saved]);
+    let posts = 0,
+      reads = 0;
+    await page.route("**/api/account/installations", (r) => {
+      reads++;
+      return r.fulfill({ json: { installations: [saved] } });
+    });
+    const revisions = [];
+    await page.route("**/api/account/installations/use", (r) => {
+      posts++;
+      revisions.push(r.request().postDataJSON().revision);
+      if (posts === 2) {
+        saved = { ...saved, use: "commercial", revision: 8 };
+        return r.fulfill({ json: { installations: [saved] } });
+      }
+      if (outcome === "committed") {
+        saved = { ...saved, use: "commercial", revision: 1 };
+        return r.abort("failed");
+      }
+      if (outcome === "conflict") {
+        saved = { ...saved, revision: 7 };
+        return r.fulfill({
+          status: 409,
+          json: { message: "The saved installation changed." },
+        });
+      }
+      throw new Error("Unexpected recovery scenario");
+    });
+    await page.goto(origin + "/account#installations");
+    await page
+      .getByRole("button", { name: "Change license type for Personal AWS" })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("radio", { name: /^Commercial/ }).check();
+    await dialog
+      .getByRole("button", { name: "Save license type", exact: true })
+      .click();
+    if (outcome === "committed") {
+      await expect(dialog).toBeHidden();
+      await expect(
+        page.getByRole("cell").filter({ hasText: "Commercial" }),
+      ).toContainText("0 billed seats");
+    } else {
+      await expect(dialog.getByRole("alert")).toContainText(
+        "We checked your saved license: Non-commercial.",
+      );
+      await expect(
+        dialog.getByRole("radio", { name: /^Commercial/ }),
+      ).toBeChecked();
+    }
+    expect(posts).toBe(1);
+    expect(reads).toBeGreaterThan(1);
+    if (outcome === "conflict") {
+      await dialog
+        .getByRole("button", { name: "Save license type", exact: true })
+        .click();
+      await expect(dialog).toBeHidden();
+      expect(revisions).toEqual([0, 7]);
+    }
+  });
+}
+
+test("commercial seat counts remain account-wide and the license dialog opens shared seat management without saving", async ({
+  page,
+}) => {
+  await savedInstallations(page, [
+    { ...installation, label: "Work one", use: "commercial" },
+    {
+      ...installation,
+      id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
+      label: "Work two",
+      use: "commercial",
+    },
+  ]);
+  await page.route("**/api/account", (r) =>
+    r.fulfill({
+      json: {
+        ...workspace,
+        github: [
+          { id: 101, login: "one", name: null, email: null },
+          { id: 102, login: "two", name: null, email: null },
+        ],
+      },
+    }),
+  );
+  const writes = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST") writes.push(r.url());
+  });
+  await page.goto(origin + "/account#installations");
+  for (const label of ["Work one", "Work two"]) {
+    const row = page
+      .getByRole("row")
+      .filter({ has: page.getByText(label, { exact: true }) });
+    await expect(row).toContainText("0 billed seats");
+  }
+  await expect(
+    page.getByText(
+      /Billed seats are shared across commercial installations.*2 GitHub accounts selected/,
+    ),
+  ).toBeVisible();
+  await page
+    .getByRole("button", {
+      name: "Change license type for Work one",
+      exact: true,
+    })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("link", { name: "Manage licensed accounts →", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Licensed accounts", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  expect(writes).toEqual([]);
+});
+
+test("the endpoint determines reported progress, preserves private readiness as unknown, and stops checks for unsupported releases", async ({
+  page,
+}) => {
+  const legacy = {
+    ...installation,
+    id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
+    label: "Legacy",
+    status: "unlinked",
+    installer_interface: 4,
+  };
+  await savedInstallations(page, [
+    { ...installation, status: "unlinked", installer_interface: 3 },
+    legacy,
+  ]);
+  let legacyReads = 0;
+  await page.route(
+    `**/api/account/installations/${installation.id}/progress`,
+    (r) =>
+      r.fulfill({
+        json: {
+          supported: true,
+          progress: {
+            stage: "github_setup",
+            sequence: 3,
+            observed_at: new Date().toISOString(),
+            received_at: new Date().toISOString(),
+          },
+          server_time: new Date().toISOString(),
+        },
+      }),
+  );
+  await page.route(
+    `**/api/account/installations/${legacy.id}/progress`,
+    (r) => {
+      legacyReads++;
+      return r.fulfill({
+        json: {
+          supported: false,
+          progress: null,
+          server_time: new Date().toISOString(),
+        },
+      });
+    },
+  );
+  await page.goto(origin + "/account#installations");
+  await page
+    .getByRole("button", {
+      name: "Setup incomplete. View details for Personal AWS",
+      exact: true,
+    })
+    .click();
+  let dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", {
+      name: "Ready to connect GitHub",
+      exact: true,
+    }),
+  ).toBeVisible();
+  const steps = dialog.getByRole("list", { name: "Installation steps" });
+  await expect(
+    steps.getByRole("listitem").filter({
+      has: page.getByRole("heading", { name: "Prepare AWS", exact: true }),
+    }),
+  ).toContainText("Complete");
+  const providers = steps.getByRole("listitem").filter({
+    has: page.getByRole("heading", {
+      name: "Set up providers & agents",
+      exact: true,
+    }),
+  });
+  await expect(providers).not.toContainText("Complete");
+  await dialog
+    .getByRole("button", { name: "Close installation details", exact: true })
+    .click();
+  await page
+    .getByRole("button", {
+      name: "Setup incomplete. View details for Legacy",
+      exact: true,
+    })
+    .click();
+  dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", {
+      name: "Live progress isn’t available for this release",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("list", { name: "Installation steps" }),
+  ).not.toContainText("Complete");
+  await page.clock.install();
+  await page.clock.fastForward(31000);
+  expect(legacyReads).toBe(1);
+});
+
+test("unfinished installation details stay usable on a phone and opening or dismissing the modal does not change the installation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await savedInstallations(page, [
+    {
+      ...installation,
+      status: "unlinked",
+      selection: {
+        administrator: { id: 77, login: "setup-admin" },
+        awsAccountId: "012345678901",
+        region: "us-east-1",
+      },
+      created_at: "2026-10-18T12:00:00Z",
+    },
+  ]);
+  const writes = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST") writes.push(r.url());
+  });
+  await page.goto(origin + "/account#installations");
+  const table = page.getByRole("table", { name: "AWS installations" });
+  for (const detail of [
+    "012345678901",
+    "us-east-1",
+    "@setup-admin",
+    "Non-commercial",
+  ])
+    await expect(table).toContainText(detail);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  const trigger = page.getByRole("button", {
+    name: "Setup incomplete. View details for AWS account 012345678901, us-east-1",
+    exact: true,
+  });
+  await trigger.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(page).toHaveURL(origin + "/account#installations");
+  await dialog.getByRole("heading").first().click();
+  await expect(dialog).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  expect(writes).toEqual([]);
+});

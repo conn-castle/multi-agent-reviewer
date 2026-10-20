@@ -16,7 +16,7 @@ export type ReleaseArtifact = {
 };
 export type InstallationRelease = {
   // Absent means the original interface 1 starter template.
-  installer_interface?: 1 | 2;
+  installer_interface?: 1 | 2 | 3 | 4;
   version: string;
   release_id: string;
   template_url: string;
@@ -31,12 +31,19 @@ export type DownloadAuthorization = {
   release: InstallationRelease;
   requestedAt: string;
   expiresAt: number;
+  selection?: import("./installation-selection.ts").InstallationSelection;
 };
 export type DownloadDependencies = {
+  profileReady?(): Promise<unknown>;
+  profile?(
+    id: number | string,
+  ): Promise<{ id: number; login: string; type: string }>;
+  profileLimit?(hash: string, grant: DownloadAuthorization): Promise<void>;
   owner(): Promise<string | null>;
   account(owner: string): Promise<AccountRecord>;
   limit(owner: string): Promise<void>;
   release(): Promise<InstallationRelease | null>;
+  destination?(account: string, awsAccount: string): Promise<string | null>;
   installation(id: string): Promise<Saved<Installation> | null>;
   originalRelease(installation: Installation): Promise<string | null>;
   save(
@@ -48,12 +55,23 @@ export type DownloadDependencies = {
   sign(artifact: ReleaseArtifact): Promise<string>;
   now(): number;
 };
+export class InstallationExistsError extends AccountError {
+  readonly installationId: string;
+  constructor(installationId: string) {
+    super(
+      409,
+      "installation_exists",
+      "A saved installation already uses this AWS account. Continue or repair that installation; MAR supports one installation per AWS account across all regions.",
+    );
+    this.installationId = installationId;
+  }
+}
 const digest = (token: string) =>
   createHash("sha256").update(token).digest("hex");
-function validRelease(release: InstallationRelease): boolean {
+export function validRelease(release: InstallationRelease): boolean {
   if (
     !release.qualified ||
-    ![undefined, 1, 2].includes(release.installer_interface) ||
+    ![undefined, 1, 2, 3, 4].includes(release.installer_interface) ||
     !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(release.version) ||
     !/^[a-f\d]{64}$/.test(release.release_id)
   )
@@ -101,8 +119,32 @@ export async function handleInstallationDownload(
         "use",
         "confirmed",
         "installation_id",
+        "admin_id",
+        "aws_account_id",
+        "region",
       ]);
       const account = await deps.account(owner);
+      let selection: DownloadAuthorization["selection"];
+      if (
+        value.admin_id !== undefined ||
+        value.region !== undefined ||
+        value.aws_account_id !== undefined
+      ) {
+        if (
+          !Number.isSafeInteger(value.admin_id) ||
+          (value.admin_id as number) <= 0 ||
+          typeof value.region !== "string" ||
+          !/^(us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-\d+$/.test(value.region) ||
+          (value.aws_account_id !== undefined &&
+            (typeof value.aws_account_id !== "string" ||
+              !/^\d{12}$/.test(value.aws_account_id)))
+        )
+          throw new AccountError(
+            400,
+            "installation_selection",
+            "Confirm the GitHub administrator, AWS account and region again.",
+          );
+      }
       if (
         !["commercial", "noncommercial"].includes(value.use as string) ||
         value.confirmed !== true
@@ -174,8 +216,86 @@ export async function handleInstallationDownload(
           "installation_release_missing",
           "The original release for this saved installation cannot be established from its download history and available manifest. Recover it from its original AWS starter stack and approved release; a current release cannot replace its saved setup.",
         );
+      if (release.installer_interface === 4) {
+        if (!deps.destination)
+          throw new Error("AWS destination admission is not configured.");
+        if (
+          typeof value.aws_account_id !== "string" ||
+          !/^\d{12}$/.test(value.aws_account_id) ||
+          value.admin_id === undefined
+        )
+          throw new AccountError(
+            400,
+            "aws_account_required",
+            "Enter the 12-digit destination AWS account ID. MAR supports one installation per AWS account across all regions.",
+          );
+      }
+      if (value.aws_account_id !== undefined && deps.destination) {
+        const destination = await deps.destination(
+          account.id,
+          value.aws_account_id as string,
+        );
+        if (destination && destination !== existing?.data.id)
+          throw new InstallationExistsError(destination);
+      }
+      if ((release.installer_interface ?? 1) >= 3) {
+        if (!deps.profileReady)
+          throw new AccountError(
+            503,
+            "installer_not_ready",
+            "MAR profile authentication is not configured. No AWS resources have been created.",
+          );
+        await deps.profileReady();
+      }
+      if (value.admin_id !== undefined) {
+        if (!deps.profile)
+          throw new Error(
+            "Administrator profile verification is not configured.",
+          );
+        const admin = await deps.profile(value.admin_id as number);
+        if (
+          admin.id !== value.admin_id ||
+          admin.type !== "User" ||
+          !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(admin.login) ||
+          admin.login.includes("--")
+        )
+          throw new AccountError(
+            409,
+            "administrator_changed",
+            "Look up and confirm the GitHub administrator again.",
+          );
+        selection = {
+          administrator: { id: admin.id, login: admin.login },
+          awsAccountId: (value.aws_account_id as string | undefined) ?? null,
+          region: value.region as string,
+        };
+        if (
+          existing?.data.selection &&
+          selection &&
+          (existing?.data.selection.administrator.id !==
+            selection.administrator.id ||
+            existing?.data.selection.region !== selection.region ||
+            (existing.data.selection.awsAccountId !== null &&
+              existing.data.selection.awsAccountId !== selection.awsAccountId))
+        )
+          throw new AccountError(
+            409,
+            "installation_selection_changed",
+            "Keep the original administrator, AWS account and region when retrying this installation.",
+          );
+      }
+      if (existing?.data.selection) {
+        selection = {
+          ...existing.data.selection,
+          awsAccountId:
+            existing.data.selection.awsAccountId ??
+            selection?.awsAccountId ??
+            null,
+        };
+      }
       const token = randomBytes(32).toString("base64url");
       const installation = existing?.data.id ?? randomUUID();
+      const requestedAt = new Date(deps.now()).toISOString();
       await deps.save(
         digest(token),
         {
@@ -184,8 +304,9 @@ export async function handleInstallationDownload(
           installation,
           use: value.use as AccountUse,
           release,
-          requestedAt: new Date(deps.now()).toISOString(),
+          requestedAt,
           expiresAt: Math.floor(deps.now() / 1000) + 8 * 3600,
+          ...(selection ? { selection } : {}),
         },
         existing,
       );
@@ -198,6 +319,8 @@ export async function handleInstallationDownload(
         installer_interface: release.installer_interface ?? 1,
         worker_sha256: release.artifacts.worker.sha256,
         bundle_sha256: release.artifacts.bundle.sha256,
+        created_at: existing ? (existing.data.createdAt ?? null) : requestedAt,
+        selection: selection ?? null,
       });
     }
     const kind =
@@ -206,7 +329,11 @@ export async function handleInstallationDownload(
         : path === "/api/installation-downloads/bundle"
           ? "bundle"
           : null;
-    if (!kind || request.method !== "GET")
+    const profile = path === "/api/installation-downloads/profile";
+    if (
+      (!kind || request.method !== "GET") &&
+      !(profile && request.method === "POST")
+    )
       return json(404, {
         message: "This installation download does not exist.",
       });
@@ -221,11 +348,98 @@ export async function handleInstallationDownload(
       return json(401, {
         error: "download_expired",
         message:
-          "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration.",
+          "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration. If retained controls report work or cannot prove the prior execution absent, preserve them and ask MAR support to inspect /multi-agent-reviewer/setup/control.execution plus identity/cache/build/selection and MultiAgentReviewer/MarAssets; do not delete setup/*.",
       });
     if (!validRelease(saved.release))
       throw new Error("Saved installation release is invalid.");
-    const artifact = saved.release.artifacts[kind];
+    if (profile) {
+      const value = await data(request, [
+        "installation_id",
+        "release_id",
+        "admin_id",
+        "organization_login",
+      ]);
+      const organization = value.organization_login;
+      const organizationLookup =
+        typeof organization === "string" &&
+        /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(organization) &&
+        !organization.includes("--");
+      if (
+        organization !== undefined
+          ? !organizationLookup || value.admin_id !== undefined
+          : !Number.isSafeInteger(value.admin_id) ||
+            (value.admin_id as number) <= 0
+      )
+        throw new AccountError(
+          400,
+          "admin_id",
+          "Provide exactly one positive administrator ID or public organization login.",
+        );
+      if (
+        value.installation_id !== saved.installation ||
+        value.release_id !== saved.release.release_id
+      )
+        throw new AccountError(
+          403,
+          "download_binding",
+          "The authorization does not match the installation and release.",
+        );
+      if (!deps.profile || !deps.profileLimit)
+        throw new Error("Profile transport is not configured.");
+      try {
+        await deps.profileLimit(digest(authorization.slice(7)), saved);
+        const account = await deps.profile(
+          organizationLookup ? organization : (value.admin_id as number),
+        );
+        if (
+          !Number.isSafeInteger(account.id) ||
+          account.id <= 0 ||
+          !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(account.login) ||
+          account.login.includes("--") ||
+          (organizationLookup
+            ? !["User", "Bot", "Organization"].includes(account.type) ||
+              account.login.toLowerCase() !== organization.toLowerCase()
+            : account.id !== value.admin_id || account.type !== "User")
+        )
+          throw new AccountError(
+            503,
+            "github_response_invalid",
+            "GitHub returned an invalid public profile.",
+          );
+        if (organizationLookup && account.type !== "Organization")
+          throw new AccountError(
+            400,
+            "github_type",
+            "This GitHub account is not an organization. Check the organization name.",
+          );
+        return json(200, {
+          id: account.id,
+          login: account.login,
+          type: account.type,
+          installation_id: saved.installation,
+          release_id: saved.release.release_id,
+          expires_at: saved.expiresAt,
+        });
+      } catch (error) {
+        if (error instanceof AccountError)
+          return json(
+            error.status,
+            {
+              error: error.code,
+              message: error.message,
+              request_id: "requestId" in error ? error.requestId : undefined,
+              installation_id: saved.installation,
+              release_id: saved.release.release_id,
+              expires_at: saved.expiresAt,
+            },
+            "retryAfter" in error && typeof error.retryAfter === "number"
+              ? { "Retry-After": String(error.retryAfter) }
+              : {},
+          );
+        throw error;
+      }
+    }
+    const artifact = saved.release.artifacts[kind!];
     return json(200, {
       url: await deps.sign(artifact),
       sha256: artifact.sha256,
@@ -233,7 +447,19 @@ export async function handleInstallationDownload(
     });
   } catch (error) {
     if (error instanceof AccountError)
-      return json(error.status, { error: error.code, message: error.message });
+      return json(
+        error.status,
+        {
+          error: error.code,
+          message: error.message,
+          ...(error instanceof InstallationExistsError
+            ? { installation_id: error.installationId }
+            : {}),
+        },
+        "retryAfter" in error && typeof error.retryAfter === "number"
+          ? { "Retry-After": String(error.retryAfter) }
+          : {},
+      );
     const requestId = randomUUID();
     console.error(
       JSON.stringify({

@@ -2,6 +2,9 @@ import type { NextConfig } from "next";
 
 const config: NextConfig = {
   poweredByHeader: false,
+  allowedDevOrigins: process.env.MAR_WEBSITE_DEV_HOST
+    ? [process.env.MAR_WEBSITE_DEV_HOST]
+    : [],
   // Keep the SDK's credential providers in their native Node module context.
   serverExternalPackages: [
     "@aws-sdk/client-dynamodb",

@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"io"
 	"net/http"
 	"net/url"
@@ -42,10 +44,10 @@ func downloadBundle(ctx context.Context, token, want, path string) error {
 	defer response.Body.Close()
 	// Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
 	if response.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("private download authorization is invalid or expired (HTTP %d); download access lasts 8 hours; if the setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE, delete only that rolled-back setup stack, then open your saved installation in MAR and choose Retry installation; keep a successful setup stack and existing application configuration", response.StatusCode)
+		return fmt.Errorf("private download authorization is invalid or expired (HTTP %d); open ContinueSetup and Renew download access, then Resume the existing installation; download access lasts 8 hours; for older ROLLBACK_COMPLETE setup stacks only, use the saved MAR Retry installation recovery after correcting the failure; keep existing application configuration", response.StatusCode)
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("private download authorization failed (HTTP %d); installation downloads are unavailable or were rejected; inspect the workflow and build logs; for a temporary service failure, wait for service recovery, then if the setup stack is ROLLBACK_COMPLETE delete only that rolled-back setup stack and open your saved installation in MAR to choose Retry installation for fresh 8-hour download authorization; keep a successful setup stack and the separate application and storage stacks", response.StatusCode)
+		return fmt.Errorf("private download authorization failed (HTTP %d); inspect the workflow and build logs, then open ContinueSetup and Resume after service recovery; for expired access choose Renew download access; older ROLLBACK_COMPLETE setup stacks use the saved MAR Retry installation recovery; keep the separate application and storage stacks", response.StatusCode)
 	}
 	var grant downloadGrant
 	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&grant) != nil || grant.SHA256 != want || grant.Bytes <= 0 || grant.Bytes > maxBundleBytes {
@@ -127,4 +129,23 @@ func extractBundle(path, dest string) error {
 			return fmt.Errorf("release archive contains unsupported entries")
 		}
 	}
+}
+
+func cachedBundle(ctx context.Context, storage *s3.Client, cache Cache, account, path string) error {
+	response, err := storage.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(cache.Bucket), Key: aws.String(cache.BundleKey), ExpectedBucketOwner: aws.String(account)})
+	if err != nil {
+		return fmt.Errorf("cached bundle unavailable (%T)", err)
+	}
+	defer response.Body.Close()
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, maxBundleBytes+1))
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil || n > maxBundleBytes || hex.EncodeToString(hash.Sum(nil)) != cache.BundleSHA {
+		return fmt.Errorf("cached bundle failed checksum verification")
+	}
+	return nil
 }

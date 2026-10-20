@@ -12,64 +12,39 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T) {
-	reset := time.Now().Add(time.Hour).Truncate(time.Second)
-	type response struct {
-		status  int
-		headers http.Header
-	}
-	retryAfter := func(value string) http.Header { return http.Header{"Retry-After": {value}} }
 	for _, tc := range []struct {
 		name, body string
 		status     int
 		accept     bool
-		firstError int
-		headers    http.Header
-		wait       time.Duration
-		retryAt    time.Time
-		// responses overrides status/headers per lookup; the last one repeats.
-		responses     []response
-		calls         int
-		parentTimeout time.Duration
-		unsupported   bool
-		cancelAfter   time.Duration
 	}{
-		{name: "renamed personal account", body: `{"id":77,"login":"renamed-admin","type":"User"}`, status: 200, accept: true},
-		{name: "temporary failure recovers", body: `{"id":77,"login":"renamed-admin","type":"User"}`, status: 200, accept: true, firstError: 503},
-		{name: "rate limit delay honored", body: `{"id":77,"login":"renamed-admin","type":"User"}`, status: 200, accept: true, firstError: 429, headers: http.Header{"Retry-After": {"1"}}},
-		{name: "different numeric account", body: `{"id":88,"login":"renamed-admin","type":"User"}`, status: 200},
-		{name: "organization", body: `{"id":77,"login":"example-org","type":"Organization"}`, status: 200},
-		{name: "bot", body: `{"id":77,"login":"example-bot","type":"Bot"}`, status: 200},
-		{name: "invalid username", body: `{"id":77,"login":"not/a/user","type":"User"}`, status: 200},
-		{name: "deleted account", body: `{}`, status: 404},
-		{name: "rate limited", body: `{}`, status: 429, wait: time.Minute},
-		{name: "secondary rate limit without headers", body: `{}`, status: 403, wait: time.Minute},
-		{name: "invalid retry header does not become milliseconds", body: `{}`, status: 429, headers: http.Header{"Retry-After": {"1m"}}, wait: time.Minute},
-		{name: "GitHub unavailable", body: `{}`, status: 503},
-		{name: "invalid response", body: `{`, status: 200},
-		{name: "long Retry-After does not retry early", body: `{}`, status: 429, headers: http.Header{"Retry-After": {"120"}}, wait: 2 * time.Minute},
-		{name: "final rate limit reports its required wait", body: `{}`, status: 429, responses: []response{{status: 503}, {status: 503}, {status: 429, headers: retryAfter("120")}}, calls: 3, wait: 2 * time.Minute},
-		{name: "earlier required wait is not reported after a later failure", body: `{}`, status: 503, responses: []response{{status: 429, headers: retryAfter("1")}, {status: 503}}, calls: 3},
-		{name: "local backoff beyond the budget is not reported as a required wait", body: `{}`, status: 503, calls: 1, parentTimeout: 800 * time.Millisecond},
-		{name: "cancelled wait reports the required retry time", body: `{}`, status: 429, headers: retryAfter("5"), calls: 1, cancelAfter: 300 * time.Millisecond, wait: 5 * time.Second},
-		{name: "Retry-After beyond 32 bits is honored", body: `{}`, status: 429, headers: retryAfter("4294967296"), wait: 4294967296 * time.Second},
-		{name: "Retry-After beyond the representable range fails without a retry time", body: `{}`, status: 429, headers: retryAfter("99999999999999999999"), calls: 1, unsupported: true},
-		{name: "Retry-After date beyond the representable range fails without a retry time", body: `{}`, status: 429, headers: retryAfter("Fri, 31 Dec 9999 23:59:59 GMT"), calls: 1, unsupported: true},
-		{name: "rate reset does not retry early", body: `{}`, status: 403, headers: http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {fmt.Sprint(reset.Unix())}}, wait: time.Hour, retryAt: reset},
+		{"renamed personal account", `{"id":77,"login":"renamed-admin","type":"User"}`, 200, true},
+		{"wrong ID", `{"id":88,"login":"renamed-admin","type":"User"}`, 200, false},
+		{"organization", `{"id":77,"login":"org","type":"Organization"}`, 200, false},
+		{"bot", `{"id":77,"login":"bot","type":"Bot"}`, 200, false},
+		{"bad login", `{"id":77,"login":"not/a/user","type":"User"}`, 200, false},
+		{"malformed", `{`, 200, false}, {"expired", `{}`, 401, false}, {"unavailable", `{}`, 503, false}, {"rate limited", `{}`, 429, false}, {"redirect", `{}`, 302, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writes := map[string]string{}
+			release := strings.Repeat("a", 64)
+			installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
+			values := map[string]string{}
+			var mu sync.Mutex
+			const authorization = "/multi-agent-reviewer/setup/download-authorization"
+			renewal := fmt.Sprintf(`{"token":%q,"installation_id":%q,"release_id":%q,"expires_at":%d}`, strings.Repeat("n", 43), installation, release, time.Now().Add(8*time.Hour).Unix())
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
 				target := r.Header.Get("X-Amz-Target")
 				if strings.HasSuffix(target, ".GetParameter") {
 					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
@@ -78,27 +53,34 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 					return
 				}
 				if strings.HasSuffix(target, ".PutParameter") {
-					var input struct{ Name, Value string }
-					json.NewDecoder(r.Body).Decode(&input)
-					writes[input.Name] = input.Value
+					var in struct {
+						Name, Value string
+						Overwrite   bool
+					}
+					json.NewDecoder(r.Body).Decode(&in)
 					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-					if input.Name == "/multi-agent-reviewer/setup/identity" {
-						fmt.Fprint(w, `{"Version":1}`)
-					} else {
-						// Stop at the next persistence boundary; no download or deployment.
+					if strings.Contains(in.Name, "/license/") {
 						w.WriteHeader(400)
 						fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
+						return
 					}
+					if _, exists := values[in.Name]; exists && !in.Overwrite {
+						w.WriteHeader(400)
+						fmt.Fprint(w, `{"__type":"ParameterAlreadyExists"}`)
+						return
+					}
+					values[in.Name] = in.Value
+					fmt.Fprint(w, `{"Version":1}`)
 					return
 				}
 				r.ParseForm()
 				w.Header().Set("Content-Type", "text/xml")
 				if r.Form.Get("Action") == "DescribeStacks" {
 					w.WriteHeader(400)
-					fmt.Fprint(w, `<ErrorResponse><Error><Type>Sender</Type><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
+					fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
 					return
 				}
-				fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/customer-deployer</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`)
+				fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/customer</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`)
 			}))
 			defer server.Close()
 			t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
@@ -107,93 +89,61 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 			t.Setenv("AWS_ENDPOINT_URL", server.URL)
 			t.Setenv("AWS_MAX_ATTEMPTS", "1")
 			t.Setenv("MAR_INSTALL_EXECUTION", "")
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if tc.parentTimeout > 0 {
-				var stop context.CancelFunc
-				ctx, stop = context.WithTimeout(ctx, tc.parentTimeout)
-				defer stop()
-			}
-			calls := 0
-			var lookupTimes []time.Time
 			original := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = original })
+			calls := 0
 			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Host != "api.github.com" {
+				if r.URL.Host != "multiagentreviewer.com" {
+					if r.URL.Host == "api.github.com" {
+						t.Fatal("unauthenticated GitHub fallback")
+					}
 					return original.RoundTrip(r)
 				}
 				calls++
-				lookupTimes = append(lookupTimes, time.Now())
-				if r.URL.Path != "/user/77" {
-					t.Errorf("expected a lookup of the approved ID, got %s", r.URL.Path)
+				if r.URL.Path != "/api/installation-downloads/profile" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("d", 43) {
+					t.Fatal("unexpected profile boundary")
 				}
-				if r.Header.Get("Authorization") != "" {
-					t.Error("expected a public lookup without an Authorization header")
+				var request map[string]any
+				json.NewDecoder(r.Body).Decode(&request)
+				if request["admin_id"] != float64(77) || request["installation_id"] != installation || request["release_id"] != release || len(request) != 3 {
+					t.Fatal("wrong profile binding")
 				}
-				status, headers := tc.status, tc.headers
-				if calls == 1 && tc.firstError != 0 {
-					status = tc.firstError
+				body := tc.body
+				if tc.status == 200 && body != "{" {
+					var profile map[string]any
+					json.Unmarshal([]byte(body), &profile)
+					profile["installation_id"] = installation
+					profile["release_id"] = release
+					profile["expires_at"] = time.Now().Add(time.Hour).Unix()
+					raw, _ := json.Marshal(profile)
+					body = string(raw)
+					// An owner-approved renewal is published while this older
+					// token's verification is in flight.
+					mu.Lock()
+					values[authorization] = renewal
+					mu.Unlock()
 				}
-				if len(tc.responses) > 0 {
-					next := tc.responses[min(calls, len(tc.responses))-1]
-					status, headers = next.status, next.headers
-				}
-				if calls == 1 && tc.cancelAfter > 0 {
-					time.AfterFunc(tc.cancelAfter, cancel)
-				}
-				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: headers}, nil
+				return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {"https://attacker.invalid"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			err := Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: strings.Repeat("a", 64), Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", Phase: "bootstrap"})
-			expectedCalls := 1
-			transient := tc.status == 429 || tc.status == 503 || tc.status == 403 || tc.body == "{"
-			if tc.calls != 0 {
-				expectedCalls = tc.calls
-			} else if tc.firstError != 0 {
-				expectedCalls = 2
-			} else if transient && len(tc.headers) == 0 && tc.status != 429 && tc.status != 403 {
-				expectedCalls = 3
+			err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Token: strings.Repeat("d", 43), Phase: "bootstrap"})
+			if err == nil || calls != 1 {
+				t.Fatalf("expected one bounded call and fixture stop: %v calls=%d", err, calls)
 			}
-			if err == nil || calls != expectedCalls {
-				t.Fatalf("expected %d GitHub calls and the bounded fixture failure: calls=%d err=%v", expectedCalls, calls, err)
+			mu.Lock()
+			defer mu.Unlock()
+			_, saved := values["/multi-agent-reviewer/setup/identity"]
+			if saved != tc.accept {
+				t.Fatalf("identity acceptance=%v want=%v", saved, tc.accept)
 			}
-			if tc.firstError == 429 && lookupTimes[1].Sub(lookupTimes[0]) < time.Second {
-				t.Fatal("retried before the server's Retry-After delay")
+			if tc.accept && values[authorization] != renewal {
+				t.Fatalf("verification replaced the renewed grant: %s", values[authorization])
 			}
 			if !tc.accept {
-				message := "administrator could not be verified"
-				if transient {
-					message = "GitHub is temporarily unavailable"
+				var progress struct{ Phase string }
+				json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress)
+				if progress.Phase != "failed" {
+					t.Fatalf("failure before identity invisible: %+v", values)
 				}
-				if len(writes) != 0 || !strings.Contains(err.Error(), message) {
-					t.Fatalf("unverified administrator changed setup: writes=%v err=%v", writes, err)
-				}
-				if tc.unsupported != strings.Contains(err.Error(), "beyond the supported range") {
-					t.Fatalf("unsupported retry timing was not reported exactly when expected: %v", err)
-				}
-				// An unmet required wait tells the customer when a retry is allowed.
-				match := regexp.MustCompile(`retry installation no earlier than (\S+) without`).FindStringSubmatch(err.Error())
-				if tc.wait == 0 {
-					if match != nil || transient && !strings.Contains(err.Error(), "retry installation later") {
-						t.Fatalf("reported a required wait that the latest failure did not set: %v", err)
-					}
-					return
-				}
-				if match == nil {
-					t.Fatalf("required wait was not reported: %v", err)
-				}
-				expected := tc.retryAt
-				if expected.IsZero() {
-					expected = lookupTimes[len(lookupTimes)-1].Add(tc.wait)
-				}
-				when, parseErr := time.Parse(time.RFC3339, match[1])
-				if parseErr != nil || when.Before(expected) || when.Sub(expected) > 2*time.Second {
-					t.Fatalf("reported retry time %q does not match the required wait ending at %s: %v", match[1], expected.UTC().Format(time.RFC3339), err)
-				}
-				return
-			}
-			var identity struct{ Admin management.User }
-			if json.Unmarshal([]byte(writes["/multi-agent-reviewer/setup/identity"]), &identity) != nil || identity.Admin.ID != 77 || identity.Admin.Login != "renamed-admin" {
-				t.Fatalf("approval did not use the current account returned for numeric ID77: %+v", identity)
 			}
 		})
 	}
@@ -364,6 +314,28 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	if values["/multi-agent-reviewer/setup/identity"] != identity || values["/multi-agent-reviewer/setup/cache"] != cache || values["/multi-agent-reviewer/license/installation"] != installation || values["/multi-agent-reviewer/github-app/private-key"] != "synthetic-retained-credential" {
 		t.Fatal("renewal replaced surviving approval, identity, cache or credentials")
 	}
+	// A public interface-3 bootstrap retry may reuse cache and identity but
+	// cannot revive even an expired setup attempt through the worker.
+	originalAttempt := values["/multi-agent-reviewer/setup/attempt"]
+	expiredAttempt := fmt.Sprintf(`{"digest":%q,"expires":1}`, attempt.Digest)
+	values["/multi-agent-reviewer/setup/attempt"] = expiredAttempt
+	// A hard-stopped build cannot run Go's deferred failure handler. The
+	// workflow records paused; a successful cached Resume must repair that
+	// status while retaining completed GitHub setup and the original approval.
+	values["/multi-agent-reviewer/setup/progress"] = `{"phase":"paused","message":"Build stopped; resume setup","release":"` + release + `"}`
+	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "resume-frozen"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
+		t.Fatal(err)
+	}
+	if progress.Phase != "confirm_installation" {
+		t.Fatalf("successful Resume left stale paused status or lost completed GitHub setup: %+v", progress)
+	}
+	if values["/multi-agent-reviewer/setup/attempt"] != expiredAttempt {
+		t.Fatal("public cache resume renewed expired 24-hour setup authority")
+	}
+	values["/multi-agent-reviewer/setup/attempt"] = originalAttempt
 	approved := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, BundleSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), Callback: Callback{RequestID: "setup-link-renewal"}}
 	retained := map[string]string{}
 	for key, value := range values {
@@ -424,7 +396,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 			})
 		}
 	}
-	for _, phase := range []string{"missing", "downloading", "installing", "failed"} {
+	for _, phase := range []string{"missing", "waiting_github", "downloading", "installing", "failed"} {
 		t.Run("initial_failure/"+phase, func(t *testing.T) {
 			values = map[string]string{
 				"/multi-agent-reviewer/setup/identity":       identity,
@@ -476,7 +448,7 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
 	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters})
-	bundle := install.Bundle{Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template}
+	bundle := install.Bundle{Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template}
 	body, _ := json.Marshal(bundle)
 	writer.WriteHeader(&tar.Header{Name: "release.json", Mode: 0600, Size: int64(len(body)), Typeflag: tar.TypeReg})
 	writer.Write(body)
@@ -490,6 +462,8 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 		"/multi-agent-reviewer/license/installation": installation,
 	}
 	attempted := false
+	allowAttempt := false
+	uploads, cachedGets, downloads := 0, 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		target := r.Header.Get("X-Amz-Target")
 		if strings.HasSuffix(target, ".GetParameter") || strings.HasSuffix(target, ".PutParameter") {
@@ -506,7 +480,7 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 				json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Value": v}})
 				return
 			}
-			if input.Name == "/multi-agent-reviewer/setup/attempt" {
+			if input.Name == "/multi-agent-reviewer/setup/attempt" && !allowAttempt {
 				attempted = true
 				archives, _ := filepath.Glob(filepath.Join(directory, "mar-browser-*", "bundle.tar"))
 				if len(archives) != 0 {
@@ -518,6 +492,29 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 			}
 			values[input.Name] = input.Value
 			fmt.Fprint(w, `{"Version":1}`)
+			return
+		}
+		if r.Method == "PUT" {
+			uploads++
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(200)
+			return
+		}
+		if r.URL.Path == "/2016-08-19/account-settings" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"AccountLimit":{"UnreservedConcurrentExecutions":0}}`)
+			return
+		}
+		if r.Method == "GET" {
+			cachedGets++
+			w.Write(archive.Bytes())
+			return
+		}
+		r.ParseForm()
+		if r.Form.Get("Action") == "DescribeStacks" {
+			w.Header().Set("Content-Type", "text/xml")
+			w.WriteHeader(400)
+			fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
 			return
 		}
 		w.Header().Set("Content-Type", "text/xml")
@@ -533,6 +530,7 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 	t.Cleanup(func() { http.DefaultTransport = original })
 	http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "multiagentreviewer.com" {
+			downloads++
 			raw, _ := json.Marshal(downloadGrant{URL: "https://release.s3.amazonaws.com/bundle.tar", SHA256: checksum, Bytes: int64(archive.Len())})
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw)), Header: make(http.Header)}, nil
 		}
@@ -541,7 +539,19 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 		}
 		return original.RoundTrip(r)
 	})
-	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), BundleSHA: checksum, WorkerSHA: strings.Repeat("b", 64)})
+	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), BundleSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	if uploads != 3 {
+		t.Fatalf("worker, manifest and verified archive not cached before endpoint deployment: uploads=%d", uploads)
+	}
+	var early Cache
+	if json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/cache"]), &early) != nil || early.BundleSHA != checksum || early.BundleKey == "" {
+		t.Fatal("early verified cache missing")
+	}
+	attempted = false
+	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), BundleSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	if cachedGets != 1 || downloads != 1 || uploads != 3 {
+		t.Fatalf("pre-app cache resume redownloaded or replaced material: cachegets=%d downloads=%d uploads=%d", cachedGets, downloads, uploads)
+	}
 	if err == nil || !attempted {
 		t.Fatalf("did not reach expected post-extraction failure: %v", err)
 	}
@@ -551,6 +561,43 @@ func TestBootstrapReleasesArchiveBeforeDeploymentAndReclaimsStorageOnFailure(t *
 	}
 	if values["/multi-agent-reviewer/license/installation"] != installation {
 		t.Fatal("failure changed frozen identity")
+	}
+	allowAttempt = true
+	t.Setenv("MAR_INSTALL_EXECUTION", "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:bootstrap-request-id")
+	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), BundleSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	if err == nil || !strings.Contains(err.Error(), "10 available") {
+		t.Fatalf("fixture did not reach quota rejection: %v", err)
+	}
+	authored := values["/multi-agent-reviewer/setup/progress"]
+	if !strings.Contains(authored, "10 available unreserved concurrency slots") {
+		t.Fatal("worker lost quota guidance")
+	}
+	command := exec.CommandContext(context.Background(), "python3", "-B", "-c", `
+import json,os,sys
+sys.path.insert(0,'assets')
+from start_test import Controls
+progress=json.load(sys.stdin)
+fixture=Controls();fixture.setUp()
+try:
+    os.environ['MAR_RELEASE_ID']=progress['release']
+    fixture.event['ResourceProperties']['Release']=progress['release']
+    fixture.create();mod=fixture.modules['preflight']
+    mod.write('progress',progress,True)
+    result=mod.handler({'operation':'failure','state':{'phase':'bootstrap','execution':progress['execution']}},None)
+    assert result['status']=='paused'
+    print(json.dumps(mod.read('progress')))
+finally:
+    fixture.doCleanups()
+`)
+	command.Stdin = strings.NewReader(authored)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("actual workflow failure handler: %v %s", err, output)
+	}
+	var before, after map[string]any
+	json.Unmarshal([]byte(authored), &before)
+	if json.Unmarshal(output, &after) != nil || before["message"] != after["message"] {
+		t.Fatalf("workflow overwrote authored quota guidance: %s", output)
 	}
 }
 

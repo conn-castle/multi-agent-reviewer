@@ -105,6 +105,36 @@ export class LicenseStore {
     } while (cursor && (!limit || records.length < limit));
     return records;
   }
+  async installationStartDates(account: string): Promise<Map<string, string>> {
+    const dates = new Map<string, string>();
+    let cursor: Record<string, AttributeValue> | undefined;
+    do {
+      const result = await this.client.send(
+        new QueryCommand({
+          TableName: this.table,
+          ConsistentRead: true,
+          KeyConditionExpression: "pk = :pk AND begins_with(sk, :prefix)",
+          ExpressionAttributeValues: {
+            ":pk": { S: `account/${account}` },
+            ":prefix": { S: "download/" },
+          },
+          ProjectionExpression: "#installation, requestedAt",
+          ExpressionAttributeNames: { "#installation": "installation" },
+          ExclusiveStartKey: cursor,
+        }),
+      );
+      for (const item of result.Items ?? []) {
+        const id = item.installation?.S,
+          requested = item.requestedAt?.S;
+        if (!id || !requested || !Number.isFinite(Date.parse(requested)))
+          throw new Error("Installation download history is invalid.");
+        const date = new Date(requested).toISOString();
+        if (!dates.has(id) || date < dates.get(id)!) dates.set(id, date);
+      }
+      cursor = result.LastEvaluatedKey;
+    } while (cursor);
+    return dates;
+  }
   async save(changes: Change[], lease?: Lease) {
     try {
       await this.client.send(
@@ -158,7 +188,30 @@ export class LicenseStore {
                               },
                             }
                           : {}),
-                        ...((change.pk.startsWith("approval/") ||
+                        ...(change.pk.startsWith("installation-download/") &&
+                        change.data &&
+                        typeof change.data === "object" &&
+                        "expiresAt" in change.data
+                          ? { expiresAt: { N: String(change.data.expiresAt) } }
+                          : {}),
+                        ...(change.sk.startsWith("download/") &&
+                        change.data &&
+                        typeof change.data === "object"
+                          ? Object.fromEntries(
+                              Object.entries(change.data)
+                                .filter(([k]) =>
+                                  [
+                                    "account",
+                                    "installation",
+                                    "release",
+                                    "requestedAt",
+                                  ].includes(k),
+                                )
+                                .map(([k, v]) => [k, { S: String(v) }]),
+                            )
+                          : {}),
+                        ...((change.pk.startsWith("download-renewal/") ||
+                          change.pk.startsWith("approval/") ||
                           change.pk.startsWith("code/")) &&
                         typeof change.data === "object" &&
                         change.data &&
@@ -262,6 +315,7 @@ export class LicenseStore {
           429,
           "request_limit",
           "Too many requests. Retry after the indicated delay.",
+          Math.max(1, Math.ceil(((bucket + 1) * interval - now) / 1000)),
         );
       throw error;
     }

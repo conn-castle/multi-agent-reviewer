@@ -307,11 +307,81 @@ test("installer worker deadline includes AWS queue and provisioning time", async
   const task=definition.States.RunBuild;
   const expression=task.Arguments.EnvironmentVariablesOverride.slice(2,-2);
   const env=[{Name:"MAR_BROWSER_PHASE",Value:"bootstrap",Type:"PLAINTEXT"}];
-  const result=await jsonata(expression).evaluate({}, {states:{input:{env},context:{Execution:{StartTime:"2026-10-16T12:00:00.000Z"}}}});
+  const result=await jsonata(expression).evaluate({}, {states:{input:{env},context:{Execution:{StartTime:"2026-10-16T10:00:00.000Z"},State:{EnteredTime:"2026-10-16T12:00:00.000Z"}}}});
   assert.deepEqual(result[0],env[0]);
   const deadline=result.find(v=>v.Name==="MAR_INSTALL_DEADLINE");
   assert.equal(deadline.Value,"2026-10-16T12:46:00.000Z");
   assert.ok(Date.parse(deadline.Value)<Date.parse("2026-10-16T12:00:00.000Z")+task.TimeoutSeconds*1000);
-  const report=definition.States.ReportResult;
-  assert.ok(task.TimeoutSeconds+report.TimeoutSeconds*(report.Retry[0].MaxAttempts+1)+6<definition.TimeoutSeconds,"callback retries must fit the workflow deadline");
+  assert.ok(definition.TimeoutSeconds > 8*3600+task.TimeoutSeconds);
+  assert.equal(definition.States.WaitForProfile.Type,"Wait");
+  assert.equal(definition.States.WaitForProfile.Next,"VerifyAdministrator");
+  assert.equal(definition.States.ReportResult,undefined);
+  assert.equal(definition.StartAt,"Prepare");
+});
+
+test("interface 4 controls are ready before acknowledgement, with private starter and constrained progress authority", () => {
+  const template = browserStarter(), resources = template.Resources;
+  assert.deepEqual(Object.keys(template.Parameters).sort(), ["AdminID","ExpectedAWSAccount","InstallationID","DownloadToken","SetupToken","ReleaseID","WorkerSHA256","BundleSHA256"].sort());
+  assert.equal(resources.ProgressURL.Properties.TargetFunctionArn["Fn::GetAtt"][0],"Progress");
+  assert.equal(resources.ProgressURL.Properties.AuthType,"NONE");
+  assert.equal(resources.ProgressInvokePermission.Properties.InvokedViaFunctionUrl,true);
+  assert.equal(resources.FailureReporter,undefined);
+  assert.equal(resources.ResponseRole,undefined);
+  for (const id of ["InstallerCache","InstallerProject","ControlTask","ProgressURL","ProgressURLPermission","ProgressInvokePermission","InstallWorkflow"]) assert.ok(resources.Installation.DependsOn.includes(id));
+  for (const id of ["InstallerCache","InstallerProject","InstallWorkflow","ControlTask","Progress","ProgressURL"]) assert.equal(resources[id].DeletionPolicy,"RetainExceptOnCreate");
+  const allowed = new Set(resources.ProgressRole.Properties.Policies.flatMap(policy => policy.PolicyDocument.Statement).flatMap(statement => statement.Action));
+  assert.deepEqual([...allowed].sort(),["ssm:GetParameter","ssm:PutParameter","states:StartExecution","states:DescribeExecution"].sort());
+  assert.equal("MAR_DOWNLOAD_TOKEN" in resources.Progress.Properties.Environment.Variables,false);
+  for (const id of ["Starter","Progress","ControlTask"]) assert.ok(Buffer.byteLength(resources[id].Properties.Code.ZipFile)<4*1024*1024,"inline code exceeds the 4MB zip ceiling even before compression");
+  const definition = JSON.parse(resources.InstallWorkflow.Properties.DefinitionString);
+  assert.equal(definition.States.VerifyAdministrator.Next,"VerificationResult");
+  assert.equal(definition.States.VerificationResult.Default,"InstallationPaused");
+  assert.equal(definition.States.InstallationPaused.Type,"Fail");
+  assert.equal(definition.States.VerifyOutcome.Next,"OutcomeResult");
+  // Build failures in every phase go to the failure handler and terminal Fail,
+  // never the non-bootstrap successful-outcome path.
+  assert.equal(definition.States.RunBuild.Catch[0].Next,"BuildFailure");
+  assert.equal(definition.States.BuildFailure.Parameters.Payload.operation,"failure");
+  assert.equal(definition.States.BuildFailure.Next,"InstallationPaused");
+  assert.equal(JSON.stringify(definition).includes("callback"),false);
+});
+
+
+test("build catches expose only allowlisted names and transient Lambda invocations have bounded retries",async()=>{
+  const definition=JSON.parse(browserStarter().Resources.InstallWorkflow.Properties.DefinitionString);
+  for(const name of ["Prepare","VerifyAdministrator","VerifyOutcome","BuildFailure"]) {
+    const task=definition.States[name];const retry=task.Retry[0];
+    assert.deepEqual(retry.ErrorEquals,["Lambda.ClientExecutionTimeoutException","Lambda.ServiceException","Lambda.AWSLambdaException","Lambda.SdkClientException","Lambda.TooManyRequestsException"]);
+    assert.equal(retry.MaxAttempts,3);assert.equal(retry.IntervalSeconds,2);assert.equal(retry.BackoffRate,2);assert.equal(retry.MaxDelaySeconds,8);
+    assert.equal(task.TimeoutSeconds,55);
+  }
+  const expression=definition.States.RunBuild.Catch[0].Output.slice(2,-2);
+  for(const error of ["CodeBuild.AccountLimitExceededException","CodeBuild.AccessDeniedException","States.Timeout","untrusted SECRET"]) {
+    const input={execution:"approved-execution",env:[]};
+    const output=await jsonata(expression).evaluate({}, {states:{input,errorOutput:{Error:error,Cause:"SECRET raw CodeBuild cause"}}});
+    assert.equal(output.build_error,error==="untrusted SECRET"?"BuildStartFailed":error);
+    assert.equal(output.execution,input.execution);
+    assert.equal(JSON.stringify(output).includes("SECRET"),false);
+    assert.equal("Cause"in output,false);
+  }
+  assert.equal(definition.States.BuildFailure.Next,"InstallationPaused");
+  assert.equal(definition.States.InstallationPaused.Type,"Fail");
+});
+
+
+test("new installer binds the selected AWS account and enforces account-global uniqueness without a vendor AWS role",()=>{
+ const template=browserStarter(),r=template.Resources;
+ assert.deepEqual(template.Rules.DestinationAccount.Assertions[0].Assert,{"Fn::Equals":[{Ref:"ExpectedAWSAccount"},{Ref:"AWS::AccountId"}]});
+ assert.match(template.Rules.DestinationAccount.Assertions[0].AssertDescription,/Switch AWS sign-in/);
+ assert.equal(r.InstallerRole.Properties.RoleName,"MultiAgentReviewerInstallation");
+ assert.equal(r.InstallerRole.DeletionPolicy,"RetainExceptOnCreate");
+ assert.deepEqual(r.InstallerProject.Properties.Environment.EnvironmentVariables.find(v=>v.Name==="MAR_EXPECTED_ACCOUNT").Value,{Ref:"ExpectedAWSAccount"});
+ assert.equal(r.StatusSchedule.Properties.ScheduleExpression,"rate(1 minute)");
+ assert.equal(r.StatusPermission.Properties.Principal,"events.amazonaws.com");
+ assert.deepEqual(r.StatusPermission.Properties.SourceArn,{"Fn::GetAtt":["StatusSchedule","Arn"]});
+ assert.equal(r.StatusReporter.Properties.ReservedConcurrentExecutions,undefined);
+ assert.equal(Object.values(r).some(v=>v.Type==="AWS::Lambda::Url" && v.Properties.TargetFunctionArn?.["Fn::GetAtt"]?.[0]==="StatusReporter"),false);
+ const statements=r.StatusRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
+ assert.deepEqual(statements.flatMap(s=>[s.Action]).flat().sort(),["ssm:GetParameter","ssm:PutParameter","events:DisableRule"].sort());
+ assert.deepEqual(r.InstallerRole.Properties.AssumeRolePolicyDocument.Statement[0].Principal,{Service:"codebuild.amazonaws.com"});
 });

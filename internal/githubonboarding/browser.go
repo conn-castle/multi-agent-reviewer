@@ -32,10 +32,13 @@ type BrowserAttempt struct {
 	Expires int64  `json:"expires"`
 }
 type BrowserProgress struct {
-	Phase   string    `json:"phase"`
-	Message string    `json:"message"`
-	Release string    `json:"release"`
-	Updated time.Time `json:"updated"`
+	Execution string    `json:"execution,omitempty"`
+	Phase     string    `json:"phase"`
+	Message   string    `json:"message"`
+	Release   string    `json:"release"`
+	Updated   time.Time `json:"updated"`
+	RetryAt   string    `json:"retry_at,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
 }
 
 // ReadSetup decodes an exact trusted setup key; it never lists secrets or
@@ -54,16 +57,28 @@ func ReadSetup(ctx context.Context, p Parameters, key string, dest any) error {
 	return nil
 }
 func WriteSetup(ctx context.Context, p Parameters, key string, value any, replace bool) error {
+	return putSetup(ctx, p, key, value, replace, false)
+}
+
+// CreateSetup is SSM's atomic create-if-absent. An existing record is kept and
+// is not an error; every other failure is returned like WriteSetup.
+func CreateSetup(ctx context.Context, p Parameters, key string, value any) error {
+	return putSetup(ctx, p, key, value, false, true)
+}
+
+func putSetup(ctx context.Context, p Parameters, key string, value any, replace, keepExisting bool) error {
 	raw, err := json.Marshal(value)
 	if err != nil || len(raw) > 4096 {
 		return fail("setup_invalid", "Installation state could not be encoded", err)
 	}
 	_, err = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(SetupPrefix + key), Value: aws.String(string(raw)), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(replace)})
-	if err != nil {
-		return awsFailure(ctx, "setup_write_failed", "SSM", "PutParameter", "setup record", err, "Installation state could not be saved (%s)")
+	var exists *types.ParameterAlreadyExists
+	if err == nil || (keepExisting && errors.As(err, &exists)) {
+		return nil
 	}
-	return nil
+	return awsFailure(ctx, "setup_write_failed", "SSM", "PutParameter", "setup record", err, "Installation state could not be saved (%s)")
 }
+
 func SetupDigest(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
@@ -89,14 +104,16 @@ func (h BrowserSetup) now() time.Time {
 
 type browserPage struct {
 	Title, Message, Token, Origin, Onboarding           string
+	ProfileRecovery                                     string
 	WorkflowStatus                                      string
+	Active                                              bool
 	Identity                                            BrowserIdentity
 	Progress                                            BrowserProgress
 	Candidate                                           *management.User
 	Authorized, Selected, ShowRenewalSteps, Unconfirmed bool
 }
 
-var browserPageTemplate = template.Must(template.New("browser-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Install MAR</title>{{template "brand-head"}}<style>body{background:#f8f6f2;color:#24282a;font:16px/1.6 system-ui;margin:0}header,main{max-width:1080px;margin:auto;padding:24px}header{display:flex;align-items:center;gap:16px;border-bottom:1px solid #dedbd5}header img{width:44px}nav{display:flex;gap:24px;flex-wrap:wrap;font-size:16px;color:#646867;margin:24px 0}article{max-width:720px;background:white;border:1px solid #dedbd5;border-radius:12px;padding:32px}h1{font:36px/1.2 Georgia,serif}h2{font-size:22px}label{display:block;margin-top:16px}input,select,button{font:inherit;padding:12px;border:1px solid #acaeaa;border-radius:6px}input{max-width:100%;box-sizing:border-box}button,.button{display:inline-block;background:#bd4936;color:white;padding:12px 18px;border:0;border-radius:6px;text-decoration:none;cursor:pointer;margin-top:20px}a{color:#95402e}.muted{color:#646867}fieldset{border:0;padding:0}form+form{margin-top:16px}pre{white-space:pre-wrap;overflow-wrap:anywhere}details{margin-top:20px}</style></head><body><header><img src="/assets/logo-dark.svg" alt=""><strong>Multi-Agent Reviewer</strong></header><main><nav aria-label="Setup steps"><span>1 · Install in AWS</span><strong>2 · Connect accounts</strong><span>3 · Try a review</span></nav><article><h1>{{.Title}}</h1><p role="status">{{.Message}}</p>{{if .WorkflowStatus}}<p>Installation work stopped in AWS ({{.WorkflowStatus}}). Inspect the workflow and build logs before retrying.</p>{{end}}{{if .Authorized}}<p>Installation administrator: <strong>@{{.Identity.Admin.Login}}</strong>. Only the approved GitHub account can administer this installation.</p>{{if not .Selected}}<form method="post" action="/setup/lookup"><label for="kind">Create the GitHub App for</label><select id="kind" name="kind"><option value="User">My personal account</option><option value="Organization">An organization</option></select><label for="owner">GitHub account name</label><input id="owner" name="owner" required maxlength="39" autocomplete="off"><br><button>Look up account</button></form>{{if .Candidate}}<form method="post" action="/setup/owner"><h2>Confirm GitHub account</h2><p><a href="https://github.com/{{.Candidate.Login}}" target="_blank" rel="noopener noreferrer">@{{.Candidate.Login}}</a> · {{.Candidate.Type}}</p><input type="hidden" name="owner" value="{{.Candidate.Login}}"><input type="hidden" name="kind" value="{{.Candidate.Type}}"><input type="hidden" name="id" value="{{.Candidate.ID}}"><button>Use this account</button><p class="muted">GitHub will verify permission to create and install the App. Its credentials go directly to your AWS installation.</p></form>{{end}}{{else}}{{if .Onboarding}}<a class="button" href="{{.Onboarding}}">Continue in GitHub</a>{{end}}<form method="post" action="/setup/owner"><input type="hidden" name="retry" value="yes"><button>{{if .Unconfirmed}}Reconcile GitHub setup{{else}}Resume GitHub setup{{end}}</button><p class="muted">Reuse the existing App and completed steps.{{if .Unconfirmed}} For GitHub setup, this retries its saved execution. To reconcile installation completion, open the workspace and choose Complete installation.{{end}}</p></form>{{end}}{{end}}<p><a href="/setup">Refresh status</a> · <a href="/">Open workspace and sign in</a></p>{{if .ShowRenewalSteps}}<details><summary>Renew an expired setup link in AWS</summary><p>Initial GitHub setup authorization lasts 24 hours from creation during AWS setup, before ContinueSetup becomes available. First check your actual setup stack in CloudFormation. A retained cache alone does not prove the stack succeeded. Only if that stack is CREATE_COMPLETE or UPDATE_COMPLETE and no installation workflow execution is running, keep it with its original administrator and release and use the renewal steps below. If it is ROLLBACK_COMPLETE, delete only that rolled-back setup stack, then open your saved installation in MAR and choose Retry installation instead; keep the separate application and storage stacks. For a successfully completed setup stack, open its Workflow output, select MultiAgentReviewerInstaller (MarBrowserInstaller for an earlier installation), and choose Start execution with this non-secret input:</p><pre><code>{"env":[{"Name":"MAR_CFN_REQUEST_ID","Value":"setup-link-renewal","Type":"PLAINTEXT"}]}</code></pre><p>After the execution succeeds, reopen ContinueSetup in the existing stack Outputs. This renews access for another 24 hours using your cached release. Existing GitHub configuration, credentials and setup progress are retained.</p></details>{{end}}<p class="muted">AWS owns deployment progress. Closing this browser does not cancel it. If setup stops, inspect the workflow and build logs in AWS, then use Resume GitHub setup or Complete installation here. If the setup stack is ROLLBACK_COMPLETE, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained.</p></article></main></body></html>` + branding.Templates))
+var browserPageTemplate = template.Must(template.New("browser-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Install MAR</title>{{if .Active}}<meta http-equiv="refresh" content="10">{{end}}{{template "brand-head"}}<style>body{background:#f8f6f2;color:#24282a;font:16px/1.6 system-ui;margin:0}header,main{max-width:1080px;margin:auto;padding:24px}header{display:flex;align-items:center;gap:16px;border-bottom:1px solid #dedbd5}header img{width:44px}nav{display:flex;gap:24px;flex-wrap:wrap;font-size:16px;color:#646867;margin:24px 0}article{max-width:720px;background:white;border:1px solid #dedbd5;border-radius:12px;padding:32px}h1{font:36px/1.2 Georgia,serif}h2{font-size:22px}label{display:block;margin-top:16px}input,select,button{font:inherit;padding:12px;border:1px solid #acaeaa;border-radius:6px}input{max-width:100%;box-sizing:border-box}button,.button{display:inline-block;background:#bd4936;color:white;padding:12px 18px;border:0;border-radius:6px;text-decoration:none;cursor:pointer;margin-top:20px}a{color:#95402e}.muted{color:#646867}fieldset{border:0;padding:0}form+form{margin-top:16px}pre{white-space:pre-wrap;overflow-wrap:anywhere}details{margin-top:20px}</style></head><body><header><img src="/assets/logo-dark.svg" alt=""><strong>Multi-Agent Reviewer</strong></header><main><nav aria-label="Setup steps"><span>1 · Install in AWS</span><strong>2 · Connect accounts</strong><span>3 · Try a review</span></nav><article><h1>{{.Title}}</h1><p role="status">{{.Message}}</p>{{if .ProfileRecovery}}<p><a href="{{.ProfileRecovery}}" target="_blank" rel="noopener noreferrer">Open installation progress to renew public-profile access</a>. Return here after approval; your selected owner and App are retained.</p>{{end}}{{if .WorkflowStatus}}<p>Installation work stopped in AWS ({{.WorkflowStatus}}). Inspect the workflow and build logs before retrying.</p>{{end}}{{if .Authorized}}<p>Installation administrator: <strong>@{{.Identity.Admin.Login}}</strong>. Only the approved GitHub account can administer this installation.</p>{{if not .Selected}}<form method="post" action="/setup/lookup"><label for="kind">Create the GitHub App for</label><select id="kind" name="kind"><option value="User">My personal account</option><option value="Organization">An organization</option></select><label for="owner">GitHub account name</label><input id="owner" name="owner" required maxlength="39" autocomplete="off"><br><button>Look up account</button></form>{{if .Candidate}}<form method="post" action="/setup/owner"><h2>Confirm GitHub account</h2><p><a href="https://github.com/{{.Candidate.Login}}" target="_blank" rel="noopener noreferrer">@{{.Candidate.Login}}</a> · {{.Candidate.Type}}</p><input type="hidden" name="owner" value="{{.Candidate.Login}}"><input type="hidden" name="kind" value="{{.Candidate.Type}}"><input type="hidden" name="id" value="{{.Candidate.ID}}"><button>Use this account</button><p class="muted">GitHub will verify permission to create and install the App. Its credentials go directly to your AWS installation.</p></form>{{end}}{{else}}{{if .Onboarding}}<a class="button" href="{{.Onboarding}}">Continue in GitHub</a>{{end}}<form method="post" action="/setup/owner"><input type="hidden" name="retry" value="yes"><button>{{if .Unconfirmed}}Reconcile GitHub setup{{else}}Resume GitHub setup{{end}}</button><p class="muted">Reuse the existing App and completed steps.{{if .Unconfirmed}} For GitHub setup, this retries its saved execution. To reconcile installation completion, open the workspace and choose Complete installation.{{end}}</p></form>{{end}}{{end}}<p><a href="/setup">Refresh status</a> · <a href="/">Open workspace and sign in</a></p>{{if .ShowRenewalSteps}}<details><summary>Renew an expired setup link in AWS</summary><p>Initial GitHub setup authorization lasts 24 hours from creation during AWS setup, before ContinueSetup becomes available. First check your actual setup stack in CloudFormation. A retained cache alone does not prove the stack succeeded. Only if that stack is CREATE_COMPLETE or UPDATE_COMPLETE and no installation workflow execution is running, keep it with its original administrator and release and use the renewal steps below. If it is ROLLBACK_COMPLETE, delete only that rolled-back setup stack, then open your saved installation in MAR and choose Retry installation instead; keep the separate application and storage stacks. For a successfully completed setup stack, open its Workflow output, select MultiAgentReviewerInstaller (MarBrowserInstaller for an earlier installation), and choose Start execution with this non-secret input:</p><pre><code>{"env":[{"Name":"MAR_CFN_REQUEST_ID","Value":"setup-link-renewal","Type":"PLAINTEXT"}]}</code></pre><p>After the execution succeeds, reopen ContinueSetup in the existing stack Outputs. This renews access for another 24 hours using your cached release. Existing GitHub configuration, credentials and setup progress are retained.</p></details>{{end}}<p class="muted">AWS owns deployment progress. Closing this browser does not cancel it. If setup stops, inspect the workflow and build logs in AWS, then use Resume GitHub setup or Complete installation here. If the setup stack is ROLLBACK_COMPLETE, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained.</p></article></main></body></html>` + branding.Templates))
 
 func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -129,6 +146,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Message = p.Progress.Message
+	p.Active = false
 	var status string
 	if h.Status != nil {
 		var err error
@@ -137,6 +155,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			failed(err)
 			return
 		}
+		p.Active = status == "RUNNING"
 		if status == "FAILED" || status == "TIMED_OUT" || status == "ABORTED" {
 			p.WorkflowStatus = status
 			p.Message = "Resume the affected setup step after correcting the failure; completed configuration is retained."
@@ -281,7 +300,21 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		render(409)
 		return
 	}
-	candidate, err := h.GitHub.LookupAccount(r.Context(), strings.TrimSpace(r.PostForm.Get("owner")), r.PostForm.Get("kind"))
+	var candidate management.User
+	if r.PostForm.Get("kind") == "User" {
+		if !strings.EqualFold(strings.TrimSpace(r.PostForm.Get("owner")), p.Identity.Admin.Login) {
+			p.Message = "For personal installation, select the AWS-approved administrator's GitHub account."
+			render(400)
+			return
+		}
+		candidate = p.Identity.Admin
+	} else if r.PostForm.Get("kind") == "Organization" {
+		candidate, p.ProfileRecovery, err = h.organization(r.Context(), strings.TrimSpace(r.PostForm.Get("owner")), p.Identity.Release)
+	} else {
+		p.Message = "Choose a personal account or an organization."
+		render(400)
+		return
+	}
 	if err != nil {
 		var gh *management.GitHubError
 		status := 502
@@ -289,6 +322,9 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = 400
 		}
 		p.Message = err.Error()
+		if gh != nil && gh.RetryAfter > 0 && gh.RetryAfter != management.RetryUnrepresentable {
+			p.Message += " Retry no earlier than " + h.now().Add(gh.RetryAfter).UTC().Format(time.RFC3339) + "."
+		}
 		slog.WarnContext(r.Context(), "browser_setup_lookup_failed", "reason", "github_lookup", "response_status", status)
 		render(status)
 		return

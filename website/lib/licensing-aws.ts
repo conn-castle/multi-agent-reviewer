@@ -235,3 +235,51 @@ export async function licensing() {
   });
   return service;
 }
+
+// Same KMS key, separate encryption context and no Clerk key operations.
+export async function downloadRenewals() {
+  const { DownloadRenewals } = await import("./download-renewal.ts");
+  const { installationDownloads } =
+    await import("./installation-downloads-aws.ts");
+  const region = process.env.MAR_AWS_REGION,
+    table = process.env.MAR_ACCOUNT_TABLE,
+    keyId = process.env.MAR_LICENSE_DELIVERY_KEY;
+  if (!region || !table || !keyId)
+    throw new Error("Download renewal is not configured.");
+  const options = {
+    region,
+    maxAttempts: 2,
+    requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
+  };
+  const kms = new KMSClient(options);
+  return new DownloadRenewals(
+    new LicenseStore(new DynamoDBClient(options), table),
+    installationDownloads(),
+    {
+      async encrypt(secret, request) {
+        const result = await kms.send(
+          new EncryptCommand({
+            KeyId: keyId,
+            Plaintext: Buffer.from(secret),
+            EncryptionContext: { purpose: "mar-download-renewal", request },
+          }),
+        );
+        if (!result.CiphertextBlob)
+          throw new Error("Download delivery encryption failed.");
+        return Buffer.from(result.CiphertextBlob).toString("base64");
+      },
+      async decrypt(secret, request) {
+        const result = await kms.send(
+          new DecryptCommand({
+            KeyId: keyId,
+            CiphertextBlob: Buffer.from(secret, "base64"),
+            EncryptionContext: { purpose: "mar-download-renewal", request },
+          }),
+        );
+        if (!result.Plaintext)
+          throw new Error("Download delivery decryption failed.");
+        return Buffer.from(result.Plaintext).toString();
+      },
+    },
+  );
+}

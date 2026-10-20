@@ -269,6 +269,24 @@ export class DynamoAccountStore implements AccountStore {
     ]);
   }
   async limitLookup(owner: string) {
+    const { LicenseStore } = await import("./license-store.ts");
+    try {
+      await new LicenseStore(this.client, this.table).limit(
+        `profile-owner/${owner}`,
+        Date.now(),
+        60,
+        3_600_000,
+      );
+    } catch (error) {
+      if (error instanceof AccountError && error.status === 429)
+        throw new AccountError(
+          429,
+          "vendor_limit",
+          "MAR hourly limit for GitHub profile lookups and installation authorizations reached. Retry after the indicated delay.",
+          error.retryAfter,
+        );
+      throw error;
+    }
     const minute = Math.floor(Date.now() / 60_000);
     try {
       await this.client.send(

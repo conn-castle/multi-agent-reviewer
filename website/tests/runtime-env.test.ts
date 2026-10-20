@@ -35,6 +35,10 @@ function run(overrides: Record<string, string | undefined> = {}) {
 test("Amplify's runtime config contains only approved non-secret values", () => {
   const { directory, result } = run({
     MAR_WEBSITE_COMING_SOON: "true",
+    MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
+    MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/server-profile-secret",
+    MAR_GITHUB_OAUTH_SECRET:
+      "synthetic-github-secret-must-not-enter-the-bundle",
     CLERK_SECRET_KEY: "synthetic-secret-must-not-enter-the-bundle",
     AWS_SECRET_ACCESS_KEY: "synthetic-aws-secret-must-not-enter-the-bundle",
     NEXT_PUBLIC_UNRELATED_VALUE: "unexpected-variable",
@@ -48,6 +52,11 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
   assert.doesNotMatch(
     text,
     /synthetic-|SECRET_ACCESS_KEY|CLERK_SECRET_KEY|UNRELATED/,
+  );
+  assert.match(text, /MAR_GITHUB_OAUTH_CLIENT_ID="Ov23li0TX4SVLsZcnvo7"/);
+  assert.match(
+    text,
+    /MAR_GITHUB_OAUTH_SECRET_PARAMETER="\/test\/server-profile-secret"/,
   );
   assert.equal(result.stdout, "");
   assert.match(text, /MAR_WEBSITE_COMING_SOON="true"/);

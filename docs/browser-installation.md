@@ -1,10 +1,27 @@
 # Browser installation implementation
 
-The browser-installer candidate is deployed to the website and the existing
-development AWS installation. Hosted private downloads and the guarded update
-are verified; a fresh disposable AWS installation is not yet qualified. Keep
-the existing CLI and working installation until that qualification passes. The approved scope and remaining
-billing/PR-page work are in [the account and installation plan](account-and-installation-plan.md).
+Installer interface 3 is deployed experimentally with durable customer-owned
+controls, authenticated public profile lookup and private fresh-download recovery.
+On 2026-10-18, an isolated operator download grant qualified a fresh AWS bootstrap:
+control creation, exact administrator verification, private release caching,
+native image import, permanent endpoints, protected progress and repeated Resume.
+Customer-hosted personal/organization lookup and corrective rejection also passed.
+An AWS-authorized setup renewal succeeded after that test grant was removed,
+preserving the administrator, release, cached artifacts, progress and endpoint URLs.
+This did not qualify normal signed-in website issuance/download renewal, GitHub
+App creation, administrator OAuth, provider/account linking or full completion.
+The qualification account had 1,000 unreserved Lambda slots; it did not establish
+live behavior at a 10-slot quota.
+
+The existing vendor OAuth credential is now persisted in SSM and verified through
+the actual hosting build role and deployed runtime. Supported Amplify builds run
+the live credential readiness gate before application build; an inaccessible test
+parameter blocked a real qualification build. Customers perform no credential
+provisioning or extra sign-in step. Preserve this prerequisite for future releases;
+a public HTTP200 alone does not establish authenticated GitHub access. Existing
+immutable interface-1/2 releases retain their original behavior. The approved
+scope and remaining billing/PR-page work are in the
+[account and installation plan](account-and-installation-plan.md).
 
 ## User journey
 
@@ -13,22 +30,36 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
    ID are saved atomically in the website DynamoDB table before the AWS handoff;
    one MAR account can manage both kinds of installation.
 2. Look up and confirm the intended GitHub administrator. The browser adds that
-   numeric ID to the AWS approval; the vendor does not retain this selection.
-   Customer AWS resolves the current public username from GitHub using that ID
-   before saving the initial approval. Temporary failures use up to three
-   attempts within 30 seconds, honoring GitHub retry delays without retrying early
-   if that delay exceeds the budget. A rate limit without timing information
-   requires at least a minute under GitHub guidance, so it ends this attempt
-   without an early retry. When the last failure requires a wait, the build log
-   reports that wait and the earliest UTC retry time, rounded up to the second;
-   otherwise it asks to retry later. Timing beyond the supported range stops
-   without a retry time. Failed lookups leave setup unchanged;
-   retries of saved approvals retain the original numeric administrator.
-3. Approve the `MultiAgentReviewerSetup` CloudFormation stack in the intended AWS account
-   and region. Temporary AWS build compute imports the verified release and
-   creates the permanent dashboard and webhook endpoints.
-4. Open **ContinueSetup** in the starter stack's Outputs. Choose a personal App
-   owner or look up an organization by name. GitHub verifies actual authority.
+   numeric ID to the AWS approval. The website saves the confirmed public ID/login,
+   selected AWS account ID (when provided), region and start time as installation
+   display metadata. These selections do not prove the actual AWS destination
+   or completed installation.
+   Customer AWS calls MAR's narrow download-bearer profile endpoint for that ID
+   and independently verifies the exact numeric ID, valid login and `User` type.
+   A short private Lambda does this before expensive CodeBuild work. Verified
+   identity is saved create-only; later phases reuse it without another lookup.
+3. **Continue** on the details form opens a short AWS guide before anything is
+   reserved: sign in (console or SSO instructions), **Open AWS**, which alone
+   reserves the installation and opens AWS (a blocked tab or reload reuses the
+   same approval), then create the `MultiAgentReviewerSetup` stack on Quick
+   create in the intended AWS account and region, acknowledging IAM resources.
+   Detailed steps and the stack-status screenshot are on the public
+   `/install/help` page for troubleshooting; waiting for CREATE_COMPLETE is not
+   a step in the guide. The private starter saves immutable installation/release/
+   administrator controls, initial progress and 24-hour setup authority before
+   starting the deterministic workflow. CloudFormation success means controls
+   are ready, not that MAR is installed; builds never send later CFN callbacks.
+4. Return to the guided MAR tab, which shows AWS-reported progress and opens the
+   private AWS setup page when a verified encrypted handoff arrives. Otherwise,
+   open **ContinueSetup** in the starter Outputs immediately for protected
+   progress, scheduled retry times and **Resume installation**. Once dashboard
+   endpoints are verified, continue to the existing GitHub setup page. Personal
+   App ownership reuses the verified administrator; organization selection uses
+   the same authenticated, rate-bounded vendor service for exactly one public
+   organization login. GitHub still verifies App-creation permission. On grant
+   expiry, renew access from retained installation progress and return to setup;
+   successful bootstrap, selected owner and App configuration are preserved.
+
 5. Create/install the customer-owned GitHub App. Credentials return directly to
    customer AWS. The approved opaque installation identity is retained in customer
    SecureString storage so linking retrieves its saved declaration. Sign in through that App as the approved numeric administrator
@@ -40,26 +71,36 @@ billing/PR-page work are in [the account and installation plan](account-and-inst
 
 The setup form uses friendly parameter labels, grouped prefilled details and
 explanations for each verification or temporary authorization value. Download
-authorization expires eight hours after **Continue to AWS**. Initial GitHub setup
-authorization expires 24 hours after AWS creates it during setup, before
-ContinueSetup becomes available; renewing setup access starts a new 24-hour
-window. The website and AWS parameter descriptions state these lifetimes and
-their distinct recovery paths: retry the saved installation in MAR for expired
-downloads; renew setup access through the existing AWS workflow for an expired
-setup link.
-Expiration retains existing AWS resources and completed configuration. New
-installations have no separate editable administrator username. Release metadata
-marks installer interface version 2; saved releases without that marker retain
-the original MarBrowserSetup and AdminLogin handoff when retried. The older
-workflow name remains supported for recovery; new installations use
-MultiAgentReviewerInstaller for both the workflow and build project.
+authorization expires eight hours after issuance. For interface 4, open
+**ContinueSetup → Renew download access** if it expires, approve the existing
+installation and pinned release with normal MAR sign-in, and return to progress.
+The customer backend privately claims and persists the fresh eight-hour grant;
+no bearer travels through the browser. The original expired grant stays invalid.
+Setup authority lasts 24 hours from control creation. Only an AWS-authorized
+workflow renewal can extend it; download renewal does not. Expiration retains
+AWS resources and completed configuration.
+
+Interface 3 releases retain seven prefilled
+parameters and no editable administrator login. Missing/1 markers retain the
+original `MarBrowserSetup` and AdminLogin handoff; interface 2 uses
+`MultiAgentReviewerSetup` with its original recovery behavior. Saved releases
+are immutable and are never silently rebound to a newer starter or worker.
+For interfaces 1/2, initial GitHub setup authorization expires 24 hours after AWS
+creates it during setup, before ContinueSetup becomes available; renewing setup
+access starts a new 24-hour window. The website states their distinct recovery
+paths: retry the saved installation in MAR for expired downloads; renew setup
+access through the existing AWS workflow for an expired setup link. The older
+`MarBrowserInstaller` workflow name remains supported for recovery; new
+installations use `MultiAgentReviewerInstaller` for both the workflow and build
+project.
 
 For AWS sign-in, the installation form supports the standard AWS console or
 IAM Identity Center (SSO). SSO asks for the AWS-hosted access portal URL and the
 12-digit target account ID, then opens an AWS console shortcut with the complete
 installation destination. AWS handles authentication and role selection; MAR
-does not specify a role. Portal/account inputs remain in browser state and are
-not sent to the vendor API or saved as account metadata.
+does not specify a role. The portal URL remains browser-only. The selected account
+ID and region are saved with the installation so its owner can identify it later;
+this grants no vendor AWS access.
 
 MAR puts installation parameters, including the temporary `param_DownloadToken`
 and `param_SetupToken` bearers, only in URL fragments of the links it opens.
@@ -88,8 +129,12 @@ destination preservation still require qualification with real AWS sign-in.
 The PR page and its **Try a review** destination remain deferred. The installer
 does not add a placeholder review action, billing or licensing admission.
 
-The MAR account’s installation list shows **Retry installation** for a saved
-installation that has not begun linking. Retry reuses its original opaque ID
+The MAR account’s installation list shows **Continue setup** for a saved
+installation, opening a reloadable guidance page with its selected accounts,
+region and original start date. AWS sign-in/approval opens in a separate tab;
+MAR remains available with completion examples, stack explanations and the
+existing stack’s Outputs → ContinueSetup route. Retry remains an explicit
+recovery action, rather than the default route back to a running installation. Retry reuses its original opaque ID
 and saved declaration and release with a fresh limited download authorization; it does not
 replace customer licensing identity or ask the use question again. The browser
 also retains this retry URL when handing off to AWS. After linking begins,
@@ -98,8 +143,9 @@ continue recovery from the existing AWS dashboard instead.
 When recreating a failed starter, retry must use its original GitHub
 administrator. Compare the lookup's numeric account ID with **AdminID** in the
 original setup stack's Parameters; a renamed GitHub account retains
-its numeric ID. The website does not retain this selection and cannot verify
-that match for the customer. Existing successful starters renew their link
+its numeric ID. New reservations retain the original confirmed selection and
+reject changes on retry. Older records without it still require this comparison;
+missing historical administrator or destination metadata is never invented. Existing successful starters renew their link
 through the AWS workflow using the approved environment instead.
 
 The initial qualified release metadata is saved with new installation reservations,
@@ -120,15 +166,24 @@ no separate identity service or lasting vendor download credential in customer A
 | Operation | Request | Response and authority |
 | --- | --- | --- |
 | `POST /api/account/install/administrator` | Signed-in same-origin request, `{login}` | Public numeric GitHub user ID and login; not stored or logged as an account association |
-| `POST /api/account/install` | Signed-in same-origin request, `{use, confirmed: true}` | Installation ID, qualified release identity, public non-secret starter-template URL, worker/bundle checksums and eight-hour limited download bearer |
+| `POST /api/account/install` | Signed-in same-origin request, `{use, confirmed: true, admin_id?, aws_account_id?, region?}` | Installation ID, qualified release identity, public non-secret starter-template URL, worker/bundle checksums and eight-hour limited download bearer |
 | `GET /api/installation-downloads/worker` | Temporary bearer in Authorization header | Five-minute private S3 object-version download URL, checksum and size |
 | `GET /api/installation-downloads/bundle` | Same limited bearer | Pinned private bundle object-version download URL, checksum and size |
+| `POST /api/installation-downloads/profile` | Unexpired download bearer; `{installation_id, release_id, admin_id}` or `{installation_id, release_id, organization_login}` | Only id/login/type and matching grant binding/expiry; exact administrator checked again in customer AWS |
+| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface 4); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry |
+| `GET/POST /api/account/download-renewal` | Normal MAR session; same-origin explicit owner approval with request/installation revisions | Safe preview/status only; atomically saves one encrypted grant delivery and download ledger entry |
 
 The durable download ledger contains **MAR account, release, request time**.
 The expiring authorization stores only a hash of the bearer and immutable
-release metadata. Neither operation accepts AWS account IDs/credentials, the
-administrator selection, org rosters, repository/PR/review data or provider
-credentials. Network IP/timing remain ordinary HTTP metadata. Download requests
+release metadata; display selections are stored only on the canonical installation
+record, not duplicated into the download grant or ledger. The installation launch
+accepts the public administrator ID plus selected AWS account ID and region for
+that display record; it never accepts AWS credentials, organization rosters,
+repository/PR/review data or provider credentials. The profile endpoint accepts an
+administrator ID or one public organization login transiently; calling that endpoint
+alone never creates an association. Website account
+management continues to reject organizations where only user/bot profiles are
+allowed. Download renewal accepts no administrator or customer URL/AWS metadata. Network IP/timing remain ordinary HTTP metadata. Download requests
 do not prove installation completion or review usage. Existing installation
 linking remains the authority for which installations are connected.
 
@@ -143,18 +198,52 @@ Do not put these links/query strings/headers in MAR analytics or application log
 
 ## AWS execution and recovery
 
-A customer-owned Standard Step Functions workflow runs a fixed CodeBuild project
-for separate bounded bootstrap, GitHub and completion phases; there is no build
-idling between user steps. Named executions and conditional attempt records
-reuse an accepted start after a lost response, and retry an unaccepted start
-without relying on CodeBuild's short idempotency window. A confirmed failed
-execution permits a fresh attempt. The workflow reports the verified bootstrap outcome back to CloudFormation even when a worker never starts. Only its reporter sends the response; a durable customer SSM result makes retries repeat the same outcome. The worker deadline is measured from workflow start and precedes the workflow task timeout, including build provisioning and queue time.
-Bootstrap verifies a private release archive, imports all nine pinned images
-into customer ECR, and caches its checksum-pinned worker and release manifest in
-customer S3. GitHub/completion phases use customer caches, without vendor access
-or expired-download dependence. The workflow's native execution history
-(including manual renewals and queued bootstrap builds) and saved execution/request identities are read for progress.
-Stopped or timed-out work cannot look indefinitely active based on a stale progress row.
+A customer-owned Standard Step Functions workflow runs separate bounded bootstrap,
+GitHub and completion phases. A private preflight verifies the frozen approval and
+absence of an application before adopting the first identity. An existing matching
+identity avoids both GitHub lookup and download-grant dependence for that check.
+The direct worker fallback uses the same authenticated vendor profile endpoint.
+Successful initial verification retains only the existing temporary grant and
+its effective expiry in customer SecureString storage for organization lookup.
+Verification only creates that record when absent; fresh grant delivery is its
+only replacement, so a renewal published during an in-flight check survives.
+Delivery updates this authorization without starting bootstrap again or extending
+setup authority. A recreated setup's initial marker has no locally known deadline;
+organization lookup lets MAR's grant check decide and asks for renewal on a 401.
+
+Rate-evidenced 403/429 and temporary upstream failures with usable retry timing and
+known grant expiry wait in native Step Functions **Wait**, outside CodeBuild.
+Positive jitter never retries before the required instant. At most 48 preflights
+and eight hours elapsed are allowed; the earlier setup/grant expiry bounds each
+wait. Configuration errors, malformed identity, unknown grant validity, unusable
+timing or expired grants pause with a reason and Resume/renewal actions. The
+workflow timeout is nine hours; each build gets a fresh deadline from that task's
+entry time, retaining the 46-minute deadline, 48-minute task and 50-minute project
+bounds. No queue, timer poller or separate workflow engine is introduced.
+
+A private prepare task rejects unsupported input and environment overrides.
+Only phase, bound execution identity and a safe request ID enter builds; hashes,
+release, administrator, account and tokens come from pinned controls/project
+settings. Deployment completion still requires the exact GitHub-authenticated
+numeric administrator and existing CSRF checks.
+
+Bootstrap resume traverses exact DescribeExecution identities from the original
+execution. The child name is a deterministic hash of its confirmed terminal
+predecessor. Concurrent clicks and lost starts reconcile that same child; running
+executions, including waits, remain active. ListExecutions absence and CodeBuild
+concurrency are not used as evidence that bootstrap work is absent. The progress
+surface cannot start GitHub or completion phases, and stops offering bootstrap
+resume after a verified dashboard outcome. Later phases retain their existing
+conditional request records and reconciliation. The GitHub setup page reads the
+workflow's native execution history (including manual renewals and queued
+bootstrap builds) and saved execution/request identities for progress, so stopped
+or timed-out work cannot look indefinitely active based on a stale progress row.
+
+The verified worker, archive and manifest are cached in a private retained control
+bucket before endpoint deployment. Cache resume works before application Outputs
+exist. Cache does not bypass first administrator verification. Later phases use
+customer caches and do not require vendor downloads. Application/data resources,
+App conversion checkpoints and settings remain separate and retained.
 
 The endpoint-only application template is derived from the canonical full
 template. It retains the same function, URL, role, log, auth-table and Outputs
@@ -167,46 +256,79 @@ queues outside Lambda; other account functions share capacity, and a quota
 increase is optional for throughput. The bootstrap excludes deferred queue
 resources, environment and permissions.
 
-The website grants no vendor AWS role. Recovery before GitHub sign-in requires
-customer AWS authority: use the workflow/build links in the starter Outputs to inspect work. Use **Resume GitHub setup** or **Complete installation** in the dashboard to retry their respective phases; do not use CodeBuild Retry, which retains the previous execution identity.
-If initial stack creation rolls back, its fixed control resources are released
-instead of permanently blocking recreation; correct the underlying quota,
-permission or download failure and recreate the failed starter stack with the
-same release and administrator. If the setup stack is `ROLLBACK_COMPLETE`, delete
-only that rolled-back setup stack (`MultiAgentReviewerSetup`, or `MarBrowserSetup`
-for an older release) before choosing **Retry installation** in MAR. Keep a
-successful setup stack and the separate application/storage stacks. AWS permits
-only deletion of a `ROLLBACK_COMPLETE` stack; see its
-[stack status reference](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/view-stack-events.html#cfn-console-view-stack-data-resources-status-codes). Existing application/storage/settings are
-separate and remain preserved. An AWS-authorized bootstrap rebuild may renew the limited setup link;
-it cannot change the frozen administrator, release, selected App or credentials.
-Setup-link renewal requires a completed bootstrap and its verified customer
-cache. If a successful starter's limited setup link has expired, keep the starter
-stack, confirm its status is `CREATE_COMPLETE` or `UPDATE_COMPLETE`, and confirm
-no installation workflow execution is running. A retained cache alone does not
-prove the setup stack succeeded. Open its **Workflow** output, select **MultiAgentReviewerInstaller** (or **MarBrowserInstaller** for an earlier installation) in Step Functions,
-and choose **Start execution** with this non-secret input:
+The website grants no vendor AWS role. The progress function has a separate narrow
+role, distinct from the private CFN starter and the build role. Setup token authority
+arrives in a fragment, is cleared before any network operation and is exchanged by
+same-origin POST for an HttpOnly Secure host-only cookie. Protected actions also
+require Origin and CSRF checks. The page uses nonce CSP, no-store/no-referrer and
+returns no arbitrary environment or callback forwarding. Missing progress or a
+CREATE_COMPLETE stack never proves installed status. Only verified endpoint
+readiness permits a validated link to the existing AWS `/setup` surface.
+
+For a retained interface-4 stack, use **ContinueSetup** to inspect safe progress and
+**Resume installation** after correcting a failure. If download access expired,
+choose **Renew download access**, open the fixed MAR approval URL, confirm once
+using the existing MAR sign-in (Google remains supported), then return to progress.
+The customer backend saves its random private claim secret before registering the
+request with the renewal proof its starter derived from the launch `DownloadToken`
+(see licensing-api.md); requests without that proof never reach approval. Approval verifies current owner/account, unlinked status, pinned release,
+distribution readiness and request/installation revisions. One transaction saves a
+normal fresh grant, ledger entry and KMS-encrypted delivery; no Clerk key, license
+link, trial, use or account association is created. Customer polling privately
+claims the same token after a lost response, validates its binding/expiry, writes
+it to a narrow SSM SecureString, then starts/reconciles bootstrap. Request expiry
+is enforced in code independently of TTL. The ten-minute delivery and eight-hour
+bearer expiry are distinct. Account-table TTL is unchanged; expired tokens are
+never reactivated, and earlier unexpired grants retain their original expiry.
+
+If 24-hour setup access expires, confirm no workflow execution is active and start
+the existing AWS workflow with this non-secret input using customer AWS authority:
 
 ```json
 {"env":[{"Name":"MAR_CFN_REQUEST_ID","Value":"setup-link-renewal","Type":"PLAINTEXT"}]}
 ```
 
-After it succeeds, reopen the existing stack's **ContinueSetup** output. The
-bootstrap reuses its approved project environment and verified customer cache,
-renews the same limited token's expiration, and retains all App/configuration
-state. This needs customer AWS authority and no new vendor download. Do not
-delete a successful starter or try to create another stack with its fixed names.
-If bootstrap or its CloudFormation callback failed, even after caching, inspect
-the workflow/build logs and correct the original failure. If the setup stack is `ROLLBACK_COMPLETE`,
-delete only that rolled-back setup stack, then open the saved installation in
-MAR and choose **Retry installation** for fresh download authorization using the
-original release and administrator. Keep a successful setup stack and the separate
-application/storage stacks. Do not start a cache-based renewal while initial
-bootstrap is running or before it completes.
+Interface 3 records the exact running renewal execution before renewing setup
+authority in its short prepare task, even without identity
+or cache. Reopen ContinueSetup after that task runs, including if the execution
+subsequently pauses for download renewal. This does not change the original setup
+token, administrator, release or App state. Interfaces 1/2 require their original
+successful-bootstrap/cache renewal prerequisites. Keep their pinned artifacts.
+
+For interfaces 1/2, setup-link renewal requires a completed bootstrap and its
+verified customer cache. Keep the starter stack, confirm its status is
+`CREATE_COMPLETE` or `UPDATE_COMPLETE`, and confirm no installation workflow
+execution is running; a retained cache alone does not prove the setup stack
+succeeded. Start the input above on **MultiAgentReviewerInstaller** (or
+**MarBrowserInstaller** for an earlier installation), then reopen ContinueSetup
+after it succeeds. Do not start a cache-based renewal while initial bootstrap is
+running or before it completes. If bootstrap or its CloudFormation callback
+failed, even after caching, inspect the workflow/build logs and correct the
+original failure. If the setup stack is `ROLLBACK_COMPLETE`, delete only that
+rolled-back setup stack (`MultiAgentReviewerSetup`, or `MarBrowserSetup` for an
+older release), then open the saved installation in MAR and choose **Retry
+installation** for fresh download authorization using the original release and
+administrator. Keep a successful setup stack and the separate application/storage
+stacks. AWS permits only deletion of a `ROLLBACK_COMPLETE` stack; see its
+[stack status reference](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/view-stack-events.html#cfn-console-view-stack-data-resources-status-codes).
+
+For initial control-stack provisioning failure with `ROLLBACK_COMPLETE`, inspect
+the failure and obtain explicit authorization before deleting only that rolled-back
+setup stack. Never automatically delete the separate application/storage stacks.
+A retained CREATE_COMPLETE control stack should be resumed, not recreated. Explicit
+abandonment is a manual customer AWS procedure: stop and confirm termination of
+all executions/builds, inventory retained resources and application/data ownership,
+then separately authorize removal of named `MultiAgentReviewerInstaller` workflow,
+CodeBuild project, retained control Lambdas/roles/URL, control cache bucket/objects
+and `/multi-agent-reviewer/setup/*` records. Deleting the stack alone retains these
+controls and can block recreation with fixed names. No progress endpoint has a
+cleanup/delete action. The failed prelaunch old-release installation can use
+support-guided cleanup and a new installation on the fixed release; no permanent
+migration/rebind mechanism is added.
+
 Once GitHub is configured, sign in as the approved owner to confirm/retry
 completion. Do not create another App to bypass an unknown conversion outcome.
-A conversion attempt binds to one manifest code; uncertain conversion state is
-retained for recovery rather than silently creating another App.
+A conversion attempt remains bound to one manifest code for recovery.
 
 ## Preparing a deployment candidate
 
@@ -225,13 +347,13 @@ Do not publish or call a fresh installation qualified from local tests alone.
   Only `bootstrap/*/starter.json` is publicly readable. Runtime object versions
   under `releases/<version>/` remain private.
 - After authorized upload and object-access/checksum validation, supply a release
-  manifest with version/release_id/template_url, `installer_interface: 2`, distribution-qualified flag and
+  manifest with version/release_id/template_url, `installer_interface: 4`, distribution-qualified flag and
   worker/bundle key, immutable S3 version, SHA-256 and byte count. Set Amplify's
   non-secret `MAR_INSTALLATION_BUCKET` and `MAR_INSTALLATION_RELEASE_PARAMETER`.
   A missing/unqualified manifest leaves the real handoff unavailable.
   Copy the interface marker from the packaged `manifest.json`; read back the
   deployed SSM release and verify that a new installation response reports
-  `installer_interface: 2` before calling the new handoff deployed. Existing
+  `installer_interface: 4` before calling the new handoff deployed. Existing
   saved releases must keep their original interface marker or lack of one.
 - Deploy the local candidate to the existing development installation before
   ship-pr, preserving endpoint/storage/workflow identities and all credentials.
@@ -240,8 +362,9 @@ Do not publish or call a fresh installation qualified from local tests alone.
   denied permissions, retries, interrupted/lost browser sessions and setup
   completion. Verify existing installation behavior separately.
 
-Native image import, CloudFormation change sets and hosted Clerk/AWS behavior
-still require that live qualification. Do not weaken required CI/release gates
+The bootstrap qualification above covers native image import and fresh endpoint
+creation. Full completion, guarded updates and the remaining hosted Clerk/AWS
+flows still require their own live qualification. Do not weaken required CI/release gates
 or apply the human-only `bypass-cli-upgrade` label.
 
 AWS references for the control path: [optimized CodeBuild workflow integration](https://docs.aws.amazon.com/step-functions/latest/dg/connect-codebuild.html),
@@ -249,3 +372,99 @@ AWS references for the control path: [optimized CodeBuild workflow integration](
 [CodeBuild managed image source](https://github.com/aws/aws-codebuild-docker-images/blob/master/ubuntu/standard/7.0/Dockerfile).
 
 The AWS handoff follows the [documented quick-create URL and parameter rules](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/cfn-console-create-stacks-quick-create-links.html).
+
+### Guarded recreation after rollback
+
+A new interface-3 CloudFormation Create may replace only unused starter controls
+for the same installation/release/numeric administrator and unchanged stored
+worker/bundle pins. It must prove the exact prior execution absent, no identity,
+cache, build/selection/checkpoint evidence, and no `MultiAgentReviewer` or
+`MarAssets` stack. Access/service/Describe errors are not absence. This refreshes
+only starter `control`, `attempt`, `progress`, `workflow`, and the initial temporary
+download marker; it does not infer a fresh grant expiry. The vendor still enforces
+the new token's actual eight-hour deadline. Stack Update cannot change approval.
+
+If any work or uncertain state remains, do not repeat deletion/recreation or
+remove `/multi-agent-reviewer/setup/*`. Ask MAR support to inspect the exact ARN
+in `/multi-agent-reviewer/setup/control.execution`, those two application stacks,
+and these exact setup keys: `control`, `attempt`, `progress`, `workflow`,
+`download-authorization`, `identity`, `cache`, `execution`, `build`, `selection`,
+`bootstrap-outcome`, `github-connected`, `complete`, `setup-renewal-execution`.
+Preserve App credentials/configuration, cache and data. Resume existing controls
+where available; support determines a recovery from that inventory. Automatic
+replacement never adopts an existing application or erases prior work.
+
+
+## Automatic status and one installation per AWS account (interface 4)
+
+Approved 2026-10-18; implemented locally, not deployed or live-qualified. New
+interface-4 releases add a required `ExpectedAWSAccount` parameter to the seven
+existing prefilled values. The website requires the selected 12-digit account
+for either console or SSO sign-in. A CloudFormation Rule compares it with the
+actual account before resource creation; the worker independently uses this
+expected account. The form and public documentation must state **one MAR
+installation per AWS account across all regions**. One MAR website account can
+manage installations in multiple separate AWS accounts.
+
+Website destination admission is atomic within the signed-in MAR account. It
+returns an existing saved installation with Continue and explicit repair links,
+without minting another grant, including concurrent requests and different
+regions. An entered account number does not reserve another customer's AWS
+account globally. In AWS, the installer role has the account-global name
+`MultiAgentReviewerInstallation`; CloudFormation cannot create a second new
+installation in another region or under another MAR account. The named role
+requires acknowledging `CAPABILITY_NAMED_IAM`. Retain the successful setup and
+its role when repairing. A saved declaration is not proof that AWS resources
+exist. Existing interface-1/2/3 installations keep their pinned contracts and
+need a separately qualified migration before gaining the new guard/reporting;
+changing their release pointer or replacing retained roles is not a migration.
+The new private starter also queries actual MAR stacks across all enabled AWS
+regions before writing controls, with bounded parallel read-only requests. An
+older installation in another region blocks new setup with its stack/region and
+Continue/repair guidance; failed or incomplete inspection fails explicitly.
+
+Each interface-4 download authorization atomically provisions a separate hashed
+status-only credential, derived with a domain-separated SHA-256 calculation.
+The derived value cannot download artifacts, look up profiles, renew downloads,
+link accounts, check licensing or start a trial. Download expiry does not expire
+status authority; owner-approved download renewals provision the same narrow
+purpose for the new grant. The launch grant alone also stores a separately labeled
+renewal-proof verifier, which only lets that installation's starter-derived proof
+request an owner-approved renewal. No secret is returned by account progress APIs.
+
+A private customer-owned Lambda runs once a minute, reads canonical SSM progress
+and sends only installation/release identity, an allowlisted stage, the SSM
+parameter version and the observation timestamp to fixed
+`POST /api/installation-downloads/status`. It sends no AWS account number,
+customer URL, AWS/provider credential, arbitrary error/log, repository or review
+data. This is installation reporting, not periodic review telemetry. Receipts
+are conditional and ordered: older versions cannot overwrite newer progress;
+conflicting content at the same version fails; exact retries refresh the
+server-receipt time as a heartbeat. The reporting capability is distinct from
+Clerk licensing-key scopes. Signed-in installation owners read safe progress
+through `GET /api/account/installations/{id}/progress`.
+
+Reporting failures produce actionable logs and retry on the next scheduled run,
+independently of deployment. The reporter records successful delivery privately
+and disables its own schedule after acknowledged terminal AWS completion.
+Unknown, unavailable and stale progress never proves completion or failure.
+When bootstrap verifies the dashboard, the worker seals its URL for the launching
+browser (`internal/browserinstall/handoff.go`, `website/lib/setup-handoff.ts`):
+HKDF-SHA256 of the browser-generated setup token derives an AES-256-GCM key, and
+the associated data binds purpose, installation and release. The reporter forwards
+only that opaque envelope with its next report. The guided install page keeps the
+setup token in that tab's session storage, decrypts a fresh `github_setup` report,
+checks installation, release, expiry and an `https` Lambda URL in the selected
+region, then opens `/setup?token=` after a 20-second countdown announced once,
+which **Stay on this page** cancels; Continue opens it immediately. Report age and
+sealed expiry use MAR's `server_time` plus the larger of monotonic and wall-clock
+elapsed time, never absolute device time, so OS sleep fails closed until a fresh
+response.
+It opens automatically once per launch and only in a visible tab. An authentic
+link past its sealed deadline is reported as expired; any other failed check
+shows the Outputs → ContinueSetup fallback instead.
+The website polls while setup is active and points to Outputs → ContinueSetup
+for authoritative detailed progress and recovery. `aws_complete` confirms AWS
+infrastructure completion only; provider configuration, stage-agent choices and
+MAR account connection remain separate steps. Releases without the reporter
+explicitly direct users to AWS rather than fabricating live progress.

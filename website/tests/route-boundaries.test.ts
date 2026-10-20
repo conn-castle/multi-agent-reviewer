@@ -1,3 +1,4 @@
+import { SSMClient } from "@aws-sdk/client-ssm";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -141,6 +142,21 @@ test("Clerk configuration failure preserves public rendering, unavailable accoun
     );
     assert.equal(blocked.status, 503);
     assert.equal((await blocked.json()).error, "licensing_unavailable");
+    delete process.env.MAR_ACCOUNT_TABLE;
+    const progress = await boundary(
+      "app/api/account/installations/[id]/progress/route.ts",
+    );
+    const unavailableProgress = await progress.GET(
+      new Request(
+        "https://multiagentreviewer.com/api/account/installations/saved-id/progress",
+      ),
+      { params: Promise.resolve({ id: "saved-id" }) },
+    );
+    assert.equal(unavailableProgress.status, 503);
+    assert.match(
+      (await unavailableProgress.json()).message,
+      /Installation status is unavailable/,
+    );
     assert.ok(logs.length >= 2);
     assert.ok(logs.every((line) => JSON.parse(line).level === "error"));
     assert.doesNotMatch(logs.join("\n"), /private_fixture/);
@@ -174,6 +190,9 @@ test("unsupported installation paths and methods return 404 before auth, licensi
 test("administrator route authenticates and validates before public lookup and returns only the transient selection", async (t) => {
   const original = { ...process.env };
   let calls = 0;
+  t.mock.method(SSMClient.prototype, "send", async () => ({
+    Parameter: { Type: "SecureString", Value: "a".repeat(40) },
+  }));
   t.mock.method(globalThis, "fetch", async () => {
     calls++;
     return Response.json({
@@ -187,6 +206,9 @@ test("administrator route authenticates and validates before public lookup and r
   Object.assign(process.env, {
     NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_fixture",
     CLERK_SECRET_KEY: "sk_test_fixture",
+    MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
+    MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/github",
+    MAR_AWS_REGION: "us-east-1",
   });
   delete process.env.MAR_CLERK_SECRET_PARAMETER;
   const post = (value: unknown, origin = "https://multiagentreviewer.com") =>

@@ -1,3 +1,4 @@
+import { requestOrigin } from "./request-origin.ts";
 import {
   AccountError,
   type AccountRecord,
@@ -89,11 +90,7 @@ export async function data(request: Request, allowed: string[]) {
   return value as Record<string, unknown>;
 }
 export function sameOrigin(request: Request) {
-  const url = new URL(request.url);
-  if (
-    request.headers.get("origin") !==
-    `${url.protocol}//${request.headers.get("host") ?? url.host}`
-  )
+  if (request.headers.get("origin") !== requestOrigin(request))
     reject(403, "origin", "Refresh this page before making a change.");
 }
 function bearer(request: Request) {
@@ -127,10 +124,14 @@ export async function safely(operation: string, run: () => Promise<Response>) {
         { error: failure.code, message: failure.message, request_id: id },
         failure.status === 429
           ? {
-              "Retry-After":
-                operation === "claim" || failure.code === "connection_busy"
-                  ? "2"
-                  : "60",
+              "Retry-After": String(
+                failure.retryAfter ??
+                  (operation === "claim" ||
+                  failure.code === "connection_busy" ||
+                  failure.code === "claim_limit"
+                    ? 2
+                    : 60),
+              ),
             }
           : {},
       );
@@ -146,9 +147,15 @@ export async function safely(operation: string, run: () => Promise<Response>) {
     return json(
       503,
       {
-        error: "licensing_unavailable",
+        error: operation.startsWith("download_renewal")
+          ? "download_unavailable"
+          : "licensing_unavailable",
         message:
-          "The licensing service is unavailable. Retry shortly; your previous connection and trial are retained.",
+          operation === "installation_status"
+            ? "Installation status is unavailable. Updates will retry; existing AWS setup is retained. Open ContinueSetup for current progress."
+            : operation.startsWith("download_renewal")
+              ? "Private download renewal is unavailable. Retry the same request; existing AWS work and approval are retained."
+              : "The licensing service is unavailable. Retry shortly; your previous connection and trial are retained.",
         request_id: id,
       },
       { "Retry-After": "5" },

@@ -5,12 +5,17 @@ export const metadata: Metadata = { title: "Install in AWS" };
 export default async function Install({
   searchParams,
 }: {
-  searchParams: Promise<{ purpose?: string; installation?: string }>;
+  searchParams: Promise<{
+    purpose?: string;
+    installation?: string;
+    step?: string;
+  }>;
 }) {
-  const { purpose, installation } = await searchParams;
+  const { purpose, installation, step } = await searchParams;
   return (
     <InstallationIntro
       installationId={installation}
+      continueSetup={step === "continue"}
       initialPurpose={
         purpose === "commercial" || purpose === "noncommercial" ? purpose : ""
       }

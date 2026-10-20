@@ -146,7 +146,7 @@ func run() error {
 	if err = archive.Close(); err != nil {
 		return err
 	}
-	manifest := map[string]any{"version": bundle.Version, "release_id": bundle.ID(), "installer_interface": 2, "artifacts": map[string]any{}}
+	manifest := map[string]any{"version": bundle.Version, "release_id": bundle.ID(), "installer_interface": 4, "artifacts": map[string]any{}}
 	for _, kind := range []string{"worker", "bundle"} {
 		fileName := kind
 		if kind == "bundle" {

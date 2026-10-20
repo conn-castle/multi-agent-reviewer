@@ -148,6 +148,10 @@ func (f *timeoutS3) counts() (int, int, int) {
 }
 
 func TestBoundedVerifiedUploadHTTPFaults(t *testing.T) {
+	// Each attempt bound both ends a deliberate stall and limits the following
+	// real loopback reconciliation. Under loaded -race CI, 100ms let an unfaulted
+	// probe expire, turning "committed" into the "list-timeout" path.
+	const attemptTimeout = time.Second
 	for _, tc := range []struct {
 		mode       string
 		puts, gets int
@@ -166,10 +170,10 @@ func TestBoundedVerifiedUploadHTTPFaults(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			key := "runs/abcdefghijklmnop/timing/attempt/task.json"
-			err := PutVerifiedWithAttemptTimeout(ctx, store, "mar-test", key, bytes.NewReader(body), size, sum, "application/json", 100*time.Millisecond)
-			puts, _, gets := f.counts()
+			err := PutVerifiedWithAttemptTimeout(ctx, store, "mar-test", key, bytes.NewReader(body), size, sum, "application/json", attemptTimeout)
+			puts, lists, gets := f.counts()
 			if (err == nil) != tc.success || puts != tc.puts || gets != tc.gets {
-				t.Fatalf("puts=%d gets=%d err=%v", puts, gets, err)
+				t.Fatalf("puts=%d lists=%d gets=%d err=%v", puts, lists, gets, err)
 			}
 			if tc.mode == "corrupt" && !errors.Is(err, ErrIntegrity) {
 				t.Fatalf("lost integrity failure: %v", err)

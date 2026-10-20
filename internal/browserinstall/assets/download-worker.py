@@ -23,6 +23,21 @@ def get_worker():
     except ClientError as error:
         if error.response["Error"]["Code"] != "ParameterNotFound":
             raise
+    # Only this narrow SSM record may replace temporary download access.
+    # All release hashes and administrator values remain pinned project values.
+    if os.environ.get("MAR_BROWSER_PHASE", "bootstrap") == "bootstrap":
+        try:
+            override = json.loads(boto3.client("ssm").get_parameter(Name="/multi-agent-reviewer/setup/download-authorization", WithDecryption=True)["Parameter"]["Value"])
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ParameterNotFound":
+                raise RuntimeError("Fresh download authorization could not be read") from None
+        else:
+            import time
+            import re
+            if override.get("installation_id") != os.environ["MAR_INSTALLATION_ID"] or override.get("release_id") != os.environ["MAR_RELEASE_ID"] or not re.fullmatch(r"[A-Za-z0-9_-]{43}", override.get("token", "")):
+                raise RuntimeError("Fresh download authorization differs from AWS approval")
+            if override.get("expires_at", 0) > time.time():
+                os.environ["MAR_DOWNLOAD_TOKEN"] = override["token"]
     expected = os.environ["MAR_WORKER_SHA256"]
     if cache:
         if cache["Release"] != os.environ["MAR_RELEASE_ID"] or cache["WorkerSHA"] != expected:
@@ -68,7 +83,8 @@ except Exception as error:
         failure["http_status"] = error.code
         # Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
         if error.code == 401:
-            failure["message"] = "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release) is ROLLBACK_COMPLETE, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration."
+            failure["message"] = "Download authorization is invalid or expired. Open ContinueSetup and Renew download access, then resume the existing installation. Access lasts 8 hours; AWS work is retained."
+        error.close()
     print(json.dumps(failure))
     sys.exit(1)
 os.execv("./worker", ["./worker"])

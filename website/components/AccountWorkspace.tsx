@@ -250,6 +250,8 @@ export default function AccountWorkspace({
     ),
   );
   const monthly = `$${github.length * 5}`;
+  // Checkout is not implemented; selected accounts are not paid seats.
+  const billedSeats = 0;
   const initials = name
     .split(/\s+/)
     .slice(0, 2)
@@ -632,13 +634,13 @@ export default function AccountWorkspace({
                 </>
               )}
               {view === "installations" && (
-                <>
+                <section className="installations-view">
                   <div className="page-heading">
                     <div>
                       <h1>Installations</h1>
                       <p>
-                        Choose commercial or non-commercial use separately for
-                        each installation.
+                        Manage MAR in your AWS accounts. Open an installation or
+                        pick up where you left off.
                       </p>
                     </div>
                     <a className="button" href="/install">
@@ -648,13 +650,15 @@ export default function AccountWorkspace({
                   <Installations
                     initial={installations}
                     onChange={setInstallations}
+                    selectedSeats={github.length}
+                    billedSeats={billedSeats}
                   />
                   <p className="installations-note">
                     Source code, PRs, reviews and provider credentials stay in
                     your installations. This website holds installation
                     licensing and public GitHub selections.
                   </p>
-                </>
+                </section>
               )}
               {view === "account" && (
                 <>

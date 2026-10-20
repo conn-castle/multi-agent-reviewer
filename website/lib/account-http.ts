@@ -1,3 +1,4 @@
+import { requestOrigin } from "./request-origin.ts";
 import {
   AccountError,
   accountConflict,
@@ -8,67 +9,15 @@ import {
 export async function publicGitHubAccount(
   login: string,
   administrator = false,
+  transport?: import("./github-public.ts").ProfileTransport,
 ): Promise<GitHubAccount> {
-  const response = await fetch(
-    `https://api.github.com/users/${encodeURIComponent(login)}`,
-    {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "multi-agent-reviewer",
-      },
-      cache: "no-store",
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-    },
+  const { authenticatedPublicProfile } = await import("./github-public.ts");
+  const { type: _type, ...profile } = await authenticatedPublicProfile(
+    login,
+    administrator,
+    transport,
   );
-  if (response.status === 404)
-    throw new AccountError(
-      404,
-      "github_not_found",
-      "This GitHub account was not found. Check its username.",
-    );
-  if (
-    response.status === 429 ||
-    (response.status === 403 &&
-      response.headers.get("x-ratelimit-remaining") === "0")
-  )
-    throw new AccountError(
-      429,
-      "github_limit",
-      "GitHub's public profile lookup limit has been reached. Try again after its limit resets.",
-    );
-  if (!response.ok) throw new Error("GitHub profile lookup failed.");
-  const value = await response.json();
-  if (value.type === "Organization")
-    throw new AccountError(
-      400,
-      "github_organization",
-      administrator
-        ? "Choose a GitHub user account, rather than an organization."
-        : "Choose a GitHub user or bot account, rather than an organization.",
-    );
-  if (administrator && value.type === "Bot")
-    throw new AccountError(
-      400,
-      "github_bot",
-      "Choose a GitHub user account to administer the installation, rather than a bot.",
-    );
-  if (
-    !Number.isSafeInteger(value.id) ||
-    value.id <= 0 ||
-    typeof value.login !== "string" ||
-    !["User", "Bot"].includes(value.type) ||
-    (value.name != null && typeof value.name !== "string") ||
-    (value.email != null && typeof value.email !== "string")
-  )
-    throw new Error("GitHub returned an invalid public profile.");
-  return {
-    id: value.id,
-    login: value.login,
-    name: value.name ?? null,
-    email: value.email ?? null,
-  };
+  return profile;
 }
 
 export type AccountDependencies = {
@@ -76,10 +25,14 @@ export type AccountDependencies = {
   store(): AccountStore;
   lookup(login: string): Promise<GitHubAccount>;
 };
-function reply(status: number, value: unknown) {
+function reply(
+  status: number,
+  value: unknown,
+  headers: Record<string, string> = {},
+) {
   return Response.json(value, {
     status,
-    headers: { "Cache-Control": "private, no-store" },
+    headers: { "Cache-Control": "private, no-store", ...headers },
   });
 }
 async function body(request: Request): Promise<Record<string, unknown>> {
@@ -216,8 +169,7 @@ export async function handleAccount(
         "Use the account page to make this change.",
       );
     if (request.method !== "GET") {
-      const url = new URL(request.url);
-      const origin = `${url.protocol}//${request.headers.get("host") ?? url.host}`;
+      const origin = requestOrigin(request);
       if (request.headers.get("origin") !== origin)
         throw new AccountError(
           403,
@@ -278,11 +230,15 @@ export async function handleAccount(
     return reply(200, publicWorkspace(await store.workspace(owner)));
   } catch (error) {
     if (error instanceof AccountError)
-      return reply(error.status, {
-        code: error.code,
-        message: error.message,
-        requestId,
-      });
+      return reply(
+        error.status,
+        {
+          code: error.code,
+          message: error.message,
+          requestId,
+        },
+        error.retryAfter ? { "Retry-After": String(error.retryAfter) } : {},
+      );
     const metadata =
       error && typeof error === "object" && "$metadata" in error
         ? (error.$metadata as { requestId?: string })

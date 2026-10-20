@@ -18,3 +18,10 @@ func TestWorkerDownloadBoundaries(t *testing.T) {
 		t.Fatalf("actual worker download behavior: %v\n%s", err, out)
 	}
 }
+
+func TestInstallationStatusDelivery(t *testing.T) {
+	command := exec.Command("python3", "-B", "assets/status_test.py")
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("actual status delivery: %v\n%s", err, out)
+	}
+}

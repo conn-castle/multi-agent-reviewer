@@ -11,6 +11,13 @@ The approved onboarding, account-loading and error-feedback refinements were
 deployed through Amplify on 2026-10-16. A fresh browser-driven AWS installation
 still requires live qualification. Billing and review eligibility remain future
 steps.
+The experimental interface-3 revision was qualified through a fresh AWS bootstrap
+on 2026-10-18 using an isolated operator download grant. Administrator verification,
+private artifact caching, endpoint creation, protected progress, customer-hosted
+organization lookup and cache recovery after grant removal passed. Normal signed-in
+website issuance and renewal, GitHub App creation, owner OAuth, provider/account
+linking and full installation completion remain separate unqualified steps. See
+[browser installation](browser-installation.md) for the exact scope.
 This plan follows the [approved experience](user-experience.md).
 This review verifies repository state, not current live AWS, Clerk or Stripe
 readiness; recheck those dependencies during the relevant qualification slice.
@@ -137,8 +144,12 @@ button that simulates successful billing or connection.
 
 Distribution decision approved on 2026-10-16: use private installation binaries
 and images, with temporary downloads authorized by the existing Clerk website
-account. Record only the MAR account, release and download-request time; this
-records distribution requests, not successful installs or review usage. Cache
+account. The download ledger records MAR account, release and request time.
+The installation record additionally saves the user-selected public GitHub
+administrator, AWS account ID (when provided), region and original start time
+for display and continuation, as requested on 2026-10-18. The portal stays
+browser-only. These selections are not proof of actual deployment destination,
+successful installation or review usage. Cache
 verified release material in customer AWS before interactive setup so download
 expiry does not interrupt it. Do not introduce another login, permanent vendor
 credential in customer AWS, or repository/review telemetry. A non-secret starter

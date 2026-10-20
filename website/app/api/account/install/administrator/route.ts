@@ -32,7 +32,11 @@ export async function POST(request: Request) {
     return json(200, { id: profile.id, login: profile.login });
   } catch (error) {
     if (error instanceof AccountError)
-      return json(error.status, { message: error.message });
+      return json(
+        error.status,
+        { error: error.code, message: error.message },
+        error.retryAfter ? { "Retry-After": String(error.retryAfter) } : {},
+      );
     console.error(
       JSON.stringify({
         level: "error",

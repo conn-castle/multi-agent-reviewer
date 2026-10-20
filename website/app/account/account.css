@@ -1026,11 +1026,12 @@
 }
 .account-workspace .setup-installation-choice select {
   max-width: 100%;
-  padding: 10px;
+  padding-block: 10px;
+  padding-left: 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
   font: inherit;
-  background: white;
+  background-color: white;
 }
 .account-workspace .setup-steps {
   display: grid;
@@ -1593,4 +1594,501 @@
   flex-wrap: wrap;
   gap: 12px;
   margin-top: 22px;
+}
+
+/* Installation inventory and progress details. */
+.account-workspace .installations-view {
+  max-width: 1240px;
+}
+.account-workspace .installations-view > .page-heading .button {
+  background: var(--coral);
+  border-color: var(--coral);
+  color: white;
+  white-space: nowrap;
+}
+.account-workspace .installation-section {
+  container-type: inline-size;
+}
+.account-workspace .installation-overview {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin-bottom: 20px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.account-workspace .installation-overview p {
+  margin: 0;
+}
+.account-workspace .installation-overview strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.account-workspace .installation-table-frame {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 20px;
+}
+.account-workspace .installation-account-id {
+  font-family: var(--mono);
+  font-size: 15px;
+  letter-spacing: 0.01em;
+}
+.account-workspace .installation-table {
+  table-layout: auto;
+  width: 100%;
+}
+.account-workspace .installation-table th,
+.account-workspace .installation-table td {
+  padding: 12px 16px;
+  vertical-align: middle;
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: left;
+}
+.account-workspace .installation-table th {
+  font-size: 12px;
+  font-weight: 500;
+  padding-top: 12px;
+  padding-bottom: 12px;
+  background: #fdfcf9;
+  color: var(--muted);
+}
+.account-workspace .installation-table td {
+  overflow-wrap: anywhere;
+}
+.account-workspace .installation-table tbody tr:hover {
+  background: #fdfbf7;
+}
+.account-workspace .installation-name {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.account-workspace .installation-detail {
+  display: block;
+  margin-top: 3px;
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 400;
+}
+.account-workspace .installation-admin {
+  color: var(--ink);
+}
+.account-workspace .installation-table time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.account-workspace .installation-aws-link {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 32px;
+  color: var(--green);
+  text-decoration-color: #acb9a2;
+  text-underline-offset: 4px;
+  font-weight: 500;
+}
+.account-workspace .installation-license-type {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.account-workspace .installation-license-edit {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 6px;
+  flex: none;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.account-workspace .installation-license-edit:hover {
+  background: #f8f5ef;
+  border-color: var(--line);
+}
+.account-workspace .installation-license-edit svg,
+.account-workspace .installation-aws-link svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.account-workspace .installation-state {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid #ccd2c5;
+  border-radius: 6px;
+  background: #f1f3ee;
+  color: #4f5849;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.account-workspace .installation-state.connected {
+  background: #eef4e9;
+  border-color: #c4d4b7;
+  color: #3f6342;
+}
+.account-workspace .installation-state.unlinked,
+.account-workspace .installation-state.pending {
+  background: #fff4e2;
+  border-color: #e7cda3;
+  color: #795119;
+}
+.account-workspace .installation-state.connection_incomplete {
+  background: #fff0e9;
+  border-color: #e2b3a3;
+  color: #923f30;
+}
+.account-workspace .installation-state:hover {
+  filter: brightness(0.97);
+  border-color: currentColor;
+}
+.account-workspace .installation-state svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.account-workspace .installation-license-note {
+  margin: 0;
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.8;
+}
+.account-workspace .installation-license-note strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+.account-workspace .installation-license-note a {
+  white-space: nowrap;
+  margin-left: 6px;
+  color: var(--green);
+}
+.account-workspace .installation-progress-dialog {
+  width: min(740px, calc(100vw - 32px));
+  border-radius: 12px;
+  padding: 30px;
+}
+
+.account-workspace .installation-dialog-eyebrow {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+.account-workspace .installation-progress-dialog .dialog-header h2 {
+  font: 400 32px/1.2 var(--serif);
+}
+.account-workspace .installation-modal-context {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 16px;
+  margin: 20px 0;
+  padding: 20px 0;
+  border-block: 1px solid var(--line);
+  font-size: 14px;
+}
+.account-workspace .installation-modal-context dt {
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+.account-workspace .installation-modal-context dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.account-workspace .installation-live-progress,
+.account-workspace .installation-connection-detail {
+  display: block;
+  padding: 22px;
+  border: 1px solid #e6d9c4;
+  border-radius: 8px;
+  background: #fcf5e9;
+}
+.account-workspace .installation-live-progress h2,
+.account-workspace .installation-connection-detail h3 {
+  margin: 0 0 10px;
+  font: 600 17px/1.5 var(--sans);
+}
+.account-workspace .installation-live-progress p,
+.account-workspace .installation-connection-detail p {
+  font-size: 14px;
+  line-height: 1.7;
+  margin: 0;
+}
+.account-workspace .installation-live-progress .quiet-note {
+  padding-top: 16px;
+  font-size: 12px;
+  color: var(--muted);
+}
+@container (max-width: 1070px) {
+  .account-workspace .installation-table thead {
+    display: none;
+  }
+  .account-workspace .installation-table,
+  .account-workspace .installation-table tbody {
+    display: block;
+  }
+  .account-workspace .installation-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 20px 22px;
+    gap: 20px 28px;
+    border-bottom: 1px solid var(--line);
+  }
+  .account-workspace .installation-table tbody tr:last-child {
+    border-bottom: 0;
+  }
+  .account-workspace .installation-table td,
+  .account-workspace .installation-table td:nth-child(2) {
+    display: block;
+    padding: 0;
+    border: 0;
+    grid-column: auto;
+    min-width: 0;
+    width: auto;
+  }
+  .account-workspace .installation-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+}
+@container (max-width: 700px) {
+  .account-workspace .installation-table tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .account-workspace .installation-table td:last-child {
+    grid-column: 1/-1;
+  }
+}
+@container (max-width: 420px) {
+  .account-workspace .installation-table tbody tr {
+    padding: 20px 18px;
+    gap: 18px;
+  }
+  .account-workspace .installation-table td:nth-child(2) {
+    grid-column: 1/-1;
+    grid-row: 2;
+  }
+}
+@media (max-width: 420px) {
+  .account-workspace .installation-progress-dialog {
+    padding: 22px;
+  }
+  .account-workspace .installation-progress-dialog .dialog-actions .button {
+    width: 100%;
+  }
+}
+
+.account-workspace .installations-view dialog[open] {
+  inset: 0;
+  margin: auto;
+  transform: none;
+  max-height: calc(100dvh - 40px);
+}
+
+.account-workspace .installation-progress-steps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  list-style: none;
+  padding: 0;
+  margin: 26px 0;
+}
+.account-workspace .installation-progress-steps li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  min-width: 0;
+  padding: 0 5px;
+}
+.account-workspace .installation-progress-steps li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  height: 1px;
+  background: var(--line);
+  top: 16px;
+  left: calc(50% + 21px);
+  width: calc(100% - 42px);
+}
+.account-workspace .installation-step-circle {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 50%;
+  border: 1px solid #bdc5b6;
+  background: #f7f8f3;
+  color: var(--muted);
+  font-size: 13px;
+}
+.account-workspace
+  .installation-progress-steps
+  .complete
+  .installation-step-circle {
+  background: #eaf2e3;
+  border-color: #bed1ac;
+  color: var(--green);
+}
+.account-workspace
+  .installation-progress-steps
+  .current
+  .installation-step-circle {
+  background: var(--coral);
+  border-color: var(--coral);
+  color: white;
+  box-shadow: 0 0 0 4px #faf1e9;
+}
+.account-workspace .installation-progress-steps h3 {
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0 0 4px;
+  font-weight: 600;
+}
+.account-workspace .installation-step-status {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.account-workspace
+  .installation-progress-steps
+  .current
+  .installation-step-status {
+  color: var(--coral);
+}
+.account-workspace .installation-next-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: #795119;
+  margin-bottom: 6px;
+}
+.account-workspace .installation-progress-dialog .dialog-actions {
+  position: sticky;
+  bottom: -30px;
+  background: white;
+  padding-bottom: 16px;
+  margin-bottom: -16px;
+  z-index: 1;
+}
+@media (max-width: 600px) {
+  .account-workspace .installation-progress-steps {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .account-workspace .installation-progress-steps li {
+    flex-direction: row;
+    text-align: left;
+    gap: 12px;
+    padding: 0;
+  }
+  .account-workspace .installation-progress-steps li:not(:last-child)::after {
+    width: 1px;
+    height: 100%;
+    top: 37px;
+    left: 16px;
+    max-height: calc(100% - 21px);
+  }
+  .account-workspace .installation-progress-steps h3 {
+    font-size: 13px;
+    margin-bottom: 0;
+  }
+  .account-workspace .installation-modal-context {
+    grid-template-columns: 1fr 1fr;
+  }
+  .account-workspace .installation-modal-context > div:last-child {
+    grid-column: 1/-1;
+  }
+  .account-workspace .installation-progress-dialog .dialog-actions {
+    bottom: -22px;
+    padding-top: 14px;
+    gap: 8px;
+  }
+}
+
+.account-workspace .installation-identity {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  white-space: nowrap;
+}
+.account-workspace .installation-identity .installation-name {
+  margin: 0;
+  flex: none;
+}
+.account-workspace .installation-identity .installation-aws-link {
+  flex: none;
+}
+.account-workspace .installation-license-count {
+  color: var(--muted);
+  font-size: 12px;
+}
+.account-workspace .installation-table th:last-child,
+.account-workspace .installation-table td:last-child {
+  width: 1%;
+  white-space: nowrap;
+}
+.account-workspace .installation-metadata-help {
+  margin-top: 16px;
+  font-size: 13px;
+  max-width: 780px;
+}
+.account-workspace .installation-metadata-help p {
+  font-size: 13px;
+}
+@container (max-width: 1070px) {
+  .account-workspace .installation-table td:first-child,
+  .account-workspace .installation-table td:last-child {
+    grid-column: 1/-1;
+    width: auto;
+  }
+  .account-workspace .installation-license-type {
+    flex-wrap: wrap;
+  }
+}
+@container (max-width: 420px) {
+  .account-workspace .installation-identity {
+    flex-wrap: wrap;
+    gap: 4px 18px;
+  }
+}
+
+.account-workspace .installation-license-count::before {
+  content: "· ";
+}
+@container (max-width: 1070px) {
+  .account-workspace .installation-license-type {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 32px;
+    gap: 2px 5px;
+    max-width: 220px;
+  }
+  .account-workspace .installation-license-type > span {
+    grid-column: 1;
+  }
+  .account-workspace .installation-license-edit {
+    grid-column: 2;
+    grid-row: 1/3;
+  }
+  .account-workspace .installation-license-count::before {
+    content: none;
+  }
 }

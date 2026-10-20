@@ -37,7 +37,10 @@ administrator are separate website data, not a report of PR activity.
 Clarified and approved on 2026-10-11: installation and licensing require no
 vendor GitHub connection or organization-membership permission. Optional GitHub
 website sign-in remains a Clerk login choice. App authentication, credentials,
-repository access and organization lookup during setup belong to customer AWS.
+repository access and App creation remain in customer AWS. For interface 3,
+customer AWS may transiently request exactly one public organization login via
+the scoped download-bearer profile endpoint. This creates no membership access
+or stored organization association; GitHub enforces App-creation permission.
 
 One metadata extension is approved but not implemented in the four operations
 above: after GitHub App installation, customer AWS may report the installed
@@ -56,6 +59,42 @@ Network infrastructure necessarily observes request IP addresses and timing.
 Admission and Resume cause license requests, so their timing can reveal when an
 installation is active; requests contain no PR identity. No periodic review
 telemetry or usage-upload endpoint is proposed.
+
+## Approved installation status reporting
+
+Approved 2026-10-18: interface-4 browser installations may additionally send a
+bounded installation stage, observation timestamp and monotonic progress version,
+bound to their saved installation and release. This adds no customer login,
+vendor AWS role or licensing-key scope. A distinct status-only capability is
+provisioned with each owner-approved download grant; it is not download or
+commercial authority. Reporting includes no logs, AWS identifiers/credentials,
+customer endpoints, source code, repository/PR identity or review data.
+
+`POST /api/installation-downloads/status` accepts only
+`{installation_id, release_id, stage, sequence, observed_at}` plus an optional
+opaque `handoff` with the status-only bearer. Fixed stages are setup_started, installing, github_setup,
+github_connecting, confirm_installation, completing, aws_complete and
+needs_attention. Owner-authenticated
+`GET /api/account/installations/{id}/progress` returns only supported/progress
+and MAR's current `server_time`. Browsers advance it by the larger of local
+monotonic and wall-clock elapsed time to judge report age and sealed deadlines,
+never by absolute device time; sleep or a clock change can only age them until
+the next response.
+`handoff` is a versioned AES-256-GCM envelope (`v1.` + base64url nonce and
+ciphertext, at most 1,400 characters) that MAR stores and returns unchanged but
+cannot decrypt: its key is HKDF-SHA256 of the setup token that only the launching
+browser tab generated and kept. It contains the verified customer dashboard URL,
+installation, release and setup-access expiry, so the customer endpoint is never
+readable by MAR. An exact same-version report may add or refresh it; omitting it
+from that repeat keeps the stored envelope, and a newer sequence stores only its
+own.
+The customer reports once a minute during installation, retries outages without
+blocking deployment, and stops after acknowledged AWS completion. Terminal AWS
+completion does not imply provider readiness or licensing connection. See
+[browser installation](browser-installation.md#automatic-status-and-one-installation-per-aws-account-interface-4)
+for uniqueness, ordering, stale display and legacy migration constraints.
+This is an explicitly approved exception to the earlier outbound boundary;
+periodic review telemetry remains outside it.
 
 ## Start a connection
 
@@ -199,7 +238,7 @@ limited to the management and licensing-control paths.
 
 ## Persist installation use
 
-Browser launch `POST /api/account/install` takes `{ "use": "commercial" | "noncommercial", "confirmed": true }` under the signed-in owner's same-origin session. An optional `installation_id` retries an existing owner-bound, unlinked installation, keeping its saved declaration and ID; the transaction checks its exact revision and issues a fresh limited grant. Other accounts, changed declarations and installations that have begun linking are rejected. A new launch uses a single DynamoDB transaction to reserve a random installation ID, its owner/account, explicit use and account membership together with the limited download grant and attribution ledger. The launch response supplies `installation_id`; AWS retains this opaque identity in its existing private licensing identity parameter. It is not an AWS account number. Download attribution now also records the opaque installation ID; no AWS/GitHub configuration is collected.
+Browser launch `POST /api/account/install` takes `{ "use": "commercial" | "noncommercial", "confirmed": true }` under the signed-in owner's same-origin session. An optional `installation_id` retries an existing owner-bound, unlinked installation, keeping its saved declaration and ID; the transaction checks its exact revision and issues a fresh limited grant. Other accounts, changed declarations and installations that have begun linking are rejected. A new launch uses a single DynamoDB transaction to reserve a random installation ID, its owner/account, explicit use and account membership together with the limited download grant and attribution ledger. The launch response supplies `installation_id`; AWS retains this opaque identity in its existing private licensing identity parameter. It is not an AWS account number. Download attribution now also records the opaque installation ID; that ledger holds only account, installation, release and request time. Separately, the installation record keeps the owner-entered selection (GitHub administrator ID/login, AWS account ID and region) for display, retries and destination admission. No AWS credentials, GitHub credentials, repository data or customer AWS configuration are collected.
 
 Each installation record is the licensing authority for its declaration. The account's old `use` attribute is read only to migrate existing undeclared installation records with conditional writes; it is excluded from account HTTP responses and cannot be changed through the old account-wide endpoint. New declarations never inherit that legacy value. Missing declarations fail explicitly until selected; they never silently grant free use.
 
@@ -348,8 +387,8 @@ the website does not automatically rerun reviews after payment or reconnection.
 All responses use Cache-Control: no-store. Restrict request sizes, validate
 JSON/scope/state, prevent credential-bearing redirects, and check the expected
 service origin in the installation client. Exclude headers, approval codes,
-claim secrets, installation keys, license bodies and query strings from logs
-and analytics. Disable third-party analytics on the approval screen and strip
+claim secrets, renewal proofs (`renewal_proof`), installation keys, license
+bodies and query strings from logs and analytics. Disable third-party analytics on the approval screen and strip
 the URL code after binding it to the signed-in confirmation flow. Sanitized
 operation/status/dependency/request IDs provide diagnostics.
 
@@ -389,3 +428,69 @@ substantive changes to those boundaries or user behavior do. Production
 qualification must cover the four public
 boundaries, expiry/denial, lost responses, concurrent connections, cross-account
 authorization and secret exposure; a mockup cannot establish those guarantees.
+
+
+## Temporary download renewal
+
+This is separate from installation linking: it creates no Clerk key, license
+association, trial or use change. Only interface-4 installations can renew. A
+customer backend registers `POST /api/installation-downloads/renewal` with exactly
+`{request_id, installation_id, release_id, claim_digest, renewal_proof}`. The request UUID is random version 4 and public (private SSM reservation keys
+remain deterministic);
+the random 32-byte claim secret stays in customer SecureString storage and only
+its SHA-256 hex digest is registered.
+
+`renewal_proof` proves the installation's original launch download bearer without
+sending it: unpadded base64url SHA-256 of `"mar-download-renewal-v1\0"` plus the
+bearer's lowercase hex SHA-256. The private starter derives it from the
+CloudFormation `DownloadToken` at Create and keeps it in the immutable
+`setup/control` SecureString, which the public progress function can read; that
+function still never receives the download bearer. Each signed-in launch or retry
+transaction stores a durable verifier `installation-renewal-key/<sha256(proof)>`
+bound only to that installation and release, with no expiry, beside its grant.
+Approved renewals add no verifier, so the original Create's proof stays the only
+renewal root (a guarded recreated Create uses its own new launch grant). The label
+differs from the status-only key, so neither value derives the other. The proof
+is a static secret that, presented in the JSON body, authorizes only asking the
+owner to approve a renewal; it is not a download bearer and carries no download,
+profile, status, link or license authority. Treat it as a secret like the other
+setup credentials.
+
+Every registration, including an idempotent repeat, rechecks the proof before any
+request exists. Missing, malformed, unknown or mismatched proof returns one generic
+401 `renewal_proof` with no approval URL and no record, so it does not disclose
+whether an installation exists; other malformed fields remain 400. Saved requests
+carry only a non-secret proven-origin marker; requests without it are never shown
+or approvable. Trusted-address throttling applies. Requests expire after ten
+minutes, independently of Dynamo TTL. Knowing installation and release IDs is not
+enough to request renewal. Anyone holding the full private launch link, which
+carries the download bearer, can still request one, and the owner must still
+approve it; renewal adds no customer URL or AWS identity metadata and no new
+caller dependency.
+
+The fixed approval URL is `/account/download-renewal?id=<request UUID>`, without
+bearer, customer URL or return_to. Existing MAR sign-in is sufficient, including
+Google. GET `/api/account/download-renewal?id=...` returns a safe preview only to
+the saved owner/account of the unlinked, pinned interface-4 installation. POST
+requires same origin and `{request_id, revision, installation_revision,
+confirmed:true}` (optional `deny:true`). Approval verifies current ownership,
+unlinked status, exact saved release and current distribution readiness.
+
+A single conditional transaction saves a fresh normal eight-hour download grant,
+a ledger entry, the unchanged installation data/version check and encrypted
+request delivery. Concurrent approvals produce one committed result. KMS uses
+the existing delivery key with `{purpose:"mar-download-renewal", request:<UUID>}`;
+link-key ciphertext cannot be reused in this purpose. Browser responses contain
+status and public bindings only, never the new bearer. The expired original grant
+is not touched or revived, and the Accounts TTL attribute is unchanged.
+
+The customer privately POSTs `{request_id,claim_secret}` to the machine endpoint.
+Pending is 202; approved is 200 with `{status:"ready", token, installation_id,
+release_id, expires_at}`. A repeated claim returns the same token until the
+request deadline; wrong claims are 401, denied requests 403, expired requests
+410, rate limits 429 and temporary failures 503. Claims use existing atomic poll
+limits. The customer validates binding/expiry and persists the temporary token
+before reconciling bootstrap. After verified bootstrap it refreshes only this
+short-lived authorization and returns to existing setup, without another build. No AWS account/region/URL, administrator, provider
+secret or browser bearer handoff is accepted. Download renewal does not extend
+24-hour setup authority.

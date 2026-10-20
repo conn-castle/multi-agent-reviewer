@@ -9,7 +9,10 @@
     "start": "next start --hostname localhost",
     "typecheck": "tsc --noEmit",
     "format:check": "prettier --check app components lib scripts tests *.json *.ts *.yml",
-    "test": "node --experimental-strip-types --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "credentials:check": "node --experimental-strip-types scripts/github-credentials.ts check",
+    "credentials:provision": "node --experimental-strip-types scripts/github-credentials.ts provision",
+    "build:hosting": "npm run credentials:check && node scripts/runtime-env.mjs && npm run format:check && npm run typecheck && npm test && npm run build"
   },
   "engines": {
     "node": ">=22.18.0"
@@ -20,6 +23,7 @@
     "@aws-sdk/client-s3": "3.1147.0",
     "@aws-sdk/client-sesv2": "3.1147.0",
     "@aws-sdk/client-ssm": "3.1147.0",
+    "@aws-sdk/client-sts": "3.1147.0",
     "@aws-sdk/s3-request-presigner": "3.1147.0",
     "@clerk/nextjs": "7.9.10",
     "next": "16.3.8",

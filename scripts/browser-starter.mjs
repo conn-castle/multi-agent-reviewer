@@ -11,9 +11,10 @@ export function browserStarter() {
   // Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
   const fields = {
     AdminID: ['GitHub administrator user ID', 'Set by MAR from the GitHub account you confirmed. This account controls your installation dashboard. Changing this value selects a different administrator.'],
+    ExpectedAWSAccount: ['Destination AWS account ID', 'The 12-digit AWS account selected in MAR. This installation must run in that account. MAR supports one installation per AWS account across all regions.'],
     InstallationID: ['Installation identifier', 'Set by MAR to connect this installation to your saved setup. Leave unchanged.'],
-    DownloadToken: ['Temporary download authorization', 'Valid for 8 hours after Continue to AWS. If it expires before downloads begin, first delete only a ROLLBACK_COMPLETE setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and separate application/storage stacks. Leave unchanged and keep private; this is not an AWS or provider credential.'],
-    SetupToken: ['Temporary setup authorization', 'Valid for 24 hours from creation during AWS setup, before ContinueSetup becomes available. If it expires after initial AWS setup completes and caches the release, confirm no installation workflow is running, then renew access through the Workflow output and reopen ContinueSetup. If initial setup failed, inspect workflow/build logs; delete only a ROLLBACK_COMPLETE setup stack and choose Retry installation in your saved MAR installation for fresh download access. Existing configuration is retained. Leave unchanged and keep private; GitHub sign-in is still required.'],
+    DownloadToken: ['Temporary download authorization', 'Valid for 8 hours after Continue to AWS. If it expires, open ContinueSetup and Renew download access through your normal MAR sign-in. Resume the existing installation. Leave unchanged and keep private; this is not an AWS or provider credential.'],
+    SetupToken: ['Temporary setup authorization', 'Valid for 24 hours from control creation. ContinueSetup is available before installation completes. If access expires, confirm no installation execution is running, renew setup access through the Workflow output, then reopen ContinueSetup. Download renewal is separate and does not extend setup access. Leave unchanged and keep private; GitHub sign-in is still required.'],
     ReleaseID: ['Software release identifier', 'Identifies the exact software release selected by MAR. Leave unchanged.'],
     WorkerSHA256: ['Installer verification checksum', 'Verifies the downloaded installation program before AWS runs it. Leave unchanged.'],
     BundleSHA256: ['Release verification checksum', 'Verifies the downloaded software release before installation. Leave unchanged.'],
@@ -21,40 +22,76 @@ export function browserStarter() {
   const parameters = Object.fromEntries(Object.entries(fields).map(([name, [, description]]) => [name, {
     Type: 'String',
     Description: description,
-    ...(name.endsWith('Token') ? { AllowedPattern: '[A-Za-z0-9_-]{43}', ConstraintDescription: 'Use the temporary authorization supplied by MAR. Return to your saved installation to retry if it expired.' } : name==='InstallationID' ? { AllowedPattern: '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}', ConstraintDescription: 'Keep the installation identifier supplied by MAR.' } : name==='AdminID' ? { AllowedPattern: '[1-9][0-9]{0,15}', ConstraintDescription: 'Use the numeric GitHub user ID from the administrator you confirmed in MAR.' } : { AllowedPattern: '[a-f0-9]{64}', ConstraintDescription: 'Keep the release verification value supplied by MAR.' }),
+    ...(name.endsWith('Token') ? { AllowedPattern: '[A-Za-z0-9_-]{43}', ConstraintDescription: 'Use the temporary authorization supplied by MAR. Return to your saved installation to retry if it expired.' } : name==='ExpectedAWSAccount' ? { AllowedPattern: '[0-9]{12}', ConstraintDescription: 'Use the 12-digit destination account ID selected in MAR.' } : name==='InstallationID' ? { AllowedPattern: '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}', ConstraintDescription: 'Keep the installation identifier supplied by MAR.' } : name==='AdminID' ? { AllowedPattern: '[1-9][0-9]{0,15}', ConstraintDescription: 'Use the numeric GitHub user ID from the administrator you confirmed in MAR.' } : { AllowedPattern: '[a-f0-9]{64}', ConstraintDescription: 'Keep the release verification value supplied by MAR.' }),
   }]));
   const environment = {
-    MAR_INSTALLATION_ID: ref('InstallationID'), MAR_EXPECTED_ACCOUNT: ref('AWS::AccountId'), MAR_INITIAL_ADMIN_ID: ref('AdminID'),
+    MAR_INSTALLATION_ID: ref('InstallationID'), MAR_EXPECTED_ACCOUNT: ref('ExpectedAWSAccount'), MAR_INITIAL_ADMIN_ID: ref('AdminID'),
     MAR_RELEASE_ID: ref('ReleaseID'), MAR_DOWNLOAD_TOKEN: ref('DownloadToken'), MAR_SETUP_TOKEN: ref('SetupToken'),
-    MAR_WORKER_SHA256: ref('WorkerSHA256'), MAR_BUNDLE_SHA256: ref('BundleSHA256'), MAR_BROWSER_PHASE: 'bootstrap',
+    MAR_INSTALL_CACHE_BUCKET: ref('InstallerCache'), MAR_WORKER_SHA256: ref('WorkerSHA256'), MAR_BUNDLE_SHA256: ref('BundleSHA256'), MAR_BROWSER_PHASE: 'bootstrap',
   };
   const buildspec = JSON.stringify({ version: '0.2', phases: { build: { commands: [
     'set +x', "python3 - <<'MAR_WORKER'\n"+asset('download-worker.py')+'\nMAR_WORKER',
   ] } } });
-  const definition = {StartAt:'RunBuild',TimeoutSeconds:3000,States:{
-    RunBuild:{Type:'Task',QueryLanguage:'JSONata',TimeoutSeconds:2880,Resource:'arn:aws:states:::codebuild:startBuild.sync',Arguments:{ProjectName:installerName,EnvironmentVariablesOverride:"{% $append($states.input.env, {'Name':'MAR_INSTALL_DEADLINE','Value':$fromMillis($toMillis($states.context.Execution.StartTime)+2760000),'Type':'PLAINTEXT'}) %}"},Output:'{% $states.input %}',Catch:[{ErrorEquals:['States.ALL'],Output:'{% $states.input %}',Next:'ChooseFailureReporter'}],Next:'ChooseSuccessReporter'},
-    ChooseSuccessReporter:{Type:'Choice',Choices:[{Variable:'$.callback',IsPresent:true,Next:'ReportResult'}],Default:'BuildSucceeded'},
-    ChooseFailureReporter:{Type:'Choice',Choices:[{Variable:'$.callback',IsPresent:true,Next:'ReportResult'}],Default:'BuildFailed'},
-    ReportResult:{Type:'Task',TimeoutSeconds:36,Resource:'arn:aws:states:::lambda:invoke',Parameters:{FunctionName:'${ReporterArn}','Payload.$':'$.callback'},ResultPath:'$.reported',Retry:[{ErrorEquals:['States.ALL'],IntervalSeconds:2,MaxAttempts:2,BackoffRate:2}],Next:'CheckResult'},
-    CheckResult:{Type:'Choice',Choices:[{Variable:'$.reported.Payload.Status',StringEquals:'SUCCESS',Next:'BuildSucceeded'}],Default:'BuildFailed'},
-    BuildSucceeded:{Type:'Succeed'},
-    BuildFailed:{Type:'Fail',Error:'InstallationBuildFailed',Cause:'Inspect the customer installation workflow and build logs.'},
+  const lambdaRetry = [{ ErrorEquals: ['Lambda.ClientExecutionTimeoutException', 'Lambda.ServiceException', 'Lambda.AWSLambdaException', 'Lambda.SdkClientException', 'Lambda.TooManyRequestsException'], IntervalSeconds: 2, BackoffRate: 2, MaxAttempts: 3, MaxDelaySeconds: 8 }];
+  const lambdaTask = (operation, next, extra = {}) => ({ Type: 'Task', Resource: 'arn:aws:states:::lambda:invoke', TimeoutSeconds: 55, Retry: lambdaRetry,
+    Parameters: { FunctionName: '${ControlArn}', Payload: { operation, 'state.$': '$' } }, OutputPath: '$.Payload', Next: next, ...extra });
+  const definition = { StartAt: 'Prepare', TimeoutSeconds: 32400, States: {
+    Prepare: { Type: 'Task', Resource: 'arn:aws:states:::lambda:invoke', TimeoutSeconds: 55, Retry: lambdaRetry,
+      Parameters: { FunctionName: '${ControlArn}', Payload: { operation: 'prepare', 'input.$': '$', 'execution.$': '$$.Execution.Id' } }, OutputPath: '$.Payload', Next: 'ChoosePhase' },
+    ChoosePhase: { Type: 'Choice', Choices: [{ Variable: '$.phase', StringEquals: 'bootstrap', Next: 'VerifyAdministrator' }], Default: 'RunBuild' },
+    VerifyAdministrator: lambdaTask('verify', 'VerificationResult'),
+    VerificationResult: { Type: 'Choice', Choices: [
+      { Variable: '$.verification.status', StringEquals: 'ready', Next: 'RunBuild' },
+      { Variable: '$.verification.status', StringEquals: 'waiting', Next: 'WaitForProfile' },
+    ], Default: 'InstallationPaused' },
+    WaitForProfile: { Type: 'Wait', TimestampPath: '$.verification.retry_at', Next: 'VerifyAdministrator' },
+    RunBuild: { Type: 'Task', QueryLanguage: 'JSONata', TimeoutSeconds: 2880, Resource: 'arn:aws:states:::codebuild:startBuild.sync',
+      Arguments: { ProjectName: installerName, EnvironmentVariablesOverride: "{% $append($states.input.env, {'Name':'MAR_INSTALL_DEADLINE','Value':$fromMillis($toMillis($states.context.State.EnteredTime)+2760000),'Type':'PLAINTEXT'}) %}" },
+      Output: '{% $states.input %}', Catch: [{ ErrorEquals: ['States.ALL'], Output: "{% $merge([$states.input, {'build_error': $states.errorOutput.Error in ['CodeBuild.AccountLimitExceededException','CodeBuild.ResourceNotFoundException','CodeBuild.InvalidInputException','CodeBuild.AWSCodeBuildException','CodeBuild.AccessDeniedException','States.Timeout','States.TaskFailed'] ? $states.errorOutput.Error : 'BuildStartFailed'}]) %}", Next: 'BuildFailure' }], Next: 'VerifyOutcome' },
+    VerifyOutcome: lambdaTask('outcome', 'OutcomeResult'),
+    OutcomeResult: { Type: 'Choice', Choices: [{ Variable: '$.status', StringEquals: 'ready', Next: 'BuildSucceeded' }], Default: 'InstallationPaused' },
+    BuildFailure: lambdaTask('failure', 'InstallationPaused'),
+    BuildSucceeded: { Type: 'Succeed' },
+    InstallationPaused: { Type: 'Fail', Error: 'InstallationPaused', Cause: 'Installation is paused. Open ContinueSetup for actionable progress and Resume. Existing AWS work is retained.' },
   }};
+  const machineArn = sub('arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:MultiAgentReviewerInstaller');
+  const executionArn = sub('arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:MultiAgentReviewerInstaller:*');
+  const controlEnvironment = { MAR_INSTALL_WORKFLOW: machineArn, MAR_INSTALLATION_ID: ref('InstallationID'), MAR_RELEASE_ID: ref('ReleaseID'), MAR_INITIAL_ADMIN_ID: ref('AdminID'), MAR_SETUP_TOKEN: ref('SetupToken'), MAR_DOWNLOAD_TOKEN: ref('DownloadToken') };
+  const { MAR_DOWNLOAD_TOKEN: _downloadToken, ...progressEnvironment } = controlEnvironment;
+  const { MAR_SETUP_TOKEN: _setupToken, ...taskEnvironment } = controlEnvironment;
+  const setupArn = key => sub(`arn:\${AWS::Partition}:ssm:\${AWS::Region}:\${AWS::AccountId}:parameter/multi-agent-reviewer/setup/${key}`);
+  const lambdaRole = statements => ({ Type: 'AWS::IAM::Role', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: {
+    AssumeRolePolicyDocument: { Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: { Service: 'lambda.amazonaws.com' }, Action: 'sts:AssumeRole' }] },
+    ManagedPolicyArns: [sub('arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole')],
+    Policies: [{ PolicyName: 'InstallerControls', PolicyDocument: { Version: '2012-10-17', Statement: statements } }],
+  }});
+  const code = name => asset('control.py') + '\n' + asset(name);
+
   return {
     AWSTemplateFormatVersion: '2010-09-09',
     Description: 'Install Multi-Agent Reviewer in your AWS account. Review the GitHub administrator and AWS permissions before creating this setup stack. Installation downloads use temporary private authorization.',
     Parameters: parameters,
+    Rules: { DestinationAccount: { Assertions: [{ Assert: { 'Fn::Equals': [ref('ExpectedAWSAccount'), ref('AWS::AccountId')] }, AssertDescription: 'Switch AWS sign-in to the destination account selected in MAR. No installation resources have been created.' }] } },
     Metadata: {
       'AWS::CloudFormation::Interface': {
         ParameterGroups: [
           { Label: { default: 'Installation administrator' }, Parameters: ['AdminID'] },
-          { Label: { default: 'Prefilled installation details (leave unchanged)' }, Parameters: ['InstallationID', 'DownloadToken', 'SetupToken', 'ReleaseID', 'WorkerSHA256', 'BundleSHA256'] },
+          { Label: { default: 'Prefilled installation details (leave unchanged)' }, Parameters: ['ExpectedAWSAccount', 'InstallationID', 'DownloadToken', 'SetupToken', 'ReleaseID', 'WorkerSHA256', 'BundleSHA256'] },
         ],
         ParameterLabels: Object.fromEntries(Object.entries(fields).map(([name, [label]]) => [name, { default: label }])),
       },
     },
     Resources: {
+      InstallerCache: { Type: 'AWS::S3::Bucket', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: {
+        PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true },
+        OwnershipControls: { Rules: [{ ObjectOwnership: 'BucketOwnerEnforced' }] },
+        BucketEncryption: { ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }] },
+      } },
       InstallerRole: { Type: 'AWS::IAM::Role', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: {
+        // IAM role names are account-global: another region or MAR account cannot
+        // create a second new installer. Keep this role with the existing setup.
+        RoleName: 'MultiAgentReviewerInstallation',
+        Description: 'Account-wide MAR installation role. One installation per AWS account across all regions. Continue or repair the existing setup instead of creating another.',
         AssumeRolePolicyDocument: { Version:'2012-10-17', Statement:[{ Effect:'Allow', Principal:{ Service:'codebuild.amazonaws.com' }, Action:'sts:AssumeRole' }] },
         Policies:[{ PolicyName:'CustomerInstallation',PolicyDocument:{ Version:'2012-10-17',Statement:[
           { Effect:'Allow',Action:['sts:GetCallerIdentity','lambda:GetAccountSettings','ecr:GetAuthorizationToken'],Resource:'*' },
@@ -72,25 +109,57 @@ export function browserStarter() {
         Environment:{Type:'LINUX_CONTAINER',Image:'aws/codebuild/standard:7.0',ComputeType:'BUILD_GENERAL1_LARGE',PrivilegedMode:false,
           EnvironmentVariables:Object.entries(environment).map(([Name,Value])=>({Name,Value,Type:'PLAINTEXT'}))},
       } },
-      ResponseRole:{Type:'AWS::IAM::Role',Properties:{AssumeRolePolicyDocument:{Version:'2012-10-17',Statement:[{Effect:'Allow',Principal:{Service:'lambda.amazonaws.com'},Action:'sts:AssumeRole'}]},ManagedPolicyArns:[sub('arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole')],Policies:[{PolicyName:'ReadVerifiedBootstrapResult',PolicyDocument:{Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'ssm:GetParameter',Resource:sub('arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/multi-agent-reviewer/setup/bootstrap-result/*')}]}}]}},
-      FailureReporter:{Type:'AWS::Lambda::Function',Properties:{Runtime:'python3.13',Handler:'index.failure_handler',Role:get('ResponseRole','Arn'),Timeout:35,Code:{ZipFile:asset('start.py')}}},
+      StatusRole: lambdaRole([
+        { Effect: 'Allow', Action: 'ssm:GetParameter', Resource: ['control', 'progress', 'download-authorization', 'status-delivery', 'bootstrap-outcome'].map(setupArn) },
+        { Effect: 'Allow', Action: 'ssm:PutParameter', Resource: setupArn('status-delivery') },
+        { Effect: 'Allow', Action: 'events:DisableRule', Resource: sub('arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/MultiAgentReviewerInstallationStatus') },
+      ]),
+      StatusReporter: { Type: 'AWS::Lambda::Function', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { Runtime: 'python3.13', Handler: 'index.handler', Role: get('StatusRole','Arn'), Timeout: 30, Environment: { Variables: { MAR_INSTALLATION_ID: ref('InstallationID'), MAR_RELEASE_ID: ref('ReleaseID'), MAR_INITIAL_ADMIN_ID: ref('AdminID'), MAR_DOWNLOAD_TOKEN: ref('DownloadToken'), MAR_STATUS_RULE: 'MultiAgentReviewerInstallationStatus' } }, Code: { ZipFile: code('status.py') } } },
+      StatusSchedule: { Type: 'AWS::Events::Rule', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { Name: 'MultiAgentReviewerInstallationStatus', Description: 'Deliver limited installation progress to MAR until AWS installation completes.', ScheduleExpression: 'rate(1 minute)', State: 'ENABLED', Targets: [{ Id: 'InstallationStatus', Arn: get('StatusReporter','Arn') }] } },
+      StatusPermission: { Type: 'AWS::Lambda::Permission', Properties: { Action: 'lambda:InvokeFunction', FunctionName: ref('StatusReporter'), Principal: 'events.amazonaws.com', SourceArn: get('StatusSchedule','Arn') } },
+      ControlRole: lambdaRole([
+        { Effect: 'Allow', Action: 'ssm:GetParameter', Resource: ['control', 'identity', 'attempt', 'progress', 'download-authorization', 'bootstrap-outcome'].map(setupArn) },
+        { Effect: 'Allow', Action: 'ssm:PutParameter', Resource: ['identity', 'attempt', 'progress', 'download-authorization', 'setup-renewal-execution'].map(setupArn) },
+        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: sub('arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/MultiAgentReviewer/*') },
+      ]),
+      ControlTask: { Type: 'AWS::Lambda::Function', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { Runtime: 'python3.13', Handler: 'index.handler', Role: get('ControlRole', 'Arn'), Timeout: 50, Environment: { Variables: taskEnvironment }, Code: { ZipFile: code('preflight.py') } } },
+      ProgressRole: lambdaRole([
+        { Effect: 'Allow', Action: 'ssm:GetParameter', Resource: ['control', 'attempt', 'progress', 'bootstrap-outcome', 'setup-renewal-execution', 'renewal/*'].map(setupArn) },
+        { Effect: 'Allow', Action: 'ssm:PutParameter', Resource: ['renewal/*', 'download-authorization'].map(setupArn) },
+        { Effect: 'Allow', Action: 'states:StartExecution', Resource: machineArn },
+        { Effect: 'Allow', Action: 'states:DescribeExecution', Resource: executionArn },
+      ]),
+      Progress: { Type: 'AWS::Lambda::Function', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { Runtime: 'python3.13', Handler: 'index.handler', Role: get('ProgressRole', 'Arn'), Timeout: 50, Environment: { Variables: progressEnvironment }, Code: { ZipFile: code('progress.py') } } },
+      ProgressURL: { Type: 'AWS::Lambda::Url', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { TargetFunctionArn: get('Progress', 'Arn'), AuthType: 'NONE' } },
+      ProgressURLPermission: { Type: 'AWS::Lambda::Permission', Properties: { Action: 'lambda:InvokeFunctionUrl', FunctionName: ref('Progress'), Principal: '*', FunctionUrlAuthType: 'NONE' } },
+      ProgressInvokePermission: { Type: 'AWS::Lambda::Permission', Properties: { Action: 'lambda:InvokeFunction', FunctionName: ref('Progress'), Principal: '*', InvokedViaFunctionUrl: true } },
       WorkflowRole: { Type:'AWS::IAM::Role',DeletionPolicy:'RetainExceptOnCreate',UpdateReplacePolicy:'Retain',Properties:{
         AssumeRolePolicyDocument:{Version:'2012-10-17',Statement:[{Effect:'Allow',Principal:{Service:'states.amazonaws.com'},Action:'sts:AssumeRole'}]},
         Policies:[{PolicyName:'RunInstallationBuild',PolicyDocument:{Version:'2012-10-17',Statement:[
-          {Effect:'Allow',Action:'lambda:InvokeFunction',Resource:get('FailureReporter','Arn')},
+          {Effect:'Allow',Action:'lambda:InvokeFunction',Resource:get('ControlTask','Arn')},
           {Effect:'Allow',Action:['codebuild:StartBuild','codebuild:StopBuild','codebuild:BatchGetBuilds'],Resource:get('InstallerProject','Arn')},
           {Effect:'Allow',Action:['events:PutTargets','events:PutRule','events:DescribeRule'],Resource:sub('arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventForCodeBuildStartBuildRule')},
         ]}}],
       }},
       InstallWorkflow: {Type:'AWS::StepFunctions::StateMachine',DeletionPolicy:'RetainExceptOnCreate',UpdateReplacePolicy:'Retain',Properties:{
         StateMachineName:installerName,StateMachineType:'STANDARD',RoleArn:get('WorkflowRole','Arn'),
-        DefinitionString:JSON.stringify(definition),DefinitionSubstitutions:{ReporterArn:get('FailureReporter','Arn')},
+        DefinitionString:JSON.stringify(definition),DefinitionSubstitutions:{ControlArn:get('ControlTask','Arn')},
       }},
-      StarterRole:{Type:'AWS::IAM::Role',Properties:{AssumeRolePolicyDocument:{Version:'2012-10-17',Statement:[{Effect:'Allow',Principal:{Service:'lambda.amazonaws.com'},Action:'sts:AssumeRole'}]},ManagedPolicyArns:[sub('arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole')],Policies:[{PolicyName:'StartApprovedInstallation',PolicyDocument:{Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'states:StartExecution',Resource:get('InstallWorkflow','Arn')}]}}]}},
-      Starter:{Type:'AWS::Lambda::Function',Properties:{Runtime:'python3.13',Handler:'index.handler',Role:get('StarterRole','Arn'),Timeout:60,Environment:{Variables:{MAR_INSTALL_WORKFLOW:ref('InstallWorkflow')}},Code:{ZipFile:asset('start.py')}}},
-      Installation:{Type:'Custom::BrowserInstallation',Properties:{ServiceToken:get('Starter','Arn'),ServiceTimeout:3600,Release:ref('ReleaseID'),Administrator:ref('AdminID'),InstallationID:ref('InstallationID'),DownloadToken:ref('DownloadToken'),SetupToken:ref('SetupToken')}},
+      StarterRole: lambdaRole([
+        { Effect: 'Allow', Action: 'ec2:DescribeRegions', Resource: '*' },
+        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: ['MultiAgentReviewer','MultiAgentReviewerSetup','MarBrowserSetup'].map(name=>sub(`arn:\${AWS::Partition}:cloudformation:*:\${AWS::AccountId}:stack/${name}/*`)) },
+        { Effect: 'Allow', Action: 'states:StartExecution', Resource: machineArn },
+        { Effect: 'Allow', Action: 'states:DescribeExecution', Resource: executionArn },
+        { Effect: 'Allow', Action: 'ssm:GetParameter', Resource: ['control', 'attempt', 'progress', 'workflow', 'download-authorization', 'identity', 'cache', 'execution', 'build', 'selection', 'bootstrap-outcome', 'github-connected', 'complete', 'setup-renewal-execution'].map(setupArn) },
+        { Effect: 'Allow', Action: 'ssm:PutParameter', Resource: ['control', 'attempt', 'progress', 'workflow', 'download-authorization'].map(setupArn) },
+        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: ['MultiAgentReviewer','MarAssets'].map(name=>sub(`arn:\${AWS::Partition}:cloudformation:\${AWS::Region}:\${AWS::AccountId}:stack/${name}/*`)) },
+      ]),
+      // Account-wide regional inspection can retry several slow AWS endpoints.
+      // Leave time to send CloudFormation a failure before its service deadline.
+      Starter: { Type: 'AWS::Lambda::Function', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: { Runtime: 'python3.13', Handler: 'index.handler', Role: get('StarterRole','Arn'), Timeout: 300, Environment: { Variables: { ...controlEnvironment, MAR_PROGRESS_URL: get('ProgressURL','FunctionUrl') } }, Code: { ZipFile: code('start.py') } } },
+      Installation: { Type: 'Custom::BrowserInstallation', DependsOn: ['InstallerCache', 'InstallerProject', 'ControlTask', 'ProgressURL', 'ProgressURLPermission', 'ProgressInvokePermission', 'InstallWorkflow'], Properties: { ServiceToken: get('Starter','Arn'), ServiceTimeout: 600, Release: ref('ReleaseID'), Administrator: ref('AdminID'), InstallationID: ref('InstallationID'), DownloadToken: ref('DownloadToken'), SetupToken: ref('SetupToken'), WorkerSHA256: ref('WorkerSHA256'), BundleSHA256: ref('BundleSHA256') } },
     },
-    Outputs:{Workflow:{Description:'View installation progress or recover setup in the MultiAgentReviewerInstaller workflow.',Value:sub('https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}')},ContinueSetup:{Description:'Open this link to connect GitHub, then sign in as the approved administrator. Setup access expires after 24 hours from creation during setup; after successful bootstrap, renew it through the Workflow output when no installation execution is running.',Value:get('Installation','SetupURL')},Builds:{Description:'View installation logs. Resume setup from your dashboard after correcting a failure.',Value:sub(`https://\${AWS::Region}.console.aws.amazon.com/codesuite/codebuild/projects/${installerName}/history?region=\${AWS::Region}`)}},
+    Outputs:{Workflow:{Description:'View installation progress or recover setup in the MultiAgentReviewerInstaller workflow.',Value:sub('https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}')},ContinueSetup:{Description:'Open protected installation progress, wait or resume safely, and continue to GitHub when dashboard endpoints are verified. Controls ready does not mean MAR is installed. Setup access lasts 24 hours.',Value:get('Installation','SetupURL')},Builds:{Description:'View installation logs. Resume setup from your dashboard after correcting a failure.',Value:sub(`https://\${AWS::Region}.console.aws.amazon.com/codesuite/codebuild/projects/${installerName}/history?region=\${AWS::Region}`)}},
   };
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {

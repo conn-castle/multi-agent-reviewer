@@ -1,3 +1,8 @@
+const profileTransport = {
+  credentials: async () => ({ client: "app", secret: "synthetic" }),
+  fetch: (...args: Parameters<typeof fetch>) => fetch(...args),
+  now: Date.now,
+};
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { handleAccount, publicGitHubAccount } from "../lib/account-http.ts";
@@ -245,14 +250,20 @@ test("upstream lookup rejects organizations, rate limits and malformed identity;
       assert.equal(url, "https://api.github.com/users/alice");
       assert.equal(options.redirect, "error");
       assert.equal(options.cache, "no-store");
-      assert.equal(new Headers(options.headers).has("authorization"), false);
+      assert.equal(
+        new Headers(options.headers).get("authorization"),
+        "Basic " + Buffer.from("app:synthetic").toString("base64"),
+      );
       return response;
     },
   );
-  assert.deepEqual(await publicGitHubAccount("alice"), alice);
+  assert.deepEqual(
+    await publicGitHubAccount("alice", false, profileTransport),
+    alice,
+  );
   response = Response.json({ id: 101, login: "alice", type: "Organization" });
   await assert.rejects(
-    publicGitHubAccount("alice"),
+    publicGitHubAccount("alice", false, profileTransport),
     (error: unknown) =>
       error instanceof AccountError && error.code === "github_organization",
   );
@@ -261,11 +272,14 @@ test("upstream lookup rejects organizations, rate limits and malformed identity;
     { status: 403, headers: { "x-ratelimit-remaining": "0" } },
   );
   await assert.rejects(
-    publicGitHubAccount("alice"),
+    publicGitHubAccount("alice", false, profileTransport),
     (error: unknown) => error instanceof AccountError && error.status === 429,
   );
   response = Response.json({ id: "101", login: "alice", type: "User" });
-  await assert.rejects(publicGitHubAccount("alice"), /invalid public profile/);
+  await assert.rejects(
+    publicGitHubAccount("alice", false, profileTransport),
+    /invalid public profile/,
+  );
 });
 
 test("administrator lookup rejects bots and organizations as permanent input errors while licensed bots remain valid", async (context) => {
@@ -274,17 +288,20 @@ test("administrator lookup rejects bots and organizations as permanent input err
     Response.json({ ...alice, type }),
   );
   await assert.rejects(
-    publicGitHubAccount("alice", true),
+    publicGitHubAccount("alice", true, profileTransport),
     (error: unknown) =>
       error instanceof AccountError &&
       error.status === 400 &&
       error.code === "github_bot" &&
       /user account/.test(error.message),
   );
-  assert.deepEqual(await publicGitHubAccount("alice"), alice);
+  assert.deepEqual(
+    await publicGitHubAccount("alice", false, profileTransport),
+    alice,
+  );
   type = "Organization";
   await assert.rejects(
-    publicGitHubAccount("alice", true),
+    publicGitHubAccount("alice", true, profileTransport),
     (error: unknown) =>
       error instanceof AccountError &&
       error.status === 400 &&
@@ -292,10 +309,13 @@ test("administrator lookup rejects bots and organizations as permanent input err
       !/or bot/.test(error.message),
   );
   await assert.rejects(
-    publicGitHubAccount("alice"),
+    publicGitHubAccount("alice", false, profileTransport),
     (error: unknown) =>
       error instanceof AccountError && /user or bot/.test(error.message),
   );
   type = "User";
-  assert.deepEqual(await publicGitHubAccount("alice", true), alice);
+  assert.deepEqual(
+    await publicGitHubAccount("alice", true, profileTransport),
+    alice,
+  );
 });

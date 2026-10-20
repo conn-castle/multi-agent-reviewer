@@ -9,7 +9,6 @@ export default function AccountHome({
   installations: Installation[];
 }) {
   const [selectedId, setSelectedId] = useState(installations[0]?.id ?? "");
-  const [showDashboard, setShowDashboard] = useState(false);
   const installation =
     installations.find((item) => item.id === selectedId) ?? installations[0];
   const connected = installation?.status === "connected";
@@ -57,7 +56,6 @@ export default function AccountHome({
                 value={installation.id}
                 onChange={(event) => {
                   setSelectedId(event.target.value);
-                  setShowDashboard(false);
                 }}
               >
                 {installations.map((item) => (
@@ -148,20 +146,18 @@ export default function AccountHome({
             </p>
           </div>
           {needsAWS ? (
-            <button
+            <a
               className="primary"
-              aria-expanded={showDashboard}
-              aria-controls="home-aws-guide"
-              onClick={() => setShowDashboard(!showDashboard)}
+              href={`/install?installation=${installation.id}&step=continue`}
             >
               Continue in AWS
-            </button>
+            </a>
           ) : (
             <a
               className="button primary"
               href={
                 installation
-                  ? `/install?installation=${encodeURIComponent(installation.id)}`
+                  ? `/install?installation=${encodeURIComponent(installation.id)}&step=continue`
                   : "/install"
               }
             >
@@ -170,7 +166,7 @@ export default function AccountHome({
             </a>
           )}
         </div>
-        {(showDashboard || unlinked) && (
+        {unlinked && (
           <section
             className="setup-aws-guide"
             id="home-aws-guide"

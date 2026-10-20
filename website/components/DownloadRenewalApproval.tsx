@@ -1,0 +1,191 @@
+"use client";
+import { useEffect, useState } from "react";
+type Preview = {
+  request_id: string;
+  revision: number;
+  installation_revision: number;
+  installation_id: string;
+  release_id: string;
+  version: string;
+  status: string;
+};
+export default function DownloadRenewalApproval({ id }: { id: string }) {
+  const [preview, setPreview] = useState<Preview | null>(null),
+    [message, setMessage] = useState("Loading download request…"),
+    [busy, setBusy] = useState(false),
+    [retry, setRetry] = useState(false),
+    [signIn, setSignIn] = useState(false),
+    [read, setRead] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    let current = true;
+    setBusy(true);
+    setRetry(false);
+    setPreview(null);
+    // At most three safe reads; a visible Retry remains after exhaustion.
+    void (async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (!current) return;
+        let transportFailure = true;
+        try {
+          const response = await fetch(
+            `/api/account/download-renewal?id=${encodeURIComponent(id)}`,
+            {
+              cache: "no-store",
+              signal: AbortSignal.any([
+                controller.signal,
+                AbortSignal.timeout(10000),
+              ]),
+            },
+          );
+          if (!current) return;
+          if (response.status === 401) {
+            setSignIn(true);
+            setMessage(
+              "Sign in to your MAR account to continue this download request.",
+            );
+            return;
+          }
+          const value = await response.json();
+          if (!current) return;
+          transportFailure = false;
+          if (!response.ok) {
+            if (
+              [408, 429, 500, 502, 503, 504].includes(response.status) &&
+              attempt < 2
+            ) {
+              const delay = response.headers.get("Retry-After");
+              // Do not retry earlier than an explicit server deadline. Long
+              // waits stay visible and under the owner's control.
+              if (!delay || (/^\d+$/.test(delay) && Number(delay) <= 2)) {
+                await new Promise((resolve) =>
+                  setTimeout(
+                    resolve,
+                    delay
+                      ? Math.max(1, Number(delay)) * 1000
+                      : (attempt + 1) * 500,
+                  ),
+                );
+                continue;
+              }
+            }
+            throw new Error(
+              value.message || "Download request unavailable. Retry shortly.",
+            );
+          }
+          setSignIn(false);
+          setPreview(value);
+          setMessage(
+            value.status === "ready"
+              ? "Download access renewed. Return to AWS installation progress, then continue setup."
+              : value.status === "denied"
+                ? "This download request was declined. Request a new renewal from AWS installation progress if needed."
+                : "Confirm fresh temporary download access for your existing AWS installation.",
+          );
+          return;
+        } catch (error) {
+          if (!current) return;
+          if (transportFailure && attempt < 2) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, (attempt + 1) * 500),
+            );
+            continue;
+          }
+          setMessage(
+            error instanceof Error
+              ? error.message
+              : "Download request unavailable. Retry shortly.",
+          );
+          setRetry(true);
+          return;
+        }
+      }
+    })().finally(() => {
+      if (current) setBusy(false);
+    });
+    return () => {
+      current = false;
+      controller.abort();
+    };
+  }, [id, read]);
+  async function approve() {
+    if (!preview || busy) return;
+    setBusy(true);
+    try {
+      const response = await fetch("/api/account/download-renewal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({
+          request_id: id,
+          revision: preview.revision,
+          installation_revision: preview.installation_revision,
+          confirmed: true,
+        }),
+      });
+      if (response.status === 401) {
+        setPreview(null);
+        setSignIn(true);
+        setMessage(
+          "Sign in to your MAR account to continue this download request.",
+        );
+        return;
+      }
+      const value = await response.json();
+      if (!response.ok) throw new Error(value.message);
+      setPreview({ ...preview, status: value.status });
+      setMessage(
+        "Download access renewed for 8 hours. Return to AWS installation progress, then continue setup.",
+      );
+    } catch {
+      // The mutation may have committed. Only read saved status before exposing
+      // another confirmation; never automatically repeat the approval POST.
+      setPreview(null);
+      setMessage(
+        "Approval could not be confirmed. Check saved status before trying again.",
+      );
+      setRetry(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <main id="main" className="shell setup">
+      <h1>Renew download access</h1>
+      <p role="status">{message}</p>
+      {signIn ? (
+        <a
+          href={`/sign-in?${new URLSearchParams({ redirect_url: `/account/download-renewal?id=${encodeURIComponent(id)}` })}`}
+        >
+          Sign in and continue
+        </a>
+      ) : (
+        retry && (
+          <button disabled={busy} onClick={() => setRead(read + 1)}>
+            Retry / check saved status
+          </button>
+        )
+      )}
+      {preview && (
+        <>
+          <p>
+            Installation: <code>{preview.installation_id}</code>
+          </p>
+          <p>
+            Saved release: {preview.version} · <code>{preview.release_id}</code>
+          </p>
+          <p>
+            This grants temporary private downloads and public-profile access
+            for the same installation. Your administrator, setup access, license
+            and account connections stay unchanged.
+          </p>
+          {preview.status === "pending" && (
+            <button disabled={busy} onClick={approve}>
+              {busy ? "Renewing…" : "Renew download access"}
+            </button>
+          )}
+        </>
+      )}
+    </main>
+  );
+}

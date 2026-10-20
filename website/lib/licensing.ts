@@ -46,6 +46,8 @@ export type Installation = {
   status: "unlinked" | "pending" | "connected" | "disconnected";
   use?: AccountUse; // Missing only on legacy records, migrated before use.
   release?: InstallationRelease;
+  createdAt?: string;
+  selection?: import("./installation-selection.ts").InstallationSelection;
   pending?: string;
   keyId?: string;
   keyHash?: string;
@@ -650,11 +652,20 @@ export class Licensing {
       `account/${account.id}`,
       "installation/",
     );
-    return Promise.all(
+    const installations = await Promise.all(
       entries.map(async (entry) => {
         const saved = await this.installation(entry.data.installation);
         if (!saved || saved.data.account !== account.id)
           throw new Error("Invalid installation membership.");
+        return saved;
+      }),
+    );
+    // Only records saved before createdAt existed need the download ledger.
+    const starts = installations.some((saved) => !saved.data.createdAt)
+      ? await this.store.installationStartDates(account.id)
+      : new Map<string, string>();
+    return Promise.all(
+      installations.map(async (saved) => {
         const pending = saved.data.pending
           ? await this.store.get<Link>(`link/${saved.data.pending}`)
           : null;
@@ -678,6 +689,9 @@ export class Licensing {
           label: saved.data.label || "AWS installation",
           use: saved.data.use ?? null,
           revision: saved.version,
+          installer_interface: saved.data.release?.installer_interface ?? 1,
+          created_at: saved.data.createdAt ?? starts.get(saved.data.id) ?? null,
+          selection: saved.data.selection ?? null,
           status,
         };
       }),

@@ -20,11 +20,18 @@ export type AccountWorkspace = {
 export class AccountError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string, message: string) {
+  readonly retryAfter?: number;
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    retryAfter?: number,
+  ) {
     super(message);
     this.name = "AccountError";
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 export function accountConflict(): never {

@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { readFileSync, mkdtempSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 const root = resolve(import.meta.dirname, ".."),
   { build } = createRequire(
@@ -15,7 +16,7 @@ test.beforeAll(async () => {
     outfile = join(directory, "app.js");
   await build({
     stdin: {
-      contents: `import React from 'react';import{createRoot}from'react-dom/client';import InstallationIntro from './components/InstallationIntro';const params=new URLSearchParams(location.search);const purpose=params.get("purpose");createRoot(document.getElementById('app')).render(<div className="shell"><main><InstallationIntro installationId={params.get("installation") ?? undefined} initialPurpose={purpose === "commercial" || purpose === "noncommercial" ? purpose : ""}/></main></div>);`,
+      contents: `import React from 'react';import{createRoot}from'react-dom/client';import InstallationIntro from './components/InstallationIntro';const params=new URLSearchParams(location.search);const purpose=params.get("purpose");createRoot(document.getElementById('app')).render(<div className="shell"><main><InstallationIntro continueSetup={params.get("step") === "continue"} installationId={params.get("installation") ?? undefined} initialPurpose={purpose === "commercial" || purpose === "noncommercial" ? purpose : ""}/></main></div>);`,
       resolveDir: join(root, "website"),
       loader: "tsx",
     },
@@ -58,6 +59,7 @@ async function account(page) {
   );
 }
 async function administrator(page) {
+  await page.getByLabel("AWS account ID", { exact: true }).fill("012345678901");
   await page.getByRole("textbox", { name: "GitHub username" }).fill("fixture");
   await page
     .getByRole("button", { name: "Look up account", exact: true })
@@ -67,6 +69,11 @@ async function administrator(page) {
       name: /This is the GitHub account (that will administer my installation|originally approved for this AWS setup)/,
     })
     .check();
+}
+// The explicit wizard path: nothing reserves an installation before Open AWS.
+async function openAWS(page) {
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByRole("button", { name: "Open AWS ↗", exact: true }).click();
 }
 async function signIn(page) {
   let signedIn = false;
@@ -134,13 +141,14 @@ test("signed-out retry returns to the saved installation and reuses its identity
       request.method() === "POST" &&
       new URL(request.url()).pathname === "/api/account/install",
   );
-  await page
-    .getByRole("button", { name: "Continue to AWS", exact: true })
-    .click();
+  await openAWS(page);
   expect((await submitted).postDataJSON()).toEqual({
     use: "noncommercial",
     confirmed: true,
     installation_id: id,
+    admin_id: 123,
+    region: "us-east-1",
+    aws_account_id: "012345678901",
   });
   await expect(page.getByRole("alert")).toHaveText(
     "Saved installation retry received.",
@@ -177,7 +185,7 @@ for (const width of [1280, 390])
     await page.getByRole("radio", { name: /Non-commercial use/ }).check();
     await administrator(page);
     await expect(
-      page.getByRole("button", { name: "Continue to AWS", exact: true }),
+      page.getByRole("button", { name: "Continue", exact: true }),
     ).toBeDisabled();
     await page
       .getByRole("checkbox", {
@@ -196,13 +204,17 @@ for (const width of [1280, 390])
         },
       });
     });
-    await page
-      .getByRole("button", { name: "Continue to AWS", exact: true })
-      .click();
+    await openAWS(page);
     await expect(page.getByRole("alert")).toHaveText(
       "Browser installation is not available yet. No AWS resources have been created.",
     );
-    expect(sent).toEqual({ use: "noncommercial", confirmed: true });
+    expect(sent).toEqual({
+      use: "noncommercial",
+      confirmed: true,
+      admin_id: 123,
+      region: "us-east-1",
+      aws_account_id: "012345678901",
+    });
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -217,7 +229,7 @@ for (const width of [1280, 390])
       fullPage: true,
     });
   });
-for (const installerInterface of [1, 2])
+for (const installerInterface of [1, 2, 3, 4])
   test(`AWS handoff retains installation identity and template interface ${installerInterface}`, async ({
     page,
   }) => {
@@ -245,23 +257,76 @@ for (const installerInterface of [1, 2])
       });
     });
     // Fully intercept the synthetic AWS navigation; this test creates no real stack.
-    await page.route("https://us-east-2.console.aws.amazon.com/**", (r) =>
-      r.fulfill({
-        contentType: "text/html",
-        body: "<h1>AWS handoff captured</h1>",
-      }),
-    );
     await page
-      .getByRole("button", { name: "Continue to AWS", exact: true })
-      .click();
+      .context()
+      .route("https://us-east-2.console.aws.amazon.com/**", (r) =>
+        r.fulfill({
+          contentType: "text/html",
+          body: "<h1>AWS handoff captured</h1>",
+        }),
+      );
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    // The AWS guide belongs to the same overall Install in AWS stage, and
+    // going back keeps every entered detail.
     await expect(
-      page.getByRole("heading", { name: "AWS handoff captured" }),
+      page
+        .getByRole("navigation", { name: "Setup steps" })
+        .locator('[aria-current="step"]'),
+    ).toHaveText("1 · Install in AWS");
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(
+      page.getByLabel("AWS account ID", { exact: true }),
+    ).toHaveValue("012345678901");
+    await expect(page.getByLabel("AWS region", { exact: true })).toHaveValue(
+      "us-east-2",
+    );
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
     ).toBeVisible();
-    const target = new URL(page.url()),
+    await expect(
+      page.getByRole("region", { name: "Installation status" }),
+    ).toContainText("Not started");
+    // Before AWS opens, every reported phase is shown as upcoming.
+    const phases = page.getByRole("list", {
+      name: "AWS installation progress",
+    });
+    await expect(phases.getByRole("listitem")).toHaveCount(7);
+    await expect(phases.getByText("Upcoming", { exact: true })).toHaveCount(7);
+    await expect(
+      page.getByRole("button", { name: "Continue", exact: true }),
+    ).toBeDisabled();
+    expect(sent, "no reservation or grant before Open AWS").toBeUndefined();
+    expect(page.context().pages()).toHaveLength(1);
+    const popupPromise = page.waitForEvent("popup");
+    await page.getByRole("button", { name: "Open AWS ↗", exact: true }).click();
+    const aws = await popupPromise;
+    await expect(
+      aws.getByRole("heading", { name: "AWS handoff captured" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", {
+        name:
+          installerInterface === 4
+            ? "Approve MAR in your AWS account."
+            : "Your next steps are in AWS.",
+      }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(new RegExp("step=continue"));
+    const target = new URL(aws.url()),
       parameters = new URLSearchParams(target.hash.split("?")[1]);
-    expect(sent).toEqual({ use: "commercial", confirmed: true });
+    expect(sent).toEqual({
+      use: "commercial",
+      confirmed: true,
+      admin_id: 123,
+      region: "us-east-2",
+      aws_account_id: "012345678901",
+    });
     expect(parameters.get("param_InstallationID")).toBe(id);
     expect(parameters.get("param_AdminID")).toBe("123");
+    expect(parameters.get("param_ExpectedAWSAccount")).toBe(
+      installerInterface === 4 ? "012345678901" : null,
+    );
     expect(parameters.get("param_AdminLogin")).toBe(
       installerInterface === 1 ? "fixture" : null,
     );
@@ -308,29 +373,59 @@ for (const width of [1280, 390])
       installation_id: "c39b4041-1eb8-4811-9654-23ebd3e24a43",
       token: "s".repeat(43),
       template_url: "https://fixture.s3.amazonaws.com/starter.json",
-      installer_interface: 2,
+      installer_interface: 4,
       release_id: "a".repeat(64),
       worker_sha256: "b".repeat(64),
       bundle_sha256: "c".repeat(64),
     };
-    let sent;
+    let sent,
+      launches = 0;
     await page.route("**/api/account/install", (route) => {
+      launches++;
       sent = route.request().postDataJSON();
       return route.fulfill({ json: release });
     });
-    await page.route("https://example.awsapps.com/**", (route) =>
+    await page.route("**/api/account/installations", (route) =>
+      route.fulfill({
+        json: {
+          installations: [
+            {
+              id: release.installation_id,
+              status: "unlinked",
+              use: "commercial",
+              installer_interface: 4,
+              revision: 0,
+            },
+          ],
+        },
+      }),
+    );
+    await page.context().route("https://example.awsapps.com/**", (route) =>
       route.fulfill({
         contentType: "text/html",
         body: "<h1>SSO handoff captured</h1>",
       }),
     );
-    await page
-      .getByRole("button", { name: "Continue to AWS", exact: true })
-      .click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "SSO handoff captured" }),
+      page.getByRole("list").filter({ hasText: "access portal" }),
+    ).toContainText("example.awsapps.com");
+    await expect(
+      page.getByText("Choose account 012345678901 and a role", {
+        exact: false,
+      }),
     ).toBeVisible();
-    const sso = new URL(page.url());
+    const popupPromise = page.waitForEvent("popup");
+    await page.getByRole("button", { name: "Open AWS ↗", exact: true }).click();
+    const aws = await popupPromise;
+    await expect(
+      aws.getByRole("heading", { name: "SSO handoff captured" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(new RegExp("step=continue"));
+    const sso = new URL(aws.url());
     expect(sso.origin + sso.pathname).toBe(
       "https://example.awsapps.com/start/",
     );
@@ -356,21 +451,74 @@ for (const width of [1280, 390])
       param_BundleSHA256: release.bundle_sha256,
       param_AdminID: "123",
       param_SetupToken: expect.stringMatching(/^[A-Za-z\d_-]{43}$/),
+      param_ExpectedAWSAccount: "012345678901",
     });
-    // Portal and AWS account selections must never enter the vendor request.
-    expect(sent).toEqual({ use: "commercial", confirmed: true });
+    // Only selected display metadata is saved; the portal remains browser-only.
+    expect(sent).toEqual({
+      use: "commercial",
+      confirmed: true,
+      admin_id: 123,
+      region: "eu-west-1",
+      aws_account_id: "012345678901",
+    });
+    const originalURL = aws.url();
+    await aws.close();
+    await page.reload();
+    // The validated saved approval still names the portal after reload.
+    await expect(
+      page.getByRole("list").filter({ hasText: "access portal" }),
+    ).toContainText("example.awsapps.com");
+    const reopening = page.waitForEvent("popup");
+    await page.getByRole("button", { name: "Open AWS again ↗" }).click();
+    const reopened = await reopening;
+    await expect(
+      reopened.getByRole("heading", { name: "SSO handoff captured" }),
+    ).toBeVisible();
+    expect(reopened.url()).toBe(originalURL);
+    expect(launches).toBe(1);
+    await reopened.close();
+    for (const change of ["userinfo", "account"]) {
+      await page.evaluate(
+        ({ id, originalURL, change }) => {
+          const key = "mar-install-launch:" + id;
+          const saved = JSON.parse(sessionStorage.getItem(key));
+          const url = new URL(originalURL);
+          if (change === "userinfo") url.username = "unexpected";
+          else {
+            const shortcut = new URLSearchParams(
+              url.hash.slice("#/console?".length),
+            );
+            const destination = new URL(shortcut.get("destination"));
+            const params = new URLSearchParams(destination.hash.split("?")[1]);
+            params.set("param_ExpectedAWSAccount", "999999999999");
+            destination.hash = "/stacks/create/review?" + params;
+            shortcut.set("destination", destination.href);
+            url.hash = "/console?" + shortcut;
+          }
+          saved.approval = url.href;
+          sessionStorage.setItem(key, JSON.stringify(saved));
+        },
+        { id: release.installation_id, originalURL, change },
+      );
+      await page.reload();
+      await expect(
+        page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Open AWS again ↗" }),
+      ).toHaveCount(0);
+      // A rejected approval is not trusted for the portal either.
+      await expect(
+        page.getByRole("list").filter({ hasText: "access portal" }),
+      ).not.toContainText("awsapps.com");
+      expect(launches).toBe(1);
+    }
   });
 
 test("invalid SSO inputs cannot reserve an installation, and switching to AWS console still works", async ({
   page,
 }) => {
   await account(page);
-  await page.goto(origin + "/install");
-  await page.getByRole("radio", { name: /^Commercial use/ }).check();
-  await administrator(page);
-  await page
-    .getByLabel("AWS sign-in method", { exact: true })
-    .selectOption("sso");
   let requests = 0;
   await page.route("**/api/account/install", (route) => {
     requests++;
@@ -379,7 +527,41 @@ test("invalid SSO inputs cannot reserve an installation, and switching to AWS co
       json: { message: "AWS console installation requested." },
     });
   });
-  for (const [portal, accountId, error] of [
+  await page.goto(origin + "/install");
+  await page.getByRole("radio", { name: /^Commercial use/ }).check();
+  // Account ID feedback is live: none while pristine, at once for characters
+  // an ID cannot contain, after leaving an incomplete ID, and cleared on fix.
+  const accountId = page.getByLabel("AWS account ID", { exact: true });
+  const accountError = "Enter the 12-digit AWS account ID.";
+  // The alert is present and empty until the error, so its new text is
+  // announced; the reserved space keeps the form from moving.
+  const alert = page.getByRole("alert");
+  // Document position of the content below, independent of scrolling.
+  const below = () =>
+    page
+      .getByText("MAR supports one installation per AWS account")
+      .evaluate((node) => node.getBoundingClientRect().top + scrollY);
+  const layout = await below();
+  await expect(accountId).not.toHaveAttribute("aria-invalid", "true");
+  await expect(alert).toHaveText("");
+  await accountId.pressSequentially("0123-");
+  await expect(accountId).toHaveAttribute("aria-invalid", "true");
+  await expect(accountId).toHaveAccessibleDescription(accountError);
+  await expect(alert).toHaveText(accountError);
+  expect(await below()).toBe(layout);
+  await accountId.fill("0123");
+  await expect(alert).toHaveText("");
+  await accountId.blur();
+  await expect(accountId).toHaveAccessibleDescription(accountError);
+  await accountId.pressSequentially("45678901");
+  await expect(accountId).not.toHaveAttribute("aria-invalid", "true");
+  await expect(alert).toHaveText("");
+  expect(requests).toBe(0);
+  await administrator(page);
+  await page
+    .getByLabel("AWS sign-in method", { exact: true })
+    .selectOption("sso");
+  for (const [portal, id, error] of [
     ["", "", /portal URL/],
     [
       "https://example.awsapps.com.attacker.example/start",
@@ -389,23 +571,28 @@ test("invalid SSO inputs cannot reserve an installation, and switching to AWS co
     ["https://example.awsapps.com/start", "1234", /12-digit AWS account ID/],
   ]) {
     await page.getByLabel("AWS SSO portal URL", { exact: true }).fill(portal);
-    await page.getByLabel("AWS account ID", { exact: true }).fill(accountId);
-    await page
-      .getByRole("button", { name: "Continue to AWS", exact: true })
-      .click();
-    await expect(page.getByRole("alert")).toHaveText(error);
+    await accountId.fill(id);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(alert.filter({ hasText: error })).toBeVisible();
     expect(requests).toBe(0);
   }
+  // Continue with an incomplete ID returns to the field instead of the guide.
+  await expect(accountId).toBeFocused();
   await page
     .getByLabel("AWS sign-in method", { exact: true })
     .selectOption("console");
   await expect(
     page.getByLabel("AWS SSO portal URL", { exact: true }),
   ).toHaveCount(0);
-  await expect(page.getByRole("alert")).toHaveCount(0);
-  await page
-    .getByRole("button", { name: "Continue to AWS", exact: true })
-    .click();
+  // The incomplete ID stays flagged after the mode change.
+  await expect(accountId).toHaveAccessibleDescription(accountError);
+  await page.getByLabel("AWS account ID", { exact: true }).fill("");
+  await expect(alert).toHaveText("");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(alert.filter({ hasText: accountError })).toBeVisible();
+  expect(requests).toBe(0);
+  await page.getByLabel("AWS account ID", { exact: true }).fill("012345678901");
+  await openAWS(page);
   await expect(page.getByRole("alert")).toHaveText(
     "AWS console installation requested.",
   );
@@ -461,9 +648,7 @@ test("retry reads its saved installation declaration without asking again", asyn
       json: { message: "Retry this saved installation later." },
     });
   });
-  await page
-    .getByRole("button", { name: "Continue to AWS", exact: true })
-    .click();
+  await openAWS(page);
   await expect(page.getByRole("alert")).toHaveText(
     "Retry this saved installation later.",
   );
@@ -471,6 +656,9 @@ test("retry reads its saved installation declaration without asking again", asyn
     use: "noncommercial",
     confirmed: true,
     installation_id: id,
+    admin_id: 123,
+    region: "us-east-1",
+    aws_account_id: "012345678901",
   });
 });
 
@@ -533,7 +721,7 @@ test("lookup progress does not turn the AWS action into preparing installation",
     .getByRole("region", { name: "Review your AWS destination", exact: true })
     .getByRole("button");
   try {
-    await expect(aws).toHaveText("Continue to AWS");
+    await expect(aws).toHaveText("Continue");
     await expect(aws).toBeDisabled();
     await expect(
       page.getByRole("button", { name: "Looking up…", exact: true }),
@@ -570,35 +758,846 @@ test("AWS preparation and failures stay with the AWS action while lookup stays i
       },
     });
   });
-  const aws = page.getByRole("region", {
-    name: "Review your AWS destination",
-    exact: true,
-  });
-  await aws
-    .getByRole("button", { name: "Continue to AWS", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByRole("button", { name: "Open AWS ↗", exact: true }).click();
   try {
     await expect(
-      aws.getByRole("button", { name: "Preparing installation…", exact: true }),
+      page.getByRole("button", {
+        name: "Preparing installation…",
+        exact: true,
+      }),
     ).toBeDisabled();
     await expect(
-      page.getByRole("button", { name: "Look up account", exact: true }),
+      page.getByRole("button", { name: "Back", exact: true }),
     ).toBeDisabled();
   } finally {
     completeInstall();
   }
-  await expect(aws.getByRole("alert")).toHaveText(
+  await expect(page.getByRole("alert")).toHaveText(
     "Installation preparation is temporarily unavailable. Try again shortly.",
   );
   await expect(
-    aws.getByRole("button", { name: "Continue to AWS", exact: true }),
+    page.getByRole("button", { name: "Open AWS ↗", exact: true }),
   ).toBeEnabled();
+});
+
+test("saved continuation survives sign-in and reload without issuing another installation grant", async ({
+  page,
+}) => {
+  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+  await signIn(page);
+  let launches = 0;
+  await page.route("**/api/account/install", (route) => {
+    launches++;
+    return route.fulfill({ status: 500 });
+  });
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            label: "Personal",
+            status: "unlinked",
+            use: "commercial",
+            revision: 0,
+            installer_interface: 3,
+            created_at: "2026-10-18T12:00:00.000Z",
+            selection: {
+              administrator: { id: 77, login: "confirmed-admin" },
+              awsAccountId: "012345678901",
+              region: "us-east-2",
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto(origin + `/install?installation=${id}&step=continue`);
+  await page.getByRole("link", { name: "Sign in and continue" }).click();
+  await expect(page).toHaveURL(
+    origin + `/install?installation=${id}&step=continue`,
+  );
   await expect(
-    page
-      .getByRole("region", {
-        name: "Choose your installation administrator",
-        exact: true,
-      })
-      .getByRole("alert"),
+    page.getByRole("heading", { name: "Find your existing setup stack" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("@confirmed-admin", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Find the setup stack in AWS ↗" }),
+  ).toHaveAttribute("href", /us-east-2.*MultiAgentReviewerSetup/);
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Your next steps are in AWS." }),
+  ).toBeVisible();
+  expect(launches).toBe(0);
+});
+
+test("a blocked popup keeps the reservation and offers the same AWS handoff without another grant", async ({
+  page,
+}) => {
+  await account(page);
+  await page.addInitScript(() => {
+    window.__originalOpen = window.open;
+    window.open = () => null;
+  });
+  await page.goto(origin + "/install");
+  await page.getByRole("radio", { name: /^Commercial use/ }).check();
+  await administrator(page);
+  let launches = 0;
+  await page.route("**/api/account/install", (route) => {
+    launches++;
+    return route.fulfill({
+      json: {
+        installation_id: "c39b4041-1eb8-4811-9654-23ebd3e24a43",
+        token: "s".repeat(43),
+        template_url: "https://fixture.s3.amazonaws.com/starter.json",
+        installer_interface: 4,
+        release_id: "a".repeat(64),
+        worker_sha256: "b".repeat(64),
+        bundle_sha256: "c".repeat(64),
+      },
+    });
+  });
+  await page.route("**/api/account/installations", (r) =>
+    r.fulfill({
+      json: {
+        installations: [
+          {
+            id: "c39b4041-1eb8-4811-9654-23ebd3e24a43",
+            status: "unlinked",
+            use: "commercial",
+            revision: 0,
+            installer_interface: 4,
+          },
+        ],
+      },
+    }),
+  );
+  await openAWS(page);
+  await expect(
+    page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+  ).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText(
+    "didn’t open the AWS tab",
+  );
+  await page
+    .context()
+    .route("https://us-east-1.console.aws.amazon.com/**", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<h1>Fallback handoff captured</h1>",
+      }),
+    );
+  await page.evaluate(() => {
+    window.open = window.__originalOpen;
+  });
+  const opened = page.context().waitForEvent("page");
+  await page.getByRole("button", { name: "Open AWS again ↗" }).click();
+  const aws = await opened;
+  await expect(
+    aws.getByRole("heading", { name: "Fallback handoff captured" }),
+  ).toBeVisible();
+  expect(
+    new URLSearchParams(new URL(aws.url()).hash.split("?")[1]).get(
+      "param_InstallationID",
+    ),
+  ).toBe("c39b4041-1eb8-4811-9654-23ebd3e24a43");
+  await expect(page.locator("[href*='param_DownloadToken']")).toHaveCount(0);
+  expect(launches).toBe(1);
+  // This tab keeps its step and can reopen the exact same approval after
+  // reload, before any stack exists, without another grant.
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+  ).toBeVisible();
+  await page.evaluate(() => {
+    window.open = window.__originalOpen;
+  });
+  const reopened = page.context().waitForEvent("page");
+  await page.getByRole("button", { name: "Open AWS again ↗" }).click();
+  const again = await reopened;
+  await expect(
+    again.getByRole("heading", { name: "Fallback handoff captured" }),
+  ).toBeVisible();
+  expect(again.url()).toBe(aws.url());
+  expect(launches).toBe(1);
+  // After AWS opens, Back stays visible but cannot edit the reserved details,
+  // and Continue waits for a verified private setup page.
+  const back = page.getByRole("button", { name: "Back", exact: true });
+  await expect(back).toHaveAttribute("aria-disabled", "true");
+  await back.focus();
+  await expect(page.getByRole("tooltip")).toBeVisible();
+  await expect(back).toHaveAccessibleDescription(
+    /reserved for the AWS approval/,
+  );
+  // A forced click proves the action itself is blocked, not just styled.
+  await back.click({ force: true });
+  await expect(
+    page.getByRole("button", { name: "Open AWS again ↗" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Continue", exact: true }),
+  ).toBeDisabled();
+  expect(launches).toBe(1);
+  // A changed session record is never trusted as an AWS approval.
+  await page.evaluate(() => {
+    const key = Object.keys(sessionStorage).find((name) =>
+      name.startsWith("mar-install-launch:"),
+    );
+    const launch = JSON.parse(sessionStorage.getItem(key));
+    launch.approval = launch.approval.replace(
+      "us-east-1.console.aws.amazon.com",
+      "attacker.example",
+    );
+    sessionStorage.setItem(key, JSON.stringify(launch));
+  });
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Open AWS again ↗" }),
   ).toHaveCount(0);
+});
+
+test("recovery from a new handoff reloads its saved installation instead of starting another", async ({
+  page,
+}) => {
+  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+  await account(page);
+  await page.addInitScript(() => {
+    window.open = () => null;
+  });
+  await page.route("**/api/account/installations", (r) =>
+    r.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            label: "Saved",
+            status: "unlinked",
+            use: "commercial",
+            revision: 0,
+            installer_interface: 3,
+          },
+        ],
+      },
+    }),
+  );
+  const requests = [];
+  await page.route("**/api/account/install", (r) => {
+    requests.push(r.request().postDataJSON());
+    return r.fulfill({
+      json: {
+        installation_id: id,
+        token: "s".repeat(43),
+        template_url: "https://fixture.s3.amazonaws.com/starter.json",
+        installer_interface: 3,
+        release_id: "a".repeat(64),
+        worker_sha256: "b".repeat(64),
+        bundle_sha256: "c".repeat(64),
+      },
+    });
+  });
+  await page.goto(origin + "/install");
+  await page.getByRole("radio", { name: /^Commercial use/ }).check();
+  await administrator(page);
+  await openAWS(page);
+  await page
+    .getByText("Installation failed or access expired?", { exact: true })
+    .click();
+  await page
+    .getByRole("link", { name: "Review retry and recovery options" })
+    .click();
+  await expect(page).toHaveURL(origin + `/install?installation=${id}`);
+  await expect(
+    page.getByRole("heading", {
+      name: "Confirm your original installation administrator",
+    }),
+  ).toBeVisible();
+  await expect(page.getByRole("radio")).toHaveCount(0);
+  await administrator(page);
+  await openAWS(page);
+  await expect(
+    page.getByRole("heading", { name: "Your next steps are in AWS." }),
+  ).toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[0].installation_id).toBeUndefined();
+  expect(requests[1].installation_id).toBe(id);
+});
+
+for (const [stage, title] of [
+  ["setup_started", "AWS setup has started"],
+  ["github_setup", "Ready to connect GitHub"],
+  ["needs_attention", "Installation needs attention"],
+  ["aws_complete", "AWS installation complete"],
+])
+  test(`saved setup shows reported ${stage} and never creates another installation`, async ({
+    page,
+  }) => {
+    const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+    await account(page);
+    let launches = 0;
+    await page.route("**/api/account/install", (r) => {
+      launches++;
+      return r.fulfill({ status: 500, json: { message: "Unexpected launch" } });
+    });
+    await page.route("**/api/account/installations", (r) =>
+      r.fulfill({
+        json: {
+          installations: [
+            {
+              id,
+              // A linked installation is managed from its existing AWS dashboard.
+              status: stage === "aws_complete" ? "connected" : "unlinked",
+              use: "commercial",
+              revision: 0,
+              installer_interface: 4,
+            },
+          ],
+        },
+      }),
+    );
+    await page.route(`**/api/account/installations/${id}/progress`, (r) =>
+      r.fulfill({
+        json: {
+          supported: true,
+          progress: {
+            stage,
+            sequence: 7,
+            observed_at: new Date().toISOString(),
+            received_at: new Date().toISOString(),
+          },
+          server_time: new Date().toISOString(),
+        },
+      }),
+    );
+    await page.goto(origin + `/install?installation=${id}&step=continue`);
+    await expect(
+      page.getByRole("heading", {
+        level: 1,
+        name:
+          stage === "aws_complete"
+            ? "Manage this installation in AWS."
+            : "Your next steps are in AWS.",
+      }),
+    ).toBeVisible();
+    const status = page.getByRole("region", { name: "Installation status" });
+    await expect(
+      status.getByRole("heading", { name: title, exact: true }),
+    ).toBeVisible();
+    const continueSetup = page.getByRole("heading", {
+      name: "After CREATE_COMPLETE: open ContinueSetup",
+    });
+    if (stage === "aws_complete") {
+      await expect(status).toContainText("connect review providers");
+      // A linked installation is managed from its dashboard, not setup steps.
+      await expect(
+        page.getByRole("link", {
+          name: "Find the MultiAgentReviewer stack in AWS ↗",
+        }),
+      ).toHaveAttribute(
+        "href",
+        "https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks?filteringText=MultiAgentReviewer&filteringStatus=active&viewNested=true",
+      );
+      await expect(continueSetup).toHaveCount(0);
+      await expect(
+        page.getByText("Installation failed or access expired?"),
+      ).toHaveCount(0);
+    }
+    if (stage === "github_setup")
+      // Without this tab's handoff, the page's own steps name ContinueSetup.
+      await expect(continueSetup).toBeVisible();
+    expect(launches).toBe(0);
+  });
+test("duplicate destination offers the saved installation and repair without an AWS handoff", async ({
+  page,
+}) => {
+  await account(page);
+  await page.goto(origin + "/install");
+  await page.getByRole("radio", { name: /^Commercial use/ }).check();
+  await administrator(page);
+  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+  await page.route("**/api/account/install", (r) =>
+    r.fulfill({
+      status: 409,
+      json: {
+        error: "installation_exists",
+        installation_id: id,
+        message: "A saved installation already uses this AWS account.",
+      },
+    }),
+  );
+  await openAWS(page);
+  await expect(
+    page.getByRole("link", { name: "Continue existing installation" }),
+  ).toHaveAttribute("href", `/install?installation=${id}&step=continue`);
+  await expect(
+    page.getByRole("link", { name: "Review repair and recovery options" }),
+  ).toHaveAttribute("href", `/install?installation=${id}`);
+  await expect(
+    page.getByRole("heading", { name: "Your next steps are in AWS." }),
+  ).toHaveCount(0);
+  expect(page.context().pages()).toHaveLength(1);
+});
+test("missing, stale and failed status never claim current installation success", async ({
+  page,
+}) => {
+  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+  await account(page);
+  await page.route("**/api/account/installations", (r) =>
+    r.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            status: "unlinked",
+            use: "commercial",
+            revision: 0,
+            installer_interface: 4,
+          },
+        ],
+      },
+    }),
+  );
+  let value = {
+    supported: true,
+    progress: null,
+    server_time: new Date().toISOString(),
+  };
+  let fail = false;
+  await page.route(`**/api/account/installations/${id}/progress`, (r) =>
+    r.fulfill(
+      fail
+        ? { status: 503, json: { message: "Unavailable" } }
+        : { json: value },
+    ),
+  );
+  await page.goto(origin + `/install?installation=${id}&step=continue`);
+  const status = page.getByRole("region", { name: "Installation status" });
+  await expect(status.getByRole("heading")).toHaveText(
+    "Waiting for AWS to report setup",
+  );
+  await expect(status).toContainText(
+    "cannot confirm that AWS setup has started",
+  );
+  const old = new Date(Date.now() - 600000).toISOString();
+  value = {
+    supported: true,
+    progress: {
+      stage: "github_setup",
+      sequence: 1,
+      observed_at: old,
+      received_at: old,
+    },
+    server_time: new Date().toISOString(),
+  };
+  await page.reload();
+  await expect(status.getByRole("heading")).toHaveText(
+    "Waiting for a fresh AWS update",
+  );
+  fail = true;
+  await page.reload();
+  await expect(status.getByRole("heading")).toHaveText(
+    "Automatic status is unavailable",
+  );
+  await expect(status).toContainText(
+    "AWS installation continues independently",
+  );
+});
+
+test("only a fresh AWS report sealed for this tab opens the private setup page, once", async ({
+  page,
+}) => {
+  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43",
+    release = "a".repeat(64);
+  // Page time is paused before the app starts any timer; only the steps below
+  // advance it. `now` is MAR's clock and `skew` the device clock's offset.
+  let now = Date.now(),
+    skew = 0;
+  await page.clock.install({ time: now });
+  now += 1000;
+  await page.clock.pauseAt(now);
+  await account(page);
+  await page.goto(origin + "/install");
+  await page.getByRole("radio", { name: /^Commercial use/ }).check();
+  await administrator(page);
+  await page
+    .getByLabel("AWS region", { exact: true })
+    .selectOption("us-east-2");
+  await page.route("**/api/account/install", (r) =>
+    r.fulfill({
+      json: {
+        installation_id: id,
+        token: "s".repeat(43),
+        template_url: "https://fixture.s3.amazonaws.com/starter.json",
+        installer_interface: 4,
+        release_id: release,
+        worker_sha256: "b".repeat(64),
+        bundle_sha256: "c".repeat(64),
+      },
+    }),
+  );
+  await page.route("**/api/account/installations", (r) =>
+    r.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            status: "unlinked",
+            use: "commercial",
+            revision: 0,
+            installer_interface: 4,
+          },
+        ],
+      },
+    }),
+  );
+  // Each GET carries MAR's time of that response. While `hold` is set,
+  // requests wait unanswered (a refresh that has not returned yet) until
+  // `answerHeld` answers them.
+  let progress = { supported: true, progress: null },
+    hold = false;
+  const served = new Set(),
+    held = [];
+  const answer = (r) => {
+    served.add(r.request());
+    return r
+      .fulfill({
+        json: { ...progress, server_time: new Date(now).toISOString() },
+      })
+      .catch(() => served.delete(r.request()));
+  };
+  await page.route(`**/api/account/installations/${id}/progress`, (r) =>
+    hold ? held.push(r) : answer(r),
+  );
+  const answerHeld = async () => {
+    hold = false;
+    await Promise.all(held.splice(0).map(answer));
+  };
+  for (const event of ["requestfinished", "requestfailed"])
+    page.on(event, (request) => served.delete(request));
+  await page
+    .context()
+    .route("https://us-east-2.console.aws.amazon.com/**", (r) =>
+      r.fulfill({ contentType: "text/html", body: "<h1>AWS</h1>" }),
+    );
+  const opened = [];
+  await page.context().route("https://*.lambda-url.*.on.aws/**", (r) => {
+    opened.push(r.request().url());
+    return r.fulfill({
+      contentType: "text/html",
+      body: "<h1>Private setup captured</h1>",
+    });
+  });
+  const popupPromise = page.waitForEvent("popup");
+  await openAWS(page);
+  const aws = await popupPromise;
+  await expect(aws.getByRole("heading", { name: "AWS" })).toBeVisible();
+  // The actual worker outcome is sealed for the token this browser generated.
+  const parameters = new URLSearchParams(new URL(aws.url()).hash.split("?")[1]);
+  await aws.close();
+  const dir = mkdtempSync(
+    join(root, ".agent-layer/tmp/setup-handoff-browser-"),
+  );
+  const generated = spawnSync(
+    "go",
+    [
+      "test",
+      "-tags",
+      "browserfixture",
+      "./internal/browserinstall",
+      "-run",
+      "^TestWriteSetupHandoffFixture$",
+      "-count=1",
+    ],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        MAR_BROWSER_FIXTURE_DIR: dir,
+        MAR_HANDOFF_TOKEN: parameters.get("param_SetupToken"),
+        MAR_HANDOFF_INSTALLATION: id,
+        MAR_HANDOFF_RELEASE: release,
+        MAR_HANDOFF_REGION: "us-east-2",
+      },
+    },
+  );
+  expect(generated.status, generated.stdout + generated.stderr).toBe(0);
+  const fixture = JSON.parse(readFileSync(join(dir, "handoff.json"), "utf8"));
+  const proceed = page.getByRole("button", {
+    name: "Continue",
+    exact: true,
+  });
+  // The canonical report MAR last received, `age` ms before now.
+  const report = (handoff, age = 0, stage = "github_setup") => {
+    const at = new Date(now - age).toISOString();
+    return {
+      supported: true,
+      progress: {
+        stage,
+        sequence: 4,
+        observed_at: at,
+        received_at: at,
+        ...(handoff ? { handoff } : {}),
+      },
+    };
+  };
+  // Advances page and MAR time together in one-second steps. After each step
+  // any answered poll must finish and its envelope decryption gets a WebCrypto
+  // turn, so no fetch timeout fires before a served response arrives.
+  const advance = async (ms) => {
+    for (let left = ms; left > 0; left -= 1000) {
+      const step = Math.min(1000, left);
+      now += step;
+      await page.clock.runFor(step);
+      await expect.poll(() => served.size).toBe(0);
+      await page.evaluate(() =>
+        crypto.subtle.digest("SHA-256", new Uint8Array()),
+      );
+    }
+  };
+  // OS sleep: wall time passes for MAR and the device, monotonic time and
+  // timers do not.
+  const sleep = async (ms) => {
+    now += ms;
+    await page.clock.setSystemTime(now + skew);
+  };
+  const visibility = (state) =>
+    page.evaluate((state) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+  // The timeline follows only the canonical report: attention is not a
+  // finished milestone, and AWS completion alone does not open setup.
+  const phases = page.getByRole("list", { name: "AWS installation progress" });
+  const status = page.getByRole("region", { name: "Installation status" });
+  const stack = page.getByRole("link", {
+    name: "Open the setup stack in AWS ↗",
+  });
+  for (const [stage, current, complete, automatic, age = 0] of [
+    ["installing", "Installing in AWS", 1, true],
+    ["needs_attention", null, 0, false],
+    ["aws_complete", null, 7, false],
+    // The reporter stops after completion; its next action must survive the
+    // freshness window without authorizing the private handoff.
+    ["aws_complete", null, 7, false, 600000],
+  ]) {
+    progress = report(undefined, age, stage);
+    await page.reload();
+    await expect(phases.getByText("Complete", { exact: true })).toHaveCount(
+      complete,
+    );
+    if (current)
+      await expect(phases.locator('[aria-current="step"]')).toContainText(
+        current,
+      );
+    else await expect(phases.locator('[aria-current="step"]')).toHaveCount(0);
+    await expect(proceed, stage).toBeDisabled();
+    // Automatic AWS work needs no action; attention and completion actions
+    // use the existing setup stack, never the sealed GitHub-setup handoff.
+    if (automatic) {
+      await expect(status).toContainText("None.");
+      await expect(stack).toHaveCount(0);
+    } else
+      await expect(stack).toHaveAttribute(
+        "href",
+        /us-east-2.*MultiAgentReviewerSetup/,
+      );
+  }
+  // A pinned release that never sends a link gets a bounded recovery action.
+  progress = report();
+  await page.reload();
+  await expect(page.getByText("Waiting for AWS to send")).toBeVisible();
+  await advance(106000);
+  await expect(page.getByText("hasn’t arrived yet")).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Open the setup stack in AWS ↗" }),
+  ).toHaveAttribute("href", /us-east-2.*MultiAgentReviewerSetup/);
+  await expect(
+    proceed,
+    "a reported stage alone never enables Continue",
+  ).toBeDisabled();
+  for (const [name, handoff] of Object.entries(fixture.invalid)) {
+    progress = report(handoff);
+    await page.reload();
+    await expect(page.getByRole("alert"), name).toContainText(
+      "couldn’t verify the AWS setup link",
+    );
+    await expect(proceed, name).toBeDisabled();
+  }
+  progress = report(fixture.valid, 600000);
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Waiting for a fresh AWS update" }),
+  ).toBeVisible();
+  await expect(
+    phases.getByText("Last reported", { exact: true }),
+  ).toBeVisible();
+  // A stale report states no fresh action or timing.
+  await expect(status.getByText("Your action")).toHaveCount(0);
+  await expect(page.getByText("Waiting for AWS to send")).toHaveCount(0);
+  await expect(phases.locator('[aria-current="step"]')).toHaveCount(0);
+  // Verified, then its sealed deadline passes before the countdown ends.
+  const untilExpiring = fixture.expiring_at * 1000 - 3000 - now;
+  expect(untilExpiring).toBeGreaterThan(0);
+  await sleep(untilExpiring);
+  progress = report(fixture.expiring);
+  await page.reload();
+  const countdown = page.getByText("opens automatically in 20 seconds");
+  await expect(countdown).toBeVisible();
+  await expect(proceed).toBeEnabled();
+  await advance(6000);
+  await expect(page.getByRole("alert")).toContainText(
+    "expired before it opened",
+  );
+  await expect(proceed).toBeDisabled();
+  expect(
+    opened,
+    "stale, forged, misbound or expired reports never navigate",
+  ).toEqual([]);
+  // After OS sleep a ready page refuses its old report until MAR answers
+  // again: the countdown cancels while the refresh is still outstanding.
+  progress = report(fixture.valid);
+  await page.reload();
+  await expect(countdown).toBeVisible();
+  hold = true;
+  await sleep(600000);
+  await advance(19000);
+  await expect(countdown).toHaveCount(0);
+  expect(opened, "a report that is old after sleep never opens").toEqual([]);
+  // AWS kept reporting; the outstanding refresh now returns a fresh report
+  // and restores the verified link.
+  progress = report(fixture.valid);
+  await answerHeld();
+  await advance(1000);
+  await expect(proceed).toBeEnabled();
+  // Stay cancels automatic opening for good, across later polls.
+  await expect(countdown).toBeVisible();
+  await page.getByRole("button", { name: "Stay on this page" }).click();
+  await advance(40000);
+  await expect(countdown).toHaveCount(0);
+  expect(opened, "Stay never navigates").toEqual([]);
+  // Continue after sleep, before any newer answer, is refused too.
+  hold = true;
+  await sleep(600000);
+  await proceed.click();
+  await expect(proceed).toBeDisabled();
+  expect(
+    opened,
+    "Continue never opens a report that is old after sleep",
+  ).toEqual([]);
+  progress = report(fixture.valid);
+  await answerHeld();
+  await advance(16000);
+  // Continue opens the verified page immediately.
+  await proceed.click();
+  await expect(
+    page.getByRole("heading", { name: "Private setup captured" }),
+  ).toBeVisible();
+  expect(opened).toEqual([fixture.url]);
+  await page.goBack();
+  // A new launch of this approval may open automatically again.
+  await page.evaluate((id) => {
+    const key = "mar-install-launch:" + id;
+    const launch = JSON.parse(sessionStorage.getItem(key));
+    sessionStorage.setItem(key, JSON.stringify({ ...launch, opened: false }));
+  }, id);
+  progress = report(fixture.valid);
+  await page.reload();
+  await expect(countdown).toBeVisible();
+  await advance(5000);
+  await visibility("hidden");
+  await expect(countdown).toHaveCount(0);
+  // Past the original deadline, including a served poll at 15 seconds.
+  await advance(16000);
+  expect(opened, "a hidden tab never navigates by surprise").toHaveLength(1);
+  await visibility("visible");
+  await expect(countdown).toBeVisible();
+  // At least 20 seconds to choose Stay before the page opens by itself. The
+  // 30-second poll is answered; later ones stay outstanding, as a slow
+  // network would, without affecting the verified link.
+  await advance(10000);
+  hold = true;
+  await advance(9000);
+  expect(opened, "opening waits the full countdown").toHaveLength(1);
+  await page.clock.runFor(1000);
+  now += 1000;
+  await expect(
+    page.getByRole("heading", { name: "Private setup captured" }),
+  ).toBeVisible();
+  await answerHeld();
+  expect(opened).toEqual([fixture.url, fixture.url]);
+  await page.goBack();
+  await expect(proceed).toBeEnabled();
+  await advance(25000);
+  expect(opened, "Back must not reopen automatically").toHaveLength(2);
+  // A device clock two hours ahead or behind MAR changes nothing: a fresh
+  // sealed link still opens, while an old report or an expired seal never
+  // gains authority.
+  for (const offset of [2 * 3600_000, -2 * 3600_000]) {
+    // A clock adjustment moves only the device clock.
+    skew = offset;
+    await page.clock.setSystemTime(now + skew);
+    progress = report(fixture.valid, 600000);
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Waiting for a fresh AWS update" }),
+      `old report, skew ${offset}`,
+    ).toBeVisible();
+    await expect(proceed).toBeDisabled();
+    progress = report(fixture.expired);
+    await page.reload();
+    await expect(
+      page.getByRole("alert"),
+      `expired seal, skew ${offset}`,
+    ).toContainText("expired before it opened");
+    await expect(proceed).toBeDisabled();
+    progress = report(fixture.valid);
+    await page.reload();
+    await expect(proceed, `fresh link, skew ${offset}`).toBeEnabled();
+    await proceed.click();
+    await expect(
+      page.getByRole("heading", { name: "Private setup captured" }),
+    ).toBeVisible();
+    await page.goBack();
+  }
+  expect(opened).toEqual(Array(4).fill(fixture.url));
+});
+
+test("an invalid saved-installation link offers an inline link and a visible installations action", async ({
+  page,
+}) => {
+  await account(page);
+  await page.route("**/api/account/installations", (r) =>
+    r.fulfill({ json: { installations: [] } }),
+  );
+  let launches = 0;
+  await page.route("**/api/account/install", (r) => {
+    launches++;
+    return r.fulfill({ status: 500, json: { message: "Unexpected launch" } });
+  });
+  await page.goto(origin + "/install?installation=9f4bd7cf-b6f4-4a15-84c8-");
+  const error = page.getByRole("alert");
+  await expect(error).toContainText(
+    "This installation could not be opened from this link.",
+  );
+  await expect(
+    error.getByRole("link", { name: "saved installations", exact: true }),
+  ).toHaveAttribute("href", "/account#installations");
+  const action = error.getByRole("link", {
+    name: "View installations",
+    exact: true,
+  });
+  await expect(action).toBeVisible();
+  await expect(action).toHaveClass(/button/);
+  await action.click();
+  await expect(page).toHaveURL(origin + "/account#installations");
+  expect(launches).toBe(0);
 });

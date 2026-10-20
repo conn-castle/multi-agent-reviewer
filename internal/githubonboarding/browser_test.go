@@ -63,6 +63,13 @@ func TestBrowserSetupRequiresAWSAttemptAndFreezesSelectedOwner(t *testing.T) {
 	if lookups != 0 {
 		t.Fatal("unauthorized requests reached GitHub")
 	}
+
+	if w := request("POST", "/setup/lookup", "https://customer.example", token, url.Values{"owner": {"admin"}, "kind": {"User"}}); w.Code != 200 || !strings.Contains(w.Body.String(), "@admin") {
+		t.Fatal("saved personal administrator was not reused")
+	}
+	if lookups != 0 {
+		t.Fatal("personal App ownership repeated an unauthenticated lookup")
+	}
 	if w := request("POST", "/setup/owner", "https://customer.example", token, url.Values{"owner": {"intruder"}, "kind": {"User"}, "id": {"99"}}); w.Code != 400 {
 		t.Fatal("another personal owner accepted")
 	}

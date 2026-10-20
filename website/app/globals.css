@@ -35,6 +35,23 @@
 * {
   box-sizing: border-box;
 }
+/* Native selects keep their keyboard and assistive behavior; only the chevron
+   is redrawn so it sits inset from the edge consistently across the site. */
+select:not([multiple]):not([size]) {
+  appearance: none;
+  padding-right: 44px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5l5-5' fill='none' stroke='%23575c54' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 16px center;
+  background-size: 12px 8px;
+}
+@media (forced-colors: active) {
+  select:not([multiple]):not([size]) {
+    appearance: auto;
+    background-image: none;
+    padding-right: revert;
+  }
+}
 body {
   margin: 0;
   background: var(--paper);
@@ -162,6 +179,14 @@ nav a {
 .nav-cta:hover {
   background: #743125;
 }
+/* The header CTA is a text block, so trim its line box to cap height and
+   baseline; padding keeps the same overall height. */
+@supports (text-box: trim-both cap alphabetic) {
+  .nav-cta {
+    text-box: trim-both cap alphabetic;
+    padding-block: 20px;
+  }
+}
 nav a:not(.nav-cta):hover {
   text-decoration: underline;
 }
@@ -210,15 +235,17 @@ nav a:not(.nav-cta):hover {
 }
 .hero .button {
   gap: 16px;
-  line-height: 1.4;
 }
 .hero .button svg {
   flex: none;
 }
+/* Flex centering positions the label's own font box. Fractional line boxes
+   (17px x 1.4/1.5) snap unevenly in Chrome and lifted labels ~1.5px. */
 .button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  line-height: 1;
   gap: 20px;
   min-height: 55px;
   padding: 14px 24px;
@@ -242,7 +269,8 @@ nav a:not(.nav-cta):hover {
 .button.secondary:hover {
   background: #f0f2e9;
 }
-button:disabled {
+button:disabled,
+.button[aria-disabled="true"] {
   opacity: 0.48;
   cursor: not-allowed;
 }
@@ -1034,6 +1062,11 @@ footer {
   }
   .nav-cta {
     padding: 12px 18px;
+  }
+  @supports (text-box: trim-both cap alphabetic) {
+    .nav-cta {
+      padding-block: 19px;
+    }
   }
   .review-tabs {
     gap: 17px;
@@ -2283,6 +2316,26 @@ footer.site-footer {
   max-width: 280px;
   margin-bottom: 16px;
 }
+.installation-setup .install-field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 280px));
+  align-items: start;
+  gap: 16px;
+}
+.installation-setup .install-field-row .install-field {
+  margin-bottom: 0;
+}
+.installation-setup .install-field-row + .install-aws-note {
+  margin-top: 10px;
+}
+@media (max-width: 550px) {
+  .installation-setup .install-field-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .installation-setup .install-field {
+    max-width: none;
+  }
+}
 .installation-setup .summary {
   order: 0;
   padding: 22px;
@@ -2354,6 +2407,26 @@ footer.site-footer {
 .installation-setup button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+/* Inline field errors sit under their input without the alert box. An
+   invisible copy keeps the message's wrapping height, with the live alert over
+   it, so validation never moves the form. */
+.installation-setup .install-field > .install-field-error {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+  font-size: 14px;
+}
+.installation-setup .install-field-error > span {
+  grid-area: 1 / 1;
+}
+.installation-setup .install-field-error > [aria-hidden="true"] {
+  visibility: hidden;
+}
+.installation-setup .install-field input[aria-invalid="true"] {
+  border-color: #a34c3f;
 }
 
 .installation-setup .notice[role="alert"] {
@@ -2428,4 +2501,665 @@ footer.site-footer {
   margin: 0;
   padding: 0;
   white-space: normal;
+}
+
+/* Installation handoff: the MAR tab remains available while AWS opens. */
+.setup.installation-continuation {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 56px 32px 80px;
+}
+.installation-continuation > .back {
+  display: inline-block;
+  margin-bottom: 30px;
+}
+.installation-continuation > .mini-label {
+  display: block;
+  margin-bottom: 12px;
+}
+.installation-continuation h1 {
+  max-width: 760px;
+}
+.installation-context {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  padding: 24px;
+  margin: 28px 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.installation-context dt {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.installation-context dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.installation-next-steps {
+  list-style: none;
+  counter-reset: install-step;
+  padding: 0;
+  margin: 36px 0;
+}
+.installation-next-steps > li {
+  position: relative;
+  padding: 2px 0 28px 56px;
+  margin: 0 0 28px;
+  border-bottom: 1px solid var(--line);
+  counter-increment: install-step;
+}
+.installation-next-steps > li::before {
+  content: counter(install-step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--soft);
+  color: var(--coral);
+  font-weight: 600;
+}
+.installation-next-steps h2,
+.installation-stack-guide h2 {
+  font: 600 21px/1.35 var(--sans);
+  margin: 0 0 12px;
+}
+.installation-next-steps p {
+  line-height: 1.7;
+  margin: 0 0 16px;
+}
+.stack-completion-example {
+  border: 1px solid #d6ddd0;
+  border-radius: 9px;
+  overflow: hidden;
+  margin: 20px 0 12px;
+  max-width: 470px;
+  background: #fff;
+}
+.stack-completion-example header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 18px 20px;
+}
+.stack-completion-example header strong {
+  font-size: 19px;
+}
+.stack-completion-example header span {
+  color: #0972d3;
+  font-size: 25px;
+}
+.stack-example-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 0 20px 20px;
+  color: #545b64;
+  font-size: 12px;
+}
+.stack-example-filters span {
+  padding: 7px 9px;
+  border: 1px solid #9ba7b6;
+  border-radius: 6px;
+}
+.stack-example-filters span:first-child {
+  flex: 1;
+}
+.stack-example-filters small {
+  flex-basis: 100%;
+  font-size: inherit;
+}
+.stack-example-column {
+  padding: 10px 20px 10px 52px;
+  border-bottom: 1px solid #d6ddd0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.stack-example-row {
+  position: relative;
+  padding: 15px 20px;
+  padding-left: 52px;
+  border-bottom: 1px solid #e6eadf;
+}
+.stack-example-row.selected {
+  border: 2px solid #0972d3;
+  border-radius: 6px;
+  background: #f2fcff;
+}
+.stack-example-row strong,
+.stack-example-row > span:last-child {
+  display: block;
+}
+.stack-example-row strong {
+  font-size: 14px;
+}
+.stack-example-row > span:last-child {
+  color: #247043;
+  font-size: 13px;
+  margin-top: 7px;
+}
+.stack-example-radio {
+  position: absolute;
+  left: 17px;
+  top: 26px;
+  color: #545b64;
+}
+.stack-example-row.selected .stack-example-radio {
+  color: #0972d3;
+}
+.installation-console-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 22px 0 14px;
+}
+.installation-console-actions label {
+  display: grid;
+  gap: 7px;
+  font-size: 14px;
+}
+.installation-console-actions select {
+  min-height: 46px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+  font: inherit;
+}
+.installation-stack-guide {
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.installation-stack-guide dl {
+  margin: 0;
+}
+.installation-stack-guide dl > div {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.installation-stack-guide dl > div:last-child {
+  border: 0;
+  padding-bottom: 0;
+}
+.installation-stack-guide dt {
+  font-weight: 600;
+  font-size: 14px;
+}
+.installation-stack-guide dd {
+  margin: 6px 0 0;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.installation-retry-help {
+  margin-top: 28px;
+  padding: 20px 0;
+}
+.installation-retry-help summary {
+  cursor: pointer;
+  font-weight: 600;
+  margin-bottom: 16px;
+}
+.installation-retry-help p,
+.installation-continuation .quiet-note {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.65;
+}
+@media (max-width: 650px) {
+  .setup.installation-continuation {
+    padding: 32px 18px 48px;
+  }
+  .installation-context {
+    grid-template-columns: 1fr;
+    padding: 20px;
+  }
+  .installation-next-steps > li {
+    padding-left: 44px;
+  }
+  .installation-console-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .installation-console-actions .button {
+    text-align: center;
+  }
+}
+.install-wizard {
+  padding-top: 22px;
+  min-height: 0;
+}
+.install-wizard-context {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  padding: 18px 22px;
+  margin: 0 0 26px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.install-wizard-context dt {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.install-wizard-context dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.install-wizard-panel {
+  padding: 28px 32px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.install-wizard-panel h1 {
+  font: 400 38px/1.15 var(--serif);
+  margin: 0 0 6px;
+}
+.install-wizard-panel h1:focus {
+  outline: none;
+}
+/* One stable guide column: instructions, then AWS progress, then actions. */
+.install-guide-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.install-guide-instructions {
+  min-width: 0;
+}
+.install-guide-status {
+  min-width: 0;
+  margin-top: 24px;
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+}
+.install-guide-status > .notice {
+  margin-top: 0;
+}
+.install-guide-status > * + * {
+  margin-top: 14px;
+}
+.install-back {
+  position: relative;
+  display: inline-flex;
+}
+.install-back > [aria-disabled="true"],
+.install-back > [aria-disabled="true"]:hover {
+  opacity: 0.48;
+  background: white;
+  cursor: not-allowed;
+}
+.install-back > [role="tooltip"] {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  z-index: 2;
+  width: max-content;
+  max-width: 300px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--ink);
+  color: white;
+  font-size: 14px;
+  line-height: 1.45;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+.install-back:hover > [role="tooltip"],
+.install-back:focus-within > [role="tooltip"] {
+  opacity: 1;
+  visibility: visible;
+}
+/* AWS progress: connected circles for the seven reported phases. Horizontal
+   on wide screens; vertical when stacked so labels never get cramped. */
+.aws-timeline {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.aws-timeline li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.35;
+  text-align: center;
+}
+.aws-timeline li + li::before {
+  content: "";
+  position: absolute;
+  top: 11px;
+  left: calc(-50% + 14px);
+  right: calc(50% + 14px);
+  height: 2px;
+  background: var(--line);
+}
+.aws-timeline li.complete + li::before {
+  background: var(--green);
+}
+.aws-timeline-dot {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 2px solid #b7bdb0;
+  border-radius: 50%;
+  background: white;
+}
+.aws-timeline li.complete .aws-timeline-dot {
+  border-color: var(--green);
+  background: var(--green);
+}
+.aws-timeline li.complete .aws-timeline-dot::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  border: solid white;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.aws-timeline li.current .aws-timeline-dot,
+.aws-timeline li.historical .aws-timeline-dot {
+  border-color: var(--coral);
+}
+.aws-timeline li.current .aws-timeline-dot::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--coral);
+}
+.aws-timeline li.historical .aws-timeline-dot {
+  border-style: dashed;
+}
+.aws-timeline li.complete,
+.aws-timeline li.current,
+.aws-timeline li.historical {
+  color: var(--ink);
+}
+.aws-timeline li.current .aws-timeline-label,
+.aws-timeline li.historical .aws-timeline-label {
+  font-weight: 600;
+}
+.aws-timeline-state {
+  color: var(--coral);
+  font-size: 12px;
+  font-weight: 600;
+}
+.aws-timeline li.historical .aws-timeline-state {
+  color: var(--muted);
+}
+/* The guide's status card: the state, the user's action, then what follows. */
+.install-guide-status > .installation-live-progress {
+  padding: 24px 26px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fffefa;
+  box-shadow: 0 14px 37px #2335200b;
+  overflow: hidden;
+}
+.install-guide-status > .installation-live-progress h2 {
+  margin: 0;
+  font: 400 27px/1.2 var(--serif);
+}
+.install-guide-status > .installation-live-progress > p {
+  margin: 10px 0 0;
+}
+.install-guide-status
+  > .installation-live-progress
+  > p:not(.quiet-note):last-child {
+  padding-bottom: 22px;
+}
+.install-guide-status > .installation-live-progress > .quiet-note {
+  margin: 0;
+  padding: 12px 26px 14px;
+  margin-inline: -26px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.installation-guidance {
+  margin: 18px -26px 0;
+}
+.installation-guidance > div {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 4px 20px;
+  padding: 16px 26px;
+  border-top: 1px solid var(--line);
+}
+.installation-guidance > div:first-child {
+  background: var(--soft);
+}
+.installation-guidance dt {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.75;
+}
+.installation-guidance dd {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.55;
+}
+.installation-guidance .installation-action {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-weight: 500;
+}
+.installation-action svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--coral);
+}
+@media (max-width: 550px) {
+  .install-guide-status > .installation-live-progress {
+    padding-inline: 20px;
+  }
+  .install-guide-status > .installation-live-progress > .quiet-note,
+  .installation-guidance {
+    margin-inline: -20px;
+  }
+  .install-guide-status > .installation-live-progress > .quiet-note,
+  .installation-guidance > div {
+    padding-inline: 20px;
+  }
+  .installation-guidance > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.install-guide-status > .aws-timeline + * {
+  margin-top: 22px;
+}
+@media (max-width: 900px) {
+  .aws-timeline {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 14px;
+  }
+  .aws-timeline li {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 12px;
+    row-gap: 0;
+    padding: 0;
+    text-align: left;
+  }
+  .aws-timeline li + li::before {
+    display: none;
+  }
+  .aws-timeline li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    top: 24px;
+    bottom: -14px;
+    left: 11px;
+    width: 2px;
+    background: var(--line);
+  }
+  .aws-timeline li.complete:not(:last-child)::after {
+    background: var(--green);
+  }
+  .aws-timeline-state {
+    margin-left: auto;
+  }
+}
+.install-guide-steps {
+  margin: 18px 0 0;
+  padding-left: 24px;
+  font-size: 17px;
+  line-height: 1.55;
+}
+.install-guide-steps > li {
+  padding-left: 4px;
+}
+.install-guide-steps > li + li {
+  margin-top: 14px;
+}
+.install-guide-open {
+  margin: 12px 0 4px;
+}
+.install-guide-open:empty {
+  display: none;
+}
+/* The genuine AWS screenshot, clipped to its own rounded card edge so the
+   page shows through outside it (insets/radius measured from the 540x607
+   image, as percentages so the clip scales with the image). */
+.install-help-screenshot {
+  display: block;
+  width: 100%;
+  max-width: 540px;
+  height: auto;
+  margin: 18px 0;
+  clip-path: inset(0.17% 0.56% 0.33% 0.56% round 2.96% / 2.64%);
+}
+.install-help h2 {
+  font: 600 22px/1.35 var(--sans);
+  margin: 34px 0 10px;
+}
+.install-help p,
+.install-help li {
+  font-size: 17px;
+  line-height: 1.65;
+  max-width: 760px;
+}
+.install-help ul {
+  padding-left: 22px;
+}
+.install-help-approval {
+  margin: 20px 0;
+  max-width: 950px;
+}
+.install-help-approval img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.install-help-approval figcaption {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.55;
+}
+.install-help li + li {
+  margin-top: 8px;
+}
+.install-wizard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 22px;
+}
+.install-wizard-panel .install-request-error {
+  margin-top: 18px;
+}
+/* Back stays left and the forward action right, in DOM order too. */
+.install-wizard-footer {
+  justify-content: space-between;
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+}
+.install-wizard-handoff {
+  border-left: 3px solid var(--green);
+}
+@media (max-width: 700px) {
+  .install-wizard-context {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .install-wizard-panel {
+    padding: 22px;
+  }
+  .install-wizard-panel h1 {
+    font-size: 34px;
+  }
+  .install-wizard-actions .button {
+    width: 100%;
+  }
+  .install-back {
+    width: 100%;
+  }
+  .install-wizard-footer > span:empty {
+    display: none;
+  }
+}
+/* Keep actions in reach on stacked layouts without reserving an empty
+   status panel. Space at the end keeps the final content above the bar. */
+@media (max-width: 900px) {
+  .install-guide-layout {
+    padding-bottom: calc(22px + 100px + env(safe-area-inset-bottom));
+  }
+  .install-guide-layout > .install-wizard-footer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 3;
+    margin: 0;
+    padding: 14px 18px calc(14px + env(safe-area-inset-bottom));
+    background: var(--paper);
+  }
+}
+@media (max-width: 700px) {
+  .install-wizard-footer .button {
+    width: auto;
+    padding-inline: 16px;
+    font-size: 15px;
+  }
+  .install-wizard-footer .install-back {
+    width: auto;
+  }
+}
+@media (max-width: 360px) {
+  .install-guide-layout > .install-wizard-footer {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+  .install-wizard-footer .button {
+    padding-inline: 12px;
+    font-size: 14px;
+  }
+  .install-back > [role="tooltip"] {
+    max-width: calc(100vw - 24px);
+  }
 }
