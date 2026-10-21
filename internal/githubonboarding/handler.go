@@ -29,7 +29,7 @@ const Prefix = AppParameterPrefix + "onboarding/"
 var statePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
 
-var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · Multi-Agent Reviewer</title>{{template "brand-head"}}<style>body{font:16px system-ui;max-width:44rem;margin:4rem auto;padding:0 1rem;line-height:1.5}button,a.button{display:inline-block;background:#24292f;color:white;border:0;border-radius:.4rem;padding:.7rem 1rem;text-decoration:none;font:inherit;cursor:pointer}code{word-break:break-all}header{display:flex;align-items:center;gap:12px;margin-bottom:2rem}header img{width:44px;height:44px}.branding{border-top:1px solid #d0d7de;margin-top:2rem;padding-top:1rem}</style></head><body><header><img src="/assets/logo.svg" alt="" width="44" height="44"><strong>Multi-Agent Reviewer</strong></header><main><h1>{{.Title}}</h1><p>{{.Message}}</p>{{if .Action}}<p>GitHub will ask you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials are delivered directly to this installation; you will not download or copy them.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><button type="submit">Create GitHub App</button></form>{{end}}{{if .InstallURL}}<p><a class="button" href="{{.InstallURL}}">Install the App and choose repositories</a></p><p>You may close this page after installation. The installer will detect and verify it automatically.</p>{{end}}{{if .LogoSettingsURL}}<section class="branding"><h2>Set the App logo</h2><p><a href="/assets/github-app-logo.png" download="multi-agent-reviewer.png">Download the approved logo</a>, then open <a href="{{.LogoSettingsURL}}" target="_blank" rel="noopener noreferrer">this App’s settings</a>. Under Display information, upload the PNG and choose Set new avatar. Use <code>#ffffff</code> for the badge background.</p><p>GitHub requires this upload after App creation; it is not part of the manifest.</p></section>{{end}}</main></body></html>` + branding.Templates))
+var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}<link rel="stylesheet" href="/github/setup.css"></head><body>{{template "journey-header"}}<main><section aria-labelledby="journey-title">{{template "journey-intro"}}<div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><p class="step-label">Step 2 of 3 · Connect GitHub</p><h2 id="current-title">{{.Title}}</h2><p class="description" role="status">{{.Message}}</p>{{if .Action}}<p>GitHub asks you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials go directly to your AWS installation; you won’t download or copy them.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><div class="actions"><button type="submit">Create GitHub App →</button></div></form>{{end}}{{if .InstallURL}}<div class="actions"><a class="button" href="{{.InstallURL}}">Install the App and choose repositories →</a></div><p class="quiet-note">After approving access on GitHub, return to your MAR installation tab. MAR verifies the connection automatically.</p>{{end}}</section>{{if .LogoSettingsURL}}<details><summary>Set the App logo</summary><p><a href="/assets/github-app-logo.png" download="multi-agent-reviewer.png">Download the approved logo</a>, then open <a href="{{.LogoSettingsURL}}" target="_blank" rel="noopener noreferrer">this App’s settings</a>. Under Display information, upload the PNG and choose Set new avatar. Use <code>#ffffff</code> for the badge background.</p><p>GitHub requires this upload after App creation; it is not part of the manifest.</p></details>{{end}}<details class="help"><summary>Need help?</summary><p>Your installation status stays on your <a href="/setup">MAR installation page</a>. Closing this tab doesn’t cancel AWS work.</p></details></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Templates + branding.Journey))
 
 type Parameters interface {
 	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
@@ -78,6 +78,12 @@ type Handler struct {
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/github/setup.css" && r.Method == "GET" {
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(setupCSS)
+		return
+	}
 	if branding.ServeHTTP(w, r) {
 		return
 	}
@@ -163,7 +169,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/github/manifest/callback":
 		h.callback(w, r, req)
 	case "/github/install/callback":
-		h.render(r.Context(), w, http.StatusOK, page{Title: "Repository access approved", Message: "The installer is validating the App and finishing configuration. You may close this page."})
+		h.render(r.Context(), w, http.StatusOK, page{Title: "Repository access approved", Message: "MAR is verifying the App and saving your GitHub connection. Return to your MAR installation tab to follow progress; you can close this one."})
 	default:
 		h.reject(w, r, slog.LevelWarn, http.StatusNotFound, route, state, fail("not_found", "unknown onboarding route", nil), page{Title: "Not found", Message: "This page does not exist."})
 	}
@@ -309,6 +315,9 @@ func stateDigest(state string) string {
 }
 
 type page struct{ Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string }
+
+// Steps places every GitHub App page in the Connect GitHub step.
+func (page) Steps() []branding.Step { return branding.Steps(1, 1) }
 
 func (h Handler) render(ctx context.Context, w http.ResponseWriter, status int, p page) {
 	w.WriteHeader(status)

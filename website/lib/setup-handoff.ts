@@ -20,7 +20,6 @@ export type Launch = {
   accountId: string;
   admin: string;
   mode: "console" | "sso";
-  opened?: boolean;
   // The exact AWS approval this tab opened, reusable until its 8-hour
   // download authorization ends; never stored by MAR.
   approval?: string;

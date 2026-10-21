@@ -24,6 +24,59 @@ import (
 var pageHTML string
 var pageTemplate = template.Must(template.New("management").Parse(pageHTML + settingsHTML + branding.Templates))
 
+// Until AWS installation completes, sign-in and Finish setup continue the
+// installation wizard of the private setup pages, using their stylesheet.
+var bootstrapTemplate = template.Must(template.New("bootstrap").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Heading}} · MAR installation</title>{{template "brand-head"}}<link rel="stylesheet" href="/github/setup.css"></head><body>{{template "journey-header"}}<main><section aria-labelledby="journey-title">{{template "journey-intro"}}{{if and .User.ID (ne .User.ID .Owner.ID)}}<dl class="context" aria-label="Installation details"><div><dt>Signed in as</dt><dd>@{{.User.Login}}</dd></div><div><dt>GitHub administrator</dt><dd>@{{.Owner.Login}}</dd></div></dl>{{end}}<div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><p class="step-label">{{.StepLabel}}</p><h2 id="current-title">{{.Heading}}</h2><p class="description" role="status">{{.Description}}</p>{{template "journey-guidance" .}}` +
+	`{{if not .User.ID}}<form method="post" action="/auth/login"><div class="actions"><button type="submit">Sign in with GitHub</button><p>Only the approved GitHub administrator can sign in. There’s no separate password.</p></div></form>` +
+	`{{else if .Finish}}<form method="post" action="/setup/complete"><input type="hidden" name="csrf" value="{{.CSRF}}"><div class="actions"><button>Finish setup</button></div></form>{{end}}` +
+	`{{if .User.ID}}<div class="status-footer"><p class="muted"><a href="/setup">View installation progress</a></p><form method="post" action="/auth/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="text-button">Sign out</button></form></div>{{end}}</section></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Templates + branding.Journey))
+
+type bootstrapPage struct {
+	User, Owner                                   User
+	CSRF                                          string
+	Finish                                        bool
+	Steps                                         []branding.Step
+	StepLabel, Heading, Description, Action, Next string
+}
+
+// renderBootstrap shows dashboard sign-in and Finish setup as installation
+// steps. ready reports whether GitHub App installation is verified.
+func renderBootstrap(ctx context.Context, w http.ResponseWriter, c Config, s Record, ready bool) {
+	p := bootstrapPage{User: s.User, Owner: c.Owner, CSRF: s.CSRF}
+	current, done := 2, 2
+	switch {
+	case s.User.ID == 0:
+		p.Heading = "Sign in to your MAR dashboard."
+		p.Description = "Sign in to the MAR dashboard hosted in your AWS account to finish setup."
+		p.Action, p.Next = "Sign in with GitHub as @"+c.Owner.Login+".", "Choose Finish setup to create the remaining AWS resources."
+		if !ready {
+			// Signing in is available, but GitHub is not verified yet.
+			current, done = 1, 1
+			p.Next = "Finish setup becomes available here once your GitHub App installation is verified."
+		}
+	case !ready:
+		current, done = 1, 1
+		p.Heading = "GitHub App installation is still being verified."
+		p.Description = "Finish the GitHub step on your installation page, then return here."
+		p.Action, p.Next = "Finish connecting GitHub on your installation page.", "Finish setup becomes available here once GitHub is verified."
+	case s.User.ID != c.Owner.ID:
+		p.Heading = "Finish setting up MAR."
+		p.Description = "Only the AWS-approved administrator @" + c.Owner.Login + " can finish setup."
+		p.Action, p.Next = "Ask @"+c.Owner.Login+" to sign in and choose Finish setup.", "AWS creates the remaining resources MAR needs to run reviews."
+	default:
+		p.Finish = true
+		p.Heading = "Finish setting up MAR."
+		p.Description = "Your administrator identity is verified. MAR can now finish configuring the AWS resources for reviews."
+		p.Action, p.Next = "Choose Finish setup.", "AWS creates the remaining resources using the permissions you already approved."
+	}
+	p.Steps, p.StepLabel = branding.Steps(current, done), branding.StepLabel(current, done)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(200)
+	if err := bootstrapTemplate.Execute(w, p); err != nil {
+		slog.ErrorContext(ctx, "management_page_render_failed", "reason", "template_execution_failed", "response_status", 200, "error_types", []string{fmt.Sprintf("%T", err)})
+	}
+}
+
 const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
@@ -45,8 +98,6 @@ type Handler struct {
 }
 
 type page struct {
-	Bootstrap            bool
-	SetupReady           bool
 	Settings             *settingsView
 	Title, Message, CSRF string
 	User, Owner          User
@@ -139,7 +190,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	// Browsers enforce form-action on the POST's redirect chain too. Permit
 	// only our trusted OAuth origin in addition to this application's origin.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; form-action 'self' "+h.GitHub.OAuthURL+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 	if branding.ServeHTTP(w, r) {
 		return
@@ -182,7 +233,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := h.Config(ctx)
 	if errors.Is(err, ErrMissing) {
-		if h.Setup != nil && r.Method == "GET" && r.URL.Path == "/" {
+		if h.Bootstrap && h.Setup != nil && r.Method == "GET" && r.URL.Path == "/" {
 			http.Redirect(w, r, "/setup", 303)
 			return
 		}
@@ -223,6 +274,15 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, ErrMissing) {
 		cookie(w, sessionCookie, "", -1)
 		if r.URL.Path == "/" && r.Method == "GET" {
+			if h.Bootstrap {
+				ready, err := h.setupReady(ctx)
+				if err != nil {
+					unavailable(ctx, w, "setup_readiness_failed", err)
+					return
+				}
+				renderBootstrap(ctx, w, c, Record{}, ready)
+				return
+			}
 			render(ctx, w, 200, page{Title: "Your review workspace"})
 			return
 		}
@@ -246,7 +306,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.Bootstrap && r.URL.Path != "/" && r.URL.Path != "/auth/logout" && r.URL.Path != "/setup/complete" {
-		reject(ctx, w, 409, "setup_incomplete", "Complete installation before configuring reviews.")
+		reject(ctx, w, 409, "setup_incomplete", "Finish setup before configuring reviews.")
 		return
 	}
 	switch {
@@ -259,7 +319,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			unavailable(ctx, w, "setup_completion_failed", err)
 			return
 		}
-		render(ctx, w, 202, page{Title: "Completing your AWS installation", Message: "AWS is deploying the review infrastructure behind these permanent endpoints. Closing this page does not stop it. Refresh the workspace to see progress.", BackURL: "/setup"})
+		// The installation page follows the final AWS work to completion.
+		http.Redirect(w, r, "/setup", 303)
 	case r.URL.Path == "/license":
 		h.licenseConnection(w, r, c, s)
 	case r.URL.Path == "/settings/models" || r.URL.Path == "/settings/models/refresh":
@@ -510,21 +571,31 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, c Config) {
 	http.Redirect(w, r, "/", 303)
 }
 
+// setupReady reports whether the GitHub App installation is verified.
+func (h Handler) setupReady(ctx context.Context) (bool, error) {
+	if h.SetupReady == nil {
+		return false, nil
+	}
+	return h.SetupReady(ctx)
+}
+
 func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record, candidate *User) {
+	if h.Bootstrap {
+		ready, err := h.setupReady(r.Context())
+		if err != nil {
+			unavailable(r.Context(), w, "setup_readiness_failed", err)
+			return
+		}
+		renderBootstrap(r.Context(), w, c, s, ready)
+		return
+	}
 	grants, err := h.Store.List(r.Context(), grantsKey(c))
 	if err != nil {
 		unavailable(r.Context(), w, "grant_list", err)
 		return
 	}
 	sort.Slice(grants, func(i, j int) bool { return grants[i].User.Login < grants[j].User.Login })
-	p := page{Title: "Your workspace", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate, Bootstrap: h.Bootstrap, HasConnections: h.Connections != nil}
-	if h.Bootstrap && h.SetupReady != nil {
-		p.SetupReady, err = h.SetupReady(r.Context())
-		if err != nil {
-			unavailable(r.Context(), w, "setup_readiness_failed", err)
-			return
-		}
-	}
+	p := page{Title: "Your workspace", User: s.User, Owner: c.Owner, Grants: grants, CSRF: s.CSRF, Candidate: candidate, HasConnections: h.Connections != nil}
 	if h.Connections != nil {
 		h.readiness(r.Context(), &p)
 	}

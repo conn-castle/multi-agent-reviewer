@@ -2734,9 +2734,33 @@ footer.site-footer {
     text-align: center;
   }
 }
+/* The installation wizard. The private AWS setup pages
+   (internal/githubonboarding/setup.css) mirror these styles. */
 .install-wizard {
+  max-width: 1010px;
+  margin: auto;
   padding-top: 22px;
   min-height: 0;
+}
+.journey h1 {
+  font: 400 clamp(32px, 4vw, 44px)/1.15 var(--serif);
+  letter-spacing: -0.8px;
+  margin: 0 0 12px;
+}
+.journey h1:focus {
+  outline: none;
+}
+.journey-overline {
+  font: 600 12px/1.5 var(--sans);
+  color: var(--coral);
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  margin: 0 0 10px;
+}
+.journey-intro {
+  color: var(--muted);
+  font-size: 18px;
+  margin: 0 0 24px;
 }
 .install-wizard-context {
   display: grid;
@@ -2761,272 +2785,210 @@ footer.site-footer {
   padding: 28px 32px;
   border: 1px solid var(--line);
   border-radius: 12px;
+  background: #fffefa;
 }
-.install-wizard-panel h1 {
-  font: 400 38px/1.15 var(--serif);
-  margin: 0 0 6px;
-}
-.install-wizard-panel h1:focus {
-  outline: none;
-}
-/* One stable guide column: instructions, then AWS progress, then actions. */
-.install-guide-layout {
+.journey-milestones {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-}
-.install-guide-instructions {
-  min-width: 0;
-}
-.install-guide-status {
-  min-width: 0;
-  margin-top: 24px;
-  padding-top: 22px;
-  border-top: 1px solid var(--line);
-}
-.install-guide-status > .notice {
-  margin-top: 0;
-}
-.install-guide-status > * + * {
-  margin-top: 14px;
-}
-.install-back {
-  position: relative;
-  display: inline-flex;
-}
-.install-back > [aria-disabled="true"],
-.install-back > [aria-disabled="true"]:hover {
-  opacity: 0.48;
-  background: white;
-  cursor: not-allowed;
-}
-.install-back > [role="tooltip"] {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 10px);
-  z-index: 2;
-  width: max-content;
-  max-width: 300px;
-  padding: 10px 12px;
-  border-radius: 6px;
-  background: var(--ink);
-  color: white;
-  font-size: 14px;
-  line-height: 1.45;
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transition: opacity 0.12s;
-}
-.install-back:hover > [role="tooltip"],
-.install-back:focus-within > [role="tooltip"] {
-  opacity: 1;
-  visibility: visible;
-}
-/* AWS progress: connected circles for the seven reported phases. Horizontal
-   on wide screens; vertical when stacked so labels never get cramped. */
-.aws-timeline {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  margin: 0;
-  padding: 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px;
   list-style: none;
+  padding: 0 0 26px;
+  margin: 0;
+  border-bottom: 1px solid var(--line);
 }
-.aws-timeline li {
-  position: relative;
+.journey-milestones li {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 0 4px;
+  gap: 12px;
   color: var(--muted);
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.35;
-  text-align: center;
 }
-.aws-timeline li + li::before {
-  content: "";
-  position: absolute;
-  top: 11px;
-  left: calc(-50% + 14px);
-  right: calc(50% + 14px);
-  height: 2px;
-  background: var(--line);
+.journey-milestones li.active {
+  color: var(--ink);
+  font-weight: 600;
 }
-.aws-timeline li.complete + li::before {
-  background: var(--green);
+.journey-milestones small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 4px;
 }
-.aws-timeline-dot {
-  position: relative;
-  z-index: 1;
+.journey-step-number {
   display: grid;
   place-items: center;
   flex: none;
-  width: 24px;
-  height: 24px;
-  border: 2px solid #b7bdb0;
-  border-radius: 50%;
-  background: white;
-}
-.aws-timeline li.complete .aws-timeline-dot {
-  border-color: var(--green);
-  background: var(--green);
-}
-.aws-timeline li.complete .aws-timeline-dot::after {
-  content: "";
-  width: 9px;
-  height: 5px;
-  border: solid white;
-  border-width: 0 0 2px 2px;
-  transform: translateY(-1px) rotate(-45deg);
-}
-.aws-timeline li.current .aws-timeline-dot,
-.aws-timeline li.historical .aws-timeline-dot {
-  border-color: var(--coral);
-}
-.aws-timeline li.current .aws-timeline-dot::after {
-  content: "";
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--coral);
-}
-.aws-timeline li.historical .aws-timeline-dot {
-  border-style: dashed;
-}
-.aws-timeline li.complete,
-.aws-timeline li.current,
-.aws-timeline li.historical {
-  color: var(--ink);
-}
-.aws-timeline li.current .aws-timeline-label,
-.aws-timeline li.historical .aws-timeline-label {
-  font-weight: 600;
-}
-.aws-timeline-state {
-  color: var(--coral);
-  font-size: 12px;
-  font-weight: 600;
-}
-.aws-timeline li.historical .aws-timeline-state {
-  color: var(--muted);
-}
-/* The guide's status card: the state, the user's action, then what follows. */
-.install-guide-status > .installation-live-progress {
-  padding: 24px 26px 0;
+  width: 34px;
+  height: 34px;
   border: 1px solid var(--line);
-  border-radius: 12px;
-  background: #fffefa;
-  box-shadow: 0 14px 37px #2335200b;
-  overflow: hidden;
+  border-radius: 50%;
+  background: var(--paper);
+  font-size: 15px;
 }
-.install-guide-status > .installation-live-progress h2 {
+.journey-milestones li.active .journey-step-number {
+  border-color: var(--coral);
+  background: var(--coral);
+  color: #fff;
+}
+.journey-milestones li.done .journey-step-number {
+  border-color: #cbd5be;
+  background: #edf1e6;
+  color: var(--green);
+}
+.journey-current {
+  padding-top: 28px;
+}
+.journey-step-label {
+  font-size: 13px;
+  color: var(--coral);
+  font-weight: 600;
+  margin: 0 0 9px;
+}
+.journey-current h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font: 400 clamp(26px, 3vw, 33px)/1.2 var(--serif);
+  letter-spacing: -0.3px;
+  margin: 0 0 14px;
+}
+.journey-description {
+  font-size: 18px;
+  line-height: 1.6;
+  color: var(--muted);
+  max-width: 760px;
+  margin: 0 0 22px;
+}
+.journey-guidance {
   margin: 0;
-  font: 400 27px/1.2 var(--serif);
+  border-block: 1px solid var(--line);
 }
-.install-guide-status > .installation-live-progress > p {
-  margin: 10px 0 0;
-}
-.install-guide-status
-  > .installation-live-progress
-  > p:not(.quiet-note):last-child {
-  padding-bottom: 22px;
-}
-.install-guide-status > .installation-live-progress > .quiet-note {
-  margin: 0;
-  padding: 12px 26px 14px;
-  margin-inline: -26px;
-  border-top: 1px solid var(--line);
-  font-size: 14px;
-}
-.installation-guidance {
-  margin: 18px -26px 0;
-}
-.installation-guidance > div {
+.journey-guidance > div {
   display: grid;
   grid-template-columns: 150px minmax(0, 1fr);
-  gap: 4px 20px;
-  padding: 16px 26px;
+  gap: 20px;
+  padding: 16px 0;
+}
+.journey-guidance > div + div {
   border-top: 1px solid var(--line);
 }
-.installation-guidance > div:first-child {
-  background: var(--soft);
-}
-.installation-guidance dt {
-  color: var(--muted);
+.journey-guidance dt {
   font-size: 14px;
+  color: var(--muted);
   font-weight: 600;
-  line-height: 1.75;
+  padding-top: 2px;
 }
-.installation-guidance dd {
-  margin: 0;
+.journey-guidance dd {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
   font-size: 17px;
   line-height: 1.55;
+  margin: 0;
 }
-.installation-guidance .installation-action {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  font-weight: 500;
-}
-.installation-action svg {
+.journey-guidance svg {
   flex: none;
   margin-top: 2px;
   color: var(--coral);
 }
-@media (max-width: 550px) {
-  .install-guide-status > .installation-live-progress {
-    padding-inline: 20px;
-  }
-  .install-guide-status > .installation-live-progress > .quiet-note,
-  .installation-guidance {
-    margin-inline: -20px;
-  }
-  .install-guide-status > .installation-live-progress > .quiet-note,
-  .installation-guidance > div {
-    padding-inline: 20px;
-  }
-  .installation-guidance > div {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.journey-spinner {
+  width: 19px;
+  height: 19px;
+  flex: none;
+  border: 2px solid #dfd4c1;
+  border-top-color: var(--coral);
+  border-radius: 50%;
+  animation: installation-spin 1s linear infinite;
 }
-.install-guide-status > .aws-timeline + * {
+.journey-check {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  color: var(--green);
+  font: 600 24px var(--sans);
+}
+.journey-wait {
+  margin: 25px 0 0;
+}
+.journey-wait-label {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  font-size: 14px;
+  margin-bottom: 9px;
+  color: var(--muted);
+}
+.journey-bar {
+  height: 7px;
+  border-radius: 6px;
+  background: #e6e7dc;
+  overflow: hidden;
+}
+.journey-bar span {
+  display: block;
+  height: 100%;
+  background: var(--coral);
+  border-radius: inherit;
+  transition: width 1s linear;
+}
+.journey-wait .quiet-note {
+  font-size: 13px;
+  margin: 8px 0 0;
+}
+.journey-actions {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 24px 0 0;
+}
+.journey-actions p {
+  font-size: 14px;
+  color: var(--muted);
+  margin: 0;
+  max-width: 380px;
+}
+.journey .button {
+  line-height: 1;
+  min-height: 48px;
+}
+.journey .quiet-note {
+  font-size: 14px;
+  max-width: 760px;
+  margin: 16px 0 0;
+}
+.journey .notice {
   margin-top: 22px;
 }
-@media (max-width: 900px) {
-  .aws-timeline {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 14px;
-  }
-  .aws-timeline li {
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    column-gap: 12px;
-    row-gap: 0;
-    padding: 0;
-    text-align: left;
-  }
-  .aws-timeline li + li::before {
-    display: none;
-  }
-  .aws-timeline li:not(:last-child)::after {
-    content: "";
-    position: absolute;
-    top: 24px;
-    bottom: -14px;
-    left: 11px;
-    width: 2px;
-    background: var(--line);
-  }
-  .aws-timeline li.complete:not(:last-child)::after {
-    background: var(--green);
-  }
-  .aws-timeline-state {
-    margin-left: auto;
-  }
+.journey-text-button {
+  border: 0;
+  background: none;
+  color: var(--coral);
+  padding: 8px 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  font: 500 14px/1.4 var(--sans);
+}
+.journey-help {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  margin-top: 26px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.journey-help summary {
+  cursor: pointer;
+  color: var(--ink);
+}
+.journey-help p {
+  margin: 14px 0 0;
 }
 .install-guide-steps {
-  margin: 18px 0 0;
+  margin: 22px 0 0;
   padding-left: 24px;
   font-size: 17px;
   line-height: 1.55;
@@ -3037,11 +2999,56 @@ footer.site-footer {
 .install-guide-steps > li + li {
   margin-top: 14px;
 }
-.install-guide-open {
-  margin: 12px 0 4px;
+.install-wizard-panel .install-request-error {
+  margin-top: 18px;
 }
-.install-guide-open:empty {
-  display: none;
+@media (max-width: 700px) {
+  .install-wizard-context {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .install-wizard-panel {
+    padding: 22px;
+  }
+  .journey-milestones {
+    gap: 10px;
+  }
+  .journey-milestones li {
+    align-items: flex-start;
+    flex-direction: column;
+    font-size: 14px;
+    gap: 8px;
+  }
+  .journey-step-number {
+    width: 29px;
+    height: 29px;
+  }
+  .journey-guidance > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+  .journey-guidance dd {
+    font-size: 16px;
+  }
+  .journey-description {
+    font-size: 17px;
+  }
+  .journey-wait-label {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .journey-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .journey-actions .button {
+    width: 100%;
+  }
+  .journey-current h2 {
+    align-items: flex-start;
+  }
+  .journey-spinner {
+    margin-top: 6px;
+  }
 }
 /* The genuine AWS screenshot, clipped to its own rounded card edge so the
    page shows through outside it (insets/radius measured from the 540x607
@@ -3085,81 +3092,45 @@ footer.site-footer {
 .install-help li + li {
   margin-top: 8px;
 }
-.install-wizard-actions {
+
+.installation-spinner {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  margin-right: 10px;
+  border: 2px solid #d7c2af;
+  border-top-color: var(--coral);
+  border-radius: 50%;
+  vertical-align: middle;
+  animation: installation-spin 1s linear infinite;
+}
+@keyframes installation-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.installation-refresh {
   display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
-  margin-top: 22px;
-}
-.install-wizard-panel .install-request-error {
-  margin-top: 18px;
-}
-/* Back stays left and the forward action right, in DOM order too. */
-.install-wizard-footer {
+  align-items: center;
   justify-content: space-between;
-  padding-top: 22px;
-  border-top: 1px solid var(--line);
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-block: 16px;
 }
-.install-wizard-handoff {
-  border-left: 3px solid var(--green);
+.installation-refresh .quiet-note {
+  margin: 0;
 }
-@media (max-width: 700px) {
-  .install-wizard-context {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (prefers-reduced-motion: reduce) {
+  .installation-spinner,
+  .journey-spinner {
+    animation: none;
   }
-  .install-wizard-panel {
-    padding: 22px;
-  }
-  .install-wizard-panel h1 {
-    font-size: 34px;
-  }
-  .install-wizard-actions .button {
-    width: 100%;
-  }
-  .install-back {
-    width: 100%;
-  }
-  .install-wizard-footer > span:empty {
-    display: none;
+  .journey-bar span {
+    transition: none;
   }
 }
-/* Keep actions in reach on stacked layouts without reserving an empty
-   status panel. Space at the end keeps the final content above the bar. */
-@media (max-width: 900px) {
-  .install-guide-layout {
-    padding-bottom: calc(22px + 100px + env(safe-area-inset-bottom));
-  }
-  .install-guide-layout > .install-wizard-footer {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 3;
-    margin: 0;
-    padding: 14px 18px calc(14px + env(safe-area-inset-bottom));
-    background: var(--paper);
-  }
-}
-@media (max-width: 700px) {
-  .install-wizard-footer .button {
-    width: auto;
-    padding-inline: 16px;
-    font-size: 15px;
-  }
-  .install-wizard-footer .install-back {
-    width: auto;
-  }
-}
-@media (max-width: 360px) {
-  .install-guide-layout > .install-wizard-footer {
-    gap: 8px;
-    padding-inline: 12px;
-  }
-  .install-wizard-footer .button {
-    padding-inline: 12px;
-    font-size: 14px;
-  }
-  .install-back > [role="tooltip"] {
-    max-width: calc(100vw - 24px);
-  }
+.journey .installation-refresh {
+  margin-top: 24px;
+  padding-block: 0;
+  font-size: 13px;
 }

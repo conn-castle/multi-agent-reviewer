@@ -1850,6 +1850,59 @@ export class ReviewerStack extends cdk.Stack {
         resources: [githubKey.parameterArn],
       }),
     );
+    // A browser installation's final update replaces the bootstrap function
+    // before the installer reports completion. Its installation page keeps
+    // reporting that progress from these reads; setup writes and workflow
+    // starts remain bootstrap-only.
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter"],
+        resources: [
+          "progress",
+          "complete",
+          "attempt",
+          "cache",
+          "identity",
+          "selection",
+          "onboarding",
+          "workflow",
+          "execution",
+        ].map((name) =>
+          this.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: `multi-agent-reviewer/setup/${name}`,
+          }),
+        ),
+      }),
+    );
+    const installers = ["MultiAgentReviewerInstaller", "MarBrowserInstaller"];
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["states:ListExecutions"],
+        resources: installers.map((name) =>
+          this.formatArn({
+            service: "states",
+            resource: "stateMachine",
+            resourceName: name,
+            arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+          }),
+        ),
+      }),
+    );
+    management.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["states:DescribeExecution"],
+        resources: installers.map((name) =>
+          this.formatArn({
+            service: "states",
+            resource: "execution",
+            resourceName: `${name}:*`,
+            arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+          }),
+        ),
+      }),
+    );
     for (const connectionMachine of Object.values(connectionMachines)) {
       connectionMachine.grantStartExecution(management);
       management.addToRolePolicy(

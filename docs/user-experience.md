@@ -88,7 +88,9 @@ integration remain incomplete.
 ## First installation journey
 
 Keep the visible setup stages to Install in AWS, Connect accounts, and Try a
-review. The public website explains the product before setup starts.
+review. Within Install in AWS, the installation wizard (website and private AWS
+pages) shows three steps: Prepare AWS, Connect GitHub and Finish setup. The
+public website explains the product before setup starts.
 
 The selected approach is a guided flow with one focused screen at a time and
 the workspace prototype’s persistent step navigation (approved 2026-10-09).

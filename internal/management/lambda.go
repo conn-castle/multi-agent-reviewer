@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -96,14 +98,32 @@ func FunctionURL(h http.Handler) func(context.Context, events.LambdaFunctionURLR
 			r.Header.Add("Cookie", c)
 		}
 		w := &response{header: make(http.Header)}
+		started := time.Now()
 		h.ServeHTTP(w, r)
+		// A handler that neither writes a status nor a body responds 200.
+		if w.status == 0 {
+			w.status = http.StatusOK
+		}
+		// Fixed route categories only: setup tokens, OAuth codes and onboarding
+		// state are carried in URLs and must never enter request logs.
+		route := "other"
+		switch {
+		case event.RawPath == "/":
+			route = "workspace"
+		case event.RawPath == "/setup" || strings.HasPrefix(event.RawPath, "/setup/"):
+			route = "setup"
+		case strings.HasPrefix(event.RawPath, "/github/"):
+			route = "github_onboarding"
+		case strings.HasPrefix(event.RawPath, "/auth/"):
+			route = "sign_in"
+		}
+		if route != "other" {
+			slog.InfoContext(ctx, "management_http_response", "route", route, "method", r.Method, "response_status", w.status, "duration_ms", time.Since(started).Milliseconds(), "redirected", w.header.Get("Location") != "")
+		}
 		out := events.LambdaFunctionURLResponse{StatusCode: w.status, Body: w.body.String(), Headers: map[string]string{}, Cookies: w.header.Values("Set-Cookie")}
 		if !utf8.Valid(w.body.Bytes()) {
 			out.Body = base64.StdEncoding.EncodeToString(w.body.Bytes())
 			out.IsBase64Encoded = true
-		}
-		if out.StatusCode == 0 {
-			out.StatusCode = 200
 		}
 		for k, v := range w.header {
 			if !strings.EqualFold(k, "set-cookie") {

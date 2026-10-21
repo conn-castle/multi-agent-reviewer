@@ -265,15 +265,21 @@ for (const installerInterface of [1, 2, 3, 4])
           body: "<h1>AWS handoff captured</h1>",
         }),
       );
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
-    // The AWS guide belongs to the same overall Install in AWS stage, and
-    // going back keeps every entered detail.
     await expect(
       page
         .getByRole("navigation", { name: "Setup steps" })
         .locator('[aria-current="step"]'),
-    ).toHaveText("1 · Install in AWS");
-    await page.getByRole("button", { name: "Back", exact: true }).click();
+    ).toHaveText("1 · Prepare AWS");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    // The AWS guide belongs to the same overall Prepare AWS step, and
+    // editing keeps every entered detail.
+    const steps = page.getByRole("list", { name: "Installation progress" });
+    await expect(steps.locator('[aria-current="step"]')).toContainText(
+      "Prepare AWS",
+    );
+    await page
+      .getByRole("button", { name: "Edit details", exact: true })
+      .click();
     await expect(
       page.getByLabel("AWS account ID", { exact: true }),
     ).toHaveValue("012345678901");
@@ -286,16 +292,13 @@ for (const installerInterface of [1, 2, 3, 4])
     ).toBeVisible();
     await expect(
       page.getByRole("region", { name: "Installation status" }),
-    ).toContainText("Not started");
-    // Before AWS opens, every reported phase is shown as upcoming.
-    const phases = page.getByRole("list", {
-      name: "AWS installation progress",
-    });
-    await expect(phases.getByRole("listitem")).toHaveCount(7);
-    await expect(phases.getByText("Upcoming", { exact: true })).toHaveCount(7);
-    await expect(
-      page.getByRole("button", { name: "Continue", exact: true }),
-    ).toBeDisabled();
+    ).toContainText("Open AWS and approve stack creation.");
+    // Before AWS opens, nothing is complete and nothing continues onward.
+    await expect(steps.getByRole("listitem")).toHaveCount(3);
+    await expect(steps.getByText("Complete", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Continue/ })).toHaveCount(
+      0,
+    );
     expect(sent, "no reservation or grant before Open AWS").toBeUndefined();
     expect(page.context().pages()).toHaveLength(1);
     const popupPromise = page.waitForEvent("popup");
@@ -304,13 +307,12 @@ for (const installerInterface of [1, 2, 3, 4])
     await expect(
       aws.getByRole("heading", { name: "AWS handoff captured" }),
     ).toBeVisible();
+    // The launched installation offers the same AWS approval again until AWS
+    // reports progress.
     await expect(
-      page.getByRole("heading", {
-        name:
-          installerInterface === 4
-            ? "Approve MAR in your AWS account."
-            : "Your next steps are in AWS.",
-      }),
+      installerInterface === 4
+        ? page.getByRole("button", { name: "Open AWS ↗", exact: true })
+        : page.getByRole("heading", { name: "Your next steps are in AWS." }),
     ).toBeVisible();
     await expect(page).toHaveURL(new RegExp("step=continue"));
     const target = new URL(aws.url()),
@@ -422,7 +424,7 @@ for (const width of [1280, 390])
       aws.getByRole("heading", { name: "SSO handoff captured" }),
     ).toBeVisible();
     await expect(
-      page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+      page.getByRole("button", { name: "Open AWS ↗", exact: true }),
     ).toBeVisible();
     await expect(page).toHaveURL(new RegExp("step=continue"));
     const sso = new URL(aws.url());
@@ -469,7 +471,7 @@ for (const width of [1280, 390])
       page.getByRole("list").filter({ hasText: "access portal" }),
     ).toContainText("example.awsapps.com");
     const reopening = page.waitForEvent("popup");
-    await page.getByRole("button", { name: "Open AWS again ↗" }).click();
+    await page.getByRole("button", { name: "Open AWS ↗" }).click();
     const reopened = await reopening;
     await expect(
       reopened.getByRole("heading", { name: "SSO handoff captured" }),
@@ -502,10 +504,10 @@ for (const width of [1280, 390])
       );
       await page.reload();
       await expect(
-        page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+        page.getByText("Come back to this MAR tab.", { exact: false }),
       ).toBeVisible();
       await expect(
-        page.getByRole("button", { name: "Open AWS again ↗" }),
+        page.getByRole("button", { name: "Open AWS ↗" }),
       ).toHaveCount(0);
       // A rejected approval is not trusted for the portal either.
       await expect(
@@ -767,9 +769,10 @@ test("AWS preparation and failures stay with the AWS action while lookup stays i
         exact: true,
       }),
     ).toBeDisabled();
+    // The reserved details can't be edited while they are being prepared.
     await expect(
-      page.getByRole("button", { name: "Back", exact: true }),
-    ).toBeDisabled();
+      page.getByRole("button", { name: "Edit details", exact: true }),
+    ).toHaveCount(0);
   } finally {
     completeInstall();
   }
@@ -877,7 +880,7 @@ test("a blocked popup keeps the reservation and offers the same AWS handoff with
   );
   await openAWS(page);
   await expect(
-    page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+    page.getByText("Come back to this MAR tab.", { exact: false }),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
     "didn’t open the AWS tab",
@@ -894,7 +897,7 @@ test("a blocked popup keeps the reservation and offers the same AWS handoff with
     window.open = window.__originalOpen;
   });
   const opened = page.context().waitForEvent("page");
-  await page.getByRole("button", { name: "Open AWS again ↗" }).click();
+  await page.getByRole("button", { name: "Open AWS ↗" }).click();
   const aws = await opened;
   await expect(
     aws.getByRole("heading", { name: "Fallback handoff captured" }),
@@ -910,36 +913,26 @@ test("a blocked popup keeps the reservation and offers the same AWS handoff with
   // reload, before any stack exists, without another grant.
   await page.reload();
   await expect(
-    page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+    page.getByText("Come back to this MAR tab.", { exact: false }),
   ).toBeVisible();
   await page.evaluate(() => {
     window.open = window.__originalOpen;
   });
   const reopened = page.context().waitForEvent("page");
-  await page.getByRole("button", { name: "Open AWS again ↗" }).click();
+  await page.getByRole("button", { name: "Open AWS ↗" }).click();
   const again = await reopened;
   await expect(
     again.getByRole("heading", { name: "Fallback handoff captured" }),
   ).toBeVisible();
   expect(again.url()).toBe(aws.url());
   expect(launches).toBe(1);
-  // After AWS opens, Back stays visible but cannot edit the reserved details,
-  // and Continue waits for a verified private setup page.
-  const back = page.getByRole("button", { name: "Back", exact: true });
-  await expect(back).toHaveAttribute("aria-disabled", "true");
-  await back.focus();
-  await expect(page.getByRole("tooltip")).toBeVisible();
-  await expect(back).toHaveAccessibleDescription(
-    /reserved for the AWS approval/,
-  );
-  // A forced click proves the action itself is blocked, not just styled.
-  await back.click({ force: true });
+  // After AWS opens, the reserved details can't be edited here, and nothing
+  // continues before a verified private setup page.
   await expect(
-    page.getByRole("button", { name: "Open AWS again ↗" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Continue", exact: true }),
-  ).toBeDisabled();
+    page.getByRole("button", { name: "Edit details", exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Open AWS ↗" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Continue/ })).toHaveCount(0);
   expect(launches).toBe(1);
   // A changed session record is never trusted as an AWS approval.
   await page.evaluate(() => {
@@ -955,11 +948,9 @@ test("a blocked popup keeps the reservation and offers the same AWS handoff with
   });
   await page.reload();
   await expect(
-    page.getByRole("heading", { name: "Approve MAR in your AWS account." }),
+    page.getByText("Come back to this MAR tab.", { exact: false }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Open AWS again ↗" }),
-  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Open AWS ↗" })).toHaveCount(0);
 });
 
 test("recovery from a new handoff reloads its saved installation instead of starting another", async ({
@@ -1198,6 +1189,21 @@ test("missing, stale and failed status never claim current installation success"
   await expect(status.getByRole("heading")).toHaveText(
     "Waiting for a fresh AWS update",
   );
+  // A stage this page doesn't know is unavailable status, never a step.
+  value = {
+    supported: true,
+    progress: {
+      stage: "invented",
+      sequence: 2,
+      observed_at: new Date().toISOString(),
+      received_at: new Date().toISOString(),
+    },
+    server_time: new Date().toISOString(),
+  };
+  await page.reload();
+  await expect(status.getByRole("heading")).toHaveText(
+    "Automatic status is unavailable",
+  );
   fail = true;
   await page.reload();
   await expect(status.getByRole("heading")).toHaveText(
@@ -1268,7 +1274,7 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
       .fulfill({
         json: { ...progress, server_time: new Date(now).toISOString() },
       })
-      .catch(() => served.delete(r.request()));
+      .finally(() => served.delete(r.request()));
   };
   await page.route(`**/api/account/installations/${id}/progress`, (r) =>
     hold ? held.push(r) : answer(r),
@@ -1329,7 +1335,7 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   expect(generated.status, generated.stdout + generated.stderr).toBe(0);
   const fixture = JSON.parse(readFileSync(join(dir, "handoff.json"), "utf8"));
   const proceed = page.getByRole("button", {
-    name: "Continue",
+    name: "Continue →",
     exact: true,
   });
   // The canonical report MAR last received, `age` ms before now.
@@ -1366,28 +1372,20 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
     now += ms;
     await page.clock.setSystemTime(now + skew);
   };
-  const visibility = (state) =>
-    page.evaluate((state) => {
-      Object.defineProperty(document, "visibilityState", {
-        configurable: true,
-        get: () => state,
-      });
-      document.dispatchEvent(new Event("visibilitychange"));
-    }, state);
-  // The timeline follows only the canonical report: attention is not a
-  // finished milestone, and AWS completion alone does not open setup.
-  const phases = page.getByRole("list", { name: "AWS installation progress" });
+  // The steps follow only the canonical report: attention is not a
+  // finished step, and AWS completion alone does not open setup.
+  const phases = page.getByRole("list", { name: "Installation progress" });
   const status = page.getByRole("region", { name: "Installation status" });
   const stack = page.getByRole("link", {
     name: "Open the setup stack in AWS ↗",
   });
   for (const [stage, current, complete, automatic, age = 0] of [
-    ["installing", "Installing in AWS", 1, true],
+    ["installing", "Prepare AWS", 0, true],
     ["needs_attention", null, 0, false],
-    ["aws_complete", null, 7, false],
+    ["aws_complete", null, 3, false],
     // The reporter stops after completion; its next action must survive the
     // freshness window without authorizing the private handoff.
-    ["aws_complete", null, 7, false, 600000],
+    ["aws_complete", null, 3, false, 600000],
   ]) {
     progress = report(undefined, age, stage);
     await page.reload();
@@ -1399,17 +1397,22 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
         current,
       );
     else await expect(phases.locator('[aria-current="step"]')).toHaveCount(0);
-    await expect(proceed, stage).toBeDisabled();
+    // Only GitHub setup stages can continue to the private setup page.
+    await expect(proceed, stage).toHaveCount(0);
     // Automatic AWS work needs no action; attention and completion actions
     // use the existing setup stack, never the sealed GitHub-setup handoff.
     if (automatic) {
-      await expect(status).toContainText("None.");
+      await expect(status).toContainText("None");
       await expect(stack).toHaveCount(0);
     } else
       await expect(stack).toHaveAttribute(
         "href",
         /us-east-2.*MultiAgentReviewerSetup/,
       );
+    // No dashboard was verified by this tab, so completion offers no link.
+    await expect(
+      page.getByRole("link", { name: "Open your MAR →" }),
+    ).toHaveCount(0);
   }
   // A pinned release that never sends a link gets a bounded recovery action.
   progress = report();
@@ -1424,6 +1427,13 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
     proceed,
     "a reported stage alone never enables Continue",
   ).toBeDisabled();
+  // A report that then goes stale keeps only the stale explanation.
+  progress = report(undefined, 600000);
+  await advance(6000);
+  await expect(
+    page.getByRole("heading", { name: "Waiting for a fresh AWS update" }),
+  ).toBeVisible();
+  await expect(page.getByText("hasn’t arrived yet")).toHaveCount(0);
   for (const [name, handoff] of Object.entries(fixture.invalid)) {
     progress = report(handoff);
     await page.reload();
@@ -1437,21 +1447,29 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   await expect(
     page.getByRole("heading", { name: "Waiting for a fresh AWS update" }),
   ).toBeVisible();
-  await expect(
-    phases.getByText("Last reported", { exact: true }),
-  ).toBeVisible();
+  // Only what the old report confirmed stays complete; the step it led to
+  // is the last reported one.
+  await expect(phases.getByText("Complete", { exact: true })).toHaveCount(1);
+  await expect(phases.getByText("Last reported", { exact: true })).toHaveCount(
+    1,
+  );
+  await expect(phases.getByText("Not confirmed", { exact: true })).toHaveCount(
+    1,
+  );
   // A stale report states no fresh action or timing.
   await expect(status.getByText("Your action")).toHaveCount(0);
   await expect(page.getByText("Waiting for AWS to send")).toHaveCount(0);
   await expect(phases.locator('[aria-current="step"]')).toHaveCount(0);
-  // Verified, then its sealed deadline passes before the countdown ends.
+  // A verified link is never usable after its sealed deadline.
   const untilExpiring = fixture.expiring_at * 1000 - 3000 - now;
   expect(untilExpiring).toBeGreaterThan(0);
   await sleep(untilExpiring);
   progress = report(fixture.expiring);
   await page.reload();
-  const countdown = page.getByText("opens automatically in 20 seconds");
-  await expect(countdown).toBeVisible();
+  const readyNotice = page.getByRole("heading", {
+    name: "Your MAR dashboard is ready.",
+  });
+  await expect(readyNotice).toBeVisible();
   await expect(proceed).toBeEnabled();
   await advance(6000);
   await expect(page.getByRole("alert")).toContainText(
@@ -1463,14 +1481,16 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
     "stale, forged, misbound or expired reports never navigate",
   ).toEqual([]);
   // After OS sleep a ready page refuses its old report until MAR answers
-  // again: the countdown cancels while the refresh is still outstanding.
+  // again: Continue loses authority while the refresh is outstanding.
   progress = report(fixture.valid);
   await page.reload();
-  await expect(countdown).toBeVisible();
+  await expect(proceed).toBeEnabled();
   hold = true;
   await sleep(600000);
   await advance(19000);
-  await expect(countdown).toHaveCount(0);
+  // The unanswered refresh times out: status is unavailable, so nothing
+  // can continue.
+  await expect(proceed).toHaveCount(0);
   expect(opened, "a report that is old after sleep never opens").toEqual([]);
   // AWS kept reporting; the outstanding refresh now returns a fresh report
   // and restores the verified link.
@@ -1478,12 +1498,10 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   await answerHeld();
   await advance(1000);
   await expect(proceed).toBeEnabled();
-  // Stay cancels automatic opening for good, across later polls.
-  await expect(countdown).toBeVisible();
-  await page.getByRole("button", { name: "Stay on this page" }).click();
-  await advance(40000);
-  await expect(countdown).toHaveCount(0);
-  expect(opened, "Stay never navigates").toEqual([]);
+  // Readiness stays here even when the user is away for a few minutes.
+  await advance(120000);
+  await expect(readyNotice).toBeVisible();
+  expect(opened, "readiness never navigates without Continue").toEqual([]);
   // Continue after sleep, before any newer answer, is refused too.
   hold = true;
   await sleep(600000);
@@ -1503,41 +1521,11 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   ).toBeVisible();
   expect(opened).toEqual([fixture.url]);
   await page.goBack();
-  // A new launch of this approval may open automatically again.
-  await page.evaluate((id) => {
-    const key = "mar-install-launch:" + id;
-    const launch = JSON.parse(sessionStorage.getItem(key));
-    sessionStorage.setItem(key, JSON.stringify({ ...launch, opened: false }));
-  }, id);
   progress = report(fixture.valid);
   await page.reload();
-  await expect(countdown).toBeVisible();
-  await advance(5000);
-  await visibility("hidden");
-  await expect(countdown).toHaveCount(0);
-  // Past the original deadline, including a served poll at 15 seconds.
-  await advance(16000);
-  expect(opened, "a hidden tab never navigates by surprise").toHaveLength(1);
-  await visibility("visible");
-  await expect(countdown).toBeVisible();
-  // At least 20 seconds to choose Stay before the page opens by itself. The
-  // 30-second poll is answered; later ones stay outstanding, as a slow
-  // network would, without affecting the verified link.
-  await advance(10000);
-  hold = true;
-  await advance(9000);
-  expect(opened, "opening waits the full countdown").toHaveLength(1);
-  await page.clock.runFor(1000);
-  now += 1000;
-  await expect(
-    page.getByRole("heading", { name: "Private setup captured" }),
-  ).toBeVisible();
-  await answerHeld();
-  expect(opened).toEqual([fixture.url, fixture.url]);
-  await page.goBack();
   await expect(proceed).toBeEnabled();
   await advance(25000);
-  expect(opened, "Back must not reopen automatically").toHaveLength(2);
+  expect(opened, "Back must not navigate without Continue").toHaveLength(1);
   // A device clock two hours ahead or behind MAR changes nothing: a fresh
   // sealed link still opens, while an old report or an expired seal never
   // gains authority.
@@ -1551,7 +1539,7 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
       page.getByRole("heading", { name: "Waiting for a fresh AWS update" }),
       `old report, skew ${offset}`,
     ).toBeVisible();
-    await expect(proceed).toBeDisabled();
+    await expect(proceed).toHaveCount(0);
     progress = report(fixture.expired);
     await page.reload();
     await expect(
@@ -1568,7 +1556,40 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
     ).toBeVisible();
     await page.goBack();
   }
-  expect(opened).toEqual(Array(4).fill(fixture.url));
+  expect(opened).toEqual(Array(3).fill(fixture.url));
+  // Forged reports never yield a dashboard destination.
+  for (const handoff of Object.values(fixture.invalid)) {
+    progress = report(handoff);
+    await page.reload();
+    progress = report(undefined, 0, "aws_complete");
+    await advance(6000);
+    await expect(
+      page.getByRole("link", { name: "Open your MAR →" }),
+    ).toHaveCount(0);
+  }
+  // Once this tab verified its private setup page, AWS completion opens that
+  // dashboard (without the setup token), after the handoff expires, on click.
+  progress = report(fixture.valid);
+  await page.reload();
+  await expect(proceed).toBeEnabled();
+  progress = report(undefined, 0, "aws_complete");
+  await advance(6000);
+  const dashboard = page.getByRole("link", {
+    name: "Open your MAR →",
+    exact: true,
+  });
+  await expect(dashboard).toHaveAttribute(
+    "href",
+    new URL(fixture.url).origin + "/",
+  );
+  await expect(stack).toHaveCount(0);
+  // Well past any sealed handoff deadline.
+  await sleep(48 * 3600_000);
+  await advance(1000);
+  await expect(dashboard).toBeVisible();
+  expect(opened, "completion never navigates by itself").toEqual(
+    Array(3).fill(fixture.url),
+  );
 });
 
 test("an invalid saved-installation link offers an inline link and a visible installations action", async ({
@@ -1600,4 +1621,67 @@ test("an invalid saved-installation link offers an inline link and a visible ins
   await action.click();
   await expect(page).toHaveURL(origin + "/account#installations");
   expect(launches).toBe(0);
+});
+
+test("account status checks every 15 seconds, pauses while hidden and checks again when shown", async ({
+  page,
+}) => {
+  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
+  await page.clock.install();
+  await account(page);
+  await page.route("**/api/account/installations", (r) =>
+    r.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            status: "unlinked",
+            use: "commercial",
+            revision: 0,
+            installer_interface: 4,
+          },
+        ],
+      },
+    }),
+  );
+  let checks = 0;
+  await page.route(`**/api/account/installations/${id}/progress`, (r) => {
+    checks++;
+    return r.fulfill({
+      json: {
+        supported: true,
+        progress: null,
+        server_time: new Date().toISOString(),
+      },
+    });
+  });
+  await page.goto(origin + `/install?installation=${id}&step=continue`);
+  await expect.poll(() => checks).toBe(1);
+  await page.clock.runFor(10000);
+  expect(checks).toBe(1);
+  await page.clock.runFor(6000);
+  await expect.poll(() => checks).toBe(2);
+  const visibility = (state) =>
+    page.evaluate((state) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+  await visibility("hidden");
+  await page.clock.runFor(60000);
+  expect(checks).toBe(2);
+  await visibility("visible");
+  await expect.poll(() => checks).toBe(3);
+  // A brief absence, before any timer fires, also checks on return, once.
+  await page.clock.runFor(2000);
+  await visibility("hidden");
+  await page.clock.runFor(1000);
+  await visibility("visible");
+  await expect.poll(() => checks).toBe(4);
+  await page.clock.runFor(14000);
+  expect(checks).toBe(4);
+  await page.clock.runFor(2000);
+  await expect.poll(() => checks).toBe(5);
 });

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import types
@@ -91,5 +92,83 @@ class Status(unittest.TestCase):
         self.assertEqual(self.disabled,[])
         del self.aws.parameters[self.mod.PREFIX+"control"]
         self.assertEqual(self.mod.handler({},None),{"status":"waiting_for_setup"})
+
+    def test_scheduled_samples_deliver_changes_within_ten_seconds_and_stop_on_completion(self):
+        self.state("installing", 2)
+        clock = [0]
+        def sleep(delay):
+            clock[0] += delay
+            if clock[0] >= 20:
+                self.state("complete", 3)
+        context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 70000 - clock[0] * 1000)
+        with patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]), patch.object(self.mod.time, "sleep", side_effect=sleep):
+            self.mod.handler({"source": "aws.events"}, context)
+        self.assertEqual([call.args[1]["stage"] for call in self.vendor.call_args_list], ["installing", "installing", "aws_complete"])
+        self.assertEqual(clock[0], 20)
+        self.assertEqual(len(self.disabled), 1)
+
+    def test_waiting_phases_report_once_a_minute_and_active_work_every_ten_seconds(self):
+        # Waiting on the user (or on recovery) still sends one heartbeat per
+        # scheduled run, so MAR's three-minute freshness rule stays true.
+        clock = [0]
+        def sleep(delay):
+            clock[0] += delay
+        context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 70000 - clock[0] * 1000)
+        def run(phase, version, updated=None):
+            self.vendor.reset_mock()
+            clock[0] = 0
+            self.state(phase, version)
+            if updated:
+                self.mod.write("progress", {"phase": phase, "message": "Private message never sent", "release": self.c["release"], "updated": updated}, True)
+            self.mod.handler({"source": "aws.events"}, context)
+            return self.vendor.call_count
+        def nanoseconds(moment):
+            # Installer progress written by Go carries nine fractional digits.
+            return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond:06d}379Z"
+        now = datetime.now(timezone.utc)
+        with patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]), patch.object(self.mod.time, "sleep", side_effect=sleep):
+            # GitHub setup is ready but its private setup link isn't yet: the
+            # wizard is still waiting on AWS.
+            self.assertEqual(run("connect_github", 5), 6)
+            self.assertEqual(run("connect_github", 5, nanoseconds(now)), 6)
+            # A link that never arrived (expired authorization, mismatched
+            # outcome) no longer keeps the run sampling an hour later.
+            self.assertEqual(run("connect_github", 5, nanoseconds(now - timedelta(hours=1))), 1)
+            self.mod.write("bootstrap-outcome", {"installation": self.c["installation"], "release": self.c["release"], "handoff": "v1." + "A" * 80}, True)
+            self.assertEqual(run("connect_github", 5), 1)
+            self.assertEqual(run("failed", 6), 1)
+            self.assertEqual(run("connecting_github", 7), 6)
+            # A superseded report of a waiting phase keeps sampling for the
+            # newest state instead of ending the run on stale data.
+            self.vendor.side_effect = [(200, {"accepted": False}, {})] + [(200, {"accepted": True}, {})] * 5
+            self.assertEqual(run("failed", 6), 2)
+        self.assertEqual(self.disabled, [])
+
+    def test_superseded_completion_neither_rewinds_receipt_nor_stops_schedule(self):
+        # An overlapping run stored a newer sequence; this run's older
+        # completion snapshot is reported back as not accepted.
+        self.mod.write("status-delivery", {"release": self.c["release"], "sequence": 11}, True)
+        self.state("complete", 10)
+        self.mod.handler({}, None)
+        self.vendor.assert_not_called()
+        self.state("complete", 12)
+        self.vendor.return_value = (200, {"accepted": False}, {})
+        self.assertEqual(self.mod.handler({}, None)["status"], "superseded")
+        self.assertEqual(self.mod.read("status-delivery")["sequence"], 11)
+        self.assertEqual(self.disabled, [])
+        # Canonical progress moves on while an accepted completion is in flight.
+        def newer(*_args):
+            self.versions[self.mod.PREFIX + "progress"] = 13
+            return (200, {"accepted": True}, {})
+        self.vendor.side_effect = newer
+        self.mod.handler({}, None)
+        self.assertEqual(self.disabled, [])
+        # The newest completion is delivered and acknowledged; only then stop.
+        self.vendor.side_effect = None
+        self.vendor.return_value = (200, {"accepted": True}, {})
+        self.mod.handler({}, None)
+        self.assertEqual(self.vendor.call_args.args[1]["sequence"], 13)
+        self.assertEqual(self.mod.read("status-delivery")["sequence"], 13)
+        self.assertEqual(self.disabled, ["MultiAgentReviewerInstallationStatus"])
 
 if __name__ == "__main__":unittest.main()

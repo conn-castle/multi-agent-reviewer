@@ -38,6 +38,13 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request) bool {
 		name, contentType = "favicon.ico", "image/x-icon"
 	case "/apple-touch-icon.png":
 		name, contentType = "apple-touch-icon.png", "image/png"
+	// Marketing font assets and their redistribution licenses.
+	case "/fonts/inter-variable.ttf", "/fonts/sora-variable.ttf":
+		name, contentType = strings.TrimPrefix(r.URL.Path, "/fonts/"), "font/ttf"
+	case "/fonts/STIXTwoText-Regular.otf":
+		name, contentType = "STIXTwoText-Regular.otf", "font/otf"
+	case "/fonts/inter-OFL.txt", "/fonts/sora-OFL.txt", "/fonts/STIX-COPYRIGHT.txt":
+		name, contentType = strings.TrimPrefix(r.URL.Path, "/fonts/"), "text/plain; charset=utf-8"
 	case "/assets/github-app-logo.png":
 		name, contentType = "github-app-logo.png", "image/png"
 	default:
@@ -88,4 +95,55 @@ func applyPathTransform(path string, data []byte) ([]byte, error) {
 	default:
 		return data, nil
 	}
+}
+
+// Journey is the shared chrome of the private installation pages (setup,
+// GitHub App and dashboard sign-in/finish), matching the website's
+// installation wizard so the origins read as one flow. Pages link
+// /github/setup.css for its styles.
+const Journey = `{{define "journey-header"}}<header><span class="brand"><img src="/assets/logo.svg" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span><span class="site-label">Your installation</span></header>{{end}}` +
+	`{{define "journey-footer"}}<footer><div><span>Multi-Agent Reviewer</span><span>Runs in your AWS account. Your credentials stay there.</span></div></footer>{{end}}` +
+	`{{define "journey-intro"}}<p class="overline">Your AWS installation</p><h1 id="journey-title">Let’s get MAR up and running.</h1><p class="intro">Follow your installation here. We’ll let you know when there’s something to do.</p>{{end}}` +
+	`{{define "journey-steps"}}<ol class="milestones" aria-label="Installation progress">{{range .}}<li{{if .Class}} class="{{.Class}}"{{end}}{{if .Current}} aria-current="step"{{end}}><span class="step-number" aria-hidden="true">{{.Number}}</span><span>{{.Label}}<small>{{.State}}</small></span></li>{{end}}</ol>{{end}}` +
+	`{{define "action-icon"}}<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 9 11 4.5-4.6 1.1-1.1 4.6zM7.6 2.6l.8 2.9M2.6 7.6l2.9.8M13.6 4.1l-2 2M6.1 11.6l-2 2"/></svg>{{end}}` +
+	`{{define "wait-icon"}}<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12M6 21h12M7 3v4l10 10v4M17 3v4L7 17v4M8 7h8M8 17h8"/></svg>{{end}}` +
+	`{{define "journey-guidance"}}<dl class="guidance"><div><dt>Your action</dt><dd>{{template "action-icon"}}<span>{{.Action}}</span></dd></div><div><dt>What happens next</dt><dd>{{template "wait-icon"}}<span>{{.Next}}</span></dd></div></dl>{{end}}`
+
+var journeySteps = [3]string{"Prepare AWS", "Connect GitHub", "Finish setup"}
+
+// Step is one of the three overall installation steps.
+type Step struct {
+	Label, State, Class, Number string
+	Current                     bool
+}
+
+// Steps reports the overall installation steps. Steps before done are
+// confirmed complete; current is in progress, or -1 when no step can be
+// confirmed. Nothing is marked complete without that confirmation.
+func Steps(current, done int) []Step {
+	steps := make([]Step, len(journeySteps))
+	for i, label := range journeySteps {
+		s := Step{Label: label, Number: fmt.Sprint(i + 1), State: "Up next"}
+		switch {
+		case i < done:
+			s.Class, s.State, s.Number = "done", "Complete", "✓"
+		case i == current:
+			s.Class, s.State, s.Current = "active", "In progress", true
+		case current < 0:
+			s.State = "Not confirmed"
+		}
+		steps[i] = s
+	}
+	return steps
+}
+
+// StepLabel names the current step, matching Steps.
+func StepLabel(current, done int) string {
+	switch {
+	case done >= len(journeySteps):
+		return "Installation finished"
+	case current < 0:
+		return "Installation status"
+	}
+	return fmt.Sprintf("Step %d of 3 · %s", current+1, journeySteps[current])
 }

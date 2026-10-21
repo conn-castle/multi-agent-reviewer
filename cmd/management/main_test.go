@@ -4,11 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 )
 
 func env(values map[string]string) func(string) string {
@@ -72,5 +80,154 @@ func TestStartupConnectsMuseWorkflow(t *testing.T) {
 	}
 	if h.Connections.Machines["muse"] != museMachine {
 		t.Fatal("Muse setup cannot reach the workflow supplied by the deployment")
+	}
+}
+
+// fakeAWS answers the SSM, Step Functions and DynamoDB JSON APIs the
+// installation page uses, from mutable installer state, and records every
+// operation so a test can prove which ones a function mode performs.
+type fakeAWS struct {
+	mu         sync.Mutex
+	parameters map[string]string
+	status     string
+	operations []string
+}
+
+func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	target := r.Header.Get("X-Amz-Target")
+	operation := target[strings.LastIndex(target, ".")+1:]
+	f.operations = append(f.operations, operation)
+	var input struct{ Name, StatusFilter string }
+	body, _ := io.ReadAll(r.Body)
+	_ = json.Unmarshal(body, &input)
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	switch operation {
+	case "GetParameter":
+		value, ok := f.parameters[input.Name]
+		if !ok {
+			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"__type":"ParameterNotFound","message":"missing"}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Name": input.Name, "Value": value, "Type": "SecureString", "Version": 1}})
+	case "ListExecutions":
+		if input.StatusFilter != "" && input.StatusFilter != f.status {
+			_, _ = io.WriteString(w, `{"executions":[]}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"executions": []any{map[string]any{
+			"executionArn":    "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-1",
+			"stateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:MultiAgentReviewerInstaller",
+			"name":            "complete-1",
+			"status":          f.status,
+			"startDate":       float64(time.Now().Add(-time.Minute).Unix()),
+		}}})
+	case "GetItem":
+		_, _ = io.WriteString(w, `{}`)
+	default:
+		w.WriteHeader(400)
+		_, _ = io.WriteString(w, `{"__type":"UnexpectedOperation","message":"`+operation+`"}`)
+	}
+}
+
+func (f *fakeAWS) set(key string, value any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw, _ := json.Marshal(value)
+	f.parameters[githubonboarding.SetupPrefix+key] = string(raw)
+}
+
+// The final AWS update replaces the bootstrap function with the full one
+// before the installer reports completion. The installation page must keep
+// following the real work across that replacement and only then confirm
+// completion with the dashboard action.
+func TestInstallationPageSurvivesFullFunctionReplacement(t *testing.T) {
+	release := strings.Repeat("a", 64)
+	token := strings.Repeat("s", 43)
+	fake := &fakeAWS{parameters: map[string]string{}, status: "RUNNING"}
+	fake.set("workflow", "arn:aws:states:us-east-1:123456789012:stateMachine:MultiAgentReviewerInstaller")
+	fake.set("identity", githubonboarding.BrowserIdentity{Release: release})
+	fake.set("attempt", githubonboarding.BrowserAttempt{Digest: githubonboarding.SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()})
+	fake.set("selection", githubonboarding.Owner{ID: 42, Login: "example-org", Type: "Organization"})
+	// The fake's running execution is complete-1; the GitHub run reported.
+	const running = "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-1"
+	fake.set("progress", githubonboarding.BrowserProgress{Phase: "confirm_installation", Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", Release: release})
+	fake.set("complete", release)
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	cfg := aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(server.URL), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
+	bootstrap, err := newHandler(cfg, env(map[string]string{"MAR_AUTH_TABLE": "auth", "MAR_BOOTSTRAP": "1"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := newHandler(cfg, env(map[string]string{"MAR_AUTH_TABLE": "auth", "MAR_CODEX_AUTH_MACHINE": "arn:aws:states:us-east-1:123456789012:stateMachine:codex"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(h http.Handler, authorized bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+		if authorized {
+			r.AddCookie(&http.Cookie{Name: "__Host-mar-setup", Value: token})
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	waiting := func(stage string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		body := w.Body.String()
+		if w.Code != 200 || !strings.Contains(body, "Finishing setup in AWS.") || !strings.Contains(body, `data-poll="true"`) || strings.Contains(body, "Open your MAR") || strings.Contains(body, "installation is ready") {
+			t.Fatalf("%s: page did not keep following the final AWS work: %d %s", stage, w.Code, body)
+		}
+	}
+	// Finish setup was confirmed; the bootstrap function follows the run.
+	waiting("bootstrap", get(bootstrap, false))
+	// Step Functions' running execution decides retries in both modes: the
+	// run that reported a failure is still stopping, not a retry of it.
+	for name, h := range map[string]http.Handler{"bootstrap": bootstrap, "full": full} {
+		fake.set("progress", githubonboarding.BrowserProgress{Phase: "failed", Execution: running, Release: release})
+		if body := get(h, true).Body.String(); !strings.Contains(body, "Setup needs attention") || strings.Contains(body, "Finishing setup in AWS.") {
+			t.Fatalf("%s: a stopping run was presented as a retry: %s", name, body)
+		}
+		fake.set("progress", githubonboarding.BrowserProgress{Phase: "failed", Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-0", Release: release})
+		waiting(name+", retry over an earlier failure", get(h, true))
+	}
+	// The replacement serves while the installer still reports completing.
+	fake.set("progress", githubonboarding.BrowserProgress{Phase: "completing", Release: release})
+	fake.mu.Lock()
+	fake.operations = nil
+	fake.mu.Unlock()
+	waiting("full, anonymous", get(full, false))
+	waiting("full, setup authorized", get(full, true))
+	// Only AWS's completion report confirms it, and the action waits for the user.
+	fake.set("progress", githubonboarding.BrowserProgress{Phase: "complete", Release: release})
+	fake.status = "SUCCEEDED"
+	complete := get(full, true)
+	if body := complete.Body.String(); complete.Code != 200 || !strings.Contains(body, "Your AWS installation is ready.") || !strings.Contains(body, `href="/">Open your MAR →`) || strings.Contains(body, `data-poll="true"`) || complete.Header().Get("Location") != "" {
+		t.Fatalf("full function did not confirm completion: %d %s", complete.Code, body)
+	}
+	// The full function never changes setup.
+	post := httptest.NewRequest("POST", "https://customer.example/setup/owner", strings.NewReader(url.Values{"retry": {"yes"}}.Encode()))
+	post.Header.Set("Origin", "https://customer.example")
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	post.AddCookie(&http.Cookie{Name: "__Host-mar-setup", Value: token})
+	rejected := httptest.NewRecorder()
+	full.ServeHTTP(rejected, post)
+	if rejected.Code != 405 {
+		t.Fatalf("full function accepted a setup change: %d", rejected.Code)
+	}
+	fake.mu.Lock()
+	for _, operation := range fake.operations {
+		if operation != "GetParameter" && operation != "ListExecutions" && operation != "DescribeExecution" && operation != "GetItem" {
+			t.Errorf("full function performed %s", operation)
+		}
+	}
+	// An installation without browser setup records still opens its dashboard.
+	fake.parameters = map[string]string{}
+	fake.mu.Unlock()
+	if w := get(full, false); w.Code != 303 || w.Header().Get("Location") != "/" {
+		t.Fatalf("CLI installation lost its dashboard redirect: %d %v", w.Code, w.Header())
 	}
 }

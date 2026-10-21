@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html/template"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -92,7 +95,12 @@ type BrowserSetup struct {
 	GitHub     management.GitHub
 	Now        func() time.Time
 	Start      func(context.Context) error
-	Status     func(context.Context) (string, error)
+	Status     func(context.Context) (BuildStatus, error)
+	// Final serves the full management function after the final AWS update
+	// replaces bootstrap: the same progress view, read-only, until and after
+	// AWS reports completion. Installations without setup records (CLI) keep
+	// going to the dashboard.
+	Final bool
 }
 
 func (h BrowserSetup) now() time.Time {
@@ -103,7 +111,7 @@ func (h BrowserSetup) now() time.Time {
 }
 
 type browserPage struct {
-	Title, Message, Token, Origin, Onboarding           string
+	Message, Token, Origin, Onboarding                  string
 	ProfileRecovery                                     string
 	WorkflowStatus                                      string
 	Active                                              bool
@@ -111,17 +119,199 @@ type browserPage struct {
 	Progress                                            BrowserProgress
 	Candidate                                           *management.User
 	Authorized, Selected, ShowRenewalSteps, Unconfirmed bool
+	WorkspaceReady                                      bool
+	ShowStatus                                          bool
+	Owner                                               Owner
+	Kind, OrganizationName, RequestID                   string
+	ResponseStatus                                      int
+	// FinishRequested records the approved administrator's Finish setup
+	// confirmation for this release (written before the final workflow).
+	FinishRequested bool
+	Region          string
+	// ReadOnly hides setup forms once the full management function serves.
+	ReadOnly bool
+	// Running is the running installer execution's ARN, if any.
+	Running string
+	// Retry marks a transient status read failure on a GET, which keeps
+	// automatic refresh going (also without JavaScript).
+	Retry bool
+	// The rendered step, derived from the state above by view.
+	Poll, Attention, FormError, Deploying, Finished, Busy, Confirmed bool
+	Heading, Description, Action, Next, WaitLabel, StepLabel         string
+	Steps                                                            []branding.Step
 }
 
-var browserPageTemplate = template.Must(template.New("browser-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Install MAR</title>{{if .Active}}<meta http-equiv="refresh" content="10">{{end}}{{template "brand-head"}}<style>body{background:#f8f6f2;color:#24282a;font:16px/1.6 system-ui;margin:0}header,main{max-width:1080px;margin:auto;padding:24px}header{display:flex;align-items:center;gap:16px;border-bottom:1px solid #dedbd5}header img{width:44px}nav{display:flex;gap:24px;flex-wrap:wrap;font-size:16px;color:#646867;margin:24px 0}article{max-width:720px;background:white;border:1px solid #dedbd5;border-radius:12px;padding:32px}h1{font:36px/1.2 Georgia,serif}h2{font-size:22px}label{display:block;margin-top:16px}input,select,button{font:inherit;padding:12px;border:1px solid #acaeaa;border-radius:6px}input{max-width:100%;box-sizing:border-box}button,.button{display:inline-block;background:#bd4936;color:white;padding:12px 18px;border:0;border-radius:6px;text-decoration:none;cursor:pointer;margin-top:20px}a{color:#95402e}.muted{color:#646867}fieldset{border:0;padding:0}form+form{margin-top:16px}pre{white-space:pre-wrap;overflow-wrap:anywhere}details{margin-top:20px}</style></head><body><header><img src="/assets/logo-dark.svg" alt=""><strong>Multi-Agent Reviewer</strong></header><main><nav aria-label="Setup steps"><span>1 · Install in AWS</span><strong>2 · Connect accounts</strong><span>3 · Try a review</span></nav><article><h1>{{.Title}}</h1><p role="status">{{.Message}}</p>{{if .ProfileRecovery}}<p><a href="{{.ProfileRecovery}}" target="_blank" rel="noopener noreferrer">Open installation progress to renew public-profile access</a>. Return here after approval; your selected owner and App are retained.</p>{{end}}{{if .WorkflowStatus}}<p>Installation work stopped in AWS ({{.WorkflowStatus}}). Inspect the workflow and build logs before retrying.</p>{{end}}{{if .Authorized}}<p>Installation administrator: <strong>@{{.Identity.Admin.Login}}</strong>. Only the approved GitHub account can administer this installation.</p>{{if not .Selected}}<form method="post" action="/setup/lookup"><label for="kind">Create the GitHub App for</label><select id="kind" name="kind"><option value="User">My personal account</option><option value="Organization">An organization</option></select><label for="owner">GitHub account name</label><input id="owner" name="owner" required maxlength="39" autocomplete="off"><br><button>Look up account</button></form>{{if .Candidate}}<form method="post" action="/setup/owner"><h2>Confirm GitHub account</h2><p><a href="https://github.com/{{.Candidate.Login}}" target="_blank" rel="noopener noreferrer">@{{.Candidate.Login}}</a> · {{.Candidate.Type}}</p><input type="hidden" name="owner" value="{{.Candidate.Login}}"><input type="hidden" name="kind" value="{{.Candidate.Type}}"><input type="hidden" name="id" value="{{.Candidate.ID}}"><button>Use this account</button><p class="muted">GitHub will verify permission to create and install the App. Its credentials go directly to your AWS installation.</p></form>{{end}}{{else}}{{if .Onboarding}}<a class="button" href="{{.Onboarding}}">Continue in GitHub</a>{{end}}<form method="post" action="/setup/owner"><input type="hidden" name="retry" value="yes"><button>{{if .Unconfirmed}}Reconcile GitHub setup{{else}}Resume GitHub setup{{end}}</button><p class="muted">Reuse the existing App and completed steps.{{if .Unconfirmed}} For GitHub setup, this retries its saved execution. To reconcile installation completion, open the workspace and choose Complete installation.{{end}}</p></form>{{end}}{{end}}<p><a href="/setup">Refresh status</a> · <a href="/">Open workspace and sign in</a></p>{{if .ShowRenewalSteps}}<details><summary>Renew an expired setup link in AWS</summary><p>Initial GitHub setup authorization lasts 24 hours from creation during AWS setup, before ContinueSetup becomes available. First check your actual setup stack in CloudFormation. A retained cache alone does not prove the stack succeeded. Only if that stack is CREATE_COMPLETE or UPDATE_COMPLETE and no installation workflow execution is running, keep it with its original administrator and release and use the renewal steps below. If it is ROLLBACK_COMPLETE, delete only that rolled-back setup stack, then open your saved installation in MAR and choose Retry installation instead; keep the separate application and storage stacks. For a successfully completed setup stack, open its Workflow output, select MultiAgentReviewerInstaller (MarBrowserInstaller for an earlier installation), and choose Start execution with this non-secret input:</p><pre><code>{"env":[{"Name":"MAR_CFN_REQUEST_ID","Value":"setup-link-renewal","Type":"PLAINTEXT"}]}</code></pre><p>After the execution succeeds, reopen ContinueSetup in the existing stack Outputs. This renews access for another 24 hours using your cached release. Existing GitHub configuration, credentials and setup progress are retained.</p></details>{{end}}<p class="muted">AWS owns deployment progress. Closing this browser does not cancel it. If setup stops, inspect the workflow and build logs in AWS, then use Resume GitHub setup or Complete installation here. If the setup stack is ROLLBACK_COMPLETE, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained.</p></article></main></body></html>` + branding.Templates))
+// preDashboard lists installer phases before the dashboard endpoints exist.
+var preDashboard = map[string]bool{"starting": true, "verifying_administrator": true, "waiting_github": true, "downloading": true, "installing": true}
+
+// view derives the current installation step from canonical setup state.
+// Only reported phases mark steps complete.
+func (p *browserPage) view() {
+	phase := p.Progress.Phase
+	stopped := phase == "failed" || phase == "paused"
+	// A stop after Finish setup was confirmed belongs to the final step;
+	// GitHub was already verified.
+	p.WorkspaceReady = phase == "confirm_installation" || phase == "completing" || phase == "complete" || (stopped && p.FinishRequested)
+	// Lookup and owner form errors stay with the form; every other failure is
+	// a status that needs attention.
+	p.FormError = p.ResponseStatus >= 400 && p.Authorized && !p.Selected
+	// Installer progress names the execution that wrote it, and a stop is
+	// recorded while that execution is still shutting down. Only a different
+	// running execution is new work (a retry, or Finish setup after GitHub);
+	// a missing identity on either side never counts as one.
+	newRun := p.Active && p.Running != "" && p.Progress.Execution != "" && p.Running != p.Progress.Execution
+	retrying := newRun && stopped
+	pendingFinish := p.FinishRequested && newRun && (phase == "confirm_installation" || stopped)
+	p.Attention = (p.ResponseStatus >= 400 && !p.FormError) || p.WorkflowStatus != "" || p.Unconfirmed || (stopped && !retrying)
+	p.Finished = phase == "complete" && !p.Attention
+	// The final workflow may not have reported completing yet.
+	p.Deploying = !p.Attention && (phase == "completing" || pendingFinish)
+	if retrying {
+		// The previous attempt's GitHub link is not current until the retry
+		// reports connecting GitHub again.
+		p.Onboarding = ""
+	}
+	// Automatic refresh never reloads over the owner form, which a user may
+	// be typing in.
+	ownerForm := p.Authorized && !p.ReadOnly && !p.Selected
+	p.Poll = (p.Authorized && p.Active && p.Selected) || p.Deploying || (p.Active && (preDashboard[phase] || stopped) && !ownerForm) || (p.Retry && !ownerForm)
+	p.ShowStatus = (!p.Authorized || p.Selected || p.Attention) && !p.Finished
+	p.ShowRenewalSteps = p.ShowRenewalSteps && !p.WorkspaceReady
+	p.Description = p.Message
+	// The step each reported phase belongs to. A stopped phase belongs to
+	// GitHub once an owner was chosen (GitHub setup requires one) and to AWS
+	// before; without authorization the owner is unknown. Unknown phases
+	// confirm nothing.
+	current, done := -1, 0
+	switch {
+	case p.Finished:
+		current, done = -1, 3
+	case p.WorkspaceReady:
+		// Includes a completion that a later workflow left needing attention.
+		current, done = 2, 2
+	case phase == "connect_github" || phase == "connecting_github" || (stopped && p.Selected):
+		current, done = 1, 1
+	case preDashboard[phase] || (stopped && p.Authorized):
+		current, done = 0, 0
+	}
+	admin := "your approved GitHub account"
+	if p.Identity.Admin.Login != "" {
+		admin = "@" + p.Identity.Admin.Login
+	}
+	switch {
+	case p.Attention:
+		p.Heading = "Setup needs attention"
+		if stopped && p.Active {
+			// The run that reported the stop is still shutting down.
+			p.WaitLabel = "Waiting for AWS to finish stopping this run"
+		}
+		if p.WorkspaceReady && p.WorkflowStatus != "" {
+			p.Description = "Your dashboard and GitHub connection are kept, but AWS didn’t finish creating the remaining resources for reviews."
+		}
+	case p.Finished:
+		p.Confirmed = true
+		p.Heading = "Your AWS installation is ready."
+		p.Description = "AWS setup is complete and GitHub is connected. AWS completion alone doesn’t connect your review providers, agents or MAR account."
+		p.Action, p.Next = "Open your MAR dashboard.", "Follow instructions in the MAR dashboard to finish setup."
+	case p.Deploying:
+		p.Busy = true
+		p.Heading = "Finishing setup in AWS."
+		p.Description = "Your dashboard and GitHub connection are ready. AWS is now creating the remaining resources MAR needs to run reviews."
+		p.Action, p.Next = "None.", "This page shows when AWS confirms setup is complete."
+		p.WaitLabel = "Creating resources for reviews"
+	case phase == "confirm_installation":
+		// GitHub is verified; what remains is Finish setup in the dashboard.
+		p.Confirmed = true
+		p.Heading = "GitHub is connected."
+		p.Description = "MAR has verified repository access and saved your GitHub connection in AWS. Continue when you’re ready to finish setup."
+		p.Action, p.Next = "Choose Continue.", "Sign in to your MAR dashboard as "+admin+", then choose Finish setup."
+	case retrying && p.Selected:
+		p.Busy = true
+		p.Heading = "Preparing GitHub App setup."
+		p.Description = "Your choice of @" + p.Owner.Login + " is saved. MAR is retrying the App configuration in your AWS account."
+		p.Action, p.Next = "None.", "An Install GitHub App button appears here. You’ll approve App creation and repository access on GitHub."
+		p.WaitLabel = "Preparing the GitHub App configuration"
+	case preDashboard[phase] && !p.Active:
+		// The last report is before the dashboard and no installer run is
+		// working on it now.
+		p.Heading = "Your MAR dashboard isn’t ready yet."
+		p.Action, p.Next = "Open ContinueSetup in your AWS setup stack Outputs to check progress or resume installation.", "Connect GitHub here when AWS reports that your dashboard is ready."
+	case preDashboard[phase] || (retrying && p.Authorized):
+		p.Busy = true
+		p.Heading = "Preparing your MAR dashboard."
+		p.Action, p.Next = "None.", "Connect GitHub here when AWS reports that your dashboard is ready."
+		p.WaitLabel = "Creating your MAR dashboard in AWS"
+		updates := " This page updates when it reports progress."
+		if ownerForm {
+			// Automatic refresh stays off over the owner form.
+			p.Next = "Reload this page to check progress, then connect GitHub here once your dashboard is ready."
+			updates = " Reload this page to check its progress."
+		}
+		if retrying {
+			p.Description = "AWS is retrying the installation after the earlier stop." + updates
+		}
+	case retrying:
+		p.Busy = true
+		p.Heading = "AWS is retrying your installation."
+		p.Description = "A new attempt is running in AWS after the earlier stop. This page updates when it reports progress."
+		p.WaitLabel = "Waiting for AWS to report progress"
+	case !p.Authorized:
+		p.Heading = "Continue from your AWS setup stack."
+	case !p.Selected && p.Candidate != nil:
+		p.Heading = "Is this the right GitHub account?"
+		p.Description = "Confirm where you want to create and install the GitHub App."
+		p.Action, p.Next = "Check the account below and choose Use this account.", "MAR prepares your GitHub App setup in AWS."
+	case !p.Selected:
+		p.Heading = "Connect your repositories."
+		p.Description = "Choose the personal account or organization whose repositories you want MAR to review."
+		p.Action, p.Next = "Use your personal account or look up an organization.", "Confirm the GitHub account, then install the App on GitHub."
+	case p.Onboarding != "":
+		p.Heading = "Install your GitHub App."
+		p.Description = "MAR is ready to create a private GitHub App for @" + p.Owner.Login + ". You approve App creation and choose its repositories on GitHub."
+		p.Action, p.Next = "Choose Install GitHub App, then approve App creation and repository access on GitHub.", "Return to this tab after approval. MAR verifies the connection automatically."
+	case p.Active:
+		p.Busy = true
+		p.Heading = "Preparing GitHub App setup."
+		p.Description = "Your choice of @" + p.Owner.Login + " is saved. MAR is preparing the App configuration in your AWS account."
+		p.Action, p.Next = "None.", "An Install GitHub App button appears here. You’ll approve App creation and repository access on GitHub."
+		p.WaitLabel = "Preparing the GitHub App configuration"
+	default:
+		p.Heading = "Resume GitHub setup."
+	}
+	p.Steps, p.StepLabel = branding.Steps(current, done), branding.StepLabel(current, done)
+}
+
+//go:embed browser.html
+var browserHTML string
+
+//go:embed setup.css
+var setupCSS []byte
+
+//go:embed browser.js
+var browserScript []byte
+
+var browserPageTemplate = template.Must(template.New("browser-setup").Parse(browserHTML + branding.Templates + branding.Journey))
 
 func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-	p := browserPage{Title: "Connect GitHub"}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	if r.URL.Path == "/setup/status.js" && r.Method == "GET" {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = w.Write(browserScript)
+		return
+	}
+	p := browserPage{Kind: "User", Region: os.Getenv("AWS_REGION")}
+	for _, attr := range logctx.Attrs(r.Context()) {
+		if attr.Key == "request_id" {
+			p.RequestID = attr.Value.String()
+		}
+	}
 	render := func(status int) {
+		p.ResponseStatus = status
+		p.view()
+		slog.InfoContext(r.Context(), "browser_setup_response", "method", r.Method, "route", r.URL.Path, "response_status", status, "authorized", p.Authorized, "selected", p.Selected, "phase", p.Progress.Phase, "workflow_status", p.WorkflowStatus, "workflow_active", p.Active, "github_link_ready", p.Onboarding != "", "workspace_ready", p.WorkspaceReady, "finish_requested", p.FinishRequested)
 		w.WriteHeader(status)
 		if err := browserPageTemplate.Execute(w, p); err != nil {
 			slog.ErrorContext(r.Context(), "browser_setup_render_failed", "reason", "template_failed")
@@ -130,13 +320,22 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	failed := func(err error) {
 		slog.ErrorContext(r.Context(), "browser_setup_failed", errorAttrs(err)...)
 		p.Message = "Installation state could not be checked. Retry shortly; if it persists, inspect the setup logs in AWS."
+		p.Retry = r.Method == http.MethodGet
 		render(503)
 	}
 	if r.URL.Path != "/setup" && r.URL.Path != "/setup/lookup" && r.URL.Path != "/setup/owner" {
 		http.NotFound(w, r)
 		return
 	}
+	p.ReadOnly = h.Final
+	if r.URL.Query().Has("token") {
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	}
 	if err := ReadSetup(r.Context(), h.Parameters, "progress", &p.Progress); err != nil {
+		if errors.Is(err, management.ErrMissing) && h.Final {
+			http.Redirect(w, r, "/", 303)
+			return
+		}
 		if errors.Is(err, management.ErrMissing) {
 			p.Message = "Setup has not started. Continue from the installation stack in AWS."
 			render(503)
@@ -146,15 +345,28 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Message = p.Progress.Message
+	if p.Progress.Phase == "complete" && r.Method == http.MethodGet && r.URL.Query().Has("token") {
+		// Completion is public. Remove the setup bearer from the address bar
+		// without redeeming or judging it.
+		http.Redirect(w, r, "/setup", 303)
+		return
+	}
+	if h.Final && r.Method != http.MethodGet {
+		// Setup choices belong to bootstrap; the full function only reports.
+		w.Header().Set("Allow", "GET")
+		p.Message = "Setup changes are no longer accepted here. Continue in your MAR dashboard."
+		render(405)
+		return
+	}
 	p.Active = false
 	var status string
 	if h.Status != nil {
-		var err error
-		status, err = h.Status(r.Context())
+		build, err := h.Status(r.Context())
 		if err != nil {
 			failed(err)
 			return
 		}
+		status, p.Running = build.State, build.Running
 		p.Active = status == "RUNNING"
 		if status == "FAILED" || status == "TIMED_OUT" || status == "ABORTED" {
 			p.WorkflowStatus = status
@@ -162,17 +374,27 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if status == "START_UNCONFIRMED" {
 			p.Unconfirmed = true
-			p.Message = "AWS has not confirmed an installation start. Inspect the workflow and build logs. For GitHub setup, use Reconcile GitHub setup below to retry its saved execution. For installation completion, open the workspace and choose Complete installation to reconcile that saved request. Do not manually start a different execution."
+			p.Message = "AWS has not confirmed an installation start. Inspect the workflow and build logs. For GitHub setup, use Reconcile GitHub setup below to retry its saved execution. For installation completion, open your MAR dashboard and choose Finish setup to reconcile that saved request. Do not manually start a different execution."
 		}
 		if status == "WORKFLOW_MISSING" {
 			p.Message = "The installation workflow no longer exists. Check the setup stack in CloudFormation. If it is ROLLBACK_COMPLETE, delete only that rolled-back setup stack, then open your saved installation in MAR and choose Retry installation. Keep the separate application and storage stacks."
 		}
 	}
 	if p.Progress.Phase == "complete" {
-		p.Title = "AWS installation complete"
-		p.Message = "Sign in to connect your reviewers, choose normalization and combination agents, and connect your MAR account. A connection check does not start a review."
 		render(200)
 		return
+	}
+	// Finish setup is confirmed for this release before the final workflow
+	// reports progress, so the page shows that work rather than the step
+	// before it.
+	if p.Progress.Phase == "confirm_installation" || p.Progress.Phase == "failed" || p.Progress.Phase == "paused" {
+		var confirmation string
+		err := ReadSetup(r.Context(), h.Parameters, "complete", &confirmation)
+		if err != nil && !errors.Is(err, management.ErrMissing) {
+			failed(err)
+			return
+		}
+		p.FinishRequested = err == nil && confirmation != "" && confirmation == p.Progress.Release
 	}
 	var attempt BrowserAttempt
 	if err := ReadSetup(r.Context(), h.Parameters, "attempt", &attempt); err != nil {
@@ -213,7 +435,6 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	token := r.URL.Query().Get("token")
 	if token != "" {
-		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Method != "GET" || !statePattern.MatchString(token) || expired || subtle.ConstantTimeCompare([]byte(SetupDigest(token)), []byte(attempt.Digest)) != 1 {
 			p.Message = "This setup link is invalid. Open ContinueSetup in your AWS setup stack Outputs."
 			if expired {
@@ -229,9 +450,12 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c, err := r.Cookie(setupCookie)
 	p.Authorized = status != "WORKFLOW_MISSING" && err == nil && statePattern.MatchString(c.Value) && !expired && subtle.ConstantTimeCompare([]byte(SetupDigest(c.Value)), []byte(attempt.Digest)) == 1
 	if !p.Authorized {
-		p.Title = "Installation progress"
 		if expired {
 			p.Message = expiredMessage
+		} else if status != "START_UNCONFIRMED" && status != "WORKFLOW_MISSING" && !h.Final && !p.FinishRequested && p.Progress.Phase != "confirm_installation" && p.Progress.Phase != "completing" {
+			// Only GitHub setup needs this browser's authorization; the
+			// read-only function and later steps never do.
+			p.Message += " Open ContinueSetup in your AWS setup stack Outputs to authorize this browser and continue GitHub setup."
 		}
 		if r.Method != "GET" {
 			if !expired && status != "START_UNCONFIRMED" && status != "WORKFLOW_MISSING" {
@@ -254,6 +478,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Selected = err == nil
+	p.Owner = selected
 	var state string
 	err = ReadSetup(r.Context(), h.Parameters, "onboarding", &state)
 	if err == nil && statePattern.MatchString(state) {
@@ -289,6 +514,13 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Selected {
 		if r.URL.Path == "/setup/owner" && r.PostForm.Get("retry") == "yes" && h.Start != nil {
+			if p.Active {
+				// A stale page offered Resume; show the running setup instead.
+				slog.InfoContext(r.Context(), "browser_setup_resume_skipped", "reason", "workflow_running", "phase", p.Progress.Phase)
+				http.Redirect(w, r, "/setup", 303)
+				return
+			}
+			slog.InfoContext(r.Context(), "browser_setup_resume_requested", "phase", p.Progress.Phase)
 			if err := h.Start(r.Context()); err != nil {
 				failed(err)
 				return
@@ -300,6 +532,17 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		render(409)
 		return
 	}
+	p.Kind = r.PostForm.Get("kind")
+	// The lookup form names the organization separately from the fixed
+	// personal owner; the confirmation form carries either as owner.
+	organization := r.PostForm.Get("owner")
+	if r.PostForm.Has("organization") {
+		organization = r.PostForm.Get("organization")
+	}
+	organization = strings.TrimSpace(organization)
+	if p.Kind == "Organization" {
+		p.OrganizationName = organization
+	}
 	var candidate management.User
 	if r.PostForm.Get("kind") == "User" {
 		if !strings.EqualFold(strings.TrimSpace(r.PostForm.Get("owner")), p.Identity.Admin.Login) {
@@ -309,7 +552,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		candidate = p.Identity.Admin
 	} else if r.PostForm.Get("kind") == "Organization" {
-		candidate, p.ProfileRecovery, err = h.organization(r.Context(), strings.TrimSpace(r.PostForm.Get("owner")), p.Identity.Release)
+		candidate, p.ProfileRecovery, err = h.organization(r.Context(), organization, p.Identity.Release)
 	} else {
 		p.Message = "Choose a personal account or an organization."
 		render(400)
@@ -348,6 +591,8 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failed(err)
 		return
 	}
+	p.Selected = true
+	p.Owner = Owner{ID: candidate.ID, Login: candidate.Login, Type: candidate.Type}
 	if h.Start != nil {
 		if err := h.Start(r.Context()); err != nil {
 			failed(err)

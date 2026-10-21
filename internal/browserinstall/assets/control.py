@@ -8,9 +8,10 @@ import json
 import os
 import re
 import time
+import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError
 from botocore.config import Config
 
@@ -75,7 +76,9 @@ def stamp():
 
 
 def progress(phase, message, release, **extra):
-    write("progress", dict(phase=phase, message=message, release=release, updated=stamp(), **extra), True)
+    updated = stamp()
+    write("progress", dict(phase=phase, message=message, release=release, updated=updated, **extra), True)
+    print(json.dumps({"event": "installer_progress_updated", "phase": phase, "updated": updated}), file=sys.stderr)
 
 
 def control():

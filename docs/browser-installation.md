@@ -63,7 +63,7 @@ scope and remaining billing/PR-page work are in the
 5. Create/install the customer-owned GitHub App. Credentials return directly to
    customer AWS. The approved opaque installation identity is retained in customer
    SecureString storage so linking retrieves its saved declaration. Sign in through that App as the approved numeric administrator
-   and choose **Complete installation**.
+   and choose **Finish setup**.
 6. Connect providers for enabled reviewers and independently selected normalization
    and combination agents, configure settings, and connect the MAR account using
    the existing dashboard flows. Saved defaults/overrides/catalog behavior stays
@@ -432,7 +432,17 @@ purpose for the new grant. The launch grant alone also stores a separately label
 renewal-proof verifier, which only lets that installation's starter-derived proof
 request an owner-approved renewal. No secret is returned by account progress APIs.
 
-A private customer-owned Lambda runs once a minute, reads canonical SSM progress
+A private customer-owned Lambda is scheduled once a minute. During automatic AWS
+work (`starting`, `verifying_administrator`, `downloading`, `installing`,
+`connecting_github`, `completing`) it takes up to six samples ten seconds apart
+within a bounded invocation, as it does for `connect_github` until that report
+carries the private setup link (for at most ten minutes after the phase was
+reported, after which it falls back to the heartbeat) and before setup records exist; phases that
+wait on the user or on recovery report once per run, which keeps the heartbeat
+inside the three-minute freshness rule. A report MAR declines as superseded
+keeps the run sampling the newest state.
+Failed runs are not retried asynchronously (`MaximumRetryAttempts: 0`); the next
+scheduled run retries instead, without reserved concurrency. It reads canonical SSM progress
 and sends only installation/release identity, an allowlisted stage, the SSM
 parameter version and the observation timestamp to fixed
 `POST /api/installation-downloads/status`. It sends no AWS account number,
@@ -444,9 +454,13 @@ server-receipt time as a heartbeat. The reporting capability is distinct from
 Clerk licensing-key scopes. Signed-in installation owners read safe progress
 through `GET /api/account/installations/{id}/progress`.
 
-Reporting failures produce actionable logs and retry on the next scheduled run,
-independently of deployment. The reporter records successful delivery privately
-and disables its own schedule after acknowledged terminal AWS completion.
+Reporting failures produce actionable logs and retry at the next sample or scheduled run,
+independently of deployment. The reporter records only accepted deliveries
+privately, never moving that receipt backward. A report MAR declines because it
+already holds a newer sequence (for example, from an overlapping invocation) is
+superseded: nothing is recorded and the next sample reports the newest canonical
+state. The schedule is disabled only after this exact completion sequence was
+accepted and is still the newest canonical progress.
 Unknown, unavailable and stale progress never proves completion or failure.
 When bootstrap verifies the dashboard, the worker seals its URL for the launching
 browser (`internal/browserinstall/handoff.go`, `website/lib/setup-handoff.ts`):
@@ -455,16 +469,90 @@ the associated data binds purpose, installation and release. The reporter forwar
 only that opaque envelope with its next report. The guided install page keeps the
 setup token in that tab's session storage, decrypts a fresh `github_setup` report,
 checks installation, release, expiry and an `https` Lambda URL in the selected
-region, then opens `/setup?token=` after a 20-second countdown announced once,
-which **Stay on this page** cancels; Continue opens it immediately. Report age and
+region, then enables **Continue** to open `/setup?token=`. It stays on the status
+page until the user chooses Continue; background updates never navigate. Report age and
 sealed expiry use MAR's `server_time` plus the larger of monotonic and wall-clock
 elapsed time, never absolute device time, so OS sleep fails closed until a fresh
 response.
-It opens automatically once per launch and only in a visible tab. An authentic
+An authentic
 link past its sealed deadline is reported as expired; any other failed check
 shows the Outputs → ContinueSetup fallback instead.
-The website polls while setup is active and points to Outputs → ContinueSetup
+The guided installation polls every five seconds while setup is active (other
+account views every fifteen), pauses while the tab is hidden and checks again
+whenever it is shown again, exposes a manual
+refresh with its result and check time, and points to Outputs → ContinueSetup
 for authoritative detailed progress and recovery. `aws_complete` confirms AWS
 infrastructure completion only; provider configuration, stage-agent choices and
 MAR account connection remain separate steps. Releases without the reporter
 explicitly direct users to AWS rather than fabricating live progress.
+
+
+The guided status page labels its time bars as estimates, measured from the
+2026-10-20 installation's canonical progress history: `starting` took 5.27 s
+(budget from 6 s) and the website `installing` stage, from the administrator check
+to `connect_github`, took 159.52 s (160 s). Before AWS reports, the stack-creation
+time is unknown, so the page shows only a waiting label with no estimate. A phase
+budget is 1.5 times its measured duration;
+the bar reaches 75% after 75% of the measured duration, then slows and holds below
+100% until AWS confirms the next phase. Overruns say they are taking longer than
+estimated. Human-controlled GitHub steps have no fabricated time estimate. The
+final infrastructure step has a live activity indicator until a completed-run
+sample is available. If the guided tab verified the private setup page, AWS
+completion offers **Open your MAR →** to that dashboard's origin (never the setup
+token); otherwise it points to the setup stack's ContinueSetup output.
+
+The website status page and the private AWS pages (setup, GitHub App and
+dashboard sign-in/Finish setup) share one wizard layout with three overall
+steps: Prepare AWS, Connect GitHub and Finish setup. Steps are marked complete
+only from reported state; old or unavailable status marks the rest unconfirmed.
+Each completed step (AWS ready, GitHub verified) stays until the user chooses
+**Continue →**; nothing navigates automatically.
+
+On the private setup page, a personal App is fixed to the approved administrator;
+only an organization name is entered and looked up. The initial form omits status
+notices and refresh controls until setup work or recovery makes them useful. A
+fixed form-feedback slot shows lookup errors; lookup updates the step text and
+confirmation card in place, holding the entered account (disabled) until it is
+confirmed or **Choose a different account** releases it. **Install GitHub App ↗**
+opens the GitHub App pages in another tab while this page keeps polling; it stays
+the same action until GitHub connects. A Resume from a stale page while the
+workflow runs shows the running setup instead of starting work. After GitHub
+connects, **Continue →** opens the dashboard sign-in. **Finish setup** there starts
+the final workflow and returns to the setup page, which follows it (for any
+browser, without setup authorization) and shows **Open your MAR →** when AWS
+reports completion. The final update replaces the bootstrap function with the
+full dashboard before the installer reports completion; the full function keeps
+serving `/setup` read-only (no setup forms or POSTs) from least-privilege reads
+of the setup progress records and installer workflow status, so the same page
+keeps following the work and then confirms completion. Installations without
+browser setup records still redirect `/setup` to the dashboard. A refresh that
+returns anything other than an installation page is reported as unconfirmed.
+A failed automatic check, including a transient 503 installation page, keeps the
+current view and focus, reports the failed check and keeps polling; the 503 page
+itself keeps refreshing without JavaScript. Step changes are announced through
+a polite live region outside the replaced content and update the page title;
+routine checks are not announced and never move focus. Refresh during an
+in-flight check reloads the page. A form submitted during a check cancels that
+check and is sent once; the latest submission wins. Automatic refresh never
+reloads over the owner form; that view asks the user to reload to check progress. Steps follow reported phases only: before the
+dashboard exists the page stays on Prepare AWS, and unknown phases confirm no
+step. Installer progress records the Step Functions execution that wrote it,
+and a stop is recorded while that execution is still shutting down. A stop is
+shown as needing attention until AWS reports it finished; only a different
+running execution (a retry, or Finish setup after GitHub) is shown as running
+work. A completion that a later workflow left needing attention stays on Finish
+setup. Without JavaScript, active pages refresh
+automatically.
+
+If the final workflow fails after Finish setup was confirmed for the release,
+the page stays on Finish setup (AWS and GitHub complete) and never offers
+**Resume GitHub setup**, which cannot start that work. The bootstrap function
+links to the dashboard, where the owner-only, CSRF-protected Finish setup retries
+it; the read-only full function instead points to the setup stack, workflow and
+build logs. Opening a setup link after completion redirects to `/setup` without
+the token, without redeeming or validating it. The unsigned bootstrap dashboard
+shows Connect GitHub as complete only once the GitHub App installation is
+verified.
+Request logs correlate setup responses, workflow starts/reuse and HTTP outcomes
+with the AWS request IDs shown as support references. They exclude query strings,
+setup cookies, OAuth codes and private onboarding links.

@@ -984,6 +984,41 @@ test("management is limited to sign-in, repository checks and provider connectio
       `auth-handoff/ui-${provider}/*/response`,
     );
   expect(JSON.stringify(start)).not.toContain("ReviewMachine");
+  // After the final browser-installation update replaces bootstrap, the
+  // installation page still reads installer progress and workflow state. A
+  // missing grant would end the wizard before AWS reports completion.
+  const setupStatements = statements.filter((s) =>
+    JSON.stringify(s.Resource).includes("multi-agent-reviewer/setup/"),
+  );
+  expect(setupStatements.flatMap(actionsOf)).toEqual(
+    setupStatements.map(() => "ssm:GetParameter"),
+  );
+  for (const key of [
+    "progress",
+    "complete",
+    "attempt",
+    "cache",
+    "identity",
+    "selection",
+    "onboarding",
+    "workflow",
+    "execution",
+  ])
+    expect(JSON.stringify(setupStatements)).toContain(
+      `multi-agent-reviewer/setup/${key}"`,
+    );
+  for (const secret of ["download-authorization", "control", "setup/*"])
+    expect(JSON.stringify(setupStatements)).not.toContain(secret);
+  for (const [action, resource] of [
+    ["states:ListExecutions", ":stateMachine:MultiAgentReviewerInstaller"],
+    ["states:ListExecutions", ":stateMachine:MarBrowserInstaller"],
+    ["states:DescribeExecution", ":execution:MultiAgentReviewerInstaller:*"],
+    ["states:DescribeExecution", ":execution:MarBrowserInstaller:*"],
+  ])
+    expect(
+      JSON.stringify(statements.filter((s) => actionsOf(s).includes(action))),
+    ).toContain(resource);
+  expect(JSON.stringify(start)).not.toContain("Installer");
   // The internet-facing console can never touch review-progress admission
   // claims in the shared table, whatever its allowed actions.
   const table = entries.find(([, r]) => r.Type === "AWS::DynamoDB::Table")![0];

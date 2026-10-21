@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -47,5 +48,15 @@ func TestProductionAdapterSavesTwentyUIShapedReviewerEntries(t *testing.T) {
 				t.Fatal("oversized request not rejected")
 			}
 		})
+	}
+}
+
+// A handler that writes nothing responds 200, and the request log records
+// that effective status rather than an unset one.
+func TestFunctionURLLogsEffectiveStatus(t *testing.T) {
+	logs := captureLogs(t)
+	response, err := FunctionURL(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))(context.Background(), events.LambdaFunctionURLRequest{RawPath: "/setup", RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "GET"}}})
+	if err != nil || response.StatusCode != 200 || !strings.Contains(logs.buf.String(), `"response_status":200`) {
+		t.Fatalf("status %d err %v logs %s", response.StatusCode, err, logs.buf.String())
 	}
 }

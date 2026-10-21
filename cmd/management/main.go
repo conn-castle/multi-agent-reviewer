@@ -99,15 +99,17 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
+	// The installer workflow's state, read by both function modes.
+	setupStatus := func(ctx context.Context) (githubonboarding.BuildStatus, error) {
+		var identity githubonboarding.BrowserIdentity
+		if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
+			return githubonboarding.BuildStatus{}, err
+		}
+		return githubonboarding.BrowserBuildStatus(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release)
+	}
 	if getenv("MAR_BOOTSTRAP") == "1" {
 		h.Bootstrap = true
-		h.Setup = githubonboarding.BrowserSetup{Parameters: p, GitHub: management.NewGitHub(), Status: func(ctx context.Context) (string, error) {
-			var identity githubonboarding.BrowserIdentity
-			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
-				return "", err
-			}
-			return githubonboarding.BrowserBuildStatus(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release)
-		}, Start: func(ctx context.Context) error {
+		h.Setup = githubonboarding.BrowserSetup{Parameters: p, GitHub: management.NewGitHub(), Status: setupStatus, Start: func(ctx context.Context) error {
 			var identity githubonboarding.BrowserIdentity
 			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
 				return err
@@ -162,6 +164,9 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		}
 		return h, nil
 	}
+	// The final AWS update replaces bootstrap before it reports completion;
+	// the installation page keeps reporting that work, read-only.
+	h.Setup = githubonboarding.BrowserSetup{Parameters: p, Status: setupStatus, Final: true}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
 	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {
 		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: sfn.NewFromConfig(cfg), Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {

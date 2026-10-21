@@ -1,0 +1,640 @@
+@font-face {
+  font-family: Inter;
+  src: url("/fonts/inter-variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: Sora;
+  src: url("/fonts/sora-variable.ttf") format("truetype");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: STIX;
+  src: url("/fonts/STIXTwoText-Regular.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+/* Private AWS installation pages. Mirrors the website installation wizard
+   (website/app/globals.css, "journey") so both origins read as one flow. */
+:root {
+  color-scheme: light;
+  --ink: #292b27;
+  --muted: #575c54;
+  --paper: #fff;
+  --line: #dce0d6;
+  --coral: #923f30;
+  --soft: #faf1e9;
+  --green: #3f6342;
+  --serif: STIX, Georgia, serif;
+  --sans: Inter, Arial, sans-serif;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 18px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+body > header,
+body > main,
+body > footer {
+  max-width: 1138px;
+  margin: auto;
+  padding-inline: 64px;
+}
+body > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-block: 26px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.brand img {
+  width: 58px;
+  height: 58px;
+  flex: none;
+}
+.wordmark {
+  font: 650 25px/1.08 Sora, var(--sans);
+  letter-spacing: -0.7px;
+}
+.wordmark span {
+  display: block;
+}
+.site-label {
+  font-size: 14px;
+  color: var(--muted);
+}
+body > main {
+  padding-block: 22px 0;
+}
+body > footer {
+  display: flex;
+  gap: 18px;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--muted);
+}
+body > footer > div {
+  display: flex;
+  gap: 18px;
+  justify-content: space-between;
+  width: 100%;
+  border-top: 1px solid var(--line);
+  padding-block: 22px;
+  margin-top: 45px;
+}
+a {
+  color: var(--coral);
+  text-underline-offset: 4px;
+}
+:focus-visible {
+  outline: 3px solid #b66e4d;
+  outline-offset: 4px;
+}
+p {
+  margin: 0 0 16px;
+}
+h1 {
+  font: 400 clamp(32px, 4vw, 44px)/1.15 var(--serif);
+  letter-spacing: -0.8px;
+  margin: 0 0 12px;
+}
+.overline {
+  font: 600 12px/1.5 var(--sans);
+  color: var(--coral);
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  margin: 0 0 10px;
+}
+.intro {
+  color: var(--muted);
+  font-size: 18px;
+  margin: 0 0 24px;
+}
+.context {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 16px;
+  padding: 18px 22px;
+  margin: 0 0 26px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.context dt {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.context dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.panel {
+  padding: 28px 32px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fffefa;
+}
+.milestones {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px;
+  list-style: none;
+  padding: 0 0 26px;
+  margin: 0;
+  border-bottom: 1px solid var(--line);
+}
+.milestones li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1.35;
+}
+.milestones li.active {
+  color: var(--ink);
+  font-weight: 600;
+}
+.milestones small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 4px;
+}
+.step-number {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--paper);
+  font-size: 15px;
+}
+.milestones li.active .step-number {
+  border-color: var(--coral);
+  background: var(--coral);
+  color: #fff;
+}
+.milestones li.done .step-number {
+  border-color: #cbd5be;
+  background: #edf1e6;
+  color: var(--green);
+}
+.current {
+  padding-top: 28px;
+}
+.step-label {
+  font-size: 13px;
+  color: var(--coral);
+  font-weight: 600;
+  margin: 0 0 9px;
+}
+.current h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font: 400 clamp(26px, 3vw, 33px)/1.2 var(--serif);
+  letter-spacing: -0.3px;
+  margin: 0 0 14px;
+}
+.description {
+  font-size: 18px;
+  line-height: 1.6;
+  color: var(--muted);
+  max-width: 760px;
+  margin: 0 0 22px;
+}
+.guidance {
+  margin: 0;
+  border-block: 1px solid var(--line);
+}
+.guidance > div {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 20px;
+  padding: 16px 0;
+}
+.guidance > div + div {
+  border-top: 1px solid var(--line);
+}
+.guidance dt {
+  font-size: 14px;
+  color: var(--muted);
+  font-weight: 600;
+  padding-top: 2px;
+}
+.guidance dd {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  font-size: 17px;
+  line-height: 1.55;
+  margin: 0;
+}
+.guidance svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--coral);
+}
+.spinner {
+  width: 19px;
+  height: 19px;
+  flex: none;
+  border: 2px solid #dfd4c1;
+  border-top-color: var(--coral);
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+.check {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  color: var(--green);
+  font: 600 24px var(--sans);
+}
+.wait {
+  margin: 25px 0 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+.actions {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 24px 0 0;
+}
+.actions p {
+  font-size: 14px;
+  color: var(--muted);
+  margin: 0;
+  max-width: 380px;
+}
+/* Flex centering keeps labels vertically centered in every button. */
+button,
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 14px 24px;
+  background: var(--coral);
+  color: #fff;
+  border: 1px solid var(--coral);
+  border-radius: 100px;
+  font: 600 17px/1 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+button:hover,
+.button:hover {
+  background: #733428;
+}
+.secondary {
+  background: #fff;
+  color: var(--ink);
+  border-color: #b7bdb0;
+}
+.secondary:hover {
+  background: #f0f2e9;
+}
+button:disabled,
+[aria-disabled="true"] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.text-button {
+  border: 0;
+  background: none;
+  color: var(--coral);
+  padding: 8px 0;
+  min-height: 0;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  font: 500 14px/1.4 var(--sans);
+}
+.text-button:hover {
+  background: none;
+}
+.quiet-note,
+.muted,
+.field-help {
+  font-size: 14px;
+  color: var(--muted);
+}
+.quiet-note {
+  max-width: 760px;
+  margin: 16px 0 0;
+}
+.owner {
+  margin-top: 28px;
+}
+.owner h3 {
+  font: 600 20px/1.3 var(--sans);
+  margin: 0 0 8px;
+}
+.owner > p {
+  font-size: 16px;
+  color: var(--muted);
+  margin: 0 0 16px;
+}
+fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.owner-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+}
+.owner-fields > div {
+  min-width: 0;
+}
+.owner label {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  margin: 18px 0 7px;
+}
+.owner-fields :is(input, select, output) {
+  display: block;
+  width: 100%;
+  height: 50px;
+  border: 1px solid #bfc4b6;
+  border-radius: 7px;
+  background: #fff;
+  padding: 12px 15px;
+  font: 16px/1.4 var(--sans);
+  color: var(--ink);
+}
+.owner-fields select {
+  padding-right: 40px;
+}
+/* The personal owner is fixed to the approved administrator. */
+.owner-fields output {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: #eceee7;
+  border-color: #d2d7ca;
+  color: #70766b;
+  font-weight: 600;
+}
+.owner-fields output svg {
+  flex: none;
+}
+.owner fieldset:disabled :is(input, select) {
+  background: #eceee7;
+  color: #70766b;
+  border-color: #d2d7ca;
+  -webkit-text-fill-color: #70766b;
+  cursor: not-allowed;
+  opacity: 1;
+}
+/* Only the field for the chosen owner type is shown, with or without JS. */
+.owner-fields:has(option[value="Organization"]:checked) .owner-personal,
+.owner-fields:has(option[value="User"]:checked) .owner-organization,
+.owner:has(option[value="Organization"]:checked) .for-user,
+.owner:has(option[value="User"]:checked) .for-organization {
+  display: none;
+}
+.owner fieldset:disabled .form-actions {
+  display: none;
+}
+.field-help {
+  margin: 8px 0 0;
+}
+.form-actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 22px;
+}
+.form-actions button {
+  min-inline-size: 170px;
+}
+/* Action feedback keeps a fixed slot so checks never shift the form. */
+.form-feedback {
+  min-block-size: 1lh;
+  margin-top: 10px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.form-feedback:not(:empty) {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--ink);
+}
+.form-feedback.error:not(:empty) {
+  background: #fbeee9;
+  color: #7b3426;
+  border: 1px solid #e3b7aa;
+}
+.account-result {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr);
+  gap: 14px;
+  padding-top: 24px;
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+}
+.account-icon {
+  display: grid;
+  place-items: center;
+  background: var(--soft);
+  border-radius: 50%;
+  height: 46px;
+  font-size: 23px;
+  color: var(--coral);
+}
+.account-result h3 {
+  font: 600 18px/1.4 var(--sans);
+  margin: 0;
+}
+.account-result p {
+  font-size: 15px;
+  margin: 4px 0;
+  color: var(--muted);
+}
+.account-result .actions {
+  grid-column: 1 / -1;
+  margin: 6px 0 0;
+}
+.selected {
+  font-size: 14px;
+  color: var(--muted);
+  margin: 24px 0 0;
+  overflow-wrap: anywhere;
+}
+.attention {
+  margin-top: 22px;
+  padding: 16px 18px;
+  border: 1px solid #e3b7aa;
+  border-radius: 10px;
+  background: #fbeee9;
+  color: #5d2a20;
+  font-size: 16px;
+}
+.attention p:last-child {
+  margin-bottom: 0;
+}
+.status-footer {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 24px;
+}
+.status-footer p {
+  min-block-size: 1lh;
+  flex: 1 1 180px;
+  margin: 0;
+  font-size: 13px;
+}
+.status-footer .check-error {
+  color: var(--coral);
+}
+details {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  margin-top: 26px;
+  font-size: 14px;
+  color: var(--muted);
+}
+summary {
+  cursor: pointer;
+  color: var(--ink);
+}
+details p {
+  margin: 14px 0 0;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.support-reference {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  margin: 18px 0 0;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}
+@media (max-width: 700px) {
+  /* Status lines wrap here; reserve both lines so checks never shift. */
+  .status-footer p {
+    min-block-size: 2lh;
+  }
+  body > header,
+  body > main,
+  body > footer {
+    padding-inline: 20px;
+  }
+  .brand img {
+    width: 44px;
+    height: 44px;
+  }
+  .wordmark {
+    font-size: 20px;
+  }
+  .site-label {
+    font-size: 12px;
+  }
+  .context {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  }
+  .panel {
+    padding: 22px;
+  }
+  .milestones {
+    gap: 10px;
+  }
+  .milestones li {
+    align-items: flex-start;
+    flex-direction: column;
+    font-size: 14px;
+    gap: 8px;
+  }
+  .step-number {
+    width: 29px;
+    height: 29px;
+  }
+  .guidance > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+  .guidance dd {
+    font-size: 16px;
+  }
+  .description {
+    font-size: 17px;
+  }
+  .owner-fields {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .actions,
+  .form-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .actions .button,
+  .actions button:not(.text-button),
+  .form-actions button {
+    width: 100%;
+  }
+  .current h2 {
+    align-items: flex-start;
+  }
+  .spinner {
+    margin-top: 6px;
+  }
+  body > footer > div {
+    flex-direction: column;
+    gap: 4px;
+  }
+}

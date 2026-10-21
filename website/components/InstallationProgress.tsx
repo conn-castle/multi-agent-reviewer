@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   InstallationProgress as Progress,
   InstallationStage,
@@ -44,7 +44,7 @@ const stages: Record<
   confirm_installation: {
     step: 2,
     title: "GitHub is connected",
-    next: "Sign in to your AWS dashboard with the approved administrator, then choose Complete installation.",
+    next: "Sign in to your AWS dashboard with the approved administrator and finish setup there.",
   },
   completing: {
     step: 2,
@@ -62,63 +62,6 @@ const stages: Record<
     next: "Open Outputs → ContinueSetup in your existing AWS setup stack. Read the recovery action and choose Resume after correcting the problem. Keep existing stacks and data.",
   },
 };
-// Guide-only action and timing per reported stage. Timing is limited to what
-// is known: the AWS reporter sends about once a minute; phase durations vary
-// and have no measured estimate. The guide handles how to reach each page.
-const reporting =
-  "AWS reports progress about once a minute. How long this step takes varies.";
-const guidance: Record<InstallationStage, { action: string; next: string }> = {
-  setup_started: {
-    action: "None. AWS is preparing your installation.",
-    next: `${reporting} Next, AWS verifies the administrator and installs your dashboard.`,
-  },
-  installing: {
-    action:
-      "None. AWS is verifying the administrator and installing your dashboard.",
-    next: `${reporting} Next, your private setup page becomes ready for connecting GitHub.`,
-  },
-  github_setup: {
-    action: "Connect GitHub on your private AWS setup page.",
-    next: "Setup waits for you to connect GitHub there.",
-  },
-  github_connecting: {
-    action: "Finish any GitHub prompts on your private AWS setup page.",
-    next: "This page moves on when AWS reports that GitHub is connected.",
-  },
-  confirm_installation: {
-    action:
-      "Sign in to your private AWS setup page as the approved administrator and choose Complete installation.",
-    next: "AWS finishes the installation after you choose Complete installation.",
-  },
-  completing: {
-    action: "None. AWS is installing the review infrastructure.",
-    next: reporting,
-  },
-  aws_complete: {
-    action:
-      "In your AWS dashboard, connect review providers, choose agents and connect your MAR account.",
-    next: "AWS installation is finished. These remaining steps are yours and aren’t tracked here.",
-  },
-  needs_attention: {
-    action:
-      "Open the setup stack’s Outputs → ContinueSetup, read the recovery action, fix the problem and choose Resume.",
-    next: "Installation stays paused until you resume it.",
-  },
-};
-
-// The seven normal phases the customer's AWS reporter can send, in order.
-// needs_attention is not a milestone: it pauses progress at an unknown point,
-// and AWS completion does not confirm provider or account setup.
-const milestones: [InstallationStage, string][] = [
-  ["setup_started", "Setup started"],
-  ["installing", "Installing in AWS"],
-  ["github_setup", "Ready for GitHub"],
-  ["github_connecting", "Connecting GitHub"],
-  ["confirm_installation", "GitHub connected"],
-  ["completing", "Finishing installation"],
-  ["aws_complete", "AWS install complete"],
-];
-
 // Marks the user's action; the adjacent text carries the meaning.
 export function ActionIcon() {
   return (
@@ -138,84 +81,71 @@ export function ActionIcon() {
   );
 }
 
-// Derived only from the latest canonical report; there is no stored history.
-// historical marks a stale or unrefreshed report as last known, not current.
-export function AwsTimeline({
-  stage,
-  historical = false,
-}: {
-  stage: InstallationStage | null;
-  historical?: boolean;
-}) {
-  const reached = stage ? milestones.findIndex(([key]) => key === stage) : -1;
-  return (
-    <ol className="aws-timeline" aria-label="AWS installation progress">
-      {milestones.map(([key, label], index) => {
-        const done =
-          index < reached || (index === reached && key === "aws_complete");
-        const current = index === reached && !done;
-        const state = done
-          ? "Complete"
-          : current
-            ? historical
-              ? "Last reported"
-              : "In progress"
-            : stage === "needs_attention"
-              ? "Not confirmed"
-              : "Upcoming";
-        return (
-          <li
-            key={key}
-            className={
-              done
-                ? "complete"
-                : current
-                  ? historical
-                    ? "historical"
-                    : "current"
-                  : ""
-            }
-            aria-current={current && !historical ? "step" : undefined}
-          >
-            <span className="aws-timeline-dot" aria-hidden="true" />
-            <span className="aws-timeline-label">{label}</span>
-            <span className={current ? "aws-timeline-state" : "sr-only"}>
-              {state}
-            </span>
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
+export type ProgressState = {
+  progress: Progress | null;
+  error: boolean;
+  checked: boolean;
+  clock: ServerClock | null;
+  refreshing: boolean;
+  supported: boolean | null;
+  // A report older than three minutes by MAR's clock (AWS completion is
+  // durable and never stale).
+  stale: boolean;
+  // When the latest reported phase was first observed, for estimates.
+  phaseStartedAt: number | null;
+  refresh: () => void;
+};
 
-export default function InstallationProgress({
-  installation,
-  onKnown,
-  showSteps = false,
-  timeline = false,
-  onUpdate,
-}: {
-  installation: ContinuingInstallation;
-  onKnown: (known: boolean) => void;
-  showSteps?: boolean;
-  // The guide's AWS phase timeline (the account view keeps its own steps).
-  timeline?: boolean;
-  // Each refresh: the latest report with MAR's clock, or nulls after a
-  // failed refresh.
-  onUpdate?: (progress: Progress | null, clock: ServerClock | null) => void;
-}) {
+// Polls MAR every `interval` ms (and on demand) until AWS completion or an
+// unsupported release, pausing while the tab is hidden and checking again as
+// soon as it is visible. Each result, or a failure, is passed to onUpdate.
+export function useInstallationProgress(
+  installation: ContinuingInstallation,
+  onUpdate?: (progress: Progress | null, clock: ServerClock | null) => void,
+  onKnown?: (known: boolean) => void,
+  interval = 15000,
+): ProgressState {
   const [progress, setProgress] = useState<Progress | null>(null),
     [error, setError] = useState(false),
     [checked, setChecked] = useState(false),
-    [clock, setClock] = useState<ServerClock | null>(null);
-  const [supported, setSupported] = useState<boolean | null>(null);
+    [clock, setClock] = useState<ServerClock | null>(null),
+    [refreshing, setRefreshing] = useState(false),
+    [refreshKey, setRefreshKey] = useState(0),
+    [supported, setSupported] = useState<boolean | null>(null);
+  const phaseStart = useRef<{
+    stage: string;
+    at: number;
+    installation: string;
+  } | null>(null);
   useEffect(() => {
     let current = true;
     let terminal = false;
+    let loading = false;
+    let hidden = document.visibilityState === "hidden";
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
+    const tick = () => {
+      if (document.visibilityState === "hidden") hidden = true;
+      else void load();
+    };
+    // Coming back to the tab (for example from AWS or GitHub) checks at
+    // once, whether or not a timer ran while it was hidden.
+    const visible = () => {
+      if (document.visibilityState === "hidden") {
+        hidden = true;
+        return;
+      }
+      if (!hidden) return;
+      hidden = false;
+      // A check in flight already reports the current state.
+      if (terminal || loading) return;
+      clearTimeout(timer);
+      void load();
+    };
+    document.addEventListener("visibilitychange", visible);
     async function load() {
+      loading = true;
+      setRefreshing(true);
       controller = new AbortController();
       const timeout = setTimeout(() => controller?.abort(), 10000);
       try {
@@ -254,12 +184,22 @@ export default function InstallationProgress({
           };
           terminal =
             !value.supported || value.progress?.stage === "aws_complete";
+          if (
+            value.progress &&
+            (phaseStart.current?.stage !== value.progress.stage ||
+              phaseStart.current?.installation !== installation.id)
+          )
+            phaseStart.current = {
+              stage: value.progress.stage,
+              at: Date.parse(value.progress.observed_at),
+              installation: installation.id,
+            };
           setSupported(value.supported);
           setProgress(value.supported ? value.progress : null);
           setError(false);
           setChecked(true);
           setClock(clock);
-          if (value.supported && value.progress) onKnown(true);
+          if (value.supported && value.progress) onKnown?.(true);
           onUpdate?.(value.supported ? value.progress : null, clock);
         }
       } catch {
@@ -270,7 +210,11 @@ export default function InstallationProgress({
         }
       } finally {
         clearTimeout(timeout);
-        if (current && !terminal) timer = setTimeout(load, 15000);
+        loading = false;
+        if (current) {
+          setRefreshing(false);
+          if (!terminal) timer = setTimeout(tick, interval);
+        }
       }
     }
     void load();
@@ -278,14 +222,51 @@ export default function InstallationProgress({
       current = false;
       clearTimeout(timer);
       controller?.abort();
+      document.removeEventListener("visibilitychange", visible);
     };
-  }, [installation.id, onKnown, onUpdate]);
+  }, [installation.id, onKnown, onUpdate, refreshKey, interval]);
   // Judged when each report arrives, by MAR's clock at that response.
-  const stale =
+  const stale = Boolean(
     progress &&
     clock &&
     progress.stage !== "aws_complete" &&
-    clock.server - Date.parse(progress.received_at) > 180000;
+    clock.server - Date.parse(progress.received_at) > 180000,
+  );
+  return {
+    progress,
+    error,
+    checked,
+    clock,
+    refreshing,
+    supported,
+    stale,
+    phaseStartedAt:
+      progress && phaseStart.current?.installation === installation.id
+        ? phaseStart.current.at
+        : null,
+    refresh: useCallback(() => setRefreshKey((value) => value + 1), []),
+  };
+}
+
+export default function InstallationProgress({
+  installation,
+  onKnown,
+  showSteps = false,
+}: {
+  installation: ContinuingInstallation;
+  onKnown: (known: boolean) => void;
+  showSteps?: boolean;
+}) {
+  const {
+    progress,
+    error,
+    checked,
+    clock,
+    refreshing,
+    supported,
+    stale,
+    refresh,
+  } = useInstallationProgress(installation, undefined, onKnown);
   const status = progress ? stages[progress.stage] : null;
   const reportedStep = status?.step ?? null;
   const historical = Boolean(error || stale);
@@ -299,9 +280,6 @@ export default function InstallationProgress({
 
   return (
     <>
-      {timeline && supported !== false && (
-        <AwsTimeline stage={progress?.stage ?? null} historical={historical} />
-      )}
       {showSteps && (
         <ol
           className="installation-progress-steps"
@@ -364,6 +342,16 @@ export default function InstallationProgress({
           <span className="installation-next-label">Your next step</span>
         )}
         <h2>
+          {supported !== false &&
+            !error &&
+            progress?.stage !== "aws_complete" &&
+            ![
+              "github_setup",
+              "confirm_installation",
+              "needs_attention",
+            ].includes(progress?.stage ?? "") && (
+              <span className="installation-spinner" aria-hidden="true" />
+            )}
           {supported === false
             ? "Live progress isn’t available for this release"
             : error
@@ -375,44 +363,22 @@ export default function InstallationProgress({
                     ? "Waiting for AWS to report setup"
                     : "Checking installation status…"))}
         </h2>
-        {timeline &&
-        supported !== false &&
-        !error &&
-        !stale &&
-        (status || checked) ? (
-          // The guide states the user's action and what happens next; stale,
-          // failed and unsupported states keep their own explanations.
-          <dl className="installation-guidance">
-            <div>
-              <dt>Your action</dt>
-              <dd className="installation-action">
-                <ActionIcon />
-                {status
-                  ? guidance[progress!.stage].action
-                  : "If you haven’t yet, finish approving the stack in AWS and choose Create stack. Then return here for progress."}
-              </dd>
-            </div>
-            <div>
-              <dt>What happens next</dt>
-              <dd>
-                {status
-                  ? guidance[progress!.stage].next
-                  : "AWS starts reporting after the stack is created, about once a minute. No report has arrived yet, so this page can’t confirm that setup has started."}
-              </dd>
-            </div>
-          </dl>
-        ) : (
-          <p>
-            {supported === false
-              ? `This installation uses an older release without automatic progress reporting.${showSteps ? " The steps above show the setup path." : ""} Open the existing setup stack’s Outputs → ContinueSetup for its current status and next action.`
-              : error
-                ? "We could not refresh installation status. Updates will retry automatically; your AWS installation continues independently. Open ContinueSetup for current progress."
-                : stale
-                  ? "The last report is more than three minutes old. Check ContinueSetup for the current state; a delayed update does not mean installation failed."
-                  : (status?.next ??
-                    "After you approve stack creation in AWS, updates appear here once AWS begins reporting. No report has arrived yet, so this page cannot confirm that AWS setup has started.")}
-          </p>
-        )}
+        <p>
+          {supported === false
+            ? `This installation uses an older release without automatic progress reporting.${showSteps ? " The steps above show the setup path." : ""} Open the existing setup stack’s Outputs → ContinueSetup for its current status and next action.`
+            : error
+              ? "We could not refresh installation status. Updates will retry automatically; your AWS installation continues independently. Open ContinueSetup for current progress."
+              : stale
+                ? "The last report is more than three minutes old. Check ContinueSetup for the current state; a delayed update does not mean installation failed."
+                : (status?.next ??
+                  "After you approve stack creation in AWS, updates appear here once AWS begins reporting. No report has arrived yet, so this page cannot confirm that AWS setup has started.")}
+        </p>
+        <RefreshStatus
+          refreshing={refreshing}
+          clock={clock}
+          automatic={supported !== false && progress?.stage !== "aws_complete"}
+          onRefresh={refresh}
+        />
         {progress && (
           <p className="quiet-note">
             Last reported: {status?.title} ·{" "}
@@ -423,5 +389,140 @@ export default function InstallationProgress({
         )}
       </section>
     </>
+  );
+}
+
+// The latest check time and a manual refresh, shared by every status view.
+export function RefreshStatus({
+  refreshing,
+  clock,
+  automatic,
+  onRefresh,
+}: {
+  refreshing: boolean;
+  clock: ServerClock | null;
+  automatic: boolean;
+  onRefresh: () => void;
+}) {
+  return (
+    <div className="installation-refresh">
+      <span className="quiet-note" role="status">
+        {refreshing
+          ? "Checking AWS status…"
+          : clock
+            ? `Checked ${new Date(clock.server).toLocaleTimeString()}`
+            : "Waiting for a status check"}
+        {!refreshing && automatic && " · Updates automatically"}
+      </span>
+      <button
+        className="journey-text-button"
+        type="button"
+        disabled={refreshing}
+        onClick={onRefresh}
+      >
+        {refreshing ? "Refreshing…" : "↻ Refresh status"}
+      </button>
+    </div>
+  );
+}
+
+// Measured from the 2026-10-20 live installation's canonical progress
+// history (onboarding-repair live evidence): starting → verifying the
+// administrator took 5.27 s, and verifying → connect_github 159.52 s, rounded to
+// 6 s and 160 s. Budget = measured time × 1.5. This is estimated elapsed time,
+// never AWS completion or a promise. Before AWS reports, the stack-creation time
+// is unknown (the installation record predates the user's AWS approval), so no
+// estimate is shown; other stages are unmeasured and show only what is being
+// waited for.
+export function StepEstimate({
+  stage,
+  started,
+  clock,
+  label,
+}: {
+  stage: string;
+  started: number | null;
+  clock: ServerClock | null;
+  label: string;
+}) {
+  const [, tick] = useState(0);
+  const measured =
+    stage === "setup_started" ? 6 : stage === "installing" ? 160 : null;
+  const estimated = Boolean(
+    measured && clock && started && Number.isFinite(started),
+  );
+  useEffect(() => {
+    if (!estimated) return;
+    const timer = setInterval(() => tick((value) => value + 1), 1000);
+    return () => clearInterval(timer);
+  }, [estimated]);
+  if (!estimated)
+    return (
+      <div className="journey-wait">
+        <div className="journey-wait-label">
+          <span>{label}</span>
+        </div>
+      </div>
+    );
+  const elapsed = Math.max(0, (serverNow(clock!) - started!) / 1000);
+  const budget = measured! * 1.5;
+  const ratio =
+    elapsed <= measured! * 0.75
+      ? elapsed / measured!
+      : 0.75 +
+        0.23 *
+          Math.min(
+            1,
+            (elapsed - measured! * 0.75) / (budget - measured! * 0.75),
+          );
+  const remaining = Math.max(0, Math.ceil(budget - elapsed));
+  const remainingLabel =
+    remaining > 60
+      ? `About ${Math.ceil(remaining / 60)} min remaining`
+      : `About ${Math.max(10, Math.ceil(remaining / 10) * 10)} sec remaining`;
+  return (
+    <div className="journey-wait">
+      <div className="journey-wait-label">
+        <span>{label}</span>
+        <span>
+          {remaining > 0
+            ? remainingLabel
+            : "Taking longer than estimated · Still checking AWS"}
+        </span>
+      </div>
+      <div
+        className="journey-bar"
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(Math.min(0.98, ratio) * 100)}
+        aria-valuetext="Time estimate only; waiting for AWS confirmation"
+      >
+        <span style={{ width: `${Math.min(0.98, ratio) * 100}%` }} />
+      </div>
+      <p className="quiet-note">
+        Estimate based on an earlier installation. AWS confirms when this step
+        is done.
+      </p>
+    </div>
+  );
+}
+
+export function WaitIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="22"
+      height="22"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M6 3h12M6 21h12M7 3v4l10 10v4M17 3v4L7 17v4M8 7h8M8 17h8" />
+    </svg>
   );
 }

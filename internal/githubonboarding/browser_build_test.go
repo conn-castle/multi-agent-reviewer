@@ -115,8 +115,13 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	if len(api.executions) != 1 {
 		t.Fatal("test did not accept the first execution")
 	}
-	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != "RUNNING" {
-		t.Fatalf("accepted work hidden after lost response: %s %v", status, err)
+	var accepted string
+	for id := range api.executions {
+		accepted = id
+	}
+	// The running execution's identity is reported with its state.
+	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "RUNNING", Running: accepted}) {
+		t.Fatalf("accepted work hidden after lost response: %+v %v", status, err)
 	}
 	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err != nil {
 		t.Fatal(err)
@@ -127,8 +132,8 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	for _, execution := range api.executions {
 		execution.Status = types.ExecutionStatusFailed
 	}
-	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != "FAILED" {
-		t.Fatalf("pre-worker failure hidden: %s %v", status, err)
+	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "FAILED"}) {
+		t.Fatalf("pre-worker failure hidden: %+v %v", status, err)
 	}
 	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err != nil {
 		t.Fatal(err)
@@ -151,8 +156,8 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	record := store.records[key]
 	record.InstallationBuild.Requested = time.Now().Add(-time.Hour).Unix()
 	store.records[key] = record
-	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != "START_UNCONFIRMED" {
-		t.Fatalf("unconfirmed work hidden: %s %v", status, err)
+	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "START_UNCONFIRMED"}) {
+		t.Fatalf("unconfirmed work hidden: %+v %v", status, err)
 	}
 	if err := StartBrowserBuild(ctx, api, p, store, release, "complete"); err != nil {
 		t.Fatal(err)
@@ -224,7 +229,7 @@ func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
 				api.history[0].StartDate = aws.Time(now.Add(-2 * time.Hour))
 			}
 			store := &buildStore{records: map[string]management.Record{}}
-			h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(ctx context.Context) (string, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
+			h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(ctx context.Context) (BuildStatus, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://customer.example/setup", nil))
 			body := w.Body.String()
@@ -232,8 +237,8 @@ func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
 				t.Fatalf("wrong recovery HTTP %d: %s", w.Code, body)
 			}
 			if tc.steps {
-				_, after, _ := strings.Cut(body, `<p role="status">`)
-				status, _, _ := strings.Cut(after, "</p>")
+				_, after, _ := strings.Cut(body, `id="setup-status-title"`)
+				status, _, _ := strings.Cut(after, "</section>")
 				for _, condition := range []string{"CREATE_COMPLETE", "UPDATE_COMPLETE", "ROLLBACK_COMPLETE", "Retry installation"} {
 					if !strings.Contains(status, condition) {
 						t.Fatalf("status omits the immediate conditional recovery choice %q: %s", condition, status)
@@ -267,7 +272,7 @@ func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T)
 	if err := start(ctx); err == nil {
 		t.Fatal("test did not leave an unconfirmed request")
 	}
-	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Start: start, Status: func(ctx context.Context) (string, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
+	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Start: start, Status: func(ctx context.Context) (BuildStatus, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
 	get := httptest.NewRequest("GET", "https://customer.example/setup", nil)
 	get.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
 	view := httptest.NewRecorder()

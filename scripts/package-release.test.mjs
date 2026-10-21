@@ -256,6 +256,16 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   }
 
   assert.equal(policies.some(s=>(Array.isArray(s.Action)?s.Action:[s.Action]).includes("cloudformation:DescribeStacks")),false,"Manual recovery guidance must not require discovery or guessed names for editable control stacks");
+  // The final update replaces bootstrap before the installer reports
+  // completion; the full management function keeps reading that progress.
+  const application = bundle.application_template.Resources;
+  const fullManagement = application[application[bundle.application_template.Outputs.ManagementUrl.Value["Fn::GetAtt"][0]].Properties.TargetFunctionArn["Fn::GetAtt"][0]];
+  const fullStatements = JSON.stringify(Object.values(application).filter(r=>r.Type==="AWS::IAM::Policy"&&r.Properties.Roles.some(role=>role.Ref===fullManagement.Properties.Role["Fn::GetAtt"][0])).flatMap(r=>r.Properties.PolicyDocument.Statement));
+  for (const key of ["progress", "complete", "attempt", "identity", "selection", "workflow", "execution"])
+    assert.ok(fullStatements.includes(`multi-agent-reviewer/setup/${key}"`), `full management cannot read setup ${key}`);
+  for (const name of ["MultiAgentReviewerInstaller", "MarBrowserInstaller"])
+    assert.ok(fullStatements.includes(`:stateMachine:${name}"`) && fullStatements.includes(`:execution:${name}:*"`), `full management cannot read ${name} status`);
+  assert.equal(fullStatements.includes("setup/download-authorization"), false, "full management must not read setup bearer grants");
 
   assert.ok(Object.entries(bootstrap.Resources).every(([id,r]) => bundle.application_template.Resources[id]?.Type === r.Type), "bootstrap introduces removable resources");
   assert.equal(Object.values(bootstrap.Resources).some(r=>r.Type.startsWith("AWS::ECS::")||r.Type.startsWith("AWS::RDS::")||r.Type==="AWS::StepFunctions::StateMachine"),false);
@@ -380,6 +390,8 @@ test("new installer binds the selected AWS account and enforces account-global u
  assert.equal(r.StatusPermission.Properties.Principal,"events.amazonaws.com");
  assert.deepEqual(r.StatusPermission.Properties.SourceArn,{"Fn::GetAtt":["StatusSchedule","Arn"]});
  assert.equal(r.StatusReporter.Properties.ReservedConcurrentExecutions,undefined);
+ // Failed scheduled runs are not retried asynchronously on top of the next run.
+ assert.deepEqual(r.StatusInvokeConfig.Properties,{FunctionName:{Ref:"StatusReporter"},Qualifier:"$LATEST",MaximumRetryAttempts:0,MaximumEventAgeInSeconds:60});
  assert.equal(Object.values(r).some(v=>v.Type==="AWS::Lambda::Url" && v.Properties.TargetFunctionArn?.["Fn::GetAtt"]?.[0]==="StatusReporter"),false);
  const statements=r.StatusRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
  assert.deepEqual(statements.flatMap(s=>[s.Action]).flat().sort(),["ssm:GetParameter","ssm:PutParameter","events:DisableRule"].sort());

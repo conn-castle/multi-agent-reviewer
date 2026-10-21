@@ -215,10 +215,9 @@ export default function InstallationContinue({
               <p>
                 AWS stays on CloudFormation; it does not redirect you, and this
                 page cannot open the link for you. Your protected installation
-                page opens separately. It shows live progress and offers{" "}
-                <strong>Resume installation</strong> if setup stops, including
-                when the rest of the installation fails. When ready, choose{" "}
-                <strong>Continue GitHub setup</strong>.
+                page opens separately. It shows live progress and the action for
+                each step, including a resume action if setup stops. When it
+                offers GitHub setup, follow that action to connect GitHub.
               </p>
               {consoleActions(stack, "Find the setup stack in AWS ↗")}
               <p className="quiet-note">
@@ -233,11 +232,13 @@ export default function InstallationContinue({
             <li>
               <h2>Connect GitHub and finish installation</h2>
               <p>
-                Create and install the GitHub App, then sign in to your AWS
-                dashboard with the approved GitHub administrator. Choose{" "}
-                <strong>Complete installation</strong>, connect your review
-                providers, and choose <strong>Connect MAR account</strong> to
-                link it to this website.
+                Create and install the GitHub App from your installation page,
+                then sign in to your AWS dashboard with the approved GitHub
+                administrator. Use its action to finish the AWS installation (
+                <strong>Finish setup</strong>, or{" "}
+                <strong>Complete installation</strong> on earlier releases).
+                When AWS reports completion, follow the instructions in your
+                dashboard to connect review providers and your MAR account.
               </p>
             </li>
           </ol>

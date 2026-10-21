@@ -540,6 +540,21 @@ func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
 	if w := f.request("POST", "/setup/complete", nil); w.Code != 401 {
 		t.Fatalf("anonymous completion: %d", w.Code)
 	}
+	// Signed out, GitHub is not shown as connected until it is verified, and
+	// a readiness failure is reported rather than guessed.
+	anonymous := f.request("GET", "/", nil).Body.String()
+	if !strings.Contains(anonymous, `action="/auth/login"`) || !strings.Contains(anonymous, "Step 2 of 3") || strings.Contains(anonymous, "Connect GitHub<small>Complete") {
+		t.Fatalf("unverified GitHub shown as connected: %s", anonymous)
+	}
+	f.h.SetupReady = func(context.Context) (bool, error) { return false, errors.New("unreadable") }
+	if w := f.request("GET", "/", nil); w.Code != 503 {
+		t.Fatalf("readiness failure rendered as a state: %d", w.Code)
+	}
+	f.h.SetupReady = func(context.Context) (bool, error) { return true, nil }
+	if verified := f.request("GET", "/", nil).Body.String(); !strings.Contains(verified, "Connect GitHub<small>Complete") || !strings.Contains(verified, "Step 3 of 3") {
+		t.Fatalf("verified GitHub not shown as connected: %s", verified)
+	}
+	f.h.SetupReady = func(context.Context) (bool, error) { return ready, nil }
 	session := f.login(t)
 	notReady := f.request("GET", "/", nil, session)
 	if strings.Contains(notReady.Body.String(), `action="/setup/complete"`) || !strings.Contains(notReady.Body.String(), "still being verified") {
@@ -550,11 +565,16 @@ func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
 	if !strings.Contains(home.Body.String(), `action="/setup/complete"`) {
 		t.Fatal("ready installation missing completion action")
 	}
+	// The approved owner's own identity is not repeated on the happy path.
+	if strings.Contains(home.Body.String(), "Signed in as") {
+		t.Fatal("Finish setup repeated the signed-in identity")
+	}
 	token := csrf(t, home)
 	if w := f.request("POST", "/setup/complete", nil, session); w.Code != 403 {
 		t.Fatal("completion without CSRF accepted")
 	}
-	if w := f.request("POST", "/setup/complete", url.Values{"csrf": {token}}, session); w.Code != 202 {
+	// The installation page follows the final AWS work from here.
+	if w := f.request("POST", "/setup/complete", url.Values{"csrf": {token}}, session); w.Code != 303 || w.Header().Get("Location") != "/setup" {
 		t.Fatalf("approved completion failed: %d %s", w.Code, w.Body.String())
 	}
 	if starts != 1 {

@@ -48,7 +48,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 	cfn := cloudformation.NewFromConfig(cfg)
 	storage := s3.NewFromConfig(cfg)
 	progress := func(phase, message string) error {
-		slog.InfoContext(ctx, "browser_install_progress", "phase", phase, "release_id", opts.ReleaseID)
+		slog.InfoContext(ctx, "browser_install_progress", "phase", phase, "release_id", opts.ReleaseID, "execution_arn", os.Getenv("MAR_INSTALL_EXECUTION"))
 		return githubonboarding.WriteSetup(ctx, p, "progress", githubonboarding.BrowserProgress{Execution: os.Getenv("MAR_INSTALL_EXECUTION"), Phase: phase, Message: message, Release: opts.ReleaseID, Updated: time.Now().UTC()}, true)
 	}
 	defer func() {
@@ -69,7 +69,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 					return
 				}
 			}
-			message := "Installation stopped. Inspect workflow/build logs and open ContinueSetup to Resume bootstrap. After dashboard endpoints are ready, use Resume GitHub setup or Complete installation there; if the setup stack is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained. If retained work or uncertain control state blocks recreation, ask MAR support to inventory /multi-agent-reviewer/setup/control.execution, identity, cache, build, selection and MultiAgentReviewer/MarAssets; do not delete setup/*."
+			message := "Installation stopped. Inspect workflow/build logs and open ContinueSetup to Resume bootstrap. After dashboard endpoints are ready, use Resume GitHub setup or Finish setup there; if the setup stack is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained. If retained work or uncertain control state blocks recreation, ask MAR support to inventory /multi-agent-reviewer/setup/control.execution, identity, cache, build, selection and MultiAgentReviewer/MarAssets; do not delete setup/*."
 			var installationError *install.Error
 			if errors.As(result, &installationError) && installationError.Reason == "lambda_quota_insufficient" {
 				message = "AWS Lambda concurrency is insufficient. Ensure at least 10 available unreserved concurrency slots in this region, then resume the affected step from the dashboard, or, if the setup stack is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained. If retained work or uncertain control state blocks recreation, ask MAR support to inventory /multi-agent-reviewer/setup/control.execution, identity, cache, build, selection and MultiAgentReviewer/MarAssets; do not delete setup/*."

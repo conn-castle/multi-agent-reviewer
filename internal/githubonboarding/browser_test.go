@@ -1,8 +1,11 @@
 package githubonboarding
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
@@ -54,11 +58,17 @@ func TestBrowserSetupRequiresAWSAttemptAndFreezesSelectedOwner(t *testing.T) {
 	if w := request("POST", "/setup/owner", "https://customer.example", "", url.Values{"owner": {"example-org"}, "kind": {"Organization"}, "id": {"42"}}); w.Code != 403 {
 		t.Fatalf("unclaimed setup selected owner: %d", w.Code)
 	}
-	if w := request("GET", "/setup?token="+token, "", "", nil); w.Code != 303 || w.Header().Get("Location") != "/setup" || !strings.Contains(w.Header().Get("Set-Cookie"), "HttpOnly") {
+	if w := request("GET", "/setup?token="+token, "", "", nil); w.Code != 303 || w.Header().Get("Location") != "/setup" || w.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("claim did not strip token: %d %v", w.Code, w.Header())
+	} else if cookie := w.Header().Get("Set-Cookie"); !strings.HasPrefix(cookie, setupCookie+"=") || !strings.Contains(cookie, "HttpOnly") || !strings.Contains(cookie, "Secure") || !strings.Contains(cookie, "SameSite=Lax") || !strings.Contains(cookie, "Path=/") {
+		t.Fatalf("setup cookie lacks its protections: %s", cookie)
 	}
 	if w := request("POST", "/setup/lookup", "https://attacker.example", token, url.Values{"owner": {"example-org"}, "kind": {"Organization"}}); w.Code != 403 {
 		t.Fatal("foreign origin admitted")
+	}
+	// Setup forms are tiny; an oversized body is rejected before any lookup.
+	if w := request("POST", "/setup/lookup", "https://customer.example", token, url.Values{"kind": {"Organization"}, "organization": {strings.Repeat("x", 5000)}}); w.Code != 400 {
+		t.Fatalf("oversized form accepted: %d", w.Code)
 	}
 	if lookups != 0 {
 		t.Fatal("unauthorized requests reached GitHub")
@@ -150,7 +160,7 @@ func TestBrowserSetupRecoveryStates(t *testing.T) {
 				}
 			}
 			starts := 0
-			h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(context.Context) (string, error) { return tc.status, nil }, Start: func(context.Context) error { starts++; return nil }}
+			h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: tc.status}, nil }, Start: func(context.Context) error { starts++; return nil }}
 			r := httptest.NewRequest(tc.method, "https://customer.example"+tc.path, nil)
 			if tc.cookie != "" {
 				r.AddCookie(&http.Cookie{Name: setupCookie, Value: tc.cookie})
@@ -210,5 +220,360 @@ func TestBrowserSetupClaimUsesOneExpirationSnapshot(t *testing.T) {
 	cookies := w.Result().Cookies()
 	if len(cookies) != 1 || cookies[0].MaxAge != 1 {
 		t.Fatalf("claim cookie lifetime inconsistent: %v", cookies)
+	}
+}
+
+func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(logctx.NewJSONLogger(&logs))
+	defer slog.SetDefault(old)
+	now := time.Now()
+	token := strings.Repeat("s", 43)
+	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	for key, value := range map[string]any{
+		"identity":  BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
+		"attempt":   BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
+		"selection": Owner{ID: 42, Login: "example-org", Type: "Organization"},
+		"progress":  BrowserProgress{Phase: "connecting_github", Message: "Preparing GitHub setup"},
+	} {
+		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	starts := 0
+	workflowStatus, running := "RUNNING", ""
+	h := BrowserSetup{Parameters: p, Status: func(context.Context) (BuildStatus, error) {
+		return BuildStatus{State: workflowStatus, Running: running}, nil
+	}, Start: func(context.Context) error { starts++; return nil }}
+	request := func(method string) *httptest.ResponseRecorder {
+		path := "/setup"
+		body := ""
+		if method == "POST" {
+			path = "/setup/owner"
+			body = "retry=yes"
+		}
+		r := httptest.NewRequest(method, "https://customer.example"+path, strings.NewReader(body))
+		r = r.WithContext(logctx.With(r.Context(), "request_id", "setup-regression-request"))
+		r.Header.Set("Origin", "https://customer.example")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	pending := request("GET").Body.String()
+	if strings.Contains(pending, "Resume GitHub setup") || strings.Contains(pending, "Install GitHub App ↗") || strings.Contains(pending, ">Continue →<") || !strings.Contains(pending, "Preparing GitHub App setup") {
+		t.Fatal("Running setup offered an ineffective action or hid progress")
+	}
+	if w := request("POST"); w.Code != 303 || w.Header().Get("Location") != "/setup" || starts != 0 {
+		t.Fatal("Resume from a stale page started work instead of showing the running workflow")
+	}
+	if err := WriteSetup(context.Background(), p, "onboarding", strings.Repeat("a", 43), true); err != nil {
+		t.Fatal(err)
+	}
+	ready := request("GET").Body.String()
+	if !strings.Contains(ready, `target="_blank" rel="noopener">Install GitHub App ↗`) || strings.Contains(ready, ">Continue →<") {
+		t.Fatal("GitHub link failed to appear before workspace readiness")
+	}
+	workflowStatus = "FAILED"
+	paused := request("GET").Body.String()
+	if !strings.Contains(paused, "Setup needs attention") || !strings.Contains(paused, "Resume GitHub setup") || !strings.Contains(paused, "Installation work stopped in AWS (FAILED)") {
+		t.Fatal("A stopped workflow hid recovery behind a ready notice")
+	}
+	workflowStatus = "SUCCEEDED"
+	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "confirm_installation", Message: "GitHub is connected"}, true); err != nil {
+		t.Fatal(err)
+	}
+	connected := request("GET").Body.String()
+	if strings.Contains(logs.String(), token) || !strings.Contains(logs.String(), `"request_id":"setup-regression-request"`) || !strings.Contains(logs.String(), `"github_link_ready":true`) || !strings.Contains(connected, "setup-regression-request") {
+		t.Fatal("Setup diagnostics lack correlation or exposed private authorization")
+	}
+
+	if !strings.Contains(connected, `href="/">Continue →`) || strings.Contains(connected, "Install GitHub App") {
+		t.Fatal("Connected installation did not offer the workspace")
+	}
+
+	// Finish setup confirmed in the dashboard: the final workflow is followed
+	// here, by any browser, before it reports completing.
+	release := strings.Repeat("a", 64)
+	const github, finish = "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-1"
+	for key, value := range map[string]any{"complete": release, "progress": BrowserProgress{Phase: "confirm_installation", Execution: github, Release: release}} {
+		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The GitHub run that reported the connection is still finishing: not
+	// yet the final work.
+	workflowStatus, running = "RUNNING", github
+	if body := request("GET").Body.String(); strings.Contains(body, "Finishing setup in AWS.") || !strings.Contains(body, "GitHub is connected.") {
+		t.Fatalf("the GitHub run was presented as Finish setup: %s", body)
+	}
+	workflowStatus, running = "RUNNING", finish
+	anonymous := httptest.NewRecorder()
+	h.ServeHTTP(anonymous, httptest.NewRequest("GET", "https://customer.example/setup", nil))
+	for name, body := range map[string]string{"authorized": request("GET").Body.String(), "anonymous": anonymous.Body.String()} {
+		if !strings.Contains(body, "Finishing setup in AWS.") || !strings.Contains(body, "Creating resources for reviews") || !strings.Contains(body, `data-poll="true"`) || strings.Contains(body, ">Continue →<") || strings.Contains(body, "Open your MAR") {
+			t.Fatalf("%s browser did not follow the requested final setup: %s", name, body)
+		}
+	}
+	// A confirmation that never started work keeps Continue for a retry.
+	workflowStatus = "SUCCEEDED"
+	if body := request("GET").Body.String(); strings.Contains(body, "Finishing setup in AWS.") || !strings.Contains(body, `href="/">Continue →`) {
+		t.Fatal("An unstarted Finish setup was presented as running")
+	}
+	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "complete", Release: release}, true); err != nil {
+		t.Fatal(err)
+	}
+	if body := request("GET").Body.String(); !strings.Contains(body, "Your AWS installation is ready.") || !strings.Contains(body, `href="/">Open your MAR →`) || strings.Contains(body, "data-refresh") || strings.Contains(body, `data-poll="true"`) {
+		t.Fatalf("Completed installation lacks its dashboard action: %s", body)
+	}
+}
+
+// Personal ownership is fixed to the approved administrator; only an
+// organization is looked up by name.
+func TestBrowserSetupOwnerChoiceUsesFixedAdministrator(t *testing.T) {
+	token := strings.Repeat("s", 43)
+	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	for key, value := range map[string]any{
+		"identity": BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
+		"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
+		"progress": BrowserProgress{Phase: "connect_github"},
+	} {
+		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var looked []string
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		looked = append(looked, r.URL.Path)
+		json.NewEncoder(w).Encode(management.User{ID: 42, Login: "example-org", Type: "Organization"})
+	}))
+	defer github.Close()
+	h := BrowserSetup{Parameters: p, GitHub: management.GitHub{HTTP: github.Client(), APIURL: github.URL}}
+	lookup := func(form url.Values) string {
+		r := httptest.NewRequest("POST", "https://customer.example/setup/lookup", strings.NewReader(form.Encode()))
+		r.Header.Set("Origin", "https://customer.example")
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("lookup HTTP %d: %s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	// A leftover organization name never changes the personal owner.
+	personal := lookup(url.Values{"kind": {"User"}, "owner": {"admin"}, "organization": {"example-org"}})
+	if len(looked) != 0 || !strings.Contains(personal, `name="id" value="77"`) || !strings.Contains(personal, "Is this the right GitHub account?") || !strings.Contains(personal, "<fieldset disabled>") {
+		t.Fatalf("personal choice did not confirm the fixed administrator: %v %s", looked, personal)
+	}
+	organization := lookup(url.Values{"kind": {"Organization"}, "owner": {"admin"}, "organization": {" example-org "}})
+	if len(looked) != 1 || !strings.HasSuffix(looked[0], "/example-org") || !strings.Contains(organization, `name="id" value="42"`) || !strings.Contains(organization, `value="example-org"`) {
+		t.Fatalf("organization lookup did not use the entered name: %v %s", looked, organization)
+	}
+}
+
+// A failed final workflow after Finish setup belongs to the final step: it
+// never offers a GitHub resume that cannot start it. Bootstrap routes to the
+// dashboard's owner-only retry; the full function explains recovery only.
+func TestBrowserSetupFailedFinishRecoversFinalStep(t *testing.T) {
+	token, release := strings.Repeat("s", 43), strings.Repeat("a", 64)
+	for _, final := range []bool{false, true} {
+		p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+		for key, value := range map[string]any{
+			"identity":         BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
+			"attempt":          BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
+			"selection":        Owner{ID: 42, Login: "example-org", Type: "Organization"},
+			"github-connected": release,
+			"complete":         release,
+			"progress":         BrowserProgress{Phase: "failed", Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-1", Release: release, Message: "Installation stopped."},
+		} {
+			if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h := BrowserSetup{Parameters: p, Final: final, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: "FAILED"}, nil }}
+		r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		body := w.Body.String()
+		if w.Code != 200 || !strings.Contains(body, "Step 3 of 3 · Finish setup") || strings.Contains(body, "Connect GitHub<small>In progress") || strings.Contains(body, "Resume GitHub setup") || strings.Contains(body, "Reconcile") {
+			t.Fatalf("final=%v: failed Finish setup shown as a GitHub step: %s", final, body)
+		}
+		retry := strings.Contains(body, "choose Finish setup") && strings.Contains(body, `href="/">Continue →`)
+		if retry == final {
+			t.Fatalf("final=%v: wrong recovery route (dashboard retry offered=%v): %s", final, retry, body)
+		}
+		if final && (strings.Contains(body, "<form") || !strings.Contains(body, "rolled back")) {
+			t.Fatalf("full function offered a control or lacks recovery guidance: %s", body)
+		}
+		// After the dashboard starts a retry, the previous failed report can
+		// remain until its worker starts. Even an expired browser follows it.
+		h.Status = func(context.Context) (BuildStatus, error) {
+			return BuildStatus{State: "RUNNING", Running: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-2"}, nil
+		}
+		for _, authorized := range []bool{true, false} {
+			if !authorized {
+				if err := WriteSetup(context.Background(), p, "attempt", BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(-time.Hour).Unix()}, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r = httptest.NewRequest("GET", "https://customer.example/setup", nil)
+			if authorized {
+				r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			body = w.Body.String()
+			if w.Code != 200 || !strings.Contains(body, "Finishing setup in AWS.") || !strings.Contains(body, `data-poll="true"`) || !strings.Contains(body, `http-equiv="refresh"`) || strings.Contains(body, "Setup needs attention") || strings.Contains(body, `href="/">Continue →`) || strings.Contains(body, "To retry installation completion") {
+				t.Fatalf("final=%v authorized=%v: running retry kept the old failure instead of following progress: %s", final, authorized, body)
+			}
+		}
+	}
+}
+
+// Completion is public. A setup link opened then loses its bearer before the
+// page renders, whatever the token's state, and no authority is granted.
+func TestBrowserSetupCompletionStripsSetupToken(t *testing.T) {
+	token, release := strings.Repeat("s", 43), strings.Repeat("a", 64)
+	for name, expires := range map[string]time.Duration{"valid": time.Hour, "expired": -time.Hour} {
+		p := &connectSSM{values: map[string]string{}}
+		for key, value := range map[string]any{
+			"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(expires).Unix()},
+			"progress": BrowserProgress{Phase: "complete", Release: release},
+		} {
+			if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h := BrowserSetup{Parameters: p, Final: true, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: "SUCCEEDED"}, nil }}
+		for _, query := range []string{token, "malformed"} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example/setup?token="+query, nil))
+			if w.Code != 303 || w.Header().Get("Location") != "/setup" || w.Header().Get("Set-Cookie") != "" || w.Header().Get("Referrer-Policy") != "no-referrer" || strings.Contains(w.Body.String(), query) {
+				t.Fatalf("%s %s: token not stripped safely: %d %v", name, query, w.Code, w.Header())
+			}
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example/setup", nil))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "Your AWS installation is ready.") {
+			t.Fatalf("%s: clean completion page missing: %d", name, w.Code)
+		}
+	}
+}
+
+// A transient status read failure keeps automatic refresh going, including
+// without JavaScript, so the page recovers when AWS answers again.
+func TestBrowserSetupTransientFailureKeepsRefreshing(t *testing.T) {
+	p := &connectSSM{values: map[string]string{}}
+	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "completing", Release: strings.Repeat("a", 64)}, true); err != nil {
+		t.Fatal(err)
+	}
+	h := BrowserSetup{Parameters: p, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{}, errors.New("throttled") }}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example/setup", nil))
+	body := w.Body.String()
+	if w.Code != 503 || !strings.Contains(body, `data-poll="true"`) || !strings.Contains(body, `<noscript><meta http-equiv="refresh"`) {
+		t.Fatalf("transient failure stopped refreshing: %d %s", w.Code, body)
+	}
+}
+
+// Steps follow only reported phases, running work is never a failure, and
+// guidance matches what the serving function can do.
+func TestBrowserSetupStepsFollowReportedWork(t *testing.T) {
+	token, release := strings.Repeat("s", 43), strings.Repeat("a", 64)
+	// The run that wrote the progress, and a later one.
+	const reported, later = "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-2"
+	for _, tc := range []struct {
+		name, phase, status string
+		execution, running  string
+		selected, finish    bool
+		authorized, final   bool
+		want, reject        []string
+	}{
+		{name: "dashboard still being prepared", phase: "installing", status: "RUNNING", running: reported,
+			want:   []string{"Step 1 of 3 · Prepare AWS", "Preparing your MAR dashboard.", `data-poll="true"`},
+			reject: []string{"Prepare AWS<small>Complete", "Connect your repositories."}},
+		{name: "owner form open while the dashboard is prepared", phase: "installing", status: "RUNNING", running: reported, authorized: true,
+			want:   []string{"Choose repository access", `data-poll="false"`, "Reload this page to check progress"},
+			reject: []string{`http-equiv="refresh"`, "This page updates"}},
+		{name: "dashboard report with no run", phase: "installing", status: "SUCCEEDED",
+			want:   []string{"Your MAR dashboard isn’t ready yet.", "Open ContinueSetup", `data-poll="false"`},
+			reject: []string{"Preparing your MAR dashboard.", "spinner"}},
+		{name: "paused before the dashboard", phase: "paused", status: "SUCCEEDED", authorized: true,
+			want:   []string{"Setup needs attention", "Step 1 of 3 · Prepare AWS"},
+			reject: []string{"Prepare AWS<small>Complete"}},
+		{name: "GitHub retry running after a failure", phase: "failed", status: "RUNNING", execution: reported, running: later, authorized: true, selected: true,
+			want:   []string{"Preparing GitHub App setup.", "Step 2 of 3 · Connect GitHub", `data-poll="true"`},
+			reject: []string{"Setup needs attention", "Resume GitHub setup", "Install GitHub App ↗", "Installation stopped."}},
+		{name: "failing run still shutting down", phase: "failed", status: "RUNNING", execution: reported, running: reported, authorized: true, selected: true,
+			want:   []string{"Setup needs attention", "Installation stopped.", "Waiting for AWS to finish stopping this run", `data-poll="true"`},
+			reject: []string{"Preparing GitHub App setup.", "retrying"}},
+		{name: "failure without a recorded run", phase: "failed", status: "RUNNING", running: later, authorized: true, selected: true,
+			want:   []string{"Setup needs attention"},
+			reject: []string{"Preparing GitHub App setup.", "retrying"}},
+		{name: "failed Finish setup still shutting down", phase: "failed", status: "RUNNING", execution: reported, running: reported, authorized: true, selected: true, finish: true,
+			want:   []string{"Setup needs attention", "Step 3 of 3 · Finish setup"},
+			reject: []string{"Finishing setup in AWS."}},
+		{name: "Finish setup retry over a pause", phase: "paused", status: "RUNNING", execution: reported, running: later, authorized: true, selected: true, finish: true,
+			want:   []string{"Finishing setup in AWS.", "Step 3 of 3 · Finish setup"},
+			reject: []string{"Preparing GitHub App setup.", "Setup needs attention"}},
+		{name: "retry seen without authorization", phase: "failed", status: "RUNNING", execution: reported, running: later,
+			want:   []string{"AWS is retrying your installation.", `data-poll="true"`},
+			reject: []string{"Setup needs attention"}},
+		{name: "completion a later workflow left needing attention", phase: "complete", status: "FAILED",
+			want:   []string{"Setup needs attention", "Step 3 of 3 · Finish setup"},
+			reject: []string{"Installation finished", "Open your MAR"}},
+		{name: "unknown phase", phase: "invented", status: "SUCCEEDED", authorized: true, selected: true,
+			reject: []string{"<small>Complete"}},
+		{name: "read-only failed completion, unauthorized", phase: "failed", status: "SUCCEEDED", finish: true, final: true,
+			want:   []string{"Step 3 of 3 · Finish setup", "can’t be retried there"},
+			reject: []string{"continue GitHub setup", "<form"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+			values := map[string]any{
+				"identity":   BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
+				"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
+				"progress":   BrowserProgress{Phase: tc.phase, Execution: tc.execution, Release: release, Message: "Installation stopped."},
+				"onboarding": strings.Repeat("b", 43),
+			}
+			if tc.selected {
+				values["selection"] = Owner{ID: 42, Login: "example-org", Type: "Organization"}
+			}
+			if tc.finish {
+				values["complete"] = release
+			}
+			for key, value := range values {
+				if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := BrowserSetup{Parameters: p, Final: tc.final, Status: func(context.Context) (BuildStatus, error) {
+				return BuildStatus{State: tc.status, Running: tc.running}, nil
+			}}
+			r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+			if tc.authorized {
+				r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			body := w.Body.String()
+			for _, want := range tc.want {
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %q", want)
+				}
+			}
+			for _, reject := range tc.reject {
+				if strings.Contains(body, reject) {
+					t.Errorf("unexpected %q", reject)
+				}
+			}
+			if t.Failed() {
+				t.Log(body)
+			}
+		})
 	}
 }
