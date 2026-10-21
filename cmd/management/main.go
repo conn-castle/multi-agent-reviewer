@@ -109,6 +109,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	}
 	if getenv("MAR_BOOTSTRAP") == "1" {
 		h.Bootstrap = true
+		h.Onboarding = githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}, Status: setupStatus}
 		h.Setup = githubonboarding.BrowserSetup{Parameters: p, GitHub: management.NewGitHub(), Status: setupStatus, Start: func(ctx context.Context) error {
 			var identity githubonboarding.BrowserIdentity
 			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {

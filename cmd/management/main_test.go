@@ -230,4 +230,22 @@ func TestInstallationPageSurvivesFullFunctionReplacement(t *testing.T) {
 	if w := get(full, false); w.Code != 303 || w.Header().Get("Location") != "/" {
 		t.Fatalf("CLI installation lost its dashboard redirect: %d %v", w.Code, w.Header())
 	}
+	// A CLI onboarding link on the full function, without setup records,
+	// renders the credential wait page, which loads the status script below.
+	state := strings.Repeat("c", 43)
+	request, _ := json.Marshal(githubonboarding.Request{State: state, Owner: "example-org", OwnerType: "Organization", Admin: "admin", AppName: "MAR example-org", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: time.Now().Add(time.Hour)})
+	fake.mu.Lock()
+	fake.parameters[githubonboarding.Prefix+state+"/request"] = string(request)
+	fake.parameters[githubonboarding.Prefix+state+"/complete"] = "mar-test"
+	fake.mu.Unlock()
+	waitingPage := httptest.NewRecorder()
+	full.ServeHTTP(waitingPage, httptest.NewRequest("GET", "https://customer.example/github/setup?state="+state, nil))
+	if body := waitingPage.Body.String(); waitingPage.Code != 200 || !strings.Contains(body, `<script src="/setup/status.js" defer>`) || !strings.Contains(body, `data-poll="true"`) || !strings.Contains(body, `data-poll-url="/github/setup?state=`+state+`"`) {
+		t.Fatalf("full function did not serve the CLI credential wait page: %d %s", waitingPage.Code, body)
+	}
+	script := httptest.NewRecorder()
+	full.ServeHTTP(script, httptest.NewRequest("GET", "https://customer.example/setup/status.js", nil))
+	if script.Code != 200 || !strings.HasPrefix(script.Header().Get("Content-Type"), "text/javascript") || !strings.Contains(script.Body.String(), "X-MAR-Status") {
+		t.Fatalf("full function did not serve the onboarding status script: %d %v", script.Code, script.Header())
+	}
 }

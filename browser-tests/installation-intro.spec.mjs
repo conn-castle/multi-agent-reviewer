@@ -1276,9 +1276,11 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
       })
       .finally(() => served.delete(r.request()));
   };
-  await page.route(`**/api/account/installations/${id}/progress`, (r) =>
-    hold ? held.push(r) : answer(r),
-  );
+  let checks = 0;
+  await page.route(`**/api/account/installations/${id}/progress`, (r) => {
+    checks++;
+    return hold ? held.push(r) : answer(r);
+  });
   const answerHeld = async () => {
     hold = false;
     await Promise.all(held.splice(0).map(answer));
@@ -1447,14 +1449,13 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   await expect(
     page.getByRole("heading", { name: "Waiting for a fresh AWS update" }),
   ).toBeVisible();
-  // Only what the old report confirmed stays complete; the step it led to
-  // is the last reported one.
+  // The completed step stays in place; the following steps are unconfirmed.
   await expect(phases.getByText("Complete", { exact: true })).toHaveCount(1);
   await expect(phases.getByText("Last reported", { exact: true })).toHaveCount(
-    1,
+    0,
   );
   await expect(phases.getByText("Not confirmed", { exact: true })).toHaveCount(
-    1,
+    2,
   );
   // A stale report states no fresh action or timing.
   await expect(status.getByText("Your action")).toHaveCount(0);
@@ -1471,7 +1472,22 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   });
   await expect(readyNotice).toBeVisible();
   await expect(proceed).toBeEnabled();
+  await expect(status).toContainText("Step 1 of 3 · Prepare AWS");
+  await expect(phases.locator('[aria-current="step"]')).toContainText(
+    "Prepare AWS",
+  );
+  await expect(phases.getByText("Complete", { exact: true })).toHaveCount(1);
+  await expect(phases.getByText("Up next", { exact: true })).toHaveCount(2);
+  await expect(status).not.toContainText("Updates automatically");
+  const readyChecks = checks;
   await advance(6000);
+  expect(
+    checks,
+    "a completed step does not poll while waiting for Continue",
+  ).toBe(readyChecks);
+  await page
+    .getByRole("button", { name: "↻ Refresh status", exact: true })
+    .click();
   await expect(page.getByRole("alert")).toContainText(
     "expired before it opened",
   );
@@ -1480,13 +1496,30 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
     opened,
     "stale, forged, misbound or expired reports never navigate",
   ).toEqual([]);
-  // After OS sleep a ready page refuses its old report until MAR answers
-  // again: Continue loses authority while the refresh is outstanding.
+  // Completion stays put after OS sleep, including when this tab is shown
+  // again. A manual refresh still handles failures without navigating.
   progress = report(fixture.valid);
   await page.reload();
   await expect(proceed).toBeEnabled();
   hold = true;
+  const beforeSleep = checks;
   await sleep(600000);
+  await page.evaluate(() => {
+    for (const state of ["hidden", "visible"]) {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  });
+  await advance(19000);
+  expect(checks).toBe(beforeSleep);
+  await expect(readyNotice).toBeVisible();
+  await page
+    .getByRole("button", { name: "↻ Refresh status", exact: true })
+    .click();
+  await expect.poll(() => checks).toBeGreaterThan(beforeSleep);
   await advance(19000);
   // The unanswered refresh times out: status is unavailable, so nothing
   // can continue.
@@ -1502,20 +1535,27 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   await advance(120000);
   await expect(readyNotice).toBeVisible();
   expect(opened, "readiness never navigates without Continue").toEqual([]);
-  // Continue after sleep, before any newer answer, is refused too.
+  // Continue after sleep refreshes its aged link on demand. It can navigate
+  // only after that user-requested response verifies for this tab.
   hold = true;
   await sleep(600000);
+  const beforeContinue = checks;
   await proceed.click();
-  await expect(proceed).toBeDisabled();
+  await expect.poll(() => checks).toBeGreaterThan(beforeContinue);
+  await expect(
+    page.getByRole("button", { name: "Opening AWS…", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    page.getByText("Opening your MAR installation in your AWS account.", {
+      exact: false,
+    }),
+  ).toBeVisible();
   expect(
     opened,
     "Continue never opens a report that is old after sleep",
   ).toEqual([]);
   progress = report(fixture.valid);
   await answerHeld();
-  await advance(16000);
-  // Continue opens the verified page immediately.
-  await proceed.click();
   await expect(
     page.getByRole("heading", { name: "Private setup captured" }),
   ).toBeVisible();
@@ -1567,13 +1607,140 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
       page.getByRole("link", { name: "Open your MAR →" }),
     ).toHaveCount(0);
   }
+  progress = report(fixture.valid, 0, "confirm_installation");
+  await page.reload();
+  await expect(proceed).toBeEnabled();
+  await expect(status).toContainText("Step 2 of 3 · Connect GitHub");
+  await expect(phases.locator('[aria-current="step"]')).toContainText(
+    "Connect GitHub",
+  );
+  await expect(phases.getByText("Complete", { exact: true })).toHaveCount(2);
+  await expect(phases.getByText("Up next", { exact: true })).toHaveCount(1);
+  // Connecting GitHub is still in progress: its page keeps checking and
+  // shows a stop without another click.
+  progress = report(fixture.valid, 0, "github_connecting");
+  await page.reload();
+  await expect(status).toContainText("Connecting GitHub.");
+  await expect(status).toContainText("Updates automatically");
+  const connectingChecks = checks;
+  progress = report(undefined, 0, "needs_attention");
+  await advance(6000);
+  expect(checks).toBeGreaterThan(connectingChecks);
+  await expect(status.getByRole("heading")).toHaveText(
+    "Installation needs attention",
+  );
+  // A navigation that never commits (stopped, or answered with no content)
+  // leaves this page. Continue becomes available again without opening that
+  // link later by itself.
+  progress = report(fixture.valid);
+  await page.reload();
+  await expect(proceed).toBeEnabled();
+  const uncommitted = [];
+  await page.route("https://*.lambda-url.*.on.aws/**", (r) => {
+    uncommitted.push(r.request().url());
+    return r.fulfill({ status: 204 });
+  });
+  await proceed.click();
+  await expect.poll(() => uncommitted.length).toBe(1);
+  await expect(
+    page.getByRole("button", { name: "Opening AWS…", exact: true }),
+  ).toBeDisabled();
+  await advance(16000);
+  await expect(proceed).toBeEnabled();
+  await advance(30000);
+  expect(
+    uncommitted,
+    "an uncommitted navigation is not retried by itself",
+  ).toHaveLength(1);
+  await page.unroute("https://*.lambda-url.*.on.aws/**");
+  // Without this tab's launch state, Continue cannot open the link; the
+  // completed step stops waiting and automatic checks resume.
+  const launchState = await page.evaluate((id) => {
+    const key = Object.keys(sessionStorage).find((name) => name.endsWith(id));
+    const value = sessionStorage.getItem(key);
+    sessionStorage.removeItem(key);
+    return [key, value];
+  }, id);
+  await expect(status).not.toContainText("Updates automatically");
+  await proceed.click();
+  // It says how to continue instead of waiting for a link that can't arrive.
+  await expect(status).toContainText("can’t verify your private setup link");
+  await expect(status).toContainText("ContinueSetup");
+  await expect(stack).toBeVisible();
+  await expect(status).not.toContainText("when its link arrives here");
+  const resumedChecks = checks;
+  await advance(6000);
+  expect(checks).toBeGreaterThan(resumedChecks);
+  await expect(status).toContainText("Updates automatically");
+  await page.evaluate(
+    ([key, value]) => sessionStorage.setItem(key, value),
+    launchState,
+  );
+  // A decryption still pending from before Continue cannot answer that
+  // click; only the check the click requested can, and it opens the page.
+  progress = report(fixture.valid, 0, "github_connecting");
+  await page.reload();
+  await expect(proceed).toBeEnabled();
+  // Holds the next handoff decryption until released, once; later
+  // decryptions use the original implementation again.
+  const holdNextDecryption = () =>
+    page.evaluate(() => {
+      const decrypt = SubtleCrypto.prototype.decrypt;
+      const held = new Promise((release) => {
+        window.releaseDecryption = release;
+      });
+      SubtleCrypto.prototype.decrypt = async function (...args) {
+        SubtleCrypto.prototype.decrypt = decrypt;
+        await held;
+        return decrypt.apply(this, args);
+      };
+    });
+  await holdNextDecryption();
+  const beforeHeld = checks;
+  await advance(6000);
+  expect(checks).toBeGreaterThan(beforeHeld);
+  hold = true;
+  await sleep(600000);
+  const beforeClick = checks;
+  await proceed.click();
+  await expect.poll(() => checks).toBeGreaterThan(beforeClick);
+  await page.evaluate(() => window.releaseDecryption());
+  await page.evaluate(() => crypto.subtle.digest("SHA-256", new Uint8Array()));
+  progress = report(fixture.valid, 0, "github_connecting");
+  await answerHeld();
+  await expect(
+    page.getByRole("heading", { name: "Private setup captured" }),
+  ).toBeVisible();
+  await page.goBack();
+  // A usable link still being decrypted when Continue is clicked answers
+  // that click itself, without waiting for the check the click requested.
+  progress = report(fixture.valid, 0, "github_connecting");
+  await page.reload();
+  await expect(proceed).toBeEnabled();
+  await holdNextDecryption();
+  const beforeFresh = checks;
+  await advance(6000);
+  expect(checks).toBeGreaterThan(beforeFresh);
+  hold = true;
+  const beforeFreshClick = checks;
+  await proceed.click();
+  await expect.poll(() => checks).toBeGreaterThan(beforeFreshClick);
+  await page.evaluate(() => window.releaseDecryption());
+  await expect(
+    page.getByRole("heading", { name: "Private setup captured" }),
+  ).toBeVisible();
+  hold = false;
+  await Promise.all(held.splice(0).map((r) => answer(r).catch(() => {})));
+  await page.goBack();
   // Once this tab verified its private setup page, AWS completion opens that
   // dashboard (without the setup token), after the handoff expires, on click.
   progress = report(fixture.valid);
   await page.reload();
   await expect(proceed).toBeEnabled();
   progress = report(undefined, 0, "aws_complete");
-  await advance(6000);
+  await page
+    .getByRole("button", { name: "↻ Refresh status", exact: true })
+    .click();
   const dashboard = page.getByRole("link", {
     name: "Open your MAR →",
     exact: true,
@@ -1588,8 +1755,11 @@ test("only a fresh AWS report sealed for this tab opens the private setup page, 
   await advance(1000);
   await expect(dashboard).toBeVisible();
   expect(opened, "completion never navigates by itself").toEqual(
-    Array(3).fill(fixture.url),
+    Array(5).fill(fixture.url),
   );
+  const completeChecks = checks;
+  await advance(16000);
+  expect(checks, "AWS completion stops polling").toBe(completeChecks);
 });
 
 test("an invalid saved-installation link offers an inline link and a visible installations action", async ({
@@ -1623,7 +1793,7 @@ test("an invalid saved-installation link offers an inline link and a visible ins
   expect(launches).toBe(0);
 });
 
-test("account status checks every 15 seconds, pauses while hidden and checks again when shown", async ({
+test("account status checks quietly every 15 seconds, pauses while hidden and checks again when shown", async ({
   page,
 }) => {
   const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
@@ -1644,23 +1814,67 @@ test("account status checks every 15 seconds, pauses while hidden and checks aga
       },
     }),
   );
-  let checks = 0;
-  await page.route(`**/api/account/installations/${id}/progress`, (r) => {
+  let checks = 0,
+    completeCheck;
+  const responseReady = new Promise((resolve) => {
+    completeCheck = resolve;
+  });
+  const serverTime = Date.now();
+  await page.route(`**/api/account/installations/${id}/progress`, async (r) => {
     checks++;
+    if (checks === 2) await responseReady;
     return r.fulfill({
       json: {
         supported: true,
         progress: null,
-        server_time: new Date().toISOString(),
+        server_time: new Date(serverTime + checks * 15000).toISOString(),
       },
     });
   });
   await page.goto(origin + `/install?installation=${id}&step=continue`);
   await expect.poll(() => checks).toBe(1);
+  const refresh = page.getByRole("button", {
+    name: "↻ Refresh status",
+    exact: true,
+  });
+  const timestamp = page.getByRole("status").filter({ hasText: /^Checked/ });
+  await expect(timestamp).toBeVisible();
+  const lastChecked = await timestamp.textContent();
+  const appearance = () =>
+    refresh.evaluate((button) => {
+      const style = getComputedStyle(button);
+      return {
+        opacity: style.opacity,
+        color: style.color,
+        width: button.getBoundingClientRect().width,
+      };
+    });
+  const idleAppearance = await appearance();
   await page.clock.runFor(10000);
   expect(checks).toBe(1);
   await page.clock.runFor(6000);
   await expect.poll(() => checks).toBe(2);
+  try {
+    await expect(refresh).toHaveText("↻ Refresh status");
+    await expect(timestamp).toHaveText(lastChecked);
+    expect(await appearance()).toEqual(idleAppearance);
+    await expect(
+      page.getByText("Checking AWS status…", { exact: true }),
+    ).toHaveCount(0);
+  } finally {
+    completeCheck();
+  }
+  await expect(timestamp).not.toHaveText(lastChecked);
+  await expect(timestamp).toContainText("Updates automatically");
+  // A check schedules the next one when its answer arrives. Wait for that
+  // answer (each carries a new MAR time) before moving the clock, so the
+  // interval is measured from the check rather than from a late response.
+  let shown = await timestamp.textContent();
+  const answered = async (count) => {
+    await expect.poll(() => checks).toBe(count);
+    await expect(timestamp).not.toHaveText(shown);
+    shown = await timestamp.textContent();
+  };
   const visibility = (state) =>
     page.evaluate((state) => {
       Object.defineProperty(document, "visibilityState", {
@@ -1673,15 +1887,18 @@ test("account status checks every 15 seconds, pauses while hidden and checks aga
   await page.clock.runFor(60000);
   expect(checks).toBe(2);
   await visibility("visible");
-  await expect.poll(() => checks).toBe(3);
+  await answered(3);
   // A brief absence, before any timer fires, also checks on return, once.
   await page.clock.runFor(2000);
   await visibility("hidden");
   await page.clock.runFor(1000);
   await visibility("visible");
-  await expect.poll(() => checks).toBe(4);
+  await answered(4);
   await page.clock.runFor(14000);
   expect(checks).toBe(4);
   await page.clock.runFor(2000);
-  await expect.poll(() => checks).toBe(5);
+  await answered(5);
+  await expect(refresh).toBeEnabled();
+  await refresh.click();
+  await expect.poll(() => checks).toBe(6);
 });

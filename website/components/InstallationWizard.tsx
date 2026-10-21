@@ -57,7 +57,8 @@ export function OnboardingHeader() {
 }
 
 // What the current step shows. Steps before `done` are confirmed complete;
-// `current` is the step in progress (null when no step can be confirmed).
+// `current` is the displayed step, including its completion before Continue
+// (null when no step can be confirmed).
 type View = {
   current: number | null;
   done: number;
@@ -85,11 +86,13 @@ function Journey({
       <ol className="journey-milestones" aria-label="Installation progress">
         {journeySteps.map((label, index) => {
           const done = index < view.done;
-          const active = !done && index === view.current;
+          const active = index === view.current;
           return (
             <li
               key={label}
-              className={done ? "done" : active ? "active" : ""}
+              className={[done && "done", active && "active"]
+                .filter(Boolean)
+                .join(" ")}
               aria-current={active && !view.historical ? "step" : undefined}
             >
               <span className="journey-step-number" aria-hidden="true">
@@ -328,6 +331,9 @@ const handoffStages = [
   "github_connecting",
   "confirm_installation",
 ];
+// Completed milestones wait for Continue without automatic checks. GitHub
+// connecting is in progress, so its updates keep arriving.
+const completedHandoffStages = ["github_setup", "confirm_installation"];
 
 type Ticket = SetupTicket & {
   stage: string;
@@ -369,9 +375,9 @@ const reported: Record<InstallationStage, View> = {
     action: "None.",
     next: "Connect GitHub, then finish setup in your MAR dashboard.",
   },
-  // A finished step stays until Continue; the step it continues to is current.
+  // Completion belongs to the step that just finished, until Continue.
   github_setup: {
-    current: 1,
+    current: 0,
     done: 1,
     confirmed: true,
     title: "Your MAR dashboard is ready.",
@@ -391,7 +397,7 @@ const reported: Record<InstallationStage, View> = {
     next: "This page moves on when AWS reports that GitHub is connected.",
   },
   confirm_installation: {
-    current: 2,
+    current: 1,
     done: 2,
     confirmed: true,
     title: "GitHub is connected.",
@@ -464,6 +470,7 @@ function LaunchedJourney({
   const [ticket, setTicket] = useState<Ticket | null>(null),
     [invalid, setInvalid] = useState(false),
     [expired, setExpired] = useState(false),
+    [opening, setOpening] = useState(false),
     [stage, setStage] = useState(""),
     [checkedAt, setCheckedAt] = useState(0),
     [waitingSince, setWaitingSince] = useState<number | null>(null),
@@ -475,9 +482,19 @@ function LaunchedJourney({
       origin: string;
     } | null>(null);
   const latest = useRef<Ticket | null>(null),
-    generation = useRef(0);
+    generation = useRef(0),
+    // The status generation when Continue asked to revalidate, if pending.
+    continueRequested = useRef<number | null>(null),
+    openingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const launch =
     typeof window === "undefined" ? null : readLaunch(installation.id);
+  // A stopped or uncommitted navigation never returns here; Continue becomes
+  // available again rather than staying busy.
+  const assign = useCallback((url: string) => {
+    location.assign(url);
+    clearTimeout(openingTimer.current);
+    openingTimer.current = setTimeout(() => setOpening(false), 15000);
+  }, []);
   const onUpdate = useCallback(
     (progress: Progress | null, clock: ServerClock | null) => {
       const run = ++generation.current;
@@ -505,6 +522,19 @@ function LaunchedJourney({
         setTicket(next);
         setInvalid(failed);
         setExpired(lapsed);
+        // An aged link is revalidated only after an explicit Continue click.
+        // Any verified, usable link answers it, including a decryption that
+        // was already in flight. Only the check the click requested can
+        // consume it without one, so an older result can't cancel the click
+        // and later automatic retries can't unexpectedly navigate.
+        const requested = continueRequested.current;
+        if (requested !== null && usable(next)) {
+          continueRequested.current = null;
+          assign(next.url);
+        } else if (requested !== null && run > requested) {
+          continueRequested.current = null;
+          setOpening(false);
+        }
       };
       if (!fresh || !progress.handoff || !current)
         return done(null, false, false);
@@ -523,22 +553,27 @@ function LaunchedJourney({
           : done(null, !opened, Boolean(opened)),
       );
     },
-    [installation.id],
+    [installation.id, assign],
   );
+  const paused = ticket !== null && completedHandoffStages.includes(stage);
   // The guided installation follows AWS's ten-second reports closely.
   const status = useInstallationProgress(
     installation,
     onUpdate,
     undefined,
     5000,
+    paused,
   );
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const returned = () => setOpening(false);
+    window.addEventListener("pageshow", returned);
+    return () => {
       // Ignore decryptions that finish after this view is gone.
       generation.current++;
-    },
-    [],
-  );
+      clearTimeout(openingTimer.current);
+      window.removeEventListener("pageshow", returned);
+    };
+  }, []);
   const ready = usable(ticket);
   // A verified link whose sealed deadline passes is never opened.
   const lapsed =
@@ -560,16 +595,22 @@ function LaunchedJourney({
     setWaitingSince(null);
   const late = waitingSince !== null && checkedAt - waitingSince >= 90000;
   const open = useCallback(() => {
+    if (opening) return;
     const current = readLaunch(installation.id),
       next = latest.current;
     if (!current || !usable(next)) {
-      setExpired(Boolean(next) && next!.expires <= serverNow(next!.clock));
       setTicket(null);
       latest.current = null;
+      if (current) {
+        setOpening(true);
+        continueRequested.current = generation.current;
+        status.refresh();
+      }
       return;
     }
-    location.assign(next.url);
-  }, [installation.id]);
+    setOpening(true);
+    assign(next.url);
+  }, [installation.id, status.refresh, opening, assign]);
 
   const { progress, error, checked, clock, supported } = status;
   const last = progress ? reported[progress.stage] : null;
@@ -735,13 +776,21 @@ function LaunchedJourney({
         <div className="journey-actions">
           <button
             className="button"
-            disabled={!ready}
-            aria-describedby={ready ? undefined : "install-continue-note"}
+            disabled={opening || (!ready && !paused)}
+            aria-describedby={
+              ready || paused || !launch ? undefined : "install-continue-note"
+            }
             onClick={open}
           >
-            Continue →
+            {opening ? "Opening AWS…" : "Continue →"}
           </button>
-          {!ready && (
+          {opening && (
+            <p role="status">
+              Opening your MAR installation in your AWS account. This may take a
+              few seconds.
+            </p>
+          )}
+          {!ready && !paused && launch && (
             <p id="install-continue-note">
               Continue opens your private setup page in AWS when its link
               arrives here.
@@ -766,7 +815,7 @@ function LaunchedJourney({
                 ? "MAR couldn’t verify the AWS setup link for this browser, so it won’t open it."
                 : late
                   ? "Your private setup link hasn’t arrived yet. This page keeps checking."
-                  : "This tab didn’t start the installation, so it can’t verify your private setup link."}{" "}
+                  : "This tab doesn’t have the setup key from the start of this installation, so it can’t verify your private setup link."}{" "}
             You can open the setup stack in AWS, choose <strong>Outputs</strong>{" "}
             and use the <strong>ContinueSetup</strong> link.
           </p>
@@ -776,7 +825,9 @@ function LaunchedJourney({
       <RefreshStatus
         refreshing={status.refreshing}
         clock={clock}
-        automatic={supported !== false && progress?.stage !== "aws_complete"}
+        automatic={
+          !paused && supported !== false && progress?.stage !== "aws_complete"
+        }
         onRefresh={status.refresh}
       />
     </Journey>

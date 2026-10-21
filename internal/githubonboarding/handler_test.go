@@ -130,7 +130,7 @@ func TestSetupWaitsForReadyBeforeInstall(t *testing.T) {
 	p.values[path(state, "complete")] = "mar-test"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
-	if strings.Contains(w.Body.String(), "installations/new") || w.Header().Get("Refresh") != "3" {
+	if strings.Contains(w.Body.String(), "installations/new") || !strings.Contains(w.Body.String(), `data-poll="true"`) {
 		t.Fatal("installation exposed before credentials ready")
 	}
 	p.values[path(state, "ready")] = "mar-test"
@@ -138,6 +138,81 @@ func TestSetupWaitsForReadyBeforeInstall(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
 	if !strings.Contains(w.Body.String(), "https://github.com/apps/mar-test/installations/new") {
 		t.Fatal("missing install link after ready")
+	}
+}
+
+func TestBrowserApprovalContinuesToGitHubOnlyAfterCredentialsAreReady(t *testing.T) {
+	h, p, convert, state, _ := fixture(t)
+	get := func(target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example"+target, nil))
+		return w
+	}
+	callback := "/github/manifest/callback?state=" + state + "&code=once&flow=browser"
+	w := get(callback)
+	continuation := w.Header().Get("Location")
+	if w.Code != 303 || continuation != "/github/setup?state="+state+"&flow=browser" || convert.calls != 1 {
+		t.Fatal("GitHub creation did not preserve the browser continuation")
+	}
+	w = get(continuation)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `data-poll="true"`) || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "Create GitHub App") {
+		t.Fatal("Browser continued before AWS secured credentials or offered duplicate creation")
+	}
+	p.values[path(state, "ready")] = "mar-test"
+	w = get(continuation)
+	if w.Code != 303 || w.Header().Get("Location") != "https://github.com/apps/mar-test/installations/new" {
+		t.Fatal("Ready browser flow added another MAR confirmation instead of continuing to GitHub")
+	}
+	check := httptest.NewRequest("GET", "https://management.example"+continuation, nil)
+	check.Header.Set("X-MAR-Status", "1")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, check)
+	if w.Code != 200 || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), `data-navigate="https://github.com/apps/mar-test/installations/new"`) {
+		t.Fatal("A background check followed a cross-origin redirect instead of returning the verified destination")
+	}
+	w = get("/github/install/callback?state=" + state + "&flow=browser&installation_id=123")
+	if w.Code != 303 || w.Header().Get("Location") != "/setup?github=returned" {
+		t.Fatal("Repository approval did not return to the installation status in the same tab")
+	}
+	if replay := get(callback); replay.Code != 303 || convert.calls != 1 {
+		t.Fatal("Browser callback replay created or converted another App")
+	}
+	w = get("/github/setup?state=" + state)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Install the App and choose repositories") {
+		t.Fatal("CLI onboarding lost its explicit installation link")
+	}
+	p.values[path(state, "failed")] = "app-settings-mismatch"
+	w = get(continuation)
+	if w.Code != 303 || w.Header().Get("Location") != "/setup" {
+		t.Fatal("Failed App verification did not return to the installation status")
+	}
+	if w = get("/github/setup?state=" + state); w.Code != 409 || strings.Contains(w.Body.String(), `href="/setup"`) {
+		t.Fatal("CLI recovery linked to the browser installation status")
+	}
+	// GitHub's return grants nothing, so a late or replayed one reaches the
+	// installation status even after the request is gone or expired.
+	delete(p.values, path(state, "request"))
+	for _, target := range []string{"/github/install/callback?state=" + state + "&flow=browser", "/github/install/callback?flow=browser&installation_id=1"} {
+		if w = get(target); w.Code != 303 || w.Header().Get("Location") != "/setup?github=returned" {
+			t.Fatalf("A late GitHub return did not reach the installation status: %d", w.Code)
+		}
+	}
+	// An old browser link after cleanup returns to canonical progress rather
+	// than installer-command guidance; the CLI link keeps that guidance.
+	if w = get(continuation); w.Code != 303 || w.Header().Get("Location") != "/setup" {
+		t.Fatalf("A cleaned-up browser link did not return to the installation status: %d", w.Code)
+	}
+	if w = get("/github/setup?state=" + state); w.Code != 410 || !strings.Contains(w.Body.String(), "Rerun the installer command") || strings.Contains(w.Body.String(), `href="/setup"`) {
+		t.Fatalf("CLI link lost its installer guidance: %d", w.Code)
+	}
+	// A creation callback without its request cannot save GitHub's one-time
+	// credentials. It stays a 410 that keeps the existing App and points to
+	// installation status in the browser, and to the installer on the CLI.
+	if w = get(callback); w.Code != 410 || !strings.Contains(w.Body.String(), "Review installation status →") || !strings.Contains(w.Body.String(), "don’t create another one") || strings.Contains(w.Body.String(), "installer") || convert.calls != 1 {
+		t.Fatalf("A browser creation callback without its request lacked browser recovery: %d", w.Code)
+	}
+	if w = get(strings.Replace(callback, "&flow=browser", "", 1)); w.Code != 410 || !strings.Contains(w.Body.String(), "Rerun the installer command") || strings.Contains(w.Body.String(), `href="/setup"`) {
+		t.Fatalf("CLI creation callback lost its installer guidance: %d", w.Code)
 	}
 }
 
@@ -151,7 +226,7 @@ func TestSetupRecoversFromStoredResultWithoutOfferingCreation(t *testing.T) {
 	if w.Code != 200 || strings.Contains(body, "Create GitHub App") || strings.Contains(body, "settings/apps/new") {
 		t.Fatalf("setup offered another App creation: %d %s", w.Code, body)
 	}
-	if w.Header().Get("Refresh") != "3" || !strings.Contains(body, "Securing App credentials") {
+	if !strings.Contains(w.Body.String(), `data-poll="true"`) || !strings.Contains(body, "Preparing your GitHub connection.") {
 		t.Fatalf("stored result did not resume credential securing: %s", body)
 	}
 	if p.values[path(state, "complete")] != "mar-test" {
@@ -397,7 +472,7 @@ func TestSetupRecordsSwallowedCompleteMarkerFailure(t *testing.T) {
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Securing App credentials") {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Preparing your GitHub connection.") {
 		t.Fatalf("stored result must still resume: %d", w.Code)
 	}
 	record := onlyRecord(t, logs, "github_onboarding_marker_failed", state)
@@ -618,5 +693,51 @@ func TestRejectedConversionRetainsUncertainClaimAndNamesSafeRecovery(t *testing.
 		if other.Code != 409 || g.calls != before {
 			t.Fatal("rejection permitted a second App conversion")
 		}
+	}
+}
+
+func TestBrowserSavedAppReportsStoppedOrUnavailableWorkWithoutLosingCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		ready       bool
+		err         error
+		status      int
+		waiting     bool
+	}{
+		{name: "running", state: "RUNNING", status: 200, waiting: true},
+		{name: "failed", state: "FAILED", status: 303},
+		{name: "stopped after credentials verified", state: "FAILED", ready: true, status: 303},
+		{name: "ended without readiness", state: "SUCCEEDED", status: 303},
+		{name: "unconfirmed", status: 303},
+		// A transient read keeps the bridge's onboarding page; its script
+		// keeps the current view and retries.
+		{name: "AWS unavailable", err: errors.New("throttled"), status: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, p, convert, state, _ := fixture(t)
+			raw, _ := json.Marshal(convert.result)
+			p.values[path(state, "result")] = string(raw)
+			if tc.ready {
+				p.values[path(state, "ready")] = "mar-test"
+			}
+			h.Status = func(context.Context) (BuildStatus, error) { return BuildStatus{State: tc.state}, tc.err }
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", "https://management.example/github/setup?state="+state+"&flow=browser", nil))
+			body := w.Body.String()
+			if w.Code != tc.status || strings.Contains(body, `data-poll="true"`) != tc.waiting {
+				t.Fatalf("status=%d, waiting=%t; expected %d/%t", w.Code, strings.Contains(body, `data-poll="true"`), tc.status, tc.waiting)
+			}
+			if strings.Contains(body, "Create GitHub App") || strings.Contains(body, "settings/apps/new") || convert.calls != 0 || p.values[path(state, "result")] != string(raw) {
+				t.Fatal("A saved App was recreated or its credentials replaced")
+			}
+			// The installation status, not this bridge, reports stopped work
+			// and offers Resume; it never continues to GitHub.
+			if tc.status == 303 && w.Header().Get("Location") != "/setup" {
+				t.Fatalf("Stopped or unconfirmed work went to %q instead of the installation status", w.Header().Get("Location"))
+			}
+			if tc.status == 503 && (!strings.Contains(body, `data-onboarding="true"`) || strings.Contains(body, `class="spinner"`)) {
+				t.Fatal("Transient failure did not render the onboarding page")
+			}
+		})
 	}
 }

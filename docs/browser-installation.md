@@ -163,15 +163,15 @@ release; recover those using their original AWS starter and approved release.
 Private runtime distribution was approved on 2026-10-16. Reuse Clerk; introduce
 no separate identity service or lasting vendor download credential in customer AWS.
 
-| Operation | Request | Response and authority |
-| --- | --- | --- |
-| `POST /api/account/install/administrator` | Signed-in same-origin request, `{login}` | Public numeric GitHub user ID and login; not stored or logged as an account association |
-| `POST /api/account/install` | Signed-in same-origin request, `{use, confirmed: true, admin_id?, aws_account_id?, region?}` | Installation ID, qualified release identity, public non-secret starter-template URL, worker/bundle checksums and eight-hour limited download bearer |
-| `GET /api/installation-downloads/worker` | Temporary bearer in Authorization header | Five-minute private S3 object-version download URL, checksum and size |
-| `GET /api/installation-downloads/bundle` | Same limited bearer | Pinned private bundle object-version download URL, checksum and size |
-| `POST /api/installation-downloads/profile` | Unexpired download bearer; `{installation_id, release_id, admin_id}` or `{installation_id, release_id, organization_login}` | Only id/login/type and matching grant binding/expiry; exact administrator checked again in customer AWS |
-| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface 4); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry |
-| `GET/POST /api/account/download-renewal` | Normal MAR session; same-origin explicit owner approval with request/installation revisions | Safe preview/status only; atomically saves one encrypted grant delivery and download ledger entry |
+| Operation                                  | Request                                                                                                                                  | Response and authority                                                                                                                              |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/account/install/administrator`  | Signed-in same-origin request, `{login}`                                                                                                 | Public numeric GitHub user ID and login; not stored or logged as an account association                                                             |
+| `POST /api/account/install`                | Signed-in same-origin request, `{use, confirmed: true, admin_id?, aws_account_id?, region?}`                                             | Installation ID, qualified release identity, public non-secret starter-template URL, worker/bundle checksums and eight-hour limited download bearer |
+| `GET /api/installation-downloads/worker`   | Temporary bearer in Authorization header                                                                                                 | Five-minute private S3 object-version download URL, checksum and size                                                                               |
+| `GET /api/installation-downloads/bundle`   | Same limited bearer                                                                                                                      | Pinned private bundle object-version download URL, checksum and size                                                                                |
+| `POST /api/installation-downloads/profile` | Unexpired download bearer; `{installation_id, release_id, admin_id}` or `{installation_id, release_id, organization_login}`              | Only id/login/type and matching grant binding/expiry; exact administrator checked again in customer AWS                                             |
+| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface 4); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry                           |
+| `GET/POST /api/account/download-renewal`   | Normal MAR session; same-origin explicit owner approval with request/installation revisions                                              | Safe preview/status only; atomically saves one encrypted grant delivery and download ledger entry                                                   |
 
 The durable download ledger contains **MAR account, release, request time**.
 The expiring authorization stores only a hash of the bearer and immutable
@@ -285,7 +285,15 @@ If 24-hour setup access expires, confirm no workflow execution is active and sta
 the existing AWS workflow with this non-secret input using customer AWS authority:
 
 ```json
-{"env":[{"Name":"MAR_CFN_REQUEST_ID","Value":"setup-link-renewal","Type":"PLAINTEXT"}]}
+{
+  "env": [
+    {
+      "Name": "MAR_CFN_REQUEST_ID",
+      "Value": "setup-link-renewal",
+      "Type": "PLAINTEXT"
+    }
+  ]
+}
 ```
 
 Interface 3 records the exact running renewal execution before renewing setup
@@ -337,11 +345,11 @@ Do not publish or call a fresh installation qualified from local tests alone.
 - Run the existing release packaging with candidate digest-pinned images; it
   now includes the derived bootstrap template in `release.json`.
 - Prepare private material with `go run ./cmd/package-browser-release --release
-  <packaged-release.json> --out <new-directory-under-.agent-layer/tmp>`.
+<packaged-release.json> --out <new-directory-under-.agent-layer/tmp>`.
   The command uses the operator's registry keychain but packages no credentials.
   It produces the worker, OCI-image bundle and checksums; it uploads nothing.
 - Generate the non-secret starter with `node scripts/browser-starter.mjs
-  <new-starter.json-under-.agent-layer/tmp>`.
+<new-starter.json-under-.agent-layer/tmp>`.
 - Deploy `infrastructure/installation-distribution.yaml` in the website account
   with the existing Amplify compute role. Keep its manifest unqualified initially.
   Only `bootstrap/*/starter.json` is publicly readable. Runtime object versions
@@ -393,7 +401,6 @@ and these exact setup keys: `control`, `attempt`, `progress`, `workflow`,
 Preserve App credentials/configuration, cache and data. Resume existing controls
 where available; support determines a recovery from that inventory. Automatic
 replacement never adopts an existing application or erases prior work.
-
 
 ## Automatic status and one installation per AWS account (interface 4)
 
@@ -479,13 +486,18 @@ link past its sealed deadline is reported as expired; any other failed check
 shows the Outputs → ContinueSetup fallback instead.
 The guided installation polls every five seconds while setup is active (other
 account views every fifteen), pauses while the tab is hidden and checks again
-whenever it is shown again, exposes a manual
-refresh with its result and check time, and points to Outputs → ContinueSetup
+when it is shown again. Once a completed step (AWS ready or GitHub connected) has
+a verified continuation link, automatic checks stop, including on tab return;
+manual refresh remains available. Connecting GitHub is still in progress, so it
+keeps checking. Automatic checks resume if a pause ends, for example when this
+tab no longer holds its launch state. Continue revalidates an aged link on demand
+before opening it; it never navigates later on that request by itself. Refresh controls
+keep their text and appearance during checks; only the checked timestamp updates
+when a response arrives. The page points to Outputs → ContinueSetup
 for authoritative detailed progress and recovery. `aws_complete` confirms AWS
 infrastructure completion only; provider configuration, stage-agent choices and
 MAR account connection remain separate steps. Releases without the reporter
 explicitly direct users to AWS rather than fabricating live progress.
-
 
 The guided status page labels its time bars as estimates, measured from the
 2026-10-20 installation's canonical progress history: `starting` took 5.27 s
@@ -501,21 +513,65 @@ sample is available. If the guided tab verified the private setup page, AWS
 completion offers **Open your MAR →** to that dashboard's origin (never the setup
 token); otherwise it points to the setup stack's ContinueSetup output.
 
+The installation route uses a dedicated header and footer matching the private
+AWS pages, with location labels **MAR website** and **Your AWS account**. The
+Continue action shows **Opening AWS…** and rejects duplicate clicks while the
+AWS page loads; if that navigation is stopped or never commits, Continue becomes
+available again after 15 seconds. The installation footer keeps the Privacy
+Policy and Terms of Service links. Cold-start time is part of opening the customer's Lambda URL;
+this visible feedback does not eliminate that latency.
+
 The website status page and the private AWS pages (setup, GitHub App and
 dashboard sign-in/Finish setup) share one wizard layout with three overall
 steps: Prepare AWS, Connect GitHub and Finish setup. Steps are marked complete
 only from reported state; old or unavailable status marks the rest unconfirmed.
-Each completed step (AWS ready, GitHub verified) stays until the user chooses
-**Continue →**; nothing navigates automatically.
+Each completed step (AWS ready, GitHub verified) keeps its own step number and
+highlight until the user chooses **Continue →**; the next step stays upcoming.
+Nothing navigates without that explicit action.
 
 On the private setup page, a personal App is fixed to the approved administrator;
 only an organization name is entered and looked up. The initial form omits status
 notices and refresh controls until setup work or recovery makes them useful. A
 fixed form-feedback slot shows lookup errors; lookup updates the step text and
 confirmation card in place, holding the entered account (disabled) until it is
-confirmed or **Choose a different account** releases it. **Install GitHub App ↗**
-opens the GitHub App pages in another tab while this page keeps polling; it stays
-the same action until GitHub connects. A Resume from a stale page while the
+confirmed or **Choose a different account** releases it. **Install GitHub App →**
+posts the verified App manifest directly to GitHub in the same tab. GitHub
+returns to this AWS installation after App creation and repository approval.
+There is no intermediate MAR App-creation page.
+The suggested App name is `MAR {GitHub owner}`, truncated to GitHub’s 34-character
+limit. Users can edit it on GitHub; availability is checked there. MAR records
+the returned App ID and slug, independently of the suggestion. Random onboarding
+state stays internal and is not included in the suggested name.
+After GitHub creates the App, its callback returns to AWS to secure and verify
+credentials, then automatically continues to GitHub repository approval once the
+saved App is ready. The intermediate AWS screen shows a loader, current work,
+action and next step, approximate waiting guidance, and a stable refresh control.
+It checks every five seconds without reloading the page. A transient AWS or
+gateway failure keeps that view and keeps checking. Any other outcome (stopped
+work, a failed App, App creation, or a request that was cleaned up, expired or
+replaced) returns the same tab to `/setup`, which reports canonical progress and
+offers Resume instead of implying progress; saved App credentials are retained.
+The repository callback always returns to `/setup?github=returned`, without
+reading the onboarding request: this display hint grants nothing, shows access
+verification while the worker runs, and never substitutes for canonical GitHub
+confirmation. Because a request for approval or a reopened link also returns
+there, that view keeps a direct link back to repository selection on GitHub. Refreshing or resuming saved setup never offers App creation again
+after conversion starts or once management sign-in credentials exist. Those
+credentials are the last state read before creation can be offered; Connect
+stores them before it cleans up the attempt and never removes them, so a page
+read during cleanup shows the connection finishing. The authorized `/setup`
+page resumes a saved App from an expired request; an expired request without
+one (including one whose App creation started but was still unsaved an hour
+after expiry, when no callback can still save it), or a
+request whose owner or administrator differs from the approved installation,
+needs attention and stops automatic checks, even while the workflow runs; manual
+refresh remains. A creation callback whose request expired or was
+removed cannot save GitHub's one-time credentials: it says so, links to the
+installation status, and asks the user to keep or delete the unsaved App rather
+than create another. An existing ready App links
+directly to repository approval. CLI onboarding links retain their explicit
+confirmation pages and installer guidance. A Resume from a
+stale page while the
 workflow runs shows the running setup instead of starting work. After GitHub
 connects, **Continue →** opens the dashboard sign-in. **Finish setup** there starts
 the final workflow and returns to the setup page, which follows it (for any
@@ -529,9 +585,11 @@ browser setup records still redirect `/setup` to the dashboard. A refresh that
 returns anything other than an installation page is reported as unconfirmed.
 A failed automatic check, including a transient 503 installation page, keeps the
 current view and focus, reports the failed check and keeps polling; the 503 page
-itself keeps refreshing without JavaScript. Step changes are announced through
+itself keeps refreshing without JavaScript. A definitive answer on an automatic
+check (such as a 409 or 410) replaces the view without moving focus. Step changes are announced through
 a polite live region outside the replaced content and update the page title;
-routine checks are not announced and never move focus. Refresh during an
+routine checks are not announced and never move focus. Longer-wait guidance is
+announced once when it appears. Refresh during an
 in-flight check reloads the page. A form submitted during a check cancels that
 check and is sent once; the latest submission wins. Automatic refresh never
 reloads over the owner form; that view asks the user to reload to check progress. Steps follow reported phases only: before the

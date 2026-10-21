@@ -65,6 +65,10 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: phase, Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", Release: strings.Repeat("a", 64), Message: "Preparing your GitHub setup in AWS."}, true)
 		if name != "preparing" {
 			_ = WriteSetup(context.Background(), p, "onboarding", strings.Repeat("a", 43), true)
+			state := strings.Repeat("a", 43)
+			request := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "approved-admin", AdminID: 77, AppName: "MAR example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+			raw, _ := json.Marshal(request)
+			p.values[path(state, "request")] = string(raw)
 		}
 		if name == "deploying" {
 			_ = WriteSetup(context.Background(), p, "complete", strings.Repeat("a", 64), true)
@@ -80,6 +84,66 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		variant := httptest.NewRecorder()
 		h.ServeHTTP(variant, req)
 		if err := os.WriteFile(filepath.Join(dir, "browser-setup-"+name+".html"), variant.Body.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A request that no longer matches the approved installation is a
+	// definitive answer while the workflow still runs.
+	{
+		_ = WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "connecting_github", Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", Release: strings.Repeat("a", 64), Message: "Preparing your GitHub setup in AWS."}, true)
+		delete(p.values, SetupPrefix+"complete")
+		state := strings.Repeat("a", 43)
+		saved := p.values[path(state, "request")]
+		request := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 43, Admin: "approved-admin", AdminID: 77, AppName: "MAR example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+		raw, _ := json.Marshal(request)
+		p.values[path(state, "request")] = string(raw)
+		h.Status = func(context.Context) (BuildStatus, error) { return BuildStatus{State: "RUNNING"}, nil }
+		mismatch := httptest.NewRecorder()
+		h.ServeHTTP(mismatch, req)
+		if mismatch.Code != http.StatusConflict {
+			t.Fatalf("mismatched request response %d", mismatch.Code)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "browser-setup-request-mismatch.html"), mismatch.Body.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p.values[path(state, "request")] = saved
+	}
+	// The callback bridge uses the real onboarding handler and canonical
+	// worker status, including a saved App whose installer has stopped.
+	bridge, parameters, _, state, _ := fixture(t)
+	parameters.values[path(state, "complete")] = "mar-test"
+	for _, name := range []string{"github-waiting", "github-ready", "github-stopped", "github-unavailable"} {
+		bridge.Status = func(context.Context) (BuildStatus, error) {
+			switch name {
+			case "github-stopped":
+				return BuildStatus{State: "FAILED"}, nil
+			case "github-unavailable":
+				return BuildStatus{}, errors.New("throttled")
+			}
+			return BuildStatus{State: "RUNNING"}, nil
+		}
+		delete(parameters.values, path(state, "ready"))
+		if name == "github-ready" {
+			parameters.values[path(state, "ready")] = "mar-test"
+		}
+		request := httptest.NewRequest("GET", "https://customer.example/github/setup?state="+state+"&flow=browser", nil)
+		request.Header.Set("X-MAR-Status", "1")
+		result := httptest.NewRecorder()
+		bridge.ServeHTTP(result, request)
+		if name == "github-stopped" {
+			// Stopped work is reported by the installation status.
+			if result.Code != http.StatusSeeOther {
+				t.Fatalf("stopped bridge response %d", result.Code)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "browser-setup-"+name+".location"), []byte(result.Header().Get("Location")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if name == "github-unavailable" && result.Code != http.StatusServiceUnavailable {
+			t.Fatalf("transient bridge response %d", result.Code)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "browser-setup-"+name+".html"), result.Body.Bytes(), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -9,11 +9,25 @@
   let queued;
   let reading;
   let timer;
+  const waitingSince = Date.now();
+  const statusPath = () => {
+    const main = document.querySelector("main");
+    const url = new URL(main?.dataset.pollUrl || "/setup", location.origin);
+    if (url.origin !== location.origin) throw new Error("invalid_status_url");
+    return url.pathname + url.search;
+  };
   const notice = () => document.getElementById("action-feedback");
   const schedule = () => {
     clearTimeout(timer);
     if (document.querySelector("main")?.dataset.poll === "true")
-      timer = setTimeout(() => update("/setup", undefined, true), 5000);
+      timer = setTimeout(() => update(statusPath(), undefined, true), 5000);
+    const longWait = document.getElementById("long-wait");
+    if (longWait?.hidden && Date.now() - waitingSince >= 60000) {
+      longWait.hidden = false;
+      // Announced once when it appears, without moving focus.
+      const announcement = document.getElementById("status-announcement");
+      if (announcement) announcement.textContent = longWait.textContent;
+    }
   };
   // Owner selection changes only the status, feedback and confirmation card,
   // keeping the entered account, controls and their position in place.
@@ -70,12 +84,27 @@
         method: form ? "POST" : "GET",
         credentials: "same-origin",
         cache: "no-store",
+        headers: { "X-MAR-Status": "1" },
         ...(form ? { body: new URLSearchParams(new FormData(form)) } : {}),
         signal: controller.signal,
       });
-      // A failed automatic check (for example a transient 503) keeps the
-      // current view and focus; polling continues until a check succeeds.
-      if (automatic && !response.ok) throw new Error("status_unavailable");
+      const onboarding =
+        document.querySelector("main")?.dataset.onboarding === "true";
+      // The GitHub bridge hands every outcome other than waiting or GitHub
+      // to the installation status by a same-origin redirect.
+      if (onboarding && response.redirected) {
+        const target = new URL(response.url);
+        if (target.origin !== location.origin || target.pathname !== "/setup")
+          throw new Error("invalid_response");
+        location.replace("/setup");
+        return;
+      }
+      // A server or gateway failure (for example a transient 503) on an
+      // automatic check, or on any GitHub bridge check, keeps the current
+      // view and focus; polling continues until a check succeeds. A
+      // definitive answer (such as 409 or 410) replaces the view.
+      if (!response.ok && response.status >= 500 && (onboarding || automatic))
+        throw new Error("status_unavailable");
       if (!response.headers.get("content-type")?.includes("text/html"))
         throw new Error("invalid_response");
       const doc = new DOMParser().parseFromString(
@@ -88,6 +117,26 @@
       // gateway error or another page) is an unconfirmed refresh.
       if (!next?.hasAttribute("data-state") || !current)
         throw new Error("invalid_response");
+      if (onboarding && next.dataset.onboarding !== "true")
+        throw new Error("invalid_response");
+      // Only the explicit post-creation bridge can continue automatically.
+      // The normal installation status always waits for the user's action.
+      if (onboarding && response.ok && next.dataset.navigate) {
+        const target = new URL(next.dataset.navigate);
+        if (
+          target.origin !== "https://github.com" ||
+          target.username ||
+          target.password ||
+          target.search ||
+          target.hash ||
+          !/^\/apps\/[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?\/installations\/new$/.test(
+            target.pathname,
+          )
+        )
+          throw new Error("invalid_destination");
+        location.replace(target.href);
+        return;
+      }
       const heading = () =>
         document.getElementById("setup-status-title")?.textContent.trim();
       const before = heading();
@@ -111,12 +160,14 @@
         form ||
         changeOwner ||
         next.dataset.state !== current.dataset.state ||
-        !response.ok
+        (!response.ok && !automatic)
       ) {
         // Keep keyboard focus on the same control when it still exists.
+        // Only the user's own action moves it; automatic changes are
+        // announced instead.
         const focused = document.activeElement?.id;
         current.replaceWith(next);
-        if (form || !response.ok) {
+        if (form || (!response.ok && !automatic)) {
           const target =
             next.querySelector("#setup-status-title") ??
             next.querySelector("#action-feedback");
@@ -131,8 +182,14 @@
       // speaks step changes only, never routine checks.
       const after = heading();
       const announcement = document.getElementById("status-announcement");
-      // Submissions and failures already move focus to the heading.
-      if (announcement && after && after !== before && !form && response.ok)
+      // Submissions and requested failures already move focus to the heading.
+      if (
+        announcement &&
+        after &&
+        after !== before &&
+        !form &&
+        (response.ok || automatic)
+      )
         announcement.textContent = after;
       const checked = document.getElementById("last-checked");
       if (checked) {
@@ -154,7 +211,7 @@
         const checked = document.getElementById("last-checked");
         checked?.classList.add("check-error");
         checked?.setAttribute("aria-live", "polite");
-        const message = "Could not refresh. Try again; AWS work continues.";
+        const message = "Could not refresh. Try again to confirm AWS status.";
         if (checked && checked.textContent !== message)
           checked.textContent = message;
       }
@@ -204,14 +261,14 @@
     const refresh = event.target.closest("[data-refresh]");
     if (!refresh || busy) return;
     event.preventDefault();
-    void update("/setup");
+    void update(statusPath());
   });
   document.addEventListener("visibilitychange", () => {
     if (
       document.visibilityState === "visible" &&
       document.querySelector("main")?.dataset.poll === "true"
     )
-      void update("/setup", undefined, true);
+      void update(statusPath(), undefined, true);
   });
   schedule();
 })();

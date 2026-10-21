@@ -1,4 +1,21 @@
-export default function Footer() {
+export default function Footer({
+  installation = false,
+}: {
+  installation?: boolean;
+}) {
+  if (installation)
+    return (
+      <footer className="installation-footer">
+        <div>
+          <span>Multi-Agent Reviewer</span>
+          <span>Your installation runs in your AWS account.</span>
+          <nav className="installation-legal-links" aria-label="Legal">
+            <a href="/privacy">Privacy Policy</a>
+            <a href="/terms">Terms of Service</a>
+          </nav>
+        </div>
+      </footer>
+    );
   return (
     <footer className="site-footer">
       <div className="footer-main">

@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 const Prefix = AppParameterPrefix + "onboarding/"
@@ -29,7 +30,20 @@ const Prefix = AppParameterPrefix + "onboarding/"
 var statePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
 
-var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}<link rel="stylesheet" href="/github/setup.css"></head><body>{{template "journey-header"}}<main><section aria-labelledby="journey-title">{{template "journey-intro"}}<div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><p class="step-label">Step 2 of 3 · Connect GitHub</p><h2 id="current-title">{{.Title}}</h2><p class="description" role="status">{{.Message}}</p>{{if .Action}}<p>GitHub asks you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials go directly to your AWS installation; you won’t download or copy them.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><div class="actions"><button type="submit">Create GitHub App →</button></div></form>{{end}}{{if .InstallURL}}<div class="actions"><a class="button" href="{{.InstallURL}}">Install the App and choose repositories →</a></div><p class="quiet-note">After approving access on GitHub, return to your MAR installation tab. MAR verifies the connection automatically.</p>{{end}}</section>{{if .LogoSettingsURL}}<details><summary>Set the App logo</summary><p><a href="/assets/github-app-logo.png" download="multi-agent-reviewer.png">Download the approved logo</a>, then open <a href="{{.LogoSettingsURL}}" target="_blank" rel="noopener noreferrer">this App’s settings</a>. Under Display information, upload the PNG and choose Set new avatar. Use <code>#ffffff</code> for the badge background.</p><p>GitHub requires this upload after App creation; it is not part of the manifest.</p></details>{{end}}<details class="help"><summary>Need help?</summary><p>Your installation status stays on your <a href="/setup">MAR installation page</a>. Closing this tab doesn’t cancel AWS work.</p></details></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Templates + branding.Journey))
+var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}<link rel="stylesheet" href="/github/setup.css">{{if .Waiting}}<script src="/setup/status.js" defer></script><noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}</head><body>
+{{template "journey-header"}}
+<main data-onboarding="true" data-state="{{.Title}}-{{.Waiting}}-{{.Attention}}" data-poll="{{.Waiting}}" data-poll-url="{{.PollURL}}"{{if .Navigate}} data-navigate="{{.Navigate}}"{{end}}>
+<section aria-labelledby="journey-title">{{template "journey-intro"}}<div class="panel">{{template "journey-steps" .Steps}}
+<section class="current" aria-labelledby="setup-status-title"><p class="step-label">Step 2 of 3 · Connect GitHub</p>
+<h2 id="setup-status-title">{{if .Waiting}}<span class="spinner" aria-hidden="true"></span>{{end}}{{.Title}}</h2><p class="description">{{.Message}}</p>
+{{if .UserAction}}<dl class="guidance"><div><dt>Your action</dt><dd>{{template "action-icon"}}<span>{{.UserAction}}</span></dd></div><div><dt>What happens next</dt><dd>{{template "wait-icon"}}<span>{{.Next}}</span></dd></div></dl>{{end}}
+{{if .Waiting}}<p class="wait">Allow about a minute for this check. This page checks AWS every 5 seconds.</p><p class="quiet-note" id="long-wait" hidden>This is taking longer than expected. You can check your installation status without creating another App.</p><div class="status-footer"><p class="muted" id="last-checked">Checked just now · Updates automatically</p><a class="text-button" id="refresh-status" href="{{.PollURL}}" data-refresh>↻ Refresh status</a></div>{{end}}
+{{if and .Attention .Browser}}<div class="actions"><a class="button" href="/setup">Review installation status →</a></div>{{end}}
+{{if .Action}}<p>GitHub asks you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials go directly to your AWS installation; you won’t download or copy them. You can change the App name on GitHub.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><div class="actions"><button type="submit">Create GitHub App →</button></div></form>{{end}}
+{{if .InstallURL}}<div class="actions"><a class="button" href="{{.InstallURL}}">Install the App and choose repositories →</a></div><p class="quiet-note">{{if .Browser}}GitHub brings you back here after approval. MAR verifies the connection automatically.{{else}}After approving access on GitHub, return to your installer to follow progress.{{end}}</p>{{end}}</section>
+{{if .LogoSettingsURL}}<details><summary>Set the App logo</summary><p><a href="/assets/github-app-logo.png" download="multi-agent-reviewer.png">Download the approved logo</a>, then open <a href="{{.LogoSettingsURL}}" target="_blank" rel="noopener noreferrer">this App’s settings</a>. Under Display information, upload the PNG and choose Set new avatar. Use <code>#ffffff</code> for the badge background.</p><p>GitHub requires this upload after App creation; it is not part of the manifest.</p></details>{{end}}
+<details class="help"><summary>Need help?</summary><p>{{if .Browser}}Open your <a href="/setup">installation status</a> to review progress or resume saved setup. Your GitHub App is retained; don’t create another one.{{else}}Return to the installer command to review progress or resume saved setup.{{end}} Closing this page doesn’t cancel AWS work.</p></details></div></section></main><p id="status-announcement" class="sr-only" role="status" aria-live="polite"></p>{{template "journey-footer"}}</body></html>` + branding.Templates + branding.Journey))
 
 type Parameters interface {
 	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
@@ -75,6 +89,7 @@ type Handler struct {
 	Parameters Parameters
 	GitHub     Converter
 	Now        func() time.Time
+	Status     func(context.Context) (BuildStatus, error)
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +111,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, slog.LevelWarn, http.StatusMethodNotAllowed, route, "", fail("method_not_allowed", "onboarding route received a non-GET request", nil), page{Title: "Unable to continue", Message: "This address accepts GET requests only."})
 		return
 	}
+	browser := r.URL.Query().Get("flow") == "browser"
+	if route == "/github/install/callback" && browser {
+		// GitHub's return is only a hint: it grants nothing, and the
+		// authorized installation status reads canonical AWS state. A late,
+		// replayed or expired return therefore needs no onboarding request.
+		http.Redirect(w, r, "/setup?github=returned", http.StatusSeeOther)
+		return
+	}
 	state := r.URL.Query().Get("state")
 	if !statePattern.MatchString(state) {
 		h.reject(w, r, slog.LevelWarn, http.StatusBadRequest, route, "", fail("state_invalid", "onboarding state is malformed", nil), page{Title: "Unable to continue", Message: "This setup link is invalid."})
@@ -114,58 +137,58 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, err, unavailable)
 			return
 		}
-		h.reject(w, r, slog.LevelWarn, http.StatusGone, route, state, err, page{Title: "Unable to continue", Message: "This setup link is invalid or expired. Rerun the installer command to resume."})
+		if route == "/github/setup" && browser {
+			// The installation status resumes a cleaned-up, expired or
+			// replaced request from canonical setup state.
+			slog.WarnContext(r.Context(), "github_onboarding_redirected", append([]any{"route", route}, append(requestAttrs(state), errorAttrs(err)...)...)...)
+			http.Redirect(w, r, "/setup", http.StatusSeeOther)
+			return
+		}
+		gone := page{Title: "Unable to continue", Message: "This setup link is invalid or expired. Rerun the installer command to resume."}
+		if browser {
+			// GitHub's one-time credentials cannot be saved without the
+			// request. Say so rather than redirecting away from a possibly
+			// created App.
+			gone = page{Title: "GitHub App not saved", Message: "This GitHub setup request is no longer active, so MAR can’t save credentials from this page. Open your installation status: if it shows your GitHub App as saved or connected, nothing else is needed. If GitHub just created an App that isn’t saved, don’t create another one yet; delete that unused App in your GitHub settings, then resume GitHub setup."}
+		}
+		h.reject(w, r, slog.LevelWarn, http.StatusGone, route, state, err, gone)
 		return
 	}
 	switch route {
 	case "/github/setup":
-		complete, markerErr := h.converted(r.Context(), state)
-		if markerErr != nil {
-			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, markerErr, unavailable)
+		view, status, offerErr := h.offer(r.Context(), req, browser)
+		view.State, view.Browser = state, browser
+		if browser && status < 500 && view.InstallURL == "" && !view.Waiting {
+			// This page only bridges saved credentials to GitHub's
+			// installation. App creation and every stopped, failed or
+			// finished outcome belong to the authorized installation status,
+			// which never depends on this setup request.
+			level := slog.LevelInfo
+			if offerErr != nil {
+				level = slog.LevelWarn
+			}
+			attrs := append([]any{"route", route, "response_status", status}, requestAttrs(state)...)
+			slog.Log(r.Context(), level, "github_onboarding_redirected", append(attrs, errorAttrs(offerErr)...)...)
+			http.Redirect(w, r, "/setup", http.StatusSeeOther)
 			return
 		}
-		if complete {
-			failed, failedErr := h.marker(r.Context(), state, "failed")
-			if failedErr != nil {
-				h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, failedErr, unavailable)
-				return
+		if offerErr != nil {
+			level := slog.LevelWarn
+			if status >= 500 {
+				level = slog.LevelError
 			}
-			if failed != "" {
-				h.reject(w, r, slog.LevelWarn, http.StatusConflict, route, state, fail("attempt_failed", "the installer recorded that the stored App result cannot complete this onboarding request", nil), page{Title: "GitHub App needs attention", Message: "The installer could not use the App GitHub created for this installation. Rerun the installer command; it names the exact recovery step."})
-				return
-			}
-			slug, readyErr := h.marker(r.Context(), state, "ready")
-			if readyErr != nil {
-				h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, readyErr, unavailable)
-				return
-			}
-			if slugPattern.MatchString(slug) {
-				logoSettingsURL := "https://github.com/settings/apps/" + url.PathEscape(slug)
-				if req.OwnerType == "Organization" {
-					logoSettingsURL = "https://github.com/organizations/" + url.PathEscape(req.Owner) + "/settings/apps/" + url.PathEscape(slug)
-				}
-				h.render(r.Context(), w, http.StatusOK, page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: logoSettingsURL})
+			h.reject(w, r, level, status, route, state, offerErr, view)
+			return
+		}
+		if browser && view.InstallURL != "" {
+			if r.Header.Get("X-MAR-Status") == "1" {
+				view.Navigate = view.InstallURL
 			} else {
-				w.Header().Set("Refresh", "3")
-				h.render(r.Context(), w, http.StatusOK, page{Title: "Securing App credentials", Message: "The installer is storing and verifying the credentials GitHub returned. This page will continue automatically."})
+				http.Redirect(w, r, view.InstallURL, http.StatusSeeOther)
+				return
 			}
-			return
 		}
-		claim, claimErr := h.marker(r.Context(), state, "conversion")
-		if claimErr != nil {
-			h.reject(w, r, slog.LevelError, 503, route, state, claimErr, unavailable)
-			return
-		}
-		if claim != "" {
-			h.render(r.Context(), w, http.StatusConflict, page{Title: "Continue the existing GitHub App", Message: "App creation was already started. Reload the original GitHub callback tab to retry saving its credentials. Do not create another App; if that tab is unavailable, inspect the existing App and setup state in AWS before recovery."})
-			return
-		}
-		manifest, err := json.Marshal(req.manifest())
-		if err != nil {
-			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, fail("manifest_failed", "App manifest could not be encoded", err), page{Title: "Unable to continue", Message: "The App configuration could not be prepared."})
-			return
-		}
-		h.render(r.Context(), w, http.StatusOK, page{Title: "Connect GitHub", Message: "This creates the GitHub App required by Multi-Agent Reviewer.", Owner: req.Owner, State: state, Manifest: string(manifest), Action: req.action()})
+		h.render(r.Context(), w, status, view)
 	case "/github/manifest/callback":
 		h.callback(w, r, req)
 	case "/github/install/callback":
@@ -173,6 +196,122 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		h.reject(w, r, slog.LevelWarn, http.StatusNotFound, route, state, fail("not_found", "unknown onboarding route", nil), page{Title: "Not found", Message: "This page does not exist."})
 	}
+}
+
+// offer is shared by the installation page and CLI onboarding links. It never
+// offers App creation again after conversion starts or credentials are saved,
+// and only for a request inside its validity window.
+func (h Handler) offer(ctx context.Context, req Request, browser bool) (page, int, error) {
+	unavailable := page{Title: "Unable to continue", Message: "Setup state could not be checked. Retry shortly."}
+	complete, err := h.converted(ctx, req.State)
+	if err != nil {
+		return unavailable, 503, err
+	}
+	if complete {
+		failed, err := h.marker(ctx, req.State, "failed")
+		if err != nil {
+			return unavailable, 503, err
+		}
+		if failed != "" {
+			message := "The installer could not use the App GitHub created for this installation. Rerun the installer command; it names the exact recovery step."
+			if browser {
+				message = "AWS could not verify the GitHub App created for this installation. Keep the existing App and inspect the setup logs in AWS for recovery instructions before resuming setup. Don’t create another App."
+			}
+			return page{Title: "GitHub App needs attention", Message: message}, 409, fail("attempt_failed", "the installer recorded that the stored App result cannot complete this onboarding request", nil)
+		}
+		slug, err := h.marker(ctx, req.State, "ready")
+		if err != nil {
+			return unavailable, 503, err
+		}
+		if h.Status != nil {
+			work, err := h.Status(ctx)
+			if err != nil {
+				return unavailable, 503, err
+			}
+			if work.State != "RUNNING" {
+				return page{Title: "AWS setup needs attention", Message: "Your GitHub App has been created and its credentials are saved. AWS setup is not confirmed running, so it can’t finish connecting the App. Resume the saved setup from your installation status; don’t create another App."}, 409, fail("setup_worker_stopped", "GitHub App is saved but its installation workflow is not running", nil)
+			}
+		}
+		if slugPattern.MatchString(slug) {
+			settings := "https://github.com/settings/apps/" + url.PathEscape(slug)
+			if req.OwnerType == "Organization" {
+				settings = "https://github.com/organizations/" + url.PathEscape(req.Owner) + "/settings/apps/" + url.PathEscape(slug)
+			}
+			return page{Title: "GitHub App ready", Message: "Install it now and choose the repositories Multi-Agent Reviewer may access.", InstallURL: "https://github.com/apps/" + slug + "/installations/new", LogoSettingsURL: settings}, 200, nil
+		}
+		return page{Title: "Preparing your GitHub connection.", Message: "Your GitHub App has been created. AWS is saving and verifying the connection.", Waiting: true, Browser: browser}, 200, nil
+	}
+	claim, err := h.marker(ctx, req.State, "conversion")
+	if err != nil {
+		return unavailable, 503, err
+	}
+	// The credentials are the last read before creation can be offered.
+	// Connect stores them before it removes any marker and never deletes
+	// them, so a request that read the attempt before or during cleanup
+	// still never offers another App.
+	saved, err := h.credentialsSaved(ctx)
+	if err != nil {
+		return unavailable, 503, err
+	}
+	if saved {
+		return page{Title: "GitHub App saved", Message: "This installation already has saved GitHub App credentials, so MAR won’t create another App. Return to your installer to follow progress.", Saved: true}, 200, nil
+	}
+	// Only the authorized installation status reaches this with an expired
+	// request; the unauthenticated routes reject one first. A callback that
+	// passed its validity check just before expiry can still save its claimed
+	// conversion, so a claim stays in progress for the same grace Connect
+	// gives such a callback. After that it can never be saved.
+	expired := !req.valid(h.now())
+	if claim != "" && !h.now().After(req.ExpiresAt.Add(expiredAttemptGrace)) {
+		expired = false
+	}
+	if expired {
+		message := "This GitHub setup request expired before GitHub created an App. Resume GitHub setup to start a new request."
+		if claim != "" {
+			message = "This GitHub setup request expired while GitHub was creating an App, so MAR can’t save that App. If GitHub created one, don’t create another yet: delete that unused App in your GitHub settings, then resume GitHub setup."
+		}
+		return page{Title: "GitHub setup request expired", Message: message}, 410, fail("request_expired", "onboarding request expired before its App was saved", nil)
+	}
+	if claim != "" {
+		message := "App creation was already started. Reload the original GitHub callback tab to retry saving its credentials. Do not create another App; if that tab is unavailable, inspect the existing App and setup state in AWS before recovery."
+		if browser {
+			message = "App creation was already started. If GitHub’s return page showed an error, go back to it and reload it to retry saving the same App’s credentials. Do not create another App; if that page is unavailable, inspect the existing App and setup state in AWS before recovery."
+		}
+		return page{Title: "Continue the existing GitHub App", Message: message}, 409, nil
+	}
+	manifest := req.manifest()
+	if browser {
+		manifest["redirect_url"] = strings.TrimRight(req.ManagementURL, "/") + "/github/manifest/callback?flow=browser"
+		manifest["setup_url"] = strings.TrimRight(req.ManagementURL, "/") + "/github/install/callback?state=" + url.QueryEscape(req.State) + "&flow=browser"
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return page{Title: "Unable to continue", Message: "The App configuration could not be prepared."}, 503, fail("manifest_failed", "App manifest could not be encoded", err)
+	}
+	return page{Title: "Connect GitHub", Message: "This creates the GitHub App required by Multi-Agent Reviewer.", Owner: req.Owner, State: req.State, Manifest: string(raw), Action: req.action()}, 200, nil
+}
+
+// credentialsSaved reports whether management sign-in credentials exist.
+// Connect stores them from GitHub's result before the attempt's ready marker,
+// never removes them, and refuses a new App while they exist. Only presence is
+// read, so nothing is decrypted.
+func (h Handler) credentialsSaved(ctx context.Context) (bool, error) {
+	_, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(management.ConfigParameter)})
+	if parameterNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, awsFailure(ctx, "credentials_read_failed", "SSM", "GetParameter", "management sign-in", err, "saved GitHub App credentials could not be checked (%s)")
+	}
+	return true, nil
+}
+
+func setupURL(state string, browser bool) string {
+	address := "/github/setup?state=" + url.QueryEscape(state)
+	if browser {
+		address += "&flow=browser"
+	}
+	return address
 }
 
 func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
@@ -184,7 +323,7 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		return
 	}
 	if converted {
-		http.Redirect(w, r, "/github/setup?state="+url.QueryEscape(req.State), http.StatusSeeOther)
+		http.Redirect(w, r, setupURL(req.State, r.URL.Query().Get("flow") == "browser"), http.StatusSeeOther)
 		return
 	}
 	code := r.URL.Query().Get("code")
@@ -276,12 +415,13 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, req Request) {
 		h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, req.State, markerErr, page{Title: "App created; installer confirmation delayed", Message: "The credentials are safe. Return to the installer; it can resume setup."})
 		return
 	}
-	http.Redirect(w, r, "/github/setup?state="+url.QueryEscape(req.State), http.StatusSeeOther)
+	http.Redirect(w, r, setupURL(req.State, r.URL.Query().Get("flow") == "browser"), http.StatusSeeOther)
 }
 
 // reject records one structured failure before rendering a non-2xx page. The
 // record carries a digest of the state, never the state, code or credentials.
 func (h Handler) reject(w http.ResponseWriter, r *http.Request, level slog.Level, status int, route, state string, err error, p page) {
+	p.State, p.Browser = state, r.URL.Query().Get("flow") == "browser"
 	attrs := append([]any{"route", route, "response_status", status}, requestAttrs(state)...)
 	attrs = append(attrs, errorAttrs(err)...)
 	slog.Log(r.Context(), level, "github_onboarding_failed", attrs...)
@@ -314,12 +454,30 @@ func stateDigest(state string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-type page struct{ Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string }
+type page struct {
+	Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string
+	Waiting                                                                     bool
+	Browser, Attention                                                          bool
+	// Saved reports canonical App credentials without an attempt to finish.
+	Saved                               bool
+	PollURL, Navigate, UserAction, Next string
+}
 
 // Steps places every GitHub App page in the Connect GitHub step.
 func (page) Steps() []branding.Step { return branding.Steps(1, 1) }
 
 func (h Handler) render(ctx context.Context, w http.ResponseWriter, status int, p page) {
+	p.Attention = status >= 400
+	if statePattern.MatchString(p.State) {
+		p.PollURL = setupURL(p.State, p.Browser)
+	}
+	if p.Waiting {
+		p.UserAction = "None. Keep this page open."
+		p.Next = "Choose repositories on GitHub once AWS finishes checking your App."
+		if p.Browser {
+			p.Next = "This page will take you to GitHub to choose repositories, then bring you back to finish setup."
+		}
+	}
 	w.WriteHeader(status)
 	if err := setupPage.Execute(w, p); err != nil {
 		attrs := append([]any{"response_status", status}, requestAttrs(p.State)...)

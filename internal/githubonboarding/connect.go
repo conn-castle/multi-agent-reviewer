@@ -257,9 +257,9 @@ func markFailed(ctx context.Context, p ConnectParameters, state, value string) {
 	}
 }
 
-// attemptID is the six-character attempt identifier that GitHub also shows in
-// the App name ("MAR <owner> <id>"). The full state authorizes the setup link
-// and is never printed or logged.
+// attemptID is the six-character attempt identifier: the start of the
+// attempt's parameter path under Prefix. The full state authorizes the setup
+// link and is never printed or logged.
 func attemptID(state string) string {
 	if len(state) < 6 {
 		return state
@@ -336,10 +336,12 @@ func newRequest(opts ConnectOptions, managementURL, webhookURL string, now time.
 	}
 	state := base64.RawURLEncoding.EncodeToString(raw[:])
 	ownerLabel := opts.Owner
-	if len(ownerLabel) > 23 {
-		ownerLabel = ownerLabel[:23]
+	// GitHub limits App names to 34 characters, including the "MAR " prefix.
+	// This is only a suggestion; GitHub lets the owner change it at creation.
+	if len(ownerLabel) > 30 {
+		ownerLabel = ownerLabel[:30]
 	}
-	name := fmt.Sprintf("MAR %s %s", ownerLabel, state[:6])
+	name := "MAR " + ownerLabel
 	return Request{State: state, Owner: opts.Owner, OwnerType: opts.OwnerType, OwnerID: opts.OwnerID, Admin: opts.Admin, AdminID: opts.AdminID, AppName: name, ManagementURL: strings.TrimRight(managementURL, "/"), WebhookURL: webhookURL, ExpiresAt: now.Add(24 * time.Hour)}, nil
 }
 

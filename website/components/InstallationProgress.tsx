@@ -98,12 +98,15 @@ export type ProgressState = {
 
 // Polls MAR every `interval` ms (and on demand) until AWS completion or an
 // unsupported release, pausing while the tab is hidden and checking again as
-// soon as it is visible. Each result, or a failure, is passed to onUpdate.
+// soon as it is visible. `pause` stops automatic checks while a completed
+// wizard step awaits Continue; manual refresh still works. Each result, or a
+// failure, is passed to onUpdate.
 export function useInstallationProgress(
   installation: ContinuingInstallation,
   onUpdate?: (progress: Progress | null, clock: ServerClock | null) => void,
   onKnown?: (known: boolean) => void,
   interval = 15000,
+  pause = false,
 ): ProgressState {
   const [progress, setProgress] = useState<Progress | null>(null),
     [error, setError] = useState(false),
@@ -112,6 +115,10 @@ export function useInstallationProgress(
     [refreshing, setRefreshing] = useState(false),
     [refreshKey, setRefreshKey] = useState(0),
     [supported, setSupported] = useState<boolean | null>(null);
+  // A completed wizard step waits for Continue. Read the latest pause state
+  // without restarting the effect and issuing another automatic request.
+  const paused = useRef(pause);
+  paused.current = pause;
   const phaseStart = useRef<{
     stage: string;
     at: number;
@@ -125,7 +132,9 @@ export function useInstallationProgress(
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
     const tick = () => {
-      if (document.visibilityState === "hidden") hidden = true;
+      // Paused checks resume on the next interval after the pause ends.
+      if (paused.current) timer = setTimeout(tick, interval);
+      else if (document.visibilityState === "hidden") hidden = true;
       else void load();
     };
     // Coming back to the tab (for example from AWS or GitHub) checks at
@@ -138,7 +147,7 @@ export function useInstallationProgress(
       if (!hidden) return;
       hidden = false;
       // A check in flight already reports the current state.
-      if (terminal || loading) return;
+      if (terminal || loading || paused.current) return;
       clearTimeout(timer);
       void load();
     };
@@ -407,20 +416,20 @@ export function RefreshStatus({
   return (
     <div className="installation-refresh">
       <span className="quiet-note" role="status">
-        {refreshing
-          ? "Checking AWS status…"
-          : clock
-            ? `Checked ${new Date(clock.server).toLocaleTimeString()}`
-            : "Waiting for a status check"}
-        {!refreshing && automatic && " · Updates automatically"}
+        {clock
+          ? `Checked ${new Date(clock.server).toLocaleTimeString()}`
+          : "Waiting for a status check"}
+        {automatic && " · Updates automatically"}
       </span>
       <button
         className="journey-text-button"
         type="button"
-        disabled={refreshing}
-        onClick={onRefresh}
+        aria-disabled={refreshing}
+        onClick={() => {
+          if (!refreshing) onRefresh();
+        }}
       >
-        {refreshing ? "Refreshing…" : "↻ Refresh status"}
+        ↻ Refresh status
       </button>
     </div>
   );
@@ -501,10 +510,6 @@ export function StepEstimate({
       >
         <span style={{ width: `${Math.min(0.98, ratio) * 100}%` }} />
       </div>
-      <p className="quiet-note">
-        Estimate based on an earlier installation. AWS confirms when this step
-        is done.
-      </p>
     </div>
   );
 }

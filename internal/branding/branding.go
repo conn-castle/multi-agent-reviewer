@@ -101,7 +101,7 @@ func applyPathTransform(path string, data []byte) ([]byte, error) {
 // GitHub App and dashboard sign-in/finish), matching the website's
 // installation wizard so the origins read as one flow. Pages link
 // /github/setup.css for its styles.
-const Journey = `{{define "journey-header"}}<header><span class="brand"><img src="/assets/logo.svg" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span><span class="site-label">Your installation</span></header>{{end}}` +
+const Journey = `{{define "journey-header"}}<header><span class="brand"><img src="/assets/logo.svg" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span><span class="site-label">Your AWS account</span></header>{{end}}` +
 	`{{define "journey-footer"}}<footer><div><span>Multi-Agent Reviewer</span><span>Runs in your AWS account. Your credentials stay there.</span></div></footer>{{end}}` +
 	`{{define "journey-intro"}}<p class="overline">Your AWS installation</p><h1 id="journey-title">Let’s get MAR up and running.</h1><p class="intro">Follow your installation here. We’ll let you know when there’s something to do.</p>{{end}}` +
 	`{{define "journey-steps"}}<ol class="milestones" aria-label="Installation progress">{{range .}}<li{{if .Class}} class="{{.Class}}"{{end}}{{if .Current}} aria-current="step"{{end}}><span class="step-number" aria-hidden="true">{{.Number}}</span><span>{{.Label}}<small>{{.State}}</small></span></li>{{end}}</ol>{{end}}` +
@@ -131,6 +131,10 @@ func Steps(current, done int) []Step {
 			s.Class, s.State, s.Current = "active", "In progress", true
 		case current < 0:
 			s.State = "Not confirmed"
+		}
+		if i == current && i < done {
+			s.Class += " active"
+			s.Current = true
 		}
 		steps[i] = s
 	}

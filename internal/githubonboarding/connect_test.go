@@ -303,7 +303,9 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AppName: "MAR conn-castle test", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
+	// The owner chose a different App name on GitHub. Connection must use
+	// the returned identity rather than requiring the suggested name.
+	req := Request{State: state, Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AppName: "MAR conn-castle", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: now.Add(time.Hour)}
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
@@ -407,6 +409,30 @@ func TestConnectValidatesAdminBeforeCreatingAttempt(t *testing.T) {
 		if strings.HasPrefix(name, Prefix) {
 			t.Fatal("attempt created before admin validation")
 		}
+	}
+}
+
+func TestConnectSuggestsReadableAppNamesWithinGitHubLimit(t *testing.T) {
+	for _, test := range []struct{ owner, want string }{
+		{"conn-castle", "MAR conn-castle"},
+		{strings.Repeat("a", 39), "MAR " + strings.Repeat("a", 30)},
+	} {
+		t.Run(test.owner, func(t *testing.T) {
+			params := &connectSSM{values: map[string]string{}}
+			stop := errors.New("test captured the GitHub setup request")
+			var offered *Request
+			err := Connect(context.Background(), ConnectOptions{
+				Owner: test.owner, OwnerType: "Organization", OwnerID: 1,
+				Admin: "admin-user", AdminID: 77, BundleID: "release", Out: &bytes.Buffer{},
+				OnRequest: func(req Request) error { offered = &req; return stop },
+			}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack("0", "0")}})
+			if !errors.Is(err, stop) || offered == nil {
+				t.Fatalf("setup request was not offered: %v", err)
+			}
+			if offered.AppName != test.want {
+				t.Fatalf("suggested App name = %q, want %q", offered.AppName, test.want)
+			}
+		})
 	}
 }
 

@@ -9,6 +9,7 @@ let server,
   views,
   script,
   styles,
+  stoppedLocation,
   currentView = "initial",
   failReads = false,
   dashboardServed = false,
@@ -52,8 +53,16 @@ test.beforeAll(async () => {
     "final-complete",
     "unavailable",
     "failed",
+    "github-waiting",
+    "github-ready",
+    "github-unavailable",
+    "request-mismatch",
   ])
     views[name] = readFileSync(join(dir, "browser-setup-" + name + ".html"));
+  stoppedLocation = readFileSync(
+    join(dir, "browser-setup-github-stopped.location"),
+    "utf8",
+  );
   script = readFileSync(join(dir, "browser-setup.js"));
   styles = readFileSync(join(dir, "setup.css"));
   server = createServer((request, response) => {
@@ -83,10 +92,31 @@ test.beforeAll(async () => {
       response.end("<!doctype html><main><h1>Your workspace</h1></main>");
       return;
     }
-    response.writeHead(currentView === "unavailable" ? 503 : 200, {
-      ...headers,
-      "Content-Type": "text/html; charset=utf-8",
-    });
+    if (currentView === "github-stopped") {
+      // The bridge hands stopped work to the installation status.
+      if (request.url.startsWith("/github/setup")) {
+        response.writeHead(303, { Location: stoppedLocation });
+        response.end();
+        return;
+      }
+      response.writeHead(200, {
+        ...headers,
+        "Content-Type": "text/html; charset=utf-8",
+      });
+      response.end(views.failed);
+      return;
+    }
+    response.writeHead(
+      currentView === "unavailable" || currentView === "github-unavailable"
+        ? 503
+        : currentView === "request-mismatch"
+          ? 409
+          : 200,
+      {
+        ...headers,
+        "Content-Type": "text/html; charset=utf-8",
+      },
+    );
     response.end(views[currentView]);
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -231,15 +261,48 @@ for (const width of [1280, 390])
       await page
         .getByRole("link", { name: "↻ Refresh status", exact: true })
         .click();
-      // GitHub opens in its own tab; this page keeps following progress.
-      const install = page.getByRole("link", {
-        name: "Install GitHub App ↗",
+      // GitHub and both callbacks stay in this installation tab.
+      const install = page.getByRole("button", {
+        name: "Install GitHub App →",
         exact: true,
       });
-      await expect(install).toHaveAttribute("target", "_blank");
-      await expect(install).toHaveAttribute("href", /^\/github\/setup\?state=/);
-      // A status change keeps keyboard focus on the control that was used.
+      const githubForm = page.locator('form[action^="https://github.com/"]');
+      await expect(githubForm).not.toHaveAttribute("target");
+      await expect(githubForm).toHaveAttribute("method", "post");
+      // The status update keeps focus on its refresh control.
       await expect(page.locator("#refresh-status")).toBeFocused();
+      let submittedManifest;
+      await page
+        .context()
+        .route(
+          "https://github.com/organizations/example-org/settings/apps/new?**",
+          async (route) => {
+            submittedManifest = JSON.parse(
+              new URLSearchParams(route.request().postData()).get("manifest"),
+            );
+            expect(route.request().method()).toBe("POST");
+            await route.fulfill({
+              contentType: "text/html",
+              body: "<h1>GitHub approval captured</h1>",
+            });
+          },
+        );
+      await install.click();
+      await expect(
+        page.getByRole("heading", { name: "GitHub approval captured" }),
+      ).toBeVisible();
+      expect(new URL(page.url()).hostname).toBe("github.com");
+      expect(submittedManifest.redirect_url).toBe(
+        "https://customer.example/github/manifest/callback?flow=browser",
+      );
+      expect(new URL(submittedManifest.setup_url).pathname).toBe(
+        "/github/install/callback",
+      );
+      expect(
+        new URL(submittedManifest.setup_url).searchParams.get("flow"),
+      ).toBe("browser");
+      expect(page.context().pages()).toHaveLength(1);
+      await page.goto(`${origin}/setup`);
       expect(new URL(page.url()).pathname).toBe("/setup");
       const beforeFailure = await documentTop(page.locator(".help"));
       failReads = true;
@@ -259,6 +322,13 @@ for (const width of [1280, 390])
       await expect(
         page.getByRole("link", { name: "Continue →", exact: true }),
       ).toHaveAttribute("href", "/");
+      await expect(page.locator(".step-label")).toHaveText(
+        "Step 2 of 3 · Connect GitHub",
+      );
+      await expect(page.locator('[aria-current="step"]')).toContainText(
+        "Connect GitHub",
+      );
+      await expect(page.locator("main")).toHaveAttribute("data-poll", "false");
       await expect(install).toHaveCount(0);
       currentView = "initial";
     },
@@ -395,6 +465,49 @@ test("automatic checks survive a transient failure and announce real step change
   currentView = "initial";
 });
 
+test("a definitive answer on an automatic check replaces the view and stops checking", async ({
+  page,
+}) => {
+  currentView = "ready";
+  failReads = dashboardServed = false;
+  await page.clock.install();
+  await page.goto(`${origin}/setup`);
+  await expect(
+    page.getByRole("heading", {
+      name: "Install your GitHub App.",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.locator("main")).toHaveAttribute("data-poll", "true");
+  let checks = 0;
+  page.on("request", (request) => {
+    if (request.resourceType() === "fetch") checks++;
+  });
+  currentView = "request-mismatch";
+  await page.clock.fastForward(5001);
+  const attention = page.getByRole("heading", {
+    name: "Setup needs attention",
+    exact: true,
+  });
+  await expect(attention).toBeVisible();
+  await expect(page.getByText("doesn’t match", { exact: false })).toBeVisible();
+  await expect(page.locator("main")).toHaveAttribute("data-poll", "false");
+  await expect(page.locator("#status-announcement")).toHaveText(
+    "Setup needs attention",
+  );
+  await expect(page.locator("body")).toBeFocused();
+  await expect(page.locator("#last-checked")).not.toContainText(
+    "Could not refresh",
+  );
+  const answered = checks;
+  await page.clock.fastForward(30000);
+  expect(checks, "a definitive answer is not polled again").toBe(answered);
+  await expect(
+    page.getByRole("link", { name: "↻ Refresh status", exact: true }),
+  ).toBeVisible();
+  currentView = "initial";
+});
+
 test("a submission during a status check cancels the check and is sent once", async ({
   page,
 }) => {
@@ -444,4 +557,104 @@ test("a submission during a status check cancels the check and is sent once", as
   await held.continue().catch(() => {});
   await expect.poll(() => posts, { timeout: 2000 }).toEqual(["retry=yes"]);
   currentView = "initial";
+});
+
+test("saved App shows useful waiting guidance and continues to GitHub in the same tab", async ({
+  page,
+}) => {
+  currentView = "github-waiting";
+  failReads = dashboardServed = false;
+  await page.clock.install();
+  await page.goto(
+    `${origin}/github/setup?state=${"a".repeat(43)}&flow=browser`,
+  );
+  await expect(
+    page.getByRole("heading", { name: "Preparing your GitHub connection." }),
+  ).toBeVisible();
+  await expect(page.locator(".spinner")).toBeVisible();
+  await expect(page.getByText("None. Keep this page open.")).toBeVisible();
+  await expect(
+    page.getByText("Allow about a minute", { exact: false }),
+  ).toBeVisible();
+  const refresh = page.getByRole("link", {
+    name: "↻ Refresh status",
+    exact: true,
+  });
+  const check = page.waitForRequest(
+    (request) => request.resourceType() === "fetch",
+  );
+  await page.clock.fastForward(61000);
+  const request = await check;
+  expect(new URL(request.url()).pathname).toBe("/github/setup");
+  expect(new URL(request.url()).searchParams.get("flow")).toBe("browser");
+  expect(request.headers()["x-mar-status"]).toBe("1");
+  await expect(page.locator("#last-checked")).not.toContainText("just now");
+  await expect(page.locator("#long-wait")).toBeVisible();
+  await expect(page.locator("#status-announcement")).toHaveText(
+    /taking longer than expected/,
+  );
+  await expect(refresh).toHaveText("↻ Refresh status");
+  // A transient AWS failure, automatic or requested, keeps this view,
+  // its refresh action and automatic checks; only the check line reports it.
+  const waitingHeading = page.getByRole("heading", {
+    name: "Preparing your GitHub connection.",
+  });
+  currentView = "github-unavailable";
+  const failedCheck = page.waitForResponse(
+    (response) => response.status() === 503,
+  );
+  await page.clock.fastForward(5001);
+  await failedCheck;
+  await expect(page.locator("#last-checked")).toContainText(
+    "Could not refresh",
+  );
+  await expect(waitingHeading).toBeVisible();
+  await expect(page.locator("main")).toHaveAttribute("data-poll", "true");
+  await refresh.click();
+  await expect(page.locator("#last-checked")).toContainText(
+    "Could not refresh",
+  );
+  await expect(waitingHeading).toBeVisible();
+  await expect(refresh).toBeVisible();
+  expect(new URL(page.url()).hostname).toBe("127.0.0.1");
+  await page.route(
+    "https://github.com/apps/mar-test/installations/new",
+    (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<h1>Choose repository access on GitHub</h1>",
+      }),
+  );
+  currentView = "github-ready";
+  await refresh.click();
+  await expect(
+    page.getByRole("heading", { name: "Choose repository access on GitHub" }),
+  ).toBeVisible();
+  expect(page.url()).toBe("https://github.com/apps/mar-test/installations/new");
+  expect(page.context().pages()).toHaveLength(1);
+});
+
+test("a stopped AWS worker hands credential waiting to the installation status on an automatic check", async ({
+  page,
+}) => {
+  currentView = "github-waiting";
+  failReads = dashboardServed = false;
+  await page.clock.install();
+  await page.goto(
+    `${origin}/github/setup?state=${"a".repeat(43)}&flow=browser`,
+  );
+  await expect(page.locator(".spinner")).toBeVisible();
+  currentView = "github-stopped";
+  await page.clock.fastForward(5001);
+  await expect(page).toHaveURL(`${origin}/setup`);
+  await expect(
+    page.getByRole("heading", { name: "Setup needs attention" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Resume GitHub setup", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /Create GitHub App|Install GitHub App/ }),
+  ).toHaveCount(0);
+  expect(page.context().pages()).toHaveLength(1);
 });

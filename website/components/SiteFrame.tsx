@@ -14,6 +14,7 @@ export default function SiteFrame({
 }) {
   const pathname = usePathname();
   const workspace = pathname === "/account" || pathname.startsWith("/account/");
+  const installation = pathname === "/install";
   return (
     <>
       <a className="skip" href="#main">
@@ -23,9 +24,12 @@ export default function SiteFrame({
         children
       ) : (
         <div className="shell">
-          <Header authenticationReady={authenticationReady} />
+          <Header
+            authenticationReady={authenticationReady}
+            installation={installation}
+          />
           <main id="main">{children}</main>
-          <Footer />
+          <Footer installation={installation} />
         </div>
       )}
     </>

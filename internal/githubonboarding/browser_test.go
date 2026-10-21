@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
@@ -263,7 +266,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 		return w
 	}
 	pending := request("GET").Body.String()
-	if strings.Contains(pending, "Resume GitHub setup") || strings.Contains(pending, "Install GitHub App ↗") || strings.Contains(pending, ">Continue →<") || !strings.Contains(pending, "Preparing GitHub App setup") {
+	if strings.Contains(pending, "Resume GitHub setup") || strings.Contains(pending, "Install GitHub App →") || strings.Contains(pending, ">Continue →<") || !strings.Contains(pending, "Preparing GitHub App setup") {
 		t.Fatal("Running setup offered an ineffective action or hid progress")
 	}
 	if w := request("POST"); w.Code != 303 || w.Header().Get("Location") != "/setup" || starts != 0 {
@@ -272,10 +275,109 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	if err := WriteSetup(context.Background(), p, "onboarding", strings.Repeat("a", 43), true); err != nil {
 		t.Fatal(err)
 	}
+	state := strings.Repeat("a", 43)
+	req := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "admin", AdminID: 77, AppName: "MAR test", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+	raw, _ := json.Marshal(req)
+	p.values[path(state, "request")] = string(raw)
 	ready := request("GET").Body.String()
-	if !strings.Contains(ready, `target="_blank" rel="noopener">Install GitHub App ↗`) || strings.Contains(ready, ">Continue →<") {
-		t.Fatal("GitHub link failed to appear before workspace readiness")
+	if !strings.Contains(ready, `action="https://github.com/organizations/example-org/settings/apps/new?state=`) || strings.Contains(ready, `target="_blank" rel="noopener"`) || !strings.Contains(ready, `name="manifest"`) || strings.Contains(ready, `href="/github/setup?`) || strings.Contains(ready, ">Continue →<") {
+		t.Fatal("GitHub action did not go directly to GitHub in the same tab")
 	}
+	// A GitHub return only changes guidance. It cannot claim the connection
+	// is verified, and the next status check retains this context.
+	p.values[path(state, "complete")] = "mar-test"
+	p.values[path(state, "ready")] = "mar-test"
+	returned := httptest.NewRequest("GET", "https://customer.example/setup?github=returned", nil)
+	returned.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+	result := httptest.NewRecorder()
+	h.ServeHTTP(result, returned)
+	if body := result.Body.String(); result.Code != 200 || !strings.Contains(body, "Verifying repository access.") || !strings.Contains(body, `data-poll-url="/setup?github=returned"`) || strings.Contains(body, `id="install-github-app"`) || strings.Contains(body, `href="/">Continue →`) {
+		t.Fatal("Returning from GitHub repeated approval or falsely confirmed repository access")
+	}
+	// The return is only a hint (a request for approval or a reopened link
+	// also lands here), so repository selection stays one click away.
+	if body := result.Body.String(); !strings.Contains(body, `id="return-to-github" href="https://github.com/apps/mar-test/installations/new"`) || strings.Contains(body, `name="manifest"`) {
+		t.Fatal("Returning from GitHub hid the way back to repository selection")
+	}
+	// Setup authorization lets an expired request resume the App it saved.
+	expired := req
+	expired.ExpiresAt = now.Add(-time.Minute)
+	expiredRaw, _ := json.Marshal(expired)
+	p.values[path(state, "request")] = string(expiredRaw)
+	if w := request("GET"); w.Code != 200 || !strings.Contains(w.Body.String(), `href="https://github.com/apps/mar-test/installations/new"`) || strings.Contains(w.Body.String(), `name="manifest"`) {
+		t.Fatalf("Expired request with a saved App did not resume repository selection: %d", w.Code)
+	}
+	delete(p.values, path(state, "complete"))
+	delete(p.values, path(state, "ready"))
+	// Without a saved App, expiry and binding mismatches are definitive and
+	// never offer App creation or an endless retry.
+	for _, tc := range []struct {
+		change func(*Request)
+		status int
+	}{
+		{func(r *Request) { r.OwnerID++ }, 409},
+		{func(r *Request) { r.AdminID++ }, 409},
+		{func(r *Request) { r.Admin = "other-admin" }, 409},
+		{func(r *Request) { r.ExpiresAt = now.Add(-time.Minute) }, 410},
+		// GitHub started creating an App, but the expired request can no
+		// longer save it.
+		{func(r *Request) {
+			r.ExpiresAt = now.Add(-expiredAttemptGrace - time.Minute)
+			p.values[path(state, "conversion")] = "claim"
+		}, 410},
+	} {
+		changed := req
+		tc.change(&changed)
+		invalid, _ := json.Marshal(changed)
+		p.values[path(state, "request")] = string(invalid)
+		w := request("GET")
+		body := w.Body.String()
+		if w.Code != tc.status || strings.Contains(body, `action="https://github.com/`) || !strings.Contains(body, "Setup needs attention") || strings.Contains(body, "Retry shortly") {
+			t.Fatalf("Expired or misbound request: %d, want %d without App creation or retry", w.Code, tc.status)
+		}
+		// The workflow is still RUNNING, but automatic checks cannot change
+		// this answer; manual refresh remains.
+		if !strings.Contains(body, `data-poll="false"`) || !strings.Contains(body, `id="refresh-status"`) {
+			t.Fatalf("Definitive request problem %d kept polling or lost manual refresh", w.Code)
+		}
+		if _, claimed := p.values[path(state, "conversion")]; claimed && !strings.Contains(body, "delete that unused App") {
+			t.Fatal("An expired claimed App did not explain how to recover it")
+		}
+		delete(p.values, path(state, "conversion"))
+	}
+	expiredLogged := false
+	for _, record := range logRecords(t, &logs, "browser_setup_failed") {
+		if record["reason"] == "request_expired" {
+			expiredLogged = record["level"] == "ERROR"
+		}
+	}
+	if !expiredLogged {
+		t.Fatal("An expired GitHub setup request was not logged as an error")
+	}
+	p.values[path(state, "request")] = string(raw)
+	// App creation already in progress may still finish, so it keeps checking,
+	// including just after expiry: a callback that passed its check in time
+	// can still save the App.
+	p.values[path(state, "conversion")] = "claim"
+	for _, expiry := range []time.Time{now.Add(time.Hour), now.Add(-time.Minute)} {
+		inFlight := req
+		inFlight.ExpiresAt = expiry
+		claimed, _ := json.Marshal(inFlight)
+		p.values[path(state, "request")] = string(claimed)
+		if w := request("GET"); w.Code != 409 || !strings.Contains(w.Body.String(), "App creation was already started") || !strings.Contains(w.Body.String(), `data-poll="true"`) || strings.Contains(w.Body.String(), "delete that unused App") {
+			t.Fatalf("Creation in progress (expiry %s) stopped checking: %d", expiry.Sub(now), w.Code)
+		}
+	}
+	p.values[path(state, "request")] = string(raw)
+	delete(p.values, path(state, "conversion"))
+	// A failed App is recovered through AWS setup, without CLI-only directions.
+	p.values[path(state, "complete")] = "mar-test"
+	p.values[path(state, "failed")] = "app-settings-mismatch"
+	if w := request("GET"); w.Code != 409 || !strings.Contains(w.Body.String(), "setup logs in AWS") || strings.Contains(w.Body.String(), "installer command") {
+		t.Fatal("Browser App recovery did not give usable AWS instructions")
+	}
+	delete(p.values, path(state, "complete"))
+	delete(p.values, path(state, "failed"))
 	workflowStatus = "FAILED"
 	paused := request("GET").Body.String()
 	if !strings.Contains(paused, "Setup needs attention") || !strings.Contains(paused, "Resume GitHub setup") || !strings.Contains(paused, "Installation work stopped in AWS (FAILED)") {
@@ -332,6 +434,194 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 
 // Personal ownership is fixed to the approved administrator; only an
 // organization is looked up by name.
+// interleavedSSM runs one action right after a named read returns, standing
+// in for a writer that acts between two reads of the same page.
+type interleavedSSM struct {
+	*connectSSM
+	after string
+	then  func()
+}
+
+func (s *interleavedSSM) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	out, err := s.connectSSM.GetParameter(ctx, in, opts...)
+	if s.then != nil && aws.ToString(in.Name) == s.after {
+		then := s.then
+		s.then = nil
+		then()
+	}
+	return out, err
+}
+
+// A successful connection cleans up its attempt while the user waits on the
+// installation status or holds an old GitHub link. A request that read the
+// attempt before cleanup began must neither offer another App nor report a
+// failure; it shows the connection finishing until AWS reports it.
+func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
+	now := time.Now()
+	token := strings.Repeat("s", 43)
+	state := strings.Repeat("a", 43)
+	req := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "admin", AdminID: 77, AppName: "MAR example-org", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
+	raw, _ := json.Marshal(req)
+	attempt := func(t *testing.T, after string) *interleavedSSM {
+		base := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+		for key, value := range map[string]any{
+			"identity":   BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
+			"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
+			"selection":  Owner{ID: 42, Login: "example-org", Type: "Organization"},
+			"progress":   BrowserProgress{Phase: "connecting_github", Message: "Connecting GitHub"},
+			"onboarding": state,
+		} {
+			if err := WriteSetup(context.Background(), base, key, value, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, value := range map[string]string{"request": string(raw), "result": `{"slug":"mar-test"}`, "complete": "mar-test", "ready": "mar-test", "conversion": "claim"} {
+			base.values[path(state, name)] = value
+		}
+		// Connect saved the App's management sign-in before its ready marker.
+		base.values[management.ConfigParameter] = `{"client_id":"Iv1.test"}`
+		return &interleavedSSM{connectSSM: base, after: after, then: func() {
+			if err := cleanupAttempt(context.Background(), base, state, connectedCleanupFailure); err != nil {
+				t.Error(err)
+			}
+		}}
+	}
+	running := func(context.Context) (BuildStatus, error) { return BuildStatus{State: "RUNNING"}, nil }
+	for _, after := range []string{SetupPrefix + "onboarding", path(state, "request")} {
+		t.Run("installation status, cleanup after "+strings.TrimPrefix(after, AppParameterPrefix), func(t *testing.T) {
+			logs := captureLogs(t)
+			p := attempt(t, after)
+			r := httptest.NewRequest("GET", "https://customer.example/setup?github=returned", nil)
+			r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+			w := httptest.NewRecorder()
+			BrowserSetup{Parameters: p, Status: running}.ServeHTTP(w, r)
+			body := w.Body.String()
+			if p.then != nil {
+				t.Fatal("cleanup did not run between the page's reads")
+			}
+			if w.Code != 200 || strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") || !strings.Contains(body, "Confirming your GitHub connection.") || !strings.Contains(body, `data-poll="true"`) {
+				t.Fatalf("cleanup re-offered App creation or lost progress: %d %s", w.Code, body)
+			}
+			if records := logRecords(t, logs, "browser_setup_failed"); len(records) != 0 {
+				t.Fatalf("successful cleanup was logged as a failure: %v", records)
+			}
+		})
+	}
+	// The run can finish between this page's progress and status reads: its
+	// final report is then newer than the page's, never a stopped setup.
+	t.Run("installation status, run finished after the progress read", func(t *testing.T) {
+		p := attempt(t, SetupPrefix+"progress")
+		p.then = func() {
+			if err := cleanupAttempt(context.Background(), p.connectSSM, state, connectedCleanupFailure); err != nil {
+				t.Error(err)
+			}
+			for key, value := range map[string]any{"github-connected": strings.Repeat("a", 64), "progress": BrowserProgress{Phase: "confirm_installation", Message: "GitHub is connected."}} {
+				if err := WriteSetup(context.Background(), p.connectSSM, key, value, true); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		succeeded := func(context.Context) (BuildStatus, error) { return BuildStatus{State: "SUCCEEDED"}, nil }
+		BrowserSetup{Parameters: p, Status: succeeded}.ServeHTTP(w, r)
+		body := w.Body.String()
+		if p.then != nil || w.Code != 200 || !strings.Contains(body, "GitHub is connected.") || !strings.Contains(body, `href="/">Continue →`) || strings.Contains(body, "Resume GitHub setup") || strings.Contains(body, `name="manifest"`) {
+			t.Fatalf("a finished run was shown as stopped setup: %d %s", w.Code, body)
+		}
+	})
+	for _, browser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("GitHub link, browser=%t", browser), func(t *testing.T) {
+			p := attempt(t, path(state, "request"))
+			target := setupURL(state, browser)
+			w := httptest.NewRecorder()
+			Handler{Parameters: p, Now: func() time.Time { return now }, Status: running}.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example"+target, nil))
+			body := w.Body.String()
+			if p.then != nil || strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") {
+				t.Fatalf("an old GitHub link re-offered App creation during cleanup: %d %s", w.Code, body)
+			}
+			if browser && (w.Code != 303 || w.Header().Get("Location") != "/setup") {
+				t.Fatalf("browser link did not return to installation status: %d %v", w.Code, w.Header())
+			}
+			if !browser && (w.Code != 200 || !strings.Contains(body, "GitHub App saved")) {
+				t.Fatalf("CLI link did not report the saved App: %d %s", w.Code, body)
+			}
+		})
+	}
+	// A page can also read the attempt mid-conversion (claimed, nothing
+	// saved yet) while the callback and installer save the credentials and
+	// clean up. Whatever it observed, its last read before offering creation
+	// must be the credentials, which are never deleted.
+	inFlight := func(t *testing.T) *interleavedSSM {
+		p := attempt(t, management.ConfigParameter)
+		base := p.connectSSM
+		for _, name := range []string{"result", "complete", "ready"} {
+			delete(base.values, path(state, name))
+		}
+		delete(base.values, management.ConfigParameter)
+		p.then = func() {
+			for name, value := range map[string]string{"result": `{"slug":"mar-test"}`, "complete": "mar-test", "ready": "mar-test"} {
+				base.values[path(state, name)] = value
+			}
+			base.values[management.ConfigParameter] = `{"client_id":"Iv1.test"}`
+			if err := cleanupAttempt(context.Background(), base, state, connectedCleanupFailure); err != nil {
+				t.Error(err)
+			}
+		}
+		return p
+	}
+	t.Run("installation status, credentials saved and cleaned up after their read", func(t *testing.T) {
+		p := inFlight(t)
+		r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+		w := httptest.NewRecorder()
+		BrowserSetup{Parameters: p, Status: running}.ServeHTTP(w, r)
+		if body := w.Body.String(); p.then != nil || strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") {
+			t.Fatalf("a conversion in flight re-offered App creation: %d %s", w.Code, body)
+		}
+	})
+	t.Run("CLI link, credentials saved and cleaned up after their read", func(t *testing.T) {
+		p := inFlight(t)
+		w := httptest.NewRecorder()
+		Handler{Parameters: p, Now: func() time.Time { return now }}.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example"+setupURL(state, false), nil))
+		if body := w.Body.String(); p.then != nil || strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") {
+			t.Fatalf("a conversion in flight re-offered App creation: %d %s", w.Code, body)
+		}
+	})
+}
+
+// Any run reports its final phase before it ends. A page that read progress
+// just before that report and the finished status just after it shows the
+// final report, never an earlier step as if no run were working on it.
+func TestFinishedRunIsShownFromItsFinalReport(t *testing.T) {
+	token := strings.Repeat("s", 43)
+	base := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	for key, value := range map[string]any{
+		"identity": BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
+		"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
+		"progress": BrowserProgress{Phase: "installing", Message: "Creating your MAR dashboard."},
+	} {
+		if err := WriteSetup(context.Background(), base, key, value, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &interleavedSSM{connectSSM: base, after: SetupPrefix + "progress", then: func() {
+		if err := WriteSetup(context.Background(), base, "progress", BrowserProgress{Phase: "connect_github", Message: "AWS endpoints are ready."}, true); err != nil {
+			t.Error(err)
+		}
+	}}
+	succeeded := func(context.Context) (BuildStatus, error) { return BuildStatus{State: "SUCCEEDED"}, nil }
+	r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
+	r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
+	w := httptest.NewRecorder()
+	BrowserSetup{Parameters: p, Status: succeeded}.ServeHTTP(w, r)
+	body := w.Body.String()
+	if p.then != nil || w.Code != 200 || !strings.Contains(body, "Connect your repositories.") || strings.Contains(body, "isn’t ready yet") {
+		t.Fatalf("a finished run was shown from its earlier report: %d %s", w.Code, body)
+	}
+}
+
 func TestBrowserSetupOwnerChoiceUsesFixedAdministrator(t *testing.T) {
 	token := strings.Repeat("s", 43)
 	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
@@ -493,6 +783,9 @@ func TestBrowserSetupStepsFollowReportedWork(t *testing.T) {
 		authorized, final   bool
 		want, reject        []string
 	}{
+		{name: "GitHub connected waits for Continue on its own step", phase: "confirm_installation", status: "SUCCEEDED", authorized: true, selected: true,
+			want:   []string{"Step 2 of 3 · Connect GitHub", `class="done active" aria-current="step"><span class="step-number" aria-hidden="true">✓</span><span>Connect GitHub<small>Complete`, `href="/">Continue →`, `data-poll="false"`},
+			reject: []string{"Finish setup<small>Complete", `aria-current="step"><span class="step-number" aria-hidden="true">3`, `<li class="active" aria-current="step"`}},
 		{name: "dashboard still being prepared", phase: "installing", status: "RUNNING", running: reported,
 			want:   []string{"Step 1 of 3 · Prepare AWS", "Preparing your MAR dashboard.", `data-poll="true"`},
 			reject: []string{"Prepare AWS<small>Complete", "Connect your repositories."}},
@@ -507,7 +800,7 @@ func TestBrowserSetupStepsFollowReportedWork(t *testing.T) {
 			reject: []string{"Prepare AWS<small>Complete"}},
 		{name: "GitHub retry running after a failure", phase: "failed", status: "RUNNING", execution: reported, running: later, authorized: true, selected: true,
 			want:   []string{"Preparing GitHub App setup.", "Step 2 of 3 · Connect GitHub", `data-poll="true"`},
-			reject: []string{"Setup needs attention", "Resume GitHub setup", "Install GitHub App ↗", "Installation stopped."}},
+			reject: []string{"Setup needs attention", "Resume GitHub setup", "Install GitHub App →", "Installation stopped."}},
 		{name: "failing run still shutting down", phase: "failed", status: "RUNNING", execution: reported, running: reported, authorized: true, selected: true,
 			want:   []string{"Setup needs attention", "Installation stopped.", "Waiting for AWS to finish stopping this run", `data-poll="true"`},
 			reject: []string{"Preparing GitHub App setup.", "retrying"}},

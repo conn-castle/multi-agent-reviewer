@@ -120,8 +120,10 @@ type browserPage struct {
 	Candidate                                           *management.User
 	Authorized, Selected, ShowRenewalSteps, Unconfirmed bool
 	WorkspaceReady                                      bool
+	GitHubReturned                                      bool
 	ShowStatus                                          bool
 	Owner                                               Owner
+	GitHub                                              page
 	Kind, OrganizationName, RequestID                   string
 	ResponseStatus                                      int
 	// FinishRequested records the approved administrator's Finish setup
@@ -135,6 +137,9 @@ type browserPage struct {
 	// Retry marks a transient status read failure on a GET, which keeps
 	// automatic refresh going (also without JavaScript).
 	Retry bool
+	// Definitive marks a GitHub setup answer automatic refresh cannot
+	// change, such as an expired or mismatched request. Manual refresh stays.
+	Definitive bool
 	// The rendered step, derived from the state above by view.
 	Poll, Attention, FormError, Deploying, Finished, Busy, Confirmed bool
 	Heading, Description, Action, Next, WaitLabel, StepLabel         string
@@ -175,6 +180,9 @@ func (p *browserPage) view() {
 	// be typing in.
 	ownerForm := p.Authorized && !p.ReadOnly && !p.Selected
 	p.Poll = (p.Authorized && p.Active && p.Selected) || p.Deploying || (p.Active && (preDashboard[phase] || stopped) && !ownerForm) || (p.Retry && !ownerForm)
+	if p.Finished || p.Definitive || (p.WorkspaceReady && !p.Deploying && !p.Attention && !p.FinishRequested) {
+		p.Poll = false
+	}
 	p.ShowStatus = (!p.Authorized || p.Selected || p.Attention) && !p.Finished
 	p.ShowRenewalSteps = p.ShowRenewalSteps && !p.WorkspaceReady
 	p.Description = p.Message
@@ -189,6 +197,9 @@ func (p *browserPage) view() {
 	case p.WorkspaceReady:
 		// Includes a completion that a later workflow left needing attention.
 		current, done = 2, 2
+		if !p.Deploying && !p.Attention && !p.FinishRequested {
+			current = 1
+		}
 	case phase == "connect_github" || phase == "connecting_github" || (stopped && p.Selected):
 		current, done = 1, 1
 	case preDashboard[phase] || (stopped && p.Authorized):
@@ -265,10 +276,35 @@ func (p *browserPage) view() {
 		p.Heading = "Connect your repositories."
 		p.Description = "Choose the personal account or organization whose repositories you want MAR to review."
 		p.Action, p.Next = "Use your personal account or look up an organization.", "Confirm the GitHub account, then install the App on GitHub."
+	case p.GitHub.Saved && p.Active:
+		p.Busy = true
+		p.Heading = "Confirming your GitHub connection."
+		p.Description = "Your GitHub App is saved in AWS. AWS is finishing its connection to your repositories."
+		p.Action, p.Next = "None.", "This page confirms when GitHub is connected. Then choose Continue to finish setup."
+		p.WaitLabel = "Saving your GitHub connection"
+	case p.GitHub.Saved:
+		p.Heading = "Resume GitHub setup."
+		p.Description = "Your GitHub App is saved in AWS, but setup isn’t running. Resume GitHub setup to finish connecting it; MAR won’t create another App."
+		p.Action, p.Next = "Choose Resume GitHub setup.", "AWS finishes connecting your saved GitHub App."
+	case p.GitHub.Waiting:
+		p.Busy = true
+		p.Heading = "Saving your GitHub App."
+		p.Description = "GitHub has created your App. Your AWS installation is saving and verifying its credentials."
+		p.Action, p.Next = "None.", "Continue to repository selection on GitHub once the App is ready."
+	case p.GitHubReturned && p.GitHub.InstallURL != "" && p.Active:
+		p.Busy = true
+		p.Heading = "Verifying repository access."
+		p.Description = "You’re back from GitHub. If you approved repository access, AWS is checking it before confirming your connection."
+		p.Action, p.Next = "None.", "This page confirms when GitHub is connected. Then choose Continue to finish setup."
+		p.WaitLabel = "Checking repository access · Updates every 5 seconds"
+	case p.GitHub.InstallURL != "":
+		p.Heading = "Choose repositories on GitHub."
+		p.Description = "Your private GitHub App is ready. Choose the repositories MAR can review."
+		p.Action, p.Next = "Choose repositories on GitHub.", "GitHub brings you back here after approval. MAR verifies the connection automatically."
 	case p.Onboarding != "":
 		p.Heading = "Install your GitHub App."
 		p.Description = "MAR is ready to create a private GitHub App for @" + p.Owner.Login + ". You approve App creation and choose its repositories on GitHub."
-		p.Action, p.Next = "Choose Install GitHub App, then approve App creation and repository access on GitHub.", "Return to this tab after approval. MAR verifies the connection automatically."
+		p.Action, p.Next = "Choose Install GitHub App, then approve App creation and repository access on GitHub.", "GitHub brings you back here after approval. MAR verifies the connection automatically."
 	case p.Active:
 		p.Busy = true
 		p.Heading = "Preparing GitHub App setup."
@@ -296,13 +332,13 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; script-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'")
 	if r.URL.Path == "/setup/status.js" && r.Method == "GET" {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		_, _ = w.Write(browserScript)
 		return
 	}
-	p := browserPage{Kind: "User", Region: os.Getenv("AWS_REGION")}
+	p := browserPage{Kind: "User", Region: os.Getenv("AWS_REGION"), GitHubReturned: r.URL.Query().Get("github") == "returned"}
 	for _, attr := range logctx.Attrs(r.Context()) {
 		if attr.Key == "request_id" {
 			p.RequestID = attr.Value.String()
@@ -311,7 +347,18 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	render := func(status int) {
 		p.ResponseStatus = status
 		p.view()
-		slog.InfoContext(r.Context(), "browser_setup_response", "method", r.Method, "route", r.URL.Path, "response_status", status, "authorized", p.Authorized, "selected", p.Selected, "phase", p.Progress.Phase, "workflow_status", p.WorkflowStatus, "workflow_active", p.Active, "github_link_ready", p.Onboarding != "", "workspace_ready", p.WorkspaceReady, "finish_requested", p.FinishRequested)
+		githubAction := "none"
+		switch {
+		case p.GitHub.Action != "":
+			githubAction = "create_app"
+		case p.GitHub.InstallURL != "":
+			githubAction = "select_repositories"
+		case p.GitHub.Waiting:
+			githubAction = "saving_credentials"
+		case p.GitHub.Saved:
+			githubAction = "credentials_saved"
+		}
+		slog.InfoContext(r.Context(), "browser_setup_response", "method", r.Method, "route", r.URL.Path, "response_status", status, "authorized", p.Authorized, "selected", p.Selected, "phase", p.Progress.Phase, "workflow_status", p.WorkflowStatus, "workflow_active", p.Active, "github_link_ready", p.Onboarding != "", "github_action", githubAction, "workspace_ready", p.WorkspaceReady, "finish_requested", p.FinishRequested)
 		w.WriteHeader(status)
 		if err := browserPageTemplate.Execute(w, p); err != nil {
 			slog.ErrorContext(r.Context(), "browser_setup_render_failed", "reason", "template_failed")
@@ -378,6 +425,21 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if status == "WORKFLOW_MISSING" {
 			p.Message = "The installation workflow no longer exists. Check the setup stack in CloudFormation. If it is ROLLBACK_COMPLETE, delete only that rolled-back setup stack, then open your saved installation in MAR and choose Retry installation. Keep the separate application and storage stacks."
+		}
+		if status == "SUCCEEDED" {
+			// A run reports its final phase before it ends, so it may have
+			// finished after the progress read above. Read it again before
+			// deriving anything from it. A failed run needs no re-read: its
+			// stopped status already needs attention.
+			if err := ReadSetup(r.Context(), h.Parameters, "progress", &p.Progress); err != nil {
+				failed(err)
+				return
+			}
+			p.Message = p.Progress.Message
+			if p.Progress.Phase == "complete" && r.Method == http.MethodGet && r.URL.Query().Has("token") {
+				http.Redirect(w, r, "/setup", 303)
+				return
+			}
 		}
 	}
 	if p.Progress.Phase == "complete" {
@@ -488,6 +550,73 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/setup" {
+		p.view()
+		if p.Onboarding != "" && p.Selected && !p.WorkspaceReady && !p.Attention && !h.Final {
+			onboarding := Handler{Parameters: h.Parameters, Now: h.Now}
+			if h.Status != nil {
+				// Reuse this request's confirmed workflow status instead of
+				// making a second set of AWS reads for the same page.
+				onboarding.Status = func(context.Context) (BuildStatus, error) {
+					return BuildStatus{State: status, Running: p.Running}, nil
+				}
+			}
+			req, err := onboarding.loadRequest(r.Context(), state)
+			var typed *Error
+			if errors.As(err, &typed) && typed.Reason == "request_missing" {
+				// Connect removes the request last, after a connection or for
+				// a replaced attempt. Saved credentials (read after the
+				// request) mean GitHub is being connected; otherwise this
+				// link is no longer current.
+				saved, savedErr := onboarding.credentialsSaved(r.Context())
+				if savedErr != nil {
+					failed(savedErr)
+					return
+				}
+				p.GitHub.Saved = saved
+				if !saved {
+					p.Onboarding = ""
+				}
+				render(200)
+				return
+			}
+			if errors.As(err, &typed) && typed.Reason == "request_read_failed" {
+				failed(err)
+				return
+			}
+			// This page is authorized by the setup cookie, so an expired
+			// request may still resume its saved App; offer never offers
+			// creation for one. Its approved bindings must match exactly.
+			if err != nil || !req.wellFormed() || req.OwnerType != p.Owner.Type || !strings.EqualFold(req.Owner, p.Owner.Login) || !strings.EqualFold(req.Admin, p.Identity.Admin.Login) || (req.OwnerID > 0 && req.OwnerID != p.Owner.ID) || (req.AdminID > 0 && req.AdminID != p.Identity.Admin.ID) {
+				slog.ErrorContext(r.Context(), "browser_setup_failed", errorAttrs(fail("onboarding_request_mismatch", "GitHub setup request does not match the approved installation", err))...)
+				p.Message = "The saved GitHub setup request doesn’t match this installation’s approved GitHub account and administrator, so MAR won’t continue it. Inspect the setup logs in AWS before retrying; don’t create another App."
+				p.Definitive = true
+				render(http.StatusConflict)
+				return
+			}
+			var status int
+			p.GitHub, status, err = onboarding.offer(r.Context(), req, true)
+			if err != nil && status >= 500 {
+				failed(err)
+				return
+			}
+			if status != http.StatusOK {
+				// offer returns an error only for a definitive outcome (an
+				// expired request, a failed App or stopped work); a creation
+				// already in progress keeps checking.
+				if err != nil {
+					level := slog.LevelWarn
+					if status == http.StatusGone {
+						// An expired request has always been an error here.
+						level = slog.LevelError
+					}
+					slog.Log(r.Context(), level, "browser_setup_failed", errorAttrs(err)...)
+					p.Definitive = true
+				}
+				p.Message = p.GitHub.Message
+				render(status)
+				return
+			}
+		}
 		render(200)
 		return
 	}
