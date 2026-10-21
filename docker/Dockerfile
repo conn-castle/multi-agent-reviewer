@@ -55,13 +55,13 @@ ADD --checksum=sha256:fe45bbebf92ad3e27a583bbb2ddd1553c521ed4d49af5514dc0a40372e
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
     /etc/ssl/certs/rds-ca-bundle.pem
-ADD --checksum=sha256:77b9e297e94c50336823d0f84de7ef1be60cba704601fa0d98f129f47a94987b \
-    https://github.com/cli/cli/releases/download/v2.102.1/gh_2.102.1_linux_amd64.tar.gz \
+ADD --checksum=sha256:fdd768eb70f6409f80fcfa9f3a1c0adf0fc98d827ab3ce0bed2ac22762c5d786 \
+    https://github.com/cli/cli/releases/download/v2.103.0/gh_2.103.0_linux_amd64.tar.gz \
     /tmp/gh.tgz
 RUN set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
-    install -m 0555 /tmp/gh_2.102.1_linux_amd64/bin/gh /usr/local/bin/gh; \
-    rm -rf /tmp/gh.tgz /tmp/gh_2.102.1_linux_amd64
+    install -m 0555 /tmp/gh_2.103.0_linux_amd64/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tgz /tmp/gh_2.103.0_linux_amd64
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
@@ -99,11 +99,11 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS antigravity
-ENV MAR_NATIVE_VERSION=antigravity-1.4.3-4577820882632704
+ENV MAR_NATIVE_VERSION=antigravity-1.4.4-4783783166214144
 ENV PATH=/opt/providers/antigravity:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
-ADD --checksum=sha256:319b2cb3240d244930bd077033b466941fd7ba6f0881d783eee801dbd2fb9371 \
-    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.3-4577820882632704/linux-x64/cli_linux_x64.tar.gz \
+ADD --checksum=sha256:9ae4f7f0667a2868e15bb9ad93819ff7527c7187f12d12e3b5191137c726287b \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.4-4783783166214144/linux-x64/cli_linux_x64.tar.gz \
     /tmp/agy.tgz
 RUN set -eux; \
     mkdir -p /tmp/agy; \
