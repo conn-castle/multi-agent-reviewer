@@ -132,7 +132,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	for _, execution := range api.executions {
 		execution.Status = types.ExecutionStatusFailed
 	}
-	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "FAILED"}) {
+	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "FAILED", Execution: accepted}) {
 		t.Fatalf("pre-worker failure hidden: %+v %v", status, err)
 	}
 	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err != nil {
@@ -167,7 +167,7 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	}
 }
 
-func TestBrowserBuildAllowsExistingWorkflowAndRejectsUnrelatedWorkflow(t *testing.T) {
+func TestBrowserBuildAllowsOnlyTheInstallationWorkflow(t *testing.T) {
 	for _, name := range []string{"MultiAgentReviewerInstaller", "MarBrowserInstaller", "UnrelatedWorkflow"} {
 		t.Run(name, func(t *testing.T) {
 			machine := "arn:aws:states:us-east-1:123456789012:stateMachine:" + name
@@ -175,7 +175,7 @@ func TestBrowserBuildAllowsExistingWorkflowAndRejectsUnrelatedWorkflow(t *testin
 			p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 			api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}}
 			err := StartBrowserBuild(context.Background(), api, p, &buildStore{records: map[string]management.Record{}}, strings.Repeat("a", 64), "github")
-			if name == "UnrelatedWorkflow" {
+			if name != "MultiAgentReviewerInstaller" {
 				if err == nil || len(api.names) != 0 {
 					t.Fatalf("unrelated workflow accepted: %v", err)
 				}
@@ -202,11 +202,11 @@ func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
 		{name: "queued bootstrap unseen by worker", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
 		{name: "manual renewal unseen by saved ARN", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
 		{name: "older active renewal despite newer completed work", native: types.ExecutionStatusRunning, action: "Do not start another execution", code: 200},
-		{name: "retained cache after failed bootstrap", native: types.ExecutionStatusFailed, action: "First check your actual setup stack", steps: true, code: 200},
-		{name: "successful workflow is not proof of stack success", native: types.ExecutionStatusSucceeded, action: "First check your actual setup stack", steps: true, code: 200},
+		{name: "retained cache after failed bootstrap", native: types.ExecutionStatusFailed, action: "Check the setup stack in CloudFormation", steps: true, code: 200},
+		{name: "successful workflow is not proof of stack success", native: types.ExecutionStatusSucceeded, action: "Check the setup stack in CloudFormation", steps: true, code: 200},
 		{name: "removed workflow", listErr: &types.StateMachineDoesNotExist{}, action: "Retry installation", code: 200},
 		{name: "history denied", listErr: errors.New("sensitive upstream history body"), action: "could not be checked", code: 503},
-		{name: "missing cache", native: types.ExecutionStatusSucceeded, cacheMissing: true, action: "Retry installation", code: 200},
+		{name: "missing cache", native: types.ExecutionStatusSucceeded, cacheMissing: true, action: "Retry installation", steps: true, code: 200},
 		{name: "unknown workflow state", native: types.ExecutionStatus("UNKNOWN"), action: "could not be checked", code: 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

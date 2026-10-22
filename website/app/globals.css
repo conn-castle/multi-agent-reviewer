@@ -2503,79 +2503,6 @@ footer.site-footer {
   white-space: normal;
 }
 
-/* Installation handoff: the MAR tab remains available while AWS opens. */
-.setup.installation-continuation {
-  max-width: 920px;
-  margin: 0 auto;
-  padding: 56px 32px 80px;
-}
-.installation-continuation > .back {
-  display: inline-block;
-  margin-bottom: 30px;
-}
-.installation-continuation > .mini-label {
-  display: block;
-  margin-bottom: 12px;
-}
-.installation-continuation h1 {
-  max-width: 760px;
-}
-.installation-context {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 18px;
-  padding: 24px;
-  margin: 28px 0;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-}
-.installation-context dt {
-  font-size: 13px;
-  color: var(--muted);
-  margin-bottom: 6px;
-}
-.installation-context dd {
-  margin: 0;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.installation-next-steps {
-  list-style: none;
-  counter-reset: install-step;
-  padding: 0;
-  margin: 36px 0;
-}
-.installation-next-steps > li {
-  position: relative;
-  padding: 2px 0 28px 56px;
-  margin: 0 0 28px;
-  border-bottom: 1px solid var(--line);
-  counter-increment: install-step;
-}
-.installation-next-steps > li::before {
-  content: counter(install-step);
-  position: absolute;
-  left: 0;
-  top: 0;
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  background: var(--soft);
-  color: var(--coral);
-  font-weight: 600;
-}
-.installation-next-steps h2,
-.installation-stack-guide h2 {
-  font: 600 21px/1.35 var(--sans);
-  margin: 0 0 12px;
-}
-.installation-next-steps p {
-  line-height: 1.7;
-  margin: 0 0 16px;
-}
 .stack-completion-example {
   border: 1px solid #d6ddd0;
   border-radius: 9px;
@@ -2655,85 +2582,6 @@ footer.site-footer {
 .stack-example-row.selected .stack-example-radio {
   color: #0972d3;
 }
-.installation-console-actions {
-  display: flex;
-  align-items: flex-end;
-  gap: 14px;
-  flex-wrap: wrap;
-  margin: 22px 0 14px;
-}
-.installation-console-actions label {
-  display: grid;
-  gap: 7px;
-  font-size: 14px;
-}
-.installation-console-actions select {
-  min-height: 46px;
-  padding: 10px 14px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: white;
-  font: inherit;
-}
-.installation-stack-guide {
-  padding: 24px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-}
-.installation-stack-guide dl {
-  margin: 0;
-}
-.installation-stack-guide dl > div {
-  padding: 14px 0;
-  border-bottom: 1px solid var(--line);
-}
-.installation-stack-guide dl > div:last-child {
-  border: 0;
-  padding-bottom: 0;
-}
-.installation-stack-guide dt {
-  font-weight: 600;
-  font-size: 14px;
-}
-.installation-stack-guide dd {
-  margin: 6px 0 0;
-  color: var(--muted);
-  line-height: 1.6;
-}
-.installation-retry-help {
-  margin-top: 28px;
-  padding: 20px 0;
-}
-.installation-retry-help summary {
-  cursor: pointer;
-  font-weight: 600;
-  margin-bottom: 16px;
-}
-.installation-retry-help p,
-.installation-continuation .quiet-note {
-  color: var(--muted);
-  font-size: 14px;
-  line-height: 1.65;
-}
-@media (max-width: 650px) {
-  .setup.installation-continuation {
-    padding: 32px 18px 48px;
-  }
-  .installation-context {
-    grid-template-columns: 1fr;
-    padding: 20px;
-  }
-  .installation-next-steps > li {
-    padding-left: 44px;
-  }
-  .installation-console-actions {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .installation-console-actions .button {
-    text-align: center;
-  }
-}
 /* The installation wizard. The private AWS setup pages
    (internal/githubonboarding/setup.css) mirror these styles. */
 .install-wizard {
@@ -2741,42 +2589,6 @@ footer.site-footer {
   margin: auto;
   padding-top: 22px;
   min-height: 0;
-}
-.installation-location {
-  color: var(--ink);
-  background: var(--soft);
-  border: 1px solid var(--line);
-  border-radius: 100px;
-  padding: 8px 14px;
-  font: 500 14px/1.4 var(--sans);
-  text-align: center;
-}
-.installation-footer {
-  display: block;
-  border-top: 0;
-  padding: 0;
-}
-.installation-footer > div {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 18px;
-  border-top: 1px solid var(--line);
-  padding-block: 22px;
-  margin-top: 45px;
-  color: var(--muted);
-  font-size: 13px;
-}
-.installation-legal-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 18px;
-}
-.installation-legal-links a {
-  display: inline-flex;
-  align-items: center;
-  min-height: 24px;
-  color: inherit;
 }
 .journey h1 {
   font: 400 clamp(32px, 4vw, 44px)/1.15 var(--serif);
@@ -2800,7 +2612,7 @@ footer.site-footer {
 }
 .install-wizard-context {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 16px;
   padding: 18px 22px;
   margin: 0 0 26px;
@@ -3169,11 +2981,4 @@ footer.site-footer {
   margin-top: 24px;
   padding-block: 0;
   font-size: 13px;
-}
-
-@media (max-width: 550px) {
-  .installation-location {
-    font-size: 12px;
-    padding: 8px 10px;
-  }
 }

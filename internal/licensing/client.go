@@ -121,6 +121,8 @@ func NewClient() *Client {
 func (c *Client) call(ctx context.Context, method, path, credential, operation string, input, output any) (int, error) {
 	action := "license"
 	switch {
+	case path == "/api/installation-downloads/connect":
+		action = "setup_connect"
 	case path == "/api/installation-links":
 		action = "create_link"
 	case strings.HasSuffix(path, "/claim"):
@@ -268,4 +270,28 @@ func (c *Client) StartTrial(ctx context.Context, key, operation string, started 
 		return License{}, clientFailure("trial_start", "response_schema", status, "the MAR trial response is invalid", nil)
 	}
 	return value, nil
+}
+
+// ApproveSetup uses only the original installation's scoped setup capability.
+// A status/download/renewal token cannot approve a licensing connection.
+func (c *Client) ApproveSetup(ctx context.Context, proof, installation, release, link string, identity map[string]string) error {
+	if !uuidPattern.MatchString(installation) || !uuidPattern.MatchString(link) || len(release) != 64 {
+		return clientFailure("setup_connect", "invalid_request", 0, "The setup connection binding is invalid.", nil)
+	}
+	var result struct {
+		Status string `json:"status"`
+	}
+	_, err := c.call(ctx, "POST", "/api/installation-downloads/connect", proof, "", struct {
+		Installation string            `json:"installation_id"`
+		Release      string            `json:"release_id"`
+		Link         string            `json:"link_id"`
+		Identity     map[string]string `json:"aws_identity"`
+	}{installation, release, link, identity}, &result)
+	if err != nil {
+		return err
+	}
+	if result.Status != "approved" && result.Status != "ready" && result.Status != "issuing" {
+		return clientFailure("setup_connect", "invalid_response", 0, "The setup connection was not approved.", nil)
+	}
+	return nil
 }

@@ -845,7 +845,7 @@ func setupRepo(t *testing.T, root string, providers ...string) {
 func makeAuth(t *testing.T, root string, providers ...string) {
 	t.Helper()
 	for _, provider := range providers {
-		dir := filepath.Join(root, containerrun.AuthDir(provider))
+		dir := containerrun.AuthPath(root, provider)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}

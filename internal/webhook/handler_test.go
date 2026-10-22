@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -55,23 +56,26 @@ func TestConfiguredAdmissionAndDisabledRepositories(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			d := reviewsettings.Empty()
 			d.Revision = 3
-			d.Repositories["42"] = reviewsettings.Override{Name: "old-name/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: false, Selection: reviewsettings.Selection{Model: "custom-claude", Reasoning: "high"}}}, Synthesis: &reviewsettings.Selection{Model: "custom-synthesis", Reasoning: "medium"}}
+			d.Repositories["42"] = reviewsettings.Override{Name: "old-name/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: false, Selection: reviewsettings.Selection{Model: "custom-claude", Reasoning: "high"}}}), NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: textPointer("codex"), Model: textPointer("custom-synthesis"), Reasoning: textPointer("medium")}}
 			var storageErr error
 			switch tc {
 			case "all-disabled":
 				delete(d.Repositories, "42")
-				for p, v := range d.Defaults.Reviewers {
+				for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
+					p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 					v.Enabled = false
-					d.Defaults.Reviewers[p] = v
+					d.Defaults.Instances[providerIndex(p)].Reviewer = v
 				}
 			case "unavailable":
 				storageErr = errors.New("outage")
 			case "invalid":
-				d.Defaults.Synthesis.Model = ""
+				d.Defaults.Normalization.Model = ""
 			}
 			starter := &fakeStarter{}
 			h := testHandler(starter)
 			h.Settings = settingsStore{d, storageErr}
+			h.Store = &recordingStore{objects: map[string][]byte{}}
+			h.Deployment = testDeployment
 			out, err := h.Handle(context.Background(), signedRequest("synchronize"))
 			if err != nil {
 				t.Fatal(err)
@@ -90,10 +94,20 @@ func TestConfiguredAdmissionAndDisabledRepositories(t *testing.T) {
 				t.Fatal(out)
 			}
 			var input hosted.ExecutionInput
-			if err := json.Unmarshal([]byte(*starter.calls[0].Input), &input); err != nil {
+			var encoded map[string]any
+			if err := json.Unmarshal([]byte(*starter.calls[0].Input), &encoded); err != nil {
 				t.Fatal(err)
 			}
-			if len(input.Providers) != 3 || input.Settings == nil || input.Settings.RepositoryID != 42 || input.Settings.Revision != 3 || input.Settings.Settings.Synthesis.Model != "custom-synthesis" {
+			stored := h.Store.(*recordingStore)
+			for key, body := range stored.objects {
+				if strings.HasSuffix(key, "execution-input.json") {
+					if err := json.Unmarshal(body, &input); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			if len(input.Providers) != 3 || input.Settings == nil || input.Settings.RepositoryID != 42 || input.Settings.Revision != 3 || input.Settings.Settings.Normalization.Model != "custom-synthesis" {
 				t.Fatal(input)
 			}
 			for _, p := range input.Providers {
@@ -217,9 +231,10 @@ func TestRedeliveryStartsStoredRunAfterReviewersDisabled(t *testing.T) {
 	if err != nil || out.StatusCode != 202 || len(starter.calls) != 1 {
 		t.Fatalf("first=%+v err=%v calls=%d", out, err, len(starter.calls))
 	}
-	for p, v := range d.Defaults.Reviewers {
+	for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
+		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 		v.Enabled = false
-		d.Defaults.Reviewers[p] = v
+		d.Defaults.Instances[providerIndex(p)].Reviewer = v
 	}
 	h.Settings = settingsStore{d, nil}
 	out, err = h.Handle(context.Background(), req)

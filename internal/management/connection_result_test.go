@@ -6,34 +6,37 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 )
 
-func TestLegacyAttemptWithoutProviderOrReceiptStillShowsSuccess(t *testing.T) {
+func TestCompletedTaskWithoutSavedCredentialsDoesNotClaimAConnection(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	cookie := f.login(t)
-	const id = "legacyattempt001"
-	const handoff = "0123456789abcdef0123456789abcdef"
-	input, _ := json.Marshal(map[string]string{
-		"provider": "codex", "attempt_id": id, "handoff_id": handoff,
-		"checkpoint_parameter": "/multi-agent-reviewer/auth-handoff/ui-codex/" + id + "/checkpoint",
-	})
-	raw, _ := json.Marshal(map[string]any{
-		"id": id, "handoff_id": handoff, "input": string(input),
-		"machine": f.h.Connections.Machine, "created": time.Now().Unix(),
-	})
-	var a ConnectionAttempt
-	if err := json.Unmarshal(raw, &a); err != nil {
+	if err := f.h.Connections.Start(context.Background(), "", f.now); err != nil {
 		t.Fatal(err)
 	}
-	f.store.records["connection:codex/current"] = Record{Connection: &a}
-	cloud.states[a.arn()] = types.ExecutionStatusSucceeded
+	attempt := currentAttempt(t, f)
+	cloud.states[attempt.arn()] = types.ExecutionStatusSucceeded
 	w := f.request("GET", "/connections/codex", nil, cookie)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Codex sign-in completed") {
-		t.Fatalf("legacy successful attempt no longer connected: HTTP %d", w.Code)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Sign-in could not be confirmed") || strings.Contains(w.Body.String(), "<h2>Connected</h2>") {
+		t.Fatalf("uncommitted connection shown as successful: %d %s", w.Code, w.Body.String())
+	}
+	r, _ := f.h.Connections.current(context.Background())
+	if connected, err := f.h.Connections.catalogConnected(context.Background(), r); err != nil || connected {
+		t.Fatalf("catalog accepted absent credentials: %v %v", connected, err)
+	}
+}
+
+func publishConnectionResult(t *testing.T, c *Connections, a ConnectionAttempt) {
+	t.Helper()
+	h, err := c.handoff(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.PublishConnected(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 

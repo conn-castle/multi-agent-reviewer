@@ -302,7 +302,7 @@ func (v *findingValidator) addEntry(doc *FindingDocument, input []byte) (Finding
 	if entry.Kind == "finding" && entry.Path != "" && entry.Side == "" {
 		entry.Side = SideRight
 	}
-	if err := v.validateEntry(entry, true); err != nil {
+	if err := v.validateEntry(entry); err != nil {
 		return FindingSelection{}, false, err
 	}
 	for _, prior := range doc.Selections {
@@ -450,7 +450,7 @@ func validateRange(source []byte, e FindingSelection) error {
 
 // validateEntry applies the same rules at add and when reading a stored
 // result, so a hand-edited artifact cannot bypass add-time checks.
-func (v *findingValidator) validateEntry(e FindingSelection, enforceCode bool) error {
+func (v *findingValidator) validateEntry(e FindingSelection) error {
 	source := v.source
 	if err := validateRange(source, e); err != nil {
 		return err
@@ -460,15 +460,11 @@ func (v *findingValidator) validateEntry(e FindingSelection, enforceCode bool) e
 		if e.Reason != "" {
 			return rejected("fields", "reason is only for context entries")
 		}
-		if err := validateCommentForVersion(e.Comment, enforceCode); err != nil {
+		if err := validateComment(e.Comment); err != nil {
 			return err
 		}
-		if enforceCode {
-			if err := v.validateCodeSources(e); err != nil {
-				return err
-			}
-		} else if e.CodeSources != nil {
-			return rejected("fields", "legacy finding entries do not have code_sources")
+		if err := v.validateCodeSources(e); err != nil {
+			return err
 		}
 		return validateLocation(string(source[e.Start:e.End]), e)
 	case "context":
@@ -488,10 +484,6 @@ func (v *findingValidator) validateEntry(e FindingSelection, enforceCode bool) e
 }
 
 func validateComment(comment string) error {
-	return validateCommentForVersion(comment, true)
-}
-
-func validateCommentForVersion(comment string, enforceCode bool) error {
 	if strings.TrimSpace(comment) == "" {
 		return rejected("comment", "a finding requires a nonempty comment")
 	}
@@ -501,7 +493,7 @@ func validateCommentForVersion(comment string, enforceCode bool) error {
 	if err := validateMarkdown(comment, "comment"); err != nil {
 		return rejected("comment", "%s", reviewer.FailureMessage(err))
 	}
-	if enforceCode && hasRawHTMLCode(comment) {
+	if hasRawHTMLCode(comment) {
 		return rejected("code_fidelity", "raw HTML <code> and <pre> quotations cannot be source-linked; write quoted code with Markdown backticks or a Markdown code block and supply code_sources")
 	}
 	if escapedParagraphBreak(comment) {
@@ -737,7 +729,7 @@ func (v *findingValidator) validateDocument(doc FindingDocument, requireComplete
 			return invalid("finding artifact contains an invalid or repeated entry ID")
 		}
 		seen[e.ID] = true
-		if err := v.validateEntry(e, version == ExtractionSchemaVersion); err != nil {
+		if err := v.validateEntry(e); err != nil {
 			return invalid(fmt.Sprintf("entry %s: %s", e.ID, err.Error()))
 		}
 	}
@@ -770,14 +762,10 @@ func ValidateExtraction(source ProviderSource, raw []byte) ([]SourceFinding, err
 // under the contract identified by its verified host instruction manifest.
 // Live CLI creation and host end-of-turn acceptance use ValidateExtraction.
 func ValidateExtractionForInstruction(source ProviderSource, raw []byte, instructionVersion string) ([]SourceFinding, error) {
-	switch instructionVersion {
-	case ExtractionInstructionVersion, PreviousExtractionInstructionVersion, ExtractionInstructionVersionV7:
-		return validateExtractionVersion(source, raw, ExtractionSchemaVersion)
-	case LegacyExtractionInstructionVersion:
-		return validateExtractionVersion(source, raw, legacyExtractionSchemaVersion)
-	default:
+	if instructionVersion != ExtractionInstructionVersion {
 		return nil, classified(reviewer.InvalidOutput, "extract", "extraction instruction version is unsupported")
 	}
+	return ValidateExtraction(source, raw)
 }
 
 func validateExtractionVersion(source ProviderSource, raw []byte, version string) ([]SourceFinding, error) {
@@ -790,21 +778,6 @@ func validateExtractionVersion(source ProviderSource, raw []byte, version string
 	var doc FindingDocument
 	if err := strictFindingJSON(raw, &doc); err != nil {
 		return nil, err
-	}
-	if version == legacyExtractionSchemaVersion {
-		// FindingSelection gained this field in v5. The v4 decoder rejected it
-		// even when its value was null, which a typed []CodeSource cannot see.
-		var fields struct {
-			Selections []map[string]json.RawMessage `json:"selections"`
-		}
-		if err := json.Unmarshal(raw, &fields); err != nil {
-			return nil, classified(reviewer.InvalidOutput, "extract", "legacy finding artifact could not be decoded")
-		}
-		for _, selection := range fields.Selections {
-			if _, present := selection["code_sources"]; present {
-				return nil, classified(reviewer.InvalidOutput, "extract", "legacy finding artifact contains a v5-only code_sources field")
-			}
-		}
 	}
 	if err := validateFindingDocumentVersion(source.Body, doc, true, version); err != nil {
 		return nil, err

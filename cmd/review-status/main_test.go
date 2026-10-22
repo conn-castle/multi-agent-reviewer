@@ -39,7 +39,7 @@ func TestCompletionStartupNamesMalformedConfiguration(t *testing.T) {
 		for _, variable := range []string{"MAR_COMPLETION_DEFINITIONS", "MAR_COMPLETION_EXECUTIONS"} {
 			for _, bad := range []string{"invalid PRIVATE_CONFIG", "null", "{}", "[]"} {
 				t.Run(mode+"/"+variable+"/"+bad, func(t *testing.T) {
-					values := map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"definition":{"stage":"review","image":"pinned"}}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`}
+					values := map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["pinned"],"definitions":[{"name":"review:1","stage":"review","image":0}]}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`}
 					values[variable] = bad
 					_, err := testOperationHandler(mode, env(values), awsClients{})
 					var startup *startupError
@@ -53,7 +53,7 @@ func TestCompletionStartupNamesMalformedConfiguration(t *testing.T) {
 				})
 			}
 		}
-		_, err := testOperationHandler(mode, env(map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"definition":{"stage":"review","image":"pinned"}}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`, "MAR_COMPLETION_CANARY_EXECUTION": "foreign-prefix-"}), awsClients{})
+		_, err := testOperationHandler(mode, env(map[string]string{"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["pinned"],"definitions":[{"name":"review:1","stage":"review","image":0}]}`, "MAR_COMPLETION_EXECUTIONS": `["namespace-"]`, "MAR_COMPLETION_CANARY_EXECUTION": "foreign-prefix-"}), awsClients{})
 		var startup *startupError
 		if !errors.As(err, &startup) || startup.Reason != "ecs_completion_canary_execution_invalid" {
 			t.Fatalf("untrusted canary namespace accepted: %v", err)

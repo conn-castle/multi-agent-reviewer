@@ -18,6 +18,7 @@ function fixture() {
   const grants = new Map<string, DownloadAuthorization>(),
     signed: string[] = [];
   const release: InstallationRelease = {
+    installer_interface: 4,
     version: "v1.2.3",
     release_id: "a".repeat(64),
     template_url:
@@ -45,12 +46,13 @@ function fixture() {
       owner: "clerk-owner",
       revision: 0,
       createdAt: new Date(now).toISOString(),
-      use: null,
     }),
     limit: async () => {},
     release: async () => release,
     installation: async () => null,
-    originalRelease: async () => null,
+    destination: async () => null,
+    profileReady: async () => {},
+    profile: async (id) => ({ id: Number(id), login: "admin", type: "User" }),
     save: async (hash, grant) => {
       grants.set(hash, grant);
     },
@@ -62,7 +64,13 @@ function fixture() {
     now: () => now,
   };
   const start = (
-    body: unknown = { use: "commercial", confirmed: true },
+    body: unknown = {
+      use: "commercial",
+      confirmed: true,
+      admin_id: 77,
+      aws_account_id: "123456789012",
+      region: "us-east-1",
+    },
     origin = "https://multiagentreviewer.com",
   ) =>
     handleInstallationDownload(
@@ -96,25 +104,6 @@ function fixture() {
     },
   };
 }
-test("installation handoff reports the saved template interface and rejects unknown interfaces", async () => {
-  const legacy = fixture();
-  assert.equal((await (await legacy.start()).json()).installer_interface, 1);
-  const explicitLegacy = fixture();
-  explicitLegacy.release.installer_interface = 1;
-  assert.equal(
-    (await (await explicitLegacy.start()).json()).installer_interface,
-    1,
-  );
-  const current = fixture();
-  current.release.installer_interface = 2;
-  assert.equal((await (await current.start()).json()).installer_interface, 2);
-  assert.equal([...current.grants.values()][0].release.installer_interface, 2);
-  const unknown = fixture();
-  Object.assign(unknown.release, { installer_interface: 5 });
-  assert.equal((await unknown.start()).status, 503);
-  assert.equal(unknown.grants.size, 0);
-});
-
 test("private installation requires existing account authentication and same-origin approval", async () => {
   const f = fixture();
   assert.equal(
@@ -205,32 +194,6 @@ test("storage failure is explicit and does not return a successful download", as
   }
 });
 
-test("legacy reservations without a pinned release fail explicitly instead of guessing the current release", async () => {
-  const f = fixture();
-  const id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
-  f.deps.installation = async () => ({
-    pk: `installation/${id}`,
-    sk: "value",
-    version: 0,
-    data: {
-      id,
-      account: "mar-account",
-      owner: "clerk-owner",
-      label: "",
-      status: "unlinked",
-      use: "commercial",
-    },
-  });
-  const response = await f.start({
-    installation_id: id,
-    use: "commercial",
-    confirmed: true,
-  });
-  assert.equal(response.status, 409);
-  assert.equal((await response.json()).error, "installation_release_missing");
-  assert.equal(f.grants.size, 0);
-});
-
 test("installation authorization is independent of licensed-profile query availability", async () => {
   const original = { ...process.env };
   let queries = 0;
@@ -280,6 +243,9 @@ test("installation authorization is independent of licensed-profile query availa
       deps = installationDownloads();
     deps.owner = f.deps.owner;
     deps.release = f.deps.release;
+    deps.destination = async () => null;
+    deps.profileReady = f.deps.profileReady;
+    deps.profile = f.deps.profile;
     const result = await handleInstallationDownload(
       new Request("https://multiagentreviewer.com/api/account/install", {
         method: "POST",
@@ -287,7 +253,13 @@ test("installation authorization is independent of licensed-profile query availa
           Origin: "https://multiagentreviewer.com",
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ use: "commercial", confirmed: true }),
+        body: JSON.stringify({
+          use: "commercial",
+          confirmed: true,
+          admin_id: 77,
+          aws_account_id: "123456789012",
+          region: "us-east-1",
+        }),
       }),
       deps,
     );
@@ -310,14 +282,14 @@ test("installation authorization is independent of licensed-profile query availa
   }
 });
 
-test("interface 3 fails closed before reserving an installation and profile is bearer/binding scoped", async () => {
+test("profile authentication fails closed before reserving an installation and profile is bearer/binding scoped", async () => {
   const f = fixture();
-  f.release.installer_interface = 3;
+  delete f.deps.profileReady;
   assert.equal((await f.start()).status, 503);
   assert.equal(f.grants.size, 0);
   f.deps.profileReady = async () => {};
   const launch = await (await f.start()).json();
-  assert.equal(launch.installer_interface, 3);
+  assert.equal(launch.installer_interface, 4);
   let calls = 0;
   f.deps.profileLimit = async () => {};
   f.deps.profile = async (id) => {
@@ -399,7 +371,7 @@ test("interface 3 fails closed before reserving an installation and profile is b
 
 test("machine public organization profiles use the same grant and rate boundary without retaining an organization association", async () => {
   const f = fixture();
-  f.release.installer_interface = 3;
+  f.release.installer_interface = 4;
   f.deps.profileReady = async () => {};
   const launch = await (await f.start()).json();
   let calls = 0,
@@ -470,6 +442,7 @@ test("machine public organization profiles use the same grant and rate boundary 
     "owner",
     "release",
     "requestedAt",
+    "selection",
     "use",
   ]);
   f.advance(8 * 3600_000);
@@ -558,6 +531,8 @@ test("selected administrator and AWS destination are validated display metadata,
   for (const invalid of [
     { ...details, aws_account_id: "123" },
     { ...details, region: "https://evil.example" },
+    // Well-formed, but not an offered region: the saved selection would be invalid.
+    { ...details, region: "eu-north-1" },
     { ...details, admin_id: -1 },
     { ...details, administrator_login: "forged" },
   ]) {

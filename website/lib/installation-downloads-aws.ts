@@ -6,8 +6,6 @@ import {
 import {
   DynamoDBClient,
   GetItemCommand,
-  QueryCommand,
-  type AttributeValue,
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
@@ -41,6 +39,17 @@ export function installationDownloads(): DownloadDependencies {
     s3 = new S3Client(options);
   return {
     profileReady: profileCredentials,
+    async registerConnection(grant, proofHash, identity) {
+      const { licensing } = await import("./licensing-aws.ts");
+      const { registerSetupConnection } =
+        await import("./installation-connection.ts");
+      await registerSetupConnection(
+        await licensing(),
+        grant,
+        proofHash,
+        identity,
+      );
+    },
     profile: (id) =>
       authenticatedPublicProfile(
         id,
@@ -95,68 +104,10 @@ export function installationDownloads(): DownloadDependencies {
         `account/${account}`,
         `aws-account/${awsAccount}`,
       );
-      if (index) return index.data.installation;
-      const entries = await store.list<{ installation: string }>(
-        `account/${account}`,
-        "installation/",
-      );
-      const installations = await Promise.all(
-        entries.map((entry) =>
-          store.get<import("./licensing.ts").Installation>(
-            `installation/${entry.data.installation}`,
-          ),
-        ),
-      );
-      const matches: string[] = [];
-      for (const saved of installations) {
-        if (!saved || saved.data.account !== account)
-          throw new Error("Invalid installation membership.");
-        if (saved.data.selection?.awsAccountId === awsAccount)
-          matches.push(saved.data.id);
-      }
-      if (matches.length > 1)
-        throw new (await import("./account.ts")).AccountError(
-          409,
-          "installation_destination_ambiguous",
-          "Multiple historical setups use this AWS account. Open your installations and continue the original setup; contact MAR support before attempting another installation.",
-        );
-      return matches[0] ?? null;
+      return index?.data.installation ?? null;
     },
     installation(id) {
       return new LicenseStore(db, table).get(`installation/${id}`);
-    },
-    async originalRelease(installation) {
-      const releases = new Set<string>();
-      let cursor: Record<string, AttributeValue> | undefined;
-      do {
-        const result = await db.send(
-          new QueryCommand({
-            TableName: table,
-            ConsistentRead: true,
-            KeyConditionExpression:
-              "pk = :account AND begins_with(sk, :download)",
-            FilterExpression: "#installation = :installation",
-            ExpressionAttributeNames: {
-              "#installation": "installation",
-              "#release": "release",
-            },
-            ExpressionAttributeValues: {
-              ":account": { S: `account/${installation.account}` },
-              ":download": { S: "download/" },
-              ":installation": { S: installation.id },
-            },
-            ProjectionExpression: "#release",
-            ExclusiveStartKey: cursor,
-          }),
-        );
-        for (const item of result.Items ?? []) {
-          if (!item.release?.S) return null;
-          releases.add(item.release.S);
-        }
-        if (releases.size > 1) return null;
-        cursor = result.LastEvaluatedKey;
-      } while (cursor);
-      return releases.size === 1 ? [...releases][0] : null;
     },
     async save(hash, grant, existing) {
       const { selection: _selection, ...downloadGrant } = grant;
@@ -197,24 +148,18 @@ export function installationDownloads(): DownloadDependencies {
                   ]
                 : []),
               // Status-only and renewal-proof verifiers for this launch grant.
-              ...[statusKey, renewalKey].flatMap((key) =>
-                key
-                  ? [
-                      {
-                        Put: {
-                          TableName: table,
-                          Item: {
-                            pk: { S: key.pk },
-                            sk: { S: key.sk },
-                            version: { N: "0" },
-                            data: { S: JSON.stringify(key.data) },
-                          },
-                          ConditionExpression: "attribute_not_exists(pk)",
-                        },
-                      },
-                    ]
-                  : [],
-              ),
+              ...[statusKey, renewalKey].map((key) => ({
+                Put: {
+                  TableName: table,
+                  Item: {
+                    pk: { S: key.pk },
+                    sk: { S: key.sk },
+                    version: { N: "0" },
+                    data: { S: JSON.stringify(key.data) },
+                  },
+                  ConditionExpression: "attribute_not_exists(pk)",
+                },
+              })),
               {
                 Put: {
                   TableName: table,
@@ -228,50 +173,18 @@ export function installationDownloads(): DownloadDependencies {
                 },
               },
               ...(existing
-                ? existing.data.release &&
-                  (!grant.selection ||
-                    JSON.stringify(existing.data.selection) ===
-                      JSON.stringify(grant.selection))
-                  ? [
-                      {
-                        ConditionCheck: {
-                          TableName: table,
-                          Key: {
-                            pk: { S: existing.pk },
-                            sk: { S: existing.sk },
-                          },
-                          ConditionExpression: "version = :version",
-                          ExpressionAttributeValues: {
-                            ":version": { N: String(existing.version) },
-                          },
+                ? [
+                    {
+                      ConditionCheck: {
+                        TableName: table,
+                        Key: { pk: { S: existing.pk }, sk: { S: existing.sk } },
+                        ConditionExpression: "version = :version",
+                        ExpressionAttributeValues: {
+                          ":version": { N: String(existing.version) },
                         },
                       },
-                    ]
-                  : [
-                      {
-                        Put: {
-                          TableName: table,
-                          Item: {
-                            pk: { S: existing.pk },
-                            sk: { S: existing.sk },
-                            version: { N: String(existing.version + 1) },
-                            data: {
-                              S: JSON.stringify({
-                                ...existing.data,
-                                release: grant.release,
-                                ...(grant.selection
-                                  ? { selection: grant.selection }
-                                  : {}),
-                              }),
-                            },
-                          },
-                          ConditionExpression: "version = :version",
-                          ExpressionAttributeValues: {
-                            ":version": { N: String(existing.version) },
-                          },
-                        },
-                      },
-                    ]
+                    },
+                  ]
                 : [
                     // Persist the canonical installation declaration and membership in
                     // the same transaction as the launch authorization. No browser-only state.
@@ -369,9 +282,19 @@ export function installationDownloads(): DownloadDependencies {
           ConsistentRead: true,
         }),
       );
-      return result.Item?.data?.S
-        ? (JSON.parse(result.Item.data.S) as DownloadAuthorization)
-        : null;
+      if (!result.Item?.data?.S) return null;
+      const grant = JSON.parse(result.Item.data.S) as DownloadAuthorization;
+      const installation = await new LicenseStore(db, table).get<
+        import("./licensing.ts").Installation
+      >(`installation/${grant.installation}`);
+      if (
+        !installation ||
+        installation.data.status === "removed" ||
+        installation.data.account !== grant.account ||
+        installation.data.owner !== grant.owner
+      )
+        return null;
+      return grant;
     },
     async sign(artifact) {
       if (!bucket)

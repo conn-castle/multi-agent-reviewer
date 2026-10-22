@@ -21,8 +21,7 @@ type Selection struct {
 	ReviewIntensity string `json:"review_intensity,omitempty"`
 }
 
-// EffectiveReviewIntensity is independent of model reasoning. Older settings
-// without the new field receive the review default, not their reasoning value.
+// EffectiveReviewIntensity is independent of model reasoning.
 func (s Selection) EffectiveReviewIntensity() string {
 	if s.ReviewIntensity == "" {
 		return "medium"
@@ -36,26 +35,19 @@ type Reviewer struct {
 }
 
 type Settings struct {
-	Instances          []Instance          `json:"reviewer_instances"`
-	AutomaticFollowups *int                `json:"automatic_followups,omitempty"`
-	Reviewers          map[string]Reviewer `json:"reviewers,omitempty"`
-	Synthesis          Selection           `json:"synthesis"`
-	Normalization      *AgentSelection     `json:"normalization,omitempty"`
-	Combination        *AgentSelection     `json:"combination,omitempty"`
+	Instances          []Instance      `json:"reviewer_instances"`
+	AutomaticFollowups *int            `json:"automatic_followups,omitempty"`
+	Normalization      *AgentSelection `json:"normalization"`
+	Combination        *AgentSelection `json:"combination"`
 }
 
-// Override retains historical complete overrides and optional sparse exceptions.
+// Each repository block either inherits or stores its complete independent value.
 type Override struct {
-	ReviewerOrder       *[]string                   `json:"reviewer_order,omitempty"`
-	ReviewerFields      map[string]InstanceOverride `json:"reviewer_fields,omitempty"`
-	SynthesisFields     *SelectionOverride          `json:"synthesis_fields,omitempty"`
-	NormalizationFields *AgentSelectionOverride     `json:"normalization_fields,omitempty"`
-	CombinationFields   *AgentSelectionOverride     `json:"combination_fields,omitempty"`
-	Instances           []Instance                  `json:"reviewer_instances"`
-	AutomaticFollowups  *int                        `json:"automatic_followups,omitempty"`
-	Name                string                      `json:"name"`
-	Reviewers           map[string]Reviewer         `json:"reviewers,omitempty"`
-	Synthesis           *Selection                  `json:"synthesis,omitempty"`
+	Instances           []Instance              `json:"reviewer_instances"`
+	AutomaticFollowups  *int                    `json:"automatic_followups,omitempty"`
+	Name                string                  `json:"name"`
+	NormalizationFields *AgentSelectionOverride `json:"normalization_fields,omitempty"`
+	CombinationFields   *AgentSelectionOverride `json:"combination_fields,omitempty"`
 }
 
 type Document struct {
@@ -71,13 +63,25 @@ type Snapshot struct {
 }
 
 func Defaults() Settings {
-	return Settings{Reviewers: map[string]Reviewer{
+	defaults := map[string]Reviewer{
 		"codex":       {true, Selection{Model: "gpt-5.6-luna", Reasoning: "low"}},
 		"claude":      {true, Selection{Model: "sonnet", Reasoning: "high", ReviewIntensity: "medium"}},
 		"antigravity": {true, Selection{Model: "gemini-3.8-flash-low", Reasoning: "low"}},
 		"grok":        {true, Selection{Model: "grok-4.6", Reasoning: "low"}},
 		"muse":        {false, Selection{Model: "muse-spark-1.3", Reasoning: "high"}},
-	}, Synthesis: Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}
+	}
+	rows := make([]Instance, 0, len(Providers))
+	for _, provider := range Providers {
+		rows = append(rows, Instance{ID: provider, Label: provider, Provider: provider, Reviewer: defaults[provider]})
+	}
+	stage := AgentSelection{Agent: "codex", Selection: Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}
+	other := stage
+	return Settings{Instances: rows, Normalization: &stage, Combination: &other}
+}
+
+func DefaultReviewer(provider string) Reviewer {
+	item, _ := Defaults().FindInstance(provider)
+	return item.Reviewer
 }
 
 func Empty() Document { return Document{Defaults: Defaults(), Repositories: map[string]Override{}} }
@@ -166,46 +170,10 @@ func (s Settings) Validate() error {
 	if err := validateFollowups(s.AutomaticFollowups); err != nil {
 		return err
 	}
-	if s.Instances != nil {
-		if s.Reviewers != nil {
-			return failure.New("choose reviewer_instances, not both reviewer formats")
-		}
-		if err := ValidateInstances(s.Instances); err != nil {
-			return err
-		}
-	} else if len(s.Reviewers) < len(Providers)-1 || len(s.Reviewers) > len(Providers) {
-		return failure.New("settings must include the codex, claude, antigravity, and grok reviewer configurations, and may include muse")
+	if s.Instances == nil {
+		return failure.New("reviewer_instances must be an array")
 	}
-	for p := range s.Reviewers {
-		if !Known(p) {
-			return failure.New("settings contain an unknown reviewer configuration")
-		}
-	}
-	for _, p := range Providers {
-		if s.Instances != nil {
-			break
-		}
-		r, ok := s.Reviewers[p]
-		if !ok && p == "muse" {
-			continue // Historical provider maps predate opt-in Muse support.
-		}
-		if !ok {
-			return failure.New(fmt.Sprintf("missing %s settings", p))
-		}
-		if p != "claude" && r.ReviewIntensity != "" {
-			return failure.New("review intensity is only supported for Claude")
-		}
-		if err := r.Selection.Validate(); err != nil {
-			return failure.Wrap(p+": "+err.Error(), err)
-		}
-	}
-	if err := s.Synthesis.Validate(); err != nil {
-		return failure.Wrap("synthesis: "+err.Error(), err)
-	}
-	if s.Synthesis.ReviewIntensity != "" {
-		return failure.New("synthesis does not support review intensity")
-	}
-	return nil
+	return ValidateInstances(s.Instances)
 }
 
 // MaxEnabledReviewers is the most reviewer instances one repository can
@@ -273,13 +241,7 @@ func (d Document) Validate() error {
 		repositoryID, _ := strconv.ParseInt(id, 10, 64)
 		settings, err := d.resolve(repositoryID)
 		if err != nil {
-			if o := d.Repositories[id]; o.ReviewerOrder != nil || len(o.ReviewerFields) > 0 || o.SynthesisFields != nil || o.NormalizationFields != nil || o.CombinationFields != nil {
-				return failure.Wrap("repository "+o.Name+" (ID "+id+"): "+err.Error(), err)
-			}
-			// A repository override that no longer matches the defaults is
-			// reported by Resolve when that repository is reviewed; it is
-			// not a roster problem and has never blocked a save.
-			continue
+			return failure.Wrap("repository "+d.Repositories[id].Name+" (ID "+id+"): "+err.Error(), err)
 		}
 		if err := settings.ValidateRoster(); err != nil {
 			name := d.Repositories[id].Name
@@ -315,13 +277,10 @@ func (d Document) validateStored() error {
 		return err
 	}
 	for id, o := range d.Repositories {
-		if err := o.validateSparse(); err != nil {
+		if err := o.validateBlocks(); err != nil {
 			return err
 		}
 		if o.Instances != nil {
-			if o.Reviewers != nil {
-				return failure.New("choose reviewer_instances, not both reviewer formats")
-			}
 			if err := ValidateInstances(o.Instances); err != nil {
 				return err
 			}
@@ -336,25 +295,7 @@ func (d Document) validateStored() error {
 		if o.Name == "" || len(o.Name) > 256 {
 			return failure.New("invalid repository name")
 		}
-		for p, r := range o.Reviewers {
-			if !Known(p) {
-				return failure.New(fmt.Sprintf("unknown reviewer %s", p))
-			}
-			if p != "claude" && r.ReviewIntensity != "" {
-				return failure.New("review intensity is only supported for Claude")
-			}
-			if err := r.Selection.Validate(); err != nil {
-				return failure.Wrap(p+": "+err.Error(), err)
-			}
-		}
-		if o.Synthesis != nil {
-			if o.Synthesis.ReviewIntensity != "" {
-				return failure.New("synthesis does not support review intensity")
-			}
-			if err := o.Synthesis.Validate(); err != nil {
-				return failure.Wrap("synthesis: "+err.Error(), err)
-			}
-		}
+
 	}
 	raw, err := json.Marshal(d)
 	if err != nil || len(raw) > MaxDocumentBytes {
@@ -383,15 +324,14 @@ func (d Document) Resolve(repositoryID int64) (Snapshot, error) {
 // resolve merges one repository's override into the installation defaults of
 // an already structurally valid document.
 func (d Document) resolve(repositoryID int64) (Settings, error) {
-	s := Settings{Reviewers: map[string]Reviewer{}, Synthesis: d.Defaults.Synthesis, AutomaticFollowups: d.Defaults.AutomaticFollowups}
-	if d.Defaults.Instances != nil {
-		s.Instances = append([]Instance{}, d.Defaults.Instances...)
-		s.Reviewers = nil
-	}
-	for p, r := range d.Defaults.Reviewers {
-		s.Reviewers[p] = r
-	}
+	s := d.Defaults
+	s.Instances = append([]Instance{}, d.Defaults.Instances...)
+	normal, combined := d.Defaults.NormalizationSelection(), d.Defaults.CombinationSelection()
+	s.Normalization, s.Combination = &normal, &combined
 	o := d.Repositories[strconv.FormatInt(repositoryID, 10)]
+	if o.Instances != nil {
+		s.Instances = append([]Instance{}, o.Instances...)
+	}
 	if o.AutomaticFollowups != nil {
 		s.AutomaticFollowups = o.AutomaticFollowups
 	}
@@ -399,40 +339,13 @@ func (d Document) resolve(repositoryID int64) (Settings, error) {
 		limit := *s.AutomaticFollowups
 		s.AutomaticFollowups = &limit
 	}
-	for p, r := range o.Reviewers {
-		if s.Instances != nil {
-			matched := false
-			for i := range s.Instances {
-				if s.Instances[i].ID == p && s.Instances[i].Provider == p {
-					s.Instances[i].Reviewer = r
-					matched = true
-				}
-			}
-			if !matched {
-				return Settings{}, failure.New(fmt.Sprintf("repository override for %s no longer matches an installation reviewer; save its reviewer list in settings", p))
-			}
-		} else {
-			s.Reviewers[p] = r
-		}
-	}
-	if o.Instances != nil {
-		s.Instances = append([]Instance{}, o.Instances...)
-		s.Reviewers = nil
-	}
-	if o.Synthesis != nil {
-		s.Synthesis = *o.Synthesis
-	}
-	if err := o.applySparse(&s, d.Defaults); err != nil {
-		return Settings{}, err
-	}
 	if err := o.applyAgentSelections(&s, d.Defaults); err != nil {
 		return Settings{}, err
 	}
 	return s, nil
 }
 
-// FollowupLimit excludes the initial review. An absent value preserves the
-// default for settings saved before automatic follow-ups were configurable.
+// FollowupLimit excludes the initial review. An omitted value uses the product default.
 func (s Settings) FollowupLimit() int {
 	if s.AutomaticFollowups == nil {
 		return 2

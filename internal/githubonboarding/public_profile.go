@@ -19,8 +19,6 @@ import (
 
 var progressHost = regexp.MustCompile(`^[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws$`)
 
-// Interface 3 is identified by its immutable control record. Older interfaces
-// have no such record and explicitly retain their original profile transport.
 func (h BrowserSetup) organization(ctx context.Context, login, release string) (management.User, string, error) {
 	var c struct {
 		Installation string `json:"installation"`
@@ -28,9 +26,6 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 		ProgressURL  string `json:"progress_url"`
 	}
 	err := ReadSetup(ctx, h.Parameters, "control", &c)
-	if errors.Is(err, management.ErrMissing) {
-		return legacyOrganization(ctx, h.GitHub, login)
-	}
 	if err != nil {
 		return management.User{}, "", err
 	}
@@ -123,8 +118,4 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 		return management.User{}, recovery, errors.New("MAR returned a public organization inconsistent with the requested name, type or installation; selection is blocked")
 	}
 	return management.User{ID: profile.ID, Login: profile.Login, Type: profile.Type}, "", nil
-}
-func legacyOrganization(ctx context.Context, github management.GitHub, login string) (management.User, string, error) {
-	user, err := github.LookupAccount(ctx, login, "Organization")
-	return user, "", err
 }

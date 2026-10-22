@@ -352,7 +352,7 @@ func (h *harness) normalized(class string, warnings ...manifests.FidelityWarning
 	linked := func(path string) manifests.LinkedObject {
 		return manifests.LinkedObject{Path: path, SizeBytes: 1, SHA256: sha}
 	}
-	m := manifests.NormalizationAttempt{SchemaVersion: manifests.NormalizationAttemptSchema, RunID: runID, NormalizationAttemptID: normID, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
+	m := manifests.NormalizationAttempt{Agent: "codex", SchemaVersion: manifests.NormalizationAttemptSchema, RunID: runID, NormalizationAttemptID: normID, Model: "test", Reasoning: "low", Outcome: "failed", Classification: class, StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:01:00Z", ElapsedMS: 60000}
 	if class == "success" {
 		_, groupVersion, _ := normalize.InstructionFor(normalize.OpGroup)
 		m.Outcome = "success"
@@ -616,7 +616,7 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 			if check.Conclusion != tc.conclusion || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, ":** "+tc.guidance+"\n") || !strings.Contains(check.Output.Summary, "Diagnostic: "+normalize.LiteralMarkdown(m.Failure)) {
 				t.Fatalf("Check lost guidance/cause or claimed success/resume: %+v", check)
 			}
-			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
+			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewDispatch(reviewer.Config{}), normalize.PipelineWork{Agent: "codex", WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
 				{Provider: reviewer.Codex, ReviewerID: "successful-review", Model: "test", Body: []byte("No findings."), Classification: "success"},
 				{Provider: tc.provider, Model: "test", Classification: m.Classification, Failure: m.Failure},
 			}, nil)

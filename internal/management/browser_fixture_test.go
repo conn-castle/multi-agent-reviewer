@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -46,7 +47,26 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	}
 
 	write := func(name string, w *httptest.ResponseRecorder) { writeOutcome(name, w, 200) }
+	identity := branding.Installation{Account: "123456789012", Region: "us-east-1", Administrator: "owner"}
+	var reviewIdentity struct {
+		Account, Region, Administrator string
+		AdminID                        int64
+	}
+	if raw := os.Getenv("MAR_BROWSER_FIXTURE_IDENTITY"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &reviewIdentity); err != nil {
+			t.Fatal(err)
+		}
+		identity = branding.Installation{Account: reviewIdentity.Account, Region: reviewIdentity.Region, Administrator: reviewIdentity.Administrator}
+	}
+	decorate := func(f *fixture) {
+		if reviewIdentity.AdminID > 0 {
+			f.user = User{ID: reviewIdentity.AdminID, Login: identity.Administrator, Type: "User"}
+			f.config.Owner = f.user
+		}
+		f.h.Installation = func(context.Context) (branding.Installation, error) { return identity, nil }
+	}
 	license := newLicenseFixture(t)
+	decorate(license.fixture)
 	licenseSession := license.login(t)
 	licensePage := license.request("GET", "/license", nil, licenseSession)
 	write("license-connect", licensePage)
@@ -54,6 +74,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	write("license-waiting", license.request("GET", "/license", nil, licenseSession))
 
 	settings := newFixture(t)
+	decorate(settings)
 	settings.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 	settings.h.Readiness = func(context.Context) (InstallationStatus, error) {
 		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}}, nil
@@ -71,20 +92,10 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	emptyStages := reviewsettings.Empty()
 	emptyStages.Defaults.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "sonnet", Reasoning: "high"}}
 	emptyStages.Defaults.Combination = &reviewsettings.AgentSelection{Agent: "muse", Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
-	emptyStages.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", SynthesisFields: &reviewsettings.SelectionOverride{}}
+	emptyStages.Repositories["42"] = reviewsettings.Override{Name: "acme/widget"}
 	settings.h.Settings = &settingsMemory{doc: emptyStages}
-	write("settings-empty-synthesis", settings.request("GET", "/settings?repository=42", nil, session))
+	write("settings-inherited-stages", settings.request("GET", "/settings?repository=42", nil, session))
 	settings.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
-	legacyPage := settings.request("GET", "/settings", nil, session)
-	legacyDraft := blockSettingsForm(csrf(t, legacyPage), 0, reviewsettings.Defaults())
-	legacyDraft.Set("reviewer_list_version", "2")
-	legacyDraft.Del("repository")
-	for _, block := range []string{"reviewers", "followups", "_normalization", "_combination"} {
-		legacyDraft.Del(block + "_inherit")
-	}
-	legacyDraft.Set("synthesis_model", "bad model")
-	legacyDraft.Set("synthesis_reasoning", "high")
-	writeOutcome("settings-legacy-installation-error", settings.request("POST", "/settings", legacyDraft, session), 400)
 	stagePage := settings.request("GET", "/settings?repository=42", nil, session)
 	stageSwitch := blockSettingsForm(csrf(t, stagePage), 0, reviewsettings.Defaults())
 	stageSwitch.Del("_normalization_inherit")
@@ -95,21 +106,24 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	intensity := "low"
 	synthesis := "future-synthesis"
 	followups := 0
-	partial.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{
-		"codex":  {Provider: "codex", SelectionOverride: reviewsettings.SelectionOverride{Model: &model}},
-		"claude": {Provider: "claude", SelectionOverride: reviewsettings.SelectionOverride{ReviewIntensity: &intensity}},
-	}, SynthesisFields: &reviewsettings.SelectionOverride{Model: &synthesis}, AutomaticFollowups: &followups}
+	rows := partial.Defaults.ReviewerInstances()
+	rows[0].Model = model
+	rows[1].ReviewIntensity = intensity
+	stage := partial.Defaults.NormalizationSelection()
+	stage.Model = synthesis
+	partial.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: rows, NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, CombinationFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, AutomaticFollowups: &followups}
+
 	savedStore := &settingsMemory{doc: partial}
 	settings.h.Settings = savedStore
-	write("settings-partial", settings.request("GET", "/settings?repository=42", nil, session))
+	write("settings-customized", settings.request("GET", "/settings?repository=42", nil, session))
 	resetDoc := reviewsettings.Empty()
 	label := "Stored Codex label"
 	enabled := false
-	reasoning := resetDoc.Defaults.Reviewers["codex"].Reasoning
-	resetDoc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{
-		"codex":  {Provider: "codex", Label: &label, Enabled: &enabled, SelectionOverride: reviewsettings.SelectionOverride{Model: &model, Reasoning: &reasoning}},
-		"claude": {Provider: "claude", SelectionOverride: reviewsettings.SelectionOverride{ReviewIntensity: &intensity}},
-	}}
+	resetRows := resetDoc.Defaults.ReviewerInstances()
+	resetRows[0].Label, resetRows[0].Enabled, resetRows[0].Model = label, enabled, model
+	resetRows[1].ReviewIntensity = intensity
+	resetDoc.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: resetRows}
+
 	settings.h.Settings = &settingsMemory{doc: resetDoc}
 	write("settings-list-reset", settings.request("GET", "/settings?repository=42", nil, session))
 	settings.h.Settings = savedStore
@@ -131,7 +145,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	savedStore.err = nil
 	removalStore := &settingsMemory{doc: partial, err: errors.New("fixture storage failure")}
 	settings.h.Settings = removalStore
-	remove := url.Values{"csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
+	remove := url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
 	writeOutcome("settings-removal-unconfirmed", settings.request("POST", "/settings", remove, session), 503)
 	removalStore.doc.Revision = 1
 	removalStore.err = nil
@@ -139,7 +153,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	settings.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
 	removalStore.doc.Revision = 0
 	removalStore.err = errors.New("fixture storage failure")
-	remove = url.Values{"csrf": {csrf(t, original)}, "revision": {"0"}, "remove_inaccessible": {"42"}}
+	remove = url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, original)}, "revision": {"0"}, "remove_inaccessible": {"42"}}
 	writeOutcome("settings-inaccessible-removal-unconfirmed", settings.request("POST", "/settings", remove, session), 503)
 	removalStore.doc.Revision = 1
 	removalStore.err = nil
@@ -149,19 +163,21 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	}
 	recovery := reviewsettings.Empty()
 	recovery.Defaults.Instances = recovery.Defaults.ReviewerInstances()[1:]
-	recovery.Defaults.Reviewers = nil
-	recovery.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{
-		"codex": {Provider: "codex", Enabled: &enabled},
-	}}
+
+	// Corrupt current stage data remains removable without a migration.
+	agent := "claude"
+	recovery.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", NormalizationFields: &reviewsettings.AgentSelectionOverride{Agent: &agent}}
+
 	recoveryStore := &settingsMemory{doc: recovery}
 	settings.h.Settings = recoveryStore
 	writeOutcome("settings-recovery", settings.request("GET", "/settings?repository=42", nil, session), 503)
 	recoveryStore.doc.Revision = 1
-	remove = url.Values{"csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
+	remove = url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, original)}, "repository": {"42"}, "revision": {"0"}, "remove_all": {"on"}}
 	writeOutcome("settings-recovery-conflict", settings.request("POST", "/settings", remove, session), 409)
 	writeOutcome("settings-recovery-current", settings.request("GET", "/settings?repository=42", nil, session), 503)
 
 	connection, cloud := connectionFixture(t)
+	decorate(connection)
 	session = connection.login(t)
 	initial := connection.request("GET", "/connections/codex", nil, session)
 	start := connection.request("POST", "/connections/codex", url.Values{"csrf": {csrf(t, initial)}}, session)
@@ -175,6 +191,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	write("connection-waiting", waiting)
 	attempt := currentAttempt(t, connection)
 	cloud.states[attempt.arn()] = sfntypes.ExecutionStatusSucceeded
+	publishConnectionResult(t, connection.h.Connections, attempt)
 	write("connection-complete", connection.request("GET", "/connections/codex", nil, session))
 
 	response := httptest.NewRecorder()
@@ -187,4 +204,53 @@ func TestWriteBrowserFixtures(t *testing.T) {
 		},
 	})
 	write("connection-response", response)
+
+	workspace, workspaceCloud := connectionFixture(t)
+	decorate(workspace)
+	workspace.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
+	workspace.h.Connections.Machines = map[string]string{}
+	for _, provider := range reviewsettings.Providers {
+		workspace.h.Connections.Machines[provider] = "arn:aws:states:us-east-1:123456789012:stateMachine:" + provider
+	}
+	workspace.h.Readiness = settings.h.Readiness
+	write("workspace-sign-in", workspace.request("GET", "/", nil))
+	write("workspace", workspace.request("GET", "/", nil, workspace.login(t)))
+	workspace.h.Licensing = &LicenseConnection{Store: workspace.store}
+	workspace.store.records["licensing/state"] = Record{License: &licenseState{Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", AccountID: qaAccount, Connection: "connected", Use: "commercial", Status: "trial_not_started"}}
+	write("workspace-linked", workspace.request("GET", "/", nil, workspace.login(t)))
+	required := page{User: workspace.user, Owner: workspace.config.Owner}
+	workspace.h.readiness(context.Background(), &required)
+	for _, entry := range required.Providers {
+		if !entry.Required {
+			continue
+		}
+		provider := entry.Provider
+		path := "/connections/" + provider
+		session := workspace.login(t)
+		initial := workspace.request("GET", path, nil, session)
+		started := workspace.request("POST", path, url.Values{"csrf": {csrf(t, initial)}}, session)
+		if started.Code != 303 {
+			t.Fatalf("provider fixture start %s: %d", provider, started.Code)
+		}
+		connection := workspace.h.Connections.forProvider(provider)
+		record, err := connection.current(context.Background())
+		if err != nil || record.Connection == nil {
+			t.Fatal("provider fixture has no saved attempt")
+		}
+		publishConnectionResult(t, connection, *record.Connection)
+		workspaceCloud.states[record.Connection.arn()] = sfntypes.ExecutionStatusSucceeded
+	}
+	write("workspace-ready", workspace.request("GET", "/", nil, workspace.login(t)))
+
+	if reviewIdentity.AdminID == 0 {
+		reviewIdentity.AdminID = 77
+	}
+	for name, record := range map[string]Record{
+		"bootstrap-sign-in": {},
+		"bootstrap-finish":  {User: User{ID: reviewIdentity.AdminID, Login: identity.Administrator}, CSRF: "fixture-csrf"},
+	} {
+		out := httptest.NewRecorder()
+		renderBootstrap(branding.WithInstallation(context.Background(), identity), out, Config{Owner: User{ID: reviewIdentity.AdminID, Login: identity.Administrator}}, record, true)
+		write(name, out)
+	}
 }

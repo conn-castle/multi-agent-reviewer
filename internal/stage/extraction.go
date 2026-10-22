@@ -57,10 +57,11 @@ type ExtractionWork struct {
 	Source    normalize.ProviderSource
 }
 
-// SynthesisSelection is the frozen normalization model for a run.
+// SynthesisSelection returns frozen normalization settings, or the explicit
+// fixture/canary default when the run has no account-settings snapshot.
 func SynthesisSelection(run prepare.Manifest) (string, string) {
 	if run.Settings != nil {
-		return run.Settings.Settings.Synthesis.Model, run.Settings.Settings.Synthesis.Reasoning
+		return run.Settings.Settings.NormalizationSelection().Model, run.Settings.Settings.NormalizationSelection().Reasoning
 	}
 	selection := containerrun.Defaults[reviewer.Codex]
 	return selection.Model, selection.Reasoning
@@ -591,7 +592,7 @@ func loadExtraction(ctx context.Context, store artifacts.Store, bucket string, r
 		return invalid(fmt.Errorf("extraction is not linked to the run, provider attempt and source"))
 	}
 	selection := NormalizationSelection(run.Manifest)
-	agent := (normalize.Request{Agent: m.Agent}).SelectedAgent()
+	agent := m.Agent
 	if m.Model != "" && (agent != selection.Agent || m.Model != selection.Model || m.Reasoning != selection.Reasoning) {
 		return invalid(fmt.Errorf("extraction model differs from frozen run settings"))
 	}

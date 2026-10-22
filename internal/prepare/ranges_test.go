@@ -126,11 +126,11 @@ func TestSettingsChangesAndNewReviewerKeepCommonCheckpoint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			claude := snapshot.Settings.Reviewers["claude"]
+			claude := snapshot.Settings.Instances[providerIndex("claude")].Reviewer
 			claude.Model, claude.Reasoning, claude.ReviewIntensity = "opus", tc.reasoning, tc.intensity
-			snapshot.Settings.Reviewers["claude"] = claude
+			snapshot.Settings.Instances[providerIndex("claude")].Reviewer = claude
 			snapshot.Settings.Instances = []reviewsettings.Instance{{ID: "new-reviewer", Label: "New reviewer", Provider: "claude", Reviewer: claude}}
-			snapshot.Settings.Reviewers = nil
+
 			a := reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base, Checkpoint: &reviewprogress.Checkpoint{Head: previous, Base: base}}
 			req := Request{Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"new-reviewer"}, RunID: a.RunID, Admission: &a, WorkDir: t.TempDir(), Settings: &snapshot}
 			result, err := Prepare(context.Background(), req, Deps{Run: githubStub(t, base, head), RemoteURL: func(string, string) string { return dir }})

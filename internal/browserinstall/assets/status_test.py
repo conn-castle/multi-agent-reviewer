@@ -138,6 +138,8 @@ class Status(unittest.TestCase):
             self.assertEqual(run("connect_github", 5), 1)
             self.assertEqual(run("failed", 6), 1)
             self.assertEqual(run("connecting_github", 7), 6)
+            # Automatic account linking is active AWS work, not a user wait.
+            self.assertEqual(run("linking_account", 8), 6)
             # A superseded report of a waiting phase keeps sampling for the
             # newest state instead of ending the run on stale data.
             self.vendor.side_effect = [(200, {"accepted": False}, {})] + [(200, {"accepted": True}, {})] * 5

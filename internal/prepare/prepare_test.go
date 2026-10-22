@@ -422,7 +422,7 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Settings.Synthesis = reviewsettings.Selection{Model: "separate-synthesis", Reasoning: "high"}
+	snapshot.Settings.Normalization = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "separate-synthesis", Reasoning: "high"}}
 	req.Settings = &snapshot
 	first, raw1, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), work)
 	if err != nil {
@@ -432,7 +432,7 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err := json.Unmarshal(raw1, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Settings == nil || decoded.Settings.RepositoryID != 9 || decoded.Settings.Settings.Synthesis.Model != "separate-synthesis" {
+	if decoded.Settings == nil || decoded.Settings.RepositoryID != 9 || decoded.Settings.Settings.Normalization.Model != "separate-synthesis" {
 		t.Fatal("settings missing from serialized run manifest")
 	}
 	bad := decoded
@@ -440,14 +440,14 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err := validateSettings(bad); err == nil {
 		t.Fatal("settings identity mismatch accepted")
 	}
-	disabled := snapshot.Settings.Reviewers["codex"]
+	disabled := snapshot.Settings.Instances[providerIndex("codex")].Reviewer
 	disabled.Enabled = false
-	snapshot.Settings.Reviewers["codex"] = disabled
+	snapshot.Settings.Instances[providerIndex("codex")].Reviewer = disabled
 	if _, _, err := buildManifest(req, resolved, time.Now(), work); err == nil {
 		t.Fatal("disabled provider accepted by preparation")
 	}
 	disabled.Enabled = true
-	snapshot.Settings.Reviewers["codex"] = disabled
+	snapshot.Settings.Instances[providerIndex("codex")].Reviewer = disabled
 	second, raw2, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), work)
 	if err != nil {
 		t.Fatal(err)

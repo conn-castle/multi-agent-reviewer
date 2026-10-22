@@ -11,7 +11,7 @@ import (
 
 func validExtraction() ExtractionAttempt {
 	sum := strings.Repeat("a", 64)
-	return ExtractionAttempt{
+	return ExtractionAttempt{Agent: "codex",
 		SchemaVersion: ExtractionAttemptSchema, RunID: "abcdefghijklmnop", ReviewerID: "claude-medium", Provider: reviewer.Claude,
 		ProviderAttemptID: "claudeattempt001", NormalizationAttemptID: "normattempt00001",
 		Input: &ExtractionInput{
@@ -32,13 +32,6 @@ func TestExtractionManifestRequiresCompleteVerifiedLinkage(t *testing.T) {
 	encode := func(m ExtractionAttempt) []byte { raw, _ := json.Marshal(m); return raw }
 	if _, err := DecodeExtractionAttempt(encode(validExtraction())); err != nil {
 		t.Fatalf("valid success rejected: %v", err)
-	}
-	for _, version := range []string{"source-extraction.v6", "source-extraction.v7", "source-extraction.v8"} {
-		retained := validExtraction()
-		retained.Instruction.Version = version
-		if _, err := DecodeExtractionAttempt(encode(retained)); err != nil {
-			t.Fatalf("retained %s instruction rejected: %v", version, err)
-		}
 	}
 	for _, tc := range []struct {
 		name string
@@ -160,7 +153,7 @@ func TestFidelityWarningsKeepVerifiableIdentities(t *testing.T) {
 
 func TestNormalizationV7LinksExtractionsOfSuccessfulSources(t *testing.T) {
 	sum := strings.Repeat("d", 64)
-	m := NormalizationAttempt{
+	m := NormalizationAttempt{Agent: "codex",
 		SchemaVersion: NormalizationAttemptSchema, RunID: "abcdefghijklmnop", NormalizationAttemptID: "normattempt00001",
 		Model: "gpt-5.6-luna", Reasoning: "low", Outcome: "success", Classification: "success",
 		StartedAt: "2026-09-22T12:00:00Z", CompletedAt: "2026-09-22T12:01:00Z", ElapsedMS: 1,
@@ -184,25 +177,13 @@ func TestNormalizationV7LinksExtractionsOfSuccessfulSources(t *testing.T) {
 	if _, err := DecodeNormalizationAttempt(raw); err != nil {
 		t.Fatalf("valid v7 rejected: %v", err)
 	}
-	for _, version := range []string{"duplicate-selection.v4", "duplicate-selection.v5", "duplicate-selection.v6", "duplicate-selection.v7"} {
-		retained := m
-		instruction := *m.Instruction
-		instruction.Version = version
-		retained.Instruction = &instruction
-		raw, _ = json.Marshal(retained)
-		if _, err := DecodeNormalizationAttempt(raw); err != nil {
-			t.Fatalf("retained %s grouping instruction rejected: %v", version, err)
-		}
-	}
 	for name, mut := range map[string]func(*NormalizationAttempt){
 		"successful source without extraction": func(m *NormalizationAttempt) { m.Input.Providers[0].Extraction = nil },
 		"extraction of another attempt": func(m *NormalizationAttempt) {
 			m.Input.Providers[0].Extraction.Path = ExtractionAttemptPath("claude-medium", "othernorm0000001")
 		},
 		"success without warnings": func(m *NormalizationAttempt) { m.Warnings = nil },
-		"obsolete composed input": func(m *NormalizationAttempt) {
-			m.ModelInput = &RetainedObject{Path: "model-input", SizeBytes: 1, SHA256: sum}
-		},
+
 		"aggregate instruction":    func(m *NormalizationAttempt) { m.Instruction.Version = "normalization-instruction.v6" },
 		"failed source extraction": func(m *NormalizationAttempt) { m.Input.Providers[0].NativeOutput = nil },
 		"failed with warnings kept": func(m *NormalizationAttempt) {

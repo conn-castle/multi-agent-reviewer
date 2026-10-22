@@ -22,7 +22,7 @@ test.beforeAll(async () => {
   if (generated.error || generated.status !== 0) {
     throw new Error(`management page fixture generation failed: ${generated.error?.message ?? generated.stderr}`);
   }
-  pages = Object.fromEntries(['settings-model-catalog', 'license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-empty-synthesis', 'settings-legacy-installation-error', 'settings-stage-switch-error', 'settings-partial', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
+  pages = Object.fromEntries(['settings-model-catalog', 'license-connect', 'license-start', 'license-waiting', 'settings-installation', 'settings-repository', 'settings-inherited-stages', 'settings-stage-switch-error', 'settings-customized', 'settings-list-reset', 'settings-recovery', 'settings-recovery-conflict', 'settings-recovery-current', 'settings-conflict', 'settings-save-error', 'settings-removal-unconfirmed', 'settings-removal-current', 'settings-inaccessible-removal-unconfirmed', 'settings-inaccessible-removal-current', 'connection-waiting', 'connection-complete', 'connection-response']
     .map(name => [name, readFileSync(join(fixtures, `${name}.html`), 'utf8')]));
   headers = Object.fromEntries(Object.keys(pages).map(name => [name, JSON.parse(readFileSync(join(fixtures, `${name}.headers.json`), 'utf8'))]));
   const assets = {
@@ -32,6 +32,8 @@ test.beforeAll(async () => {
   let licenseStarted = false;
   server = createServer((request, response) => {
     const path = new URL(request.url, 'http://localhost').pathname;
+    if (path === '/assets/journey.css') { response.writeHead(200, {'Content-Type':'text/css'}); response.end(readFileSync(join(root,'internal/branding/assets/journey.css'))); return; }
+
     const asset = assets[path];
     if (asset) {
       response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
@@ -49,7 +51,7 @@ test.beforeAll(async () => {
       response.end();
       return;
     }
-    const status = key === 'license-start' ? 303 : ['settings-stage-switch-error', 'settings-legacy-installation-error'].includes(key) ? 400 : key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') || key.endsWith('-unconfirmed') ? 503 : 200;
+    const status = key === 'license-start' ? 303 : ['settings-stage-switch-error'].includes(key) ? 400 : key === 'settings-recovery-conflict' ? 409 : key.startsWith('settings-recovery') || key.endsWith('-unconfirmed') ? 503 : 200;
     response.writeHead(status, { ...headers[key], 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(pages[key]);
   });
@@ -100,7 +102,7 @@ test('connection polling reports an outage and recovers to the completed state',
   await page.goto(`${baseURL}/connections/codex`);
   await expect(page.locator('#connection-status')).toHaveAttribute('data-poll', 'true');
   await expect(page.locator('#connection-network')).toContainText('Status is temporarily unavailable', { timeout: 5000 });
-  await expect(page.locator('#connection-status')).toContainText('Codex sign-in completed', { timeout: 5000 });
+  await expect(page.locator('#connection-status')).toContainText('Connected', { timeout: 5000 });
   expect(pollTimes[1] - pollTimes[0]).toBeGreaterThanOrEqual(3900);
   await expect(page.locator('#connection-status')).toHaveAttribute('data-poll', 'false');
   await expect(page.locator('#connection-network')).toBeEmpty();
@@ -556,9 +558,9 @@ for (const action of ['reset button', 'inherit checkbox']) {
   });
 }
 
-test('released sparse settings and failed saves retain complete block provenance and custom choices', async ({ page }) => {
+test('customized settings and failed saves retain complete block provenance and custom choices', async ({ page }) => {
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
-  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
   await expect(page.locator('#reviewers_inherit')).not.toBeChecked();
   await expect(page.locator('#codex_model')).toHaveValue('future-codex');
   await expect(page.locator('#codex_reasoning')).toBeEnabled();
@@ -609,7 +611,7 @@ test('repository controls submit explicit reset and removal without JavaScript',
     await page.route('**/settings',route=>route.request().method()==='POST'
       ? route.fulfill({status:200,contentType:'text/html',body:pages['settings-repository']})
       : route.continue());
-    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
     await expect(page.locator('[data-reviewer-id=codex]')).toBeVisible();
     const reset=page.waitForRequest(request=>request.method()==='POST');
     await page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click();
@@ -624,7 +626,7 @@ test('repository controls submit explicit reset and removal without JavaScript',
 });
 
 
-for (const [scope, fixture] of [['inherited', 'settings-repository'], ['partial', 'settings-partial']]) {
+for (const [scope, fixture] of [['inherited', 'settings-repository'], ['partial', 'settings-customized']]) {
   test(`actual Save is disabled on a clean ${scope} repository page and reset controls remain usable`, async ({ page }) => {
     await page.goto(`${baseURL}/settings?repository=42&fixture=${fixture}`);
     const save = page.getByRole('button', { name: 'Save repository settings', exact: true });
@@ -655,7 +657,7 @@ for (const [scope, fixture] of [['inherited', 'settings-repository'], ['partial'
 test('actual Save shows Saving feedback and stays disabled while its submission is pending', async ({ page }) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
   const save = page.locator('.settings-save-bar').getByRole('button');
   const reset = page.getByRole('button', { name: 'Reset follow-ups to installation', exact: true });
   await expect(save).toHaveText('Save repository settings');
@@ -721,7 +723,7 @@ for (const javaScriptEnabled of [true, false]) {
     const context = await browser.newContext({ javaScriptEnabled });
     try {
       const page = await context.newPage();
-      await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+      await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
       const followups = page.getByRole('spinbutton', { name: 'Maximum automatic follow-ups per pull request' });
       await followups.fill('5');
       const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
@@ -738,7 +740,7 @@ for (const javaScriptEnabled of [true, false]) {
 }
 
 test('Enter on unchanged repository settings preserves explicit follow-ups without submitting', async ({ page }) => {
-  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
   const requests = [];
   page.on('request', request => { if (request.method() === 'POST') requests.push(request); });
   const followups = page.getByRole('spinbutton', { name: 'Maximum automatic follow-ups per pull request' });
@@ -758,7 +760,7 @@ test('no-JavaScript resets reach the server even when a form field is invalid', 
       ['Reset reviewer list to installation', 'reset_list', 'on'],
       ['Reset Normalization settings to installation', 'reset_field', '_normalization'],
     ]) {
-      await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+      await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
       if (resetValue === '_normalization') {
         await page.locator('#codex_model').selectOption('__custom__');
         await page.locator('#codex_model_custom').fill('');
@@ -775,7 +777,7 @@ test('no-JavaScript resets reach the server even when a form field is invalid', 
 
 for (const dirty of [false, true]) {
   test(`removing repository overrides requires confirmation and preserves ${dirty ? 'unsaved edits' : 'saved settings'} when canceled`, async ({ page }) => {
-    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
     const followups = page.getByRole('spinbutton', { name: 'Maximum automatic follow-ups per pull request' });
     if (dirty) await followups.fill('5');
     const requests = [];
@@ -999,7 +1001,7 @@ for (const stage of ['_normalization', '_combination']) {
   });
 
   test(`${stage} saved custom ID is preserved on render, provider switch and complete-block reset`, async ({ page }) => {
-    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
     const other = stage === '_normalization' ? '_combination' : '_normalization';
     await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
     await expect(page.locator(`#${stage}_model`)).toHaveValue('future-synthesis');
@@ -1024,7 +1026,7 @@ for (const stage of ['_normalization', '_combination']) {
   });
 
   test(`${stage} saved noncatalog select and shared catalog ID survive complete-block restoration`, async ({ page }) => {
-    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-partial`);
+    await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
     const inherit = page.locator(`[name=${stage}_inherit]`);
     // Saved custom IDs render as retained select options, rather than Custom.
     await inherit.check();
@@ -1090,8 +1092,8 @@ for (const javaScriptEnabled of [true, false]) {
   });
 }
 
-test('empty legacy synthesis fields show inherited independent stage blocks and restore saved defaults', async ({ page }) => {
-  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-empty-synthesis`);
+test('inherited independent stage blocks restore saved defaults', async ({ page }) => {
+  await page.goto(`${baseURL}/settings?repository=42&fixture=settings-inherited-stages`);
   for (const block of ['reviewers', 'followups', '_normalization', '_combination']) await expect(page.locator(`[name=${block}_inherit]`)).toBeChecked();
   await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
   await expect(page.locator('#_normalization_agent')).toHaveValue('claude');
@@ -1111,29 +1113,6 @@ test('empty legacy synthesis fields show inherited independent stage blocks and 
   await expect(page.locator('#_normalization_reasoning')).toHaveValue('high');
   await expect(page.locator('#_combination_model')).toHaveValue('muse-spark-1.3');
   await expect(page.locator('#settings-dirty')).toHaveText('No unsaved changes');
-});
-
-test('rejected legacy installation draft retains edits with saved stage-default metadata and can submit a repair', async ({ page }) => {
-  await page.goto(`${baseURL}/settings?fixture=settings-legacy-installation-error`);
-  await expect(page.locator('[name=reviewer_list_version]')).toHaveValue('4');
-  for (const stage of ['_normalization', '_combination']) {
-    await expect(page.locator(`#${stage}_model`)).toHaveValue('__custom__');
-    await expect(page.locator(`#${stage}_model_custom`)).toHaveValue('bad model');
-    await expect(page.locator(`#${stage}_reasoning`)).toHaveValue('high');
-    await expect(page.locator(`#${stage}_model`)).toHaveAttribute('data-default', 'gpt-5.6-luna');
-    await expect(page.locator(`#${stage}_reasoning`)).toHaveAttribute('data-default', 'low');
-    await page.locator(`#${stage}_model`).selectOption('gpt-6.1-sol');
-  }
-  await expect(page.locator('#codex_model')).toHaveValue('gpt-5.6-luna');
-  const submitted = page.waitForRequest(request => request.method() === 'POST');
-  await page.getByRole('button', { name: 'Save installation defaults', exact: true }).click();
-  const body = new URLSearchParams((await submitted).postData());
-  for (const stage of ['_normalization', '_combination']) {
-    expect(body.get(`${stage}_model`)).toBe('gpt-6.1-sol');
-    expect(body.get(`${stage}_reasoning`)).toBe('high');
-  }
-  expect(body.has('synthesis_model')).toBe(false);
-  expect(body.get('codex_model')).toBe('gpt-5.6-luna');
 });
 
 test('no-JavaScript customization submits the entire displayed inherited blocks',async({browser})=>{

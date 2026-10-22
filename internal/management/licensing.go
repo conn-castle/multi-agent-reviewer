@@ -3,6 +3,8 @@ package management
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -35,6 +37,7 @@ type licenseState struct {
 	Cleanup                            []string `json:",omitempty"`
 }
 type LicenseConnection struct {
+	SignSetup  func(context.Context, string) (map[string]string, error)
 	Store      ConnectionStore
 	Parameters licenseParameters
 	Client     *licensing.Client
@@ -184,7 +187,7 @@ func (p *LicenseConnection) cleanup(ctx context.Context, r Record) (Record, erro
 	}
 	return r, nil
 }
-func (p *LicenseConnection) view(ctx context.Context, start bool, label string) (licenseView, error) {
+func (p *LicenseConnection) view(ctx context.Context, start bool, label string, initialOnly bool) (licenseView, error) {
 	var view licenseView
 	if p.Store == nil || p.Parameters == nil || p.Client == nil {
 		return view, fail("license_connection_unavailable", "MAR account linking is not configured for this deployment.", nil)
@@ -206,6 +209,14 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string) 
 		}
 		state := *r.License
 		if start {
+			if initialOnly {
+				if state.Connection == "connected" {
+					return nil
+				}
+				if state.Connection == "disconnected" || state.KeyAttempt != "" {
+					return fail("license_connection_disconnected", "This installation needs explicit account reconnection from its workspace.", nil)
+				}
+			}
 			// POST creates an attempt; its303 target performs the first status
 			// read. Never consume the hosted poll gate before that redirect.
 			if state.Pending != nil {
@@ -392,7 +403,7 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 			return
 		}
 	}
-	view, e := h.Licensing.view(r.Context(), start, r.PostForm.Get("label"))
+	view, e := h.Licensing.view(r.Context(), start, r.PostForm.Get("label"), false)
 	if view.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(view.RetryAfter))
 	}
@@ -417,4 +428,147 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 		return
 	}
 	render(r.Context(), w, 200, page{Title: "MAR account connection", CSRF: s.CSRF, User: s.User, Owner: c.Owner, License: &view})
+}
+
+// ConnectSetup completes the initial account link in the trusted installer.
+// Existing private delivery, persistence-before-promotion and recovery rules
+// are shared with explicit reconnection. It never starts a trial or a review.
+func (p *LicenseConnection) ConnectSetup(ctx context.Context, installation, release, proof, label string) error {
+	if p.SignSetup == nil {
+		return fail("license_setup_identity_unavailable", "Trusted AWS setup identity is not configured.", nil)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		err := p.connectSetup(ctx, installation, release, proof, label)
+		var local *opError
+		var remote *licensing.Error
+		wait := time.Duration(attempt+1) * time.Second
+		retry := errors.As(err, &local) && local.reason == "license_connection_busy"
+		if errors.As(err, &remote) && (remote.Status == 429 || (remote.Status == 503 && remote.Code == "connection_aws_unavailable")) {
+			retry = true
+			if remote.RetryAfter > 0 {
+				wait = time.Duration(remote.RetryAfter) * time.Second
+			}
+		}
+		if !retry || attempt >= 2 || wait > 30*time.Second {
+			return err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+func (p *LicenseConnection) connectSetup(ctx context.Context, installation, release, proof, label string) error {
+	r, err := p.initial(ctx)
+	if err != nil {
+		return err
+	}
+	if r.License == nil || r.License.Installation != installation {
+		return fail("license_identity_conflict", "The saved MAR account connection belongs to another installation.", nil)
+	}
+	if r.License.Connection == "disconnected" {
+		return fail("license_connection_disconnected", "This installation was disconnected. Reconnect explicitly from its workspace.", nil)
+	}
+	if r.License.Connection == "connected" {
+		_, err := p.view(ctx, false, "", false)
+		if err != nil {
+			return err
+		}
+		connected, err := p.setupConnected(ctx, installation)
+		if err != nil {
+			return err
+		}
+		if !connected {
+			return fail("license_connection_unconfirmed", "The existing MAR account connection could not be confirmed.", nil)
+		}
+		return nil
+	}
+	if pending := r.License.Pending; pending != nil {
+		expires, err := time.Parse(time.RFC3339Nano, pending.Expires)
+		if err != nil {
+			return fail("license_attempt_invalid", "The saved setup delivery is invalid.", err)
+		}
+		if !expires.After(time.Now()) {
+			if _, err := p.view(ctx, false, "", false); err != nil {
+				return err
+			}
+		} else if _, err := p.read(ctx, licensePrefix+"key/"+pending.ID); err == nil {
+			if _, err := p.view(ctx, false, "", false); err != nil {
+				return err
+			}
+			if connected, err := p.setupConnected(ctx, installation); err != nil {
+				return err
+			} else if connected {
+				return nil
+			}
+		} else if !errors.Is(err, ErrMissing) {
+			return err
+		}
+	}
+	if connected, err := p.setupConnected(ctx, installation); err != nil {
+		return err
+	} else if connected {
+		return nil
+	}
+	if _, err := p.view(ctx, true, label, true); err != nil {
+		return err
+	}
+	r, err = p.Store.Get(ctx, "licensing", "state")
+	if err != nil {
+		return err
+	}
+	if connected, err := p.setupConnected(ctx, installation); err != nil {
+		return err
+	} else if connected {
+		return nil
+	}
+	if r.License == nil || r.License.Pending == nil {
+		return fail("license_attempt_invalid", "The private setup delivery could not be saved.", nil)
+	}
+	digest := sha256.Sum256([]byte(proof))
+	identity, err := p.SignSetup(ctx, installation+":"+release+":"+r.License.Pending.ID+":"+hex.EncodeToString(digest[:]))
+	if err != nil {
+		return err
+	}
+	if err := p.Client.ApproveSetup(ctx, proof, installation, release, r.License.Pending.ID, identity); err != nil {
+		var failure *licensing.Error
+		if errors.As(err, &failure) && (failure.Code == "key_delivery_interrupted" || failure.Code == "link_expired") {
+			// The existing delivery path retires only definitively dead attempts.
+			if _, cleanupErr := p.view(ctx, false, "", false); cleanupErr != nil {
+				return cleanupErr
+			}
+		}
+		return err
+	}
+	view, err := p.view(ctx, false, "", false)
+	if err != nil {
+		return err
+	}
+	if view.RetryAfter > 0 {
+		return &licensing.Error{Status: 429, Code: "claim_limit", Message: "The account connection is waiting for its next status check.", RetryAfter: view.RetryAfter}
+	}
+	connected, err := p.setupConnected(ctx, installation)
+	if err != nil {
+		return err
+	}
+	if !connected {
+		return fail("license_connection_unconfirmed", "MAR account linking is not confirmed. Retry setup; your AWS resources are retained.", nil)
+	}
+	return nil
+}
+
+func (p *LicenseConnection) setupConnected(ctx context.Context, installation string) (bool, error) {
+	r, err := p.Store.Get(ctx, "licensing", "state")
+	if err != nil {
+		return false, err
+	}
+	if r.License == nil || r.License.Installation != installation {
+		return false, fail("license_identity_conflict", "The saved MAR account connection belongs to another installation.", nil)
+	}
+	return r.License.Connection == "connected" && r.License.AccountID != "" && r.License.KeyAttempt != "", nil
 }

@@ -16,6 +16,7 @@ function handle(request: Request) {
         "GET /api/account/installations",
         "POST /api/account/installations/disconnect",
         "POST /api/account/installations/use",
+        "POST /api/account/installations/remove",
       ].includes(`${request.method} ${path}`)
     )
       return json(404, {

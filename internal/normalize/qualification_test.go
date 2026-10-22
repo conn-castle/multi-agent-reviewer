@@ -120,7 +120,7 @@ func testPR24Qualification(t *testing.T, native bool) {
 	defer cancel()
 	var n normalize.Normalizer = recordedPR24Normalizer{}
 	if native {
-		n = normalize.NewCodex(reviewer.Config{AuthSource: auth, Runtime: filepath.Join(work, "runtime")})
+		n = normalize.NewDispatch(reviewer.Config{AuthSource: auth, Runtime: filepath.Join(work, "runtime")})
 	}
 	retain := func(name string, result normalize.PipelineResult) {
 		raw, err := json.MarshalIndent(result, "", "  ")
@@ -131,7 +131,7 @@ func testPR24Qualification(t *testing.T, native bool) {
 			t.Fatal(err)
 		}
 	}
-	extracted, err := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Model: model, Reasoning: effort, WorkDir: filepath.Join(work, "extract"), Schemas: schemas}, source)
+	extracted, err := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Agent: "codex", Model: model, Reasoning: effort, WorkDir: filepath.Join(work, "extract"), Schemas: schemas}, source)
 	retain("extraction.json", extracted)
 	if err != nil {
 		t.Fatalf("extraction failed: %v", err)
@@ -153,7 +153,7 @@ func testPR24Qualification(t *testing.T, native bool) {
 			t.Errorf("audited defect %d has no finding; inspect retained result", i+1)
 		}
 	}
-	grouped, err := normalize.RunGrouping(ctx, n, normalize.PipelineWork{Model: model, Reasoning: effort, WorkDir: filepath.Join(work, "group"), Schemas: schemas, Diff: diff}, []normalize.ProviderSource{source}, extracted.Findings)
+	grouped, err := normalize.RunGrouping(ctx, n, normalize.PipelineWork{Agent: "codex", Model: model, Reasoning: effort, WorkDir: filepath.Join(work, "group"), Schemas: schemas, Diff: diff}, []normalize.ProviderSource{source}, extracted.Findings)
 	retain("grouping.json", grouped)
 	if err != nil {
 		t.Fatalf("grouping failed: %v", err)

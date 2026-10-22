@@ -458,9 +458,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 	} else {
 		add("Preparation", "running")
 	}
-	// Decode the verified aggregate record before extraction accounting:
-	// released v5/v6 runs extracted inside aggregate normalization and never
-	// had per-reviewer extraction records or tasks.
+	// Decode the verified aggregate record before extraction accounting.
 	normRaw, err := read(manifests.NormalizationAttemptPath(req.NormalizationAttemptID))
 	if err != nil {
 		return err
@@ -471,7 +469,6 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 			norm = &m
 		}
 	}
-	legacyNormalization := norm != nil && (norm.SchemaVersion == "normalization-attempt-manifest.v5" || norm.SchemaVersion == "normalization-attempt-manifest.v6")
 	successes := 0
 	for _, provider := range req.Providers {
 		raw, err := read(manifests.ProviderAttemptPath(provider.Provider, provider.ProviderAttemptID))
@@ -498,7 +495,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 				incomplete = m.ExecutionEvidence != nil && !m.ExecutionEvidence.Complete
 				if m.Outcome == "success" {
 					successes++
-					nativeSuccess = runRaw != nil && !legacyNormalization
+					nativeSuccess = runRaw != nil
 				}
 			}
 		}
@@ -572,7 +569,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result, diagn
 			m := *norm
 			normSuccess = m.Outcome == "success"
 			if m.Classification == "usage_limit" || m.Classification == "authentication_required" {
-				agent := (normalize.Request{Agent: m.Agent}).SelectedAgent()
+				agent := m.Agent
 				blockedProviders[agent] = true
 			}
 			add("Normalization", m.Classification)

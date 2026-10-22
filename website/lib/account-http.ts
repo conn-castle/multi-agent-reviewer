@@ -129,8 +129,7 @@ function githubID(value: unknown): number {
 function publicWorkspace(
   workspace: Awaited<ReturnType<AccountStore["workspace"]>>,
 ) {
-  const { use: _legacyUse, ...account } = workspace.account;
-  return { ...workspace, account };
+  return workspace;
 }
 
 export async function handleAccount(

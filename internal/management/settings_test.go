@@ -47,8 +47,9 @@ func TestCustomSelectorChoiceSavesNativeValues(t *testing.T) {
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
 	cookie := f.login(t)
 	page := f.request("GET", "/settings", nil, cookie)
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "synthesis_model": {"gpt-5.6-luna"}, "synthesis_reasoning": {"low"}}
-	for provider, reviewer := range store.doc.Defaults.Reviewers {
+	form := defaultSettingsForm(csrf(t, page), 0, store.doc.Defaults)
+	for _, fixtureReviewer := range store.doc.Defaults.ReviewerInstances() {
+		provider, reviewer := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 		form.Set(provider+"_model", reviewer.Model)
 		form.Set(provider+"_reasoning", reviewer.Reasoning)
 		form.Set(provider+"_enabled", "on")
@@ -65,7 +66,7 @@ func TestCustomSelectorChoiceSavesNativeValues(t *testing.T) {
 	if response = f.request("POST", "/settings", form, cookie); response.Code != 303 {
 		t.Fatalf("custom selector was not saved: %d %s", response.Code, response.Body.String())
 	}
-	if got := store.doc.Defaults.Reviewers["grok"]; got.Model != "grok-future" || got.Reasoning != "future" {
+	if got := store.doc.Defaults.Instances[3].Reviewer; got.Model != "grok-future" || got.Reasoning != "future" {
 		t.Fatalf("custom choice changed during save: %+v", got)
 	}
 	page = f.request("GET", "/settings", nil, cookie)
@@ -108,21 +109,10 @@ func TestAntigravityFixedEffortRejectsConflictsAndHidesTheControl(t *testing.T) 
 				if strings.Contains(openTag(body, "codex_reasoning"), "disabled") {
 					t.Fatal("independent effort was disabled")
 				}
-				form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {repo}}
-				for p, v := range store.doc.Defaults.Reviewers {
-					form.Set(p+"_model", v.Model)
-					form.Set(p+"_reasoning", v.Reasoning)
-					form.Set(p+"_enabled", "on")
-					if repo != "" {
-						form.Set(p+"_inherit", "on")
-					}
-				}
-				form.Set("synthesis_model", "gpt-5.6-luna")
-				form.Set("synthesis_reasoning", "low")
+				form := defaultSettingsForm(csrf(t, page), 0, store.doc.Defaults)
 				if repo != "" {
-					form.Set("synthesis_inherit", "on")
+					form.Set("repository", repo)
 				}
-				form.Del("antigravity_inherit")
 				form.Set("antigravity_model", tc.model)
 				if tc.omitEffort {
 					form.Del("antigravity_reasoning")
@@ -145,10 +135,10 @@ func TestAntigravityFixedEffortRejectsConflictsAndHidesTheControl(t *testing.T) 
 				if got.Model != tc.wantModel || got.Reasoning != tc.wantEffort {
 					t.Fatalf("stored %+v", got)
 				}
-				if repo != "" && store.doc.Defaults.Reviewers["antigravity"].Model != "gemini-3.8-flash-low" {
+				if repo != "" && store.doc.Defaults.Instances[2].Reviewer.Model != "gemini-3.8-flash-low" {
 					t.Fatal("override changed defaults")
 				}
-				if codex, _ := snapshot.Settings.FindInstance("codex"); codex.Reviewer != reviewsettings.Defaults().Reviewers["codex"] {
+				if codex, _ := snapshot.Settings.FindInstance("codex"); codex.Reviewer != reviewsettings.DefaultReviewer("codex") {
 					t.Fatal("unrelated provider changed")
 				}
 				page = f.request("GET", "/settings?repository="+repo, nil, cookie)
@@ -181,8 +171,9 @@ func TestAntigravityConflictingEffortIsRejected(t *testing.T) {
 			f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{}, nil }
 			cookie := f.login(t)
 			page := f.request("GET", "/settings", nil, cookie)
-			form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}}
-			for p, v := range store.doc.Defaults.Reviewers {
+			form := defaultSettingsForm(csrf(t, page), 0, store.doc.Defaults)
+			for _, fixtureReviewer := range store.doc.Defaults.ReviewerInstances() {
+				p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 				form.Set(p+"_model", v.Model)
 				form.Set(p+"_reasoning", v.Reasoning)
 				form.Set(p+"_enabled", "on")
@@ -196,7 +187,7 @@ func TestAntigravityConflictingEffortIsRejected(t *testing.T) {
 			if response.Code != 400 || store.saves != 0 || !strings.Contains(body, tc.message) {
 				t.Fatalf("conflict was not rejected: %d saves=%d %s", response.Code, store.saves, body)
 			}
-			if got := store.doc.Defaults.Reviewers["antigravity"]; got.Model != "gemini-3.8-flash-low" || got.Reasoning != "low" {
+			if got := store.doc.Defaults.Instances[2].Reviewer; got.Model != "gemini-3.8-flash-low" || got.Reasoning != "low" {
 				t.Fatalf("rejected save changed stored settings: %+v", got)
 			}
 			if strings.Contains(openTag(body, "antigravity_effort_field"), "hidden") || strings.Contains(openTag(body, "antigravity_reasoning"), "disabled") {
@@ -231,9 +222,6 @@ func (s *settingsMemory) Save(_ context.Context, d reviewsettings.Document, revi
 	if revision != s.doc.Revision {
 		return reviewsettings.ErrConflict
 	}
-	if err := d.FreezeOverrides(s.doc.Defaults); err != nil {
-		return errors.Join(reviewsettings.ErrInvalid, err)
-	}
 	d.Revision++
 	s.doc = d
 	s.saves++
@@ -243,7 +231,7 @@ func (s *settingsMemory) Save(_ context.Context, d reviewsettings.Document, revi
 func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	f := newFixture(t)
 	d := reviewsettings.Empty()
-	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high"}}}}
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high", ReviewIntensity: "medium"}}})}
 	store := &settingsMemory{doc: d}
 	f.h.Settings = store
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -257,14 +245,15 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	if strings.Contains(page.Body.String(), "recommends approval or changes") || !strings.Contains(page.Body.String(), "advisory COMMENT review") {
 		t.Fatal("synthesis copy still describes approval-or-change recommendations")
 	}
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}}
-	for p, v := range d.Defaults.Reviewers {
+	form := defaultSettingsForm(csrf(t, page), 0, store.doc.Defaults)
+	for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
+		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 		form.Set(p+"_model", v.Model)
 		form.Set(p+"_reasoning", v.Reasoning)
 		form.Set(p+"_enabled", "on")
 	}
-	form.Set("synthesis_model", "separate-final-model")
-	form.Set("synthesis_reasoning", "high")
+	form.Set("_normalization_model", "separate-final-model")
+	form.Set("_normalization_reasoning", "high")
 	form.Set("codex_model", "--invalid")
 	response := f.request("POST", "/settings", form, cookie)
 	if response.Code != 400 || !strings.Contains(response.Body.String(), `value="--invalid"`) || !strings.Contains(response.Body.String(), `id="codex_error"`) || store.saves != 0 {
@@ -294,7 +283,7 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	}
 	claude, _ := snapshot.Settings.FindInstance("claude")
 	codex, _ := snapshot.Settings.FindInstance("codex")
-	if claude.Model != "repo-model" || !claude.Enabled || codex.Model != reviewsettings.Defaults().Reviewers["codex"].Model || snapshot.Settings.NormalizationSelection().Model != "separate-final-model" {
+	if claude.Model != "repo-model" || !claude.Enabled || codex.Model != reviewsettings.DefaultReviewer("codex").Model || snapshot.Settings.NormalizationSelection().Model != "separate-final-model" {
 		t.Fatal(snapshot)
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -320,21 +309,22 @@ func TestDefaultsSavePreservesOverridesAndFailedEntries(t *testing.T) {
 	}
 }
 
-func TestClaudeSettingsSaveIndependentIntensityAndPreserveOldForms(t *testing.T) {
+func TestClaudeSettingsSaveIndependentIntensity(t *testing.T) {
 	f := newFixture(t)
 	d := reviewsettings.Empty()
 	store := &settingsMemory{doc: d}
 	f.h.Settings = store
 	cookie := f.login(t)
 	page := f.request("GET", "/settings", nil, cookie)
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}}
-	for p, v := range d.Defaults.Reviewers {
+	form := defaultSettingsForm(csrf(t, page), 0, store.doc.Defaults)
+	for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
+		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
 		form.Set(p+"_model", v.Model)
 		form.Set(p+"_reasoning", v.Reasoning)
 		form.Set(p+"_enabled", "on")
 	}
-	form.Set("synthesis_model", d.Defaults.Synthesis.Model)
-	form.Set("synthesis_reasoning", d.Defaults.Synthesis.Reasoning)
+	form.Set("synthesis_model", d.Defaults.NormalizationSelection().Model)
+	form.Set("synthesis_reasoning", d.Defaults.NormalizationSelection().Reasoning)
 	form.Set("claude_model", "opus")
 	form.Set("claude_reasoning", "high")
 	form.Set("claude_review_intensity", "max")
@@ -346,7 +336,7 @@ func TestClaudeSettingsSaveIndependentIntensityAndPreserveOldForms(t *testing.T)
 	if response := f.request("POST", "/settings", form, cookie); response.Code != 303 {
 		t.Fatal(response.Code, response.Body.String())
 	}
-	got := store.doc.Defaults.Reviewers["claude"]
+	got := store.doc.Defaults.Instances[1].Reviewer
 	if got.Model != "opus" || got.Reasoning != "high" || got.ReviewIntensity != "low" {
 		t.Fatalf("coupled settings: %+v", got)
 	}
@@ -354,16 +344,7 @@ func TestClaudeSettingsSaveIndependentIntensityAndPreserveOldForms(t *testing.T)
 	if !hasSelectedOption(page.Body.String(), "claude_review_intensity", "low") || !hasSelectedOption(page.Body.String(), "claude_reasoning", "high") {
 		t.Fatal("saved controls not displayed independently")
 	}
-	form.Set("revision", "1")
-	form.Del("claude_review_intensity")
-	form.Set("claude_reasoning", "medium")
-	if response := f.request("POST", "/settings", form, cookie); response.Code != 303 {
-		t.Fatal(response.Code, response.Body.String())
-	}
-	got = store.doc.Defaults.Reviewers["claude"]
-	if got.Reasoning != "medium" || got.ReviewIntensity != "low" {
-		t.Fatalf("old form reset intensity: %+v", got)
-	}
+
 }
 
 func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
@@ -384,16 +365,15 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 	if page.Code != 200 || !strings.Contains(page.Body.String(), `name="reviewers_inherit" checked`) || !strings.Contains(page.Body.String(), `/assets/settings.js`) {
 		t.Fatal(page.Code, page.Body.String())
 	}
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {"42"}}
-	for _, p := range []string{"codex", "claude", "antigravity", "grok", "muse", "synthesis"} {
-		form.Set(p+"_inherit", "on")
-	}
-	form.Del("claude_inherit")
+	form := blockSettingsForm(csrf(t, page), 0, store.doc.Defaults)
+	form.Del("reviewers_inherit")
+	form.Del("claude_enabled")
 	form.Set("claude_model", "custom-claude")
 	form.Set("claude_reasoning", "high")
-	form.Del("synthesis_inherit")
-	form.Set("synthesis_model", "custom-synthesis")
-	form.Set("synthesis_reasoning", "medium")
+	form.Del("_normalization_inherit")
+	form.Set("_normalization_agent", "codex")
+	form.Set("_normalization_model", "custom-synthesis")
+	form.Set("_normalization_reasoning", "medium")
 	if got := f.request("POST", "/settings", form, cookie); got.Code != 303 {
 		t.Fatal(got.Code, got.Body.String())
 	}
@@ -428,8 +408,8 @@ func TestSettingsAuthenticatedEditingInheritanceAndConflict(t *testing.T) {
 func TestInaccessibleOverrideCleanup(t *testing.T) {
 	f := newFixture(t)
 	d := reviewsettings.Empty()
-	d.Repositories["99"] = reviewsettings.Override{Name: "acme/retired", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "retired-model", Reasoning: "low"}}}}
-	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"grok": {Enabled: true, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high"}}}}
+	d.Repositories["99"] = reviewsettings.Override{Name: "acme/retired", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "retired-model", Reasoning: "low"}}})}
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"grok": {Enabled: true, Selection: reviewsettings.Selection{Model: "repo-model", Reasoning: "high"}}})}
 	store := &settingsMemory{doc: d}
 	f.h.Settings = store
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -440,7 +420,7 @@ func TestInaccessibleOverrideCleanup(t *testing.T) {
 	if page.Code != 200 || !strings.Contains(page.Body.String(), "acme/retired") || !strings.Contains(page.Body.String(), `name="remove_inaccessible" value="99"`) {
 		t.Fatal("inaccessible override was hidden", page.Body.String())
 	}
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "remove_inaccessible": {"42"}}
+	form := url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, page)}, "revision": {"0"}, "remove_inaccessible": {"42"}}
 	if got := f.request("POST", "/settings", form, cookie); got.Code != 403 || store.saves != 0 || store.doc.Repositories["42"].Name != "acme/widget" {
 		t.Fatal("accessible override was removed as inaccessible", got.Code, store.saves)
 	}
@@ -468,7 +448,7 @@ func TestInaccessibleOverrideCleanup(t *testing.T) {
 func TestIncompleteRepositoryListDoesNotAuthorizeOrphanCleanup(t *testing.T) {
 	f := newFixture(t)
 	d := reviewsettings.Empty()
-	d.Repositories["99"] = reviewsettings.Override{Name: "acme/retired", Reviewers: map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "retired-model", Reasoning: "low"}}}}
+	d.Repositories["99"] = reviewsettings.Override{Name: "acme/retired", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": {Enabled: true, Selection: reviewsettings.Selection{Model: "retired-model", Reasoning: "low"}}})}
 	store := &settingsMemory{doc: d}
 	f.h.Settings = store
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
@@ -482,7 +462,7 @@ func TestIncompleteRepositoryListDoesNotAuthorizeOrphanCleanup(t *testing.T) {
 	if got := f.request("GET", "/settings?repository=99", nil, cookie); got.Code != 503 {
 		t.Fatal("missing page treated as unauthorized", got.Code)
 	}
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "remove_inaccessible": {"99"}}
+	form := url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, page)}, "revision": {"0"}, "remove_inaccessible": {"99"}}
 	if got := f.request("POST", "/settings", form, cookie); got.Code != 503 || store.saves != 0 {
 		t.Fatal("incomplete list allowed orphan cleanup", got.Code, store.saves)
 	}
@@ -551,10 +531,8 @@ func TestSettingsSaveOverStorageLimitIsARejectedClientOutcome(t *testing.T) {
 	}
 	cookie := f.login(t)
 	page := f.request("GET", "/settings?repository=42", nil, cookie)
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"1"}, "repository": {"42"}, "automatic_followups": {"3"}, "synthesis_inherit": {"on"}}
-	for _, p := range reviewsettings.Providers {
-		form.Set(p+"_inherit", "on")
-	}
+	form := url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, page)}, "revision": {"1"}, "repository": {"42"}, "automatic_followups": {"3"}, "reviewers_inherit": {"on"}, "_normalization_inherit": {"on"}, "_combination_inherit": {"on"}}
+
 	logs := captureLogs(t)
 	w := f.request("POST", "/settings", form, cookie)
 	body := html.UnescapeString(w.Body.String())
@@ -577,10 +555,8 @@ func TestSettingsSaveValidationFailureIsARejectedClientOutcome(t *testing.T) {
 	}
 	cookie := f.login(t)
 	page := f.request("GET", "/settings?repository=42", nil, cookie)
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {"42"}, "automatic_followups": {"3"}, "synthesis_inherit": {"on"}}
-	for _, p := range reviewsettings.Providers {
-		form.Set(p+"_inherit", "on")
-	}
+	form := url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {"42"}, "automatic_followups": {"3"}, "reviewers_inherit": {"on"}, "_normalization_inherit": {"on"}, "_combination_inherit": {"on"}}
+
 	logs := captureLogs(t)
 	w := f.request("POST", "/settings", form, cookie)
 	if w.Code != 400 || !strings.Contains(html.UnescapeString(w.Body.String()), "Settings were not saved: automatic follow-ups must be a non-negative whole number. Check the values below and save again.") {

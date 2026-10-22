@@ -18,43 +18,14 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
-func TestRepositoryInheritanceAndImmutableSnapshot(t *testing.T) {
-	d := Empty()
-	d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"claude": {false, Selection{Model: "custom-model", Reasoning: "high"}}}, Synthesis: &Selection{Model: "synthesis-model", Reasoning: "medium"}}
-	s, err := d.Resolve(42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(s.Settings.Enabled()) != 3 || s.Settings.Reviewers["claude"].Enabled || s.Settings.Synthesis.Model != "synthesis-model" {
-		t.Fatal(s)
-	}
-	d.Defaults.Reviewers["codex"] = Reviewer{true, Selection{Model: "new-default", Reasoning: "high"}}
-	next, err := d.Resolve(42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if next.Settings.Reviewers["codex"].Model != "new-default" || s.Settings.Reviewers["codex"].Model == "new-default" || next.Settings.Reviewers["claude"].Model != "custom-model" {
-		t.Fatal("inheritance or snapshot changed")
-	}
-	delete(d.Repositories, "42")
-	reset, _ := d.Resolve(42)
-	if !reset.Settings.Reviewers["claude"].Enabled || reset.Settings.Synthesis != d.Defaults.Synthesis {
-		t.Fatal("reset did not inherit")
-	}
-	other, _ := d.Resolve(43)
-	if other.Settings.Reviewers["claude"].Model == "custom-model" {
-		t.Fatal("override leaked")
-	}
-}
-
 func TestIndependentClaudeControlsPersistAndInherit(t *testing.T) {
 	d := Empty()
-	if got := d.Defaults.Reviewers["claude"]; got.Reasoning != "high" || got.ReviewIntensity != "medium" {
+	if got := d.Defaults.Instances[1].Reviewer; got.Reasoning != "high" || got.ReviewIntensity != "medium" {
 		t.Fatalf("defaults: %+v", got)
 	}
-	claude := d.Defaults.Reviewers["claude"]
+	claude := d.Defaults.Instances[1].Reviewer
 	claude.Model, claude.ReviewIntensity = "opus", "low"
-	d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"claude": claude}}
+	d.Repositories["42"] = Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]Reviewer{"claude": claude})}
 	store := DynamoStore{API: &database{}, Table: "settings"}
 	if err := store.Save(context.Background(), d, 0); err != nil {
 		t.Fatal(err)
@@ -71,7 +42,7 @@ func TestIndependentClaudeControlsPersistAndInherit(t *testing.T) {
 		t.Fatalf("override lost: %+v", got)
 	}
 	inherited, err := loaded.Resolve(43)
-	if err != nil || inherited.Settings.Reviewers["claude"].ReviewIntensity != "medium" {
+	if err != nil || inherited.Settings.Instances[1].Reviewer.ReviewIntensity != "medium" {
 		t.Fatal("override leaked into defaults", err)
 	}
 	for _, reasoning := range []string{"low", "high"} {
@@ -103,12 +74,12 @@ func TestClaudeReviewEffortValidationPreservesStoredHistory(t *testing.T) {
 
 func TestInvalidConfigurationFailsClosed(t *testing.T) {
 	for _, edit := range []func(*Document){
-		func(d *Document) { delete(d.Defaults.Reviewers, "grok") },
-		func(d *Document) { d.Defaults.Synthesis.Model = "--unsafe" },
-		func(d *Document) { d.Defaults.Synthesis.Reasoning = "" },
+		func(d *Document) { d.Defaults.Instances = nil },
+		func(d *Document) { d.Defaults.Normalization.Model = "--unsafe" },
+		func(d *Document) { d.Defaults.Normalization.Reasoning = "" },
 		func(d *Document) { d.Repositories["0"] = Override{Name: "acme/widget"} },
 		func(d *Document) {
-			d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"unknown": {}}}
+			d.Repositories["42"] = Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]Reviewer{"unknown": {}})}
 		},
 	} {
 		d := Empty()
@@ -118,13 +89,13 @@ func TestInvalidConfigurationFailsClosed(t *testing.T) {
 		}
 	}
 	d := Empty()
-	d.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"unknown": {}}}
-	if _, err := d.Resolve(42); err == nil || !strings.Contains(err.Error(), "unknown reviewer unknown") {
+	d.Repositories["42"] = Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]Reviewer{"unknown": {}})}
+	if _, err := d.Resolve(42); err == nil || !strings.Contains(err.Error(), "unknown provider") {
 		t.Fatal(err)
 	}
 	d = Empty()
-	d.Repositories["42"] = Override{Name: "acme/widget", Synthesis: &Selection{Model: "--unsafe", Reasoning: "low"}}
-	if _, err := d.Resolve(42); err == nil || !strings.Contains(err.Error(), "synthesis:") {
+	d.Repositories["42"] = Override{Name: "acme/widget", NormalizationFields: &AgentSelectionOverride{Agent: ptr("codex"), Model: ptr("--unsafe"), Reasoning: ptr("low")}}
+	if _, err := d.Resolve(42); err == nil || !strings.Contains(err.Error(), "model must") {
 		t.Fatal(err)
 	}
 }
@@ -175,9 +146,9 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 	if err != nil || d.Revision != 1 {
 		t.Fatal(d, err)
 	}
-	d.Defaults.Synthesis = Selection{Model: "custom-synthesis", Reasoning: "high"}
-	// An explicitly saved older Claude effort survives the new high default.
-	d.Defaults.Reviewers["claude"] = Reviewer{true, Selection{Model: "sonnet", Reasoning: "low"}}
+	d.Defaults.Normalization = &AgentSelection{Agent: "codex", Selection: Selection{Model: "custom-synthesis", Reasoning: "high"}}
+	// An explicitly saved Claude effort survives installation-default changes.
+	d.Defaults.Instances[1].Reviewer = Reviewer{true, Selection{Model: "sonnet", Reasoning: "low", ReviewIntensity: "medium"}}
 	if err = store.Save(ctx, d, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -185,10 +156,10 @@ func TestStorageRoundTripConflictAndCorruption(t *testing.T) {
 		t.Fatal("stale update accepted", err)
 	}
 	loaded, err := store.Load(ctx)
-	if err != nil || loaded.Defaults.Synthesis.Model != "custom-synthesis" || loaded.Revision != 2 {
+	if err != nil || loaded.Defaults.Normalization.Model != "custom-synthesis" || loaded.Revision != 2 {
 		t.Fatal(loaded, err)
 	}
-	if loaded.Defaults.Reviewers["claude"].Reasoning != "low" {
+	if loaded.Defaults.Instances[1].Reviewer.Reasoning != "low" {
 		t.Fatal("saved Claude effort replaced by the new default")
 	}
 	db.item["data"] = &types.AttributeValueMemberS{Value: `{}`}
@@ -229,10 +200,10 @@ func TestModernSettingsSaveNeedsOnlyConditionalWrite(t *testing.T) {
 // MAR-authored and the SDK cause must stay classifiable but out of the text.
 func TestFailuresAreAuthoredAndKeepCauses(t *testing.T) {
 	d := Empty()
-	d.Defaults.Synthesis.Model = "--unsafe"
+	d.Defaults.Normalization.Model = "--unsafe"
 	_, err := d.Resolve(42)
 	var field *SelectionError
-	if failure.Message(err) != "synthesis: model must be a provider model ID (1–128 characters, no spaces)" || !errors.As(err, &field) || field.Field != "model" {
+	if failure.Message(err) != "normalization: model must be a provider model ID (1–128 characters, no spaces)" || !errors.As(err, &field) || field.Field != "model" {
 		t.Fatalf("validation failure = %v, authored=%q", err, failure.Message(err))
 	}
 	outage := &smithy.GenericAPIError{Code: "ProvisionedThroughputExceededException", Message: "raw-service-text"}
@@ -323,57 +294,5 @@ func TestSaveRejectsInvalidDocumentsDistinctlyFromOutages(t *testing.T) {
 	outage := DynamoStore{API: failingDatabase{&smithy.GenericAPIError{Code: "InternalServerError"}}, Table: "settings"}.Save(context.Background(), Empty(), 0)
 	if outage == nil || errors.Is(outage, ErrInvalid) {
 		t.Fatalf("outage classified as invalid settings: %v", outage)
-	}
-}
-
-func TestReviewerMapSizeValidation(t *testing.T) {
-	const message = "settings must include the codex, claude, antigravity, and grok reviewer configurations, and may include muse"
-	for _, tc := range []struct {
-		name    string
-		remove  []string
-		add     string
-		wantErr string
-	}{
-		{name: "three configurations", remove: []string{"muse", "grok"}, wantErr: message},
-		{name: "four required configurations", remove: []string{"muse"}},
-		{name: "five configurations including optional muse"},
-		{name: "six configurations", add: "unknown", wantErr: message},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			settings := Defaults()
-			for _, provider := range tc.remove {
-				delete(settings.Reviewers, provider)
-			}
-			if tc.add != "" {
-				settings.Reviewers[tc.add] = settings.Reviewers["codex"]
-			}
-			err := settings.Validate()
-			if tc.wantErr == "" {
-				if err != nil {
-					t.Fatalf("valid reviewer map rejected: %v", err)
-				}
-			} else if err == nil || failure.Message(err) != tc.wantErr {
-				t.Fatalf("validation error = %v, want %q", err, tc.wantErr)
-			}
-		})
-	}
-}
-
-func TestMuseIsOptInAndHistoricalFourProviderMapsRemainValid(t *testing.T) {
-	settings := Defaults()
-	if settings.Reviewers["muse"].Enabled {
-		t.Fatal("Muse was enabled without connection or selection")
-	}
-	delete(settings.Reviewers, "muse")
-	if err := settings.Validate(); err != nil {
-		t.Fatalf("historical settings invalid: %v", err)
-	}
-	if len(settings.ReviewerInstances()) != 4 {
-		t.Fatal("historical reviewer list changed")
-	}
-	settings.Instances = []Instance{{ID: "muse-one", Label: "Muse", Provider: "muse", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "muse-spark-1.3", Reasoning: "high"}}}}
-	settings.Reviewers = nil
-	if err := settings.Validate(); err != nil {
-		t.Fatal(err)
 	}
 }

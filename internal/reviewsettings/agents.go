@@ -55,30 +55,26 @@ func (s AgentSelection) FixedEffort() string {
 	return ""
 }
 
-func legacyAgentSelection(s Selection) AgentSelection {
-	return AgentSelection{Agent: "codex", Selection: s}
-}
-
 func (s Settings) NormalizationSelection() AgentSelection {
-	if s.Normalization != nil {
-		return *s.Normalization
+	if s.Normalization == nil {
+		return AgentSelection{}
 	}
-	return legacyAgentSelection(s.Synthesis)
+	return *s.Normalization
 }
-
 func (s Settings) CombinationSelection() AgentSelection {
-	if s.Combination != nil {
-		return *s.Combination
+	if s.Combination == nil {
+		return AgentSelection{}
 	}
-	return legacyAgentSelection(s.Synthesis)
+	return *s.Combination
 }
 
 func (s Settings) validateAgentSelections() error {
 	for name, selection := range map[string]*AgentSelection{"normalization": s.Normalization, "combination": s.Combination} {
-		if selection != nil {
-			if err := selection.Validate(); err != nil {
-				return failure.Wrap(name+": "+err.Error(), err)
-			}
+		if selection == nil {
+			return failure.New(name + " selection is required")
+		}
+		if err := selection.Validate(); err != nil {
+			return failure.Wrap(name+": "+err.Error(), err)
 		}
 	}
 	return nil
@@ -88,57 +84,22 @@ func (o AgentSelectionOverride) Empty() bool {
 	return o.Agent == nil && o.Model == nil && o.Reasoning == nil
 }
 
-func (o *AgentSelectionOverride) partial() bool {
-	return o != nil && !o.Empty() && (o.Agent == nil || o.Model == nil || o.Reasoning == nil)
-}
-
-func (o AgentSelectionOverride) validate() error {
-	if o.Agent != nil && !Known(*o.Agent) {
-		return failure.New("stage override names an unknown agent")
-	}
-	return (SelectionOverride{Model: o.Model, Reasoning: o.Reasoning}).validate("codex")
-}
-
 func (o AgentSelectionOverride) apply(s *AgentSelection) {
-	if o.Agent != nil {
-		s.Agent = *o.Agent
-	}
-	(SelectionOverride{Model: o.Model, Reasoning: o.Reasoning}).apply(&s.Selection)
-	if s.Agent == "antigravity" {
-		if fixed := s.FixedEffort(); fixed != "" && o.Reasoning == nil {
-			s.Reasoning = fixed
-		}
-	}
+	*s = AgentSelection{Agent: *o.Agent, Selection: Selection{Model: *o.Model, Reasoning: *o.Reasoning}}
 }
 
-// ExplicitAgentSelection preserves historical shared overrides as explicit
-// Codex selections when editing them in the separate stage controls.
 func (o Override) ExplicitAgentSelection(operation string) AgentSelectionOverride {
-	var fields *AgentSelectionOverride
-	if operation == "normalization" {
-		fields = o.NormalizationFields
-	} else if operation == "combination" {
-		fields = o.CombinationFields
+	if operation == "normalization" && o.NormalizationFields != nil {
+		return *o.NormalizationFields
 	}
-	if fields != nil {
-		return *fields
-	}
-	legacy := o.ExplicitSynthesis()
-	if !legacy.Empty() {
-		agent := "codex"
-		return AgentSelectionOverride{Agent: &agent, Model: legacy.Model, Reasoning: legacy.Reasoning}
+	if operation == "combination" && o.CombinationFields != nil {
+		return *o.CombinationFields
 	}
 	return AgentSelectionOverride{}
 }
 
 func (o Override) applyAgentSelections(s *Settings, defaults Settings) error {
 	normalization, combination := defaults.NormalizationSelection(), defaults.CombinationSelection()
-	// A stored shared override belonged to Codex. Preserve that existing intent
-	// even if the installation later selects a different stage agent.
-	if !o.ExplicitSynthesis().Empty() {
-		normalization = legacyAgentSelection(s.Synthesis)
-		combination = normalization
-	}
 	if o.NormalizationFields != nil {
 		o.NormalizationFields.apply(&normalization)
 	}

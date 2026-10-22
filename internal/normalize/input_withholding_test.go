@@ -84,7 +84,7 @@ func TestModelInputWithholdingBackstopAndDirectCodexRequest(t *testing.T) {
 			if err := os.WriteFile(req.InputPath, input, 0600); err != nil {
 				t.Fatal(err)
 			}
-			err = NewCodex(cfg).Normalize(context.Background(), req)
+			err = NewDispatch(cfg).Normalize(context.Background(), req)
 			assertWithheldInput(t, err, op, input)
 			if len(runner.calls) != 0 {
 				t.Fatal("rejected input entered native runner")
@@ -114,7 +114,7 @@ func TestNativeInputRejectionDoesNotInventModelOutput(t *testing.T) {
 		if err := os.WriteFile(req.InputPath, withheld, 0600); err != nil {
 			return err
 		}
-		return NewCodex(cfg).Normalize(context.Background(), req)
+		return NewDispatch(cfg).Normalize(context.Background(), req)
 	})
 	result, err := RunGrouping(context.Background(), agent, coreWork(t), []ProviderSource{source}, []SourceFinding{f})
 	assertWithheldInput(t, err, OpGroup, withheld)

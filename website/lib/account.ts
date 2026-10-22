@@ -9,8 +9,6 @@ export type AccountRecord = {
   id: string;
   owner: string;
   revision: number;
-  /** Legacy migration input only; authoritative use lives on each installation. */
-  use: AccountUse | null;
   createdAt: string;
 };
 export type AccountWorkspace = {

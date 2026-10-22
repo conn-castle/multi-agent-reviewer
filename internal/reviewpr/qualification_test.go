@@ -103,7 +103,7 @@ func TestNativeEndToEndQualification(t *testing.T) {
 	}}
 	providers := []string{}
 	for _, p := range reviewsettings.Providers {
-		if snapshot.Settings.Reviewers[p].Enabled {
+		if snapshot.Settings.Instances[providerIndex(p)].Reviewer.Enabled {
 			providers = append(providers, p)
 		}
 	}
@@ -122,7 +122,7 @@ func TestNativeEndToEndQualification(t *testing.T) {
 		if a.Manifest.Outcome != "success" || a.Manifest.NativeOutput == nil {
 			t.Errorf("%s failed or did not retain native output", a.Provider)
 		}
-		want := snapshot.Settings.Reviewers[a.Provider].Selection
+		want := snapshot.Settings.Instances[providerIndex(a.Provider)].Reviewer.Selection
 		if a.Manifest.Model != want.Model || a.Manifest.Reasoning != want.Reasoning {
 			t.Errorf("%s did not use configured selection", a.Provider)
 		}

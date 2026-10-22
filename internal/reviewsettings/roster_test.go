@@ -21,20 +21,13 @@ func roster(enabled, disabled int) []Instance {
 
 // More than MaxEnabledReviewers enabled reviewers is an invalid setting: Save
 // refuses it as invalid input naming the limit, for the installation defaults,
-// a repository list, and a legacy override that enables a default row.
+// a repository list, and a complete override that enables its own reviewer row.
 func TestSaveRejectsRosterOverTheLimit(t *testing.T) {
 	defaults := Empty()
-	defaults.Defaults.Reviewers, defaults.Defaults.Instances = nil, roster(MaxEnabledReviewers+1, 0)
+	defaults.Defaults.Instances = roster(MaxEnabledReviewers+1, 0)
 
 	repository := Empty()
 	repository.Repositories["42"] = Override{Name: "acme/widget", Instances: roster(MaxEnabledReviewers+2, 3)}
-
-	// The defaults hold the limit plus a disabled "codex" row; a legacy
-	// provider override enabling that row takes the repository past it.
-	legacy := Empty()
-	legacy.Defaults.Reviewers = nil
-	legacy.Defaults.Instances = append(roster(MaxEnabledReviewers, 0), Instance{ID: "codex", Label: "codex", Provider: "codex", Reviewer: Reviewer{Enabled: false, Selection: Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}})
-	legacy.Repositories["42"] = Override{Name: "acme/widget", Reviewers: map[string]Reviewer{"codex": {Enabled: true, Selection: Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}}}
 
 	// The message names the scope that exceeds the limit and where to fix
 	// it; RosterError tells a caller editing another scope which one it is.
@@ -46,7 +39,6 @@ func TestSaveRejectsRosterOverTheLimit(t *testing.T) {
 	}{
 		{"defaults", "installation defaults: 11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in the installation defaults", defaults, 0, ""},
 		{"repository list", "repository acme/widget (ID 42): 12 reviewers are enabled, but at most 10 reviewers can be enabled per repository; open the review settings for acme/widget and disable or remove reviewers there", repository, 42, "acme/widget"},
-		{"legacy override", "repository acme/widget (ID 42): 11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; open the review settings for acme/widget and disable or remove reviewers there", legacy, 42, "acme/widget"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := &database{}
@@ -67,7 +59,7 @@ func TestSaveRejectsRosterOverTheLimit(t *testing.T) {
 
 func TestSaveAcceptsRosterAtTheLimitWithDisabledRows(t *testing.T) {
 	d := Empty()
-	d.Defaults.Reviewers, d.Defaults.Instances = nil, roster(MaxEnabledReviewers, 5)
+	d.Defaults.Instances = roster(MaxEnabledReviewers, 5)
 	d.Repositories["42"] = Override{Name: "acme/widget", Instances: roster(MaxEnabledReviewers, 10)}
 	if err := (DynamoStore{API: &database{}, Table: "settings"}).Save(context.Background(), d, 0); err != nil {
 		t.Fatal(err)

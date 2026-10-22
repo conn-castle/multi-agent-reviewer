@@ -19,6 +19,12 @@ import {
   handleInstallationStatus,
   statusToken,
 } from "../lib/installation-status.ts";
+import { Licensing } from "../lib/licensing.ts";
+import {
+  handleInstallationAccount,
+  handleLicense,
+  safely,
+} from "../lib/license-http.ts";
 import { DownloadRenewals, renewalProof } from "../lib/download-renewal.ts";
 const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 const hash = (value: string) =>
@@ -218,7 +224,6 @@ finally:fixture.doCleanups()
         winner.installation_id,
       );
     assert.deepEqual(await (await get()).json(), {
-      supported: true,
       progress: null,
       server_time: new Date(now).toISOString(),
     });
@@ -361,6 +366,23 @@ finally:fixture.doCleanups()
       200,
     );
     assert.equal((await send({ ...complete, sequence: 11 })).status, 200);
+    // Automatic linking or a purpose change can save the installation while a
+    // report is in flight. The report still lands on a fresh installation read.
+    const save = store.save.bind(store);
+    let installationSaved = false;
+    store.save = (async (...args: Parameters<typeof save>) => {
+      if (!installationSaved) {
+        installationSaved = true;
+        const saved = (await store.get(
+          `installation/${winner.installation_id}`,
+        ))!;
+        await save([change(saved.pk, saved.data, saved)]);
+      }
+      return save(...args);
+    }) as typeof store.save;
+    assert.equal((await send({ ...complete, sequence: 11 })).status, 200);
+    assert.ok(installationSaved);
+    store.save = save;
     const after = await store.get<any>(
       `installation/${winner.installation_id}`,
     );
@@ -371,70 +393,210 @@ finally:fixture.doCleanups()
       null,
       "status must not start a trial",
     );
-    // A legacy row with an unknown selected account can record that missing
-    // value once without silently changing its original release or start date.
-    const legacyId = randomUUID();
-    const legacy = {
-      ...persisted!.data,
-      id: legacyId,
-      release: { ...release, installer_interface: 3 },
-      createdAt: "2026-10-01T00:00:00Z",
-      selection: {
-        administrator: { id: 77, login: "original-admin" },
-        region: "us-east-1",
-        awsAccountId: null,
-      },
+
+    // Abandonment cleanup is an owner action, not AWS deletion. Exercise it
+    // through the same HTTP boundary as the account UI, against real storage.
+    const accounts = new DynamoAccountStore(client, table);
+    const outside = (await accounts.workspace("outside-owner")).account;
+    const unavailable = async (): Promise<never> => {
+      throw Error("No external key issuance expected during removal");
     };
-    await store.save([
-      change(`installation/${legacyId}`, legacy),
-      change(
-        `account/${account.id}`,
-        { installation: legacyId },
-        null,
-        `installation/${legacyId}`,
-      ),
-    ]);
-    const repaired = await start({
-      ...body,
-      installation_id: legacyId,
-      aws_account_id: "999999999999",
+    let service = new Licensing({
+      store,
+      now: () => now,
+      account: (id) => accounts.account(id),
+      origin: "https://multiagentreviewer.com",
+      keys: {
+        create: unavailable,
+        verify: unavailable,
+        get: unavailable,
+        list: unavailable,
+        revoke: unavailable,
+      },
+      delivery: { encrypt: async (x) => x, decrypt: async (x) => x },
     });
-    assert.equal(
-      repaired.status,
-      200,
-      JSON.stringify(await repaired.clone().json()),
+    const cleanupBefore = await service.setupForCleanup(
+      account,
+      winner.installation_id,
     );
-    const savedLegacy = await store.get<any>(`installation/${legacyId}`);
-    assert.equal(savedLegacy!.data.selection.awsAccountId, "999999999999");
     assert.equal(
-      savedLegacy!.data.selection.administrator.login,
-      "original-admin",
+      cleanupBefore.aws_reported,
+      true,
+      "known AWS work requires the resource cleanup guide",
     );
-    assert.equal(savedLegacy!.data.createdAt, "2026-10-01T00:00:00Z");
-    assert.equal(savedLegacy!.data.release.installer_interface, 3);
-    assert.equal(await deps.destination!(account.id, "999999999999"), legacyId);
+    const remove = (
+      revision: number,
+      who = account,
+      origin = "https://multiagentreviewer.com",
+      confirmed = true,
+    ) =>
+      safely("installation_account", () =>
+        handleInstallationAccount(
+          new Request(
+            "https://multiagentreviewer.com/api/account/installations/remove",
+            {
+              method: "POST",
+              headers: { origin, "content-type": "application/json" },
+              body: JSON.stringify({
+                installation_id: winner.installation_id,
+                revision,
+                confirmed,
+              }),
+            },
+          ),
+          service,
+          who,
+        ),
+      );
+    assert.equal((await remove(cleanupBefore.revision, outside)).status, 404);
     assert.equal(
       (
-        await start({
-          ...body,
-          installation_id: legacyId,
-          aws_account_id: "111111111111",
-        })
+        await remove(
+          cleanupBefore.revision,
+          account,
+          "https://attacker.example",
+        )
       ).status,
+      403,
+    );
+    assert.equal(
+      (await remove(cleanupBefore.revision, account, undefined, false)).status,
+      400,
+    );
+    const link = await service.create(
+      winner.installation_id,
+      "unfinished installation",
+      "203.0.113.8",
+    );
+    await service.approve(link.link_id, account);
+    assert.equal(
+      (await remove(cleanupBefore.revision)).status,
       409,
+      "a stale cleanup page cannot discard a newer connection decision",
     );
-    const oldStatus = await handleInstallationStatus(
-      new Request(
-        `https://multiagentreviewer.com/api/account/installations/${legacyId}/progress`,
-      ),
-      store,
-      deps,
-      legacyId,
+    const cleanup = await service.setupForCleanup(
+      account,
+      winner.installation_id,
     );
-    assert.deepEqual(await oldStatus.json(), {
-      supported: false,
-      progress: null,
-      server_time: new Date(now).toISOString(),
+    assert.equal(cleanup.status, "pending");
+    const removed = await remove(cleanup.revision);
+    assert.equal(removed.status, 200);
+    assert.deepEqual((await removed.json()).installations, []);
+    assert.equal(
+      (await remove(cleanup.revision)).status,
+      200,
+      "retry after a lost response is idempotent",
+    );
+    service = new Licensing({
+      ...service.deps,
+      store: new LicenseStore(client, table, () => now),
     });
+    assert.equal(
+      (await service.setupForCleanup(account, winner.installation_id)).status,
+      "removed",
+      "cleanup instructions remain bookmarkable across service restarts",
+    );
+    assert.equal((await get()).status, 404);
+    assert.equal(
+      (await send({ ...complete, sequence: 12 })).status,
+      403,
+      "removed setup cannot continue reporting",
+    );
+    const claimResult = await handleLicense(
+      new Request(
+        `https://multiagentreviewer.com/api/installation-links/${link.link_id}/claim`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${link.claim_secret}` },
+        },
+      ),
+      async () => service,
+    );
+    assert.equal(
+      claimResult.status,
+      403,
+      "a pending private connection grant is cancelled atomically",
+    );
+    await assert.rejects(
+      service.create(winner.installation_id, "stale AWS setup", "203.0.113.9"),
+      (failure) => (failure as any).code === "setup_removed",
+    );
+    // A stale Retry installation tab reports the removal, not a connection.
+    const retried = await start({
+      ...body,
+      installation_id: winner.installation_id,
+    });
+    assert.equal(retried.status, 410);
+    assert.equal((await retried.json()).error, "setup_removed");
+    const staleDownload = await handleInstallationDownload(
+      new Request(
+        "https://multiagentreviewer.com/api/installation-downloads/worker",
+        {
+          headers: {
+            authorization: `Bearer ${(delivery as { token: string }).token}`,
+          },
+        },
+      ),
+      deps,
+    );
+    assert.equal(
+      staleDownload.status,
+      401,
+      "unexpired download grants cannot revive a removed setup",
+    );
+    const fresh = await start(body);
+    assert.equal(
+      fresh.status,
+      200,
+      "removal frees the AWS destination for a deliberate fresh installation",
+    );
+    assert.notEqual(
+      (await fresh.json()).installation_id,
+      winner.installation_id,
+    );
+    assert.equal(
+      await store.get(`trial/${account.id}`),
+      null,
+      "removal does not alter the trial",
+    );
+
+    // Current CLI connections can also be abandoned before credential delivery.
+    const nativeID = randomUUID();
+    const native = await service.create(
+      nativeID,
+      "CLI installation",
+      "203.0.113.10",
+    );
+    await service.approve(native.link_id, account, false, "noncommercial");
+    const nativeCleanup = await service.setupForCleanup(account, nativeID);
+    assert.equal(nativeCleanup.selection, null);
+    assert.equal(nativeCleanup.label, "CLI installation");
+    const malformed = await store.get<any>(`installation/${nativeID}`);
+    let current = malformed!;
+    for (const invalid of [
+      { ...malformed!.data, createdAt: undefined },
+      { ...malformed!.data, status: "unlinked", selection: undefined },
+    ]) {
+      await store.save([change(current.pk, invalid, current)]);
+      current = (await store.get<any>(current.pk))!;
+      for (const read of [
+        () => service.installations(account),
+        () => service.setupForCleanup(account, nativeID),
+      ]) {
+        await assert.rejects(
+          read,
+          (failure: any) =>
+            failure.name === "InvalidInstallationRecordError" &&
+            failure.installationID === nativeID,
+        );
+      }
+    }
+    await store.save([change(current.pk, malformed!.data, current)]);
+    const restored = await service.setupForCleanup(account, nativeID);
+    await service.removeSetup(account, nativeID, restored.revision);
+    assert.equal(
+      (await service.setupForCleanup(account, nativeID)).status,
+      "removed",
+    );
   },
 );

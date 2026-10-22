@@ -43,6 +43,7 @@ type connectionCloud struct {
 	states                             map[string]sfntypes.ExecutionStatus
 	values                             map[string]string
 	failStart, failStatus, failCleanup bool
+	writes, deletes                    int
 	// startExists answers StartExecution as if an earlier submit had
 	// already started the execution.
 	startExists    bool
@@ -90,12 +91,14 @@ func (c *connectionCloud) GetParameter(_ context.Context, in *ssm.GetParameterIn
 func (c *connectionCloud) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.writes++
 	c.values[*in.Name] = *in.Value
 	return &ssm.PutParameterOutput{}, nil
 }
 func (c *connectionCloud) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.deletes++
 	if c.failCleanup {
 		return nil, errors.New("delete denied")
 	}
@@ -175,9 +178,10 @@ func TestConnectionHTTPAuthorizationAndLifecycle(t *testing.T) {
 		t.Fatal("active attempt started again")
 	}
 	c.states[a.arn()] = sfntypes.ExecutionStatusSucceeded
+	publishConnectionResult(t, f.h.Connections, a)
 	w = f.request("GET", "/connections/codex", nil, cookie)
-	if !strings.Contains(w.Body.String(), "Codex sign-in completed") || strings.Contains(w.Body.String(), "ABCD-1234") || w.Header().Get("Refresh") != "" || len(c.values) != 0 {
-		t.Fatal("terminal status or cleanup incorrect")
+	if !strings.Contains(w.Body.String(), "<h2>Connected</h2>") || strings.Contains(w.Body.String(), "ABCD-1234") || w.Header().Get("Refresh") != "" {
+		t.Fatal("terminal status incorrect")
 	}
 	// A stale pre-start form must not reconnect after someone completed login.
 	f.request("POST", "/connections/codex", url.Values{"csrf": {token}}, cookie)
@@ -278,7 +282,7 @@ func TestRemovedAdministratorCannotReadApprovalOrStart(t *testing.T) {
 	}
 }
 
-func TestConnectionRejectsUntrustedApprovalAndCleanupFailure(t *testing.T) {
+func TestConnectionRejectsUntrustedApprovalAndStatusNeverDeletesSignInData(t *testing.T) {
 	for _, bad := range []authhandoff.Checkpoint{
 		{URL: "https://evil.example/", Code: "ABCD", ResponseShape: "browser-device-approval"},
 		{URL: codexApprovalURL, Code: "<script>secret</script>", ResponseShape: "browser-device-approval"},
@@ -301,10 +305,12 @@ func TestConnectionRejectsUntrustedApprovalAndCleanupFailure(t *testing.T) {
 	_ = f.h.Connections.Start(ctx, "", f.now)
 	a := currentAttempt(t, f)
 	c.states[a.arn()] = sfntypes.ExecutionStatusSucceeded
+	publishConnectionResult(t, f.h.Connections, a)
 	c.failCleanup = true
 	r, _ := f.h.Connections.current(ctx)
-	if _, err := f.h.Connections.status(ctx, r, f.now); err == nil {
-		t.Fatal("cleanup failure hidden")
+	v, err := f.h.Connections.status(ctx, r, f.now)
+	if err != nil || !v.Connected || v.State != "Connected" || v.Refresh || c.deletes != 0 {
+		t.Fatalf("read attempted cleanup or lost the saved connection: %+v, %v", v, err)
 	}
 }
 

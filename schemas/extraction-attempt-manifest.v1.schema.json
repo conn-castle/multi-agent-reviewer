@@ -66,7 +66,16 @@
         }
       }
     },
-    "agent": {"type": "string", "enum": ["codex", "claude", "antigravity", "grok", "muse"]},
+    "agent": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude",
+        "antigravity",
+        "grok",
+        "muse"
+      ]
+    },
     "model": {
       "type": "string",
       "minLength": 1
@@ -154,7 +163,7 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "version": {
-          "enum": ["source-extraction.v6", "source-extraction.v7", "source-extraction.v8", "source-extraction.v9"]
+          "const": "source-extraction.v9"
         }
       }
     },
@@ -251,7 +260,8 @@
   },
   "dependentRequired": {
     "model": [
-      "reasoning"
+      "reasoning",
+      "agent"
     ],
     "reasoning": [
       "model"
@@ -284,7 +294,8 @@
           "instruction",
           "extraction_output",
           "call_log",
-          "execution_evidence"
+          "execution_evidence",
+          "agent"
         ],
         "properties": {
           "classification": {
@@ -326,7 +337,10 @@
       "then": {
         "properties": {
           "classification": {
-            "enum": ["launch_failed", "timed_out"]
+            "enum": [
+              "launch_failed",
+              "timed_out"
+            ]
           },
           "instruction": false,
           "call_log": false,

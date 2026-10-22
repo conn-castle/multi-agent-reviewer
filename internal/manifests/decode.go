@@ -97,29 +97,25 @@ func validateProviderAttempt(m ProviderAttempt) error {
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
 		return fmt.Errorf("unsafe provider failure detail")
 	}
-	if m.SchemaVersion != ProviderAttemptSchema && m.SchemaVersion != "provider-attempt-manifest.v2" && m.SchemaVersion != "provider-attempt-manifest.v1" {
+	if m.SchemaVersion != ProviderAttemptSchema {
 		return fmt.Errorf("provider attempt schema is invalid")
 	}
-	if m.SchemaVersion == ProviderAttemptSchema {
-		if (m.RecordedBy == "") != (m.LaunchEvidence == nil) {
-			return fmt.Errorf("provider launch provenance is incomplete")
+	if (m.RecordedBy == "") != (m.LaunchEvidence == nil) {
+		return fmt.Errorf("provider launch provenance is incomplete")
+	}
+	if m.RecordedBy != "" {
+		if m.RecordedBy != "orchestration" || m.Outcome != "failed" || m.Classification != string(reviewer.LaunchFailed) || m.ExecutionEvidence != nil || m.NativeOutput != nil || m.DiscardedNativeOutput != nil {
+			return fmt.Errorf("provider launch provenance is invalid")
 		}
-		if m.RecordedBy != "" {
-			if m.RecordedBy != "orchestration" || m.Outcome != "failed" || m.Classification != string(reviewer.LaunchFailed) || m.ExecutionEvidence != nil || m.NativeOutput != nil || m.DiscardedNativeOutput != nil {
-				return fmt.Errorf("provider launch provenance is invalid")
-			}
-			if m.LaunchEvidence == nil || m.LaunchEvidence.SizeBytes < 1 || m.LaunchEvidence.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(m.LaunchEvidence.SHA256) {
-				return fmt.Errorf("provider launch evidence identity is invalid")
-			}
-			if _, err := ProviderLaunchAttempt(m.LaunchEvidence.Path, m.Provider, m.ProviderAttemptID); err != nil {
-				return err
-			}
+		if m.LaunchEvidence == nil || m.LaunchEvidence.SizeBytes < 1 || m.LaunchEvidence.SizeBytes > artifacts.MaxManifestBytes || !artifacts.ValidSHA256(m.LaunchEvidence.SHA256) {
+			return fmt.Errorf("provider launch evidence identity is invalid")
 		}
-	} else if m.RecordedBy != "" || m.LaunchEvidence != nil {
-		return fmt.Errorf("provider launch provenance schema is invalid")
+		if _, err := ProviderLaunchAttempt(m.LaunchEvidence.Path, m.Provider, m.ProviderAttemptID); err != nil {
+			return err
+		}
 	}
 	if e := m.ExecutionEvidence; e != nil {
-		if m.SchemaVersion == "provider-attempt-manifest.v1" || e.Path != strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "manifest.json")+"evidence/native/index.json" {
+		if e.Path != strings.TrimSuffix(ProviderAttemptPath(m.Provider, m.ProviderAttemptID), "manifest.json")+"evidence/native/index.json" {
 			return fmt.Errorf("provider evidence identity is invalid")
 		}
 		if e.SizeBytes < 0 || (e.SHA256 != "" && (!artifacts.ValidSHA256(e.SHA256) || e.SizeBytes < 1)) {
@@ -347,39 +343,15 @@ func validateLaunchEvidence(e ProviderLaunchEvidence) error {
 	return nil
 }
 
-// Released aggregate normalization history. Those attempts extracted and
-// grouped in one task and retained a composed model input; only v7 is written.
-const (
-	normalizationV5 = "normalization-attempt-manifest.v5"
-	normalizationV6 = "normalization-attempt-manifest.v6"
-)
-
-func normalizationInstructionVersion(schema string) string {
-	switch schema {
-	case normalizationV5:
-		return "normalization-instruction.v5"
-	case normalizationV6:
-		return "normalization-instruction.v6"
-	}
-	return normalize.GroupingInstructionVersion
-}
-
-func normalizationOutputSchemaVersion(schema string) string {
-	if schema == NormalizationAttemptSchema {
-		return normalize.SchemaVersion
-	}
-	return "normalized-review.v3"
-}
-
 func validateNormalizationAttempt(m NormalizationAttempt) error {
-	if m.Agent != "" && !reviewsettings.Known(m.Agent) {
+	// Early failures can precede a verified model selection. Completed model work always names its agent.
+	if !reviewsettings.Known(m.Agent) && (m.Agent != "" || m.Model != "" || m.Outcome == "success") {
 		return fmt.Errorf("combination agent is invalid")
 	}
 	if len(m.Failure) > 2048 || !reviewer.SafeDiagnostic([]byte(m.Failure)) || reviewer.ContainsCredential([]byte(m.Failure)) {
 		return fmt.Errorf("unsafe normalization failure detail")
 	}
-	current := m.SchemaVersion == NormalizationAttemptSchema
-	if !current && m.SchemaVersion != normalizationV6 && m.SchemaVersion != normalizationV5 {
+	if m.SchemaVersion != NormalizationAttemptSchema {
 		return fmt.Errorf("normalization attempt schema is invalid")
 	}
 	if !artifacts.ValidID(m.RunID) || !artifacts.ValidID(m.NormalizationAttemptID) {
@@ -394,19 +366,10 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 	if err := validateTimes(m.StartedAt, m.CompletedAt, m.ElapsedMS); err != nil {
 		return err
 	}
-	if current && (m.ModelInput != nil || m.DraftOutput != nil) {
-		return fmt.Errorf("normalization attempt retained an obsolete composed input")
-	}
-	if !current && m.Warnings != nil {
-		return fmt.Errorf("normalization warnings identity is invalid")
-	}
+
 	if m.Outcome == "success" {
 		missing := m.Input == nil || m.NormalizedOutput == nil || m.CallLog == nil || m.Instruction == nil || m.OutputSchema == nil || m.DiscardedNormalizedOutput != nil
-		if current {
-			missing = missing || m.Warnings == nil
-		} else {
-			missing = missing || m.ModelInput == nil || m.RawModelOutputSHA256 == "" || (m.DraftOutput == nil && m.SchemaVersion == normalizationV5)
-		}
+		missing = missing || m.Warnings == nil
 		if missing {
 			return fmt.Errorf("successful normalization attempt is missing output")
 		}
@@ -430,24 +393,16 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 			return err
 		}
 	}
-	instructionVersion := normalizationInstructionVersion(m.SchemaVersion)
-	// Historical grouping prompts retain the same host publication contract.
-	if current && m.Instruction != nil {
-		switch m.Instruction.Version {
-		case normalize.PreviousGroupingInstructionVersion, normalize.GroupingInstructionVersionV6, normalize.LegacyGroupingInstructionVersion, normalize.GroupingInstructionVersionV4:
-			instructionVersion = m.Instruction.Version
-		}
-	}
-	if err := validateVersioned(m.Instruction, "instruction", instructionVersion); err != nil {
+	if err := validateVersioned(m.Instruction, "instruction", normalize.GroupingInstructionVersion); err != nil {
 		return err
 	}
-	if err := validateVersioned(m.OutputSchema, normalize.SchemaObjectName, normalizationOutputSchemaVersion(m.SchemaVersion)); err != nil {
+	if err := validateVersioned(m.OutputSchema, normalize.SchemaObjectName, normalize.SchemaVersion); err != nil {
 		return err
 	}
 	for _, item := range []struct {
 		obj  *RetainedObject
 		path string
-	}{{m.ModelInput, normalize.ModelInputFileName}, {m.DraftOutput, normalize.DraftOutputFileName}, {m.CallLog, normalize.CallLogFileName}, {m.Warnings, NormalizationWarningsName}} {
+	}{{m.CallLog, normalize.CallLogFileName}, {m.Warnings, NormalizationWarningsName}} {
 		if err := validateRetained(item.obj, item.path); err != nil {
 			return err
 		}
@@ -459,27 +414,18 @@ func validateNormalizationAttempt(m NormalizationAttempt) error {
 }
 
 func validateNormalizationInput(m NormalizationAttempt, input NormalizationInput) error {
-	current := m.SchemaVersion == NormalizationAttemptSchema
 	if err := validateLinked(input.RunManifest); err != nil || input.RunManifest.Path != "run-manifest.json" {
 		return fmt.Errorf("normalization run manifest identity is invalid")
 	}
 	if err := validateLinked(input.Diff); err != nil || input.Diff.Path != "diff.patch" {
 		return fmt.Errorf("normalization diff identity is invalid")
 	}
-	if current != (input.ModelInput == nil) {
-		return fmt.Errorf("normalization model input identity is invalid")
-	}
-	if input.ModelInput != nil {
-		if err := validateLinked(*input.ModelInput); err != nil || input.ModelInput.Path != normalize.ModelInputFileName {
-			return fmt.Errorf("normalization model input identity is invalid")
-		}
-	}
 	if len(input.Providers) < 1 {
 		return fmt.Errorf("normalization provider list is invalid")
 	}
 	seen := map[string]struct{}{}
 	for _, item := range input.Providers {
-		if !reviewsettings.Known(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) || (current && !ValidReviewerKey(item.Provider, item.ReviewerID)) {
+		if !reviewsettings.Known(item.Provider) || !artifacts.ValidID(item.ProviderAttemptID) || !ValidReviewerKey(item.Provider, item.ReviewerID) {
 			return fmt.Errorf("normalization provider identity is invalid")
 		}
 		if _, dup := seen[item.ReviewerKey()]; dup {
@@ -503,7 +449,7 @@ func validateNormalizationInput(m NormalizationAttempt, input NormalizationInput
 		// v7: a successful native review is consumed only through its
 		// committed extraction; a failed one never has an extraction. A failed
 		// grouping links only the extractions that verified.
-		if (!current || item.NativeOutput == nil) && item.Extraction != nil || current && m.Outcome == "success" && item.NativeOutput != nil && item.Extraction == nil {
+		if item.NativeOutput == nil && item.Extraction != nil || m.Outcome == "success" && item.NativeOutput != nil && item.Extraction == nil {
 			return fmt.Errorf("normalization extraction identity is invalid")
 		}
 		if item.Extraction != nil {
@@ -598,16 +544,6 @@ func NormalizationInstructionPath(attemptID string) string {
 // NormalizationSchemaPath is the run-relative output-schema artifact path.
 func NormalizationSchemaPath(attemptID string) string {
 	return "normalization/" + attemptID + "/output-schema"
-}
-
-// NormalizationModelInputPath is the run-relative composed model-input path.
-func NormalizationModelInputPath(attemptID string) string {
-	return "normalization/" + attemptID + "/model-input"
-}
-
-// NormalizationDraftPath is the run-relative canonical draft output path.
-func NormalizationDraftPath(attemptID string) string {
-	return "normalization/" + attemptID + "/draft-output"
 }
 
 // NormalizationCallLogPath is the run-relative per-call history path.

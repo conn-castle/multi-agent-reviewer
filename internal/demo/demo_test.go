@@ -294,7 +294,7 @@ func TestRunProviderClassifiesCancelledSecretProjection(t *testing.T) {
 	if err := os.WriteFile(script, []byte("import time\ntime.sleep(60)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, containerrun.AuthDir(reviewer.Antigravity)), 0o700); err != nil {
+	if err := os.MkdirAll(containerrun.AuthPath(root, reviewer.Antigravity), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	runDir := t.TempDir()
@@ -542,10 +542,10 @@ func cancellationRepoRoot(t *testing.T) string {
 	if err := os.Symlink(filepath.Join(repoRoot(t), "fixtures"), filepath.Join(root, "fixtures")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(root, ".codex"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, ".mar-auth", "codex"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".codex", "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".mar-auth", "codex", "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return root

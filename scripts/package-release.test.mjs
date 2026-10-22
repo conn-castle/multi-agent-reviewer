@@ -250,8 +250,8 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_APP_ID,{Ref:"GitHubAppId"},"App-ID updates must affect a live bootstrap resource");
   assert.deepEqual(management.Properties.Environment.Variables.MAR_GITHUB_INSTALLATION_ID,{Ref:"GitHubInstallationId"});
   const policies=Object.values(bootstrap.Resources).filter(r=>r.Type==="AWS::IAM::Policy").flatMap(r=>r.Properties.PolicyDocument.Statement);
-  for (const name of ["MultiAgentReviewerInstaller", "MarBrowserInstaller"]) {
-    assert.ok(policies.some(s=>s.Action==="states:DescribeExecution"&&s.Resource.some(r=>r["Fn::Sub"].endsWith(`:execution:${name}:*`))),"Native workflow status must support new and existing installations");
+  for (const name of ["MultiAgentReviewerInstaller"]) {
+    assert.ok(policies.some(s=>s.Action==="states:DescribeExecution"&&s.Resource.some(r=>r["Fn::Sub"].endsWith(`:execution:${name}:*`))),"Native workflow status must read the current installation workflow");
     assert.ok(policies.some(s=>s.Action==="states:ListExecutions"&&s.Resource.some(r=>r["Fn::Sub"].endsWith(`:stateMachine:${name}`))),"Queued bootstrap and manual renewal status requires native workflow history");
   }
 
@@ -263,7 +263,7 @@ test("packages four archives, the release bundle, and matching checksums", { tim
   const fullStatements = JSON.stringify(Object.values(application).filter(r=>r.Type==="AWS::IAM::Policy"&&r.Properties.Roles.some(role=>role.Ref===fullManagement.Properties.Role["Fn::GetAtt"][0])).flatMap(r=>r.Properties.PolicyDocument.Statement));
   for (const key of ["progress", "complete", "attempt", "identity", "selection", "workflow", "execution"])
     assert.ok(fullStatements.includes(`multi-agent-reviewer/setup/${key}"`), `full management cannot read setup ${key}`);
-  for (const name of ["MultiAgentReviewerInstaller", "MarBrowserInstaller"])
+  for (const name of ["MultiAgentReviewerInstaller"])
     assert.ok(fullStatements.includes(`:stateMachine:${name}"`) && fullStatements.includes(`:execution:${name}:*"`), `full management cannot read ${name} status`);
   assert.equal(fullStatements.includes("setup/download-authorization"), false, "full management must not read setup bearer grants");
 
@@ -386,6 +386,7 @@ test("new installer binds the selected AWS account and enforces account-global u
  assert.equal(r.InstallerRole.Properties.RoleName,"MultiAgentReviewerInstallation");
  assert.equal(r.InstallerRole.DeletionPolicy,"RetainExceptOnCreate");
  assert.deepEqual(r.InstallerProject.Properties.Environment.EnvironmentVariables.find(v=>v.Name==="MAR_EXPECTED_ACCOUNT").Value,{Ref:"ExpectedAWSAccount"});
+ assert.deepEqual(r.ControlTask.Properties.Environment.Variables.MAR_EXPECTED_ACCOUNT,{Ref:"ExpectedAWSAccount"});
  assert.equal(r.StatusSchedule.Properties.ScheduleExpression,"rate(1 minute)");
  assert.equal(r.StatusPermission.Properties.Principal,"events.amazonaws.com");
  assert.deepEqual(r.StatusPermission.Properties.SourceArn,{"Fn::GetAtt":["StatusSchedule","Arn"]});

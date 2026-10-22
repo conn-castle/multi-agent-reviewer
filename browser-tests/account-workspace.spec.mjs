@@ -359,6 +359,9 @@ test("installation use edits identify one installation, require non-commercial c
       status: "connected",
       use: "noncommercial",
       revision: 0,
+      created_at: "2026-10-21T12:00:00Z",
+      aws_stage: null,
+      cleanup_available: false,
     },
     {
       id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
@@ -366,6 +369,9 @@ test("installation use edits identify one installation, require non-commercial c
       status: "connected",
       use: "commercial",
       revision: 0,
+      created_at: "2026-10-21T12:00:00Z",
+      aws_stage: null,
+      cleanup_available: false,
     },
   ];
   await page.route("**/api/account/installations", (r) =>
@@ -504,7 +510,7 @@ for (const width of [1280, 390]) {
       .click();
     await expect(
       page.getByRole("heading", {
-        name: "No linked installations",
+        name: "Your first installation starts here.",
         exact: true,
       }),
     ).toBeVisible();
@@ -533,6 +539,9 @@ const installation = {
   id: "c39b4041-1eb8-4811-9654-23ebd3e24a43",
   label: "Personal AWS",
   status: "connected",
+  created_at: "2026-10-21T12:00:00Z",
+  aws_stage: null,
+  cleanup_available: false,
   use: "noncommercial",
   revision: 0,
 };
@@ -626,9 +635,9 @@ for (const status of [
   test(`Home uses saved ${status} status without claiming private provider readiness`, async ({
     page,
   }) => {
-    await savedInstallations(page, [{ ...installation, status }]);
+    await savedInstallations(page, [{ ...installation, status, cleanup_available: ["unlinked", "pending", "connection_incomplete"].includes(status), ...(status==="unlinked"?{selection:{administrator:{id:123,login:"setup-admin"},awsAccountId:"012345678901",region:"us-east-1"}}:{}) }]);
     await page.goto(origin + "/account");
-    await expect(page.getByText("Personal AWS", { exact: true })).toBeVisible();
+    await expect(page.getByText(status === "unlinked" ? "AWS account 012345678901, us-east-1" : "Personal AWS", { exact: true })).toBeVisible();
     await expect(
       page.getByRole("link", { name: "Billing", exact: true }),
     ).toHaveCount(0);
@@ -686,6 +695,8 @@ test("multiple installations have an explicit selection and retain their own con
       id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
       label: "Work AWS",
       status: "unlinked",
+      cleanup_available: true,
+      selection:{administrator:{id:123,login:"setup-admin"},awsAccountId:"012345678901",region:"us-east-1"},
       use: "commercial",
     },
   ]);
@@ -836,6 +847,8 @@ for (const outcome of ["committed", "conflict"]) {
       status: "connected",
       use: "noncommercial",
       revision: 0,
+      created_at: "2026-10-21T12:00:00Z",
+      aws_stage: null,
     };
     await savedInstallations(page, [saved]);
     let posts = 0,
@@ -878,7 +891,7 @@ for (const outcome of ["committed", "conflict"]) {
       await expect(dialog).toBeHidden();
       await expect(
         page.getByRole("cell").filter({ hasText: "Commercial" }),
-      ).toContainText("0 billed seats");
+      ).not.toContainText("0 billed seats");
     } else {
       await expect(dialog.getByRole("alert")).toContainText(
         "We checked your saved license: Non-commercial.",
@@ -931,7 +944,8 @@ test("commercial seat counts remain account-wide and the license dialog opens sh
     const row = page
       .getByRole("row")
       .filter({ has: page.getByText(label, { exact: true }) });
-    await expect(row).toContainText("0 billed seats");
+    await expect(row).toContainText("Commercial");
+    await expect(row).not.toContainText("0 billed seats");
   }
   await expect(
     page.getByText(
@@ -955,109 +969,15 @@ test("commercial seat counts remain account-wide and the license dialog opens sh
   expect(writes).toEqual([]);
 });
 
-test("the endpoint determines reported progress, preserves private readiness as unknown, and stops checks for unsupported releases", async ({
-  page,
-}) => {
-  const legacy = {
-    ...installation,
-    id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
-    label: "Legacy",
-    status: "unlinked",
-    installer_interface: 4,
-  };
-  await savedInstallations(page, [
-    { ...installation, status: "unlinked", installer_interface: 3 },
-    legacy,
-  ]);
-  let legacyReads = 0;
-  await page.route(
-    `**/api/account/installations/${installation.id}/progress`,
-    (r) =>
-      r.fulfill({
-        json: {
-          supported: true,
-          progress: {
-            stage: "github_setup",
-            sequence: 3,
-            observed_at: new Date().toISOString(),
-            received_at: new Date().toISOString(),
-          },
-          server_time: new Date().toISOString(),
-        },
-      }),
-  );
-  await page.route(
-    `**/api/account/installations/${legacy.id}/progress`,
-    (r) => {
-      legacyReads++;
-      return r.fulfill({
-        json: {
-          supported: false,
-          progress: null,
-          server_time: new Date().toISOString(),
-        },
-      });
-    },
-  );
-  await page.goto(origin + "/account#installations");
-  await page
-    .getByRole("button", {
-      name: "Setup incomplete. View details for Personal AWS",
-      exact: true,
-    })
-    .click();
-  let dialog = page.getByRole("dialog");
-  await expect(
-    dialog.getByRole("heading", {
-      name: "Ready to connect GitHub",
-      exact: true,
-    }),
-  ).toBeVisible();
-  const steps = dialog.getByRole("list", { name: "Installation steps" });
-  await expect(
-    steps.getByRole("listitem").filter({
-      has: page.getByRole("heading", { name: "Prepare AWS", exact: true }),
-    }),
-  ).toContainText("Complete");
-  const providers = steps.getByRole("listitem").filter({
-    has: page.getByRole("heading", {
-      name: "Set up providers & agents",
-      exact: true,
-    }),
-  });
-  await expect(providers).not.toContainText("Complete");
-  await dialog
-    .getByRole("button", { name: "Close installation details", exact: true })
-    .click();
-  await page
-    .getByRole("button", {
-      name: "Setup incomplete. View details for Legacy",
-      exact: true,
-    })
-    .click();
-  dialog = page.getByRole("dialog");
-  await expect(
-    dialog.getByRole("heading", {
-      name: "Live progress isn’t available for this release",
-      exact: true,
-    }),
-  ).toBeVisible();
-  await expect(
-    dialog.getByRole("list", { name: "Installation steps" }),
-  ).not.toContainText("Complete");
-  await page.clock.install();
-  await page.clock.fastForward(31000);
-  expect(legacyReads).toBe(1);
-});
-
-test("unfinished installation details stay usable on a phone and opening or dismissing the modal does not change the installation", async ({
+for (const unfinishedStatus of ["unlinked", "connection_incomplete"]) test(`unfinished ${unfinishedStatus} installation details and cleanup stay usable on a phone`, async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await savedInstallations(page, [
     {
       ...installation,
-      status: "unlinked",
+      status: unfinishedStatus,
+      cleanup_available: true,
       selection: {
         administrator: { id: 77, login: "setup-admin" },
         awsAccountId: "012345678901",
@@ -1084,8 +1004,9 @@ test("unfinished installation details stay usable on a phone and opening or dism
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
+  await expect(page.getByRole("link", {name: "Clean up setup", exact: true})).toHaveAttribute("href", `/install?installation=${installation.id}&step=cleanup`);
   const trigger = page.getByRole("button", {
-    name: "Setup incomplete. View details for AWS account 012345678901, us-east-1",
+    name: `${unfinishedStatus === "unlinked" ? "Waiting for AWS" : "Connection incomplete"}. View details for AWS account 012345678901, us-east-1`,
     exact: true,
   });
   await trigger.click();
@@ -1098,4 +1019,16 @@ test("unfinished installation details stay usable on a phone and opening or dism
   await expect(dialog).toBeHidden();
   await expect(trigger).toBeFocused();
   expect(writes).toEqual([]);
+});
+
+for (const reconnectStatus of ["pending", "connection_incomplete"]) test(`a previously connected ${reconnectStatus} reconnect offers no unfinished-setup cleanup`, async ({
+  page,
+}) => {
+  await savedInstallations(page, [
+    { ...installation, status: reconnectStatus, cleanup_available: false },
+  ]);
+  await page.goto(origin + "/account#installations");
+  const table = page.getByRole("table", { name: "AWS installations" });
+  await expect(table).toContainText("Personal AWS");
+  await expect(page.getByRole("link", { name: "Clean up setup", exact: true })).toHaveCount(0);
 });

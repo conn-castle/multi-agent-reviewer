@@ -7,6 +7,15 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (new URL(request.url).pathname === "/api/installation-downloads/connect") {
+    const { licensing } = await import("../../../../lib/licensing-aws");
+    const { handleSetupConnection } =
+      await import("../../../../lib/installation-connection");
+    const { safely } = await import("../../../../lib/license-http");
+    return safely("installation_connect", async () =>
+      handleSetupConnection(request, await licensing()),
+    );
+  }
   if (new URL(request.url).pathname === "/api/installation-downloads/status") {
     const { handleInstallationStatus } =
       await import("../../../../lib/installation-status");

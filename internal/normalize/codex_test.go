@@ -33,8 +33,8 @@ func TestCodexExtractionPromptNamesOnlyTheSourcePath(t *testing.T) {
 	}
 	writeFile(t, auth, "auth.json", `{"auth_mode":"test"}`)
 	runner := &recordingNormalizeRunner{t: t, body: []byte("Saved.")}
-	adapter := NewCodex(reviewer.Config{Binary: "/bin/true", AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Runner: runner})
-	req := Request{InputPath: input, SchemaPath: schema, OutputPath: output, Model: "gpt-5.6-luna", Reasoning: "low", Operation: OpExtract}
+	adapter := NewDispatch(reviewer.Config{Binary: "/bin/true", AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Runner: runner})
+	req := Request{Agent: "codex", InputPath: input, SchemaPath: schema, OutputPath: output, Model: "gpt-5.6-luna", Reasoning: "low", Operation: OpExtract}
 	if err := adapter.Normalize(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestCodexExtractionPromptNamesOnlyTheSourcePath(t *testing.T) {
 
 func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
 	root := t.TempDir()
-	req := Request{
+	req := Request{Agent: "codex",
 		InputPath:  writeFile(t, root, "source.md", "review\n"),
 		SchemaPath: writeFile(t, root, "schema.json", `{"type":"object"}`),
 		OutputPath: filepath.Join(root, "out.json"),
@@ -94,7 +94,7 @@ func TestCodexNormalizeClassifiesAuthFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := failingRunner{stderr: []byte("authentication required")}
-	adapter := NewCodex(reviewer.Config{
+	adapter := NewDispatch(reviewer.Config{
 		Binary:     "/bin/true",
 		AuthSource: auth,
 		Runtime:    filepath.Join(root, "runtime"),
@@ -116,7 +116,7 @@ func TestNormalizeStartsFreshOnSequentialInvocations(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(auth, "auth.json"), []byte(`{"auth_mode":"test"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	req := Request{
+	req := Request{Agent: "codex",
 		InputPath:  writeFile(t, root, "source.md", "native review body\n"),
 		SchemaPath: writeFile(t, root, "schema.json", `{"type":"object"}`),
 		OutputPath: filepath.Join(root, "out.json"),
@@ -126,13 +126,13 @@ func TestNormalizeStartsFreshOnSequentialInvocations(t *testing.T) {
 	}
 	first := &recordingNormalizeRunner{t: t, body: []byte("Saved."), writeHistory: true}
 	cfg := reviewer.Config{Binary: "/bin/true", AuthSource: auth, Runtime: runtime, Runner: first}
-	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	second := &recordingNormalizeRunner{t: t, body: first.body, inspect: true}
 	cfg.Runner = second
 	req.OutputPath = filepath.Join(root, "out2.json")
-	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	if second.sawHistory {

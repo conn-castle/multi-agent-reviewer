@@ -140,7 +140,7 @@ func correctionFixture(t *testing.T, runner reviewer.Runner) (reviewer.Config, R
 		t.Fatal(err)
 	}
 	writeFile(t, auth, "auth.json", `{"auth_mode":"test"}`)
-	req := Request{Operation: OpGroup, Model: "configured", Reasoning: "medium", InputPath: writeFile(t, root, "input.json", `{"findings":[`+groupFixtureFinding+`]}`), SchemaPath: writeFile(t, root, "schema.json", groupingSchema), OutputPath: filepath.Join(root, "output.json")}
+	req := Request{Agent: "codex", Operation: OpGroup, Model: "configured", Reasoning: "medium", InputPath: writeFile(t, root, "input.json", `{"findings":[`+groupFixtureFinding+`]}`), SchemaPath: writeFile(t, root, "schema.json", groupingSchema), OutputPath: filepath.Join(root, "output.json")}
 	return reviewer.Config{Binary: "/bin/true", Runner: runner, AuthSource: auth, Runtime: filepath.Join(root, "runtime")}, req
 }
 
@@ -161,7 +161,7 @@ func TestCodexCorrectsInExactSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	r.deadline, _ = ctx.Deadline()
-	if err := NewCodex(cfg).Normalize(ctx, req); err != nil {
+	if err := NewDispatch(cfg).Normalize(ctx, req); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(req.OutputPath)
@@ -200,7 +200,7 @@ func TestCodexCorrectionRejectsUnboundSessions(t *testing.T) {
 				return submitGroupingFixture(t, spec, validSelection), tc.session
 			}}
 			cfg, req := correctionFixture(t, r)
-			err := NewCodex(cfg).Normalize(context.Background(), req)
+			err := NewDispatch(cfg).Normalize(context.Background(), req)
 			wantClass := reviewer.InvalidOutput
 			if tc.name == "missing" {
 				wantClass = reviewer.NativeFailed
@@ -231,7 +231,7 @@ func TestCodexCorrectionHonorsCancellation(t *testing.T) {
 		return invalidSelection, session
 	}}
 	cfg, req := correctionFixture(t, r)
-	if err := NewCodex(cfg).Normalize(ctx, req); reviewer.Classify(err) != reviewer.Cancelled {
+	if err := NewDispatch(cfg).Normalize(ctx, req); reviewer.Classify(err) != reviewer.Cancelled {
 		t.Fatalf("err=%v", err)
 	}
 	if turns := readTurns(t, req.OutputPath); len(turns) != 1 || turns[0].Classification != "cancelled" {
@@ -318,7 +318,7 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 		return string(body), session
 	}
 	cfg, _ := correctionFixture(t, r)
-	n := NewCodex(cfg)
+	n := NewDispatch(cfg)
 	sources := []ProviderSource{
 		{Provider: "codex", Model: "a", Classification: "success", Body: []byte("Codex: the map write is not synchronized.\n")},
 		{Provider: "grok", Model: "b", Classification: "success", Body: []byte("Grok: the returned error is ignored.\n")},
@@ -326,7 +326,7 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 	var calls []CallRecord
 	var findings []SourceFinding
 	for _, source := range sources {
-		result, err := RunExtraction(context.Background(), n, PipelineWork{Model: "configured", Reasoning: "medium", WorkDir: t.TempDir()}, source)
+		result, err := RunExtraction(context.Background(), n, PipelineWork{Agent: "codex", Model: "configured", Reasoning: "medium", WorkDir: t.TempDir()}, source)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -336,7 +336,7 @@ func TestExtractionAndGroupingEachCorrectInTheirOwnSession(t *testing.T) {
 		findings = append(findings, result.Findings...)
 		calls = append(calls, result.Log...)
 	}
-	grouped, err := RunGrouping(context.Background(), n, PipelineWork{Model: "configured", Reasoning: "medium", WorkDir: t.TempDir(), Diff: []byte(sampleDiff)}, sources, findings)
+	grouped, err := RunGrouping(context.Background(), n, PipelineWork{Agent: "codex", Model: "configured", Reasoning: "medium", WorkDir: t.TempDir(), Diff: []byte(sampleDiff)}, sources, findings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestExtractionCorrectionKeepsAcceptedEntriesInSameSession(t *testing.T) {
 	cfg, req := correctionFixture(t, r)
 	req.Operation = OpExtract
 	req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", source)
-	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	turns := readTurns(t, req.OutputPath)
@@ -489,7 +489,7 @@ func TestCodeFidelityRejectionCorrectsInExistingExtractionSession(t *testing.T) 
 	cfg, req := correctionFixture(t, r)
 	req.Operation = OpExtract
 	req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", source)
-	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(rejectedResponse, `"constraint":"code_fidelity"`) {
@@ -533,12 +533,12 @@ func TestConcurrentExtractionsKeepPrivateRuntimeAndState(t *testing.T) {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		req := Request{Operation: OpExtract, Model: "configured", Reasoning: "medium", InputPath: writeFile(t, dir, "source.md", body), SchemaPath: writeFile(t, dir, "schema.json", extractionSchema), OutputPath: filepath.Join(dir, "output.json")}
+		req := Request{Agent: "codex", Operation: OpExtract, Model: "configured", Reasoning: "medium", InputPath: writeFile(t, dir, "source.md", body), SchemaPath: writeFile(t, dir, "schema.json", extractionSchema), OutputPath: filepath.Join(dir, "output.json")}
 		outputs[i] = req.OutputPath
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = NewCodex(cfg).Normalize(context.Background(), req)
+			errs[i] = NewDispatch(cfg).Normalize(context.Background(), req)
 		}(i)
 	}
 	wg.Wait()
@@ -601,7 +601,7 @@ func TestCodeFidelityCorrectionExhaustsHistoryWithoutPublishing(t *testing.T) {
 	cfg, req := correctionFixture(t, r)
 	req.Operation = OpExtract
 	req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", source)
-	err := NewCodex(cfg).Normalize(context.Background(), req)
+	err := NewDispatch(cfg).Normalize(context.Background(), req)
 	var typed *reviewer.Error
 	if reviewer.Classify(err) != reviewer.InvalidOutput || !errors.As(err, &typed) || typed.Reason != "correction_exhausted" || strings.Contains(err.Error(), "test-conversation-") {
 		t.Fatalf("err=%v", err)
@@ -642,7 +642,7 @@ func TestCodexCorrectionOriginalDeadlineExpiresDuringResume(t *testing.T) {
 		}
 		return r.Run(ctx, spec)
 	}))
-	err := NewCodex(cfg).Normalize(ctx, req)
+	err := NewDispatch(cfg).Normalize(ctx, req)
 	if reviewer.Classify(err) != reviewer.TimedOut {
 		t.Fatalf("err=%v", err)
 	}
@@ -700,7 +700,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 	dir := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
 	ref := &reviewer.EvidenceReference{}
 	cfg.Evidence = &reviewer.EvidenceConfig{Directory: dir, Prefix: "native", Provider: reviewer.Codex, Operation: "group", Result: ref}
-	if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 		logFixtureDispatchFailures(t, cfg.Runtime)
 		t.Fatal(err)
 	}
@@ -759,7 +759,7 @@ func TestCodexCorrectionMalformedJSONAndCredentialFailure(t *testing.T) {
 			}}
 			cfg, req := correctionFixture(t, r)
 			cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
-			err := NewCodex(cfg).Normalize(context.Background(), req)
+			err := NewDispatch(cfg).Normalize(context.Background(), req)
 			if reviewer.Classify(err) != tc.want {
 				t.Fatalf("err=%v", err)
 			}
@@ -807,7 +807,7 @@ func TestExtractionDiscardsCredentialBearingFindingArtifact(t *testing.T) {
 	req.Operation = OpExtract
 	req.InputPath = writeFile(t, filepath.Dir(req.OutputPath), "source.md", "Original issue.\n")
 	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{secret}}
-	if err := NewCodex(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
+	if err := NewDispatch(cfg).Normalize(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
 		t.Fatalf("artifact credential accepted: %v", err)
 	}
 	if _, err := os.Lstat(statePath); !os.IsNotExist(err) {

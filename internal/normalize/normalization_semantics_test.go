@@ -184,7 +184,7 @@ func TestReviewTextThatLooksLikeInstructionsIsTreatedAsData(t *testing.T) {
 		t.Fatal(err)
 	}
 	work := func() normalize.PipelineWork {
-		return normalize.PipelineWork{Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Diff: pr29Diff("README", 1), Schemas: schemas}
+		return normalize.PipelineWork{Agent: "codex", Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Diff: pr29Diff("README", 1), Schemas: schemas}
 	}
 	extracted, err := normalize.RunExtraction(context.Background(), scriptedAgent(script), work(), source)
 	if err != nil {

@@ -65,7 +65,7 @@ const absentAfterRemoval = `    for arg in "$@"; do
 func codexJob(t *testing.T) Job {
 	t.Helper()
 	root := t.TempDir()
-	auth := filepath.Join(root, ".codex")
+	auth := filepath.Join(root, ".mar-auth", "codex")
 	if err := os.MkdirAll(auth, 0o700); err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { AccountError } from "./account.ts";
-import { LicenseStore, change } from "./license-store.ts";
+import { LicenseStore, change, check } from "./license-store.ts";
 import { data, json, safely } from "./license-http.ts";
 import type {
   DownloadAuthorization,
@@ -41,12 +41,10 @@ export function statusCredentialChange(
   downloadHash: string,
   grant: DownloadAuthorization,
 ) {
-  return grant.release.installer_interface === 4
-    ? change(`installation-status-key/${hash(statusToken(downloadHash))}`, {
-        installation: grant.installation,
-        release: grant.release.release_id,
-      })
-    : null;
+  return change(`installation-status-key/${hash(statusToken(downloadHash))}`, {
+    installation: grant.installation,
+    release: grant.release.release_id,
+  });
 }
 function reject(status: number, code: string, message: string): never {
   throw new AccountError(status, code, message);
@@ -72,6 +70,7 @@ export async function handleInstallationStatus(
       const saved = await store.get<Installation>(`installation/${id}`);
       if (
         !saved ||
+        saved.data.status === "removed" ||
         saved.data.account !== account.id ||
         saved.data.owner !== owner
       )
@@ -84,7 +83,6 @@ export async function handleInstallationStatus(
         `installation-progress/${id}`,
       );
       return json(200, {
-        supported: saved.data.release?.installer_interface === 4,
         progress: progress?.data ?? null,
         // MAR's clock for judging report age and sealed deadlines; browsers
         // advance it by local elapsed time, never trusting absolute device time.
@@ -155,19 +153,26 @@ export async function handleInstallationStatus(
         "status_request",
         "Send a supported installation stage, positive sequence and valid observation time.",
       );
-    const installation = await store.get<Installation>(
-      `installation/${credential.data.installation}`,
-    );
-    if (
-      !installation ||
-      installation.data.release?.release_id !== credential.data.release ||
-      installation.data.release.installer_interface !== 4
-    )
-      reject(
-        403,
-        "status_binding",
-        "The saved installation does not match this report.",
+    // Re-read the installation on every attempt: linking or a purpose change
+    // can save it concurrently, and removal must still win over this report.
+    const currentInstallation = async () => {
+      const installation = await store.get<Installation>(
+        `installation/${credential.data.installation}`,
       );
+      if (
+        !installation ||
+        installation.data.status === "removed" ||
+        installation.data.release?.release_id !== credential.data.release ||
+        installation.data.release.installer_interface !== 4
+      )
+        reject(
+          403,
+          "status_binding",
+          "The saved installation does not match this report.",
+        );
+      return installation!;
+    };
+    await currentInstallation();
     const pk = `installation-progress/${credential.data.installation}`;
     const report: InstallationProgress = {
       stage: value.stage as InstallationStage,
@@ -205,7 +210,8 @@ export async function handleInstallationStatus(
         // time, while preserving the canonical observation time and stage.
       }
       try {
-        await store.save([change(pk, incoming, saved)]);
+        const installation = await currentInstallation();
+        await store.save([check(installation), change(pk, incoming, saved)]);
         return json(200, { accepted: true });
       } catch (error) {
         if (

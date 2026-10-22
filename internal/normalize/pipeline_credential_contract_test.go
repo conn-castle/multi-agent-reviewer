@@ -59,7 +59,7 @@ func TestNormalizationDiscardsEscapedCredentialsBeforeRetainingOrContinuing(t *t
 	escaped := `sk-ant-api03-` + strings.Repeat("A", 24)
 	source := ProviderSource{Provider: "codex", Model: "m", Classification: "success", Body: []byte("Safe finding.")}
 	work := func() PipelineWork {
-		return PipelineWork{Model: "test", Reasoning: "high", Diff: []byte(sampleDiff), WorkDir: t.TempDir()}
+		return PipelineWork{Agent: "codex", Model: "test", Reasoning: "high", Diff: []byte(sampleDiff), WorkDir: t.TempDir()}
 	}
 	check := func(t *testing.T, n *credentialContractNormalizer, result PipelineResult, err error) {
 		t.Helper()

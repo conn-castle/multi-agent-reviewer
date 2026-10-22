@@ -18,7 +18,7 @@ func agentSettingsRows(effective, defaults reviewsettings.Settings, override rev
 	} {
 		fields := override.ExplicitAgentSelection(strings.TrimPrefix(stage.id, "_"))
 
-		rows = append(rows, settingsRow{ID: stage.id, Name: stage.name, Synthesis: true, Provider: stage.selected.Agent, DefaultProvider: stage.defaults.Agent, AgentChoices: reviewsettings.Providers, Model: stage.selected.Model, Reasoning: stage.selected.Reasoning, DefaultModel: stage.defaults.Model, DefaultReasoning: stage.defaults.Reasoning, HasDefault: true, Repository: repository, Inherited: fields.Empty() && override.ExplicitSynthesis().Empty(), Fields: map[string]bool{"agent": fields.Agent == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil}})
+		rows = append(rows, settingsRow{ID: stage.id, Name: stage.name, Synthesis: true, Provider: stage.selected.Agent, DefaultProvider: stage.defaults.Agent, AgentChoices: reviewsettings.Providers, Model: stage.selected.Model, Reasoning: stage.selected.Reasoning, DefaultModel: stage.defaults.Model, DefaultReasoning: stage.defaults.Reasoning, HasDefault: true, Repository: repository, Inherited: fields.Empty(), Fields: map[string]bool{"agent": fields.Agent == nil, "model": fields.Model == nil, "reasoning": fields.Reasoning == nil}})
 	}
 	return rows
 }
@@ -30,7 +30,7 @@ func readAgentSettingsRow(r *http.Request, row *settingsRow, repository bool, pr
 	fields := reviewsettings.AgentSelectionOverride{}
 	read := func(field string) *string {
 		key := row.ID + "_" + field
-		inherited := repository && (r.PostForm.Get(key+"_inherit") == "on" || r.PostForm.Get("reset_field") == key)
+		inherited := repository
 		row.Fields[field] = inherited
 		if inherited {
 			return nil

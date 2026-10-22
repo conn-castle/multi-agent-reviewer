@@ -178,7 +178,7 @@ func TestInstallationPageSurvivesFullFunctionReplacement(t *testing.T) {
 	waiting := func(stage string, w *httptest.ResponseRecorder) {
 		t.Helper()
 		body := w.Body.String()
-		if w.Code != 200 || !strings.Contains(body, "Finishing setup in AWS.") || !strings.Contains(body, `data-poll="true"`) || strings.Contains(body, "Open your MAR") || strings.Contains(body, "installation is ready") {
+		if w.Code != 200 || !strings.Contains(body, "Finishing setup in AWS.") || !strings.Contains(body, `data-poll="true"`) || strings.Contains(body, "Continue to your workspace") || strings.Contains(body, "installation is ready") {
 			t.Fatalf("%s: page did not keep following the final AWS work: %d %s", stage, w.Code, body)
 		}
 	}
@@ -205,7 +205,7 @@ func TestInstallationPageSurvivesFullFunctionReplacement(t *testing.T) {
 	fake.set("progress", githubonboarding.BrowserProgress{Phase: "complete", Release: release})
 	fake.status = "SUCCEEDED"
 	complete := get(full, true)
-	if body := complete.Body.String(); complete.Code != 200 || !strings.Contains(body, "Your AWS installation is ready.") || !strings.Contains(body, `href="/">Open your MAR →`) || strings.Contains(body, `data-poll="true"`) || complete.Header().Get("Location") != "" {
+	if body := complete.Body.String(); complete.Code != 200 || !strings.Contains(body, "Your AWS resources are ready.") || !strings.Contains(body, `href="/">Continue to your workspace →`) || strings.Contains(body, `data-poll="true"`) || complete.Header().Get("Location") != "" {
 		t.Fatalf("full function did not confirm completion: %d %s", complete.Code, body)
 	}
 	// The full function never changes setup.

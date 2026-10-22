@@ -32,14 +32,10 @@ function number(item: Item, field: string): number {
   return value;
 }
 function accountFrom(item: Item): AccountRecord {
-  const use = item.use?.S ?? null;
-  if (use !== null && use !== "commercial" && use !== "noncommercial")
-    throw new Error("Invalid saved use declaration.");
   return {
     id: text(item, "id"),
     owner: text(item, "owner"),
     revision: number(item, "revision"),
-    use,
     createdAt: text(item, "createdAt"),
   };
 }
@@ -119,7 +115,6 @@ export class DynamoAccountStore implements AccountStore {
       id: randomUUID(),
       owner,
       revision: 0,
-      use: null,
       createdAt: new Date().toISOString(),
     };
     const create = new TransactWriteItemsCommand({

@@ -31,3 +31,18 @@ func TestReadyAppOffersLogoAndOwnerSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestJourneyAssetsLoadWithoutSetupAuthority(t *testing.T) {
+	for _, tc := range []struct{ path, media string }{
+		{"/assets/journey.css", "text/css"}, {"/github/setup.css", "text/css"}, {"/fonts/inter-variable.ttf", "font/ttf"}, {"/fonts/STIXTwoText-Regular.otf", "font/otf"},
+	} {
+		w := httptest.NewRecorder()
+		Handler{}.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
+		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), tc.media) || w.Body.Len() == 0 {
+			t.Fatalf("public style/font unavailable: %s %d", tc.path, w.Code)
+		}
+		if tc.path == "/assets/journey.css" && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("new installation UI can reuse stale stylesheet")
+		}
+	}
+}

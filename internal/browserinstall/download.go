@@ -19,9 +19,11 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 )
 
-const vendorOrigin = "https://multiagentreviewer.com"
+const vendorOrigin = licensing.Origin
 const maxBundleBytes int64 = 40 << 30
 
 type downloadGrant struct {
@@ -44,10 +46,10 @@ func downloadBundle(ctx context.Context, token, want, path string) error {
 	defer response.Body.Close()
 	// Recovery preconditions: docs/browser-installation.md#aws-execution-and-recovery.
 	if response.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("private download authorization is invalid or expired (HTTP %d); open ContinueSetup and Renew download access, then Resume the existing installation; download access lasts 8 hours; for older ROLLBACK_COMPLETE setup stacks only, use the saved MAR Retry installation recovery after correcting the failure; keep existing application configuration", response.StatusCode)
+		return fmt.Errorf("private download authorization is invalid or expired (HTTP %d); open ContinueSetup and Renew download access, then Resume the existing installation; download access lasts 8 hours; for ROLLBACK_COMPLETE setup stacks only, use the saved MAR Retry installation recovery after correcting the failure; keep existing application configuration", response.StatusCode)
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("private download authorization failed (HTTP %d); inspect the workflow and build logs, then open ContinueSetup and Resume after service recovery; for expired access choose Renew download access; older ROLLBACK_COMPLETE setup stacks use the saved MAR Retry installation recovery; keep the separate application and storage stacks", response.StatusCode)
+		return fmt.Errorf("private download authorization failed (HTTP %d); inspect the workflow and build logs, then open ContinueSetup and Resume after service recovery; for expired access choose Renew download access; ROLLBACK_COMPLETE setup stacks use the saved MAR Retry installation recovery; keep the separate application and storage stacks", response.StatusCode)
 	}
 	var grant downloadGrant
 	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&grant) != nil || grant.SHA256 != want || grant.Bytes <= 0 || grant.Bytes > maxBundleBytes {

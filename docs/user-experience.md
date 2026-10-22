@@ -32,8 +32,7 @@ PR page remain future work.
   use after purchase without requiring reinstallation.
 - Installation is a browser journey. Remove the guided local installer only
   when its replacement is ready.
-- Installation ends with a Try a review button that opens the dashboard's PR
-  page. Define that page separately; onboarding does not have its own PR picker.
+- Installation ends after AWS resources, GitHub and the original MAR account link are confirmed, with **Continue to your workspace**. The application dashboard, first-launch wizard, provider setup and first-review experience are separate future design work (scope agreed 2026-10-22). The installer does not contain a PR picker.
 - Purchasing, installation, and updates must be self-service and exceptionally
   easy. Revenue must not depend on ongoing human support.
 - The commercial offer prioritizes adoption and simple recurring licensing;
@@ -87,10 +86,7 @@ integration remain incomplete.
 
 ## First installation journey
 
-Keep the visible setup stages to Install in AWS, Connect accounts, and Try a
-review. Within Install in AWS, the installation wizard (website and private AWS
-pages) shows three steps: Prepare AWS, Connect GitHub and Finish setup. The
-public website explains the product before setup starts.
+The creation form is outside the numbered installation milestones and uses the existing account frame. The installation wizard shows three steps: Prepare AWS, Connect GitHub and Finish setup. Completion ends this journey; required review-provider setup belongs to the application’s future first-launch design. The public website explains the product before setup starts.
 
 The selected approach is a guided flow with one focused screen at a time and
 the workspace prototype’s persistent step navigation (approved 2026-10-09).
@@ -442,7 +438,7 @@ implementation exists yet.
   information from a failed connection.
 - Normalization and combination independently select their provider, model and
   reasoning. Connect the providers required by both stages and enabled reviewers,
-  including applicable repository overrides. Codex is the legacy/default stage
+  including applicable repository overrides. Codex is the default stage
   provider, not a mandatory connection for every configuration.
 - Reviewer selection, sign-in and automatic catalog refresh must not silently
   change saved choices, inheritance or repository overrides. Reuse current

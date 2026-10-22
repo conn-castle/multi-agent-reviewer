@@ -3,6 +3,10 @@ package browserinstall
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,18 +15,26 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
+
+var safeServiceCode = regexp.MustCompile(`^[a-z0-9_]{1,80}$`)
+var safeServiceRequestID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 
 type Options struct {
 	Installation, Account, Region, ReleaseID, Token, SetupToken, BundleSHA, WorkerSHA, Phase, CacheBucket string
@@ -34,7 +46,8 @@ type Cache struct{ Bucket, Release, WorkerKey, ManifestKey, WorkerSHA, BundleKey
 
 func Run(ctx context.Context, opts Options) (result error) {
 	owned := false
-	if opts.Account == "" || opts.Region == "" || opts.AdminID <= 0 || len(opts.ReleaseID) != 64 {
+	failureReason := "setup_state_unavailable"
+	if opts.Account == "" || opts.Region == "" || opts.AdminID <= 0 || len(opts.ReleaseID) != 64 || opts.CacheBucket == "" {
 		return fmt.Errorf("AWS-approved installation parameters are invalid")
 	}
 	if opts.Phase != "bootstrap" && opts.Phase != "github" && opts.Phase != "complete" {
@@ -69,12 +82,28 @@ func Run(ctx context.Context, opts Options) (result error) {
 					return
 				}
 			}
-			message := "Installation stopped. Inspect workflow/build logs and open ContinueSetup to Resume bootstrap. After dashboard endpoints are ready, use Resume GitHub setup or Finish setup there; if the setup stack is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained. If retained work or uncertain control state blocks recreation, ask MAR support to inventory /multi-agent-reviewer/setup/control.execution, identity, cache, build, selection and MultiAgentReviewer/MarAssets; do not delete setup/*."
+			reason := failureReason
 			var installationError *install.Error
 			if errors.As(result, &installationError) && installationError.Reason == "lambda_quota_insufficient" {
-				message = "AWS Lambda concurrency is insufficient. Ensure at least 10 available unreserved concurrency slots in this region, then resume the affected step from the dashboard, or, if the setup stack is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack (MultiAgentReviewerSetup, or MarBrowserSetup for an older release), then open your saved installation in MAR and choose Retry installation. Keep a successful setup stack and the separate application and storage stacks. Completed configuration is retained. If retained work or uncertain control state blocks recreation, ask MAR support to inventory /multi-agent-reviewer/setup/control.execution, identity, cache, build, selection and MultiAgentReviewer/MarAssets; do not delete setup/*."
+				reason = installationError.Reason
 			}
-			e := githubonboarding.WriteSetup(reportCtx, p, "progress", githubonboarding.BrowserProgress{Execution: os.Getenv("MAR_INSTALL_EXECUTION"), Phase: "failed", Message: message, Release: opts.ReleaseID, Updated: time.Now().UTC()}, true)
+			attrs := []any{"reason", reason, "phase", opts.Phase, "release_id", opts.ReleaseID, "execution_arn", os.Getenv("MAR_INSTALL_EXECUTION"), "error_type", fmt.Sprintf("%T", result)}
+			var remote *licensing.Error
+			if errors.As(result, &remote) {
+				attrs = append(attrs, "service_http_status", remote.Status)
+				if safeServiceCode.MatchString(remote.Code) {
+					attrs = append(attrs, "service_error_code", remote.Code)
+				}
+				if safeServiceRequestID.MatchString(remote.RequestID) {
+					attrs = append(attrs, "service_request_id", remote.RequestID)
+				}
+			}
+			var transport *licensing.ClientError
+			if errors.As(result, &transport) {
+				attrs = append(attrs, "service_operation", transport.Operation, "service_failure", transport.Category, "service_http_status", transport.Status)
+			}
+			slog.ErrorContext(reportCtx, "browser_install_stopped", attrs...)
+			e := githubonboarding.WriteSetup(reportCtx, p, "progress", githubonboarding.BrowserProgress{Execution: os.Getenv("MAR_INSTALL_EXECUTION"), Phase: "failed", Message: githubonboarding.SetupFailureMessage(reason), Reason: reason, Release: opts.ReleaseID, Updated: time.Now().UTC()}, true)
 			if e != nil {
 				slog.ErrorContext(reportCtx, "browser_install_status_failed", "reason", "status_write_failed")
 			}
@@ -99,7 +128,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 	}
 
-	identity := githubonboarding.BrowserIdentity{Release: opts.ReleaseID}
+	identity := githubonboarding.BrowserIdentity{Release: opts.ReleaseID, Account: opts.Account, Region: opts.Region}
 	var saved githubonboarding.BrowserIdentity
 	if err = githubonboarding.ReadSetup(ctx, p, "identity", &saved); errors.Is(err, management.ErrMissing) {
 		if opts.Phase != "bootstrap" {
@@ -120,7 +149,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if err = progress("verifying_administrator", "Verifying the exact GitHub administrator approved in AWS."); err != nil {
 			return err
 		}
-		identity.Admin, err = installationAdministrator(ctx, p, opts)
+		failureReason = "administrator_verification_failed"
+		identity.Admin, err = installationAdministrator(ctx, p, cfg, opts)
 		if err != nil {
 			return err
 		}
@@ -129,7 +159,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		}
 	} else if err != nil {
 		return err
-	} else if saved.Admin.ID != opts.AdminID || saved.Release != identity.Release {
+	} else if saved.Admin.ID != opts.AdminID || saved.Release != identity.Release || saved.Account != opts.Account || saved.Region != opts.Region {
 		return fmt.Errorf("installation belongs to another administrator or release; refusing to replace it")
 	} else if saved.Admin.Type != "User" || !management.ValidUsername(saved.Admin.Login) {
 		return fmt.Errorf("saved GitHub administrator identity is invalid")
@@ -148,7 +178,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return fmt.Errorf("installation workflow execution is invalid")
 		}
 		name, _, ok := strings.Cut(parts[1], ":")
-		if !ok || (name != "MultiAgentReviewerInstaller" && name != "MarBrowserInstaller") {
+		if !ok || name != "MultiAgentReviewerInstaller" {
 			return fmt.Errorf("installation workflow execution is invalid")
 		}
 		machine := parts[0] + ":stateMachine:" + name
@@ -173,7 +203,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		var cache Cache
 		cacheErr := githubonboarding.ReadSetup(ctx, p, "cache", &cache)
 		if cacheErr == nil {
-			if cache.Release != opts.ReleaseID || cache.WorkerSHA != opts.WorkerSHA {
+			if cache.Release != opts.ReleaseID || cache.WorkerSHA != opts.WorkerSHA || cache.BundleKey == "" || cache.BundleSHA != opts.BundleSHA {
 				return fmt.Errorf("cached installation does not match AWS approval")
 			}
 			application, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
@@ -182,7 +212,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			}
 			if output(application, "ManagementUrl") != "" && output(application, "WebhookUrl") != "" {
 				attempt := githubonboarding.BrowserAttempt{Digest: githubonboarding.SetupDigest(opts.SetupToken), Expires: time.Now().Add(24 * time.Hour).Unix()}
-				if err = writeAttempt(ctx, p, attempt, opts.Callback.RequestID == "setup-link-renewal" && opts.CacheBucket == ""); err != nil {
+				if err = writeAttempt(ctx, p, attempt); err != nil {
 					return err
 				}
 				var previous githubonboarding.BrowserProgress
@@ -228,6 +258,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 				result = errors.Join(result, fmt.Errorf("private release temporary storage could not be removed: %w", cleanupErr))
 			}
 		}()
+		failureReason = "release_download_failed"
 		archive := filepath.Join(directory, "bundle.tar")
 		if cacheErr == nil && cache.BundleKey != "" {
 			if cache.BundleSHA != opts.BundleSHA {
@@ -240,6 +271,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if err != nil {
 			return err
 		}
+		failureReason = "release_verification_failed"
 		content := filepath.Join(directory, "content")
 		if err = os.Mkdir(content, 0700); err != nil {
 			return err
@@ -258,7 +290,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if bundle.ID() != opts.ReleaseID {
 			return fmt.Errorf("release identity does not match AWS approval")
 		}
-		if opts.CacheBucket != "" && cacheErr != nil {
+		failureReason = "release_cache_failed"
+		if cacheErr != nil {
 			prefix := "browser-releases/" + opts.ReleaseID + "/"
 			cache = Cache{Bucket: opts.CacheBucket, Release: opts.ReleaseID, WorkerKey: prefix + "worker", ManifestKey: prefix + "release.json", WorkerSHA: opts.WorkerSHA, BundleKey: prefix + "bundle.tar", BundleSHA: opts.BundleSHA}
 			worker, e := os.Executable()
@@ -284,6 +317,8 @@ func Run(ctx context.Context, opts Options) (result error) {
 				return err
 			}
 		}
+		// The cache is saved; a later approval or SSM failure is not a cache failure.
+		failureReason = "setup_state_unavailable"
 		if err = os.Remove(archive); err != nil {
 			return fmt.Errorf("private release archive could not be removed: %w", err)
 		}
@@ -292,47 +327,18 @@ func Run(ctx context.Context, opts Options) (result error) {
 		// attempt. The frozen administrator and App credentials never change.
 		attempt := githubonboarding.BrowserAttempt{Digest: githubonboarding.SetupDigest(opts.SetupToken), Expires: time.Now().Add(24 * time.Hour).Unix()}
 
-		if err = writeAttempt(ctx, p, attempt, opts.Callback.RequestID == "setup-link-renewal" && opts.CacheBucket == ""); err != nil {
+		if err = writeAttempt(ctx, p, attempt); err != nil {
 			return err
 		}
 		if err = progress("installing", "Installing the permanent dashboard and webhook endpoints in your AWS account."); err != nil {
 			return err
 		}
+		failureReason = "dashboard_deployment_failed"
 		installOpts := install.Options{Account: opts.Account, Region: opts.Region, ImageDirectory: filepath.Join(content, "images")}
 		if err = install.BrowserPhase(ctx, bundle, installOpts, true, io.Discard); err != nil {
 			return err
 		}
-		// Keep the early archive/worker/manifest checkpoint as the canonical cache.
-		// Legacy caches without an archive retain their original storage path.
-		if cache.BundleKey == "" {
-			assets, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MarAssets")})
-			if err != nil || len(assets.Stacks) != 1 {
-				return fmt.Errorf("installed private asset storage could not be located")
-			}
-			bucket := output(assets, "Bucket")
-			prefix := "browser-releases/" + bundle.ID() + "/"
-			cache = Cache{Bucket: bucket, Release: bundle.ID(), WorkerKey: prefix + "worker", ManifestKey: prefix + "release.json", WorkerSHA: opts.WorkerSHA}
-			worker, err := os.Executable()
-			if err != nil {
-				return err
-			}
-			file, err := os.Open(worker)
-			if err != nil {
-				return err
-			}
-			_, err = storage.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), ExpectedBucketOwner: aws.String(opts.Account), Key: aws.String(cache.WorkerKey), Body: file})
-			file.Close()
-			if err != nil {
-				return fmt.Errorf("installation worker cache could not be saved (%T)", err)
-			}
-			_, err = storage.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), ExpectedBucketOwner: aws.String(opts.Account), Key: aws.String(cache.ManifestKey), Body: bytes.NewReader(raw)})
-			if err != nil {
-				return fmt.Errorf("verified release manifest could not be saved (%T)", err)
-			}
-			if err = githubonboarding.WriteSetup(ctx, p, "cache", cache, true); err != nil {
-				return err
-			}
-		}
+
 		if err = progress("connect_github", "AWS endpoints are ready. Choose your GitHub App owner and connect GitHub."); err != nil {
 			return err
 		}
@@ -376,6 +382,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		// All bounded HTTP operations remain separate from this durable coordinator.
 		phaseCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer cancel()
+		failureReason = "github_connection_failed"
 		err = githubonboarding.Connect(phaseCtx, githubonboarding.ConnectOptions{Owner: owner.Login, OwnerType: owner.Type, OwnerID: owner.ID, Admin: identity.Admin.Login, AdminID: identity.Admin.ID, BundleID: bundle.ID() + "-bootstrap", Out: io.Discard, OnRequest: func(req githubonboarding.Request) error {
 			return githubonboarding.WriteSetup(ctx, p, "onboarding", req.State, true)
 		}}, githubonboarding.ConnectClients{SSM: p, CFN: cfn, ManagementGitHub: management.NewGitHub()})
@@ -402,10 +409,33 @@ func Run(ctx context.Context, opts Options) (result error) {
 	if err = progress("completing", "Completing review infrastructure behind your permanent endpoints. GitHub and provider settings are preserved."); err != nil {
 		return err
 	}
+	failureReason = "review_infrastructure_failed"
 	if err = install.BrowserPhase(ctx, bundle, install.Options{Account: opts.Account, Region: opts.Region}, false, io.Discard); err != nil {
 		return err
 	}
-	return progress("complete", "AWS installation complete. Sign in to connect reviewers, configure both stage agents and connect your MAR account.")
+	failureReason = "account_connection_failed"
+	if err := progress("linking_account", "AWS resources are ready. Securely linking the original MAR account."); err != nil {
+		return err
+	}
+	application, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
+	if err != nil {
+		return err
+	}
+	table := output(application, "ManagementAuthTable")
+	if table == "" {
+		return fmt.Errorf("the installation's account connection storage is missing")
+	}
+	connection := management.LicenseConnection{Store: management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Parameters: p, Client: licensing.NewClient(), SignSetup: func(ctx context.Context, binding string) (map[string]string, error) {
+		return setupAWSIdentity(ctx, cfg, binding)
+	}}
+	proof, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/license/setup-link/" + opts.Installation), WithDecryption: aws.Bool(true)})
+	if err != nil || proof == nil || proof.Parameter == nil || proof.Parameter.Type != ssmtypes.ParameterTypeSecureString || len(aws.ToString(proof.Parameter.Value)) != 43 {
+		return fmt.Errorf("private initial account-link authorization is unavailable")
+	}
+	if err := connection.ConnectSetup(ctx, opts.Installation, opts.ReleaseID, aws.ToString(proof.Parameter.Value), "AWS account "+opts.Account); err != nil {
+		return err
+	}
+	return progress("complete", "AWS resources are ready, GitHub is connected, and your MAR account is linked. Continue to your workspace to connect the required review providers.")
 }
 func output(result *cloudformation.DescribeStacksOutput, key string) string {
 	if result == nil || len(result.Stacks) != 1 {
@@ -419,7 +449,7 @@ func output(result *cloudformation.DescribeStacksOutput, key string) string {
 	return ""
 }
 
-// Persist verified endpoint readiness for progress and legacy result readers.
+// Persist verified endpoint readiness for installation progress.
 // Only the private starter responds to CloudFormation; workers never do.
 func saveBootstrapResult(ctx context.Context, p management.Parameters, requestID, managementURL, token string) error {
 	if requestID == "" || strings.ContainsAny(requestID, "/\\") || managementURL == "" {
@@ -432,36 +462,43 @@ func saveBootstrapResult(ctx context.Context, p management.Parameters, requestID
 		Installation string `json:"installation"`
 		Release      string `json:"release"`
 	}
-	if err := githubonboarding.ReadSetup(ctx, p, "control", &frozen); errors.Is(err, management.ErrMissing) {
-		return nil
-	} else if err != nil {
+	if err := githubonboarding.ReadSetup(ctx, p, "control", &frozen); err != nil {
 		return err
 	}
 	outcome := map[string]string{"installation": frozen.Installation, "release": frozen.Release, "management_url": managementURL}
 	// Encrypt the dashboard URL for the browser that generated this setup token,
-	// valid as long as the current setup attempt. Older control layouts omit it.
+	// valid as long as the current setup attempt.
 	var attempt githubonboarding.BrowserAttempt
-	if err := githubonboarding.ReadSetup(ctx, p, "attempt", &attempt); err != nil && !errors.Is(err, management.ErrMissing) {
+	if err := githubonboarding.ReadSetup(ctx, p, "attempt", &attempt); err != nil {
 		return err
-	} else if err == nil {
-		if attempt.Digest != githubonboarding.SetupDigest(token) {
-			return fmt.Errorf("setup authorization differs from the existing approval")
-		}
-		if attempt.Expires > time.Now().Unix() {
-			handoff, err := sealSetupHandoff(token, frozen.Installation, frozen.Release, managementURL, attempt.Expires)
-			if err != nil {
-				return err
-			}
-			outcome["handoff"] = handoff
-		}
 	}
+	if attempt.Digest != githubonboarding.SetupDigest(token) {
+		return fmt.Errorf("setup authorization differs from the existing approval")
+	}
+	if attempt.Expires > time.Now().Unix() {
+		handoff, err := sealSetupHandoff(token, frozen.Installation, frozen.Release, managementURL, attempt.Expires)
+		if err != nil {
+			return err
+		}
+		outcome["handoff"] = handoff
+	}
+
 	return githubonboarding.WriteSetup(ctx, p, "bootstrap-outcome", outcome, true)
 }
 
 // Direct worker fallback uses the same vendor-authenticated boundary as the
 // short preflight. It never sleeps or calls unauthenticated GitHub.
-func installationAdministrator(ctx context.Context, p management.Parameters, opts Options) (management.User, error) {
-	raw, _ := json.Marshal(map[string]any{"installation_id": opts.Installation, "release_id": opts.ReleaseID, "admin_id": opts.AdminID})
+func installationAdministrator(ctx context.Context, p management.Parameters, cfg aws.Config, opts Options) (management.User, error) {
+	proof, err := prepareConnectionProof(ctx, p, opts.Installation)
+	if err != nil {
+		return management.User{}, err
+	}
+	digest := sha256.Sum256([]byte(proof))
+	awsIdentity, err := setupAWSIdentity(ctx, cfg, opts.Installation+":"+opts.ReleaseID+":"+hex.EncodeToString(digest[:]))
+	if err != nil {
+		return management.User{}, err
+	}
+	raw, _ := json.Marshal(map[string]any{"installation_id": opts.Installation, "release_id": opts.ReleaseID, "admin_id": opts.AdminID, "connection_hash": hex.EncodeToString(digest[:]), "aws_identity": awsIdentity})
 	req, err := http.NewRequestWithContext(ctx, "POST", vendorOrigin+"/api/installation-downloads/profile", bytes.NewReader(raw))
 	if err != nil {
 		return management.User{}, err
@@ -495,16 +532,14 @@ func installationAdministrator(ctx context.Context, p management.Parameters, opt
 	}
 	return management.User{ID: profile.ID, Login: profile.Login, Type: profile.Type}, nil
 }
-func writeAttempt(ctx context.Context, p management.Parameters, next githubonboarding.BrowserAttempt, renew bool) error {
+func writeAttempt(ctx context.Context, p management.Parameters, next githubonboarding.BrowserAttempt) error {
 	var current githubonboarding.BrowserAttempt
 	err := githubonboarding.ReadSetup(ctx, p, "attempt", &current)
 	if err == nil {
 		if current.Digest != next.Digest {
 			return fmt.Errorf("setup authorization differs from the existing approval")
 		}
-		if !renew {
-			return nil
-		}
+		return nil
 	} else if !errors.Is(err, management.ErrMissing) {
 		return err
 	}
@@ -514,4 +549,58 @@ func writeAttempt(ctx context.Context, p management.Parameters, next githubonboa
 func missingStack(err error) bool {
 	var api smithy.APIError
 	return errors.As(err, &api) && api.ErrorCode() == "ValidationError" && strings.Contains(api.ErrorMessage(), "does not exist")
+}
+
+// Only the trusted preflight/installer can read this write-once secret. Public
+// setup/control and progress roles never receive it or permission to read it.
+func prepareConnectionProof(ctx context.Context, p management.Parameters, installation string) (string, error) {
+	name := "/multi-agent-reviewer/license/setup-link/" + installation
+	read := func() (string, error) {
+		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
+		if err != nil {
+			return "", err
+		}
+		if out == nil || out.Parameter == nil || out.Parameter.Type != ssmtypes.ParameterTypeSecureString || len(aws.ToString(out.Parameter.Value)) != 43 {
+			return "", fmt.Errorf("private initial account-link authorization is invalid")
+		}
+		return aws.ToString(out.Parameter.Value), nil
+	}
+	if proof, err := read(); err == nil {
+		return proof, nil
+	} else {
+		var missing *ssmtypes.ParameterNotFound
+		if !errors.As(err, &missing) {
+			return "", fmt.Errorf("private initial account-link authorization could not be read (%T)", err)
+		}
+	}
+	var bytes [32]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return "", err
+	}
+	proof := base64.RawURLEncoding.EncodeToString(bytes[:])
+	if _, err := p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(name), Value: aws.String(proof), Type: ssmtypes.ParameterTypeSecureString, Overwrite: aws.Bool(false)}); err != nil {
+		return read()
+	}
+	return proof, nil
+}
+
+func setupAWSIdentity(ctx context.Context, cfg aws.Config, binding string) (map[string]string, error) {
+	request, err := http.NewRequestWithContext(ctx, "GET", "https://sts."+cfg.Region+".amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15", nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("X-Mar-Installation", binding)
+	credentials, err := cfg.Credentials.Retrieve(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("AWS setup identity could not be signed (%T)", err)
+	}
+	empty := sha256.Sum256(nil)
+	if err := v4.NewSigner().SignHTTP(ctx, credentials, request, hex.EncodeToString(empty[:]), "sts", cfg.Region, time.Now()); err != nil {
+		return nil, fmt.Errorf("AWS setup identity could not be signed (%T)", err)
+	}
+	headers := map[string]string{}
+	for name, values := range request.Header {
+		headers[strings.ToLower(name)] = strings.Join(values, ",")
+	}
+	return headers, nil
 }

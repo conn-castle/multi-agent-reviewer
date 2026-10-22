@@ -258,7 +258,7 @@ func openConfig(ctx context.Context, cfg *pgxpool.Config) (*DB, bool, error) {
 		pool.Close()
 		return nil, isRetryableDatabaseError(err), connectionError(err)
 	}
-	if err := db.migrate(ctx); err != nil {
+	if err := db.initializeSchema(ctx); err != nil {
 		pool.Close()
 		return nil, false, err
 	}
@@ -304,7 +304,7 @@ func isRetryableDatabaseError(err error) bool {
 	return false
 }
 
-func (db *DB) migrate(ctx context.Context) error {
+func (db *DB) initializeSchema(ctx context.Context) error {
 	tx, err := db.pool.Begin(ctx)
 	if err != nil {
 		return schemaError(err)
@@ -313,46 +313,11 @@ func (db *DB) migrate(ctx context.Context) error {
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", schemaLockKey1, schemaLockKey2); err != nil {
 		return schemaError(err)
 	}
-	if err := rejectStaleSchema(ctx, tx); err != nil {
-		return err
-	}
 	if _, err := tx.Exec(ctx, schemaSQL); err != nil {
 		return schemaError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return schemaError(err)
-	}
-	return nil
-}
-
-func rejectStaleSchema(ctx context.Context, tx pgx.Tx) error {
-	var stale bool
-	if err := tx.QueryRow(ctx, `SELECT to_regclass('provider_reviews') IS NOT NULL`).Scan(&stale); err != nil {
-		return schemaError(err)
-	}
-	if stale {
-		return &dbError{reason: "schema_stale", message: "database schema is stale: legacy provider_reviews table exists; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database"}
-	}
-	var missingTerminal bool
-	if err := tx.QueryRow(ctx, `
-SELECT to_regclass('review_runs') IS NOT NULL
-   AND NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-         WHERE attrelid = to_regclass('review_runs')
-           AND attname = 'github_review_id'
-           AND attnum > 0
-           AND NOT attisdropped
-   ) OR EXISTS (
-        SELECT 1 FROM pg_attribute
-         WHERE attrelid = to_regclass('review_runs')
-           AND attname = 'selected_providers'
-           AND attnum > 0
-           AND NOT attisdropped
-   )`).Scan(&missingTerminal); err != nil {
-		return schemaError(err)
-	}
-	if missingTerminal {
-		return &dbError{reason: "schema_stale", message: "database schema is stale: review_runs lacks github_review_id or retains obsolete selected_providers; automatic conversion is unsupported; preserve existing data and have the database operator plan a compatible migration or configure a separate fresh database"}
 	}
 	return nil
 }

@@ -20,12 +20,9 @@ const (
 	InstructionFileName = "instruction"
 	// OutputFileName is the canonical normalized artifact name.
 	OutputFileName = "normalized-output"
-	// DraftOutputFileName names the draft artifact in released v5 history.
-	DraftOutputFileName = "draft-output"
 	// CallLogFileName is the ordered per-call history artifact name.
 	CallLogFileName = "call-log"
-	// ModelInputFileName is the per-call model input file name; released v5/v6
-	// history also used it for the composed aggregate input.
+	// ModelInputFileName is the per-call model input file name.
 	ModelInputFileName = "model-input"
 
 	// DefaultTimeout is the product hard limit for one normalization attempt.
@@ -115,21 +112,8 @@ type Normalizer interface {
 	Normalize(context.Context, Request) error
 }
 
-// NewCodex preserves the historical constructor; absent agent selections use Codex.
-func NewCodex(cfg reviewer.Config) Normalizer {
-	return NewDispatch(cfg)
-}
-
 // NewDispatch runs either controlled stage through the selected native agent.
 func NewDispatch(cfg reviewer.Config) Normalizer { return DispatchNormalizer{Config: cfg} }
-
-// SelectedAgent resolves the historical omitted selection to Codex.
-func (r Request) SelectedAgent() string {
-	if r.Agent == "" {
-		return reviewer.Codex
-	}
-	return r.Agent
-}
 
 // InstructionFor returns the static instruction bytes for one operation.
 // Instruction versions identify prompt bytes and are independent of the
@@ -163,8 +147,7 @@ type OperationSchemas struct {
 }
 
 // LoadOperationSchemas reads the published contract. Per-call extraction and
-// grouping schemas are embedded with their instructions; obsolete synthesis
-// schemas remain historical artifacts, not runtime dependencies.
+// grouping schemas are embedded with their instructions.
 func LoadOperationSchemas(dir string) (OperationSchemas, error) {
 	var out OperationSchemas
 	var err error

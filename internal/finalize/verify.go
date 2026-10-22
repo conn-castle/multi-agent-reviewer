@@ -109,18 +109,11 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if err := attestVersioned(ctx, store, req, norm.OutputSchema, manifests.NormalizationSchemaPath(norm.NormalizationAttemptID)); err != nil {
 		return verified{}, err
 	}
-	if err := attestRetained(ctx, store, req, norm.ModelInput, manifests.NormalizationModelInputPath(norm.NormalizationAttemptID)); err != nil {
-		return verified{}, err
-	}
-	if err := attestRetained(ctx, store, req, norm.DraftOutput, manifests.NormalizationDraftPath(norm.NormalizationAttemptID)); err != nil {
-		return verified{}, err
-	}
 	if err := attestRetained(ctx, store, req, norm.CallLog, manifests.NormalizationCallLogPath(norm.NormalizationAttemptID)); err != nil {
 		return verified{}, err
 	}
-	current := norm.SchemaVersion == manifests.NormalizationAttemptSchema
 	var findings map[string]string
-	if current && norm.Input != nil {
+	if norm.Input != nil {
 		findings, err = verifyExtractions(ctx, store, req, run, providers, natives, norm)
 		if err != nil {
 			return verified{}, err
@@ -129,11 +122,9 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if norm.Outcome != "success" {
 		return out, nil
 	}
-	if current {
-		out.Warnings, err = verifyWarnings(ctx, store, req, norm, findings)
-		if err != nil {
-			return verified{}, err
-		}
+	out.Warnings, err = verifyWarnings(ctx, store, req, norm, findings)
+	if err != nil {
+		return verified{}, err
 	}
 	if norm.NormalizedOutput == nil {
 		return verified{}, fail("verify", "successful normalization attempt is missing output")
@@ -153,14 +144,8 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if err != nil {
 		return verified{}, fail("verify", "normalized output failed canonical revalidation")
 	}
-	if current {
-		// The grouping stage rendered the complete host-owned review; the
-		// finalizer publishes it unchanged after checking verified facts.
-		if err := requireCurrentReview(review, run, providers); err != nil {
-			return verified{}, err
-		}
-	} else {
-		appendVerifiedProviderAvailability(&review, run, providers)
+	if err := requireCurrentReview(review, run, providers); err != nil {
+		return verified{}, err
 	}
 	out.Review = &review
 	out.Publishable = true
@@ -178,7 +163,7 @@ func requireCurrentReview(review normalize.Review, run prepare.Manifest, provide
 		if provider.Outcome == "success" && provider.NativeOutput != nil {
 			continue
 		}
-		if !strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) && !strings.Contains(review.OverallMarkdown, legacyAvailabilityLine(run, provider)) {
+		if !strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) {
 			return fail("verify", "normalized output omits a verified unavailable reviewer")
 		}
 	}
@@ -189,12 +174,6 @@ func requireCurrentReview(review normalize.Review, run prepare.Manifest, provide
 // verified availability statement.
 func availabilityLine(run prepare.Manifest, provider manifests.ProviderAttempt) string {
 	return providerSource(run, provider, nil).UnavailableSentence()
-}
-
-// Previously committed v7 reviews used this host format. Keep them verifiable
-// without rewriting immutable normalized output.
-func legacyAvailabilityLine(run prepare.Manifest, provider manifests.ProviderAttempt) string {
-	return fmt.Sprintf("%s unavailable (%s).", providerSource(run, provider, nil).DisplayName(), provider.Classification)
 }
 
 // providerSource mirrors the grouping stage's source: the model selection
@@ -214,34 +193,6 @@ func providerSource(run prepare.Manifest, provider manifests.ProviderAttempt, bo
 		Failure:         provider.Failure,
 		Body:            body,
 	}
-}
-
-// appendVerifiedProviderAvailability completes released v5/v6 reviews, whose
-// model-authored summary could omit a verified unavailable reviewer.
-func appendVerifiedProviderAvailability(review *normalize.Review, run prepare.Manifest, providers []manifests.ProviderAttempt) {
-	if review == nil {
-		return
-	}
-	var suffix strings.Builder
-	for _, provider := range providers {
-		if provider.Outcome == "success" && provider.NativeOutput != nil {
-			continue
-		}
-		// Released reviews reserved space for the compact host annotation;
-		// adding guidance and diagnostics can make valid retained output unpostable.
-		line := legacyAvailabilityLine(run, provider)
-		if strings.Contains(review.OverallMarkdown, line) || strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) {
-			continue
-		}
-		suffix.WriteString("\n\n")
-		suffix.WriteString(line)
-	}
-	extra := suffix.String()
-	if extra == "" {
-		return
-	}
-	body := strings.TrimRight(review.OverallMarkdown, "\n")
-	review.OverallMarkdown = body + extra
 }
 
 func decodeRunManifest(raw []byte) (prepare.Manifest, error) {
@@ -329,9 +280,9 @@ func linkNormalization(req Request, run prepare.Manifest, providers []manifests.
 	if req.NormalizationAttempt == nil || req.NormalizationAttempt.Path != wantPath {
 		return fail("verify", "normalization attempt path does not match the attempt identity")
 	}
-	if norm.SchemaVersion == manifests.NormalizationAttemptSchema && run.Settings != nil {
+	if run.Settings != nil {
 		selection := run.Settings.Settings.CombinationSelection()
-		agent := (normalize.Request{Agent: norm.Agent}).SelectedAgent()
+		agent := norm.Agent
 		if agent != selection.Agent || norm.Model != selection.Model || norm.Reasoning != selection.Reasoning {
 			return fail("verify", "normalization model does not match the combination selection")
 		}
@@ -386,14 +337,7 @@ func linkNormalization(req Request, run prepare.Manifest, providers []manifests.
 			return fail("verify", "normalization attempt native output identity is invalid")
 		}
 	}
-	if norm.ModelInput != nil {
-		in := norm.Input.ModelInput
-		if in == nil || in.Path != "model-input" ||
-			in.SHA256 != norm.ModelInput.SHA256 ||
-			in.SizeBytes != norm.ModelInput.SizeBytes {
-			return fail("verify", "normalization attempt model input identity is invalid")
-		}
-	}
+
 	return nil
 }
 
@@ -436,14 +380,14 @@ func verifyExtractions(ctx context.Context, store artifacts.Store, req Request, 
 		if item.NativeOutput == nil || !sameObject(m.Input.Source, manifests.ObjectIdentity(*item.NativeOutput)) {
 			return nil, fail("verify", "extraction attempt is not linked to the native review")
 		}
-		// Runs without a snapshot predate independent stage settings and used
-		// the aggregate's shared Codex selection for every extraction.
+		// Current fixture and canary runs omit account settings and use the
+		// aggregate's default Codex selection for extraction.
 		model, reasoning, agent := norm.Model, norm.Reasoning, reviewer.Codex
 		if run.Settings != nil {
 			selection := run.Settings.Settings.NormalizationSelection()
 			model, reasoning, agent = selection.Model, selection.Reasoning, selection.Agent
 		}
-		extractionAgent := (normalize.Request{Agent: m.Agent}).SelectedAgent()
+		extractionAgent := m.Agent
 		if extractionAgent != agent || m.Model != model || m.Reasoning != reasoning {
 			return nil, fail("verify", "extraction model does not match the normalization selection")
 		}

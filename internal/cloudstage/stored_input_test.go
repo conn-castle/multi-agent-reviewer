@@ -14,7 +14,8 @@ import (
 func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *testing.T) {
 	input := PrepareRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 7, NormalizationAttemptID: "normalattempt001"}
 	settings := reviewsettings.Defaults()
-	settings.Reviewers = nil
+	settings.Instances = []reviewsettings.Instance{}
+
 	settings.Normalization = &reviewsettings.AgentSelection{Agent: "claude", Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
 	settings.Combination = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "luna", Reasoning: "high"}}
 	for i := 0; i < 40; i++ {

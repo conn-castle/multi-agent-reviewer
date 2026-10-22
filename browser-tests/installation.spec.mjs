@@ -66,6 +66,8 @@ test.beforeAll(async () => {
   script = readFileSync(join(dir, "browser-setup.js"));
   styles = readFileSync(join(dir, "setup.css"));
   server = createServer((request, response) => {
+    if (request.url === "/assets/journey.css") {response.writeHead(200, {"Content-Type":"text/css"});response.end(readFileSync(join(root,"internal/branding/assets/journey.css")));return;}
+
     if (request.url === "/setup/status.js") {
       response.writeHead(200, { "Content-Type": "text/javascript" });
       response.end(script);
@@ -228,6 +230,7 @@ for (const width of [1280, 390])
     "setup refresh preserves layout and exposes actions only when ready at " +
       width,
     async ({ page }) => {
+      await page.clock.install();
       await page.setViewportSize({ width, height: 900 });
       const documentTop = (locator) =>
         locator.evaluate(
@@ -249,14 +252,28 @@ for (const width of [1280, 390])
         page.getByRole("link", { name: "Continue →", exact: true }),
       ).toHaveCount(0);
       const initialLayout = await documentTop(page.locator(".help"));
+      const manualCheck=page.waitForResponse(response=>response.url()===`${origin}/setup` && response.request().headers()["x-mar-status"]==="1");
       await page
         .getByRole("link", { name: "↻ Refresh status", exact: true })
         .click();
+      await manualCheck;
+      await expect(page.locator("#refresh-status")).not.toHaveAttribute("aria-disabled","true");
       await expect(page.locator("#last-checked")).toContainText("Checked");
       await expect(page.locator("#last-checked")).not.toContainText(
         "Could not",
       );
       expect(await documentTop(page.locator(".help"))).toBe(initialLayout);
+      // A report may change its explanation without changing phase or flags.
+      // Automatic refresh must show that change while its control stays stable.
+      const originalPreparing = views.preparing;
+      views.preparing = Buffer.from(originalPreparing.toString().replace(
+        "MAR is preparing the App configuration in your AWS account.",
+        "AWS is checking the GitHub App configuration."
+      ));
+      await page.clock.fastForward(5000);
+      await expect(page.locator(".description")).toContainText("AWS is checking the GitHub App configuration.");
+      await expect(page.locator("#refresh-status")).toHaveText("↻ Refresh status");
+      views.preparing = originalPreparing;
       currentView = "ready";
       await page
         .getByRole("link", { name: "↻ Refresh status", exact: true })
@@ -334,7 +351,7 @@ for (const width of [1280, 390])
     },
   );
 
-test("final setup keeps following AWS after the full function replaces bootstrap and waits for Open your MAR", async ({
+test("final setup keeps following AWS after the full function replaces bootstrap and waits for Continue to your workspace", async ({
   page,
 }) => {
   currentView = "deploying";
@@ -346,7 +363,7 @@ test("final setup keeps following AWS after the full function replaces bootstrap
     exact: true,
   });
   const ready = page.getByRole("heading", {
-    name: "Your AWS installation is ready.",
+    name: "Your AWS resources are ready.",
     exact: true,
   });
   const refresh = page.getByRole("link", {
@@ -356,17 +373,17 @@ test("final setup keeps following AWS after the full function replaces bootstrap
   await expect(heading).toBeVisible();
   await expect(page.getByText("Creating resources for reviews")).toBeVisible();
   await expect(page.locator("#last-checked")).toHaveText(
-    "Progress updates automatically",
+    /Checked .*UTC.*Updates automatically/,
   );
   await expect(
-    page.getByRole("link", { name: /Continue|Open your MAR/ }),
+    page.getByRole("link", { name: /Continue|Continue to your workspace/ }),
   ).toHaveCount(0);
   // The full function now serves the same page while AWS keeps working.
   currentView = "final-completing";
   await refresh.click();
   await expect(page.locator("#last-checked")).toContainText("Checked");
   await expect(heading).toBeVisible();
-  await expect(page.getByRole("link", { name: /Open your MAR/ })).toHaveCount(
+  await expect(page.getByRole("link", { name: /Continue to your workspace/ })).toHaveCount(
     0,
   );
   // Any other page is an unconfirmed refresh, never a claim.
@@ -383,7 +400,7 @@ test("final setup keeps following AWS after the full function replaces bootstrap
   currentView = "final-complete";
   await expect(ready).toBeVisible({ timeout: 15000 });
   await expect(
-    page.getByRole("link", { name: "Open your MAR →", exact: true }),
+    page.getByRole("link", { name: "Continue to your workspace →", exact: true }),
   ).toHaveAttribute("href", "/");
   await page.waitForTimeout(6000);
   expect(new URL(page.url()).pathname).toBe("/setup");

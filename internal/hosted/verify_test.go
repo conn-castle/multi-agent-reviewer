@@ -127,7 +127,7 @@ func commitInjected(t *testing.T, store *fixtureStore, started Started) {
 func commitNormalization(t *testing.T, store *fixtureStore, started Started, outcome string, class reviewer.Classification) {
 	t.Helper()
 	_, instructionVersion, _ := normalize.InstructionFor(normalize.OpGroup)
-	m := manifests.NormalizationAttempt{
+	m := manifests.NormalizationAttempt{Agent: "codex",
 		SchemaVersion: manifests.NormalizationAttemptSchema, RunID: started.RunID, NormalizationAttemptID: started.NormalizationAttemptID,
 		Model: "fixture-model", Reasoning: "fixture-reasoning", Outcome: outcome, Classification: string(class),
 		StartedAt: "2026-09-22T00:00:00Z", CompletedAt: "2026-09-22T00:00:01Z", ElapsedMS: 1000,

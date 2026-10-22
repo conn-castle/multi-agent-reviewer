@@ -402,7 +402,7 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 				}
 			}
 			source := providerSource(prepare.Manifest{}, LoadedProviderAttempt{Provider: reviewer.Muse, Manifest: m})
-			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewCodex(reviewer.Config{}), normalize.PipelineWork{WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
+			grouped, err := normalize.RunGrouping(context.Background(), normalize.NewDispatch(reviewer.Config{}), normalize.PipelineWork{Agent: "codex", WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []normalize.ProviderSource{
 				{Provider: reviewer.Claude, Model: "opus", Classification: "success", Body: []byte("No findings.")}, source,
 			}, nil)
 			if err != nil || grouped.Final == nil {

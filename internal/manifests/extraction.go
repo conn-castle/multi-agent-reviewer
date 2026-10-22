@@ -147,7 +147,8 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 			return fmt.Errorf("extraction source identity is invalid")
 		}
 	}
-	if m.Agent != "" && !reviewsettings.Known(m.Agent) {
+	// Early failures can precede a verified model selection. Completed model work always names its agent.
+	if !reviewsettings.Known(m.Agent) && (m.Agent != "" || m.Model != "" || m.Outcome == "success") {
 		return fmt.Errorf("extraction agent is invalid")
 	}
 	if (m.Model == "") != (m.Reasoning == "") || strings.TrimSpace(m.Model) != m.Model || strings.TrimSpace(m.Reasoning) != m.Reasoning {
@@ -171,7 +172,7 @@ func validateExtractionAttempt(m ExtractionAttempt) error {
 	}
 	if m.Instruction != nil {
 		version := m.Instruction.Version
-		if m.Instruction.Path != ExtractionInstructionName || (version != normalize.ExtractionInstructionVersion && version != normalize.PreviousExtractionInstructionVersion && version != normalize.ExtractionInstructionVersionV7 && version != normalize.LegacyExtractionInstructionVersion) || m.Instruction.SizeBytes < 1 || !artifacts.ValidSHA256(m.Instruction.SHA256) {
+		if m.Instruction.Path != ExtractionInstructionName || version != normalize.ExtractionInstructionVersion || m.Instruction.SizeBytes < 1 || !artifacts.ValidSHA256(m.Instruction.SHA256) {
 			return fmt.Errorf("extraction instruction identity is invalid")
 		}
 	}

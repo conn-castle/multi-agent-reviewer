@@ -13,7 +13,7 @@ const safeErrorCode = error => { const value=error?.code ?? error?.name; return 
 // MAR-authored prose (for example a retained failure detail): a bounded string
 // without control characters, otherwise withheld.
 const authoredText = value => typeof value === 'string' && value.length >= 1 && value.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
-const reconciliationFailureSchemas = ['provider-reconciliation-failure.v1', 'provider-reconciliation-failure.v2'];
+const reconciliationFailureSchemas = ['provider-reconciliation-failure.v2'];
 const evidenceChunkName = /^\d{6}-(stdout|stderr|stdin|invocation|process|diagnostic-\d+|muse-(?:trace|session)-\d+|finding-artifact|group-artifact|dispatch-(prompt|prompt\.txt|provider\.(stdout|stderr|events)|result\.md|worker\.log|dispatch\.json))$/;
 
 // Separates an absent file, unparseable JSON and an unexpected inspection
@@ -224,20 +224,20 @@ export function inspectRun(directory) {
             report.gaps.push({path,reason:'reconciliation failure evidence identity invalid'});
             continue;
           }
-          // v2 adds the reviewer instance and the MAR-authored failure detail.
-          const v2=obj.schema_version==='provider-reconciliation-failure.v2';
-          const detail=v2?authoredText(obj.detail):undefined;
-          // v2 requires the detail; an absent or unsafe one is withheld and named.
-          if(v2 && detail===undefined) report.gaps.push({path,reason:'reconciliation failure detail missing or invalid'});
-          report.reconciliations.push({path,provider:obj.provider,reviewer_id:v2?identity(obj.reviewer_id):undefined,detail,attempt:obj.provider_attempt_id,launch_attempt:obj.launch_attempt,recorded:timestamp(obj.recorded_at),execution:identity(obj.execution_arn),correlation:obj.correlation_id,workflow_error:identity(obj.workflow_error),phase:identity(obj.phase),code:identity(obj.code),service:identity(obj.service?.service),operation:identity(obj.service?.operation),service_code:identity(obj.service?.code),http_status:number(obj.service?.http_status),request:identity(obj.service?.request_id),transport:identity(obj.service?.transport)});
+          const detail=authoredText(obj.detail);
+          if(detail===undefined) report.gaps.push({path,reason:'reconciliation failure detail missing or invalid'});
+          report.reconciliations.push({path,provider:obj.provider,reviewer_id:identity(obj.reviewer_id),detail,attempt:obj.provider_attempt_id,launch_attempt:obj.launch_attempt,recorded:timestamp(obj.recorded_at),execution:identity(obj.execution_arn),correlation:obj.correlation_id,workflow_error:identity(obj.workflow_error),phase:identity(obj.phase),code:identity(obj.code),service:identity(obj.service?.service),operation:identity(obj.service?.operation),service_code:identity(obj.service?.code),http_status:number(obj.service?.http_status),request:identity(obj.service?.request_id),transport:identity(obj.service?.transport)});
         } else if(entry.name==='run-manifest.json') {
           report.run=identity(obj.run_id); report.head=identity(obj.head_commit); report.prepared=timestamp(obj.prepared_at);
         } else if(entry.name==='manifest.json' && obj.schema_version) {
           const schema=typeof obj.schema_version==='string' ? obj.schema_version : '';
-          const providerAttempt=schema.startsWith('provider-attempt-manifest');
+          const providerAttempt=schema==='provider-attempt-manifest.v3';
           const extractionAttempt=schema==='extraction-attempt-manifest.v1';
-          const normalizationAttempt=schema.startsWith('normalization-attempt-manifest');
-          const legacyNormalization=['normalization-attempt-manifest.v5','normalization-attempt-manifest.v6'].includes(schema);
+          const normalizationAttempt=schema==='normalization-attempt-manifest.v7';
+          if(!providerAttempt && !extractionAttempt && !normalizationAttempt) {
+            report.gaps.push({path,reason:'attempt manifest schema unsupported'});
+            continue;
+          }
           const runMatched=!(providerAttempt || extractionAttempt) || Boolean(runIdentity) && obj.run_id===runIdentity;
           if(!runMatched) report.gaps.push({path,reason:(extractionAttempt?'extraction':'provider')+' attempt run identity invalid'});
           if(extractionAttempt) {
@@ -252,12 +252,12 @@ export function inspectRun(directory) {
             report.gaps.push({path,reason:(extractionAttempt?'extraction':'normalization')+' call-log reference invalid'});
             continue;
           }
-          for(const key of ['native_output','normalized_output','call_log','model_input','instruction','output_schema','extraction_output','warnings']) {
+          for(const key of ['native_output','normalized_output','call_log','instruction','output_schema','extraction_output','warnings']) {
             const ref=obj[key]; if(ref) checked(join(dirname(file),ref.path),ref.size_bytes,ref.sha256);
           }
           if(schema==='provider-attempt-manifest.v3' && obj.recorded_by==='orchestration') referencedObject(obj.launch_evidence,path,obj);
           else if(extractionAttempt && obj.recorded_by==='orchestration') extractionLaunch(obj.launch_evidence,path,obj);
-          else if(normalizationAttempt && !legacyNormalization) {
+          else if(normalizationAttempt) {
             // Grouping retains per-call captures; zero findings make no call.
             // A failure before any model call has no capture to retain.
             if(obj.call_log) {
@@ -270,12 +270,6 @@ export function inspectRun(directory) {
             // Captures exist once a model call ran, which the call log records.
             if(obj.call_log && !obj.execution_evidence) report.gaps.push({path,reason:'referenced evidence index missing'});
             else if(obj.execution_evidence) referencedIndex(obj.execution_evidence,path);
-          }
-          else if(legacyNormalization && obj.call_log) {
-            // Normalization retains a separate capture for each extraction,
-            // grouping or correction call, not one top-level native capture.
-            const calls=JSON.parse(read(join(dirname(file),obj.call_log.path),32*1024*1024));
-            if(!Array.isArray(calls) || !calls.length || calls.some(c=>!c?.execution_evidence)) report.gaps.push({path,reason:'normalization call evidence missing'});
           }
           else if(!obj.execution_evidence) report.gaps.push({path, reason:'referenced evidence index missing'});
           else referencedIndex(obj.execution_evidence, path);
@@ -333,13 +327,9 @@ export function inspectRun(directory) {
     const completed=Boolean(runIdentity) && report.attempts.some(attempt=>attempt.run===runIdentity && attempt.provider===failure.provider && attempt.attempt===failure.attempt && ['success','failed'].includes(attempt.outcome));
     if(!completed) report.gaps.push({path:failure.path,reason:'provider completion missing after reconciliation failure'});
   }
-  // Released v5/v6 runs extracted inside aggregate normalization. Otherwise a
-  // successful native review must have its own extraction record: missing
-  // output is never an empty review.
-  if(!report.attempts.some(a=>['normalization-attempt-manifest.v5','normalization-attempt-manifest.v6'].includes(a.schema))) {
-    for(const review of report.attempts.filter(a=>a.stage==='review' && a.run && a.outcome==='success')) {
-      if(!report.attempts.some(e=>e.stage==='extraction' && e.run===review.run && e.reviewer_id===review.reviewer_id && e.attempt===review.attempt)) report.gaps.push({path:review.path,reason:'extraction record missing for successful native review'});
-    }
+  // Every successful native review requires its own extraction record.
+  for(const review of report.attempts.filter(a=>a.stage==='review' && a.run && a.outcome==='success')) {
+    if(!report.attempts.some(e=>e.stage==='extraction' && e.run===review.run && e.reviewer_id===review.reviewer_id && e.attempt===review.attempt)) report.gaps.push({path:review.path,reason:'extraction record missing for successful native review'});
   }
   if(workflow) {
     const byId=new Map(), tasks=new Map();

@@ -188,7 +188,7 @@ func TestHermeticReviewPipeline(t *testing.T) {
 					if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: filepath.Join(job.OutputDir, "evidence"), Provider: reviewer.Codex, Model: job.Model, Reasoning: job.Reasoning, Operation: job.Operation}); err != nil {
 						return nil, err
 					}
-					return nil, normalize.NewCodex(cfg).Normalize(ctx, normalize.Request{Operation: normalize.Operation(job.Operation), InputPath: filepath.Join(job.InputDir, job.InputFile), SchemaPath: filepath.Join(job.SchemaDir, job.SchemaFile), OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
+					return nil, normalize.NewDispatch(cfg).Normalize(ctx, normalize.Request{Agent: "codex", Operation: normalize.Operation(job.Operation), InputPath: filepath.Join(job.InputDir, job.InputFile), SchemaPath: filepath.Join(job.SchemaDir, job.SchemaFile), OutputPath: filepath.Join(job.OutputDir, job.OutputFile), Model: job.Model, Reasoning: job.Reasoning})
 				},
 			}
 			if scenario == "after-publication-crash" {

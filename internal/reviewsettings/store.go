@@ -31,8 +31,7 @@ const Key = "review-settings"
 
 type Store interface {
 	Load(context.Context) (Document, error)
-	// Save migrates legacy overrides against the stored pre-edit defaults and
-	// conditionally writes the validated document at the expected revision.
+	// Save conditionally writes the validated document at the expected revision.
 	Save(context.Context, Document, int64) error
 }
 type DynamoAPI interface {
@@ -94,24 +93,6 @@ func (s DynamoStore) Save(ctx context.Context, d Document, expected int64) error
 	}
 	if expected < 0 || d.Revision != expected || expected == int64(^uint64(0)>>1) {
 		return ErrConflict
-	}
-	if d.needsFreeze() {
-		// Revision zero creates an initial document; Load has no stored
-		// overrides then. Only persisted revisions have pre-edit defaults.
-		priorDefaults := d.Defaults
-		if expected > 0 {
-			previous, err := s.Load(ctx)
-			if err != nil {
-				return err
-			}
-			if previous.Revision != expected {
-				return ErrConflict
-			}
-			priorDefaults = previous.Defaults
-		}
-		if err := d.FreezeOverrides(priorDefaults); err != nil {
-			return failure.Wrap(err.Error(), errors.Join(ErrInvalid, err))
-		}
 	}
 	d.Revision++
 	if err := d.Validate(); err != nil {

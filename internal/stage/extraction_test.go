@@ -360,7 +360,7 @@ func TestIndependentExtractionsFeedOneGroupingPublication(t *testing.T) {
 		t.Fatalf("grouping failed: %v", result.Err)
 	}
 	m := loadNormalization(t, store, result)
-	if m.SchemaVersion != manifests.NormalizationAttemptSchema || m.Outcome != "success" || m.ModelInput != nil || m.DraftOutput != nil {
+	if m.SchemaVersion != manifests.NormalizationAttemptSchema || m.Outcome != "success" {
 		t.Fatalf("unexpected manifest: %+v", m)
 	}
 	for i, p := range m.Input.Providers {
@@ -755,12 +755,8 @@ func TestLoadExtractionBindsRetainedDocumentToInstructionVersion(t *testing.T) {
 		name, instruction, document string
 		valid                       bool
 	}{
-		{"retained v6/v4", normalize.LegacyExtractionInstructionVersion, "source-extraction.v4", true},
-		{"retained v7/v5", "source-extraction.v7", normalize.ExtractionSchemaVersion, true},
-		{"retained v8/v5", normalize.PreviousExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
 		{"current v9/v5", normalize.ExtractionInstructionVersion, normalize.ExtractionSchemaVersion, true},
 		{"current instruction with legacy document", normalize.ExtractionInstructionVersion, "source-extraction.v4", false},
-		{"legacy instruction with current document", normalize.LegacyExtractionInstructionVersion, normalize.ExtractionSchemaVersion, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newMemStore()

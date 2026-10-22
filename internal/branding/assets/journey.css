@@ -1,0 +1,244 @@
+@font-face {
+  font-family: Inter;
+  src: url("/fonts/inter-variable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: Sora;
+  src: url("/fonts/sora-variable.ttf") format("truetype");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: STIX;
+  src: url("/fonts/STIXTwoText-Regular.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+/* Private AWS installation pages. Mirrors the website installation wizard
+   (website/app/globals.css, "journey") so both origins read as one flow. */
+:root {
+  color-scheme: light;
+  --ink: #292b27;
+  --muted: #575c54;
+  --paper: #fff;
+  --surface: #f5f6f1;
+  --line: #dce0d6;
+  --coral: #923f30;
+  --soft: #faf1e9;
+  --green: #3f6342;
+  --serif: STIX, Georgia, serif;
+  --sans: Inter, Arial, sans-serif;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 18px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+body > header,
+body > footer {
+  max-width: 1360px;
+  margin: auto;
+  padding-inline: 64px;
+}
+body > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-block: 26px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.brand img {
+  width: 58px;
+  height: 58px;
+  flex: none;
+}
+.wordmark {
+  font: 650 25px/1.08 var(--sans);
+  letter-spacing: -0.7px;
+}
+.wordmark span {
+  display: block;
+}
+.site-label {
+  color: var(--ink);
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 100px;
+  padding: 8px 14px;
+  font: 500 14px/1.4 var(--sans);
+  text-align: center;
+}
+body > main {
+  max-width: 1138px;
+  margin: auto;
+  padding-inline: 64px;
+  padding-block: 22px 0;
+}
+body > footer {
+  display: flex;
+  gap: 18px;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--muted);
+}
+body > footer > div {
+  display: flex;
+  gap: 18px;
+  justify-content: space-between;
+  width: 100%;
+  border-top: 1px solid var(--line);
+  padding-block: 22px;
+  margin-top: 45px;
+}
+a {
+  color: var(--coral);
+  text-underline-offset: 4px;
+}
+:focus-visible {
+  outline: 3px solid #b66e4d;
+  outline-offset: 4px;
+}
+p {
+  margin: 0 0 16px;
+}
+h1 {
+  font: 400 clamp(32px, 4vw, 44px)/1.15 var(--serif);
+  letter-spacing: -0.8px;
+  margin: 0 0 12px;
+}
+/* Flex centering keeps labels vertically centered in every button. */
+button,
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 12px 18px;
+  background: var(--coral);
+  color: #fff;
+  border: 1px solid var(--coral);
+  border-radius: 6px;
+  font: 600 16px/1.2 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+button:hover,
+.button:hover {
+  background: #733428;
+}
+.secondary {
+  background: #fff;
+  color: var(--ink);
+  border-color: #b7bdb0;
+}
+.secondary:hover {
+  background: #f0f2e9;
+}
+button:disabled,
+[aria-disabled="true"] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+@media (max-width: 1100px) {
+  body > header,
+  body > footer {
+    padding-inline: 35px;
+  }
+  body > main {
+    max-width: 1080px;
+    padding-inline: 35px;
+  }
+}
+@media (max-width: 550px) {
+  body > header,
+  body > main,
+  body > footer {
+    padding-inline: 23px;
+  }
+  body > header {
+    padding-block: 21px;
+    gap: 16px;
+  }
+  .brand {
+    gap: 11px;
+  }
+  .brand img {
+    width: 48px;
+    height: 48px;
+  }
+  .wordmark {
+    font-size: 21px;
+  }
+  .site-label {
+    font-size: 12px;
+    padding: 8px 10px;
+  }
+}
+@media (max-width: 355px) {
+  body > header,
+  body > main,
+  body > footer {
+    padding-inline: 19px;
+  }
+  .brand img {
+    width: 42px;
+    height: 42px;
+  }
+  .wordmark {
+    font-size: 19px;
+  }
+}
+
+.site-context {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  flex: none;
+}
+.site-context a {
+  font-size: 12px;
+}
+@media (max-width: 700px) {
+  body > footer > div {
+    flex-direction: column;
+    gap: 4px;
+  }
+}
+
+.context {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 16px;
+  padding: 18px 22px;
+  margin: 0 0 26px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.context dt {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.context dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}

@@ -15,14 +15,14 @@ export function captureBuildInputs(root) {
   const ignore=readFileSync(join(root,'.dockerignore'));
   const dockerfile=readFileSync(join(root,'docker/Dockerfile'));
   if(existsSync(join(root,'docker/Dockerfile.dockerignore'))) fail('unsupported_dockerfile_ignore');
-  // Deliberately bounded to today's COPY roots and two recursive exclusions.
+  // Deliberately bounded to today's COPY roots and four recursive exclusions.
   // Literal exclusions outside those roots are irrelevant. Fail on other rules
   // rather than claim to implement Docker's pattern language.
   const exclusions=[];
   for(const line of ignore.toString('utf8').split('\n')) {
     const pattern=line.trim();
     if(!pattern || pattern.startsWith('#')) continue;
-    if(['**/*_test.go','**/testdata'].includes(pattern)) exclusions.push(pattern);
+    if(['**/*_test.go','**/testdata','**/__pycache__','**/*.py[cod]'].includes(pattern)) exclusions.push(pattern);
     else if(!/^[\w.-]+(?:\/[\w.-]+)*$/.test(pattern) || pattern.split('/').some(part=>['.','..'].includes(part)) || roots.includes(pattern.split('/')[0])) fail('unsupported_dockerignore');
   }
   // Default Dockerfile escaping only: comments and empty continuation lines
@@ -86,6 +86,9 @@ export function captureBuildInputs(root) {
     const name=basename(path);
     if(exclusions.includes('**/*_test.go') && name.endsWith('_test.go')) return;
     if(exclusions.includes('**/testdata') && name==='testdata') return;
+    if(exclusions.includes('**/__pycache__') && name==='__pycache__') return;
+    // Docker's * matches any basename prefix; [cod] is exactly c, o or d.
+    if(exclusions.includes('**/*.py[cod]') && /\.py[cod]$/.test(name)) return;
     if(records.length>=10000) fail('input_record_limit');
     const full=join(root,path), stat=lstatSync(full);
     const record={path,mode:(stat.mode & 0o7777).toString(8).padStart(4,'0')};

@@ -69,7 +69,7 @@ func TestGroupingCompletePR38ContextAndHostPlacement(t *testing.T) {
 		return submitGroupingFixture(t, spec, string(out)), session
 	}}
 	cfg, _ := correctionFixture(t, runner)
-	result, err := RunGrouping(context.Background(), NewCodex(cfg), work, []ProviderSource{source, unavailable}, findings)
+	result, err := RunGrouping(context.Background(), NewDispatch(cfg), work, []ProviderSource{source, unavailable}, findings)
 	if err != nil || calls != 1 || result.Final == nil {
 		t.Fatalf("group: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestCodexGroupingToolRejectsUnknownWarningWithRetainedInputs(t *testing.T) 
 			if err := os.WriteFile(req.InputPath, []byte(`{"findings":[`+input+`]}`), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := NewCodex(cfg).Normalize(context.Background(), req); err != nil {
+			if err := NewDispatch(cfg).Normalize(context.Background(), req); err != nil {
 				t.Fatal(err)
 			}
 			turns := readTurns(t, req.OutputPath)

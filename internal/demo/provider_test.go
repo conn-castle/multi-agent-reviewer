@@ -86,7 +86,7 @@ func providerRun(t *testing.T, provider string) (providerResult, Manifest, *prov
 	t.Helper()
 	root := cancellationRepoRoot(t)
 	if provider == reviewer.Claude {
-		auth := filepath.Join(root, ".claude-config")
+		auth := filepath.Join(root, ".mar-auth", "claude")
 		if err := os.MkdirAll(auth, 0o700); err != nil {
 			t.Fatal(err)
 		}

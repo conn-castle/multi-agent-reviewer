@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -21,10 +20,10 @@ func TestFollowupFormSavesZeroAndRestoresInheritance(t *testing.T) {
 	if page.Code != 200 || !strings.Contains(page.Body.String(), "2 follow-ups: 3 automatic reviews") {
 		t.Fatal("default follow-up wording missing", page.Code)
 	}
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "repository": {"42"}, "automatic_followups": {"0"}, "synthesis_inherit": {"on"}}
-	for _, p := range reviewsettings.Providers {
-		form.Set(p+"_inherit", "on")
-	}
+	form := blockSettingsForm(csrf(t, page), 0, store.doc.Defaults)
+	form.Del("followups_inherit")
+	form.Set("automatic_followups", "0")
+
 	response := f.request("POST", "/settings", form, cookie)
 	if response.Code != 303 {
 		t.Fatal(response.Code, response.Body.String())

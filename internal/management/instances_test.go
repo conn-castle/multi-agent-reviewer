@@ -23,7 +23,7 @@ func TestReviewerListFormRetainsTwentyInstancesAndIndependentControls(t *testing
 	}
 	cookie := f.login(t)
 	page := f.request("GET", "/settings", nil, cookie)
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "reviewer_list_version": {"1"}, "synthesis_model": {"gpt-5.6-luna"}, "synthesis_reasoning": {"low"}}
+	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "reviewer_list_version": {"4"}, "automatic_followups": {"2"}, "_normalization_agent": {"codex"}, "_normalization_model": {"gpt-5.6-luna"}, "_normalization_reasoning": {"low"}, "_combination_agent": {"codex"}, "_combination_model": {"gpt-5.6-luna"}, "_combination_reasoning": {"low"}}
 	for i := 0; i < 20; i++ {
 		id := fmt.Sprintf("opus-%02d", i)
 		form.Add("reviewer_order", id)
@@ -90,7 +90,7 @@ func TestReviewerListOverRosterLimitIsRejectedWithTheLimit(t *testing.T) {
 			if !strings.Contains(page.Body.String(), fmt.Sprintf("At most %d reviewers can be enabled per repository", reviewsettings.MaxEnabledReviewers)) {
 				t.Fatal("settings form does not state the reviewer limit")
 			}
-			form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "reviewer_list_version": {"1"}, "repository": {repository}, "automatic_followups": {"3"}, "synthesis_model": {"gpt-5.6-luna"}, "synthesis_reasoning": {"low"}}
+			form := url.Values{"csrf": {csrf(t, page)}, "revision": {"0"}, "reviewer_list_version": {"4"}, "repository": {repository}, "automatic_followups": {"3"}, "_normalization_agent": {"codex"}, "_normalization_model": {"gpt-5.6-luna"}, "_normalization_reasoning": {"low"}, "_combination_agent": {"codex"}, "_combination_model": {"gpt-5.6-luna"}, "_combination_reasoning": {"low"}}
 			for i := 0; i <= reviewsettings.MaxEnabledReviewers; i++ {
 				id := fmt.Sprintf("codex-%02d", i)
 				form.Add("reviewer_order", id)
@@ -138,10 +138,8 @@ func TestRosterRefusalFromAnotherScopeDoesNotBlameTheEditedValues(t *testing.T) 
 	}
 	cookie := f.login(t)
 	page := f.request("GET", "/settings?repository=43", nil, cookie)
-	form := url.Values{"csrf": {csrf(t, page)}, "revision": {"1"}, "repository": {"43"}, "automatic_followups": {"3"}, "synthesis_inherit": {"on"}}
-	for _, p := range reviewsettings.Providers {
-		form.Set(p+"_inherit", "on")
-	}
+	form := url.Values{"reviewer_list_version": {"4"}, "csrf": {csrf(t, page)}, "revision": {"1"}, "repository": {"43"}, "automatic_followups": {"3"}, "reviewers_inherit": {"on"}, "_normalization_inherit": {"on"}, "_combination_inherit": {"on"}}
+
 	logs := captureLogs(t)
 	w := f.request("POST", "/settings", form, cookie)
 	body := html.UnescapeString(w.Body.String())
@@ -168,12 +166,10 @@ func TestRosterRefusalDuringRemovalUsesRemovalGuidance(t *testing.T) {
 				instances = append(instances, reviewsettings.Instance{ID: fmt.Sprintf("codex-%02d", i), Provider: "codex", Label: fmt.Sprintf("Codex %d", i), Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "gpt-5.6-luna", Reasoning: "low"}}})
 			}
 			d.Repositories["43"] = reviewsettings.Override{Name: "acme/crowded", Instances: instances}
-			d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"codex": d.Defaults.Reviewers["codex"]}}
+			d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"codex": d.Defaults.Instances[0].Reviewer})}
 			if mode == "unresolved" {
-				enabled := false
-				d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", ReviewerFields: map[string]reviewsettings.InstanceOverride{"codex": {Provider: "codex", Enabled: &enabled}}}
 				d.Defaults.Instances = d.Defaults.ReviewerInstances()[1:]
-				d.Defaults.Reviewers = nil
+
 			}
 			raw, err := json.Marshal(d)
 			if err != nil {
@@ -208,9 +204,9 @@ func TestRosterRefusalDuringRemovalUsesRemovalGuidance(t *testing.T) {
 
 func TestChangingDefaultListPreservesSavedRepositoryBlock(t *testing.T) {
 	d := reviewsettings.Empty()
-	custom := d.Defaults.Reviewers["claude"]
+	custom := d.Defaults.Instances[1].Reviewer
 	custom.Model = "opus"
-	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Reviewers: map[string]reviewsettings.Reviewer{"claude": custom}}
+	d.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"claude": custom})}
 	store := reviewsettings.DynamoStore{API: &settingsTable{}, Table: "settings"}
 	if err := store.Save(context.Background(), d, 0); err != nil {
 		t.Fatal(err)
@@ -235,7 +231,7 @@ func TestChangingDefaultListPreservesSavedRepositoryBlock(t *testing.T) {
 	}
 	claude, _ := snapshot.Settings.FindInstance("claude")
 	codex, _ := snapshot.Settings.FindInstance("codex")
-	if claude.Model != "opus" || codex.Model != d.Defaults.Reviewers["codex"].Model || len(snapshot.Settings.ReviewerInstances()) != 5 {
+	if claude.Model != "opus" || codex.Model != d.Defaults.Instances[0].Reviewer.Model || len(snapshot.Settings.ReviewerInstances()) != 5 {
 		t.Fatal("installation removal changed custom list", snapshot)
 	}
 	inherited, err := loaded.Resolve(43)

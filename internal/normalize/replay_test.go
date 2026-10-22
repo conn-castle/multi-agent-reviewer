@@ -118,7 +118,7 @@ func TestRetainedExtractionBoundary(t *testing.T) {
 			source := ProviderSource{Provider: c.provider, ReviewerID: c.file, Model: "retained-model", Attempt: "retained-attempt", Classification: "success", Body: body}
 			agent := replayAgent{issues: c.issues}
 			work := func() PipelineWork {
-				return PipelineWork{Model: "controlled", Reasoning: "high", Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)}
+				return PipelineWork{Agent: "codex", Model: "controlled", Reasoning: "high", Diff: []byte(hunkDiff), WorkDir: t.TempDir(), Schemas: testSchemas(t)}
 			}
 			extracted, err := RunExtraction(context.Background(), agent, work(), source)
 			if err != nil {
@@ -258,7 +258,7 @@ func TestExtractionFailureEvidence(t *testing.T) {
 			defer slog.SetDefault(prior)
 			body := "A real finding."
 			source := ProviderSource{Provider: "claude", ReviewerID: "claude-medium", Model: "opus", Attempt: "attempt", Classification: "success", Body: []byte(body)}
-			result, err := RunExtraction(telemetry.Local(context.Background(), "normalize", "run"), replayAgent{output: c.output, failure: c.failure, omit: c.name == "missing output"}, PipelineWork{Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Schemas: testSchemas(t)}, source)
+			result, err := RunExtraction(telemetry.Local(context.Background(), "normalize", "run"), replayAgent{output: c.output, failure: c.failure, omit: c.name == "missing output"}, PipelineWork{Agent: "codex", Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Schemas: testSchemas(t)}, source)
 			if reviewer.Classify(err) != c.class || result.Findings != nil || result.Extraction != nil || len(result.Log) != 1 {
 				t.Fatalf("outcome: %v calls=%d", err, len(result.Log))
 			}
@@ -293,7 +293,7 @@ func TestExtractionPreflightAndEmptyReviewEvidence(t *testing.T) {
 				want = reviewer.Cancelled
 			}
 			source := ProviderSource{Provider: "claude", ReviewerID: "instance", Model: "opus", Classification: "success", Body: []byte(body)}
-			result, err := RunExtraction(ctx, replayAgent{}, PipelineWork{Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Schemas: testSchemas(t)}, source)
+			result, err := RunExtraction(ctx, replayAgent{}, PipelineWork{Agent: "codex", Model: "controlled", Reasoning: "high", WorkDir: t.TempDir(), Schemas: testSchemas(t)}, source)
 			if reviewer.Classify(err) != want {
 				t.Fatalf("classification: %v", err)
 			}

@@ -42,23 +42,10 @@ func ValidateInstances(instances []Instance) error {
 	return nil
 }
 
-// ReviewerInstances expands historical provider-map documents without changing
-// their stable identities. New documents store the ordered list directly.
-func (s Settings) ReviewerInstances() []Instance {
-	if s.Instances != nil {
-		return append([]Instance{}, s.Instances...)
-	}
-	items := make([]Instance, 0, len(s.Reviewers))
-	for _, provider := range Providers {
-		if value, ok := s.Reviewers[provider]; ok {
-			items = append(items, Instance{ID: provider, Label: provider, Provider: provider, Reviewer: value})
-		}
-	}
-	return items
-}
+// ReviewerInstances returns an independent copy of the ordered reviewer list.
+func (s Settings) ReviewerInstances() []Instance { return append([]Instance{}, s.Instances...) }
 
-// DisplayLabel is the operator-facing name for one instance. Legacy provider
-// rows keep the provider identity; configured labels replace opaque IDs.
+// DisplayLabel is the operator-facing name for one instance.
 func (item Instance) DisplayLabel() string {
 	label := strings.TrimSpace(item.Label)
 	if label != "" {
@@ -82,13 +69,11 @@ func (s Settings) FindInstance(id string) (Instance, bool) {
 	return Instance{}, false
 }
 
-// SetReviewerInstances edits installation membership/order. Repository blocks
-// are independent; the mutable Save path freezes released sparse overrides
-// against the previously saved defaults before replacing them.
+// SetReviewerInstances edits installation membership/order. Repository blocks remain independent.
 func (d *Document) SetReviewerInstances(items []Instance) error {
 	if err := ValidateInstances(items); err != nil {
 		return err
 	}
-	d.Defaults.Instances, d.Defaults.Reviewers = append([]Instance{}, items...), nil
+	d.Defaults.Instances = append([]Instance{}, items...)
 	return nil
 }

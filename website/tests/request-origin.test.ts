@@ -14,7 +14,6 @@ test("private HTTPS review writes enforce browser origin and accept forwarding o
     id: "account",
     owner: "owner",
     revision: 0,
-    use: null,
     createdAt: "2026-10-18T00:00:00Z",
   };
   const cases = [

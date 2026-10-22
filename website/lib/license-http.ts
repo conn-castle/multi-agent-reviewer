@@ -34,7 +34,7 @@ const bad = (): never =>
     "invalid_request",
     "The request is incomplete or contains unsupported information.",
   );
-async function bytes(request: Request) {
+async function bytes(request: Request, maximum = 4096) {
   if (!request.body) return Buffer.alloc(0);
   const reader = request.body!.getReader();
   const chunks: Uint8Array[] = [];
@@ -55,7 +55,7 @@ async function bytes(request: Request) {
         );
       if (result.done) break;
       length += result.value.length;
-      if (length > 4096) {
+      if (length > maximum) {
         await reader.cancel();
         reject(413, "request_too_large", "The request is too large.");
       }
@@ -67,14 +67,18 @@ async function bytes(request: Request) {
   }
   return Buffer.concat(chunks);
 }
-export async function data(request: Request, allowed: string[]) {
+export async function data(
+  request: Request,
+  allowed: string[],
+  maximum = 4096,
+) {
   if (
     request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
     "application/json"
   )
     reject(415, "content_type", "Send a JSON request.");
   let value;
-  const raw = await bytes(request);
+  const raw = await bytes(request, maximum);
   try {
     value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
   } catch {
@@ -118,7 +122,18 @@ export async function safely(operation: string, run: () => Promise<Response>) {
   try {
     return await run();
   } catch (failure) {
-    if (failure instanceof AccountError)
+    if (failure instanceof AccountError) {
+      if (operation === "installation_connect") {
+        const record = JSON.stringify({
+          level: failure.status >= 500 ? "error" : "warn",
+          event: "installation_account_connection_failed",
+          request_id: id,
+          error_code: failure.code,
+          http_status: failure.status,
+        });
+        if (failure.status >= 500) console.error(record);
+        else console.warn(record);
+      }
       return json(
         failure.status,
         { error: failure.code, message: failure.message, request_id: id },
@@ -135,6 +150,7 @@ export async function safely(operation: string, run: () => Promise<Response>) {
             }
           : {},
       );
+    }
     console.error(
       JSON.stringify({
         level: "error",
@@ -370,15 +386,19 @@ export async function handleInstallationAccount(
     [
       "/api/account/installations/disconnect",
       "/api/account/installations/use",
+      "/api/account/installations/remove",
     ].includes(path)
   ) {
     sameOrigin(request);
     const changingUse = path.endsWith("/use");
+    const removing = path.endsWith("/remove");
     const value = await data(
       request,
       changingUse
         ? ["installation_id", "revision", "use", "confirmed"]
-        : ["installation_id", "confirmed"],
+        : removing
+          ? ["installation_id", "revision", "confirmed"]
+          : ["installation_id", "confirmed"],
     );
     const id = uuid(value.installation_id);
     if (value.confirmed !== true) bad();
@@ -395,6 +415,13 @@ export async function handleInstallationAccount(
         value.use as AccountUse,
         value.revision as number,
       );
+    } else if (removing) {
+      if (
+        !Number.isSafeInteger(value.revision) ||
+        (value.revision as number) < 0
+      )
+        bad();
+      await service.removeSetup(account, id, value.revision as number);
     } else await service.disconnect(account, id);
     return json(200, { installations: await service.installations(account) });
   }

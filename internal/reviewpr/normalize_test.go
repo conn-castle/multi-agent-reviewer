@@ -70,7 +70,7 @@ func TestDockerNormalizerRejectsInvalidAttemptIdentity(t *testing.T) {
 			return nil, nil
 		},
 	}
-	err := d.Normalize(context.Background(), normalize.Request{})
+	err := d.Normalize(context.Background(), normalize.Request{Agent: "codex"})
 	if reviewer.Classify(err) != reviewer.InvalidRequest {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}
@@ -100,7 +100,7 @@ func TestDockerNormalizerNamesEvidenceMirrorCause(t *testing.T) {
 	evidence := &reviewer.EvidenceReference{}
 	// The caller's correlation names the normalization attempt the call serves.
 	ctx := logctx.With(context.Background(), "normalization_attempt_id", "normalize0000001")
-	if err := d.Normalize(ctx, normalize.Request{
+	if err := d.Normalize(ctx, normalize.Request{Agent: "codex",
 		Evidence:   evidence,
 		InputPath:  filepath.Join(callDir, "input", "model-input"),
 		SchemaPath: filepath.Join(callDir, "schema", "schema.json"),

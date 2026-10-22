@@ -204,7 +204,7 @@ func commitFixture(t *testing.T, store *fixtureStore, input hosted.ExecutionInpu
 		put(key, m, func(raw []byte) error { _, err := manifests.DecodeProviderAttempt(raw); return err })
 	}
 	_, instructionVersion, _ := normalize.InstructionFor(normalize.OpGroup)
-	n := manifests.NormalizationAttempt{
+	n := manifests.NormalizationAttempt{Agent: "codex",
 		SchemaVersion: manifests.NormalizationAttemptSchema, RunID: input.RunID, NormalizationAttemptID: input.NormalizationAttemptID,
 		Model: "fixture-model", Reasoning: "fixture-reasoning", Outcome: "success", Classification: string(reviewer.Success),
 		StartedAt: "2026-09-22T00:00:00Z", CompletedAt: "2026-09-22T00:00:01Z", ElapsedMS: 1000, Input: normalization,

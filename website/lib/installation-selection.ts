@@ -1,6 +1,6 @@
 export type InstallationSelection = {
   administrator: { id: number; login: string };
-  awsAccountId: string | null;
+  awsAccountId: string;
   region: string;
 };
 
@@ -15,14 +15,8 @@ export const awsRegions = [
   "ap-southeast-2",
 ];
 
-export function setupStackName(installerInterface = 3) {
-  return installerInterface === 1
-    ? "MarBrowserSetup"
-    : "MultiAgentReviewerSetup";
-}
-
-export function awsSetupConsoleURL(region: string, installerInterface = 3) {
-  return awsStackConsoleURL(region, setupStackName(installerInterface));
+export function awsSetupConsoleURL(region: string) {
+  return awsStackConsoleURL(region, "MultiAgentReviewerSetup");
 }
 
 // CloudFormation's active stack list in the region, filtered to one stack name.
@@ -39,4 +33,26 @@ export function awsStackConsoleURL(region: string, stackName: string) {
     viewNested: "true",
   })}`;
   return url.href;
+}
+
+export function isInstallationSelection(
+  value: unknown,
+): value is InstallationSelection {
+  const selection = value as Partial<InstallationSelection> | null;
+  return Boolean(
+    selection &&
+    typeof selection === "object" &&
+    typeof selection.awsAccountId === "string" &&
+    /^\d{12}$/.test(selection.awsAccountId) &&
+    typeof selection.region === "string" &&
+    awsRegions.includes(selection.region) &&
+    selection.administrator &&
+    Number.isSafeInteger(selection.administrator.id) &&
+    selection.administrator.id > 0 &&
+    typeof selection.administrator.login === "string" &&
+    /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(
+      selection.administrator.login,
+    ) &&
+    !selection.administrator.login.includes("--"),
+  );
 }

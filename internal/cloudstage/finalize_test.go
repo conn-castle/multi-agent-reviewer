@@ -334,7 +334,7 @@ func normalizationFinalize(t *testing.T, outcome string) (*memStore, prepare.Man
 	if err != nil {
 		t.Fatal(err)
 	}
-	norm := manifests.NormalizationAttempt{
+	norm := manifests.NormalizationAttempt{Agent: "codex",
 		SchemaVersion:          manifests.NormalizationAttemptSchema,
 		RunID:                  runID,
 		NormalizationAttemptID: normID,

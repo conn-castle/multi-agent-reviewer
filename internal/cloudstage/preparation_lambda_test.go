@@ -176,7 +176,7 @@ func TestReplayPreparationSettingsJSONRoundTrip(t *testing.T) {
 			}
 			if kind == "instances" {
 				snapshot.Settings.Instances = snapshot.Settings.ReviewerInstances()
-				snapshot.Settings.Reviewers = nil
+
 			}
 			req := PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", NormalizationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, Settings: &snapshot}
 			raw, err := json.Marshal(req)

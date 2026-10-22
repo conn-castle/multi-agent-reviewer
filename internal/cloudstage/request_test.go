@@ -75,9 +75,9 @@ func TestDecodePrepareRejectsDisabledAndUnknownReviewers(t *testing.T) {
 		t.Fatal(err)
 	}
 	disabled := snapshot()
-	value := disabled.Settings.Reviewers["codex"]
+	value := disabled.Settings.Instances[providerIndex("codex")].Reviewer
 	value.Enabled = false
-	disabled.Settings.Reviewers["codex"] = value
+	disabled.Settings.Instances[providerIndex("codex")].Reviewer = value
 	_, err := DecodePrepare(encode([]ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, &disabled))
 	if err == nil || err.Error() != "selected reviewer codex is disabled" {
 		t.Fatalf("disabled reviewer: %v", err)

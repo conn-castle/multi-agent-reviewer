@@ -93,9 +93,9 @@ These existing code gaps are not fixed by documentation cleanup:
   accepts only four completed results. Four entries fail its prerequisite;
   five successful entries fail its count check. This optional gate is blocked
   until [qualification_test.go](../internal/demo/qualification_test.go) is fixed.
-- **Native end-to-end:** the test reads legacy `Settings.Reviewers` and requires
-  exactly four providers. It does not qualify current reviewer-instance settings
-  or the complete supported roster. See
+- **Native end-to-end:** the test requires exactly four enabled providers and indexes
+  its settings as the default roster. It does not qualify custom reviewer-instance
+  rosters or all five supported providers. See
   [qualification_test.go](../internal/reviewpr/qualification_test.go).
 - **Local Muse evidence:** native traces can be skipped during S3 mirroring;
   see [the diagnostic limitation](review-evidence.md#retention-and-security).
@@ -239,8 +239,7 @@ Repository overrides belong only in the live settings document. Generate
 qualification input through canonical `Document.Resolve`: snapshots contain the
 complete effective reviewer and stage selections and the follow-up limit, without
 `reviewer_fields`, `reviewer_order`, `synthesis_fields`, `normalization_fields`, or
-`combination_fields`. Historical snapshots
-remain readable. Focused settings regressions run with
+`combination_fields`. Focused settings regressions run with
 `go test -race ./internal/reviewsettings ./internal/management` and
 `npm test --prefix browser-tests`; the browser fixture uses local rendered pages
 and makes no hosted settings writes or model calls.

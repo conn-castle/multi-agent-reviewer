@@ -1,8 +1,16 @@
+import { setupIdentity, setupSTS } from "./setup-identity-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DynamoDBClient, CreateTableCommand } from "@aws-sdk/client-dynamodb";
 import { DynamoAccountStore } from "../lib/account-store.ts";
-import { LicenseStore } from "../lib/license-store.ts";
+import {
+  handleSetupConnection,
+  registerSetupConnection,
+} from "../lib/installation-connection.ts";
+import type { DownloadAuthorization } from "../lib/installation-downloads.ts";
+import { statusToken } from "../lib/installation-status.ts";
+import { renewalProof } from "../lib/download-renewal.ts";
+import { LicenseStore, change } from "../lib/license-store.ts";
 import {
   Licensing,
   scopes,
@@ -743,6 +751,332 @@ test(
           } finally {
             client.middlewareStack.remove("disconnectBetweenReads");
           }
+        },
+      );
+      await t.test(
+        "initial setup links its original account automatically, survives lost delivery, and cannot reconnect or change identity",
+        async () => {
+          const autoAccount = await accounts.ownerAccount(
+            "automatic-setup-owner",
+          );
+          const id = crypto.randomUUID(),
+            proof = "p".repeat(43);
+          const release = {
+            installer_interface: 4 as const,
+            release_id: "a".repeat(64),
+          };
+          const declaration = {
+            id,
+            account: autoAccount.id,
+            owner: autoAccount.owner,
+            label: "",
+            status: "unlinked" as const,
+            use: "commercial" as const,
+            release,
+            createdAt: new Date(now).toISOString(),
+            selection: {
+              awsAccountId: "123456789012",
+              region: "us-east-1",
+              administrator: { id: 77, login: "admin" },
+            },
+          };
+          await store.save([
+            change(`installation/${id}`, declaration),
+            change(
+              `account/${autoAccount.id}`,
+              { installation: id },
+              null,
+              `installation/${id}`,
+            ),
+          ]);
+          const grant = {
+            account: autoAccount.id,
+            owner: autoAccount.owner,
+            installation: id,
+            release,
+            use: "commercial",
+            requestedAt: new Date(now).toISOString(),
+            expiresAt: Math.floor(now / 1000) - 1,
+          } as DownloadAuthorization;
+          await registerSetupConnection(
+            service,
+            grant,
+            hash(proof),
+            setupIdentity(
+              grant.installation,
+              grant.release.release_id,
+              hash(proof),
+              now,
+            ),
+            setupSTS(),
+          );
+          await registerSetupConnection(
+            service,
+            grant,
+            hash(proof),
+            setupIdentity(
+              grant.installation,
+              grant.release.release_id,
+              hash(proof),
+              now,
+            ),
+            setupSTS(),
+          );
+          await assert.rejects(
+            registerSetupConnection(
+              service,
+              grant,
+              hash("q".repeat(43)),
+              setupIdentity(
+                grant.installation,
+                grant.release.release_id,
+                hash("q".repeat(43)),
+                now,
+              ),
+              setupSTS(),
+            ),
+            (e: any) => e.code === "connection_proof_conflict",
+          );
+          let attempt = await create(id);
+          const connect = (
+            credential = proof,
+            binding: Record<string, unknown> = {},
+          ) => {
+            const link =
+              typeof binding.link_id === "string"
+                ? binding.link_id
+                : attempt.link_id;
+            return handleSetupConnection(
+              request(
+                "/api/installation-downloads/connect",
+                "POST",
+                {
+                  installation_id: id,
+                  release_id: release.release_id,
+                  link_id: attempt.link_id,
+                  aws_identity: setupIdentity(
+                    id,
+                    release.release_id,
+                    `${link}:${hash(credential)}`,
+                    now,
+                  ),
+                  ...binding,
+                },
+                credential,
+              ),
+              service,
+              setupSTS(),
+            );
+          };
+          assert.equal(
+            (await connect(proof, { aws_identity: undefined })).status,
+            403,
+            "the setup secret alone cannot link an installation",
+          );
+          assert.equal(
+            (
+              await connect(proof, {
+                aws_identity: setupIdentity(
+                  id,
+                  release.release_id,
+                  `wrong-link:${hash(proof)}`,
+                  now,
+                ),
+              })
+            ).status,
+            403,
+          );
+          for (const credential of [
+            "d".repeat(43),
+            statusToken(hash("d".repeat(43))),
+            renewalProof(hash("d".repeat(43))),
+          ])
+            assert.equal((await connect(credential)).status, 403);
+          assert.equal(
+            (await connect(proof, { release_id: "b".repeat(64) })).status,
+            403,
+          );
+          const foreign = await create(crypto.randomUUID());
+          assert.equal(
+            (await connect(proof, { link_id: foreign.link_id })).status,
+            403,
+          );
+          assert.equal((await connect()).status, 200);
+          assert.equal(
+            (await store.get<any>(`installation/${id}`))!.data.label,
+            "AWS account 123456789012",
+          );
+          assert.equal((await connect()).status, 200);
+          now += 900_001;
+          attempt = await create(id);
+          assert.equal(
+            (await connect()).status,
+            200,
+            "an expired initial delivery must be replaceable without another approval",
+          );
+          const delivered = await call(
+            `/api/installation-links/${attempt.link_id}/claim`,
+            "POST",
+            undefined,
+            attempt.claim_secret,
+          );
+          assert.equal(delivered.status, 200);
+          const key = (await delivered.json()).installation_key;
+          now += 2_100;
+          const repeated = await call(
+            `/api/installation-links/${attempt.link_id}/claim`,
+            "POST",
+            undefined,
+            attempt.claim_secret,
+          );
+          assert.equal((await repeated.json()).installation_key, key);
+          assert.equal(
+            (await call("/api/license", "GET", undefined, key)).status,
+            200,
+          );
+          assert.equal(
+            (await service.accountTrial(autoAccount.id)).status,
+            "trial_not_started",
+          );
+          assert.equal(
+            (await store.get<any>(`installation/${id}`))!.data.account,
+            autoAccount.id,
+          );
+          assert.equal((await connect()).status, 403);
+          await service.disconnect(autoAccount, id);
+          const reconnect = await create(id);
+          await service.approve(reconnect.link_id, autoAccount);
+          assert.equal(
+            (await store.get<any>(`installation/${id}`))!.data.status,
+            "pending",
+          );
+          assert.equal(
+            (await connect(proof, { link_id: reconnect.link_id })).status,
+            403,
+          );
+          await assert.rejects(
+            registerSetupConnection(
+              service,
+              grant,
+              hash(proof),
+              setupIdentity(
+                grant.installation,
+                grant.release.release_id,
+                hash(proof),
+                now,
+              ),
+              setupSTS(),
+            ),
+            (e: any) => e.code === "connection_binding",
+          );
+          const removedID = crypto.randomUUID();
+          await store.save([
+            change(`installation/${removedID}`, {
+              ...declaration,
+              id: removedID,
+            }),
+            change(
+              `account/${autoAccount.id}`,
+              { installation: removedID },
+              null,
+              `installation/${removedID}`,
+            ),
+          ]);
+          const removedGrant = { ...grant, installation: removedID };
+          await registerSetupConnection(
+            service,
+            removedGrant,
+            hash("r".repeat(43)),
+            setupIdentity(
+              removedGrant.installation,
+              removedGrant.release.release_id,
+              hash("r".repeat(43)),
+              now,
+            ),
+            setupSTS(),
+          );
+          await store.save([
+            change(
+              `account/${autoAccount.id}`,
+              { installation: removedID },
+              null,
+              `aws-account/${declaration.selection.awsAccountId}`,
+            ),
+          ]);
+          // The installer's own pending link for this setup, created before removal.
+          const removedAttempt = await create(removedID);
+          const before = (await store.get<any>(`installation/${removedID}`))!;
+          await service.removeSetup(autoAccount, removedID, before.version);
+          const denied = await handleSetupConnection(
+            request(
+              "/api/installation-downloads/connect",
+              "POST",
+              {
+                installation_id: removedID,
+                release_id: release.release_id,
+                link_id: removedAttempt.link_id,
+                aws_identity: setupIdentity(
+                  removedID,
+                  release.release_id,
+                  `${removedAttempt.link_id}:${hash("r".repeat(43))}`,
+                  now,
+                ),
+              },
+              "r".repeat(43),
+            ),
+            service,
+            setupSTS(),
+          );
+          assert.equal(denied.status, 410);
+          assert.equal((await denied.json()).error, "setup_removed");
+        },
+      );
+      await t.test(
+        "unlabeled connections stay listed; an expired reconnect of a connected installation cannot be cleaned up as unfinished",
+        async () => {
+          const owner = (await accounts.workspace("owner-reconnect")).account;
+          const id = crypto.randomUUID();
+          const unlabeled = async () => {
+            const response = await call("/api/installation-links", "POST", {
+              installation_id: id,
+            });
+            assert.equal(response.status, 201);
+            return (await response.json()) as Attempt;
+          };
+          const first = await unlabeled();
+          assert.equal((await approve(first, owner)).response.status, 200);
+          const listed = async () =>
+            (await service.installations(owner)).find((i) => i.id === id)!;
+          // An ordinary unfinished connection can still be cleaned up.
+          assert.equal((await listed()).status, "pending");
+          assert.equal((await listed()).cleanup_available, true);
+          const key = (await (await claim(first)).json()).installation_key;
+          assert.equal(
+            (await call("/api/license", "GET", undefined, key)).status,
+            200,
+          );
+          assert.equal((await listed()).label, "AWS installation");
+          assert.equal((await listed()).status, "connected");
+          await service.disconnect(owner, id);
+          const reconnect = await unlabeled();
+          assert.equal((await approve(reconnect, owner)).response.status, 200);
+          now += 900_001;
+          const stalled = await listed();
+          assert.equal(stalled.status, "connection_incomplete");
+          assert.equal(stalled.cleanup_available, false);
+          const connected = (failure: unknown) =>
+            failure instanceof AccountError &&
+            failure.status === 409 &&
+            failure.code === "setup_connected";
+          await assert.rejects(
+            () => service.setupForCleanup(owner, id),
+            connected,
+          );
+          await assert.rejects(
+            () => service.removeSetup(owner, id, stalled.revision),
+            connected,
+          );
+          assert.equal((await listed()).status, "connection_incomplete");
         },
       );
     } finally {

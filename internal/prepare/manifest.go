@@ -152,6 +152,7 @@ func validateResolvedSettings(req Request, resolved resolvedPR) error {
 
 func validateSettings(m Manifest) error {
 	if m.Settings == nil {
+		// Fixture/canary runs use provider defaults without account settings.
 		if validSelectedProviders(m.ReviewerIDs()) != nil {
 			return failure.New("reviewer instances require frozen run settings")
 		}

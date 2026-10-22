@@ -213,7 +213,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if duplicates > 0 {
 		doc := reviewsettings.Empty()
 		doc.Defaults.Instances = doc.Defaults.ReviewerInstances()
-		doc.Defaults.Reviewers = nil
+
 		for _, id := range providers[len(canonicalProviders):] {
 			doc.Defaults.Instances = append(doc.Defaults.Instances, reviewsettings.Instance{ID: id, Label: "Repeated Opus", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high", ReviewIntensity: "medium"}}})
 		}
@@ -324,7 +324,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 		}
 		prefix, _ := artifacts.ExtractionPrefix(runID, id.ReviewerKey(), normID)
 		n := qualificationNormalizer{evidence: reviewer.EvidenceConfig{Store: store, Bucket: bucket, Prefix: prefix + "/evidence", Provider: reviewer.Codex}}
-		result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir(), Schemas: schemas}, work.Source)
+		result, runErr := normalize.RunExtraction(ctx, n, normalize.PipelineWork{Agent: "codex", Model: work.Model, Reasoning: work.Reasoning, WorkDir: t.TempDir(), Schemas: schemas}, work.Source)
 		committed := stage.CommitExtraction(ctx, stage.ExtractionCommit{Store: store, Now: now, Work: work, Started: started, Result: result, RunErr: runErr})
 		if committed.Err != nil || committed.Status != manifests.ExtractionRecorded {
 			t.Fatalf("real extraction commit failed: %+v", committed)

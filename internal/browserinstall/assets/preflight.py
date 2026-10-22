@@ -1,5 +1,7 @@
 # Private short workflow tasks. No deployment authority and no billable waits.
 import secrets
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
 
 
 def normalize(value, arn):
@@ -29,13 +31,49 @@ def pause(c, code, message):
     return {"status": "paused"}
 
 
+def connection_secret():
+    name = "/multi-agent-reviewer/license/setup-link/" + os.environ["MAR_INSTALLATION_ID"]
+    client = aws_client("ssm")
+    try:
+        parameter = client.get_parameter(Name=name, WithDecryption=True)["Parameter"]
+        if parameter.get("Type") != "SecureString":
+            raise RuntimeError("Private account-link authorization is not encrypted")
+        value = parameter["Value"]
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "ParameterNotFound":
+            log_aws("SSM.ReadSetupLink", error)
+            raise RuntimeError("Private account-link authorization could not be read") from None
+        value = secrets.token_urlsafe(32)
+        try:
+            client.put_parameter(Name=name, Value=value, Type="SecureString", Overwrite=False)
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ParameterAlreadyExists":
+                log_aws("SSM.CreateSetupLink", error)
+                raise RuntimeError("Private account-link authorization could not be saved") from None
+            parameter = client.get_parameter(Name=name, WithDecryption=True)["Parameter"]
+            if parameter.get("Type") != "SecureString":
+                raise RuntimeError("Private account-link authorization is not encrypted")
+            value = parameter["Value"]
+    if not TOKEN.fullmatch(value):
+        raise RuntimeError("Private account-link authorization is invalid")
+    return value
+
+
+def account_identity(c, digest):
+    region = os.environ["AWS_REGION"]
+    session = boto3.Session()
+    request = AWSRequest(method="GET", url=f"https://sts.{region}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15", headers={"x-mar-installation": f"{c['installation']}:{c['release']}:{digest}"})
+    SigV4Auth(session.get_credentials().get_frozen_credentials(), "sts", region).add_auth(request)
+    return {key.lower(): value for key, value in request.headers.items()}
+
+
 def verify(state):
     c = control()
     c["execution"] = state.get("execution", c["execution"])
     identity = read("identity")
     if identity is not None:
         admin = identity.get("admin", {})
-        if identity.get("release") != c["release"] or admin.get("id") != c["admin"] or admin.get("type") != "User" or not USERNAME.fullmatch(admin.get("login", "")) or "--" in admin["login"]:
+        if identity.get("account") != os.environ["MAR_EXPECTED_ACCOUNT"] or identity.get("region") != os.environ["AWS_REGION"] or identity.get("release") != c["release"] or admin.get("id") != c["admin"] or admin.get("type") != "User" or not USERNAME.fullmatch(admin.get("login", "")) or "--" in admin["login"]:
             return pause(c, "identity_mismatch", "Saved identity differs from AWS approval. Inspect setup records; do not replace the administrator or release.")
         return {"status": "ready"}
     progress("verifying_administrator", "Verifying the exact GitHub administrator approved in AWS.", c["release"], execution=c["execution"])
@@ -53,7 +91,8 @@ def verify(state):
     token = download_token(c)
     if token is None:
         return pause(c, "download_expired", "Download authorization expired. Renew download access below; your AWS work is retained.")
-    status, profile, headers = vendor("profile", {"installation_id": c["installation"], "release_id": c["release"], "admin_id": c["admin"]}, token)
+    digest = hashlib.sha256(connection_secret().encode()).hexdigest()
+    status, profile, headers = vendor("profile", {"installation_id": c["installation"], "release_id": c["release"], "admin_id": c["admin"], "connection_hash": digest, "aws_identity": account_identity(c, digest)}, token)
     if status == 200:
         if profile.get("id") != c["admin"] or not isinstance(profile.get("id"), int) or isinstance(profile.get("id"), bool) or profile.get("type") != "User" or not USERNAME.fullmatch(profile.get("login", "")) or "--" in profile["login"] or profile.get("installation_id") != c["installation"] or profile.get("release_id") != c["release"] or not isinstance(profile.get("expires_at"), int) or profile["expires_at"] <= time.time():
             return pause(c, "profile_invalid", "MAR returned a profile inconsistent with AWS approval. Contact MAR support; administrator verification is blocked.")
@@ -63,18 +102,22 @@ def verify(state):
         # marker (whose deadline stays unknown locally; MAR enforces it) or a
         # renewal published during this check. Only renewal replaces.
         write("download-authorization", {"token": token, "installation_id": c["installation"], "release_id": c["release"], "expires_at": profile["expires_at"]})
-        identity = {"release": c["release"], "admin": {key: profile[key] for key in ["id", "login", "type"]}}
+        identity = {"account": os.environ["MAR_EXPECTED_ACCOUNT"], "region": os.environ["AWS_REGION"], "release": c["release"], "admin": {key: profile[key] for key in ["id", "login", "type"]}}
         if not write("identity", identity) and read("identity") != identity:
             return pause(c, "identity_conflict", "Another setup identity exists. Inspect the immutable AWS approval.")
         return {"status": "ready"}
     code = profile.get("error", "profile_unavailable")
     if not isinstance(code, str) or not re.fullmatch(r"[a-z_]{1,64}", code):
         code = "profile_unavailable"
+    if code in ["connection_proof_conflict", "connection_binding"]:
+        return pause(c, code, "MAR could not confirm the original account link for this setup. Keep existing AWS resources and contact MAR support; do not create another GitHub App or repeatedly resume.")
+    if code == "connection_aws_identity":
+        return pause(c, code, "AWS could not verify this setup in the selected account. Check the account and regional AWS identity access, then resume the existing workflow.")
     if status == 401:
         return pause(c, "download_expired", "Download authorization is invalid or expired. Renew download access below.")
-    retryable = code in ["github_limit", "vendor_limit", "github_unavailable", "download_unavailable"] and status in [429, 503]
+    retryable = code in ["github_limit", "vendor_limit", "github_unavailable", "download_unavailable", "connection_aws_unavailable"] and status in [429, 503]
     delay = headers.get("retry-after", "")
-    if "retry-after" not in headers and status == 503 and code in ["github_unavailable", "download_unavailable"]:
+    if "retry-after" not in headers and status == 503 and code in ["github_unavailable", "download_unavailable", "connection_aws_unavailable"]:
         delay = "60"
     if retryable and re.fullmatch(r"[0-9]{1,6}", delay):
         now = int(time.time())
@@ -161,7 +204,8 @@ def handler(event, _context):
             "States.Timeout": "The CodeBuild task exceeded its time budget, including queue/provisioning time. Inspect the exact workflow task and CodeBuild queue/capacity before resuming; a queued build may have no build log.",
         }
         code = state.get("build_error")
-        return pause(c, "build_failed", messages.get(code, "The installation build could not start or stopped before reporting a current failure. Inspect this execution's CodeBuild task status and project capacity/access; a build-start or queue failure may have no build log. Then Resume; completed AWS work is retained."))
+        reason = {"CodeBuild.AccountLimitExceededException": "build_capacity_exceeded", "CodeBuild.AccessDeniedException": "build_access_denied", "CodeBuild.ResourceNotFoundException": "build_project_missing", "CodeBuild.InvalidInputException": "build_configuration_invalid", "States.Timeout": "build_timed_out"}.get(code, "build_failed")
+        return pause(c, reason, messages.get(code, "The installation build could not start or stopped before reporting a current failure. Inspect this execution's CodeBuild task status and project capacity/access; a build-start or queue failure may have no build log. Then Resume; completed AWS work is retained."))
     if operation == "outcome":
         c = control()
         saved = read("bootstrap-outcome")

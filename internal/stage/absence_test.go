@@ -154,8 +154,8 @@ func TestConditionedListingStillRecordsExtractionLaunchFailure(t *testing.T) {
 // configured selection for that reviewer, never a guessed default.
 func TestUnresolvedAttemptPublishesConfiguredSelection(t *testing.T) {
 	d := reviewsettings.Empty()
-	d.Defaults.Reviewers[reviewer.Codex] = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "codex-configured", Reasoning: "medium"}}
-	d.Defaults.Reviewers[reviewer.Claude] = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-configured", Reasoning: "high", ReviewIntensity: "low"}}
+	d.Defaults.Instances[providerIndex(reviewer.Codex)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "codex-configured", Reasoning: "medium"}}
+	d.Defaults.Instances[providerIndex(reviewer.Claude)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-configured", Reasoning: "high", ReviewIntensity: "low"}}
 	snapshot, err := d.Resolve(1)
 	if err != nil {
 		t.Fatal(err)

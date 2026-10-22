@@ -4,6 +4,8 @@ import {
   type AccountRecord,
   type AccountUse,
 } from "./account.ts";
+import type { SetupConnection } from "./installation-connection.ts";
+import { isInstallationSelection } from "./installation-selection.ts";
 import { licenseFailureDetails } from "./license-errors.ts";
 import type { InstallationRelease } from "./installation-downloads.ts";
 import {
@@ -43,10 +45,10 @@ export type Installation = {
   label: string;
   account: string;
   owner: string;
-  status: "unlinked" | "pending" | "connected" | "disconnected";
-  use?: AccountUse; // Missing only on legacy records, migrated before use.
+  status: "unlinked" | "pending" | "connected" | "disconnected" | "removed";
+  use: AccountUse;
   release?: InstallationRelease;
-  createdAt?: string;
+  createdAt: string;
   selection?: import("./installation-selection.ts").InstallationSelection;
   pending?: string;
   keyId?: string;
@@ -131,6 +133,40 @@ const busy = (): never =>
     "Private key delivery could not be confirmed. Start a new connection in your AWS dashboard.",
   );
 
+function assertCurrentInstallation(value: Installation) {
+  if (
+    typeof value.createdAt !== "string" ||
+    !Number.isFinite(Date.parse(value.createdAt)) ||
+    !["commercial", "noncommercial"].includes(value.use) ||
+    !["unlinked", "pending", "connected", "disconnected", "removed"].includes(
+      value.status,
+    ) ||
+    (value.status === "unlinked" && value.selection === undefined) ||
+    (value.selection !== undefined
+      ? !isInstallationSelection(value.selection) ||
+        value.release?.installer_interface !== 4
+      : typeof value.label !== "string" || !value.label.trim())
+  ) {
+    throw Object.assign(
+      new Error("Installation record does not match the current format."),
+      {
+        name: "InvalidInstallationRecordError",
+        installationID: value.id,
+      },
+    );
+  }
+}
+
+// Only an unfinished setup can be cleaned up here. A previously connected
+// installation keeps its key while reconnecting; it is deployed, not unfinished.
+function cleanupAvailable(value: Installation) {
+  return (
+    ["unlinked", "pending"].includes(value.status) &&
+    !value.keyId &&
+    !value.keyHash
+  );
+}
+
 export class Licensing {
   readonly deps: LicensingDependencies;
   constructor(deps: LicensingDependencies) {
@@ -140,6 +176,12 @@ export class Licensing {
     return this.deps.store;
   }
   async create(installation: string, label: string, address: string) {
+    if ((await this.installation(installation))?.data.status === "removed")
+      error(
+        410,
+        "setup_removed",
+        "This setup was removed from MAR. Start a new installation from your account.",
+      );
     const now = this.deps.now();
     await this.store.limit(hash(address), now);
     const code = randomBytes(16).toString("hex");
@@ -191,25 +233,7 @@ export class Licensing {
     return saved;
   }
   private async installation(id: string) {
-    // Copy the former account declaration once, with CAS. After migration the
-    // installation record is authoritative; account changes never override it.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const saved = await this.store.get<Installation>(`installation/${id}`);
-      if (!saved || saved.data.use !== undefined) return saved;
-      const legacy = await this.deps.account(saved.data.account);
-      if (!legacy.use) return saved;
-      try {
-        await this.store.save([
-          change(saved.pk, { ...saved.data, use: legacy.use }, saved),
-        ]);
-      } catch (failure) {
-        if (!(failure instanceof AccountError && failure.status === 409))
-          throw failure;
-      }
-    }
-    const saved = await this.store.get<Installation>(`installation/${id}`);
-    if (saved && !saved.data.use) conflict();
-    return saved;
+    return this.store.get<Installation>(`installation/${id}`);
   }
   async changeUse(
     account: AccountRecord,
@@ -229,6 +253,12 @@ export class Licensing {
           "installation_not_found",
           "This installation is not associated with your MAR account.",
         );
+      if (saved!.data.status === "removed")
+        error(
+          404,
+          "installation_not_found",
+          "This setup was removed from MAR.",
+        );
       if (saved!.version !== revision) conflict();
       if (saved!.data.use !== use)
         await this.store.save(
@@ -242,6 +272,12 @@ export class Licensing {
   }
   async previewLink(saved: Saved<Link>, account: AccountRecord) {
     const existing = await this.installation(saved.data.installation);
+    if (existing?.data.status === "removed")
+      error(
+        410,
+        "setup_removed",
+        "This setup was removed from MAR. Start a new installation from your account.",
+      );
     if (existing && existing.data.account !== account.id)
       error(
         409,
@@ -262,6 +298,19 @@ export class Licensing {
     deny = false,
     use?: AccountUse,
   ) {
+    return this.approveLink(id, account, deny, use);
+  }
+  async approveSetup(id: string, setup: SetupConnection) {
+    const account = await this.deps.account(setup.account);
+    return this.approveLink(id, account, false, undefined, setup);
+  }
+  private async approveLink(
+    id: string,
+    account: AccountRecord,
+    deny: boolean,
+    use?: AccountUse,
+    setup?: SetupConnection,
+  ) {
     const first = await this.link(id);
     return this.store.lock(
       first.data.installation,
@@ -272,6 +321,38 @@ export class Licensing {
         if (link.expires <= this.deps.now()) expired();
         const pk = `installation/${link.installation}`;
         const existing = await this.installation(link.installation);
+        // Check the original account, release and initial-only authority under
+        // the same lease as approval. Removal/disconnection wins every race;
+        // a removed setup reports that explicitly, including to the installer.
+        if (existing?.data.status === "removed")
+          error(
+            410,
+            "setup_removed",
+            "This setup was removed from MAR. Start a new installation from your account.",
+          );
+        if (
+          setup &&
+          (link.installation !== setup.installation ||
+            !existing?.data.selection ||
+            existing.data.account !== setup.account ||
+            existing.data.owner !== setup.owner ||
+            account.owner !== setup.owner ||
+            existing.data.release?.release_id !== setup.release ||
+            !["unlinked", "pending"].includes(existing.data.status) ||
+            existing.data.keyId ||
+            existing.data.keyHash)
+        )
+          error(
+            403,
+            "connection_binding",
+            "Automatic linking is only available to the original account during initial setup.",
+          );
+        if (setup && ["failed", "denied", "expired"].includes(link.status))
+          error(
+            410,
+            "key_delivery_interrupted",
+            "The private delivery was interrupted. Retry setup to create a new delivery.",
+          );
         if (existing && existing.data.account !== account.id)
           error(
             409,
@@ -328,10 +409,14 @@ export class Licensing {
             id: link.installation,
             status: "pending" as const,
           }),
-          use: selectedUse,
-          label: link.label,
+          use: selectedUse!,
+          label: setup
+            ? `AWS account ${existing!.data.selection!.awsAccountId}`
+            : link.label || existing?.data.label || "AWS installation",
           account: account.id,
           owner: account.owner,
+          createdAt:
+            existing?.data.createdAt ?? new Date(this.deps.now()).toISOString(),
           pending: id,
           // A disconnected installation is awaiting new delivery. Existing
           // connected credentials stay usable until promotion retires them.
@@ -657,15 +742,15 @@ export class Licensing {
         const saved = await this.installation(entry.data.installation);
         if (!saved || saved.data.account !== account.id)
           throw new Error("Invalid installation membership.");
+        assertCurrentInstallation(saved.data);
         return saved;
       }),
     );
-    // Only records saved before createdAt existed need the download ledger.
-    const starts = installations.some((saved) => !saved.data.createdAt)
-      ? await this.store.installationStartDates(account.id)
-      : new Map<string, string>();
     return Promise.all(
       installations.map(async (saved) => {
+        const progress = await this.store.get<
+          import("./installation-status.ts").InstallationProgress
+        >(`installation-progress/${saved.data.id}`);
         const pending = saved.data.pending
           ? await this.store.get<Link>(`link/${saved.data.pending}`)
           : null;
@@ -687,17 +772,60 @@ export class Licensing {
         return {
           id: saved.data.id,
           label: saved.data.label || "AWS installation",
-          use: saved.data.use ?? null,
+          use: saved.data.use,
           revision: saved.version,
-          installer_interface: saved.data.release?.installer_interface ?? 1,
-          created_at: saved.data.createdAt ?? starts.get(saved.data.id) ?? null,
+          created_at: saved.data.createdAt,
           selection: saved.data.selection ?? null,
+          aws_stage: progress?.data.stage ?? null,
           status,
+          cleanup_available: cleanupAvailable(saved.data),
         };
       }),
+    ).then((items) =>
+      items.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)),
     );
   }
+  async setupForCleanup(account: AccountRecord, id: string) {
+    const saved = await this.installation(id);
+    if (
+      !saved ||
+      saved.data.account !== account.id ||
+      saved.data.owner !== account.owner
+    )
+      error(
+        404,
+        "installation_not_found",
+        "This setup is not associated with your MAR account.",
+      );
+    assertCurrentInstallation(saved!.data);
+    if (saved!.data.status !== "removed" && !cleanupAvailable(saved!.data))
+      error(
+        409,
+        "setup_connected",
+        "Manage this installation from its AWS dashboard. Cleanup here is for unfinished setups.",
+      );
+    const progress = await this.store.get(`installation-progress/${id}`);
+    return {
+      id: saved!.data.id,
+      revision: saved!.version,
+      status: saved!.data.status,
+      selection: saved!.data.selection ?? null,
+      label: saved!.data.label,
+      aws_reported: progress !== null,
+      created_at: saved!.data.createdAt,
+    };
+  }
+  async removeSetup(account: AccountRecord, id: string, revision: number) {
+    return this.disconnectOrRemove(account, id, revision);
+  }
   async disconnect(account: AccountRecord, id: string) {
+    return this.disconnectOrRemove(account, id);
+  }
+  private async disconnectOrRemove(
+    account: AccountRecord,
+    id: string,
+    removalRevision?: number,
+  ) {
     return this.store.lock(id, this.deps.now, async (lease) => {
       const saved = await this.store.get<Installation>(`installation/${id}`);
       if (
@@ -711,8 +839,27 @@ export class Licensing {
           "This installation is not associated with your MAR account.",
         );
       const installation = saved!.data;
-      if (installation.status === "unlinked") return;
-      if (installation.status === "disconnected" && !installation.pending)
+      const removing = removalRevision !== undefined;
+      if (installation.status === "removed") {
+        if (removing) return;
+        error(
+          404,
+          "installation_not_found",
+          "This setup was removed from MAR.",
+        );
+      }
+      if (removing) {
+        if (!cleanupAvailable(installation))
+          error(
+            409,
+            "setup_connected",
+            "This installation has already connected. Manage it from its AWS dashboard.",
+          );
+        if (saved!.version !== removalRevision) conflict();
+      } else if (
+        installation.status === "unlinked" ||
+        (installation.status === "disconnected" && !installation.pending)
+      )
         return;
       const writes = [];
       if (installation.keyHash) {
@@ -767,8 +914,31 @@ export class Licensing {
       }
       const { pending: _pending, ...rest } = installation;
       writes.push(
-        change(saved!.pk, { ...rest, status: "disconnected" }, saved),
+        change(
+          saved!.pk,
+          { ...rest, status: removing ? "removed" : "disconnected" },
+          saved,
+        ),
       );
+      if (removing) {
+        const membership = await this.store.get(
+          `account/${account.id}`,
+          `installation/${id}`,
+        );
+        if (!membership) throw new Error("Installation membership is missing.");
+        writes.push(change(membership.pk, null, membership, membership.sk));
+        if (installation.selection) {
+          const index = await this.store.get<{ installation: string }>(
+            `account/${account.id}`,
+            `aws-account/${installation.selection.awsAccountId}`,
+          );
+          if (!index || index.data.installation !== id)
+            throw new Error(
+              "Installation destination does not match its setup.",
+            );
+          writes.push(change(index.pk, null, index, index.sk));
+        }
+      }
       await this.store.save(writes, lease);
     });
   }

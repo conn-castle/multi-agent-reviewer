@@ -138,7 +138,7 @@ def setup_link(c):
     return url.geturl().rstrip("/") + "/setup?token=" + os.environ["MAR_SETUP_TOKEN"]
 
 
-def page(nonce, content, csrf="", active=False, pending=False):
+def page(nonce, content, csrf="", active=False, pending=False, attention=False):
     # Clear fragments synchronously before fetching, refreshing or navigating.
     script = '''const fragment = new URLSearchParams(location.hash.slice(1));
 const token = fragment.get('token');
@@ -160,13 +160,40 @@ if (token) {
     elif active:
         script += "setTimeout(() => location.reload(), 10000);"
     script += "}"
-    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MAR installation progress</title></head><body data-csrf="' + html.escape(csrf, quote=True) + '"><main><h1>Installation progress</h1><p id="notice" role="status"></p>' + content + '</main><script nonce="' + nonce + '">' + script + '</script></body></html>'
+    title = "Setup needs attention." if attention else ("AWS setup is running." if active else "Continue your installation.")
+    loader = '<span class="spinner" aria-hidden="true"></span>' if active else ""
+    region = os.environ["AWS_REGION"]
+    console = "https://" + region + ".console.aws.amazon.com/"
+    recovery_links = ('<nav class="recovery-links" aria-label="AWS setup recovery"><a target="_blank" rel="noopener noreferrer" href="' + console + 'states/home?region=' + region + '">Find installation workflow ↗</a>'
+                      '<a target="_blank" rel="noopener noreferrer" href="' + console + 'codesuite/codebuild/projects/MultiAgentReviewerInstaller/history?region=' + region + '">Open build logs ↗</a>'
+                      '<a target="_blank" rel="noopener noreferrer" href="' + console + 'cloudformation/home?region=' + region + '#/stacks/stackinfo?stackId=MultiAgentReviewerSetup">Open setup stack ↗</a></nav>')
+    # CSRF material is supplied only after the setup cookie was verified.
+    account_context = '<p class="quiet-note">AWS account ' + html.escape(os.environ["MAR_EXPECTED_ACCOUNT"]) + ' · ' + html.escape(region) + '</p>' if csrf else ""
+    checked = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+    status_footer = '<div class="status-footer"><p class="muted" aria-live="off">Checked ' + checked + (' · Updates automatically' if active or pending else '') + '</p><a class="text-button" href="/">↻ Refresh status</a></div>'
+    extra_css = '.panel>h2{font:400 32px/1.2 var(--serif);margin:0 0 20px}.site-label{max-width:260px}.panel p{overflow-wrap:anywhere}.panel button{margin:8px 12px 8px 0}.panel>a{display:inline-block;margin:8px 12px 16px 0}#notice:empty{display:none}'
+    return f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MAR installation progress</title><link rel="icon" href="{JOURNEY_LOGO}" type="image/svg+xml">
+<style nonce="{nonce}">{JOURNEY_CSS}{extra_css}</style></head>
+<body data-csrf="{html.escape(csrf, quote=True)}">
+<header><span class="brand"><img src="{JOURNEY_LOGO}" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span>
+<span class="site-context"><span class="site-label">Your AWS account</span><a href="{VENDOR}/account#installations" target="_blank" rel="noopener noreferrer">Your installations ↗</a></span></header>
+<main><p class="overline">Your AWS installation</p><h1>Installation progress</h1>
+<p class="intro">Continue your saved setup, or recover a step that needs attention. Your AWS work is kept.</p>{account_context}
+<section class="panel" aria-label="AWS setup recovery"><p class="step-label">Prepare AWS → Connect GitHub → Finish setup</p>
+<h2>{loader}{title}</h2><p id="notice" role="status"></p>{content}{recovery_links}{status_footer}</section></main>
+<footer><div><span>Multi-Agent Reviewer</span><span>Runs in your AWS account. Your credentials stay there.</span></div></footer>
+<script nonce="{nonce}">{script}</script></body></html>'''
+
 
 
 def handler(event, _context):
     nonce = secrets.token_urlsafe(24)
-    headers = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; script-src 'nonce-" + nonce + "'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}
+    headers = {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'; img-src data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}
     def reply(status, body):
+        if event.get("requestContext", {}).get("http", {}).get("method") == "GET" and event.get("rawPath", "/") == "/" and not body.startswith("<!doctype html>"):
+            body = page(nonce, '<p role="alert">' + html.escape(body) + '</p>', attention=status >= 400)
         return {"statusCode": status, "headers": headers, "body": body}
     try:
         method = event["requestContext"]["http"]["method"]
@@ -218,9 +245,7 @@ def handler(event, _context):
         if renewal_execution and renewal_execution["status"] == "RUNNING":
             execution = renewal_execution
         link = setup_link(c)
-        content = '<p>' + html.escape(state.get("message", "")) + '</p><p>Phase: ' + html.escape(state.get("phase", "unknown")) + '</p>'
-        if isinstance(state.get("reason"), str) and re.fullmatch(r"[a-z_]{1,64}", state["reason"]):
-            content += '<p>Reason: ' + html.escape(state["reason"]) + '</p>'
+        content = '<p>' + html.escape(state.get("message", "")) + '</p>'
         if state.get("retry_at"):
             content += '<p>Next automatic retry: ' + html.escape(state["retry_at"]) + '</p>'
         active = bool(execution and execution["status"] == "RUNNING")
@@ -230,7 +255,9 @@ def handler(event, _context):
         elif active:
             content += '<p>AWS work is active, including any scheduled wait. Closing this browser does not cancel it.</p>'
         else:
-            content += '<p>The application is not yet verified ready. Inspect workflow/build logs if work stopped.</p><button data-action="/resume">Resume installation</button>'
+            content += '<p>The application is not yet verified ready. Check the AWS workflow and build logs below before resuming.</p>'
+            if state.get("reason") != "download_expired":
+                content += '<button data-action="/resume">Resume installation</button>'
         key, renewal = renewal_record(c)
         pending = bool(renewal and renewal.get("registered") and not renewal.get("execution") and not renewal.get("delivered") and not renewal.get("denied"))
         if pending:
@@ -238,9 +265,9 @@ def handler(event, _context):
         else:
             if renewal and renewal.get("denied"):
                 content += '<p>The download renewal was declined or expired. Choose Renew download access to create a new request; your AWS work is retained.</p>'
-            content += '<p>If temporary download or public-profile access expired, approve a fresh 8-hour grant with your normal MAR sign-in. Existing AWS work and the pinned approval are preserved.</p><button data-action="/renew">Renew download access</button>'
-        content += '<p>CloudFormation success means installation controls are ready. It does not mean MAR is installed. Setup access expires after 24 hours; download renewal does not extend it.</p>'
-        return reply(200, page(nonce, content, csrf, active, pending))
+            content += '<details' + (' open' if state.get("reason") == "download_expired" else '') + '><summary>Download access expired?</summary><p>Approve fresh download access with your normal MAR sign-in. Your existing AWS work and original approval are kept.</p><button class="secondary" data-action="/renew">Renew download access</button></details>'
+        content += '<p class="quiet-note">Closing this tab does not cancel your setup. Continue later from Your installations or your AWS setup stack’s ContinueSetup output.</p>'
+        return reply(200, page(nonce, content, csrf, active, pending, attention=state.get("phase") in ["paused", "failed"]))
     except RenewalProofMissing:
         # Deterministic, so it gets the fixed support action instead of retry.
         print(json.dumps({"event": "installer_progress_failed", "error_code": "renewal_proof_missing"}))

@@ -6,6 +6,7 @@ export function licenseFailureDetails(failure: unknown) {
     status?: unknown;
     codes?: unknown;
     operation?: unknown;
+    installationID?: unknown;
     $metadata?: { requestId?: unknown; httpStatusCode?: unknown };
   } | null;
   const safe = (input: unknown) =>
@@ -14,6 +15,11 @@ export function licenseFailureDetails(failure: unknown) {
       : undefined;
   return {
     error_name: safe(value?.name) ?? "UnknownError",
+    installation_id:
+      typeof value?.installationID === "string" &&
+      /^[a-f0-9-]{36}$/i.test(value.installationID)
+        ? value.installationID
+        : undefined,
     dependency_operation: safe(value?.operation),
     dependency_status:
       typeof value?.status === "number"

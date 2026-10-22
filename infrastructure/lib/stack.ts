@@ -1876,7 +1876,7 @@ export class ReviewerStack extends cdk.Stack {
         ),
       }),
     );
-    const installers = ["MultiAgentReviewerInstaller", "MarBrowserInstaller"];
+    const installers = ["MultiAgentReviewerInstaller"];
     management.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["states:ListExecutions"],
@@ -2223,6 +2223,9 @@ export class ReviewerStack extends cdk.Stack {
       }),
     });
     new cdk.CfnOutput(this, "ManagementUrl", { value: managementURL.url });
+    new cdk.CfnOutput(this, "ManagementAuthTable", {
+      value: authTable.tableName,
+    });
     reporting.addEnvironment("MAR_MANAGEMENT_URL", managementURL.url);
 
     // Retain only explicit non-secret runtime properties from their canonical
@@ -3362,13 +3365,16 @@ function agentStageFlow(
   id: string,
   opts: MachineOpts,
   stage: "Extract" | "Normalize",
-  legacy: StageTask,
+  fixtureTask: StageTask,
   tasks: Record<string, StageTask> | undefined,
   request: string,
   next: sfn.IChainable,
 ): sfn.IChainable {
-  if (!tasks)
-    return guardedPullFlow(scope, id, opts, stage, legacy, request, next);
+  if (!tasks) {
+    if (!opts.fixture && !opts.canaryRepository)
+      throw new Error(`${id} requires tasks for every stage agent`);
+    return guardedPullFlow(scope, id, opts, stage, fixtureTask, request, next);
+  }
   const choice = new sfn.Choice(scope, `${id}${stage}Agent`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });

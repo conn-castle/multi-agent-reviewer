@@ -31,14 +31,14 @@ var statePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
 
 var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}<link rel="stylesheet" href="/github/setup.css">{{if .Waiting}}<script src="/setup/status.js" defer></script><noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}</head><body>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css">{{if .Waiting}}<script src="/setup/status.js" defer></script><noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}</head><body>
 {{template "journey-header"}}
 <main data-onboarding="true" data-state="{{.Title}}-{{.Waiting}}-{{.Attention}}" data-poll="{{.Waiting}}" data-poll-url="{{.PollURL}}"{{if .Navigate}} data-navigate="{{.Navigate}}"{{end}}>
-<section aria-labelledby="journey-title">{{template "journey-intro"}}<div class="panel">{{template "journey-steps" .Steps}}
+<section aria-labelledby="journey-title">{{template "journey-intro"}}{{template "journey-context" .Installation}}<div class="panel">{{template "journey-steps" .Steps}}
 <section class="current" aria-labelledby="setup-status-title"><p class="step-label">Step 2 of 3 · Connect GitHub</p>
 <h2 id="setup-status-title">{{if .Waiting}}<span class="spinner" aria-hidden="true"></span>{{end}}{{.Title}}</h2><p class="description">{{.Message}}</p>
 {{if .UserAction}}<dl class="guidance"><div><dt>Your action</dt><dd>{{template "action-icon"}}<span>{{.UserAction}}</span></dd></div><div><dt>What happens next</dt><dd>{{template "wait-icon"}}<span>{{.Next}}</span></dd></div></dl>{{end}}
-{{if .Waiting}}<p class="wait">Allow about a minute for this check. This page checks AWS every 5 seconds.</p><p class="quiet-note" id="long-wait" hidden>This is taking longer than expected. You can check your installation status without creating another App.</p><div class="status-footer"><p class="muted" id="last-checked">Checked just now · Updates automatically</p><a class="text-button" id="refresh-status" href="{{.PollURL}}" data-refresh>↻ Refresh status</a></div>{{end}}
+{{if .Waiting}}<p class="wait">Allow about a minute for this check. This page checks AWS every 5 seconds.</p><p class="quiet-note" id="long-wait" hidden>This is taking longer than expected. You can check your installation status without creating another App.</p><div class="status-footer"><p class="muted" id="last-checked">Checked {{.CheckedAt}} · Updates automatically</p><a class="text-button" id="refresh-status" href="{{.PollURL}}" data-refresh>↻ Refresh status</a></div>{{end}}
 {{if and .Attention .Browser}}<div class="actions"><a class="button" href="/setup">Review installation status →</a></div>{{end}}
 {{if .Action}}<p>GitHub asks you to approve creation of a private App for <strong>{{.Owner}}</strong>. Its credentials go directly to your AWS installation; you won’t download or copy them. You can change the App name on GitHub.</p><form method="post" action="{{.Action}}"><input type="hidden" name="manifest" value="{{.Manifest}}"><div class="actions"><button type="submit">Create GitHub App →</button></div></form>{{end}}
 {{if .InstallURL}}<div class="actions"><a class="button" href="{{.InstallURL}}">Install the App and choose repositories →</a></div><p class="quiet-note">{{if .Browser}}GitHub brings you back here after approval. MAR verifies the connection automatically.{{else}}After approving access on GitHub, return to your installer to follow progress.{{end}}</p>{{end}}</section>
@@ -118,6 +118,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// replayed or expired return therefore needs no onboarding request.
 		http.Redirect(w, r, "/setup?github=returned", http.StatusSeeOther)
 		return
+	}
+	if browser && route == "/github/setup" {
+		identity, err := SetupInstallation(r, h.Parameters, h.now())
+		if err != nil {
+			h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, "", err, unavailable)
+			return
+		}
+		r = r.WithContext(branding.WithInstallation(r.Context(), identity))
 	}
 	state := r.URL.Query().Get("state")
 	if !statePattern.MatchString(state) {
@@ -455,6 +463,8 @@ func stateDigest(state string) string {
 }
 
 type page struct {
+	Installation                                                                branding.Installation
+	CheckedAt                                                                   string
 	Title, Message, Owner, State, Manifest, Action, InstallURL, LogoSettingsURL string
 	Waiting                                                                     bool
 	Browser, Attention                                                          bool
@@ -467,6 +477,8 @@ type page struct {
 func (page) Steps() []branding.Step { return branding.Steps(1, 1) }
 
 func (h Handler) render(ctx context.Context, w http.ResponseWriter, status int, p page) {
+	p.Installation = branding.InstallationFrom(ctx)
+	p.CheckedAt = h.now().UTC().Format("15:04:05 UTC")
 	p.Attention = status >= 400
 	if statePattern.MatchString(p.State) {
 		p.PollURL = setupURL(p.State, p.Browser)
