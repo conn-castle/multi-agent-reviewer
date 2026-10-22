@@ -87,12 +87,12 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM runtime-deps AS claude
-ENV MAR_NATIVE_VERSION=claude-2.1.308
+ENV MAR_NATIVE_VERSION=claude-2.1.309
 ENV PATH=/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DISABLE_AUTOUPDATER=1
-ADD --checksum=sha256:356733f185fa988e6bf3aa9a555269fdd167982a2e2a80d3c8a78037bb92ad58 \
+ADD --checksum=sha256:4d704a8aecbe038affa3000f498ae17c1b4f753add8facb8764120affc99b658 \
     --chmod=0555 \
-    https://downloads.claude.ai/claude-code-releases/2.1.308/linux-x64/claude \
+    https://downloads.claude.ai/claude-code-releases/2.1.309/linux-x64/claude \
     /opt/providers/claude/claude
 RUN chmod a-w /opt/providers/claude
 COPY schemas /opt/mar/schemas

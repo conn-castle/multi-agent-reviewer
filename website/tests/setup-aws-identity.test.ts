@@ -147,30 +147,43 @@ test("setup registration proves the selected AWS account and binds its signature
   );
 });
 
-test("the real installer AWS SDK signature crosses the website registration boundary", () => {
+// The installer's Go AWS SDK signer is compiled from this repository. The
+// Node-only website host build has no Go toolchain; CI and local qualification
+// do. Only an unavailable go executable (ENOENT) skips: any other failure to
+// run the fixture, and a missing or invalid fixture after it runs, fails.
+test("the real installer AWS SDK signature crosses the website registration boundary", (t) => {
   const root = resolve(import.meta.dirname, "../.."),
     scratch = join(root, ".agent-layer/tmp");
   // Gitignored scratch may not exist in a fresh checkout.
   mkdirSync(scratch, { recursive: true });
   const directory = mkdtempSync(join(scratch, "setup-identity-contract-"));
   const file = join(directory, "identity.json");
-  execFileSync(
-    "go",
-    [
-      "test",
-      "-tags=browserfixture",
-      "./internal/browserinstall",
-      "-run",
-      "^TestWriteAWSSetupIdentityFixture$",
-      "-count=1",
-    ],
-    {
-      cwd: root,
-      env: { ...process.env, MAR_SETUP_IDENTITY_FIXTURE: file },
-      timeout: 90_000,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
+  try {
+    execFileSync(
+      "go",
+      [
+        "test",
+        "-tags=browserfixture",
+        "./internal/browserinstall",
+        "-run",
+        "^TestWriteAWSSetupIdentityFixture$",
+        "-count=1",
+      ],
+      {
+        cwd: root,
+        env: { ...process.env, MAR_SETUP_IDENTITY_FIXTURE: file },
+        timeout: 90_000,
+        // Show go test's own output; its failure details are on stdout.
+        stdio: ["ignore", "inherit", "inherit"],
+      },
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    t.skip(
+      "Requires the Go toolchain (go on PATH) to build the installer's AWS SDK signer fixture.",
+    );
+    return;
+  }
   const identity = JSON.parse(readFileSync(file, "utf8"));
   return verifySetupAWSIdentity(
     identity,
